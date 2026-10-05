@@ -1,0 +1,1 @@
+- Cached the static system prompt prefix separately in OpenAI-compatible completions requests.
