@@ -1,0 +1,1 @@
+- Restricted cache-write subtraction from `cached_tokens` to OpenRouter responses.
