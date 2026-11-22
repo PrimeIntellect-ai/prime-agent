@@ -115,24 +115,7 @@ pub fn estimate_tokens(message: &AgentMessage) -> u64 {
             }
             div4(total)
         }
-        AgentMessage::Custom(custom) => match &custom.content {
-            pa_types::ai::UserContent::Text(text) => div4(chars(text)),
-            pa_types::ai::UserContent::Blocks(blocks) => div4(
-                blocks
-                    .iter()
-                    .map(|block| match block {
-                        pa_types::ai::UserContentBlock::Text(text) => chars(&text.text),
-                        pa_types::ai::UserContentBlock::Image(_) => 4_800, // ~1200 tokens
-                        pa_types::ai::UserContentBlock::Video(_) => {
-                            pa_types::ai::VIDEO_ESTIMATED_TOKENS * 4
-                        }
-                        // Un-modeled blocks have no modeled size; TS sizes
-                        // only typed blocks, so estimate zero.
-                        pa_types::ai::UserContentBlock::Raw(_) => 0,
-                    })
-                    .sum(),
-            ),
-        },
+        AgentMessage::Custom(custom) => estimate_custom_content_tokens(&custom.content),
         AgentMessage::ToolResult(result) => div4(
             result
                 .content
@@ -152,6 +135,65 @@ pub fn estimate_tokens(message: &AgentMessage) -> u64 {
         AgentMessage::CompactionSummary(summary) => div4(chars(&summary.summary)),
     }
     .saturating_add(0) // keep type u64
+}
+
+fn estimate_custom_content_tokens(content: &pa_types::ai::UserContent) -> u64 {
+    let chars = |text: &str| text.chars().count() as u64;
+    match content {
+        pa_types::ai::UserContent::Text(text) => div4(chars(text)),
+        pa_types::ai::UserContent::Blocks(blocks) => div4(
+            blocks
+                .iter()
+                .map(|block| match block {
+                    pa_types::ai::UserContentBlock::Text(text) => chars(&text.text),
+                    pa_types::ai::UserContentBlock::Image(_) => 4_800, // ~1200 tokens
+                    pa_types::ai::UserContentBlock::Video(_) => {
+                        pa_types::ai::VIDEO_ESTIMATED_TOKENS * 4
+                    }
+                    // Un-modeled blocks have no modeled size; TS sizes
+                    // only typed blocks, so estimate zero.
+                    pa_types::ai::UserContentBlock::Raw(_) => 0,
+                })
+                .sum(),
+        ),
+    }
+}
+
+/// Token estimate for one `FileEntry` toward the `keep_recent_tokens` window.
+/// Counts every model-visible entry that compaction can drop (`Message`,
+/// non-empty `BranchSummary`, and `CustomMessage` except pinned singleton
+/// notices and bookkeeping rows that `convert_to_llm` drops).
+fn estimate_entry_tokens(entry: &FileEntry) -> Option<u64> {
+    match entry {
+        FileEntry::Message { message, .. } => Some(estimate_tokens(message)),
+        FileEntry::CustomMessage { payload, .. } => {
+            if payload.custom_type == super::headless::HARNESS_DIGEST_CUSTOM_TYPE
+                || payload.custom_type == super::ipython_state::IPYTHON_STATE_CUSTOM_TYPE
+                || super::messages::is_bookkeeping_custom_type(&payload.custom_type)
+            {
+                return None;
+            }
+            Some(estimate_custom_content_tokens(&payload.content))
+        }
+        FileEntry::BranchSummary { payload, .. } if !payload.summary.is_empty() => {
+            Some(div4(payload.summary.chars().count() as u64))
+        }
+        _ => None,
+    }
+}
+
+/// Estimated tokens across `entries[start_index..end_index]` for entries that
+/// count toward `keep_recent_tokens`.
+#[must_use]
+pub(crate) fn estimate_retained_tokens(
+    entries: &[FileEntry],
+    start_index: usize,
+    end_index: usize,
+) -> u64 {
+    entries[start_index..end_index.min(entries.len())]
+        .iter()
+        .filter_map(estimate_entry_tokens)
+        .fold(0u64, u64::saturating_add)
 }
 
 fn div4(chars: u64) -> u64 {
@@ -420,10 +462,10 @@ pub fn find_cut_point(
         .into_iter()
         .rev()
     {
-        let FileEntry::Message { message, .. } = entry else {
+        let Some(entry_tokens) = estimate_entry_tokens(entry) else {
             continue;
         };
-        accumulated = accumulated.saturating_add(estimate_tokens(message));
+        accumulated = accumulated.saturating_add(entry_tokens);
         if accumulated >= keep_recent_tokens {
             cut_index = *cut_points.last().unwrap();
             for &point in &cut_points {
@@ -435,28 +477,59 @@ pub fn find_cut_point(
             break;
         }
     }
-    // Walk back to a message or compaction boundary.
-    while cut_index > start_index {
-        match &entries[cut_index - 1] {
-            FileEntry::Compaction { .. } | FileEntry::Message { .. } => break,
-            _ => cut_index -= 1,
-        }
-    }
-    let is_user_message = matches!(
+    // If the cut landed on an assistant reply whose turn began with a
+    // `CustomMessage` (e.g. a goal or heartbeat prompt), step back to that
+    // single turn-opening row so the turn stays whole. Otherwise stop at any
+    // message-bearing entry so metadata stays attached without pulling earlier
+    // custom-message streaks into the kept window.
+    let mut stepped_to_custom_turn_start = !matches!(
         &entries[cut_index],
         FileEntry::Message {
-            message: AgentMessage::User(_),
+            message: AgentMessage::Assistant(_),
             ..
         }
     );
-    let turn_start_index = if is_user_message {
+    while cut_index > start_index {
+        match &entries[cut_index - 1] {
+            FileEntry::Compaction { .. }
+            | FileEntry::Message { .. }
+            | FileEntry::BranchSummary { .. } => break,
+            FileEntry::CustomMessage { .. } => {
+                if stepped_to_custom_turn_start {
+                    break;
+                }
+                stepped_to_custom_turn_start = true;
+                cut_index -= 1;
+            }
+            _ => cut_index -= 1,
+        }
+    }
+    cut_point_result(entries, cut_index, start_index)
+}
+
+#[must_use]
+pub(crate) fn cut_point_result(
+    entries: &[FileEntry],
+    cut_index: usize,
+    start_index: usize,
+) -> CutPointResult {
+    let is_turn_start = matches!(
+        &entries[cut_index],
+        FileEntry::BranchSummary { .. }
+            | FileEntry::CustomMessage { .. }
+            | FileEntry::Message {
+                message: AgentMessage::User(_) | AgentMessage::BashExecution(_),
+                ..
+            }
+    );
+    let turn_start_index = if is_turn_start {
         None
     } else {
         find_turn_start_index(entries, cut_index, start_index)
     };
     CutPointResult {
         first_kept_entry_index: cut_index,
-        is_split_turn: !is_user_message && turn_start_index.is_some(),
+        is_split_turn: !is_turn_start && turn_start_index.is_some(),
         turn_start_index,
     }
 }
@@ -872,6 +945,133 @@ mod tests {
         let keep_small = find_cut_point(&assistant_final, 0, 4, 1);
         assert!(keep_small.is_split_turn);
         assert_eq!(keep_small.turn_start_index, Some(2));
+    }
+
+    fn custom_message_entry(id: &str, parent: &str, custom_type: &str, text: &str) -> FileEntry {
+        FileEntry::CustomMessage {
+            payload: pa_types::session::CustomMessageEntry {
+                custom_type: custom_type.to_string(),
+                content: pa_types::ai::UserContent::Text(text.to_string()),
+                display: true,
+                details: None,
+                rest: serde_json::Map::default(),
+            },
+            base: EntryBase {
+                id: Some(id.to_string()),
+                parent_id: Some(parent.to_string()),
+                timestamp: Some("2024-01-01T00:00:00.000Z".to_string()),
+                rest: serde_json::Map::default(),
+            },
+        }
+    }
+
+    #[test]
+    fn cut_point_counts_custom_messages_and_ignores_pinned_state_notices() {
+        // Heartbeat-heavy session: tiny assistant replies (~2 tokens each) paired
+        // with larger `heartbeat_prompt` custom messages (250 tokens each).
+        // Total `FileEntry::Message` tokens stay well under `keep_recent_tokens`,
+        // yet total context far exceeds it — `find_cut_point` must advance instead
+        // of keeping the entire history.
+        let heartbeat_body = "h".repeat(1_000); // 250 tokens
+        let mut entries = Vec::new();
+        let mut parent = "root".to_string();
+        for n in 0..40 {
+            let hb_id = format!("hb{n}");
+            entries.push(custom_message_entry(
+                &hb_id,
+                &parent,
+                "heartbeat_prompt",
+                &heartbeat_body,
+            ));
+            let a_id = format!("a{n}");
+            entries.push(assistant_entry(&a_id, &hb_id));
+            parent = a_id;
+        }
+        // Budget of 2_000 tokens should keep ~8 recent heartbeats, not all 40.
+        let cut = find_cut_point(&entries, 0, entries.len(), 2_000);
+        assert!(
+            cut.first_kept_entry_index > 40,
+            "expected cut to advance past old heartbeats, got {}",
+            cut.first_kept_entry_index
+        );
+        assert!(
+            !cut.is_split_turn,
+            "cut on heartbeat_prompt must not be treated as a split turn"
+        );
+        assert_eq!(cut.turn_start_index, None);
+
+        // Pinned singleton notices (`ipython_state`, `harness_digest`) survive
+        // compaction regardless of the cut point, so they must not consume the
+        // `keep_recent_tokens` conversation window.
+        let huge = "x".repeat(4_000); // 1_000 tokens each
+        let pinned_entries = vec![
+            user_entry("u1", "root", "turn one"),
+            custom_message_entry(
+                "ip1",
+                "u1",
+                crate::session_engine::ipython_state::IPYTHON_STATE_CUSTOM_TYPE,
+                &huge,
+            ),
+            custom_message_entry(
+                "hd1",
+                "ip1",
+                crate::session_engine::headless::HARNESS_DIGEST_CUSTOM_TYPE,
+                &huge,
+            ),
+            user_entry("u2", "hd1", "turn two"),
+            custom_message_entry(
+                "ip2",
+                "u2",
+                crate::session_engine::ipython_state::IPYTHON_STATE_CUSTOM_TYPE,
+                &huge,
+            ),
+            custom_message_entry(
+                "hd2",
+                "ip2",
+                crate::session_engine::headless::HARNESS_DIGEST_CUSTOM_TYPE,
+                &huge,
+            ),
+        ];
+        // Only the two short user turns (~4 tokens) count against the budget.
+        let kept = find_cut_point(&pinned_entries, 0, pinned_entries.len(), 50);
+        assert_eq!(kept.first_kept_entry_index, 0);
+
+        let bookkeeping_entries = vec![
+            user_entry("u1", "root", "turn one"),
+            assistant_entry("a1", "u1"),
+            custom_message_entry(
+                "bo1",
+                "a1",
+                crate::session_engine::messages::COMPACTION_OUTCOME_CUSTOM_TYPE,
+                &huge,
+            ),
+            custom_message_entry(
+                "bo2",
+                "bo1",
+                crate::session_engine::messages::SESSION_SLASH_COMMAND_CUSTOM_TYPE,
+                &huge,
+            ),
+        ];
+        // Bookkeeping rows are dropped by convert_to_llm and must not satisfy keep_recent_tokens.
+        let kept_bookkeeping =
+            find_cut_point(&bookkeeping_entries, 0, bookkeeping_entries.len(), 50);
+        assert_eq!(kept_bookkeeping.first_kept_entry_index, 0);
+    }
+
+    #[test]
+    fn cut_point_does_not_walk_back_across_custom_message_streaks() {
+        let entries = vec![
+            custom_message_entry("c1", "root", "refinement_notice", &"r".repeat(400)),
+            custom_message_entry("c2", "c1", "compaction_outcome", &"o".repeat(400)),
+            custom_message_entry("c3", "c2", "heartbeat_prompt", &"h".repeat(400)),
+            assistant_entry("a1", "c3"),
+        ];
+        // Budget of 50 tokens stops at `c3` (100 tokens) or `a1` -> walks back at
+        // most to `c3` (its turn start), never across `c2` and `c1`.
+        let cut = find_cut_point(&entries, 0, entries.len(), 50);
+        assert_eq!(cut.first_kept_entry_index, 2);
+        assert!(!cut.is_split_turn);
+        assert_eq!(cut.turn_start_index, None);
     }
 
     #[test]
