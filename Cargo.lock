@@ -1643,7 +1643,6 @@ dependencies = [
  "filetime",
  "futures",
  "globset",
- "hex",
  "http-body-util",
  "hyper",
  "hyper-util",
