@@ -70,6 +70,8 @@ pub(crate) enum Overlay {
         run: crate::factory_view::FactoryView,
         page: Option<Box<crate::factory_view::LibraryView>>,
     },
+    /// The `/bots` page.
+    Bots(crate::bots_view::BotsView),
     /// The `/heartbeats` inline management view (TS `HeartbeatManagerComponent`).
     Heartbeats(crate::heartbeats_picker::HeartbeatsPicker),
     Goal(crate::goal_surface::GoalPanel),
@@ -285,6 +287,7 @@ impl AgentView {
                 Overlay::Onboarding(_)
                 | Overlay::Library(_)
                 | Overlay::Factory { .. }
+                | Overlay::Bots(_)
                 | Overlay::Heartbeats(_)
                 | Overlay::Bash(_)
                 | Overlay::Goal(_)

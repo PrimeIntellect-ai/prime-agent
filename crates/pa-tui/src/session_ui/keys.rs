@@ -357,6 +357,7 @@ impl SessionUi {
                 self.handle_library_view_key(key, view);
                 return Ok(());
             }
+            Some(Overlay::Bots(_)) => return self.handle_bots_view_key(key, view),
             Some(Overlay::Heartbeats(_)) => {
                 return self.handle_heartbeats_picker_key(key, view).await;
             }
