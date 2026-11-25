@@ -89,6 +89,10 @@ impl AgentView {
                 dock.extend(mcp_view.render(&self.theme, width, kb));
                 Some(dock)
             }
+            Some(Overlay::Secrets(secrets_view)) => {
+                dock.extend(secrets_view.render(&self.theme, width, kb));
+                Some(dock)
+            }
             // The `/bots` page: the full-height layout under the top bar.
             Some(Overlay::Bots(bots_view)) => {
                 let rows = height.saturating_sub(1);

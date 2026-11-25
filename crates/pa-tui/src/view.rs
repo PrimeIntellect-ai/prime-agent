@@ -61,6 +61,8 @@ pub(crate) enum Overlay {
     ChoicePicker(crate::choice_picker::ChoicePicker),
     /// The `/mcp` connections view.
     Mcp(crate::mcp_view::McpView),
+    /// The `/secrets` view.
+    Secrets(crate::secrets_view::SecretsView),
     /// The machines page: every library machine, with the runs nested under it — the activity
     /// dock's factory group's destination.
     Library(crate::factory_view::LibraryView),
@@ -288,6 +290,7 @@ impl AgentView {
                 | Overlay::Library(_)
                 | Overlay::Factory { .. }
                 | Overlay::Bots(_)
+                | Overlay::Secrets(_)
                 | Overlay::Heartbeats(_)
                 | Overlay::Bash(_)
                 | Overlay::Goal(_)
