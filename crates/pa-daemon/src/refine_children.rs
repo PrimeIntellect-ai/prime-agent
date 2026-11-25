@@ -115,6 +115,7 @@ impl AgentSessionEngine {
         // release below.
         let handle = children
             .spawn(RlmSpawnRequest {
+                github: None,
                 target: pa_core::session_engine::rlm_host::RlmSpawnTarget::default(),
                 prompt,
                 name: None,
