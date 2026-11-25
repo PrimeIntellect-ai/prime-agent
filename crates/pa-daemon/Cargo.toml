@@ -32,6 +32,10 @@ uuid = { version = "1", features = ["v4", "v7"] }
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
+# The relay pause registration call; TLS rides pa-ai's shared builder.
+reqwest = { version = "0.13", default-features = false, features = [
+    "rustls-no-provider",
+] }
 
 [dev-dependencies]
 filetime = "0.2"
