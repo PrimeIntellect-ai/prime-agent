@@ -1055,19 +1055,28 @@ pub fn default_refiner_call(
                 })],
                 tools: None,
             };
-            let mut stream_options =
-                pa_ai::types::SimpleStreamOptions::from_base(pa_ai::types::StreamOptions {
-                    api_key,
-                    headers: headers.map(|headers| headers.into_iter().collect()),
-                    session_id: Some(session_id),
-                    // One-off prompts ride SSE: they keep the conversation id (cache key,
-                    // opencode routing) but never take or replace the session's Codex
-                    // WebSocket and its continuation.
-                    transport: Some(pa_ai::types::Transport::Sse),
-                    ..Default::default()
-                });
-            stream_options.reasoning = pa_types::ai::minimum_reasoning(&model);
-            Ok(pa_ai::complete_simple(&model, &context, Some(stream_options)).await?)
+            // The 429 path: a rate-limited refinement call retries on the
+            // same provider (bounded exponential backoff, Retry-After
+            // honored) before the refinement fails.
+            super::provider_retry::complete_with_rate_limit_retry(
+                &super::provider_retry::ONE_SHOT_PROVIDER_RETRY_POLICY,
+                |delay| async move {
+                    tokio::time::sleep(delay).await;
+                    true
+                },
+                || {
+                    let stream_options =
+                        pa_ai::types::SimpleStreamOptions::from_base(pa_ai::types::StreamOptions {
+                            api_key: api_key.clone(),
+                            ..Default::default()
+                        });
+                    let (model, context) = (&model, &context);
+                    async move {
+                        Ok(pa_ai::complete_simple(model, context, Some(stream_options)).await?)
+                    }
+                },
+            )
+            .await
         })
     })
 }
