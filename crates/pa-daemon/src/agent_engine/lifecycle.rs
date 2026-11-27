@@ -953,10 +953,29 @@ impl AgentSessionEngine {
                 engine.resolve_request_auth(model)
             })
         };
-        let stream_fn = switchable_stream_fn_with_live_auth(
+        // The `transport` setting reaches every request that did not pin one:
+        // side questions and compaction choose SSE explicitly and keep it, and
+        // `Auto` leaves the choice to the provider. Until this wrap existed the
+        // setting persisted and round-tripped but nothing carried it, so the
+        // documented SSE/WebSocket switches changed nothing.
+        let transport_setting = {
+            let settings =
+                pa_core::settings::SettingsManager::create(self.cwd(), &self.config.agent_dir);
+            settings.get_transport().provider_transport()
+        };
+        let inner_stream_fn = switchable_stream_fn_with_live_auth(
             std::sync::Arc::clone(&self.provider_target),
             live_auth,
         );
+        let stream_fn: pa_agent::stream::StreamFn =
+            std::sync::Arc::new(move |model, context, mut options| {
+                if options.transport.is_none()
+                    && transport_setting != pa_agent::types::Transport::Auto
+                {
+                    options.transport = Some(transport_setting);
+                }
+                inner_stream_fn(model, context, options)
+            });
         {
             // The build's slot install serializes with the other slot
             // writers' fence (`set_model`, the failover switch and

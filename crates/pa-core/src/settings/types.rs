@@ -81,6 +81,21 @@ pub enum TransportSetting {
     WebSocketCached,
 }
 
+impl TransportSetting {
+    /// The provider transport this setting asks for: the settings value is
+    /// inert until a session's agent carries it on every request, so the
+    /// mapping lives here rather than at each call site.
+    #[must_use]
+    pub fn provider_transport(self) -> pa_agent::types::Transport {
+        match self {
+            Self::Auto => pa_agent::types::Transport::Auto,
+            Self::Sse => pa_agent::types::Transport::Sse,
+            Self::WebSocket => pa_agent::types::Transport::Websocket,
+            Self::WebSocketCached => pa_agent::types::Transport::WebsocketCached,
+        }
+    }
+}
+
 fn deserialize_threshold_percent<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<f64>, D::Error> {
