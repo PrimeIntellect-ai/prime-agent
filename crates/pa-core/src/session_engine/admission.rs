@@ -191,6 +191,22 @@ impl AgentSession {
         images: Vec<pa_agent::types::ImageContent>,
         options: PromptOptions,
     ) -> anyhow::Result<PromptOutcome> {
+        // `images.blockImages` is a privacy gate, not a routing preference: with
+        // it set no image may reach ANY provider, including a session model that
+        // accepts images natively (where the routing short-circuit never runs).
+        // The read rides `spawn_blocking` (the refine arm's pattern) so the
+        // settings I/O never blocks the async worker, and a session without a
+        // wired agent dir keeps the "images allowed" default the gate documents.
+        if !images.is_empty() {
+            if let Some(agent_dir) = self.agent_dir.clone() {
+                let blocked = tokio::task::spawn_blocking(move || {
+                    crate::refinement::images_blocked(&agent_dir)
+                })
+                .await
+                .unwrap_or(false);
+                anyhow::ensure!(!blocked, "{}", crate::refinement::IMAGES_BLOCKED_MESSAGE);
+            }
+        }
         let expand = options.expand_prompt_templates.unwrap_or(true);
         // TS `_finishSubmissionNormalization` order: skill commands expand first, prompt templates
         // second; both are gated by the same policy flag.

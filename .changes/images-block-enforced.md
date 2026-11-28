@@ -1,0 +1,1 @@
+- `images.blockImages` now blocks image prompts at admission, not just image-model routing: with it set, no image reaches any provider, including a session model that accepts images natively.
