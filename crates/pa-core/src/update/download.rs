@@ -58,6 +58,13 @@ async fn download_once(
     user_agent: &str,
 ) -> Result<()> {
     use futures::StreamExt;
+    // Belt and braces behind the manifest guard: an archive URL is never
+    // fetched over plaintext, whatever document named it.
+    anyhow::ensure!(
+        super::is_secure_update_url(url),
+        "{}",
+        super::INSECURE_UPDATE_URL_MESSAGE
+    );
     let response = pa_ai::utils::tls::http_client_builder()
         .build()
         .expect("download client")

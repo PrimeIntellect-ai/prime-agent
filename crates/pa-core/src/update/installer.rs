@@ -510,6 +510,13 @@ pub fn installed_channel(prefix: &Path) -> Option<&'static str> {
 /// Returns an error when the request fails, answers a non-success status,
 /// or the body cannot be read or written.
 async fn fetch_script(url: &str) -> Result<(PathBuf, std::fs::File)> {
+    // The script runs with this user's credentials: a plaintext fetch would
+    // hand the run to anyone on the path.
+    anyhow::ensure!(
+        super::is_secure_update_url(url),
+        "{}",
+        super::INSECURE_UPDATE_URL_MESSAGE
+    );
     let response = pa_ai::utils::tls::http_client_builder()
         .build()
         .expect("installer client")

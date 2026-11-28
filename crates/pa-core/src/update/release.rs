@@ -80,6 +80,11 @@ pub async fn latest_release(
     let manifest_path =
         super::version::resolve_update_channel(current_version, channel).manifest_path();
     let url = format!("{}/{manifest_path}", base_url.trim_end_matches('/'));
+    // The manifest carries the archive digests: fetching it over plaintext
+    // would let the same party serve the archive and vouch for it.
+    if !super::is_secure_update_url(&url) {
+        return Ok(None);
+    }
     let response = pa_ai::utils::tls::http_client_builder()
         .build()
         .expect("release client")

@@ -1,0 +1,1 @@
+- The updater refuses an insecure URL: the release manifest, the installer script and the archive must be https, or plain http only to a loopback host.
