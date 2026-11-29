@@ -118,7 +118,10 @@ pub fn working_icon(frame: usize) -> &'static str {
 /// `show_images` (the `terminal.showImages` setting) renders metadata rows or `[Image: ...]`
 /// placeholders.
 #[must_use]
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the card render inputs plus its own edit-diff toggle"
+)]
 pub fn render_tool_card(
     card: &ToolCallCard,
     frame: usize,
@@ -381,7 +384,10 @@ fn eligible_images(
 }
 
 /// Exact row geometry for every tool shell without painting output rows.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the card render inputs plus its own edit-diff toggle"
+)]
 pub(crate) fn count_tool_card(
     card: &ToolCallCard,
     frame: usize,

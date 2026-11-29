@@ -116,7 +116,10 @@ fn cell_code(card: &ToolCallCard) -> &str {
 /// conversation level's, or a click on the card's diff summary); the sent
 /// agent messages' bodies follow the conversation `level`.
 #[must_use]
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the card render inputs plus its own edit-diff toggle"
+)]
 pub fn render(
     card: &ToolCallCard,
     frame: usize,
@@ -142,7 +145,10 @@ pub fn render(
     lines.into_lines()
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the card render inputs plus its own edit-diff toggle"
+)]
 pub(super) fn count(
     card: &ToolCallCard,
     frame: usize,
@@ -170,7 +176,10 @@ pub(super) fn count(
 
 /// The card's rows that hold its edit summaries and diff rows (the click
 /// target that toggles the diff rows); empty when the cell edited nothing.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the card render inputs plus its own edit-diff toggle"
+)]
 pub(crate) fn edit_diff_rows(
     card: &ToolCallCard,
     frame: usize,
