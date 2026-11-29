@@ -42,113 +42,125 @@ impl AgentView {
         let info_viewport_rows = crate::session_ui::picker_viewport_rows(self.terminal_rows());
         let pane_row = dock.len();
         let kb = self.editor.keybindings();
-        let overlay_dock: Option<Vec<Line>> = match self.overlay.as_mut() {
-            None => None,
-            Some(Overlay::Onboarding(screen)) => {
-                // Its rows select, so the frame-selection regions span the whole frame.
-                let mut frame = screen.render(&self.theme, width, height, kb);
-                self.frame_rows = frame.len();
-                self.apply_frame_selection(&mut frame, 0, width);
-                return frame;
-            }
-            // The machines and run pages claim the main area under the top bar (the agents-view
-            // precedent: full-height layout, no empty transcript band above the page).
-            Some(Overlay::Library(page)) => {
-                page.set_viewport_rows(height.saturating_sub(1));
-                let rows = page.render(&self.theme, width, kb);
-                return self.full_height_page(rows, width, height);
-            }
-            Some(Overlay::Factory { run, .. }) => {
-                run.set_viewport_rows(height.saturating_sub(1));
-                let rows = run.render(&self.theme, width, kb);
-                return self.full_height_page(rows, width, height);
-            }
-            Some(Overlay::ModelPicker(picker)) => {
-                dock.extend(picker.render(&self.theme, width, kb));
-                // The pane's item rows are clickable: the recorded span
-                // covers the filtered window the render drew.
-                self.click.record_picker(PickerClickSurface {
-                    dock_row: pane_row,
-                    chrome_rows: MODEL_PICKER_CHROME_ROWS,
-                    items: picker.filtered_window(),
-                    kind: PickerKind::Model,
-                });
-                Some(dock)
-            }
-            Some(Overlay::ChoicePicker(picker)) => {
-                dock.extend(picker.render(&self.theme, width, kb));
-                self.click.record_picker(PickerClickSurface {
-                    dock_row: pane_row,
-                    chrome_rows: CHOICE_PICKER_CHROME_ROWS,
-                    items: picker.visible_window(),
-                    kind: PickerKind::Choice,
-                });
-                Some(dock)
-            }
-            Some(Overlay::Mcp(mcp_view)) => {
-                dock.extend(mcp_view.render(&self.theme, width, kb));
-                Some(dock)
-            }
-            Some(Overlay::Heartbeats(picker)) => {
-                dock.extend(picker.render(&self.theme, width, kb));
-                Some(dock)
-            }
-            Some(Overlay::Goal(panel)) => {
-                dock.extend(crate::goal_surface::render_goal_panel(
-                    panel,
-                    &self.theme,
-                    width,
-                    kb,
-                ));
-                Some(dock)
-            }
-            Some(Overlay::Bash(view)) => {
-                dock.extend(view.render(&self.theme, width, kb));
-                Some(dock)
-            }
-            Some(Overlay::Info(panel)) => {
-                dock.extend(panel.render(
-                    &self.theme,
-                    width,
-                    kb,
-                    &self.code_block_indent,
-                    info_viewport_rows,
-                ));
-                Some(dock)
-            }
-            Some(Overlay::Tree(selector)) => {
-                dock.extend(selector.render(&self.theme, width, kb));
-                Some(dock)
-            }
-            Some(Overlay::Fork(selector)) => {
-                dock.extend(selector.render(&self.theme, width, kb));
-                Some(dock)
-            }
-            Some(Overlay::ShareLoader(loader)) => {
-                let loader = loader.clone();
-                dock.extend(self.render_share_loader(&loader, width));
-                Some(dock)
-            }
-            Some(Overlay::Confirm { panel, .. }) => {
-                dock.extend(panel.render(&self.theme, width, kb));
-                Some(dock)
-            }
-            Some(Overlay::ProviderAuth(selector)) => {
-                dock.extend(selector.render(&self.theme, width, kb));
-                Some(dock)
-            }
-            Some(Overlay::AuthPanel(panel)) => {
-                dock.extend(panel.render(&self.theme, width, kb));
-                Some(dock)
-            }
-            Some(Overlay::Reload(message)) => {
-                let message = message.clone();
-                dock.extend(self.render_reload_box(&message, width));
-                Some(dock)
-            }
-            Some(Overlay::Settings(menu)) => {
-                dock.extend(menu.render(&self.theme, width, kb));
-                Some(dock)
+        let overlay_dock: Option<Vec<Line>> = if let Some(search) = self.transcript_search.as_ref()
+        {
+            let search_lines = search.render(&self.theme, width, kb);
+            let cursor_col = search.cursor_col();
+            // The cursor sits on the search input row (second line of the dock,
+            // below the top border).
+            self.dock_cursor = Some((dock.len() + 1, cursor_col));
+            dock.extend(search_lines);
+            Some(dock)
+        } else {
+            self.dock_cursor = None;
+            match self.overlay.as_mut() {
+                None => None,
+                Some(Overlay::Onboarding(screen)) => {
+                    // Its rows select, so the frame-selection regions span the whole frame.
+                    let mut frame = screen.render(&self.theme, width, height, kb);
+                    self.frame_rows = frame.len();
+                    self.apply_frame_selection(&mut frame, 0, width);
+                    return frame;
+                }
+                // The machines and run pages claim the main area under the top bar (the agents-view
+                // precedent: full-height layout, no empty transcript band above the page).
+                Some(Overlay::Library(page)) => {
+                    page.set_viewport_rows(height.saturating_sub(1));
+                    let rows = page.render(&self.theme, width, kb);
+                    return self.full_height_page(rows, width, height);
+                }
+                Some(Overlay::Factory { run, .. }) => {
+                    run.set_viewport_rows(height.saturating_sub(1));
+                    let rows = run.render(&self.theme, width, kb);
+                    return self.full_height_page(rows, width, height);
+                }
+                Some(Overlay::ModelPicker(picker)) => {
+                    dock.extend(picker.render(&self.theme, width, kb));
+                    // The pane's item rows are clickable: the recorded span
+                    // covers the filtered window the render drew.
+                    self.click.record_picker(PickerClickSurface {
+                        dock_row: pane_row,
+                        chrome_rows: MODEL_PICKER_CHROME_ROWS,
+                        items: picker.filtered_window(),
+                        kind: PickerKind::Model,
+                    });
+                    Some(dock)
+                }
+                Some(Overlay::ChoicePicker(picker)) => {
+                    dock.extend(picker.render(&self.theme, width, kb));
+                    self.click.record_picker(PickerClickSurface {
+                        dock_row: pane_row,
+                        chrome_rows: CHOICE_PICKER_CHROME_ROWS,
+                        items: picker.visible_window(),
+                        kind: PickerKind::Choice,
+                    });
+                    Some(dock)
+                }
+                Some(Overlay::Mcp(mcp_view)) => {
+                    dock.extend(mcp_view.render(&self.theme, width, kb));
+                    Some(dock)
+                }
+                Some(Overlay::Heartbeats(picker)) => {
+                    dock.extend(picker.render(&self.theme, width, kb));
+                    Some(dock)
+                }
+                Some(Overlay::Goal(panel)) => {
+                    dock.extend(crate::goal_surface::render_goal_panel(
+                        panel,
+                        &self.theme,
+                        width,
+                        kb,
+                    ));
+                    Some(dock)
+                }
+                Some(Overlay::Bash(view)) => {
+                    dock.extend(view.render(&self.theme, width, kb));
+                    Some(dock)
+                }
+                Some(Overlay::Info(panel)) => {
+                    dock.extend(panel.render(
+                        &self.theme,
+                        width,
+                        kb,
+                        &self.code_block_indent,
+                        info_viewport_rows,
+                    ));
+                    Some(dock)
+                }
+                Some(Overlay::Tree(selector)) => {
+                    dock.extend(selector.render(&self.theme, width, kb));
+                    Some(dock)
+                }
+                Some(Overlay::Fork(selector)) => {
+                    dock.extend(selector.render(&self.theme, width, kb));
+                    Some(dock)
+                }
+                Some(Overlay::ShareLoader(loader)) => {
+                    let loader = loader.clone();
+                    dock.extend(self.render_share_loader(&loader, width));
+                    Some(dock)
+                }
+                Some(Overlay::Confirm { panel, .. }) => {
+                    dock.extend(panel.render(&self.theme, width, kb));
+                    Some(dock)
+                }
+                Some(Overlay::ProviderAuth(selector)) => {
+                    dock.extend(selector.render(&self.theme, width, kb));
+                    Some(dock)
+                }
+                Some(Overlay::AuthPanel(panel)) => {
+                    dock.extend(panel.render(&self.theme, width, kb));
+                    Some(dock)
+                }
+                Some(Overlay::Reload(message)) => {
+                    let message = message.clone();
+                    dock.extend(self.render_reload_box(&message, width));
+                    Some(dock)
+                }
+                Some(Overlay::Settings(menu)) => {
+                    dock.extend(menu.render(&self.theme, width, kb));
+                    Some(dock)
+                }
             }
         };
         // The top bar always renders: the surface is fullscreen-only
@@ -192,7 +204,8 @@ impl AgentView {
         self.window_rows = window_height;
         // The selection restyle diff: only the rows the selection change
         // touched re-style.
-        let window_rows = self.selection_styled_window(window_rows, start);
+        let mut window_rows = self.selection_styled_window(window_rows, start);
+        self.apply_search_highlights(&mut window_rows, start);
         let mut frame: Vec<Line> = Vec::with_capacity(height);
         frame.push(pad_row(top, width));
         for line in window_rows {
