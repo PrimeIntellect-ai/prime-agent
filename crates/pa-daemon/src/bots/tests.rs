@@ -598,7 +598,14 @@ impl BotPlatform for FakePlatform {
                 let _ = ended_send.send(end);
                 return Ok(ExecStreamHalves { read, write, ended });
             }
-            let hello = serde_json::json!({ "type": "daemon_hello", "appVersion": version });
+            let hello = serde_json::json!({
+                "type": "daemon_hello",
+                "appVersion": version,
+                "protocol": {
+                    "name": pa_types::daemon::DAEMON_PROTOCOL_NAME,
+                    "version": pa_types::daemon::DAEMON_PROTOCOL_VERSION,
+                },
+            });
             guest_stdout
                 .write_all(format!("{hello}\n").as_bytes())
                 .await
@@ -1189,7 +1196,10 @@ async fn a_github_bot_gets_rules_and_a_placeholder_only() {
     let spawned = manager.spawn(&github).await.unwrap();
     assert!(spawned.github);
     manager.spawn(&spec("bot-plain")).await.unwrap();
-    // The sandbox is lost: the new one gets the same rules.
+    // The sandbox is lost with its checkpoint behind it: the restored one
+    // gets the same rules. (A loss with no checkpoint at all now refuses
+    // the wake instead of opening a blank bot.)
+    manager.pause("bot-gh").await.unwrap();
     platform
         .delete(spawned.sandbox_id.as_deref().unwrap())
         .await
@@ -1442,7 +1452,14 @@ async fn errored_sandboxes_are_deleted() {
     let first = spawned.sandbox_id.unwrap();
     set_error(&first);
 
-    manager.ensure_running("bot-a").await.unwrap();
+    // The errored sandbox is deleted, and a bot that already had a
+    // session refuses the wake: a fresh cold boot would hand the owner a
+    // blank bot with no transcript.
+    let refused = manager.ensure_running("bot-a").await.unwrap_err();
+    assert!(
+        refused.to_string().contains("lost its sandbox"),
+        "{refused}"
+    );
     assert_eq!(status(&first), BotStatus::Stopped);
 
     // An errored sandbox the record does not track goes with the bot too.
@@ -1450,6 +1467,51 @@ async fn errored_sandboxes_are_deleted() {
     set_error(&untracked);
     manager.delete("bot-a").await.unwrap();
     assert_eq!(status(&untracked), BotStatus::Stopped);
+}
+
+/// A bot that already had a session never cold-boots a fresh image when
+/// its sandbox is gone and no checkpoint restores: that boot would open a
+/// new, empty session and hand the owner a blank bot that lost its
+/// transcript and its work. The wake refuses loudly instead, and nothing
+/// is provisioned behind the refusal. RED-FIRST: origin/main booted the
+/// fresh image silently here.
+#[tokio::test(start_paused = true)]
+async fn a_lost_sandbox_with_no_restore_refuses_instead_of_blank_booting() {
+    let (_dir, platform, manager) = setup();
+    let spawned = manager.spawn(&spec("bot-a")).await.unwrap();
+    assert!(
+        spawned.guest_session_file.is_some(),
+        "the bot opened its session"
+    );
+
+    // The sandbox is gone, and the one checkpoint it left fails to
+    // restore.
+    manager.pause("bot-a").await.unwrap();
+    let checkpoint = manager.get("bot-a").unwrap().checkpoint_id;
+    platform.state().fail_create_from = checkpoint;
+    let sandbox_id = manager.get("bot-a").unwrap().sandbox_id.unwrap();
+    platform
+        .state()
+        .sandboxes
+        .get_mut(&sandbox_id)
+        .unwrap()
+        .status = BotStatus::Stopped;
+
+    let refused = manager.ensure_running("bot-a").await.unwrap_err();
+    assert!(
+        refused.to_string().contains("lost its sandbox"),
+        "{refused}"
+    );
+    assert!(
+        refused.to_string().contains("delete and respawn"),
+        "{refused}"
+    );
+    // No fresh sandbox was provisioned behind the refusal.
+    assert_eq!(
+        platform.state().creates.len(),
+        1,
+        "only the original spawn created a sandbox"
+    );
 }
 
 /// A spawn size reaches the create, an omitted size keeps the default,

@@ -90,6 +90,14 @@ async fn admit_owner_bot_spawn(agent_dir: &Path) -> Result<()> {
 /// worker's wait, so work the worker gave up on never keeps running.
 pub const BOT_DEADLINE: std::time::Duration = std::time::Duration::from_mins(13);
 
+/// How long a spawn waits for its task row to show in the bot session's
+/// transcript, and how often it re-reads.
+const TASK_CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+const TASK_CONFIRM_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+/// How many transcript rows the spawn confirmation reads: the task row
+/// is the session's first user row, so a tail page always holds it.
+const TASK_CONFIRM_ROWS: u64 = 100;
+
 /// Owner and name pairs with a spawn in flight: two concurrent spawns
 /// of one name for one owner never both provision.
 static SPAWNING: std::sync::Mutex<std::collections::BTreeSet<(String, String)>> =
@@ -302,6 +310,103 @@ pub async fn refresh_bots(manager: &BotManager) -> Vec<Value> {
     .await
 }
 
+/// Hand a freshly spawned bot its task: open the link, set the
+/// owner's depth limit, deliver the initial prompt, and confirm the
+/// prompt reached the guest session's transcript. The send's receipt
+/// only proves the guest daemon admitted the command; the
+/// confirmation proves the session kept the task. A spawn whose task
+/// row never lands fails, so no bot starts as a silent empty session.
+///
+/// # Errors
+///
+/// Returns an error when the link, the depth limit, the send, or the
+/// confirmation fails; the caller deletes the bot.
+pub(crate) async fn hand_off_task(
+    manager: &BotManager,
+    agent_dir: &Path,
+    record: &BotRecord,
+    prompt: &str,
+    rlm_max_depth: u64,
+) -> Result<()> {
+    let mut client = super::guest::GuestClient::connect(manager, record)
+        .await
+        .context("the bot did not get its task")?;
+    // The owner's depth limit holds inside the bot's own daemon.
+    client
+        .command(&DaemonCommand::SetRlmMaxDepth {
+            id: None,
+            active_session_id: record.guest_session_id.clone(),
+            max_depth: rlm_max_depth,
+            global: None,
+            rest: serde_json::Map::default(),
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("the bot did not take its depth limit: {error}"))?;
+    super::send::send_task(
+        &super::ledger::BotLedger::new(agent_dir, &record.bot_id),
+        &mut client,
+        &record.guest_session_id,
+        &format!("spawn-{}", record.bot_id),
+        prompt,
+    )
+    .await
+    .map_err(|error| anyhow::anyhow!("the bot did not get its task: {error}"))?;
+    confirm_task_row(manager, &mut client, record).await
+}
+
+/// Confirm the spawn's task row reached the bot session's transcript.
+/// The session id is re-read every poll, so a session swapped under
+/// the spawn (a wake that replaced the sandbox and opened a new
+/// session) cannot hide a lost task: the row must sit in the session
+/// the record names now.
+///
+/// # Errors
+///
+/// Returns an error when the row does not appear within
+/// [`TASK_CONFIRM_TIMEOUT`].
+async fn confirm_task_row(
+    manager: &BotManager,
+    client: &mut super::guest::GuestClient,
+    record: &BotRecord,
+) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + TASK_CONFIRM_TIMEOUT;
+    loop {
+        let session = manager.get(&record.bot_id).map_or_else(
+            || record.guest_session_id.clone(),
+            |current| current.guest_session_id,
+        );
+        let read = client
+            .command(&DaemonCommand::GetSessionMessages {
+                id: None,
+                active_session_id: session,
+                start: -i64::try_from(TASK_CONFIRM_ROWS)?,
+                limit: TASK_CONFIRM_ROWS,
+                roles: vec!["user".to_string()],
+                session_file: None,
+                rest: serde_json::Map::default(),
+            })
+            .await;
+        if let Ok(page) = read {
+            let landed = page["messages"].as_array().is_some_and(|rows| {
+                rows.iter().any(|row| {
+                    crate::types::message_text(&row["message"])
+                        .starts_with(super::send::TASK_PROMPT_PREFIX)
+                })
+            });
+            if landed {
+                return Ok(());
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!(
+                "the bot session never showed its task row within {TASK_CONFIRM_TIMEOUT:?}; \
+                 the spawn is refused"
+            );
+        }
+        tokio::time::sleep(TASK_CONFIRM_POLL).await;
+    }
+}
+
 impl Supervisor {
     /// `spawn_bot`: gate, provision, then hand the bot its first prompt.
     /// A first prompt that does not certainly arrive deletes the bot, so
@@ -429,31 +534,7 @@ impl Supervisor {
         let _owner_slot = reserve_owner_slot(&count_owner)?;
         let started = tokio::time::timeout(BOT_DEADLINE, async {
             let record = manager.spawn(spec).await?;
-            let mut client = super::guest::GuestClient::connect(&manager, &record)
-                .await
-                .context("the bot did not get its task")?;
-            // The owner's depth limit holds inside the bot's own daemon.
-            client
-                .command(&DaemonCommand::SetRlmMaxDepth {
-                    id: None,
-                    active_session_id: record.guest_session_id.clone(),
-                    max_depth: rlm_max_depth,
-                    global: None,
-                    rest: serde_json::Map::default(),
-                })
-                .await
-                .map_err(|error| {
-                    anyhow::anyhow!("the bot did not take its depth limit: {error}")
-                })?;
-            super::send::send_task(
-                &super::ledger::BotLedger::new(agent_dir, &record.bot_id),
-                &mut client,
-                &record.guest_session_id,
-                &format!("spawn-{}", record.bot_id),
-                &spec.prompt,
-            )
-            .await
-            .map_err(|error| anyhow::anyhow!("the bot did not get its task: {error}"))?;
+            hand_off_task(&manager, agent_dir, &record, &spec.prompt, rlm_max_depth).await?;
             anyhow::Ok(record)
         })
         .await
@@ -1125,5 +1206,147 @@ mod tests {
             BotStatus::Paused
         );
         assert!(!platform.state().sandboxes.contains_key(&b));
+    }
+
+    /// Serve the guest daemon on every link the platform opens: answer
+    /// the depth limit and the task prompt with receipts, and answer
+    /// `get_session_messages` with the rows recorded for that session.
+    /// A session with no entry answers an empty transcript: the receipt
+    /// came back while the row never landed, the exact silent drop the
+    /// spawn confirmation exists to catch.
+    fn serve_guest(
+        platform: Arc<super::super::tests::FakePlatform>,
+        transcripts: std::collections::HashMap<String, Value>,
+    ) {
+        tokio::spawn(async move {
+            loop {
+                let pair = platform.state().links.pop();
+                let Some((mut stdout, mut stdin)) = pair else {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    continue;
+                };
+                let transcripts = transcripts.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+                    let mut lines = BufReader::new(&mut stdin).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let envelope: Value = serde_json::from_str(&line).unwrap();
+                        let kind = envelope["command"]["type"].as_str().unwrap_or_default();
+                        let data = match kind {
+                            "set_rlm_max_depth" | "prompt" => json!({}),
+                            "get_session_messages" => {
+                                let session = envelope["command"]["activeSessionId"]
+                                    .as_str()
+                                    .unwrap_or_default();
+                                let rows = transcripts
+                                    .get(session)
+                                    .cloned()
+                                    .unwrap_or_else(|| json!([]));
+                                json!({ "messages": rows })
+                            }
+                            other => {
+                                panic!("unexpected guest command: {other}");
+                            }
+                        };
+                        let response = json!({
+                            "type": "response",
+                            "id": envelope["id"],
+                            "command": kind,
+                            "success": true,
+                            "data": data,
+                        });
+                        if stdout
+                            .write_all(format!("{response}\n").as_bytes())
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    fn task_row() -> Value {
+        json!({
+            "id": "r1",
+            "message": {
+                "role": "user",
+                "content": "[task from parent]\n\nship the lane",
+                "timestamp": 1_u64,
+            },
+        })
+    }
+
+    /// A spawn whose task row never reaches the guest session's
+    /// transcript fails the hand-off, even though the guest answered the
+    /// prompt with a receipt: the receipt alone is not delivery. The
+    /// ledger keeps its `sent` mark, so the task is never resent.
+    #[tokio::test(start_paused = true)]
+    async fn a_spawn_whose_task_row_never_lands_fails_loudly() {
+        let (dir, platform, manager) = setup();
+        let record = manager.spawn(&spec("bot-task-lost")).await.unwrap();
+        serve_guest(platform, std::collections::HashMap::new());
+
+        let error = super::hand_off_task(&manager, dir.path(), &record, "ship the lane", 3)
+            .await
+            .expect_err("the empty transcript refuses the hand-off");
+        assert!(
+            error.to_string().contains("never showed its task row"),
+            "{error:#}"
+        );
+        // The send itself was receipted, so the ledger stays `sent` and
+        // the task is never sent again.
+        assert_eq!(
+            super::super::ledger::BotLedger::new(dir.path(), &record.bot_id)
+                .message_state(&format!("spawn-{}", record.bot_id))
+                .unwrap(),
+            Some(super::super::ledger::MessageState::Sent)
+        );
+    }
+
+    /// The hand-off passes once the task row sits in the session the
+    /// record names.
+    #[tokio::test(start_paused = true)]
+    async fn a_spawn_confirms_its_task_row_in_the_guest_transcript() {
+        let (dir, platform, manager) = setup();
+        let record = manager.spawn(&spec("bot-task-ok")).await.unwrap();
+        let session = record.guest_session_id.clone();
+        let transcripts = std::collections::HashMap::from([(session, json!([task_row()]))]);
+        serve_guest(platform, transcripts);
+
+        super::hand_off_task(&manager, dir.path(), &record, "ship the lane", 3)
+            .await
+            .expect("the task row confirmed the hand-off");
+    }
+
+    /// A session swapped under the spawn (a wake that replaced the
+    /// sandbox and opened a new session) cannot hide a lost task: the
+    /// confirmation reads the session the record names now, not the one
+    /// the prompt was sent to.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_swapped_under_the_spawn_still_refuses() {
+        let (dir, platform, manager) = setup();
+        let record = manager.spawn(&spec("bot-task-swapped")).await.unwrap();
+        // The prompt lands in the session the spawn record names, but a
+        // concurrent re-bootstrap already moved the record to a fresh,
+        // empty session.
+        let landed = record.guest_session_id.clone();
+        manager
+            .update(&record.bot_id, |current| {
+                current.guest_session_id = "guest-swapped".to_string();
+            })
+            .unwrap();
+        let transcripts = std::collections::HashMap::from([(landed, json!([task_row()]))]);
+        serve_guest(platform, transcripts);
+
+        let error = super::hand_off_task(&manager, dir.path(), &record, "ship the lane", 3)
+            .await
+            .expect_err("the swapped session refuses the hand-off");
+        assert!(
+            error.to_string().contains("never showed its task row"),
+            "{error:#}"
+        );
     }
 }
