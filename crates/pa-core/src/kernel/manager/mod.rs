@@ -195,6 +195,7 @@ impl InternalExecuteResult {
                 error: None,
                 duration_ms: started.elapsed().as_millis() as u64,
                 detached: None,
+                opened_paths: Vec::new(),
             },
             done_fields: None,
         }
@@ -226,6 +227,7 @@ impl InternalExecuteResult {
                 error: None,
                 duration_ms: started.elapsed().as_millis() as u64,
                 detached: Some(crate::kernel::shared::DetachedCell { reason, cell_id }),
+                opened_paths: Vec::new(),
             },
             done_fields: None,
         }
@@ -263,6 +265,7 @@ impl InternalExecuteResult {
                 // its own tool result, and a detached call's continuation
                 // stamps the marker (the original reason and cell id) itself.
                 detached: None,
+                opened_paths: Vec::new(),
             },
             done_fields: None,
         }
