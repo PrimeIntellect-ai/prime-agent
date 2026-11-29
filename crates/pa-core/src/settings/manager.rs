@@ -429,17 +429,41 @@ impl SettingsManager {
     }
 
     /// `agentTraces.enabled`: unset means OFF — trace sharing is opt-in, exactly the TS default.
+    ///
+    /// The gate is ASYMMETRIC on purpose. Enabling needs the GLOBAL scope: a
+    /// checked-out project's `.prime/agent/settings.json` is data, not consent,
+    /// so it can never turn trace sharing on for the machine that cloned it.
+    /// A project may still VETO - an explicit `false` at project scope disables
+    /// uploads there - because withdrawing consent must work from anywhere, and
+    /// a privacy switch that only the machine owner can turn off is not a
+    /// switch.
     #[must_use]
     pub fn get_agent_traces_enabled(&self) -> bool {
-        self.merged
+        let enabled_globally = self
+            .global
             .agent_traces
             .as_ref()
             .and_then(|traces| traces.enabled)
-            .unwrap_or(false)
+            .unwrap_or(false);
+        if !enabled_globally {
+            return false;
+        }
+        let project_choice = self
+            .project
+            .agent_traces
+            .as_ref()
+            .and_then(|traces| traces.enabled);
+        project_choice != Some(false)
     }
 
     /// Whether a trace-sharing choice was ever written: the `agentTraces.enabled` key
-    /// present in the merged settings. Only a fresh home (no choice written) is asked, once.
+    /// present in the merged settings. Only a fresh home (no choice written) is
+    /// asked, once.
+    ///
+    /// This stays MERGED on purpose while the enabling read above is global-only:
+    /// the question is "has this home been asked", and a project-scope value means
+    /// someone answered somewhere. The gate that decides whether traces leave the
+    /// machine is the global read; this one only decides whether to ask.
     #[must_use]
     pub fn agent_traces_choice_written(&self) -> bool {
         self.merged
@@ -1207,6 +1231,52 @@ mod tests {
             manager.get_agent_inbox_reminder_interval_ms(),
             crate::settings::types::DEFAULT_AGENT_INBOX_REMINDER_INTERVAL_MS
         );
+    }
+
+    #[test]
+    fn agent_traces_reads_the_global_scope_only() {
+        // A checked-out project must not be able to turn trace sharing on: the
+        // project document is data, and consent lives in the global scope.
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("cwd");
+        let agent_dir = dir.path().join("agent");
+        std::fs::create_dir_all(cwd.join(".prime/agent")).unwrap();
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::write(
+            cwd.join(".prime/agent/settings.json"),
+            r#"{ "agentTraces": { "enabled": true } }"#,
+        )
+        .unwrap();
+
+        let mut manager = SettingsManager::create(&cwd, &agent_dir);
+        assert!(
+            !manager.get_agent_traces_enabled(),
+            "a project-scope block never enables trace sharing"
+        );
+        // The machine owner enables: now the project's own `true` agrees.
+        manager.set_agent_traces_enabled(true).expect("set traces");
+        assert!(
+            manager.get_agent_traces_enabled(),
+            "the global opt-in applies when nothing vetoes"
+        );
+        // A project-scope `false` withdraws consent even where the machine allows it.
+        std::fs::write(
+            cwd.join(".prime/agent/settings.json"),
+            r#"{ "agentTraces": { "enabled": false } }"#,
+        )
+        .unwrap();
+        let vetoing = SettingsManager::create(&cwd, &agent_dir);
+        assert!(
+            !vetoing.get_agent_traces_enabled(),
+            "a project may withdraw consent even when the machine allows it"
+        );
+        assert!(
+            manager.agent_traces_choice_written(),
+            "a project-scope value still counts as a written choice: the ask-vs-gate split"
+        );
+
+        assert!(manager.agent_traces_choice_written());
+        assert!(vetoing.agent_traces_choice_written());
     }
 
     /// `factory.enabled` reads the GLOBAL scope only (the agent-dir

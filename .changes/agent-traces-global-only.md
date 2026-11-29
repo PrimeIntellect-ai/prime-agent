@@ -1,0 +1,1 @@
+- Trace sharing reads the global settings scope only: a checked-out project's `.prime/agent/settings.json` can no longer enable it.
