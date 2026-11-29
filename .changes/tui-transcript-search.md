@@ -1,0 +1,1 @@
+- Added a transcript search overlay with viewport matching in the TUI.
