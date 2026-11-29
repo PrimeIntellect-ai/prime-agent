@@ -1718,6 +1718,18 @@ impl BotManager {
                 }
             }
         }
+        // A bot that already had a session never cold-boots from the
+        // image behind this point: a fresh sandbox would open a new,
+        // empty session, and the owner would keep talking to a blank bot
+        // that lost its transcript and its work. The initial spawn (no
+        // session yet) still cold-boots here.
+        if record.guest_session_file.is_some() || !record.guest_session_id.is_empty() {
+            bail!(
+                "bot {} lost its sandbox and no checkpoint could be restored; delete and \
+                 respawn it to start fresh",
+                record.name
+            );
+        }
         self.create(record, None, deadline).await
     }
 
@@ -2038,7 +2050,21 @@ impl BotManager {
             .as_str()
             .context("the bot bootstrap returned no session id")?
             .to_string();
-        record.guest_session_file = ids["sessionFile"].as_str().map(str::to_string);
+        let session_file = ids["sessionFile"].as_str().map(str::to_string);
+        // A recorded session file that the guest no longer has means the
+        // bootstrap opened a new, empty session: the bot's transcript and
+        // work were lost with the sandbox that held them. That replacement
+        // is never silent.
+        if record.guest_session_file.is_some() && record.guest_session_file != session_file {
+            eprintln!(
+                "pa-daemon: bots: {}: the recorded session file {} is gone; the bootstrap \
+                 opened {} instead",
+                record.name,
+                record.guest_session_file.as_deref().unwrap_or_default(),
+                session_file.as_deref().unwrap_or("a new session"),
+            );
+        }
+        record.guest_session_file = session_file;
         Ok(())
     }
 
