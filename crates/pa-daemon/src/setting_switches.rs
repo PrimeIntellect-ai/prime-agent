@@ -327,8 +327,8 @@ impl Worker {
         response_success(None, "set_service_tier", None)
     }
 
-    /// `set_transport { transport }`: persist the transport setting; the live stream resolves
-    /// transport per request from settings, so the persisted default is the whole switch.
+    /// `set_transport { transport }`: persist the transport setting and hand it to the engine,
+    /// whose live stream applies it from the next request.
     pub(crate) fn handle_set_transport(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("set_transport") {
             return response;
@@ -359,6 +359,7 @@ impl Worker {
         if let Err(error) = settings.set_transport(setting) {
             return response_failure(None, "set_transport", &error.to_string(), None);
         }
+        self.engine.configure_transport(setting);
         response_success(None, "set_transport", None)
     }
 

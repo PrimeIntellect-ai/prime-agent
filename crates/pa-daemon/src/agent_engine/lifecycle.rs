@@ -153,6 +153,9 @@ impl AgentSessionEngine {
             initial_selection: std::sync::RwLock::new(selection),
             effective_thinking: std::sync::RwLock::new(None),
             service_tier: std::sync::RwLock::new(None),
+            transport: std::sync::Arc::new(std::sync::RwLock::new(
+                pa_core::settings::TransportSetting::Auto,
+            )),
             session: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
             core_state: std::sync::Mutex::new(super::core_state::CoreSessionState::Unbuilt),
             threshold_yielded: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -953,10 +956,28 @@ impl AgentSessionEngine {
                 engine.resolve_request_auth(model)
             })
         };
-        let stream_fn = switchable_stream_fn_with_live_auth(
+        // The `transport` setting reaches every request that did not pin one:
+        // side questions and compaction choose SSE explicitly and keep it, and
+        // `Auto` leaves the choice to the provider.
+        *self.transport.write().expect("transport lock") =
+            pa_core::settings::SettingsManager::create(self.cwd(), &self.config.agent_dir)
+                .get_transport();
+        let inner_stream_fn = switchable_stream_fn_with_live_auth(
             std::sync::Arc::clone(&self.provider_target),
             live_auth,
         );
+        let transport = std::sync::Arc::clone(&self.transport);
+        let stream_fn: pa_agent::stream::StreamFn =
+            std::sync::Arc::new(move |model, context, mut options| {
+                let setting = transport
+                    .read()
+                    .expect("transport lock")
+                    .provider_transport();
+                if options.transport.is_none() && setting != pa_agent::types::Transport::Auto {
+                    options.transport = Some(setting);
+                }
+                inner_stream_fn(model, context, options)
+            });
         {
             // The build's slot install serializes with the other slot
             // writers' fence (`set_model`, the failover switch and

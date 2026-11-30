@@ -395,6 +395,10 @@ impl SessionEngine for AgentSessionEngine {
         }
     }
 
+    fn configure_transport(&self, transport: pa_core::settings::TransportSetting) {
+        *self.transport.write().expect("transport lock") = transport;
+    }
+
     fn configure_model(&self, selection: EngineModelSelection) {
         // Merge like the TS runtime config: explicit wire flags replace; absent fields keep.
         let replaces_key = selection.api_key.is_some();
