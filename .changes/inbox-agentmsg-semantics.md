@@ -1,1 +1,0 @@
-- Pausing agent messages no longer deletes inbox messages, a message to a closing session is refused instead of being silently stranded, and clearing the queue keeps the inbox notice for mail that has not been announced.

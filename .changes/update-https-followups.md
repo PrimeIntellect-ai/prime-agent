@@ -1,1 +1,0 @@
-- `prime-agent update` via the install script also refuses HTTPS-to-HTTP redirects, an insecure update URL fails with that reason instead of a silent skip, and an http `--source` is refused up front.
