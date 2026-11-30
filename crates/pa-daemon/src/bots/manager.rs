@@ -1136,11 +1136,6 @@ impl BotManager {
             );
         }
         record.bots = true;
-        // The platform labels are fixed at create, so the durable marker
-        // next to the registry carries the flag for a rebuild.
-        let mut spawns = read_spawns_marker(&self.agent_dir);
-        spawns.insert(bot_id.to_string());
-        write_spawns_marker(&self.agent_dir, &spawns)?;
         // The merged policy: the current plan's rules plus the sandbox API
         // rule (the plan is what every /secrets refresh would set).
         let (credentials, logins, _) = self.guest_credentials(&record, record.github).await?;
@@ -1156,15 +1151,12 @@ impl BotManager {
             self.refresh_logins(&record).await;
             self.watch_logins();
         }
-        // The same guest write `refresh_network_rules` performs for a
-        // spawning bot: the settings, the auth record, and the nested
-        // context built from the rules this call just set.
-        self.rewrite_nested_context(&record, &sandbox_id, credentials.network_rules)
-            .await?;
         // A bot granted spawns installs its children from the guest's
-        // local-tarball copy, and children can spawn right after the
-        // grant. A plain bot's wakes never checked the copy, so ensure
-        // it now: a checkpoint restore may have lost it.
+        // local-tarball copy, and children can spawn as soon as the
+        // nested context lands. A plain bot's wakes never checked the
+        // copy, so ensure it first: a checkpoint restore may have lost
+        // it, and a failed restore refuses the grant before the guest
+        // gains the spawn gate.
         let source = ReleaseSource::resolve();
         let local = version::local_version();
         self.ensure_guest_tarball(
@@ -1174,6 +1166,17 @@ impl BotManager {
             Instant::now() + OPERATION_BUDGET,
         )
         .await?;
+        // The same guest write `refresh_network_rules` performs for a
+        // spawning bot: the settings, the auth record, and the nested
+        // context built from the rules this call just set.
+        self.rewrite_nested_context(&record, &sandbox_id, credentials.network_rules)
+            .await?;
+        // The platform labels are fixed at create, so the durable marker
+        // next to the registry carries the flag for a rebuild — written
+        // only now that the grant succeeded.
+        let mut spawns = read_spawns_marker(&self.agent_dir);
+        spawns.insert(bot_id.to_string());
+        write_spawns_marker(&self.agent_dir, &spawns)?;
         self.commit(&record)
     }
 
@@ -2625,7 +2628,7 @@ fn spawns_marker_path(agent_dir: &Path) -> PathBuf {
     agent_dir.join("bots").join("spawns.json")
 }
 
-fn read_spawns_marker(agent_dir: &Path) -> BTreeSet<String> {
+pub(super) fn read_spawns_marker(agent_dir: &Path) -> BTreeSet<String> {
     std::fs::read_to_string(spawns_marker_path(agent_dir))
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())

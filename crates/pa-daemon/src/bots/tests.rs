@@ -81,6 +81,8 @@ pub(crate) struct FakeState {
     pub upload_fails: bool,
     /// The guest's tarball copy is gone: the check script fails.
     pub tarball_missing: bool,
+    /// The tarball copy restore fails.
+    pub tarball_restore_fails: bool,
     /// API-key rule hosts each credentials request returns.
     pub key_hosts: usize,
     /// Platform secrets by name, and how many puts ran.
@@ -463,6 +465,9 @@ impl BotPlatform for FakePlatform {
                 }
             } else if script == version::TARBALL_RESTORE_SCRIPT {
                 state.installs += 1;
+                if state.tarball_restore_fails {
+                    output.exit_code = 1;
+                }
             } else if script == super::harness_sync::HARNESS_PROBE_SCRIPT {
                 // The sha256 probe of the bot's global harness state.
                 let path = env["PA_HARNESS_STATE"].clone();
@@ -2363,6 +2368,20 @@ async fn allow_spawns_restores_the_guest_tarball_copy() {
     manager.allow_spawns("bot-a").await.unwrap();
 
     let state = platform.state();
+    let check_at = state
+        .execs
+        .iter()
+        .position(|(script, _)| script == version::TARBALL_CHECK_SCRIPT)
+        .expect("the grant checked the guest copy");
+    let context_at = state
+        .execs
+        .iter()
+        .position(|(script, _)| script == ALLOW_SPAWNS_SCRIPT)
+        .expect("the grant wrote the nested context");
+    assert!(
+        check_at < context_at,
+        "the copy is ensured before the spawn gate opens"
+    );
     let check = state
         .execs
         .iter()
@@ -2378,6 +2397,49 @@ async fn allow_spawns_restores_the_guest_tarball_copy() {
         .find(|(script, _)| script == version::TARBALL_RESTORE_SCRIPT)
         .expect("the grant restored the missing copy");
     assert_eq!(restore.1["PA_TARBALL_BYTES"], bytes.len().to_string());
+}
+
+/// A failed copy restore refuses the grant: the nested context is never
+/// written, the record keeps no flag, and the marker stays clean.
+#[tokio::test(start_paused = true)]
+async fn a_failed_tarball_restore_refuses_the_grant() {
+    let (dir, platform, manager) = setup();
+    guest_auth(dir.path());
+    platform.state().key_hosts = 1;
+    let tarball = dir.path().join("bot.tar.gz");
+    std::fs::write(&tarball, b"not really a tarball").unwrap();
+    let _env = crate::test_support::KernelEnvOverride::apply(&[(
+        version::TARBALL_OVERRIDE_ENV,
+        Some(tarball.display().to_string()),
+    )]);
+    manager.spawn(&spec("bot-a")).await.unwrap();
+    platform.state().tarball_missing = true;
+    platform.state().tarball_restore_fails = true;
+
+    let refused = manager
+        .allow_spawns("bot-a")
+        .await
+        .expect_err("the restore failure refuses the grant");
+    assert!(
+        refused.to_string().contains("restore the bot tarball"),
+        "{refused:#}"
+    );
+    assert!(
+        !platform
+            .state()
+            .execs
+            .iter()
+            .any(|(script, _)| script == ALLOW_SPAWNS_SCRIPT),
+        "the nested context was never written"
+    );
+    assert!(
+        !manager.get("bot-a").unwrap().bots,
+        "the record keeps no grant"
+    );
+    assert!(
+        !super::manager::read_spawns_marker(dir.path()).contains("bot-a"),
+        "the marker keeps no grant"
+    );
 }
 
 #[tokio::test(start_paused = true)]
