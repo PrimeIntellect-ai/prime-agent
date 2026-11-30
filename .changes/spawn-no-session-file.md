@@ -1,0 +1,1 @@
+- `rlm.spawn` works again from a client-owned session with no session file (the ACP `--no-session` mode the hosted harness launches): the spawn-ledger edge is skipped for a file-less parent instead of failing the whole admission, restoring the TypeScript v0.9.5 guard the Rust port dropped.
