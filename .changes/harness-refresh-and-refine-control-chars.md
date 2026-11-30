@@ -1,1 +1,0 @@
-- Reacquiring `get_harness_state()` now refreshes a cached store when its state file changed, so the host `/refine` write is visible; `/refine` also parses a complete reply that carries a raw newline or other control character inside a JSON string instead of rejecting it.
