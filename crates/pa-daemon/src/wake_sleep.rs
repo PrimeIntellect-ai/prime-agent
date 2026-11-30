@@ -60,6 +60,14 @@ pub(crate) trait PassHost {
     /// admitted (not when it finishes).
     fn start_pass(&self, session: Self::Session)
         -> impl Future<Output = anyhow::Result<()>> + Send;
+
+    /// Whether `session` already runs an RLM child: the quiescence
+    /// barrier's outstanding-subagent signal, which a manual `/refine` plan
+    /// and an earlier pass both raise.
+    fn has_running_child(
+        &self,
+        session: &Self::Session,
+    ) -> impl Future<Output = anyhow::Result<bool>> + Send;
 }
 
 /// What one tick did.
@@ -74,6 +82,10 @@ pub(crate) enum Tick {
     Held(Decision),
     /// A pass is due but no session can host it; the watermark is unchanged.
     NoHost(Decision),
+    /// The host session already runs an RLM child (a manual `/refine` plan
+    /// or an earlier pass); the watermark is unchanged and the next tick
+    /// decides again.
+    Busy(Decision),
     /// The watermark advanced and the pass started.
     Started(Decision),
     /// The watermark advanced but the pass did not start: this cycle is
@@ -86,7 +98,9 @@ pub(crate) enum Tick {
 ///
 /// The watermark is saved before the start: it is the lock against a second
 /// pass (the next ticks decide `NotYet` under the pass floor), and a crash
-/// after it costs one skipped cycle instead of a pass on every tick.
+/// after it costs one skipped cycle instead of a pass on every tick. A host
+/// session that already runs an RLM child holds the tick before the save, so
+/// a manual refinement and a pass never plan at the same time.
 ///
 /// # Errors
 ///
@@ -121,6 +135,9 @@ where
     let Some(session) = host.pick_session().await else {
         return Ok(Tick::NoHost(decision));
     };
+    if host.has_running_child(&session).await? {
+        return Ok(Tick::Busy(decision));
+    }
     Watermark::fresh(now_ms).save(agent_dir)?;
     Ok(match host.start_pass(session).await {
         Ok(()) => Tick::Started(decision),
@@ -202,6 +219,48 @@ impl PassHost for Supervisor {
         newest.map(|(_, resident)| resident)
     }
 
+    async fn has_running_child(&self, resident: &Arc<ResidentWorker>) -> anyhow::Result<bool> {
+        let active_session_id = resident
+            .descriptor
+            .lock()
+            .await
+            .root_active_session_id
+            .clone();
+        let command = DaemonCommand::GetRlmChildren {
+            id: None,
+            active_session_id,
+            rest: pa_types::JsonMap::new(),
+        };
+        let (command_type, payload) = client_command_payload(&command, WAKE_SLEEP_CLIENT_ID)?;
+        let response = self
+            .route_command_typed(
+                resident,
+                command_type,
+                payload,
+                ROUTE_TIMEOUT_MS,
+                RouteAdmission::SupervisorInternal,
+            )
+            .await?;
+        if !response.success {
+            bail!(response
+                .error
+                .unwrap_or_else(|| "get_rlm_children failed".to_owned()));
+        }
+        Ok(response
+            .data
+            .as_ref()
+            .and_then(|data| data.get("children"))
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|children| {
+                children.iter().any(|child| {
+                    matches!(
+                        child.get("status").and_then(serde_json::Value::as_str),
+                        Some("queued" | "running")
+                    )
+                })
+            }))
+    }
+
     async fn start_pass(&self, resident: Arc<ResidentWorker>) -> anyhow::Result<()> {
         let active_session_id = resident
             .descriptor
@@ -250,6 +309,7 @@ mod tests {
     struct RecordingHost {
         agent_dir: PathBuf,
         has_session: bool,
+        busy: bool,
         starts: Mutex<Vec<Watermark>>,
     }
 
@@ -278,6 +338,10 @@ mod tests {
         fn start_pass(&self, (): ()) -> impl Future<Output = anyhow::Result<()>> + Send {
             std::future::ready(self.record_start())
         }
+
+        fn has_running_child(&self, (): &()) -> impl Future<Output = anyhow::Result<bool>> + Send {
+            std::future::ready(Ok(self.busy))
+        }
     }
 
     /// An agent dir with `settings`, a last pass three hours before NOON, and
@@ -303,6 +367,7 @@ mod tests {
         let host = RecordingHost {
             agent_dir: dir.path().to_path_buf(),
             has_session: true,
+            busy: false,
             starts: Mutex::new(Vec::new()),
         };
         (dir, host)
@@ -408,6 +473,23 @@ mod tests {
         assert_eq!(watermark_bytes(&dir), before);
     }
 
+    #[tokio::test]
+    async fn a_running_refinement_holds_the_tick_without_advancing_the_watermark() {
+        let (dir, mut host) = agent_dir_due(&enabled(0));
+        host.busy = true;
+        let before = watermark_bytes(&dir);
+        assert_eq!(
+            tick(&host, dir.path(), &dir.path().join("sessions"), NOON)
+                .await
+                .unwrap(),
+            Tick::Busy(Decision::Run {
+                reason: "6 sessions >= 6".to_owned()
+            })
+        );
+        assert_eq!(host.starts(), Vec::new());
+        assert_eq!(watermark_bytes(&dir), before);
+    }
+
     /// A log of one assistant row per session, every row at `at`.
     fn write_session_logs(sessions: &Path, at: i64) {
         let at = pa_core::session::manager::format_iso(at);
@@ -429,6 +511,7 @@ mod tests {
         let host = RecordingHost {
             agent_dir: dir.path().to_path_buf(),
             has_session: true,
+            busy: false,
             starts: Mutex::new(Vec::new()),
         };
         (dir, host)
