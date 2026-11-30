@@ -23,6 +23,7 @@ pub mod goal_driver;
 pub mod harness_digest;
 pub mod headless;
 pub mod host_requests;
+mod image_gate;
 pub mod image_model_routing;
 pub mod inbox;
 pub mod ipython_state;

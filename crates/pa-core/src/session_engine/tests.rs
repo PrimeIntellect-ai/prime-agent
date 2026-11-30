@@ -934,6 +934,52 @@ async fn a_busy_streaming_image_delivery_never_touches_the_router() {
     let _ = held.await;
 }
 
+#[tokio::test]
+async fn blocked_images_refuse_primary_and_batched_image_prompts_at_admission() {
+    let mut session = scripted_session().await;
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("settings.json"),
+        r#"{"images": {"blockImages": true}}"#,
+    )
+    .unwrap();
+    session.set_agent_dir(tmp.path().to_path_buf());
+    let image = pa_agent::types::ImageContent {
+        data: "aGk=".to_string(),
+        mime_type: "image/png".to_string(),
+    };
+    let primary = session
+        .prompt_with_images(
+            "describe this",
+            vec![image.clone()],
+            PromptOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        primary.to_string(),
+        crate::refinement::IMAGES_BLOCKED_MESSAGE
+    );
+    let batched = session
+        .prompt(
+            "text only",
+            PromptOptions {
+                batch: vec![PromptBatchRow {
+                    text: "and this".to_string(),
+                    images: vec![image],
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        batched.to_string(),
+        crate::refinement::IMAGES_BLOCKED_MESSAGE
+    );
+    assert!(session.agent().state().await.messages.is_empty());
+}
+
 /// The comparison covers the whole request - system prompt, tools, and
 /// every message row - with only the per-run timestamps normalized.
 #[tokio::test]
