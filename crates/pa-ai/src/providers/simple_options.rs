@@ -29,6 +29,22 @@ pub fn default_request_max_tokens(model: &Model) -> Option<u64> {
     Some(model.max_tokens.min(REQUEST_MAX_TOKENS_CAP))
 }
 
+/// Clamp a requested output budget to the model's advertised `maxTokens`
+/// ceiling (discussion #4104: `DeepSeek` models advertise 8 192 output
+/// tokens, and a request asking for more — the compaction summary's
+/// `0.8 × reserveTokens` budget, a pinned per-request budget — fails
+/// provider validation with a `HarnessError`). A model declaring no ceiling
+/// (`maxTokens` 0) leaves the request alone; a request below the ceiling
+/// is never raised, only an excessive one is lowered, so an explicitly
+/// configured `maxTokens` pin caps every request against the model.
+#[must_use]
+pub fn clamp_to_model_max_tokens(model: &Model, requested: u64) -> u64 {
+    if model.max_tokens == 0 {
+        return requested;
+    }
+    requested.min(model.max_tokens)
+}
+
 pub fn build_base_options(
     model: &Model,
     options: Option<&SimpleStreamOptions>,
