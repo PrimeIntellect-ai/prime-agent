@@ -79,6 +79,8 @@ pub(crate) struct FakeState {
     pub uploads: Vec<(String, String, usize)>,
     /// The transfer endpoint fails (the install falls back to the exec stream).
     pub upload_fails: bool,
+    /// The guest's tarball copy is gone: the check script fails.
+    pub tarball_missing: bool,
     /// API-key rule hosts each credentials request returns.
     pub key_hosts: usize,
     /// Platform secrets by name, and how many puts ran.
@@ -454,7 +456,11 @@ impl BotPlatform for FakePlatform {
             } else if script == ALLOW_SPAWNS_SCRIPT {
                 // The nested-spawn settings write: it succeeds.
             } else if script == version::TARBALL_CHECK_SCRIPT {
-                // The guest's tarball copy is present.
+                // The guest's tarball copy is present unless the test
+                // removed it.
+                if state.tarball_missing {
+                    output.exit_code = 1;
+                }
             } else if script == version::TARBALL_RESTORE_SCRIPT {
                 state.installs += 1;
             } else if script == super::harness_sync::HARNESS_PROBE_SCRIPT {
@@ -2334,6 +2340,45 @@ async fn only_a_spawning_bot_checks_its_guest_tarball_copy() {
             .any(|(script, _)| script == version::TARBALL_CHECK_SCRIPT),
         "a spawning bot still verifies its guest copy"
     );
+}
+
+/// `allow_spawns` on a plain local-tarball bot restores the guest copy
+/// its children install from: a checkpoint restore may have lost it,
+/// and children can spawn right after the grant.
+#[tokio::test(start_paused = true)]
+async fn allow_spawns_restores_the_guest_tarball_copy() {
+    let (dir, platform, manager) = setup();
+    guest_auth(dir.path());
+    platform.state().key_hosts = 1;
+    let bytes = b"not really a tarball".to_vec();
+    let tarball = dir.path().join("bot.tar.gz");
+    std::fs::write(&tarball, &bytes).unwrap();
+    let _env = crate::test_support::KernelEnvOverride::apply(&[(
+        version::TARBALL_OVERRIDE_ENV,
+        Some(tarball.display().to_string()),
+    )]);
+    manager.spawn(&spec("bot-a")).await.unwrap();
+    // The guest lost its tarball copy.
+    platform.state().tarball_missing = true;
+
+    manager.allow_spawns("bot-a").await.unwrap();
+
+    let state = platform.state();
+    let check = state
+        .execs
+        .iter()
+        .find(|(script, _)| script == version::TARBALL_CHECK_SCRIPT)
+        .expect("the grant checked the guest copy");
+    assert_eq!(
+        check.1["PA_GUEST_TARBALL"],
+        version::guest_tarball_path(version::local_version())
+    );
+    let restore = state
+        .execs
+        .iter()
+        .find(|(script, _)| script == version::TARBALL_RESTORE_SCRIPT)
+        .expect("the grant restored the missing copy");
+    assert_eq!(restore.1["PA_TARBALL_BYTES"], bytes.len().to_string());
 }
 
 #[tokio::test(start_paused = true)]

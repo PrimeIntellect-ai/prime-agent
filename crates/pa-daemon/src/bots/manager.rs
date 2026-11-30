@@ -1167,6 +1167,19 @@ impl BotManager {
         // context built from the rules this call just set.
         self.rewrite_nested_context(&record, &sandbox_id, credentials.network_rules)
             .await?;
+        // A bot granted spawns installs its children from the guest's
+        // local-tarball copy, and children can spawn right after the
+        // grant. A plain bot's wakes never checked the copy, so ensure
+        // it now: a checkpoint restore may have lost it.
+        let source = ReleaseSource::resolve();
+        let local = version::local_version();
+        self.ensure_guest_tarball(
+            &sandbox_id,
+            &source,
+            local,
+            Instant::now() + OPERATION_BUDGET,
+        )
+        .await?;
         self.commit(&record)
     }
 
@@ -1992,41 +2005,11 @@ impl BotManager {
         // version) still verifies the copy exists: a sandbox restored
         // from an older checkpoint may have lost it. A bot without the
         // spawns grant never installs children, so it keeps no copy and
-        // runs no check.
-        if let ReleaseSource::LocalTarball(path) = &source {
-            if record.bots {
-                let installed = guest_already_local;
-                let guest_path = version::guest_tarball_path(local);
-                if installed {
-                    let check_env =
-                        BTreeMap::from([("PA_GUEST_TARBALL".to_string(), guest_path.clone())]);
-                    let check = self
-                        .exec_ready(
-                            &sandbox_id,
-                            version::TARBALL_CHECK_SCRIPT,
-                            &check_env,
-                            None,
-                            deadline,
-                        )
-                        .await;
-                    if !matches!(&check, Ok(output) if output.exit_code == 0) {
-                        let bytes = std::fs::read(path)?;
-                        let restore_env = BTreeMap::from([
-                            ("PA_GUEST_TARBALL".to_string(), guest_path.clone()),
-                            ("PA_TARBALL_BYTES".to_string(), bytes.len().to_string()),
-                        ]);
-                        let output = self
-                            .exec_ready(
-                                &sandbox_id,
-                                version::TARBALL_RESTORE_SCRIPT,
-                                &restore_env,
-                                Some(&bytes),
-                                deadline,
-                            )
-                            .await?;
-                        check_exit("restore the bot tarball in the guest", &output)?;
-                    }
-                }
+        // runs no check; `allow_spawns` checks the copy at grant time.
+        if matches!(source, ReleaseSource::LocalTarball(_)) {
+            if record.bots && guest_already_local {
+                self.ensure_guest_tarball(&sandbox_id, &source, local, deadline)
+                    .await?;
             }
             env.insert(
                 version::TARBALL_OVERRIDE_ENV.to_string(),
@@ -2073,6 +2056,51 @@ impl BotManager {
         }
         record.guest_session_file = session_file;
         Ok(())
+    }
+
+    /// Ensure the guest still holds the local-tarball copy a bot that
+    /// spawns bots installs its children from: a sandbox restored from
+    /// an older checkpoint may have lost it. The check is one guest
+    /// command; a missing copy is re-streamed from the local tarball.
+    async fn ensure_guest_tarball(
+        &self,
+        sandbox_id: &str,
+        source: &ReleaseSource,
+        local: &str,
+        deadline: Instant,
+    ) -> Result<()> {
+        let ReleaseSource::LocalTarball(path) = source else {
+            return Ok(());
+        };
+        let guest_path = version::guest_tarball_path(local);
+        let check_env = BTreeMap::from([("PA_GUEST_TARBALL".to_string(), guest_path.clone())]);
+        let check = self
+            .exec_ready(
+                sandbox_id,
+                version::TARBALL_CHECK_SCRIPT,
+                &check_env,
+                None,
+                deadline,
+            )
+            .await;
+        if matches!(&check, Ok(output) if output.exit_code == 0) {
+            return Ok(());
+        }
+        let bytes = std::fs::read(path)?;
+        let restore_env = BTreeMap::from([
+            ("PA_GUEST_TARBALL".to_string(), guest_path),
+            ("PA_TARBALL_BYTES".to_string(), bytes.len().to_string()),
+        ]);
+        let output = self
+            .exec_ready(
+                sandbox_id,
+                version::TARBALL_RESTORE_SCRIPT,
+                &restore_env,
+                Some(&bytes),
+                deadline,
+            )
+            .await?;
+        check_exit("restore the bot tarball in the guest", &output)
     }
 
     /// The relay self-pause settings, off the runtime thread.
