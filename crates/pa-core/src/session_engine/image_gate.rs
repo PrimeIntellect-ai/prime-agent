@@ -9,16 +9,10 @@ use pa_agent::types::{Message, TextContent, ToolResultContent, UserContent, User
 /// The text an image becomes while images are blocked (TS wording).
 const IMAGE_PLACEHOLDER: &str = "Image reading is disabled.";
 
-/// The setting's global scope only: a checked-out project's settings file is
-/// data and cannot switch a machine owner's privacy block off.
-pub(crate) fn blocked(settings: &crate::settings::SettingsManager) -> bool {
-    settings
-        .global_settings()
-        .images
-        .as_ref()
-        .and_then(|images| images.block_images)
-        .unwrap_or(false)
-}
+/// The refusal an image-carrying prompt or decision request gets while
+/// images are blocked: it names the setting so the user can find the switch.
+pub(crate) const IMAGES_BLOCKED_MESSAGE: &str =
+    "images are disabled by settings (images.blockImages); send text only, or set images.blockImages=false";
 
 /// Gate a stream fn the session hands to a run that does not use the
 /// session's `convert_to_llm` (the side question clones the parent
@@ -33,7 +27,7 @@ pub(crate) fn gate_stream_fn(
         let settings = std::sync::Arc::clone(&settings);
         let stream_fn = std::sync::Arc::clone(&stream_fn);
         Box::pin(async move {
-            if tokio::task::spawn_blocking(move || blocked(&settings.reopen())).await? {
+            if tokio::task::spawn_blocking(move || settings.reopen().get_block_images()).await? {
                 context.messages = without_images(std::mem::take(&mut context.messages));
             }
             stream_fn(model, context, options).await

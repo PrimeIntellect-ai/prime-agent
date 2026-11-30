@@ -53,10 +53,7 @@ pub(crate) fn convert_to_llm(
         Box::pin(async move {
             let (enabled, images_blocked) = tokio::task::spawn_blocking(move || {
                 let live = settings.reopen();
-                (
-                    live.get_harness_refinements(),
-                    super::image_gate::blocked(&live),
-                )
+                (live.get_harness_refinements(), live.get_block_images())
             })
             .await?;
             let messages = if enabled {

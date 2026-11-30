@@ -246,6 +246,30 @@ fn harness_refinements_ignore_project_overrides_and_resolve_global_wrong_types()
 }
 
 #[test]
+fn block_images_is_on_when_either_scope_turns_it_on() {
+    let scope = |blocked: Option<bool>| match blocked {
+        Some(blocked) => json!({ "images": { "blockImages": blocked } }).to_string(),
+        None => "{}".to_string(),
+    };
+    for (global, project, blocked) in [
+        (Some(true), None, true),
+        (None, Some(true), true),
+        (Some(true), Some(false), true),
+        (Some(false), Some(false), false),
+    ] {
+        let (storage, _) = fixture(&scope(global));
+        storage
+            .with_lock(SettingsScope::Project, &mut |_| Some(scope(project)))
+            .unwrap();
+        assert_eq!(
+            SettingsManager::from_storage(storage).get_block_images(),
+            blocked,
+            "global {global:?}, project {project:?}"
+        );
+    }
+}
+
+#[test]
 fn compaction_percentage_preserves_siblings_and_survives_reload() {
     let (storage, mut manager) =
         fixture(r#"{"compaction":{"enabled":false,"reserveTokens":1234,"future":"keep"}}"#);

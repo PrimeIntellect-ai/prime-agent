@@ -938,12 +938,9 @@ async fn a_busy_streaming_image_delivery_never_touches_the_router() {
 async fn blocked_images_refuse_primary_and_batched_image_prompts_at_admission() {
     let mut session = scripted_session().await;
     let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(
-        tmp.path().join("settings.json"),
-        r#"{"images": {"blockImages": true}}"#,
-    )
-    .unwrap();
-    session.set_agent_dir(tmp.path().to_path_buf());
+    let mut settings = crate::settings::SettingsManager::create(tmp.path(), tmp.path());
+    settings.set_block_images(true).unwrap();
+    session.refinement_settings = Some(settings);
     let image = pa_agent::types::ImageContent {
         data: "aGk=".to_string(),
         mime_type: "image/png".to_string(),
@@ -958,7 +955,7 @@ async fn blocked_images_refuse_primary_and_batched_image_prompts_at_admission() 
         .unwrap_err();
     assert_eq!(
         primary.to_string(),
-        crate::refinement::IMAGES_BLOCKED_MESSAGE
+        super::image_gate::IMAGES_BLOCKED_MESSAGE
     );
     let batched = session
         .prompt(
@@ -975,7 +972,7 @@ async fn blocked_images_refuse_primary_and_batched_image_prompts_at_admission() 
         .unwrap_err();
     assert_eq!(
         batched.to_string(),
-        crate::refinement::IMAGES_BLOCKED_MESSAGE
+        super::image_gate::IMAGES_BLOCKED_MESSAGE
     );
     assert!(session.agent().state().await.messages.is_empty());
 }

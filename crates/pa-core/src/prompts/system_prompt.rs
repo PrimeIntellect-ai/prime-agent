@@ -288,7 +288,9 @@ fn environment_section(options: &BuildSystemPromptOptions) -> String {
         format!("Working directory: {cwd}"),
         format!("Conversation log: {messages_path}"),
     ];
-    lines.push(if options.model_input.contains(&ModelInput::Image) {
+    lines.push(if options.settings.get_block_images() {
+        "Image input: images are disabled by settings; `attach_image` errors.".to_string()
+    } else if options.model_input.contains(&ModelInput::Image) {
         "Image input: this model can see images; `attach_image` loads them into context."
             .to_string()
     } else {

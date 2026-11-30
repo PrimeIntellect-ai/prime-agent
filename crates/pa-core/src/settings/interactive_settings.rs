@@ -154,13 +154,14 @@ impl SettingsManager {
         self.save_global_scope(&["images.autoResize"])
     }
 
+    /// `images.blockImages` (default off): on in the global OR the project scope. A project can
+    /// turn the privacy block on but never off, so a checked-out repo's settings file cannot
+    /// unblock images the machine owner blocked.
     #[must_use]
     pub fn get_block_images(&self) -> bool {
-        self.settings()
-            .images
-            .as_ref()
-            .and_then(|images| images.block_images)
-            .unwrap_or(false)
+        [self.global_settings(), self.project_settings()]
+            .into_iter()
+            .any(|scope| scope.images.as_ref().and_then(|images| images.block_images) == Some(true))
     }
 
     /// # Errors
