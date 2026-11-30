@@ -624,9 +624,7 @@ async fn rlm_children_spawn_roster_collect_delete_end_to_end() {
 /// A client-owned parent — the ACP `--no-session` shape the hosted harness
 /// launches — is in-memory, so `ParentIdentity.session_file` is the empty
 /// string and no durable parent file exists to anchor a ledger edge. The
-/// spawn must still admit (TS v0.9.5's `recordRlmSubagentState` skipped the
-/// ledger append when `parentSession.sessionFile` was empty instead of
-/// failing the admission): the child spawns, runs, settles with its answer,
+/// spawn must still admit: the child spawns, runs, settles with its answer,
 /// and keeps its display entry, while the ledger records no edge.
 #[tokio::test]
 async fn rlm_spawn_from_a_client_owned_parent_without_a_session_file_runs_the_child() {

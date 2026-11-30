@@ -785,13 +785,10 @@ impl Supervisor {
                 str::to_string,
             );
         // A parent without a session file (a client-owned in-memory
-        // session, the ACP `--no-session` shape) has no durable file to
-        // anchor a ledger edge to: the spawn edge is skipped, never
-        // refused — TS v0.9.5's `recordRlmSubagentState` guarded the
-        // append with `parentSession.sessionFile`. The child still
-        // admits with its display entry. A parent WITH a session file
-        // keeps the hard append failure below: the ledger is the only
-        // topology store, so an unrecordable edge fails the admission.
+        // session, the ACP `--no-session` shape) has no ledger edge to
+        // anchor: the edge is skipped and the child still admits with
+        // its display entry. A parent with a session file keeps the hard
+        // append failure below.
         match parent.filter(|parent| !parent.is_empty()) {
             Some(parent) => {
                 let ledger = self.rlm_spawn_ledger_for(None).await?;
