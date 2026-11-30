@@ -1,0 +1,7 @@
+- Bots: a user-declared MCP server's `enabledTools` and `disabledTools` now reach the bot's guest MCP entry, so a tool the owner turned off stays off inside the bot.
+- Bots: the host fit of an MCP login is decided before it is refreshed, so a login past the platform's host limit never has its token uploaded.
+- Bots: MCP login secrets are named per endpoint, so reconnecting a server to a different host writes a new secret instead of overwriting the old host's token.
+- Bots: a disabled built-in MCP service now turns its alias connections off in bots and the `/secrets` view, through one shared on/off rule.
+- Bots: a guest settings file with `"mcpServers": null` no longer crashes the bootstrap's settings merge.
+- Bots: file pulls keep exact file names (leading or trailing spaces), take only the named entry, refuse duplicate or over-cap archives before any write, refuse a member that would write into an existing file, and stage the gzip archive outside the destination directory.
+- Bots: a guest command's success is read from its structured exit, not from parsing the human end-of-stream text.

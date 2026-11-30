@@ -715,14 +715,15 @@ impl BotPlatform for PrimePlatform {
                 }
             }
             let end = halves.ended.await.unwrap_or_default();
-            if end.starts_with("exit code 0,") {
+            if end.is_success() {
                 return Ok(bytes);
             }
-            if end.contains("No such file") {
+            if end.stderr_tail.contains("No such file") {
                 return Err(PlatformError::NotFound(format!("no {path} in the bot")));
             }
             Err(PlatformError::Other(format!(
-                "cat {path} in the bot failed: {end}"
+                "cat {path} in the bot failed: {}",
+                end.explanation()
             )))
         }
         .boxed()
