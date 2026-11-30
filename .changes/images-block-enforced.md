@@ -1,1 +1,1 @@
-- `images.blockImages` now blocks image prompts at admission, not just image-model routing: with it set, no image reaches any provider, including a session model that accepts images natively.
+- `images.blockImages` now blocks image prompts at admission, not just image-model routing: with it set, no image reaches any provider, including a session model that accepts images natively. Images already in context (tool results, injected rows, earlier history) reach the provider as the text `Image reading is disabled.`

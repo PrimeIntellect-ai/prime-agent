@@ -197,7 +197,9 @@ impl AgentSession {
         // The read rides `spawn_blocking` (the refine arm's pattern) so the
         // settings I/O never blocks the async worker, and a session without a
         // wired agent dir keeps the "images allowed" default the gate documents.
-        if !images.is_empty() {
+        let carries_images =
+            !images.is_empty() || options.batch.iter().any(|row| !row.images.is_empty());
+        if carries_images {
             if let Some(agent_dir) = self.agent_dir.clone() {
                 let blocked = tokio::task::spawn_blocking(move || {
                     crate::refinement::images_blocked(&agent_dir)
