@@ -150,10 +150,13 @@ impl AgentSessionEngine {
             selection: std::sync::RwLock::new(selection.clone()),
             restored_model: std::sync::Mutex::new(None),
             model_resolution_warning: std::sync::Mutex::default(),
-            startup_scope: std::sync::Mutex::new(None),
+            startup_is_continuing: std::sync::atomic::AtomicBool::new(false),
             initial_selection: std::sync::RwLock::new(selection),
             effective_thinking: std::sync::RwLock::new(None),
             service_tier: std::sync::RwLock::new(None),
+            transport: std::sync::Arc::new(std::sync::RwLock::new(
+                pa_core::settings::TransportSetting::Auto,
+            )),
             session: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
             core_state: std::sync::Mutex::new(super::core_state::CoreSessionState::Unbuilt),
             threshold_yielded: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -177,8 +180,7 @@ impl AgentSessionEngine {
             link,
             children,
             refine_flights: std::sync::Mutex::default(),
-            pending_refine_replies: std::sync::Mutex::default(),
-            abandoned_refine_children: std::sync::Mutex::default(),
+            pending_refine_outcomes: std::sync::Mutex::default(),
             refine_spawn_lock: tokio::sync::Mutex::new(()),
             usage_store: std::sync::Mutex::new(None),
             quota_park: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -194,6 +196,7 @@ impl AgentSessionEngine {
             rlm_depth: std::sync::atomic::AtomicU32::new(0),
             factory_child: std::sync::atomic::AtomicBool::new(false),
             factory_contract: std::sync::Mutex::new(None),
+            refine_child: std::sync::atomic::AtomicBool::new(false),
             rlm_max_depth_source: std::sync::Mutex::new("default"),
             pending_max_depth: std::sync::Mutex::new(None),
             reloaded_goal_update: std::sync::Mutex::new(None),
@@ -780,7 +783,7 @@ impl AgentSessionEngine {
     ) -> anyhow::Result<SessionCommandExecution> {
         // `/refine` is the refinement child's command (fire-and-wake): the
         // planning spawn returns immediately and the child's proposal applies
-        // on its reply's arrival. Only the mechanical rollback runs inline
+        // when it settles. Only the mechanical rollback runs inline
         // through the base executor.
         if command.name == "refine" {
             let options = pa_core::session_engine::slash_commands::parse_refine_command_options(
@@ -814,8 +817,8 @@ impl AgentSessionEngine {
     }
 
     /// `/refine` without a rollback: spawn the refinement child and return
-    /// immediately — the child's proposal applies on its reply's arrival,
-    /// whose wake emits the durable rows and the completion event.
+    /// immediately — the child's proposal applies when it settles, and the
+    /// apply emits the durable rows and the completion event.
     fn execute_refine_session_command(
         &self,
         command: &pa_core::session_engine::slash_commands::SessionSlashCommand,
@@ -954,10 +957,28 @@ impl AgentSessionEngine {
                 engine.resolve_request_auth(model)
             })
         };
-        let stream_fn = switchable_stream_fn_with_live_auth(
+        // The `transport` setting reaches every request that did not pin one:
+        // side questions and compaction choose SSE explicitly and keep it, and
+        // `Auto` leaves the choice to the provider.
+        *self.transport.write().expect("transport lock") =
+            pa_core::settings::SettingsManager::create(self.cwd(), &self.config.agent_dir)
+                .get_transport();
+        let inner_stream_fn = switchable_stream_fn_with_live_auth(
             std::sync::Arc::clone(&self.provider_target),
             live_auth,
         );
+        let transport = std::sync::Arc::clone(&self.transport);
+        let stream_fn: pa_agent::stream::StreamFn =
+            std::sync::Arc::new(move |model, context, mut options| {
+                let setting = transport
+                    .read()
+                    .expect("transport lock")
+                    .provider_transport();
+                if options.transport.is_none() && setting != pa_agent::types::Transport::Auto {
+                    options.transport = Some(setting);
+                }
+                inner_stream_fn(model, context, options)
+            });
         {
             // The build's slot install serializes with the other slot
             // writers' fence (`set_model`, the failover switch and
@@ -1181,6 +1202,7 @@ impl AgentSessionEngine {
                 .factory_child
                 .load(std::sync::atomic::Ordering::Relaxed),
             factory_contract,
+            refine_child: self.refine_child.load(std::sync::atomic::Ordering::Relaxed),
             // The worker session runs under the daemon scheduler and its wake-ups.
             daemonless: false,
             model_info: Some(model.clone()),

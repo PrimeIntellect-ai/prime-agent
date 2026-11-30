@@ -1,0 +1,1 @@
+- Clicking an edit summary line (`╰─ <path> +N -M`) of a python cell card opens that card's diff rows, and clicking again closes them, without expanding the cell's code and output.

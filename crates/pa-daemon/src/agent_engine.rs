@@ -72,7 +72,7 @@ pub use config::AgentEngineConfig;
 pub(crate) use config::AutonomousAdmission;
 pub(crate) use config::CreateSessionResources;
 pub use config::SupervisorLinkConfig;
-use config::{GoalRuntimeHandles, ModelResolutionWarning, RestoredSessionModel, StartupScope};
+use config::{GoalRuntimeHandles, ModelResolutionWarning, RestoredSessionModel};
 
 mod reload;
 mod session_engine_impl;
@@ -178,9 +178,9 @@ pub struct AgentSessionEngine {
     /// explicit flag wins.
     restored_model: std::sync::Mutex<Option<RestoredSessionModel>>,
     model_resolution_warning: std::sync::Mutex<ModelResolutionWarning>,
-    /// The create-time `--models` scope (see [`config::StartupScope`]);
-    /// `None` keeps the unscoped chain.
-    startup_scope: std::sync::Mutex<Option<StartupScope>>,
+    /// Whether the create continued an existing session file: a continuing
+    /// session keeps its own model, so the startup chain records no default fallback.
+    startup_is_continuing: std::sync::atomic::AtomicBool,
     /// The session runtime config the reset returns to at every restore: the
     /// create's flags survive every replacement; a mid-session `/model` switch
     /// belongs to the session it switched.
@@ -189,6 +189,10 @@ pub struct AgentSessionEngine {
     /// summary/state polls during a live turn stay side-effect-free.
     effective_thinking: std::sync::RwLock<Option<pa_types::ai::ModelThinkingLevel>>,
     pub(crate) service_tier: std::sync::RwLock<Option<pa_types::ai::ServiceTier>>,
+    /// The `transport` setting, read by the built session's stream on every
+    /// request that did not pin a transport: seeded from settings at build,
+    /// replaced live by `set_transport`.
+    pub(crate) transport: Arc<std::sync::RwLock<pa_core::settings::TransportSetting>>,
     /// Built once on the first prompt, reused across prompts: long-running
     /// arms clone the Arc and release this mutex before their awaits, so
     /// every read seam answers while a turn streams.
@@ -236,23 +240,15 @@ pub struct AgentSessionEngine {
     /// Supervisor-backed RLM children; `None` for standalone workers.
     pub(crate) children: Option<Arc<SupervisorChildSessions>>,
     /// The in-flight refinement children, keyed by the child's active
-    /// session id for the child-reply wake.
+    /// session id for the settle's terminal hook.
     pub(crate) refine_flights: std::sync::Mutex<
         std::collections::HashMap<String, crate::refine_children::RefineChildFlight>,
     >,
-    /// The parked refinement replies, oldest first: each waits for the
-    /// session's idle boundary, where it applies — the wake answers the
-    /// delivery at once, and the apply never interleaves with a running
-    /// turn's rows.
-    pub(crate) pending_refine_replies:
-        std::sync::Mutex<Vec<crate::refine_children::PendingRefineReply>>,
-    /// The active session ids of the refinement children that a branch
-    /// move or a replacement abandoned, or whose refinement already failed
-    /// because the child ended before replying. A cancel cannot recall a
-    /// reply that is already in delivery, so the park drops that late reply
-    /// and removes its id. An id whose child never replied stays, as the child
-    /// registry also keeps its own record of that child.
-    pub(crate) abandoned_refine_children: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// The settled refinement children's outcomes, oldest first: each waits
+    /// for the session's idle boundary, where it applies, so the apply
+    /// never interleaves with a running turn's rows.
+    pub(crate) pending_refine_outcomes:
+        std::sync::Mutex<Vec<crate::refine_children::PendingRefineOutcome>>,
     /// Orders refinement-child admissions (prepare, spawn, flight record,
     /// prompt release) against an abandon.
     pub(crate) refine_spawn_lock: tokio::sync::Mutex<()>,
@@ -304,6 +300,10 @@ pub struct AgentSessionEngine {
     /// The factory state's output contract from the create, which the
     /// engine registers as the child's `factory.emit` and `factory.inputs`.
     factory_contract: std::sync::Mutex<Option<serde_json::Value>>,
+    /// Whether this session is a refinement child (its create's
+    /// runtimeMetadata kind is `refine`): its final message is the proposal
+    /// its parent applies, and it neither writes harness entries nor spawns.
+    refine_child: std::sync::atomic::AtomicBool,
     /// The depth bound's source stamp (`default` | `env` | `global` |
     /// `inherited` | `chat`).
     rlm_max_depth_source: std::sync::Mutex<&'static str>,

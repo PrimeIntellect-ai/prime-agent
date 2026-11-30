@@ -175,6 +175,8 @@ pub struct AgentView {
     /// Entries whose card a click flipped away from the level's
     /// tool-output expansion (see `view/expansion.rs`).
     toggled_cards: std::collections::BTreeSet<usize>,
+    /// Entries whose edit diff rows a click flipped away from the level's edit-diff expansion.
+    toggled_diffs: std::collections::BTreeSet<usize>,
     /// The inbox-notice run head of each chat entry, filled lazily from the
     /// front (see `view/inbox_run.rs`); a mutation at an index truncates it there.
     inbox_run_heads: std::cell::RefCell<Vec<usize>>,
@@ -382,6 +384,7 @@ impl AgentView {
             sparse_enabled: true,
             sparse_entries: std::collections::BTreeSet::new(),
             toggled_cards: std::collections::BTreeSet::new(),
+            toggled_diffs: std::collections::BTreeSet::new(),
             inbox_run_heads: std::cell::RefCell::new(Vec::new()),
             md_caches: std::cell::RefCell::new(std::collections::HashMap::new()),
             layout_width: 0,
@@ -432,6 +435,7 @@ impl AgentView {
         self.md_caches.borrow_mut().remove(&index);
         self.sparse_entries.remove(&index);
         self.toggled_cards.remove(&index);
+        self.toggled_diffs.remove(&index);
         self.inbox_run_heads.get_mut().truncate(index);
         self.entry_heights.pop();
         self.entry_layout.pop();
@@ -628,6 +632,11 @@ impl AgentView {
         if orphaned_runs {
             self.toggled_cards.insert(range.start + inserted);
         }
+        self.toggled_diffs = self
+            .toggled_diffs
+            .iter()
+            .filter_map(|i| shift(*i))
+            .collect();
         self.entry_layout.splice(
             range.clone(),
             std::iter::repeat_n([None, None, None], inserted),
@@ -658,6 +667,7 @@ impl AgentView {
         self.sparse_enabled = true;
         self.sparse_entries.clear();
         self.toggled_cards.clear();
+        self.toggled_diffs.clear();
         self.inbox_run_heads.get_mut().clear();
         self.sparse_window = None;
         self.chat.clear();

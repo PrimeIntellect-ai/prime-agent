@@ -7,7 +7,7 @@ use super::{
     BranchSummaryRequest, BranchSummaryRun, CompactionOutcome, CompactionRequest, CompactionRun,
     EngineEvent, EngineModelSelection, GoalWakeKind, ParentIdentity, PromptContextBoundary,
     PromptRequest, ProviderTarget, SessionEngine, SideQuestionOutcome, SideQuestionRequest,
-    StartupScope, TurnPrompt, Value, DEFAULT_RLM_MAX_DEPTH,
+    TurnPrompt, Value, DEFAULT_RLM_MAX_DEPTH,
 };
 
 impl SessionEngine for AgentSessionEngine {
@@ -333,27 +333,12 @@ impl SessionEngine for AgentSessionEngine {
         self.consume_compact_auto_refine_round()
     }
 
-    /// The refine child's reply wake, delivery half: an in-flight child's
-    /// reply (or its failure envelope) parks for the idle-boundary
-    /// apply — the child's send never waits on the parent's apply.
-    fn park_refine_child_reply(
-        &self,
-        sender_active_session_id: &str,
-        message: &str,
-    ) -> crate::engine::RefineChildReplyPark<'_> {
-        // The fully-qualified call names the inherent (sync) park over
-        // this same-named trait method: the delivery answers immediately.
-        let parked =
-            AgentSessionEngine::park_refine_child_reply(self, sender_active_session_id, message);
-        Box::pin(async move { parked })
-    }
-
-    /// The oldest parked refine reply's idle-boundary apply, through the
+    /// The oldest parked refinement outcome's idle-boundary apply, through the
     /// shared refinement commit.
-    fn apply_pending_refine_reply(&self) -> crate::engine::PendingRefineApply<'_> {
+    fn apply_pending_refine_outcome(&self) -> crate::engine::PendingRefineApply<'_> {
         // The fully-qualified call names the inherent (async) apply over
         // this same-named trait method.
-        Box::pin(async move { AgentSessionEngine::apply_pending_refine_reply(self).await })
+        Box::pin(async move { AgentSessionEngine::apply_pending_refine_outcome(self).await })
     }
 
     /// The worker's live session summary, rendered into the sender identity block.
@@ -408,6 +393,10 @@ impl SessionEngine for AgentSessionEngine {
         {
             target.service_tier = tier;
         }
+    }
+
+    fn configure_transport(&self, transport: pa_core::settings::TransportSetting) {
+        *self.transport.write().expect("transport lock") = transport;
     }
 
     fn configure_model(&self, selection: EngineModelSelection) {
@@ -509,10 +498,9 @@ impl SessionEngine for AgentSessionEngine {
                 core.session
                     .set_model_and_thinking_level(&model, &provider, &model_id, level),
             );
-            // The turn-boundary model facts follow the switch: `model.info`
-            // and the usage estimate's context window report the model now
-            // running. A core that is not built yet rebinds at its build.
-            core.update_model_facts(&model);
+            // The turn-boundary model facts and the system prompt follow the
+            // switch. A core that is not built yet builds for the new model.
+            self.runtime.block_on(core.update_model_facts(&model));
         }
         if let Some(children) = &self.children {
             children.set_model(format!("{}/{}", model.provider, model.id));
@@ -558,7 +546,7 @@ impl SessionEngine for AgentSessionEngine {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + '_>> {
         Box::pin(async move {
             let session = self.session.lock().await.clone()?;
-            Some(session.system_prompt.clone())
+            Some(session.system_prompt().await)
         })
     }
 
@@ -594,28 +582,14 @@ impl SessionEngine for AgentSessionEngine {
         })
     }
 
-    fn configure_startup_scope(
-        &self,
-        scoped_models: Vec<pa_core::models::ScopedModel>,
-        patterns: Vec<String>,
-        is_continuing: bool,
-    ) {
-        *self.startup_scope.lock().unwrap() = Some(StartupScope {
-            scoped_models,
-            patterns,
-            is_continuing,
-        });
-        // The create's model selection is complete (the saved-model restore,
-        // then this scope): bind an explicit key to the model it selected.
+    fn configure_startup(&self, is_continuing: bool) {
+        self.startup_is_continuing
+            .store(is_continuing, std::sync::atomic::Ordering::Relaxed);
+        // The create's model selection is complete (the saved-model restore):
+        // bind an explicit key to the model it selected.
         if self.current_selection().api_key.is_some() {
             self.bind_selection_api_key();
         }
-        // The scope changed the startup decisions: drop the stale level; the
-        // next read re-resolves against the scope.
-        *self
-            .effective_thinking
-            .write()
-            .expect("effective thinking lock") = None;
     }
 
     fn model_identity(&self) -> (Option<String>, Option<String>) {
@@ -929,6 +903,8 @@ impl SessionEngine for AgentSessionEngine {
         identity
             .factory_contract
             .clone_into(&mut self.factory_contract.lock().expect("factory contract lock"));
+        self.refine_child
+            .store(identity.refine_child, std::sync::atomic::Ordering::Relaxed);
         if let Some(thinking) = &identity.thinking {
             pa_ai::models::thinking_level_from_str(thinking)
                 .ok_or_else(|| anyhow::anyhow!("unknown thinking level \"{thinking}\""))?;
@@ -992,6 +968,7 @@ impl SessionEngine for AgentSessionEngine {
                 session_file: identity.session_file.clone(),
                 thinking: identity.thinking.clone(),
                 child_script: identity.child_script,
+                refine_child: identity.refine_child,
             };
             children.set_identity(parent);
         }
@@ -1259,9 +1236,13 @@ impl SessionEngine for AgentSessionEngine {
             // builds it on the async path (the caller's runtime).
             let model = self.resolve_model()?;
             self.ensure_core_session_async(&model).await?;
-            let guard = self.session.lock().await;
-            let engine = guard.as_deref().expect("session built above");
-            Ok(engine.system_prompt.clone())
+            let engine = self
+                .session
+                .lock()
+                .await
+                .clone()
+                .expect("session built above");
+            Ok(engine.system_prompt().await)
         })
     }
 
@@ -1321,7 +1302,7 @@ impl SessionEngine for AgentSessionEngine {
         source: pa_core::session_engine::refine::RefinementSource,
     ) -> anyhow::Result<String> {
         // Fire-and-wake: the spawn returns once the child is admitted; the
-        // child's proposal applies on its reply's arrival.
+        // child's proposal applies when it settles.
         self.runtime
             .block_on(async { self.spawn_refine_child(&options, source).await })
     }
