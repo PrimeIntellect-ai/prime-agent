@@ -2,6 +2,7 @@
 //! `refresh_bots`. Workers send them over their supervisor link; the bot
 //! manager lives only in the supervisor process.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -130,9 +131,10 @@ static SPAWNING_OWNERS: std::sync::Mutex<
 > = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// Reserve one in-flight create (`bot_id`) for `owner_session_id`, then
-/// check the owner's `bots.maxBots` cap against `owned` live bots plus
-/// every in-flight create, this one included. Concurrent spawns of one
-/// owner are all allowed; only the cap refuses.
+/// check the owner's `bots.maxBots` cap against the union of `owned`
+/// live bot ids and every in-flight create, this one included. A landed
+/// bot that still holds its reservation counts once. Concurrent spawns
+/// of one owner are all allowed; only the cap refuses.
 ///
 /// # Errors
 ///
@@ -141,27 +143,29 @@ static SPAWNING_OWNERS: std::sync::Mutex<
 fn reserve_owner_slot(
     owner_session_id: &str,
     bot_id: &str,
-    owned: usize,
+    owned: &BTreeSet<String>,
     max_bots: usize,
 ) -> Result<OwnerSlot> {
     let mut owners = SPAWNING_OWNERS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    owners
-        .entry(owner_session_id.to_string())
-        .or_default()
-        .insert(bot_id.to_string());
-    let held = owners[owner_session_id].len();
-    if owned + held > max_bots {
-        owners
-            .get_mut(owner_session_id)
-            .expect("the entry was just inserted")
-            .remove(bot_id);
+    let in_flight = owners.entry(owner_session_id.to_string()).or_default();
+    in_flight.insert(bot_id.to_string());
+    // A landed bot can still hold its reservation: its spawn stays in
+    // the hand-off while its registry row already counts as live. The
+    // union of the two sets is the cap's count, so a sibling spawn
+    // never counts such a bot twice.
+    let mut counted = owned.clone();
+    counted.extend(in_flight.iter().cloned());
+    if counted.len() > max_bots {
+        in_flight.remove(bot_id);
         drop(owners);
         bail!(
-            "the owner's bot list is full: {owned} live and {held} starting, of \
+            "the owner's bot list is full: {} live and {} starting, of \
              bots.maxBots {max_bots} (children a bot spawned count too). Delete a \
-             bot or raise bots.maxBots in the daemon settings.json."
+             bot or raise bots.maxBots in the daemon settings.json.",
+            owned.len(),
+            counted.len() - owned.len() - 1
         );
     }
     Ok(OwnerSlot((
@@ -552,7 +556,7 @@ impl Supervisor {
         // different names cannot both pass it — and no longer refuse
         // each other.
         let owned = manager.owner_bot_ids(&count_owner).await?;
-        let _owner_slot = reserve_owner_slot(&count_owner, &spec.bot_id, owned.len(), max_bots)?;
+        let _owner_slot = reserve_owner_slot(&count_owner, &spec.bot_id, &owned, max_bots)?;
         let started = tokio::time::timeout(BOT_DEADLINE, async {
             let record = manager.spawn(spec).await?;
             // A create another daemon started for the same owner can land
@@ -1016,11 +1020,12 @@ mod tests {
     #[test]
     fn concurrent_spawns_of_one_owner_run_up_to_the_cap() {
         let owner = "owner-concurrent";
+        let none = std::collections::BTreeSet::new();
         // Three concurrent spawns fit a cap of three.
-        let _first = super::reserve_owner_slot(owner, "bot-1", 0, 3).unwrap();
-        let second = super::reserve_owner_slot(owner, "bot-2", 0, 3).unwrap();
-        let third = super::reserve_owner_slot(owner, "bot-3", 0, 3).unwrap();
-        let refused = super::reserve_owner_slot(owner, "bot-4", 0, 3)
+        let _first = super::reserve_owner_slot(owner, "bot-1", &none, 3).unwrap();
+        let second = super::reserve_owner_slot(owner, "bot-2", &none, 3).unwrap();
+        let third = super::reserve_owner_slot(owner, "bot-3", &none, 3).unwrap();
+        let refused = super::reserve_owner_slot(owner, "bot-4", &none, 3)
             .expect_err("the fourth spawn is past the cap");
         assert!(
             refused.to_string().contains("bot list is full"),
@@ -1028,9 +1033,13 @@ mod tests {
         );
         // A dropped reservation frees its count.
         drop(second);
-        super::reserve_owner_slot(owner, "bot-5", 0, 3).unwrap();
+        super::reserve_owner_slot(owner, "bot-5", &none, 3).unwrap();
         // The live count adds in: an owner at the cap has no room left.
-        let refused = super::reserve_owner_slot(owner, "bot-6", 3, 3)
+        let full = ["bot-x", "bot-y", "bot-z"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<std::collections::BTreeSet<_>>();
+        let refused = super::reserve_owner_slot(owner, "bot-6", &full, 3)
             .expect_err("the live bots fill the cap");
         assert!(
             refused.to_string().contains("bot list is full"),
@@ -1038,7 +1047,24 @@ mod tests {
         );
         // A refused reservation never counts: a freed slot still fits.
         drop(third);
-        super::reserve_owner_slot(owner, "bot-7", 0, 3).unwrap();
+        super::reserve_owner_slot(owner, "bot-7", &none, 3).unwrap();
+    }
+
+    /// A landed bot that still holds its reservation (its spawn is in
+    /// the hand-off) counts once, not twice: the cap counts the union of
+    /// live and in-flight ids, so a sibling spawn is not refused under
+    /// the cap.
+    #[test]
+    fn a_landed_bot_still_holding_its_slot_counts_once() {
+        let owner = "owner-concurrent-landed";
+        let none = std::collections::BTreeSet::new();
+        let _landed = super::reserve_owner_slot(owner, "bot-landed", &none, 2).unwrap();
+        let live = ["bot-landed"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<std::collections::BTreeSet<_>>();
+        super::reserve_owner_slot(owner, "bot-next", &live, 2)
+            .expect("the landed bot counts once, so the second spawn fits");
     }
 
     #[tokio::test(start_paused = true)]
