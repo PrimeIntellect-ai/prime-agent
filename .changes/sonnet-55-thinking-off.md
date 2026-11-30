@@ -1,0 +1,1 @@
+- Claude Sonnet 5.5 turns thinking off with `between_tools` instead of `disabled`, which Anthropic rejects with a 400; compaction on that model no longer fails.
