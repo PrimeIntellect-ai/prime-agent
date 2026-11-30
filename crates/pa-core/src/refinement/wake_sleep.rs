@@ -3,9 +3,13 @@
 //! passes.
 //!
 //! [`decide`] is the whole rule. [`Watermark`] is the state it reads, saved
-//! as JSON under the global harness dir.
+//! as JSON under the global harness dir. [`measure_volume`] counts the volume
+//! from the session logs, and [`observe`] puts the three together without
+//! changing any state.
 
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 
@@ -246,6 +250,134 @@ impl Watermark {
     }
 }
 
+/// The volume in the session logs, and how many logs could not be read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VolumeScan {
+    pub volume: Volume,
+    /// Logs (or the sessions root itself) that could not be listed, opened,
+    /// or read; they add nothing to `volume`.
+    pub skipped: u64,
+}
+
+/// One session log row, reduced to the fields the volume count reads.
+#[derive(Deserialize)]
+struct LogRow {
+    timestamp: Option<String>,
+    message: Option<LogMessage>,
+}
+
+#[derive(Deserialize)]
+struct LogMessage {
+    role: Option<String>,
+}
+
+/// The volume written to the `*.jsonl` session logs directly under
+/// `sessions_root` at or after `since_ms`, by each row's own timestamp:
+///
+/// - `turns`: rows whose message role is `assistant`;
+/// - `sessions`: logs with at least one such row of any kind;
+/// - `bytes`: the size of those rows, newline included.
+///
+/// Logs last modified before `since_ms` are not opened. Each log is read one
+/// line at a time. A row that does not parse or has no timestamp adds
+/// nothing; a log that cannot be read is counted in `skipped` instead.
+#[must_use]
+pub fn measure_volume(sessions_root: &Path, since_ms: i64) -> VolumeScan {
+    let mut scan = VolumeScan::default();
+    let entries = match std::fs::read_dir(sessions_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return scan,
+        Err(_) => {
+            scan.skipped = 1;
+            return scan;
+        }
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            scan.skipped += 1;
+            continue;
+        };
+        let path = entry.path();
+        if path
+            .extension()
+            .is_none_or(|extension| extension != "jsonl")
+        {
+            continue;
+        }
+        match measure_log(&path, since_ms) {
+            Ok(log) => scan.volume = scan.volume.plus(log),
+            Err(_) => scan.skipped += 1,
+        }
+    }
+    scan
+}
+
+/// One log's volume at or after `since_ms`; `sessions` is 0 or 1.
+fn measure_log(path: &Path, since_ms: i64) -> std::io::Result<Volume> {
+    let modified_ms = std::fs::metadata(path)?
+        .modified()?
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |age| i64::try_from(age.as_millis()).unwrap_or(i64::MAX));
+    let mut volume = Volume::default();
+    if modified_ms < since_ms {
+        return Ok(volume);
+    }
+    let mut reader = std::io::BufReader::new(std::fs::File::open(path)?);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = reader.read_until(b'\n', &mut line)?;
+        if read == 0 {
+            break;
+        }
+        let Ok(row) = serde_json::from_slice::<LogRow>(&line) else {
+            continue;
+        };
+        let at_ms = row
+            .timestamp
+            .as_deref()
+            .and_then(crate::cron::parse_iso_millis)
+            .and_then(|at| i64::try_from(at).ok());
+        if at_ms.is_none_or(|at| at < since_ms) {
+            continue;
+        }
+        volume.sessions = 1;
+        volume.bytes += read as u64;
+        if row.message.and_then(|message| message.role).as_deref() == Some("assistant") {
+            volume.turns += 1;
+        }
+    }
+    Ok(volume)
+}
+
+/// The trigger's view at `now_ms`, read without changing anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Observation {
+    pub decision: Decision,
+    pub scan: VolumeScan,
+}
+
+/// Load the watermark under `agent_dir`, measure the volume in
+/// `sessions_root` since its last pass, and decide.
+///
+/// This neither runs a pass nor saves the watermark: whoever runs the pass
+/// saves [`Watermark::fresh`] when it starts. Because the volume is measured
+/// from the last pass, the saved counters are expected to be zero; a
+/// watermark advanced with [`Watermark::advance`] on a non-pass decision
+/// would count that volume twice.
+#[must_use]
+pub fn observe(
+    agent_dir: &Path,
+    sessions_root: &Path,
+    now_ms: i64,
+    utc_offset_minutes: i32,
+) -> Observation {
+    let watermark = Watermark::load(agent_dir, now_ms);
+    let scan = measure_volume(sessions_root, watermark.last_pass_at_ms);
+    let decision = decide(&watermark, scan.volume, now_ms, utc_offset_minutes);
+    Observation { decision, scan }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -399,6 +531,118 @@ mod tests {
             reason: String::new(),
         };
         assert_eq!(since.advance(volume, &ran, NOON), Watermark::fresh(NOON));
+    }
+
+    /// One session log line: a message row with `role` at `at_ms`.
+    fn message_row(role: &str, at_ms: i64) -> String {
+        let at = crate::session::manager::format_iso(at_ms);
+        format!(
+            r#"{{"type":"message","timestamp":"{at}","message":{{"role":"{role}","content":[]}}}}"#
+        ) + "\n"
+    }
+
+    fn write_log(dir: &Path, name: &str, rows: &[String]) {
+        std::fs::write(dir.join(name), rows.concat()).unwrap();
+    }
+
+    /// Rows are timed around a cutoff three hours before NOON, so every
+    /// fixture log (written now, after NOON) passes the modified-time check.
+    const SINCE: i64 = NOON - 3 * HOUR_MS;
+
+    #[test]
+    fn volume_counts_assistant_turns_sessions_and_bytes_since_the_cutoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let model_change = format!(
+            r#"{{"type":"model_change","timestamp":"{}","modelId":"m"}}"#,
+            crate::session::manager::format_iso(SINCE + 4 * MINUTE_MS)
+        ) + "\n";
+        let first = [
+            message_row("assistant", SINCE - MINUTE_MS),
+            message_row("user", SINCE),
+            message_row("assistant", SINCE + MINUTE_MS),
+            message_row("toolResult", SINCE + 2 * MINUTE_MS),
+            message_row("assistant", SINCE + 3 * MINUTE_MS),
+            model_change,
+        ];
+        let second = [
+            message_row("assistant", SINCE + 5 * MINUTE_MS),
+            message_row("toolResult", SINCE + 6 * MINUTE_MS),
+        ];
+        write_log(dir.path(), "first.jsonl", &first);
+        write_log(dir.path(), "second.jsonl", &second);
+        write_log(
+            dir.path(),
+            "old.jsonl",
+            &[message_row("assistant", SINCE - 2 * MINUTE_MS)],
+        );
+        write_log(
+            dir.path(),
+            "first.info-cache.json",
+            &[message_row("assistant", SINCE + MINUTE_MS)],
+        );
+
+        let counted_bytes = first[1..]
+            .iter()
+            .chain(&second)
+            .map(String::len)
+            .sum::<usize>();
+        assert_eq!(
+            measure_volume(dir.path(), SINCE),
+            VolumeScan {
+                volume: Volume {
+                    turns: 3,
+                    sessions: 2,
+                    bytes: counted_bytes as u64,
+                },
+                skipped: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn an_unreadable_log_is_skipped_and_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let row = message_row("assistant", SINCE);
+        write_log(dir.path(), "readable.jsonl", std::slice::from_ref(&row));
+        // A directory named like a log is listed but cannot be read as one.
+        std::fs::create_dir(dir.path().join("unreadable.jsonl")).unwrap();
+        assert_eq!(
+            measure_volume(dir.path(), SINCE),
+            VolumeScan {
+                volume: Volume {
+                    turns: 1,
+                    sessions: 1,
+                    bytes: row.len() as u64,
+                },
+                skipped: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn observe_decides_without_advancing_the_watermark() {
+        let agent_dir = tempfile::tempdir().unwrap();
+        let sessions = tempfile::tempdir().unwrap();
+        for index in 0..SESSION_THRESHOLD {
+            write_log(
+                sessions.path(),
+                &format!("session-{index}.jsonl"),
+                &[message_row("assistant", SINCE + HOUR_MS)],
+            );
+        }
+        let path = Watermark::fresh(SINCE).save(agent_dir.path()).unwrap();
+        let saved = std::fs::read(&path).unwrap();
+
+        for _ in 0..2 {
+            let observation = observe(agent_dir.path(), sessions.path(), NOON, UTC);
+            assert_eq!(
+                observation.decision,
+                Decision::Run {
+                    reason: "6 sessions >= 6".to_owned()
+                }
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), saved);
+        }
     }
 
     #[test]
