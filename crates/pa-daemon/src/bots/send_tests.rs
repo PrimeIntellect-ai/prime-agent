@@ -44,8 +44,8 @@ async fn a_bot_spawn_is_refused_until_the_user_opts_in() {
 }
 
 /// Inside a bot, the nested context decides: without it the spawn fails
-/// with the bot refusal (never a platform call), and the `bots=True` flag
-/// cannot pass the depth cap on.
+/// with the bot refusal (never a platform call), and the `bots=True`
+/// flag cannot pass on (a bot's children never spawn bots).
 #[tokio::test]
 async fn a_bot_without_the_nested_context_may_not_spawn_bots() {
     let dir = tempfile::tempdir().unwrap();
@@ -55,11 +55,10 @@ async fn a_bot_without_the_nested_context_may_not_spawn_bots() {
         .expect_err("a bot without the context refuses");
     assert_eq!(refused.to_string(), BOT_MAY_NOT_SPAWN_MESSAGE);
 
-    // With the context at the depth cap, both the spawn and the flag refuse.
+    // With the context, the plain spawn admits and the flag cannot pass on.
     let context = super::nested::NestedContext {
         bot_id: "bot-a".into(),
         owner_session_id: "owner-1".into(),
-        depth: super::MAX_BOT_DEPTH,
         max_bots: 10,
         max_cpu: 16,
         max_memory_gb: 32,
@@ -67,22 +66,6 @@ async fn a_bot_without_the_nested_context_may_not_spawn_bots() {
     };
     let path = super::nested::NestedContext::path_in(dir.path());
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, serde_json::to_string(&context).unwrap()).unwrap();
-    let refused = admit_nested_spawn(dir.path(), false)
-        .await
-        .expect_err("the depth cap refuses");
-    assert!(refused.to_string().contains("two levels"), "{refused}");
-    // The depth cap answer comes first for a flagged spawn too.
-    let refused = admit_nested_spawn(dir.path(), true)
-        .await
-        .expect_err("the depth cap refuses a flagged spawn");
-    assert!(refused.to_string().contains("two levels"), "{refused}");
-
-    // One level up, the plain spawn admits and the flag cannot pass on.
-    let context = super::nested::NestedContext {
-        depth: 1,
-        ..context
-    };
     std::fs::write(&path, serde_json::to_string(&context).unwrap()).unwrap();
     admit_nested_spawn(dir.path(), false)
         .await

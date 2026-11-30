@@ -8,10 +8,12 @@ use pa_types::daemon::DaemonCommand;
 use serde_json::{json, Value};
 
 use super::{
-    follows, pause_verdict, sync_deliveries, Follow, GuestCommands, PauseVerdict, PAUSE_GRACE,
+    boot_follows, follows, pause_verdict, sync_deliveries, Follow, GuestCommands, PauseVerdict,
+    PAUSE_GRACE,
 };
 use crate::bots::ledger::{recover_all, BotLedger, DeliveryState};
 use crate::bots::remote_parent::READ_PAGE_LINES;
+use crate::bots::BotStatus;
 use pa_core::session_engine::agent_messaging::DEFAULT_AGENT_MESSAGE_MAX_CHARS;
 
 /// The guest's bot session: its transcript rows and its owner outbox.
@@ -101,6 +103,40 @@ async fn sync(agent_dir: &std::path::Path, guest: &mut FakeGuest) -> Vec<String>
     .unwrap();
     let delivered = delivered.lock().unwrap().clone();
     delivered
+}
+
+/// The boot follower catches up running bots this daemon manages. A
+/// mirrored child row is its parent bot's daemon's to follow: following
+/// it here would pause a bot its parent still runs and prune the
+/// checkpoint its parent still points at.
+#[tokio::test(start_paused = true)]
+async fn the_boot_follower_skips_mirrored_children() {
+    let (_dir, _platform, manager) = crate::bots::tests::setup();
+    let owned = manager
+        .spawn(&crate::bots::tests::spec("bot-owned"))
+        .await
+        .unwrap();
+    manager
+        .spawn(&crate::bots::tests::spec("bot-mirrored"))
+        .await
+        .unwrap();
+    manager
+        .update("bot-mirrored", |record| {
+            record.parent_bot_id = Some("bot-a".to_string());
+        })
+        .unwrap();
+    let mirrored = manager.get("bot-mirrored").unwrap();
+
+    assert_eq!(owned.status, BotStatus::Running);
+    assert_eq!(mirrored.status, BotStatus::Running);
+    assert!(
+        boot_follows(&manager, &owned),
+        "an owned running bot is followed"
+    );
+    assert!(
+        !boot_follows(&manager, &mirrored),
+        "a mirrored child row is left to its parent bot"
+    );
 }
 
 #[tokio::test]

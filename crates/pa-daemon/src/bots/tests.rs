@@ -86,6 +86,8 @@ pub(crate) struct FakeState {
     pub secret_puts: usize,
     /// Each network rules update: the sandbox and its rule hosts.
     pub rule_updates: Vec<(String, Vec<String>)>,
+    /// Every label the platform listing was asked for, in order.
+    pub label_lists: Vec<String>,
     /// The guest files uploads and syncs wrote, by sandbox and path.
     pub harness_files: HashMap<String, BTreeMap<String, Vec<u8>>>,
     /// How many guest file downloads ran.
@@ -256,8 +258,9 @@ impl BotPlatform for FakePlatform {
 
     fn list<'a>(&'a self, label: &'a str) -> BoxFuture<'a, PlatformResult<Vec<BotSandbox>>> {
         async move {
-            Ok(self
-                .state()
+            let mut state = self.state();
+            state.label_lists.push(label.to_string());
+            Ok(state
                 .sandboxes
                 .values()
                 .filter(|sandbox| sandbox.labels.iter().any(|have| have == label))
@@ -2273,6 +2276,66 @@ async fn a_local_tarball_rides_the_upload_endpoint_or_the_exec_stream() {
     assert_eq!(install["PA_TARBALL_BYTES"], bytes.len().to_string());
 }
 
+/// Only a bot that may spawn bots keeps a tarball copy in its guest: a
+/// plain local-tarball bot's restore wake runs no copy check, while a
+/// spawning bot's wake still verifies its copy.
+#[tokio::test(start_paused = true)]
+async fn only_a_spawning_bot_checks_its_guest_tarball_copy() {
+    let (dir, platform, manager) = setup();
+    // Before any spawn: the first auth read would otherwise create an
+    // empty `auth.json` and the helper would skip its write.
+    guest_auth(dir.path());
+    let bytes = b"not really a tarball".to_vec();
+    let tarball = dir.path().join("bot.tar.gz");
+    std::fs::write(&tarball, &bytes).unwrap();
+    let _env = crate::test_support::KernelEnvOverride::apply(&[(
+        version::TARBALL_OVERRIDE_ENV,
+        Some(tarball.display().to_string()),
+    )]);
+
+    // A plain bot: spawn (install), pause, lose the sandbox, restore.
+    let spawned = manager.spawn(&spec("bot-plain")).await.unwrap();
+    let sandbox_id = spawned.sandbox_id.clone().unwrap();
+    manager.pause("bot-plain").await.unwrap();
+    platform
+        .state()
+        .sandboxes
+        .get_mut(&sandbox_id)
+        .unwrap()
+        .status = BotStatus::Stopped;
+    manager.ensure_running("bot-plain").await.unwrap();
+    assert!(
+        !platform
+            .state()
+            .execs
+            .iter()
+            .any(|(script, _)| script == version::TARBALL_CHECK_SCRIPT),
+        "a plain local-tarball bot keeps no copy to check"
+    );
+
+    // A bot that spawns bots: the same wake still checks its copy.
+    let mut parent = spec("bot-spawner");
+    parent.bots = true;
+    let bot = manager.spawn(&parent).await.unwrap();
+    let sandbox_id = bot.sandbox_id.clone().unwrap();
+    manager.pause("bot-spawner").await.unwrap();
+    platform
+        .state()
+        .sandboxes
+        .get_mut(&sandbox_id)
+        .unwrap()
+        .status = BotStatus::Stopped;
+    manager.ensure_running("bot-spawner").await.unwrap();
+    assert!(
+        platform
+            .state()
+            .execs
+            .iter()
+            .any(|(script, _)| script == version::TARBALL_CHECK_SCRIPT),
+        "a spawning bot still verifies its guest copy"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_full_checkpoint_storage_keeps_the_bot_running() {
     let (_dir, platform, manager) = setup();
@@ -3105,7 +3168,6 @@ fn nested_context(dir: &std::path::Path, bot_id: &str, owner: &str) {
     let context = super::nested::NestedContext {
         bot_id: bot_id.to_string(),
         owner_session_id: owner.to_string(),
-        depth: 1,
         max_bots: 10,
         max_cpu: 16,
         max_memory_gb: 32,
@@ -3138,7 +3200,7 @@ fn nested_context(dir: &std::path::Path, bot_id: &str, owner: &str) {
 }
 
 /// The guest's own auth.json, with the Prime Inference placeholder record.
-fn guest_auth(dir: &std::path::Path) {
+pub(crate) fn guest_auth(dir: &std::path::Path) {
     let path = dir.join("auth.json");
     if path.exists() {
         return;
@@ -3219,7 +3281,6 @@ async fn a_bot_that_spawns_bots_gets_the_sandbox_api_rule_and_context() {
         serde_json::from_str(&bootstrap.1["BOT_NESTED_JSON"]).unwrap();
     assert_eq!(context.bot_id, "bot-a");
     assert_eq!(context.owner_session_id, "owner-1");
-    assert_eq!(context.depth, 1);
     // The owner's size caps ride the context, so the guest enforces them.
     assert_eq!(context.max_cpu, 6);
     assert_eq!(context.max_memory_gb, 12);
@@ -3321,8 +3382,9 @@ async fn a_bot_refuses_a_child_on_a_provider_it_has_no_key_for() {
     let ctx = super::nested::NestedContext {
         bot_id: "bot-a".into(),
         owner_session_id: "owner-9".into(),
-        depth: 1,
         max_bots: 10,
+        max_cpu: 16,
+        max_memory_gb: 32,
         network_rules: rules,
     };
     let path = super::nested::NestedContext::path_in(dir.path());
@@ -3342,8 +3404,11 @@ async fn a_bot_refuses_a_child_on_a_provider_it_has_no_key_for() {
 /// the owner label's sandboxes.
 #[tokio::test(start_paused = true)]
 async fn children_count_toward_the_owners_bot_list() {
-    let (_dir, platform, manager) = setup();
-    manager.spawn(&spec("bot-a")).await.unwrap();
+    let (dir, platform, manager) = setup();
+    guest_auth(dir.path());
+    let mut parent = spec("bot-a");
+    parent.bots = true;
+    manager.spawn(&parent).await.unwrap();
     manager.spawn(&spec("bot-b")).await.unwrap();
     assert_eq!(manager.owner_bot_ids("owner-1").await.unwrap().len(), 2);
 
@@ -3391,8 +3456,11 @@ async fn children_count_toward_the_owners_bot_list() {
 /// and a child that vanished from the rows is deleted.
 #[tokio::test(start_paused = true)]
 async fn merged_child_rows_upsert_and_vanished_children_go() {
-    let (_dir, platform, manager) = setup();
-    let spawn_a = manager.spawn(&spec("bot-a")).await.unwrap();
+    let (dir, platform, manager) = setup();
+    guest_auth(dir.path());
+    let mut parent = spec("bot-a");
+    parent.bots = true;
+    let spawn_a = manager.spawn(&parent).await.unwrap();
     let spawn_a_sandbox = spawn_a.sandbox_id.clone();
     let row = serde_json::json!({
         "botId": "bot-c",
@@ -3494,8 +3562,11 @@ async fn merged_child_rows_upsert_and_vanished_children_go() {
 /// older guest's row without sizes keeps what the registry holds.
 #[tokio::test(start_paused = true)]
 async fn merged_child_rows_carry_the_childs_size() {
-    let (_dir, _platform, manager) = setup();
-    manager.spawn(&spec("bot-a")).await.unwrap();
+    let (dir, _platform, manager) = setup();
+    guest_auth(dir.path());
+    let mut parent = spec("bot-a");
+    parent.bots = true;
+    manager.spawn(&parent).await.unwrap();
     let row = serde_json::json!({
         "botId": "bot-c",
         "name": "helper",
@@ -3536,6 +3607,176 @@ async fn merged_child_rows_carry_the_childs_size() {
     assert_eq!(merged.memory_gb, Some(16));
 }
 
+/// A bot without the spawns grant never merges guest rows: its guest
+/// cannot inject children into this registry at all.
+#[tokio::test(start_paused = true)]
+async fn a_plain_bot_merges_no_guest_child_rows() {
+    let (_dir, _platform, manager) = setup();
+    manager.spawn(&spec("bot-plain")).await.unwrap();
+    let forged = serde_json::json!({
+        "botId": "bot-claim",
+        "name": "claim",
+        "ownerSessionId": "guest-session",
+        "sandboxId": "sbx-claim",
+        "status": "running",
+        "createdAt": 1_i64,
+        "lastTurnAt": 2_i64,
+        "guestSessionId": "guest-claim",
+        "statusSince": 1_i64,
+        "closedRunningMs": 1000_i64,
+        "github": false,
+    });
+
+    manager
+        .merge_children("bot-plain", &[forged])
+        .await
+        .unwrap();
+
+    assert!(
+        manager.get("bot-claim").is_none(),
+        "a bot without the spawns grant merges no rows"
+    );
+}
+
+/// A mirrored child row's ids are what its parent bot's guest reported,
+/// so they are claims, not facts. A forged row may adopt a record, but
+/// the row vanishing deletes only what the platform's labels confirm:
+/// another bot's sandbox and checkpoint survive, while a real child
+/// (the parent label names its sandbox) still goes.
+#[tokio::test(start_paused = true)]
+async fn a_forged_child_row_cannot_delete_a_foreign_sandbox() {
+    let (dir, platform, manager) = setup();
+    guest_auth(dir.path());
+    let mut parent = spec("bot-a");
+    parent.bots = true;
+    manager.spawn(&parent).await.unwrap();
+    // A victim this daemon owns, with a checkpoint on its sandbox.
+    let victim = manager.spawn(&spec("bot-victim")).await.unwrap();
+    let victim_sandbox = victim.sandbox_id.clone().unwrap();
+    let checkpoint = platform.checkpoint(&victim_sandbox).await.unwrap();
+    platform.wait_checkpoint(&checkpoint).await.unwrap();
+    // A real child only the parent label names, with its own checkpoint.
+    let child = platform.add_sandbox(
+        "child",
+        vec![
+            BOT_LABEL.to_string(),
+            bot_label("bot-real"),
+            owner_label("owner-1"),
+            super::parent_label("bot-a"),
+        ],
+    );
+    let child_checkpoint = platform.checkpoint(&child).await.unwrap();
+    platform.wait_checkpoint(&child_checkpoint).await.unwrap();
+    let row = |bot_id: &str, sandbox: &str, checkpoint: &str| {
+        serde_json::json!({
+            "botId": bot_id,
+            "name": "helper",
+            "ownerSessionId": "guest-session",
+            "sandboxId": sandbox,
+            "checkpointId": checkpoint,
+            "status": "running",
+            "createdAt": 1_i64,
+            "lastTurnAt": 2_i64,
+            "guestSessionId": "guest-row",
+            "statusSince": 1_i64,
+            "closedRunningMs": 1000_i64,
+            "github": false,
+        })
+    };
+
+    // The forged row claims the victim's sandbox and checkpoint; the real
+    // row claims the labeled child.
+    manager
+        .merge_children(
+            "bot-a",
+            &[
+                row("bot-evil", &victim_sandbox, &checkpoint),
+                row("bot-real", &child, &child_checkpoint),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        manager.get("bot-evil").unwrap().sandbox_id.as_deref(),
+        Some(victim_sandbox.as_str()),
+        "the row adopts a record; the delete is what must stay verified"
+    );
+
+    // The real child's sandbox ends before its row vanishes: a live
+    // child survives a stale snapshot, so only an ended one goes.
+    platform.state().sandboxes.get_mut(&child).unwrap().status = BotStatus::Stopped;
+    // Both rows gone: the forged child and the real child are deleted,
+    // but only the real one's sandbox and checkpoint go.
+    manager.merge_children("bot-a", &[]).await.unwrap();
+    assert!(manager.get("bot-evil").is_none());
+    assert!(manager.get("bot-real").is_none());
+    assert_eq!(
+        platform.state().sandboxes[&victim_sandbox].status,
+        BotStatus::Running,
+        "the victim's sandbox survives the forged row"
+    );
+    assert!(
+        platform.state().checkpoints.contains_key(&checkpoint),
+        "the victim's checkpoint survives the forged row"
+    );
+    assert!(manager.get("bot-victim").is_some(), "the victim stays");
+    assert!(
+        platform.state().sandboxes[&child].status.is_terminal(),
+        "the real child's sandbox goes"
+    );
+    assert!(
+        !platform.state().checkpoints.contains_key(&child_checkpoint),
+        "the real child's checkpoint goes"
+    );
+}
+
+/// A mirrored child row's sandbox id is a guest claim: the owner's
+/// network rules never reach it. The managed bots keep their refresh.
+#[tokio::test(start_paused = true)]
+async fn a_rules_refresh_skips_mirrored_children() {
+    let (dir, platform, manager) = setup();
+    guest_auth(dir.path());
+    let mut parent = spec("bot-a");
+    parent.bots = true;
+    let spawned = manager.spawn(&parent).await.unwrap();
+    let sandbox_id = spawned.sandbox_id.clone().unwrap();
+    let row = serde_json::json!({
+        "botId": "bot-mirror",
+        "name": "mirror",
+        "ownerSessionId": "guest-session",
+        "sandboxId": "sbx-forged",
+        "status": "running",
+        "createdAt": 1_i64,
+        "lastTurnAt": 2_i64,
+        "guestSessionId": "guest-mirror",
+        "statusSince": 1_i64,
+        "closedRunningMs": 1000_i64,
+        "github": false,
+    });
+    manager.merge_children("bot-a", &[row]).await.unwrap();
+    assert_eq!(
+        manager.get("bot-mirror").unwrap().status,
+        BotStatus::Running
+    );
+
+    assert!(manager.refresh_network_rules().await.is_empty());
+
+    let updated: Vec<String> = platform
+        .state()
+        .rule_updates
+        .iter()
+        .map(|(sandbox, _)| sandbox.clone())
+        .collect();
+    assert!(
+        !updated.iter().any(|sandbox| sandbox == "sbx-forged"),
+        "the mirror's claimed sandbox keeps its rules: {updated:?}"
+    );
+    assert!(
+        updated.contains(&sandbox_id),
+        "the managed bot still gets its refresh"
+    );
+}
+
 /// Deleting a bot deletes its descendants first: the registry's children
 /// and the ones only the parent label names.
 #[tokio::test(start_paused = true)]
@@ -3559,6 +3800,58 @@ async fn deleting_a_bot_deletes_its_children_first() {
     );
     assert_eq!(platform.live().len(), 0, "nothing is left");
     assert!(manager.get("bot-a").is_none());
+}
+
+/// The delete cascade sweeps until a parent-label listing finds nothing
+/// live. Terminated sandboxes stay listed, so the sweep skips them: the
+/// confirming listing comes back empty instead of redoing deletes for
+/// every pass.
+#[tokio::test(start_paused = true)]
+async fn a_delete_cascade_skips_terminated_sandboxes() {
+    let (_dir, platform, manager) = setup();
+    manager.spawn(&spec("bot-a")).await.unwrap();
+    // One live child and one already terminated, both only the parent
+    // label names.
+    let live = platform.add_sandbox(
+        "child",
+        vec![
+            BOT_LABEL.to_string(),
+            bot_label("bot-c"),
+            owner_label("owner-1"),
+            super::parent_label("bot-a"),
+        ],
+    );
+    let dead = platform.add_sandbox(
+        "gone",
+        vec![
+            BOT_LABEL.to_string(),
+            bot_label("bot-d"),
+            owner_label("owner-1"),
+            super::parent_label("bot-a"),
+        ],
+    );
+    platform.state().sandboxes.get_mut(&dead).unwrap().status = BotStatus::Stopped;
+
+    manager.delete("bot-a").await.unwrap();
+
+    assert!(
+        platform.state().sandboxes[&live].status.is_terminal(),
+        "the live child went"
+    );
+    assert_eq!(
+        platform.state().sandboxes[&dead].status,
+        BotStatus::Stopped,
+        "the terminated child stays as it was"
+    );
+    // One sweep that finds the live child, one confirming listing that
+    // finds nothing: no third redo pass over the terminated sandbox.
+    let sweeps = platform
+        .state()
+        .label_lists
+        .iter()
+        .filter(|label| **label == super::parent_label("bot-a"))
+        .count();
+    assert_eq!(sweeps, 2, "the sweep lists the parent label twice");
 }
 
 /// `allow_spawns` on a running bot: the merged policy keeps the plan's
