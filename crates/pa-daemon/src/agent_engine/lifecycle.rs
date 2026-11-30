@@ -957,8 +957,9 @@ impl AgentSessionEngine {
             })
         };
         // The `transport` setting reaches every request that did not pin one:
-        // side questions and compaction choose SSE explicitly and keep it, and
-        // `Auto` leaves the choice to the provider.
+        // side questions choose SSE explicitly and keep it, and `Auto` leaves
+        // the choice to the provider. Compaction and summaries never reach
+        // this stream; they call the provider directly over SSE.
         *self.transport.write().expect("transport lock") =
             pa_core::settings::SettingsManager::create(self.cwd(), &self.config.agent_dir)
                 .get_transport();
