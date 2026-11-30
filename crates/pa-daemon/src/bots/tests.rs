@@ -67,8 +67,12 @@ pub(crate) struct FakeState {
     /// The guest lacks the installer's tools (node, gh): the version probe
     /// reports nothing until an install succeeds.
     pub guest_tools_missing: bool,
-    /// A relay that ends with this before its hello (exit code and stderr).
-    pub relay_end: Option<String>,
+    /// A relay that ends with this before its hello.
+    pub relay_end: Option<super::exec_stream::ExecEnd>,
+    /// The bytes the next `tar` stream serves (a gzip archive).
+    pub tar_bytes: Vec<u8>,
+    /// How the next `tar` stream ends; a clean exit when `None`.
+    pub tar_end: Option<super::exec_stream::ExecEnd>,
     /// The version a linked guest says hello with; `None` = this build's.
     pub guest_app_version: Option<String>,
     /// The guest ends of open links: (its stdout, its stdin).
@@ -594,6 +598,34 @@ impl BotPlatform for FakePlatform {
         command: &'a CommandSpec,
     ) -> BoxFuture<'a, PlatformResult<ExecStreamHalves>> {
         async move {
+            if command.cmd == "tar" {
+                // A file pull: the guest streams one gzip archive, then
+                // its tar ends however the test scripted it.
+                let (bytes, end) = {
+                    let mut state = self.state();
+                    if state.sandbox(sandbox_id)?.status != BotStatus::Running {
+                        return Err(PlatformError::Transient("gateway not ready".into()));
+                    }
+                    (
+                        state.tar_bytes.clone(),
+                        state
+                            .tar_end
+                            .clone()
+                            .unwrap_or_else(|| super::exec_stream::ExecEnd {
+                                exit_code: Some(0),
+                                ..super::exec_stream::ExecEnd::default()
+                            }),
+                    )
+                };
+                let (read, mut guest_stdout) = tokio::io::duplex(64 * 1024);
+                let (guest_stdin, write) = tokio::io::duplex(64 * 1024);
+                let (ended_send, ended) = tokio::sync::oneshot::channel();
+                guest_stdout.write_all(&bytes).await.unwrap();
+                drop(guest_stdout);
+                drop(guest_stdin);
+                let _ = ended_send.send(end);
+                return Ok(ExecStreamHalves { read, write, ended });
+            }
             assert_eq!(command.args[1], super::link::RELAY_SCRIPT);
             let version = {
                 let mut state = self.state();
@@ -2638,6 +2670,39 @@ async fn the_bootstrap_settings_write_waits_for_the_guest_lock() {
         serde_json::from_str(&std::fs::read_to_string(agent.join("mcp-connections.json")).unwrap())
             .unwrap();
     assert_eq!(connections["connections"]["linear-2"]["url"], "https://x");
+}
+
+/// A guest settings file with `"mcpServers": null` still merges the
+/// bot's MCP servers: the null is normalized like any non-object value,
+/// instead of raising on the update and exiting the bootstrap before
+/// the daemon starts.
+#[tokio::test]
+async fn a_null_mcp_servers_field_still_merges_the_bot_servers() {
+    let home = tempfile::tempdir().unwrap();
+    let agent = home.path().join(".prime").join("agent");
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::write(agent.join("settings.json"), r#"{"mcpServers": null}"#).unwrap();
+    let status = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(super::manager::GUEST_SETTINGS_PY)
+        .env("HOME", home.path())
+        .env("BOT_FACTORY_ENABLED", "false")
+        .env(
+            "BOT_MCP_SERVERS",
+            r#"{"alpha": {"type": "http", "url": "https://alpha.example.org/mcp"}}"#,
+        )
+        .env_remove("BOT_MCP_CONNECTIONS")
+        .status()
+        .expect("python3");
+    assert!(status.success());
+    let merged: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(agent.join("settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(merged["factory"]["enabled"], false);
+    assert_eq!(
+        merged["mcpServers"]["alpha"]["url"],
+        "https://alpha.example.org/mcp"
+    );
 }
 
 /// What [`live_ask`] returns for a turn that ended without an answer.

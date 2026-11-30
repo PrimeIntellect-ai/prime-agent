@@ -1632,6 +1632,7 @@ dependencies = [
  "anyhow",
  "base64",
  "filetime",
+ "flate2",
  "futures",
  "globset",
  "hmac",

@@ -94,7 +94,14 @@ def settings_update(settings):
         settings = {}
     settings.setdefault("factory", {})["enabled"] = os.environ["BOT_FACTORY_ENABLED"] == "true"
     if os.environ.get("BOT_MCP_SERVERS"):
-        settings.setdefault("mcpServers", {}).update(json.loads(os.environ["BOT_MCP_SERVERS"]))
+        # A null (or non-object) mcpServers is normalized, not trusted:
+        # setdefault would keep it and the update below would raise,
+        # exiting the bootstrap before the daemon starts.
+        mcp = settings.get("mcpServers")
+        if not isinstance(mcp, dict):
+            mcp = {}
+            settings["mcpServers"] = mcp
+        mcp.update(json.loads(os.environ["BOT_MCP_SERVERS"]))
     if os.environ.get("BOT_NESTED_JSON"):
         # This bot may spawn bots: the guest spawn gate opens. An explicit
         # non-object "bots" value is normalized, not trusted.
@@ -2238,7 +2245,7 @@ impl BotManager {
         provider: Option<&str>,
         github: bool,
     ) -> Result<(GuestCredentials, Vec<String>, Option<String>)> {
-        let logins = self.logins.prepare(provider.unwrap_or_default()).await?;
+        let mut logins = self.logins.prepare(provider.unwrap_or_default()).await?;
         let key_provider =
             provider.filter(|provider| !logins.providers.iter().any(|login| login == provider));
         let mut credentials = retry(|| {
@@ -2291,22 +2298,39 @@ impl BotManager {
         }
         let mut providers = logins.providers;
         let mut guest = logins.guest;
-        // MCP hosts come last; past the platform's host limit they stay home.
+        // MCP hosts come last; past the platform's host limit they stay
+        // home. The fit is decided BEFORE the refresh: an MCP login that
+        // does not fit is never refreshed, so its token is never
+        // uploaded for a sandbox that cannot use it.
+        let mut taken: std::collections::BTreeSet<String> =
+            credentials.network_rules.keys().cloned().collect();
         let mut left_out = Vec::new();
-        for injection in logins.mcp {
-            let fits = credentials.network_rules.len() + injection.rules.len()
-                <= super::secrets::MAX_RULE_HOSTS
-                && injection
-                    .rules
-                    .keys()
-                    .all(|host| !credentials.network_rules.contains_key(host));
-            if !fits {
+        let mut injections = Vec::new();
+        for injection in std::mem::take(&mut logins.mcp) {
+            let fits = taken.len() + injection.rules.len() <= super::secrets::MAX_RULE_HOSTS
+                && injection.rules.keys().all(|host| !taken.contains(host));
+            if fits {
+                taken.extend(injection.rules.keys().cloned());
+                injections.push(injection);
+            } else {
                 left_out.push(injection.provider);
-                continue;
             }
-            credentials.network_rules.extend(injection.rules);
-            guest.insert(injection.provider.clone(), injection.guest);
-            providers.push(injection.provider);
+        }
+        let mut picked = Vec::new();
+        for candidate in &logins.mcp_candidates {
+            if taken.len() < super::secrets::MAX_RULE_HOSTS && !taken.contains(&candidate.host) {
+                taken.insert(candidate.host.clone());
+                picked.push(candidate.clone());
+            } else {
+                left_out.push(candidate.provider.clone());
+            }
+        }
+        if !picked.is_empty() {
+            let (mut injected, mcp_servers, mcp_connections) =
+                self.logins.prepare_mcp(&picked).await?;
+            injections.append(&mut injected);
+            logins.mcp_servers.extend(mcp_servers);
+            logins.mcp_connections.extend(mcp_connections);
         }
         if !left_out.is_empty() {
             eprintln!(
@@ -2315,6 +2339,11 @@ impl BotManager {
                 super::secrets::MAX_RULE_HOSTS,
                 left_out.join(", ")
             );
+        }
+        for injection in injections {
+            credentials.network_rules.extend(injection.rules);
+            guest.insert(injection.provider.clone(), injection.guest);
+            providers.push(injection.provider);
         }
         let injected = |entries: BTreeMap<String, Value>| -> Option<Value> {
             let entries: serde_json::Map<String, Value> = entries
