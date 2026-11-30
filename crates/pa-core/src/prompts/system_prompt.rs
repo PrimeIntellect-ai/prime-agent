@@ -288,7 +288,9 @@ fn environment_section(options: &BuildSystemPromptOptions) -> String {
         format!("Working directory: {cwd}"),
         format!("Conversation log: {messages_path}"),
     ];
-    lines.push(if options.model_input.contains(&ModelInput::Image) {
+    lines.push(if options.settings.get_block_images() {
+        "Image input: images are disabled by settings; `attach_image` errors.".to_string()
+    } else if options.model_input.contains(&ModelInput::Image) {
         "Image input: this model can see images; `attach_image` loads them into context."
             .to_string()
     } else {
@@ -670,6 +672,17 @@ mod tests {
             no_inbox.contains(NOTIFICATION) && !no_inbox.contains(INBOX),
             "an inbox-disabled session gets the cell-done notification"
         );
+    }
+
+    #[test]
+    fn blocked_images_replace_the_vision_line_on_an_image_capable_model() {
+        let mut fixture = Fixture::new();
+        fixture.settings.set_block_images(true).unwrap();
+        let mut options = fixture.options();
+        options.model_input = &[ModelInput::Text, ModelInput::Image];
+        let prompt = build_system_prompt(&options);
+        assert!(prompt.contains("Image input: images are disabled by settings"));
+        assert!(!prompt.contains("this model can see images"));
     }
 
     #[test]

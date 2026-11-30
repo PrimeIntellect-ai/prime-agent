@@ -1,0 +1,1 @@
+- `images.blockImages` now also refuses Decision API requests that carry images, and turning it on in a project's `.prime/agent/settings.json` blocks images too (a project can turn the block on but not off). With the block on, the system prompt says images are disabled instead of saying the model can see them.

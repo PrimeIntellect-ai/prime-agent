@@ -195,42 +195,6 @@ pub fn factory_enabled(agent_dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// The `images.blockImages` privacy gate (default off), read the same strict
-/// way as `factory_enabled`: the parsed GLOBAL document must carry `images`
-/// as an object with a `blockImages` boolean, so a missing key, a malformed
-/// block or a corrupt file all read as "images allowed" only where the user
-/// never opted in. The read is GLOBAL SCOPE ONLY for the same reason trace
-/// sharing is: a checked-out project's `.prime/agent/settings.json` is data,
-/// and a privacy switch must belong to the machine's owner.
-#[must_use]
-pub fn images_blocked_in(document: &serde_json::Value) -> bool {
-    document
-        .get("images")
-        .and_then(|images| images.get("blockImages"))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
-}
-
-/// The `images.blockImages` opt-in read from the agent dir's settings.json.
-/// A missing or unreadable file reads as "images allowed", so an unreadable
-/// document can never silently start blocking a working session; the gate
-/// is the user's explicit opt-in.
-#[must_use]
-pub fn images_blocked(agent_dir: &Path) -> bool {
-    let Ok(raw) = std::fs::read_to_string(agent_dir.join(FACTORY_SETTINGS_FILE_NAME)) else {
-        return false;
-    };
-    let Ok(document) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return false;
-    };
-    images_blocked_in(&document)
-}
-
-/// The refusal an image prompt gets while `images.blockImages` is set: it
-/// names the setting so the user can find the switch.
-pub const IMAGES_BLOCKED_MESSAGE: &str =
-    "images are disabled by settings (images.blockImages); send text only, or set images.blockImages=false";
-
 /// Load harness state; a corrupt or unreadable file degrades to empty rather
 /// than throwing (prompt builds run on every turn).
 ///
@@ -682,38 +646,6 @@ mod tests {
             });
         assert!(result.is_err());
         assert_eq!(std::fs::read(path).unwrap(), before);
-    }
-
-    #[test]
-    fn images_block_reads_the_setting_and_defaults_to_allowed() {
-        let tmp = tempfile::tempdir().unwrap();
-        // No settings file: images are allowed (the gate is an explicit opt-in).
-        assert!(!images_blocked(tmp.path()));
-        std::fs::write(
-            tmp.path().join(FACTORY_SETTINGS_FILE_NAME),
-            r#"{"images": {"blockImages": true}}"#,
-        )
-        .unwrap();
-        assert!(images_blocked(tmp.path()));
-        // An explicit false allows them again.
-        std::fs::write(
-            tmp.path().join(FACTORY_SETTINGS_FILE_NAME),
-            r#"{"images": {"blockImages": false}}"#,
-        )
-        .unwrap();
-        assert!(!images_blocked(tmp.path()));
-        // A wrong-typed value reads as unset, and unset means allowed.
-        std::fs::write(
-            tmp.path().join(FACTORY_SETTINGS_FILE_NAME),
-            r#"{"images": {"blockImages": "yes"}}"#,
-        )
-        .unwrap();
-        assert!(!images_blocked(tmp.path()));
-        // A corrupt document cannot start blocking a working session.
-        std::fs::write(tmp.path().join(FACTORY_SETTINGS_FILE_NAME), "{not json").unwrap();
-        assert!(!images_blocked(tmp.path()));
-        // The refusal names the setting so a user can find the switch.
-        assert!(IMAGES_BLOCKED_MESSAGE.contains("images.blockImages"));
     }
 
     #[test]
