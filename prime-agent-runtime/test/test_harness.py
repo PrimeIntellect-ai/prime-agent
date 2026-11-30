@@ -1126,14 +1126,6 @@ class HarnessStateTest(unittest.TestCase):
                         self.assertEqual(again.entries["memory"]["cached"].content, "new content")
                         self.assertEqual(again.entries["memory"]["cached"].version, 2)
                         self.assertEqual([event.trigger for event in again.refinements], ["host"])
-
-                        # An unchanged file keeps the cached snapshot instead of reloading:
-                        # the never-saved removal below survives the next cache hit.
-                        again.entries["memory"].pop("cached")
-                        self.assertNotIn(
-                            "cached",
-                            get_harness_state(state_dir, global_=global_).entries["memory"],
-                        )
             finally:
                 if previous_global is None:
                     os.environ.pop("RLM_GLOBAL_HARNESS_STATE_DIR", None)

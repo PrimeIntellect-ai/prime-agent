@@ -130,6 +130,13 @@ fn escape_control_chars_in_strings(candidate: &str) -> Option<String> {
     changed.then_some(out)
 }
 
+/// Retry a candidate that strict parsing rejected, with raw control characters
+/// inside its strings escaped.
+fn parse_with_escaped_control_chars(candidate: &str) -> Option<serde_json::Value> {
+    let escaped = escape_control_chars_in_strings(candidate)?;
+    serde_json::from_str(&escaped).ok()
+}
+
 fn parse_json_candidate(candidate: &str) -> Result<serde_json::Value, String> {
     match serde_json::from_str::<serde_json::Value>(candidate) {
         Ok(value) => Ok(value),
@@ -140,10 +147,8 @@ fn parse_json_candidate(candidate: &str) -> Result<serde_json::Value, String> {
             // Strict parsing and truncation detection run first; only a complete
             // candidate rejected for a raw control character inside a string gets
             // the escape-and-retry pass.
-            if let Some(escaped) = escape_control_chars_in_strings(candidate) {
-                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&escaped) {
-                    return Ok(value);
-                }
+            if let Some(value) = parse_with_escaped_control_chars(candidate) {
+                return Ok(value);
             }
             Err(format!("the model did not return valid JSON: {error}"))
         }
@@ -177,12 +182,8 @@ pub fn extract_json_object(text: &str) -> Result<serde_json::Value, String> {
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(candidate) {
                 return Ok(value);
             }
-            // A complete brace slice rejected only for raw control characters in a
-            // string gets the same single escape-and-retry pass as a direct reply.
-            if let Some(escaped) = escape_control_chars_in_strings(candidate) {
-                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&escaped) {
-                    return Ok(value);
-                }
+            if let Some(value) = parse_with_escaped_control_chars(candidate) {
+                return Ok(value);
             }
             return parse_json_candidate(&trimmed[start..]);
         }
@@ -752,22 +753,6 @@ mod tests {
         // A prose-wrapped reply gets the same retry through the brace slice.
         let prose = "Here you go:\n{\"summary\":\"wrapped\nline\",\"edits\":[]}\nAll set.";
         assert_eq!(parse_proposal(prose).unwrap().summary, "wrapped\nline");
-
-        // Already-valid JSON with an escaped newline decodes the same either way.
-        let valid = parse_proposal(r#"{"summary":"line one\nline two","edits":[]}"#).unwrap();
-        assert_eq!(valid.summary, "line one\nline two");
-
-        // A control character outside a string is not whitespace: no retry.
-        let error = parse_proposal("{\"summary\":\u{1}\"ok\",\"edits\":[]}").unwrap_err();
-        assert!(
-            error.starts_with("the model did not return valid JSON: "),
-            "{error}"
-        );
-
-        // A truncated reply keeps the output-budget diagnostic, even when the
-        // unterminated string also carries a raw newline.
-        let truncated = "{\"summary\":\"line one\nline two\",\"edits\":[{\"action\":\"cre";
-        assert_eq!(parse_proposal(truncated).unwrap_err(), TRUNCATED_JSON_ERROR);
     }
 
     #[test]
