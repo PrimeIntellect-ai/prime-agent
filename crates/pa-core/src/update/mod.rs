@@ -54,7 +54,7 @@ pub const INSECURE_UPDATE_URL_MESSAGE: &str =
 fn update_client() -> reqwest::Client {
     pa_ai::utils::tls::http_client_builder()
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 10 {
+            if attempt.previous().len() > 10 {
                 attempt.error("too many redirects")
             } else if is_secure_update_url(attempt.url().as_str()) {
                 attempt.follow()
