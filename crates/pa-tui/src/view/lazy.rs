@@ -625,7 +625,7 @@ impl AgentView {
         };
         let entry = &self.chat[index];
         // TS `precededByToolActivity` = the compact set.
-        let preceded_by_tool = index > 0 && Self::is_compact_neighbor(&self.chat[index - 1]);
+        let preceded_by_tool = self.preceded_by_tool_activity(index);
         let spacing = self.entry_spacing(index, entry, index == 0, preceded_by_tool);
         if Self::entry_cacheable(entry) {
             if let Some(layout) = &self.entry_layout[index][detail] {

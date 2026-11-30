@@ -306,8 +306,8 @@ impl AgentView {
         let mut offsets = Vec::with_capacity(self.chat.len() + 1);
         offsets.push(splash.len());
         let mut first = true;
-        let mut preceded_by_tool_activity = false;
         for (index, entry) in self.chat.iter().enumerate() {
+            let preceded_by_tool_activity = self.preceded_by_tool_activity(index);
             let spacing = self.entry_spacing(index, entry, first, preceded_by_tool_activity);
             let cacheable = Self::entry_cacheable(entry);
             let cached_height = self.entry_heights[index][detail]
@@ -318,8 +318,6 @@ impl AgentView {
                 self.entry_heights[index][detail] = Some((spacing, count));
             }
             offsets.push(offsets.last().copied().unwrap_or(0) + count);
-            // TS `precededByToolActivity` = the compact set.
-            preceded_by_tool_activity = Self::is_compact_neighbor(entry);
             first = false;
         }
         let tail = self.render_transcript_tail(width);

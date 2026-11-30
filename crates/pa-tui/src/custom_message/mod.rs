@@ -30,15 +30,15 @@
 //! notices still drive their turn (the daemon's `followUp` notice action is
 //! unchanged); only the transcript row's class moves.
 //!
-//! The inbox notice rows (`inbox_notice`: the daemon agent-inbox arrival
-//! and reminder notices) render in their own class — daemon-attributed
-//! mail, never user input. Collapsed, a run of consecutive notices paints
-//! one dim counter line (`inbox_counter`); expanded, each notice paints the
-//! envelope summary line over its notice text.
+//! Received mail and the inbox notices (`agent_message`, `inbox_notice`:
+//! the daemon agent-inbox arrival and reminder notices) render no chat
+//! rows: they still reach the model, the session log, and the session
+//! wake, but a row per message is too much noise (operator ruling
+//! 2026-11-29). The notice renderers stay for the cell's own
+//! `rlm.inbox.read` output.
 
 pub(crate) mod geometry;
 pub(crate) mod inbox_counter;
-pub(crate) use geometry::agent_message_body_count;
 pub(crate) mod injected_prompt;
 pub(crate) mod refinement;
 pub(crate) mod render;
@@ -187,11 +187,10 @@ pub struct CustomPanelRow {
 }
 
 /// The transcript entries for one `custom`-role message, mirroring the TS
-/// dispatch order: slash rows, compaction and refinement outcomes, agent
-/// messages (the received agent-message rows and the RLM child status
-/// notices, the same class), the inbox notices (Rust-only, their own row
-/// class), shell completions, injected prompts, then the generic panel.
-/// Non-display rows render nothing.
+/// dispatch order: slash rows, compaction and refinement outcomes, the RLM
+/// child status notices (agent-message class), shell completions, injected
+/// prompts, then the generic panel. Non-display rows, received agent
+/// messages, and inbox notices render nothing.
 pub fn custom_message_entries(message: &Value) -> Vec<ChatEntry> {
     use pa_types::slash_commands::{
         SESSION_SLASH_COMMAND_CUSTOM_TYPE, SESSION_SLASH_COMMAND_RESULT_CUSTOM_TYPE,
@@ -233,14 +232,10 @@ pub fn custom_message_entries(message: &Value) -> Vec<ChatEntry> {
             kind: crate::chat::StatusKind::Warning,
         }],
         REFINEMENT_OUTCOME_CUSTOM_TYPE => refinement::refinement_outcome_entries(message, details),
-        AGENT_MESSAGE_CUSTOM_TYPE => agent_message_entry(details).map_or_else(
-            || vec![generic_panel_entry(custom_type, message)],
-            |entry| vec![entry],
-        ),
-        INBOX_NOTICE_CUSTOM_TYPE => inbox_notice_entry(message, details).map_or_else(
-            || vec![generic_panel_entry(custom_type, message)],
-            |entry| vec![entry],
-        ),
+        // Received mail and inbox notices stay out of the terminal transcript: they still
+        // reach the model, the session log, and the session wake, but a row per message is
+        // too much noise (operator ruling 2026-11-29).
+        AGENT_MESSAGE_CUSTOM_TYPE | INBOX_NOTICE_CUSTOM_TYPE => Vec::new(),
         ASYNC_BASH_COMPLETION_CUSTOM_TYPE => vec![ChatEntry::ShellCompletion(Box::new(
             shell_completion_row(message, details),
         ))],
@@ -372,8 +367,23 @@ fn compaction_outcome_entry(message: &Value, details: &Value) -> ChatEntry {
     }
 }
 
+/// Decode one message the cell's `rlm.inbox.read` returned. The transcript
+/// renders no mail rows (operator ruling 2026-11-29), but an explicit read
+/// still shows the row it replaced: the operator sees what the model saw.
+pub(crate) fn inbox_read_entries(message: &Value) -> Vec<ChatEntry> {
+    if message.get("customType").and_then(Value::as_str) != Some(AGENT_MESSAGE_CUSTOM_TYPE) {
+        return custom_message_entries(message);
+    }
+    let details = message.get("details").unwrap_or(&Value::Null);
+    agent_message_entry(details).map_or_else(
+        || vec![generic_panel_entry(AGENT_MESSAGE_CUSTOM_TYPE, message)],
+        |entry| vec![entry],
+    )
+}
+
 /// String `details.id` + string `details.message` (no emptiness check);
-/// anything else falls through to the generic box.
+/// anything else is not an agent-message row (the read path falls through
+/// to the generic box).
 fn agent_message_entry(details: &Value) -> Option<ChatEntry> {
     details.get("id").and_then(Value::as_str)?;
     let message = details.get("message").and_then(Value::as_str)?;
@@ -391,18 +401,6 @@ fn agent_message_entry(details: &Value) -> Option<ChatEntry> {
         direction: AgentMessageDirection::Received,
         counterpart,
         message: message.to_string(),
-    })))
-}
-
-/// The inbox notice decodes with its class and count: a row missing the
-/// class string falls through to the generic box (the file's dispatch
-/// rule for malformed details).
-fn inbox_notice_entry(message: &Value, details: &Value) -> Option<ChatEntry> {
-    let class = details.get("class").and_then(Value::as_str)?;
-    Some(ChatEntry::InboxNotice(Box::new(InboxNoticeRow {
-        class: class.to_string(),
-        count: details.get("count").and_then(Value::as_u64),
-        text: custom_content_text(message),
     })))
 }
 
@@ -619,82 +617,6 @@ mod tests {
                 "{custom_type} rendered {entries:?}"
             );
         }
-    }
-
-    #[test]
-    fn agent_message_decodes_counterpart_and_body() {
-        let entries = decoded(&json!({
-            "role": "custom",
-            "customType": AGENT_MESSAGE_CUSTOM_TYPE,
-            "content": "[agent-message from child:model-probe]\n\nready",
-            "display": true,
-            "details": {
-                "id": "agentmsg_1",
-                "message": "ready",
-                "from": {
-                    "sessionName": "model-probe",
-                    "sessionId": "sess-1",
-                    "activeSessionId": "aaa111",
-                    "runtimeKind": "subagent",
-                },
-                "fromRelationship": "child",
-            },
-        }));
-        let [ChatEntry::AgentMessage(row)] = entries.as_slice() else {
-            panic!("agent message row: {entries:?}");
-        };
-        assert_eq!(row.counterpart, "model-probe");
-        assert_eq!(row.message, "ready");
-    }
-
-    #[test]
-    fn agent_message_counterpart_falls_back_to_ids() {
-        // The name leg: session name, then active session id, client id, session
-        // id, then "unknown" (the relationship word never reaches the row).
-        let base = |from: serde_json::Value| {
-            decoded(&json!({
-                "role": "custom",
-                "customType": AGENT_MESSAGE_CUSTOM_TYPE,
-                "content": "[agent-message from x]\n\nhi",
-                "display": true,
-                "details": {
-                    "id": "agentmsg_2",
-                    "message": "hi",
-                    "from": from,
-                    "fromRelationship": "child",
-                },
-            }))
-        };
-        let entry = |entries: Vec<ChatEntry>| match entries.as_slice() {
-            [ChatEntry::AgentMessage(row)] => row.counterpart.clone(),
-            other => panic!("agent message row: {other:?}"),
-        };
-        assert_eq!(
-            entry(base(
-                json!({ "activeSessionId": "aaa111", "sessionId": "s1" })
-            )),
-            "aaa111"
-        );
-        assert_eq!(
-            entry(base(json!({ "clientId": "client-9", "sessionId": "s1" }))),
-            "client-9"
-        );
-        assert_eq!(entry(base(json!({ "sessionId": "s1" }))), "s1");
-        assert_eq!(entry(base(json!(null))), "unknown");
-        assert_eq!(
-            entry(base(json!({ "sessionName": "model-probe" }))),
-            "model-probe"
-        );
-        // Without valid id/message details the row is not an agent message;
-        // it falls through to the generic box.
-        let entries = decoded(&json!({
-            "role": "custom",
-            "customType": AGENT_MESSAGE_CUSTOM_TYPE,
-            "content": "[agent-message from x]",
-            "display": true,
-            "details": { "id": 1, "message": null },
-        }));
-        assert!(matches!(entries.as_slice(), [ChatEntry::CustomPanel(_)]));
     }
 
     #[test]
@@ -946,93 +868,41 @@ mod tests {
         ));
     }
 
+    /// Received mail and inbox notices stay out of the terminal transcript,
+    /// well-formed or not (the model still receives them).
     #[test]
-    fn agent_message_accepts_empty_string_details() {
-        // TS `isAgentSessionMessage` checks only `typeof id === "string"` and
-        // `typeof message === "string"`; empty strings still decode as agent-message rows.
-        let entries = decoded(&json!({
-            "role": "custom",
-            "customType": AGENT_MESSAGE_CUSTOM_TYPE,
-            "content": "[agent-message from x]",
-            "display": true,
-            "details": { "id": "", "message": "" },
-        }));
-        assert!(matches!(entries.as_slice(), [ChatEntry::AgentMessage(_)]));
-    }
-
-    /// The inbox notices decode to their own class: the class and count
-    /// ride the row, the notice text is the body (the class assertion is
-    /// the mutation pin — routing the type back through the user or
-    /// injected-prompt arms fails it). A row journaled before `count`
-    /// existed decodes without it.
-    #[test]
-    fn inbox_notice_rows_decode_with_class_count_and_body() {
-        let arrival = "[inbox 19:14 UTC] 1 new message (bash-done); total waiting: 1. Read them with rlm.inbox.read().";
-        let reminder = "[inbox reminder] 2 messages still waiting (oldest waited 5m) \u{2014} rlm.inbox.read()";
-        for (class, text, count) in [
-            ("arrival", arrival, Some(1)),
-            ("reminder", reminder, Some(2)),
-            ("reminder", reminder, None),
-        ] {
-            let mut details = json!({ "sender": "Agent inbox", "class": class });
-            if let Some(count) = count {
-                details["count"] = json!(count);
-            }
-            let entries = decoded(&json!({
-                "role": "custom",
-                "customType": INBOX_NOTICE_CUSTOM_TYPE,
-                "content": text,
-                "display": true,
-                "details": details,
-                "timestamp": 1_730_000_000_000u64,
-            }));
-            assert_eq!(
-                entries,
-                vec![ChatEntry::InboxNotice(Box::new(InboxNoticeRow {
-                    class: class.to_string(),
-                    count,
-                    text: text.to_string(),
-                }))],
-                "{class} notice row"
-            );
-        }
-    }
-
-    /// A display:false inbox notice renders nothing (the shared early
-    /// return).
-    #[test]
-    fn inbox_notice_display_false_renders_nothing() {
-        let entries = decoded(&json!({
-            "role": "custom",
-            "customType": INBOX_NOTICE_CUSTOM_TYPE,
-            "content": "[inbox 19:14 UTC] 1 new message (bash-done)",
-            "display": false,
-            "details": { "sender": "Agent inbox", "class": "arrival" },
-        }));
-        assert!(entries.is_empty(), "{entries:?}");
-    }
-
-    /// Malformed details (a missing or non-string class) fall through to
-    /// the generic box, the file's dispatch rule.
-    #[test]
-    fn inbox_notice_malformed_details_fall_to_the_generic_panel() {
-        for details in [
-            json!({ "sender": "Agent inbox" }),
-            json!({ "sender": "Agent inbox", "class": null }),
+    fn agent_messages_and_inbox_notices_render_no_rows() {
+        for (custom_type, details) in [
+            (
+                AGENT_MESSAGE_CUSTOM_TYPE,
+                json!({ "id": "agentmsg_1", "message": "ready", "from": { "sessionName": "probe" } }),
+            ),
+            (
+                AGENT_MESSAGE_CUSTOM_TYPE,
+                json!({ "id": "", "message": "" }),
+            ),
+            (
+                AGENT_MESSAGE_CUSTOM_TYPE,
+                json!({ "id": 1, "message": null }),
+            ),
+            (
+                INBOX_NOTICE_CUSTOM_TYPE,
+                json!({ "sender": "Agent inbox", "class": "arrival", "count": 1 }),
+            ),
+            (INBOX_NOTICE_CUSTOM_TYPE, json!({ "class": "reminder" })),
+            (
+                INBOX_NOTICE_CUSTOM_TYPE,
+                json!({ "sender": "Agent inbox", "class": 2 }),
+            ),
         ] {
             let entries = decoded(&json!({
                 "role": "custom",
-                "customType": INBOX_NOTICE_CUSTOM_TYPE,
-                "content": "[inbox 19:14 UTC] 1 new message",
+                "customType": custom_type,
+                "content": "[inbox 19:14 UTC] 1 new message (bash-done)",
                 "display": true,
                 "details": details,
             }));
-            assert!(
-                matches!(entries.as_slice(), [ChatEntry::CustomPanel(row)]
-                    if row.custom_type == INBOX_NOTICE_CUSTOM_TYPE
-                        && row.content == "[inbox 19:14 UTC] 1 new message"),
-                "{details} must fall to the generic box: {entries:?}"
-            );
+            assert_eq!(entries, Vec::new(), "{custom_type} {details}");
         }
     }
 

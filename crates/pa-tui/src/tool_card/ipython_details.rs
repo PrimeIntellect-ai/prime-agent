@@ -7,7 +7,6 @@ use pa_types::inbox_notice::{custom_type_for_inbox_class, INBOX_CLASS_AGENT_MESS
 use serde_json::{json, Value};
 
 use crate::chat::ChatEntry;
-use crate::custom_message::custom_message_entries;
 
 /// Parsed `details` of one ipython execution result.
 pub(crate) struct IpythonDetails {
@@ -241,7 +240,7 @@ fn inbox_message_entries(message: &Value) -> Vec<ChatEntry> {
         details["message"] = json!(text);
     }
     let custom_type = custom_type_for_inbox_class(class).unwrap_or(class);
-    custom_message_entries(&json!({
+    crate::custom_message::inbox_read_entries(&json!({
         "role": "custom",
         "customType": custom_type,
         "content": text,
@@ -287,37 +286,23 @@ pub(crate) fn is_edit_confirmation(text: Option<&str>, diffs: &[Value]) -> bool 
     })
 }
 
-/// One parsed sent agent message (TS `SentAgentMessageDisplay`): the
-/// body text, `delivered` vs `queued`, and the counterpart's display
-/// name (name, then active session id, session id, then `unknown`; the
-/// viewer-relative arrow is the operator's 2026-09-25 directive).
-pub(crate) struct SentAgentMessage {
-    pub(crate) message: String,
-    pub(crate) delivered: bool,
-    pub(crate) counterpart: String,
-}
-
-/// Parse one `sentAgentMessages` entry; `None` on a malformed record
-/// (a missing message or target leaves nothing renderable).
-pub(crate) fn parse_sent_agent_message(value: &Value) -> Option<SentAgentMessage> {
-    let message = value.get("message")?.as_str()?.to_string();
-    let delivered = value.get("deliveryStatus").and_then(Value::as_str) == Some("delivered");
-    let target = value.get("target").unwrap_or(&Value::Null);
-    let counterpart = ["sessionName", "activeSessionId", "sessionId"]
-        .iter()
-        .find_map(|key| {
-            target
-                .get(*key)
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .filter(|name| !name.trim().is_empty())
-        })
-        .unwrap_or_else(|| "unknown".to_string());
-    Some(SentAgentMessage {
-        message,
-        delivered,
-        counterpart,
-    })
+/// True when the cell is nothing but an `rlm.end_turn()` call: an optional
+/// `await`, a trailing `;`, and `#` comments are allowed; any other statement
+/// makes it a real cell.
+pub(crate) fn is_end_turn_cell(code: &str) -> bool {
+    let mut statements = code
+        .lines()
+        .map(|line| line.split_once('#').map_or(line, |(code, _)| code).trim())
+        .filter(|line| !line.is_empty());
+    let Some(statement) = statements.next() else {
+        return false;
+    };
+    let call = statement.trim_end_matches(';').trim_end();
+    let call = call
+        .strip_prefix("await")
+        .filter(|rest| rest.starts_with(char::is_whitespace))
+        .map_or(call, str::trim_start);
+    statements.next().is_none() && call == "rlm.end_turn()"
 }
 
 /// True when `text` is the `agent_message.send` receipt dict for one of
@@ -451,51 +436,6 @@ mod tests {
                 "{class}: {entries:?}"
             );
         }
-    }
-
-    #[test]
-    fn parse_sent_agent_message_shapes() {
-        let delivered = parse_sent_agent_message(&serde_json::json!({
-            "id": "agentmsg_1",
-            "message": "Ping.",
-            "deliveryStatus": "delivered",
-            "receiverRole": "parent",
-            "target": { "activeSessionId": "a1", "sessionId": "s1", "sessionName": "Worker" },
-        }))
-        .expect("delivered receipt");
-        assert!(delivered.delivered);
-        assert_eq!(delivered.message, "Ping.");
-        assert_eq!(delivered.counterpart, "Worker");
-        let by_active = parse_sent_agent_message(&serde_json::json!({
-            "id": "agentmsg_2",
-            "message": "Ping.",
-            "deliveryStatus": "queued",
-            "receiverRole": "sibling",
-            "target": { "activeSessionId": "a1", "sessionId": "s1" },
-        }))
-        .expect("queued receipt");
-        assert!(!by_active.delivered);
-        assert_eq!(by_active.counterpart, "a1");
-        let by_session = parse_sent_agent_message(&serde_json::json!({
-            "id": "agentmsg_3",
-            "message": "Ping.",
-            "deliveryStatus": "queued",
-            "target": { "sessionId": "s1" },
-        }))
-        .expect("bare target");
-        assert_eq!(by_session.counterpart, "s1");
-        let unknown = parse_sent_agent_message(&serde_json::json!({
-            "id": "agentmsg_4",
-            "message": "Ping.",
-            "deliveryStatus": "queued",
-        }))
-        .expect("missing target falls back to unknown");
-        assert_eq!(unknown.counterpart, "unknown");
-        assert!(parse_sent_agent_message(&serde_json::json!({
-            "id": "agentmsg_5",
-            "deliveryStatus": "delivered",
-        }))
-        .is_none());
     }
 
     /// The cell can emit any inbox-message display: a non-object `meta`

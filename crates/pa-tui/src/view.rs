@@ -244,6 +244,22 @@ impl AgentView {
         entry.is_envelope_row() || matches!(entry, ChatEntry::BashExecution(_))
     }
 
+    /// TS `precededByToolActivity`: the nearest entry before `index` that renders rows is
+    /// a compact neighbor.
+    pub(super) fn preceded_by_tool_activity(&self, index: usize) -> bool {
+        self.chat[..index]
+            .iter()
+            .rev()
+            .find(|entry| !Self::renders_nothing(entry))
+            .is_some_and(Self::is_compact_neighbor)
+    }
+
+    /// A tool card with no rows (a bare `rlm.end_turn()` cell): the spacing rules look
+    /// through it as if it were absent.
+    pub(super) fn renders_nothing(entry: &ChatEntry) -> bool {
+        matches!(entry, ChatEntry::Tool(card) if crate::tool_card::renders_nothing(card))
+    }
+
     /// One paste routed by the open overlay: the overlay's own input takes it, the input-less
     /// overlays consume it, and the bare dock's editor takes it when nothing is open.
     /// Returns whether an overlay took or consumed the paste.
