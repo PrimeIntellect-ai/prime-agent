@@ -1,5 +1,7 @@
 //! The refine planner: proposal parsing, edit validation, application, and rollback.
 
+use std::fmt::Write as _;
+
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -79,15 +81,76 @@ pub fn is_incomplete_json(candidate: &str) -> bool {
     in_string || depth > 0
 }
 
+/// Escape unescaped control characters (U+0000..=U+001F) that appear inside JSON
+/// string literals, so a complete reply carrying a raw newline or tab in a string
+/// can be retried. Characters outside string literals are copied unchanged.
+/// Returns `None` when the candidate has no such character, so a retry would be
+/// the identical string.
+fn escape_control_chars_in_strings(candidate: &str) -> Option<String> {
+    let mut out = String::with_capacity(candidate.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut changed = false;
+    for char in candidate.chars() {
+        if !in_string {
+            if char == '"' {
+                in_string = true;
+            }
+            out.push(char);
+            continue;
+        }
+        if escaped {
+            escaped = false;
+            out.push(char);
+            continue;
+        }
+        match char {
+            '\\' => {
+                escaped = true;
+                out.push(char);
+            }
+            '"' => {
+                in_string = false;
+                out.push(char);
+            }
+            control if control < '\u{20}' => {
+                changed = true;
+                match control {
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    other => {
+                        let _ = write!(out, "\\u{:04x}", other as u32);
+                    }
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    changed.then_some(out)
+}
+
+/// Retry a candidate that strict parsing rejected, with raw control characters
+/// inside its strings escaped.
+fn parse_with_escaped_control_chars(candidate: &str) -> Option<serde_json::Value> {
+    let escaped = escape_control_chars_in_strings(candidate)?;
+    serde_json::from_str(&escaped).ok()
+}
+
 fn parse_json_candidate(candidate: &str) -> Result<serde_json::Value, String> {
     match serde_json::from_str::<serde_json::Value>(candidate) {
         Ok(value) => Ok(value),
         Err(error) => {
             if is_incomplete_json(candidate) {
-                Err(TRUNCATED_JSON_ERROR.to_string())
-            } else {
-                Err(format!("the model did not return valid JSON: {error}"))
+                return Err(TRUNCATED_JSON_ERROR.to_string());
             }
+            // Strict parsing and truncation detection run first; only a complete
+            // candidate rejected for a raw control character inside a string gets
+            // the escape-and-retry pass.
+            if let Some(value) = parse_with_escaped_control_chars(candidate) {
+                return Ok(value);
+            }
+            Err(format!("the model did not return valid JSON: {error}"))
         }
     }
 }
@@ -115,7 +178,11 @@ pub fn extract_json_object(text: &str) -> Result<serde_json::Value, String> {
     let end = trimmed.rfind('}');
     if let (Some(start), Some(end)) = (start, end) {
         if end > start {
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&trimmed[start..=end]) {
+            let candidate = &trimmed[start..=end];
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(candidate) {
+                return Ok(value);
+            }
+            if let Some(value) = parse_with_escaped_control_chars(candidate) {
                 return Ok(value);
             }
             return parse_json_candidate(&trimmed[start..]);
@@ -663,6 +730,29 @@ mod tests {
             parse_proposal("no json here").unwrap_err(),
             "Refiner did not return a JSON object"
         );
+    }
+
+    #[test]
+    fn json_extraction_escapes_control_chars_inside_strings() {
+        // A complete reply whose JSON string carries a raw LF byte (the model
+        // emitted a literal newline instead of \n) was dropped instead of parsed.
+        let reply = "{\"summary\":\"line one\nline two\",\"edits\":[]}";
+        let parsed = parse_proposal(reply).unwrap();
+        assert_eq!(parsed.summary, "line one\nline two");
+        assert!(parsed.edits.is_empty());
+
+        // The retry covers every string field, not only the summary.
+        let with_edit = "{\"summary\":\"ok\",\"edits\":[{\"action\":\"create\",\"kind\":\"memory\",\"id\":\"m\",\"title\":\"T\",\"content\":\"first\nsecond\tthird\"}]}";
+        let parsed = parse_proposal(with_edit).unwrap();
+        assert_eq!(parsed.edits.len(), 1);
+        assert_eq!(
+            parsed.edits[0].content.as_deref(),
+            Some("first\nsecond\tthird")
+        );
+
+        // A prose-wrapped reply gets the same retry through the brace slice.
+        let prose = "Here you go:\n{\"summary\":\"wrapped\nline\",\"edits\":[]}\nAll set.";
+        assert_eq!(parse_proposal(prose).unwrap().summary, "wrapped\nline");
     }
 
     #[test]

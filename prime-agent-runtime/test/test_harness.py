@@ -1100,6 +1100,38 @@ class HarnessStateTest(unittest.TestCase):
             self.assertIs(state, again)
             self.assertEqual(state.file_path, Path(temp_dir).resolve() / "harness_state.json")
 
+    def test_get_harness_state_refreshes_a_cached_store_after_same_file_write(self) -> None:
+        # A second HarnessState on the same file and scope stands in for the host
+        # /refine process: it rewrites the entry and appends a refinement event.
+        previous_global = os.environ.get("RLM_GLOBAL_HARNESS_STATE_DIR")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            global_dir = Path(temp_dir) / "global"
+            os.environ["RLM_GLOBAL_HARNESS_STATE_DIR"] = str(global_dir)
+            try:
+                for scope, state_dir, global_ in (("local", temp_dir, False), ("global", None, True)):
+                    with self.subTest(scope=scope):
+                        state = get_harness_state(state_dir, global_=global_)
+                        state.create_memory("Cached", "old content", id="cached")
+
+                        other = HarnessState(state.file_path, scope=scope)
+                        other.update_memory("cached", "Cached", "new content")
+                        other.record_refinement("host", ["updated cached"])
+                        # Guarantee the mtime advances even on coarse-resolution filesystems.
+                        future = state.file_path.stat().st_mtime + 5
+                        os.utime(state.file_path, (future, future))
+
+                        # Reacquiring must show the newer contents, keeping identity.
+                        again = get_harness_state(state_dir, global_=global_)
+                        self.assertIs(again, state)
+                        self.assertEqual(again.entries["memory"]["cached"].content, "new content")
+                        self.assertEqual(again.entries["memory"]["cached"].version, 2)
+                        self.assertEqual([event.trigger for event in again.refinements], ["host"])
+            finally:
+                if previous_global is None:
+                    os.environ.pop("RLM_GLOBAL_HARNESS_STATE_DIR", None)
+                else:
+                    os.environ["RLM_GLOBAL_HARNESS_STATE_DIR"] = previous_global
+
     def test_explicit_state_dir_global_flag_uses_matching_state_file(self) -> None:
         previous_global = os.environ.get("RLM_GLOBAL_HARNESS_STATE_DIR")
         with tempfile.TemporaryDirectory() as temp_dir:
