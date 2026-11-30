@@ -1,0 +1,1 @@
+- Choosing websocket-cached as the transport keeps the cached connection instead of falling back to plain websocket.

@@ -351,9 +351,8 @@ impl Worker {
         let setting = match transport {
             Transport::Auto => pa_core::settings::TransportSetting::Auto,
             Transport::Sse => pa_core::settings::TransportSetting::Sse,
-            Transport::Websocket | Transport::WebsocketCached => {
-                pa_core::settings::TransportSetting::WebSocket
-            }
+            Transport::Websocket => pa_core::settings::TransportSetting::WebSocket,
+            Transport::WebsocketCached => pa_core::settings::TransportSetting::WebSocketCached,
         };
         let mut settings = pa_core::settings::SettingsManager::create(&cwd, &self.config.agent_dir);
         if let Err(error) = settings.set_transport(setting) {
@@ -751,18 +750,23 @@ mod tests {
             .dispatch("create", &json!({ "noSession": true, "cwd": dir }))
             .await;
         assert!(created.success);
-        let response = worker
-            .dispatch(
-                "set_transport",
-                &json!({ "activeSessionId": "switch-session", "transport": "websocket" }),
-            )
-            .await;
-        assert!(response.success, "failed: {response:?}");
-        let settings = pa_core::settings::SettingsManager::create(&dir, dir.join("agent"));
-        assert!(matches!(
-            settings.get_transport(),
-            pa_core::settings::TransportSetting::WebSocket
-        ));
+        for (wire, expected) in [
+            ("websocket", pa_core::settings::TransportSetting::WebSocket),
+            (
+                "websocket-cached",
+                pa_core::settings::TransportSetting::WebSocketCached,
+            ),
+        ] {
+            let response = worker
+                .dispatch(
+                    "set_transport",
+                    &json!({ "activeSessionId": "switch-session", "transport": wire }),
+                )
+                .await;
+            assert!(response.success, "failed: {response:?}");
+            let settings = pa_core::settings::SettingsManager::create(&dir, dir.join("agent"));
+            assert_eq!(settings.get_transport(), expected);
+        }
         let response = worker
             .dispatch(
                 "set_transport",
