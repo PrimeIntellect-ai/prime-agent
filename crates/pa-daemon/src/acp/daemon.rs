@@ -36,6 +36,7 @@ use super::jsonrpc::{self, Incoming};
 use super::meta::{self, PrimeAgentEventPhase, PrimeAgentOutcome, PrimeAgentSessionMeta};
 use super::producer::{self, UpdateProducer};
 use super::types;
+use super::user_choice::{self, UserChoiceRequests};
 use super::wire_config::{
     fetch_available_models, fetch_connection_state, handle_set_config_option,
     picker_options_from_state, refresh_wire_config, HostedConfig,
@@ -363,6 +364,9 @@ pub(crate) struct HostedSession {
     /// The event mapping state lives and dies with the session, like TS.
     mapping: WireMappingState,
     observed_children: std::collections::HashSet<String>,
+    /// The `session/request_permission` requests a pending
+    /// `rlm.ask_user_choice` question sent to the client.
+    pub(crate) user_choices: UserChoiceRequests,
     /// The injected steering messages by `messageId`, with their text. The
     /// lock is held across a steering request, so one session's steering
     /// requests run one at a time.
@@ -462,6 +466,12 @@ pub async fn run_daemon_attached_acp_mode(options: DaemonAcpOptions) -> anyhow::
                                     .publish(&update, turn_id, PrimeAgentEventPhase::Event, None)
                                     .await;
                             }
+                            if let Some(request) = current
+                                .user_choices
+                                .on_event(&event, &current.acp_session_id)
+                            {
+                                current.producer.send_request(request).await;
+                            }
                             if matches!(
                                 event.get("type").and_then(Value::as_str),
                                 Some("agent_end" | "auto_retry_start" | "auto_retry_end")
@@ -544,6 +554,14 @@ pub async fn run_daemon_attached_acp_mode(options: DaemonAcpOptions) -> anyhow::
                 continue;
             }
         };
+        if let Incoming::Response { id, outcome } = incoming {
+            let link = Arc::clone(&link);
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                user_choice::answer_client_response(id, outcome, &link, &state).await;
+            });
+            continue;
+        }
         // Handlers run concurrently (like the TS acp agent's request
         // handling): a prompt turn may span minutes, and `session/cancel`
         // must reach the daemon while it is in flight. The state machine
@@ -1344,6 +1362,7 @@ pub(crate) async fn admit_session(
         assistant_stop_reason: None,
         mapping: WireMappingState::default(),
         observed_children: std::collections::HashSet::new(),
+        user_choices: UserChoiceRequests::default(),
         steering: Arc::default(),
     };
     // The ACP MCP servers ride the wire command, not a local manager.
@@ -2424,6 +2443,7 @@ mod tests {
             assistant_stop_reason: None,
             mapping: WireMappingState::default(),
             observed_children: std::collections::HashSet::new(),
+            user_choices: UserChoiceRequests::default(),
             steering: Arc::default(),
         }
     }
