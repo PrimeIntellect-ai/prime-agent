@@ -122,7 +122,7 @@ pub fn secret_name(provider: &str, owner: &str) -> String {
 /// endpoint's token.
 #[must_use]
 pub fn mcp_secret_name(provider: &str, endpoint: &str, owner: &str) -> String {
-    let id = name_part(provider);
+    let id = mcp_name_part(provider);
     let id_hash = super::sha256_hex(provider.as_bytes())[..8].to_ascii_uppercase();
     let endpoint_hash = super::sha256_hex(endpoint.as_bytes())[..8].to_ascii_uppercase();
     format!("PRIME_AGENT_LOGIN_{id}_{id_hash}_{endpoint_hash}_{owner}")
@@ -133,9 +133,23 @@ pub fn mcp_secret_name(provider: &str, endpoint: &str, owner: &str) -> String {
 /// is written under both names until every rule moved.
 #[must_use]
 pub fn legacy_mcp_secret_name(provider: &str, owner: &str) -> String {
-    let id = name_part(provider);
+    let id = mcp_name_part(provider);
     let id_hash = super::sha256_hex(provider.as_bytes())[..8].to_ascii_uppercase();
     format!("PRIME_AGENT_LOGIN_{id}_{id_hash}_{owner}")
+}
+
+/// The id part of an MCP secret name, truncated so the whole name fits
+/// the platform's 255-character limit even with the hashes and the
+/// owner fingerprint. Longer ids collide only in their truncation,
+/// which the id hash keeps apart.
+fn mcp_name_part(provider: &str) -> String {
+    const ID_BUDGET: usize = 200;
+    let id = name_part(provider);
+    if id.len() > ID_BUDGET {
+        id[..ID_BUDGET].to_string()
+    } else {
+        id
+    }
 }
 
 fn secret_ref(name: &str) -> String {
@@ -1365,6 +1379,14 @@ mod tests {
             mcp_secret_name("mcp:foo", endpoint, "OWNER"),
             mcp_secret_name("mcp:foo", "https://other.example.org/mcp", "OWNER")
         );
+        // A long server name still fits the platform's 255-character
+        // limit, and the truncation cannot collide: the id hash keeps
+        // long ids apart.
+        let long = format!("mcp:{}", "s".repeat(400));
+        let long_name = mcp_secret_name(&long, endpoint, "OWNER");
+        assert!(long_name.len() <= 255, "{}", long_name.len());
+        assert!(long_name.starts_with("PRIME_AGENT_LOGIN_MCP_S"));
+        assert!(long_name.ends_with("_OWNER"));
         // The same id and endpoint share one name across owners' refreshes.
         assert_eq!(
             mcp_secret_name("mcp:foo", endpoint, "OWNER"),

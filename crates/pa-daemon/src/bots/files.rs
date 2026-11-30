@@ -32,6 +32,11 @@ pub const MAX_PULL_ENTRIES: usize = 100_000;
 /// data of an archive at both caps plus its framing and names.
 pub const MAX_PULL_DECODED_BYTES: u64 = 2 * MAX_PULL_BYTES;
 
+/// The deepest member path one pull takes. The pre-write pass plans
+/// each member's ancestors, so the depth bounds that memory; a deeper
+/// name is refused before any walk.
+pub const MAX_PULL_DEPTH: usize = 128;
+
 /// A reader that fails once more than `cap` bytes were read: the decoded
 /// stream of a gzip archive stays bounded even where the tar reader
 /// reads extension data without a limit of its own.
@@ -194,6 +199,15 @@ fn unpack(archive: &Path, dest: &Path, expected: &str) -> Result<Vec<PathBuf>> {
         }
         if seen.len() >= MAX_PULL_ENTRIES {
             bail!("the bot archive holds more than {MAX_PULL_ENTRIES} entries");
+        }
+        if name.components().count() > MAX_PULL_DEPTH {
+            bail!(
+                "the bot archive member {} nests deeper than {MAX_PULL_DEPTH}",
+                name.display()
+            );
+        }
+        if parents.len() >= MAX_PULL_ENTRIES {
+            bail!("the bot archive nests past the pull limit of {MAX_PULL_ENTRIES} paths");
         }
         let target = member_target(dest, &name)?;
         let directory = kind == tar::EntryType::Directory;
@@ -778,6 +792,36 @@ mod tests {
         std::fs::write(file.path(), gzipped(&bytes)).unwrap();
         assert!(unpack(file.path(), dest.path(), "run").is_err());
         assert!(!dest.path().join("run").exists());
+    }
+
+    #[test]
+    fn a_deeper_member_path_than_the_pull_takes_is_refused() {
+        let dest = tempfile::tempdir().unwrap();
+        let deep = format!("run/{}x", "a/".repeat(MAX_PULL_DEPTH));
+        let deep = archive_with(|builder| {
+            builder
+                .append_data(
+                    &mut header(tar::EntryType::Regular, 2),
+                    deep.as_str(),
+                    &b"hi"[..],
+                )
+                .unwrap();
+        });
+        assert!(unpack(deep.path(), dest.path(), "run").is_err());
+        assert!(!dest.path().join("run").exists());
+
+        // A path at the cap still unpacks.
+        let at_cap = format!("run/{}x", "a/".repeat(MAX_PULL_DEPTH - 2));
+        let at_cap = archive_with(|builder| {
+            builder
+                .append_data(
+                    &mut header(tar::EntryType::Regular, 2),
+                    at_cap.as_str(),
+                    &b"hi"[..],
+                )
+                .unwrap();
+        });
+        assert!(unpack(at_cap.path(), dest.path(), "run").is_ok());
     }
 
     #[test]
