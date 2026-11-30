@@ -186,6 +186,10 @@ pub struct AgentSessionEngine {
     /// summary/state polls during a live turn stay side-effect-free.
     effective_thinking: std::sync::RwLock<Option<pa_types::ai::ModelThinkingLevel>>,
     pub(crate) service_tier: std::sync::RwLock<Option<pa_types::ai::ServiceTier>>,
+    /// The `transport` setting, read by the built session's stream on every
+    /// request that did not pin a transport: seeded from settings at build,
+    /// replaced live by `set_transport`.
+    pub(crate) transport: Arc<std::sync::RwLock<pa_core::settings::TransportSetting>>,
     /// Built once on the first prompt, reused across prompts: long-running
     /// arms clone the Arc and release this mutex before their awaits, so
     /// every read seam answers while a turn streams.

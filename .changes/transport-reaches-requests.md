@@ -1,1 +1,1 @@
-- The `transport` setting now reaches every request of a daemon session: it persisted before, but nothing carried it to the agent, so switching to SSE or WebSocket changed nothing.
+- The `transport` setting now reaches every request of a daemon session: it persisted before, but nothing carried it to the agent, so switching to SSE or WebSocket changed nothing. A mid-session switch now applies from the next request.

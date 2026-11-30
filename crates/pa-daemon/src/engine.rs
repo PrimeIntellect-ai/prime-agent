@@ -307,6 +307,9 @@ pub trait SessionEngine: Send + Sync {
     /// Set the session's resolved service-tier preference before the next request.
     fn configure_service_tier(&self, _tier: Option<pa_types::ai::ServiceTier>) {}
 
+    /// Set the transport the session's next request uses when it does not pin one.
+    fn configure_transport(&self, _transport: pa_core::settings::TransportSetting) {}
+
     /// The effective thinking level as a wire name (`"off"`, `"minimal"`, ...):
     /// the create-config flag (else the settings default, else `"medium"`),
     /// clamped to the model's supported levels; `None` records `"off"`.

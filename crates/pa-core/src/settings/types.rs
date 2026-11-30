@@ -82,9 +82,7 @@ pub enum TransportSetting {
 }
 
 impl TransportSetting {
-    /// The provider transport this setting asks for: the settings value is
-    /// inert until a session's agent carries it on every request, so the
-    /// mapping lives here rather than at each call site.
+    /// The provider transport this setting asks for.
     #[must_use]
     pub fn provider_transport(self) -> pa_agent::types::Transport {
         match self {
