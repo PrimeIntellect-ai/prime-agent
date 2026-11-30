@@ -151,6 +151,16 @@ impl AgentView {
                 Some(dock)
             }
         };
+        // A pending `rlm.ask_user_choice` question takes the editor's place
+        // only while no overlay the user opened owns the dock.
+        let overlay_dock = overlay_dock.or_else(|| {
+            let rows = self
+                .user_choice
+                .render(&self.theme, width, self.editor.keybindings())?;
+            let mut dock = render_prompt_context(&self.detail_label(), &self.theme, width);
+            dock.extend(rows);
+            Some(dock)
+        });
         // The top bar always renders: the surface is fullscreen-only
         // (operator ruling 2026-09-28 — the bar has no gate left).
         let top = render_top_bar(&self.chrome, &self.theme, width);
@@ -314,6 +324,7 @@ impl AgentView {
             .overlay
             .as_ref()
             .is_some_and(|overlay| !matches!(overlay, Overlay::Mcp(_)))
+            || self.user_choice.is_shown()
         {
             return None;
         }

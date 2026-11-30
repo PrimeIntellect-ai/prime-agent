@@ -83,6 +83,8 @@ pub struct Reconstructed {
     /// The tail's oldest row when older history exists (the page cursor).
     pub history_before_entry_id: Option<String>,
     pub(crate) backfill_seam: BackfillSeam,
+    /// The snapshot's `pendingUserChoices`, oldest first.
+    pub pending_user_choices: Vec<crate::user_choice::PendingChoice>,
 }
 
 impl Reconstructed {
@@ -439,6 +441,13 @@ pub fn reconstruct(attach: &AttachData) -> Reconstructed {
         last_user_prompt_ms,
         history_before_entry_id,
         backfill_seam,
+        pending_user_choices: snapshot
+            .get("pendingUserChoices")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(crate::user_choice::PendingChoice::from_wire)
+            .collect(),
     }
 }
 

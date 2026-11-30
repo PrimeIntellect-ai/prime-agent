@@ -30,7 +30,14 @@ pub struct ConfirmPanel {
 
 impl ConfirmPanel {
     /// The Yes/No confirm of a pending question (`title`, `message`).
+    #[must_use]
     pub fn yes_no(title: &str, message: &str) -> Self {
+        Self::with_options(title, message, vec!["Yes".to_string(), "No".to_string()])
+    }
+
+    /// A confirm over the caller's option labels, the first one selected.
+    #[must_use]
+    pub fn with_options(title: &str, message: &str, options: Vec<String>) -> Self {
         ConfirmPanel {
             title: title.to_string(),
             message: message
@@ -39,9 +46,15 @@ impl ConfirmPanel {
                 .filter(|line| !line.is_empty())
                 .map(str::to_string)
                 .collect(),
-            options: vec!["Yes".to_string(), "No".to_string()],
+            options,
             selected: 0,
         }
+    }
+
+    /// The highlighted option's index.
+    #[must_use]
+    pub fn selected(&self) -> usize {
+        self.selected
     }
 
     /// One key id: up/down move, confirm selects, escape and ctrl+c

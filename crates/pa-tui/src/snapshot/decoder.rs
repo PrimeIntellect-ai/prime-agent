@@ -142,6 +142,12 @@ pub enum TurnUpdate {
         transient: bool,
         run_id: Option<String>,
     },
+    /// `user_choice_requested`: an `rlm.ask_user_choice` question waits
+    /// for an answer.
+    UserChoiceRequested(crate::user_choice::PendingChoice),
+    /// `user_choice_settled`: the question is answered, cancelled, or
+    /// timed out.
+    UserChoiceSettled { choice_id: String },
     /// Other state churn: the footer status only.
     StatusUpdate,
 }
@@ -375,6 +381,12 @@ pub fn event_to_update(event: &Value) -> Option<TurnUpdate> {
                 .get("restoredModel")
                 .and_then(Value::as_str)
                 .map(str::to_string),
+        }),
+        "user_choice_requested" => Some(TurnUpdate::UserChoiceRequested(
+            crate::user_choice::PendingChoice::from_wire(event)?,
+        )),
+        "user_choice_settled" => Some(TurnUpdate::UserChoiceSettled {
+            choice_id: event.get("choiceId").and_then(Value::as_str)?.to_string(),
         }),
         "goal_update" => Some(TurnUpdate::GoalUpdate(
             event.get("goal").cloned().unwrap_or(Value::Null),

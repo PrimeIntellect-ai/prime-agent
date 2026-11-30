@@ -107,6 +107,7 @@ impl SessionUi {
             pending_model_provider: None,
             pending_thinking_suffix: None,
             pending_queue: None,
+            pending_user_choices: None,
             queue_selection: crate::queued::QueueSelection::default(),
             context: None,
             list_rows: Vec::new(),
@@ -507,6 +508,7 @@ impl SessionUi {
         self.context = reconstructed.context_usage;
         self.last_assistant_text = last_assistant_text_of(&reconstructed.chat);
         self.pending_queue = Some(reconstructed.queued);
+        self.pending_user_choices = Some(reconstructed.pending_user_choices);
         self.pending_snapshot = Some(reconstructed.chat);
         self.loader_anchor_ms = reconstructed.last_user_prompt_ms;
         self.goal_view.seed(reconstructed.goal.unwrap_or_default());
@@ -717,6 +719,8 @@ impl SessionUi {
         // wins when the state reports neither.
         view.chrome.thinking_suffix = self.pending_thinking_suffix.take();
         view.queued = self.pending_queue.take().unwrap_or_default();
+        view.user_choice
+            .replace(self.pending_user_choices.take().unwrap_or_default());
         // Any browse selection belonged to the previous queue and drops.
         let _ = self.queue_selection.reset();
         view.queue_selected = None;

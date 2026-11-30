@@ -760,6 +760,8 @@ impl SessionUi {
                 }
                 self.sync_queue_selection(view);
             }
+            TurnUpdate::UserChoiceRequested(choice) => view.user_choice.request(choice),
+            TurnUpdate::UserChoiceSettled { choice_id } => view.user_choice.settle(&choice_id),
             TurnUpdate::StatusUpdate => {}
         }
         self.dirty = true;
