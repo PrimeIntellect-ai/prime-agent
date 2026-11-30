@@ -19,6 +19,7 @@ impl SessionUi {
         client: DaemonClient,
         options: &InteractiveOptions,
         notes: mpsc::UnboundedSender<String>,
+        choice_answers: mpsc::UnboundedSender<crate::user_choice::AnswerOutcome>,
         compaction_abort_notes: mpsc::UnboundedSender<CompactionAbortNote>,
         prompt_notes: mpsc::UnboundedSender<PromptSubmitNote>,
         share_notes: mpsc::UnboundedSender<ShareNote>,
@@ -179,6 +180,7 @@ impl SessionUi {
             ctrl_c_hint_until: None,
             goal_view: GoalView::new(),
             notes,
+            choice_answers,
             compaction_abort_notes,
             prompt_orders: orders_tx,
             input_submission_generation: 0,
@@ -954,6 +956,7 @@ mod backfill_tests {
             mpsc::unbounded_channel().0,
             mpsc::unbounded_channel().0,
             mpsc::unbounded_channel().0,
+            mpsc::unbounded_channel().0,
             ActivityUpdates {
                 heartbeats: mpsc::unbounded_channel().0,
                 bash: mpsc::unbounded_channel().0,
@@ -1482,6 +1485,7 @@ mod backfill_tests {
         let mut session = SessionUi::open(
             client,
             &options,
+            mpsc::unbounded_channel().0,
             mpsc::unbounded_channel().0,
             mpsc::unbounded_channel().0,
             mpsc::unbounded_channel().0,

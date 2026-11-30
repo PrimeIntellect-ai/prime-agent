@@ -201,6 +201,9 @@ async fn run_interactive_surface(
         .await
         .with_context(|| "the interactive UI could not attach to the daemon")?;
     let (notes_tx, mut notes_rx) = mpsc::unbounded_channel::<String>();
+    // The `answer_user_choice` outcomes of answered questions: a failure
+    // must re-enable the still-pending question in the view.
+    let (choice_tx, mut choice_rx) = mpsc::unbounded_channel::<crate::user_choice::AnswerOutcome>();
     let (compaction_abort_tx, mut compaction_abort_rx) =
         mpsc::unbounded_channel::<crate::session_ui::CompactionAbortNote>();
     let (prompt_tx, mut prompt_rx) =
@@ -356,6 +359,7 @@ async fn run_interactive_surface(
                     let first = first_connection.take();
                     let options = options.clone();
                     let notes_tx = notes_tx.clone();
+                    let choice_tx = choice_tx.clone();
                     let compaction_abort_tx = compaction_abort_tx.clone();
                     let prompt_tx = prompt_tx.clone();
                     let share_tx = share_tx.clone();
@@ -383,6 +387,7 @@ async fn run_interactive_surface(
                             client,
                             &options,
                             notes_tx,
+                            choice_tx,
                             compaction_abort_tx,
                             prompt_tx,
                             share_tx,
@@ -1449,6 +1454,11 @@ async fn run_interactive_surface(
             maybe_note = notes_rx.recv() => {
                 if let Some(note) = maybe_note {
                     session.apply_background_note(&note, &mut view);
+                }
+            }
+            maybe_choice_answer = choice_rx.recv() => {
+                if let Some(outcome) = maybe_choice_answer {
+                    session.apply_choice_answer_outcome(outcome, &mut view);
                 }
             }
             maybe_page = page_rx.recv() => {

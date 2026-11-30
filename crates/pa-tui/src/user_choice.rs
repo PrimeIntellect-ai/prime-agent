@@ -59,6 +59,15 @@ pub struct UserChoiceReply {
     pub answer: UserChoiceAnswer,
 }
 
+/// One answered question's `answer_user_choice` outcome, reported back to
+/// the UI loop: `error` is set when the daemon refused the answer or the
+/// request failed, so the loop can re-enable the still-pending question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnswerOutcome {
+    pub choice_id: String,
+    pub error: Option<String>,
+}
+
 /// The pending questions, oldest first; the first one is shown.
 #[derive(Debug, Default)]
 pub struct UserChoicePanel {
@@ -111,6 +120,19 @@ impl UserChoicePanel {
         self.selector.is_some()
     }
 
+    /// A failed answer re-enables the still-shown question: without this,
+    /// the `answering` latch would swallow every key until a settle that
+    /// a rejected request never triggers.
+    pub fn answer_failed(&mut self, choice_id: &str) {
+        if self
+            .pending
+            .front()
+            .is_some_and(|pending| pending.choice_id == choice_id)
+        {
+            self.answering = false;
+        }
+    }
+
     /// One key id: a digit picks that option, the confirm selector's keys
     /// move, pick, or cancel. Returns the answer to send; every key is inert
     /// while an answer is on its way.
@@ -139,17 +161,57 @@ impl UserChoicePanel {
         })
     }
 
-    /// The shown question's rows; `None` when nothing is pending.
+    /// The shown question's rows; `None` when nothing is pending. Rows
+    /// beyond `budget` would be front-cropped off the dock (the crop keeps
+    /// the trailing rows), which can hide the highlighted option while
+    /// Enter still submits it — so an over-budget question re-renders as
+    /// a compact panel whose option window keeps the highlight visible.
     #[must_use]
     pub fn render(
         &self,
         theme: &Theme,
         width: usize,
         kb: &KeybindingsManager,
+        budget: usize,
     ) -> Option<Vec<Line>> {
-        self.selector
-            .as_ref()
-            .map(|selector| selector.render(theme, width, kb))
+        let selector = self.selector.as_ref()?;
+        let rows = selector.render(theme, width, kb);
+        if rows.len() <= budget {
+            return Some(rows);
+        }
+        // The confirm chrome: blank + title + message + blank + options +
+        // blank + hint. The compact panel keeps the title and ONE message
+        // line (the question's first line), leaving the rest for options.
+        let max_options = budget.saturating_sub(6).max(1);
+        let options = selector.options();
+        if options.len() <= max_options {
+            // The message lines are what overflows: show the title only.
+            let (title, message) = self.front_title_and_message();
+            let mut compact = ConfirmPanel::with_options(title, message, options.to_vec());
+            compact.select(selector.selected());
+            return Some(compact.render(theme, width, kb));
+        }
+        let selected = selector.selected().min(options.len() - 1);
+        let start = selected
+            .saturating_sub(max_options - 1)
+            .min(options.len() - max_options);
+        let window: Vec<String> = options[start..start + max_options].to_vec();
+        let (title, message) = self.front_title_and_message();
+        let mut compact = ConfirmPanel::with_options(title, message, window);
+        compact.select(selected - start);
+        Some(compact.render(theme, width, kb))
+    }
+
+    /// The shown question's title and a one-line message, for the compact
+    /// re-render of an over-budget dock.
+    fn front_title_and_message(&self) -> (&str, &str) {
+        self.pending.front().map_or(("", ""), |choice| {
+            let (title, _rest) = choice
+                .question
+                .split_once('\n')
+                .unwrap_or((choice.question.as_str(), ""));
+            (title, "")
+        })
     }
 
     fn show_front(&mut self) {
@@ -190,9 +252,13 @@ mod tests {
     }
 
     fn rendered(panel: &UserChoicePanel) -> Vec<String> {
+        rendered_with_budget(panel, 40)
+    }
+
+    fn rendered_with_budget(panel: &UserChoicePanel, budget: usize) -> Vec<String> {
         let theme = Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
         panel
-            .render(&theme, 80, &kb())
+            .render(&theme, 80, &kb(), budget)
             .unwrap_or_default()
             .iter()
             .map(|line| line.iter().map(|span| span.content.as_str()).collect())
@@ -277,5 +343,50 @@ mod tests {
         panel.settle("c2");
         assert!(!panel.is_shown());
         assert!(rendered(&panel).is_empty());
+    }
+
+    /// A short dock budget keeps the highlighted option visible: the
+    /// frame front-crops over-budget docks, which would otherwise hide
+    /// the option Enter submits.
+    #[test]
+    fn a_short_dock_budget_keeps_the_highlighted_option_visible() {
+        let mut panel = UserChoicePanel::default();
+        let options = [
+            "opt1", "opt2", "opt3", "opt4", "opt5", "opt6", "opt7", "opt8", "opt9",
+        ];
+        panel.request(choice("c1", "Which?", &options));
+        // Navigate the highlight down past what a 9-row budget can show.
+        for _ in 0..6 {
+            assert_eq!(panel.handle_key(&kb(), "down"), None);
+        }
+        let rows = rendered_with_budget(&panel, 9);
+        assert!(
+            rows.len() <= 9,
+            "the compact panel fits the budget: {rows:?}"
+        );
+        let highlighted = rows
+            .iter()
+            .find(|row| row.contains('›'))
+            .expect("one highlighted option");
+        assert!(
+            highlighted.contains("opt7"),
+            "the highlight is visible: {highlighted}"
+        );
+    }
+
+    /// A failed answer re-enables the still-pending question, so a
+    /// rejected `answer_user_choice` cannot wedge the dock.
+    #[test]
+    fn a_failed_answer_re_enables_the_pending_question() {
+        let mut panel = UserChoicePanel::default();
+        panel.request(choice("c1", "Which?", &["a", "b"]));
+        assert!(panel.handle_key(&kb(), "1").is_some());
+        assert_eq!(panel.handle_key(&kb(), "2"), None, "the latch holds");
+        panel.answer_failed("c1");
+        assert_eq!(
+            panel.handle_key(&kb(), "2"),
+            answer("c1", UserChoiceAnswer::Index(1)),
+            "the keys answer again"
+        );
     }
 }

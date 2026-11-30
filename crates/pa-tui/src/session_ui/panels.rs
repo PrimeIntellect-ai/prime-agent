@@ -406,6 +406,7 @@ impl SessionUi {
             UserChoiceAnswer::Index(index) => (Some(index), None),
             UserChoiceAnswer::Cancel => (None, Some(true)),
         };
+        let choice_id = reply.choice_id.clone();
         let command = DaemonCommand::AnswerUserChoice {
             id: None,
             active_session_id: self.active_session_id.clone(),
@@ -415,13 +416,17 @@ impl SessionUi {
             rest: Map::default(),
         };
         let client = self.client.clone();
-        let notes = self.notes.clone();
+        let outcomes = self.choice_answers.clone();
         tokio::spawn(async move {
-            if let Err(error) = client.request_ok(command).await {
-                let _ = notes.send(format!(
-                    "the answer to the agent's question failed: {error:#}"
-                ));
-            }
+            // The outcome rides the UI loop's channel: a failure must
+            // re-enable the still-pending question, which only the loop
+            // (holding the view) can do.
+            let error = client
+                .request_ok(command)
+                .await
+                .err()
+                .map(|error| format!("{error:#}"));
+            let _ = outcomes.send(crate::user_choice::AnswerOutcome { choice_id, error });
         });
         Ok(())
     }
@@ -706,6 +711,7 @@ mod tests {
             let mut session = SessionUi::open(
                 client,
                 &options,
+                mpsc::unbounded_channel().0,
                 mpsc::unbounded_channel().0,
                 mpsc::unbounded_channel().0,
                 mpsc::unbounded_channel().0,

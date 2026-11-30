@@ -6,7 +6,7 @@
 //! records each request and its settlement as custom entries (audit and
 //! restart reconciliation); the broker alone answers choices.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -68,8 +68,18 @@ struct Settlement {
     outcome: Outcome,
     client_id: Option<String>,
     /// Fires once the waiter recorded the settlement, so a settling caller
-    /// can wait for the session log entry.
-    recorded: Option<oneshot::Sender<()>>,
+    /// can wait for the session log entry; `Err` carries the write error.
+    recorded: Option<oneshot::Sender<std::io::Result<()>>>,
+}
+
+/// How a settlement reached its waiter.
+enum Delivered {
+    /// The live waiter records the settlement; the receiver fires with the
+    /// write outcome once it has.
+    Recorded(oneshot::Receiver<std::io::Result<()>>),
+    /// The asking cell died with its kernel before anyone settled it: the
+    /// receiver is gone, so the settling caller owns the recording.
+    WaiterGone(Settlement),
 }
 
 struct Pending {
@@ -137,7 +147,7 @@ impl UserChoiceBroker {
         answer: UserChoiceAnswer,
         client_id: Option<String>,
     ) -> anyhow::Result<()> {
-        let recorded = self.settle(choice_id, client_id, |options| match answer {
+        let delivered = self.settle(choice_id, client_id, |options| match answer {
             UserChoiceAnswer::Index(index) => options
                 .get(index)
                 .map(|label| Outcome::Chosen {
@@ -152,9 +162,17 @@ impl UserChoiceBroker {
                 }),
             UserChoiceAnswer::Cancel => Ok(Outcome::Cancelled(CancelReason::User)),
         })?;
-        // A waiter that is already gone (its kernel died) records nothing.
-        let _ = recorded.await;
-        Ok(())
+        match delivered {
+            // A waiter that is already gone (its kernel died) records
+            // nothing: the restart reconciliation settles the log entry.
+            Delivered::WaiterGone(_) => Ok(()),
+            Delivered::Recorded(recorded) => match recorded.await {
+                Ok(Err(error)) => Err(anyhow::anyhow!("recording the settlement failed: {error}")),
+                // Delivered and recorded, or the waiter died after
+                // delivery: the choice settled either way.
+                Ok(Ok(())) | Err(_) => Ok(()),
+            },
+        }
     }
 
     /// Settle every pending choice `cancelled/session_closed`. The worker
@@ -182,13 +200,15 @@ impl UserChoiceBroker {
     }
 
     /// The one settle point: remove the entry and hand its waiter the
-    /// outcome `decide` derives from the choice's options.
+    /// outcome `decide` derives from the choice's options. A waiter that
+    /// died with its kernel returns the settlement to the caller, which
+    /// then owns the recording.
     fn settle(
         &self,
         choice_id: &str,
         client_id: Option<String>,
         decide: impl FnOnce(&[String]) -> anyhow::Result<Outcome>,
-    ) -> anyhow::Result<oneshot::Receiver<()>> {
+    ) -> anyhow::Result<Delivered> {
         let pending = {
             let mut map = self.pending.lock().expect("user choice pending lock");
             let entry = map.get(choice_id).ok_or_else(|| not_pending(choice_id))?;
@@ -197,12 +217,64 @@ impl UserChoiceBroker {
         };
         let (entry, outcome) = pending;
         let (recorded_tx, recorded_rx) = oneshot::channel();
-        let _ = entry.tx.send(Settlement {
+        let settlement = Settlement {
             outcome,
             client_id,
             recorded: Some(recorded_tx),
+        };
+        match entry.tx.send(settlement) {
+            Ok(()) => Ok(Delivered::Recorded(recorded_rx)),
+            Err(settlement) => Ok(Delivered::WaiterGone(settlement)),
+        }
+    }
+
+    /// Append the settle entry, announce the settlement, and fire the
+    /// acknowledgment. The announcement happens even when the durable
+    /// write fails (clients clean up from the event), and the write error
+    /// reaches both the asking cell (the returned error) and the answering
+    /// caller (through `recorded`).
+    async fn record(
+        &self,
+        session: &Arc<tokio::sync::Mutex<SessionManager>>,
+        settlement: Settlement,
+        choice_id: &str,
+    ) -> anyhow::Result<()> {
+        let mut settled = json!({
+            "choiceId": choice_id,
+            "outcome": match &settlement.outcome {
+                Outcome::Chosen { .. } => "chosen",
+                Outcome::Timeout => "timeout",
+                Outcome::Cancelled(_) => "cancelled",
+            },
         });
-        Ok(recorded_rx)
+        if let Outcome::Chosen { index, .. } = &settlement.outcome {
+            settled["index"] = json!(index);
+        }
+        if let Outcome::Cancelled(reason) = &settlement.outcome {
+            settled["reason"] = json!(reason.as_str());
+        }
+        if let Some(client_id) = &settlement.client_id {
+            settled["clientId"] = json!(client_id);
+        }
+        let mut entry = settled.clone();
+        entry["settledAtMs"] = json!(now_ms());
+        let write = session
+            .lock()
+            .await
+            .append_custom_entry(USER_CHOICE_SETTLED_ENTRY_TYPE, Some(entry));
+        settled["type"] = json!("user_choice_settled");
+        self.announce(settled);
+        let failure = write
+            .as_ref()
+            .err()
+            .map(|error| anyhow::anyhow!("recording the settlement failed: {error}"));
+        if let Some(recorded) = settlement.recorded {
+            let _ = recorded.send(write.map(|_| ()));
+        }
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     fn announce(&self, event: Value) {
@@ -213,9 +285,9 @@ impl UserChoiceBroker {
     }
 
     async fn ask(
-        &self,
+        self: &Arc<Self>,
         data: &Value,
-        session: &tokio::sync::Mutex<SessionManager>,
+        session: &Arc<tokio::sync::Mutex<SessionManager>>,
     ) -> anyhow::Result<Value> {
         if self.depth.load(Ordering::Relaxed) > 0 {
             anyhow::bail!(ROOT_ONLY_ERROR);
@@ -237,6 +309,16 @@ impl UserChoiceBroker {
             .as_object_mut()
             .expect("an object literal")
             .extend(record.as_object().expect("an object literal").clone());
+        // Declared before `rx` so it drops LAST (locals drop in reverse
+        // order): when this future dies with its kernel (a replaced kernel
+        // drops the host request without the cancel request), the receiver
+        // is already gone and the guard sees the dead waiter.
+        let mut guard = AskGuard {
+            broker: Arc::clone(self),
+            session: Arc::clone(session),
+            choice_id: request.choice_id.clone(),
+            armed: false,
+        };
         let (tx, mut rx) = oneshot::channel();
         {
             let mut map = self.pending.lock().expect("user choice pending lock");
@@ -252,18 +334,47 @@ impl UserChoiceBroker {
                 },
             );
         }
-        if let Err(error) = session
-            .lock()
-            .await
-            .append_custom_entry(USER_CHOICE_ENTRY_TYPE, Some(record))
         {
-            self.pending
-                .lock()
-                .expect("user choice pending lock")
-                .remove(&request.choice_id);
-            return Err(error.into());
+            let mut manager = session.lock().await;
+            // A reused id would borrow the earlier ask's settlement in the
+            // restart reconciliation, so the session log is the authority:
+            // an id is askable exactly once per session.
+            let reused = manager
+                .retained_entries()
+                .iter()
+                .filter_map(|entry| match entry {
+                    FileEntry::Custom { payload, .. }
+                        if payload.custom_type == USER_CHOICE_ENTRY_TYPE =>
+                    {
+                        payload.data.as_ref()
+                    }
+                    _ => None,
+                })
+                .any(|data| {
+                    data.get("choiceId").and_then(Value::as_str) == Some(request.choice_id.as_str())
+                });
+            let append = manager.append_custom_entry(USER_CHOICE_ENTRY_TYPE, Some(record));
+            drop(manager);
+            if reused {
+                self.pending
+                    .lock()
+                    .expect("user choice pending lock")
+                    .remove(&request.choice_id);
+                anyhow::bail!(
+                    "user choice \"{}\" was already asked in this session",
+                    request.choice_id
+                );
+            }
+            if let Err(error) = append {
+                self.pending
+                    .lock()
+                    .expect("user choice pending lock")
+                    .remove(&request.choice_id);
+                return Err(error.into());
+            }
         }
         self.announce(requested);
+        guard.armed = true;
         let waited = match request.timeout_s {
             Some(seconds) => tokio::time::timeout(Duration::from_secs_f64(seconds), &mut rx).await,
             None => Ok((&mut rx).await),
@@ -279,40 +390,58 @@ impl UserChoiceBroker {
                 rx.await?
             }
         };
-        let mut settled = json!({
-            "choiceId": request.choice_id,
-            "outcome": match &settlement.outcome {
-                Outcome::Chosen { .. } => "chosen",
-                Outcome::Timeout => "timeout",
-                Outcome::Cancelled(_) => "cancelled",
-            },
-        });
         let reply = match &settlement.outcome {
             Outcome::Chosen { index, label } => {
-                settled["index"] = json!(index);
                 json!({ "outcome": "chosen", "index": index, "label": label })
             }
             Outcome::Timeout => json!({ "outcome": "timeout" }),
             Outcome::Cancelled(reason) => {
-                settled["reason"] = json!(reason.as_str());
                 json!({ "outcome": "cancelled", "reason": reason.as_str() })
             }
         };
-        if let Some(client_id) = &settlement.client_id {
-            settled["clientId"] = json!(client_id);
-        }
-        let mut entry = settled.clone();
-        entry["settledAtMs"] = json!(now_ms());
-        session
-            .lock()
-            .await
-            .append_custom_entry(USER_CHOICE_SETTLED_ENTRY_TYPE, Some(entry))?;
-        settled["type"] = json!("user_choice_settled");
-        self.announce(settled);
-        if let Some(recorded) = settlement.recorded {
-            let _ = recorded.send(());
-        }
+        self.record(session, settlement, &request.choice_id).await?;
         Ok(reply)
+    }
+}
+
+/// Settles a pending choice when its asking future dies with its kernel:
+/// a replaced kernel drops the `rlm.ask_user_choice` host request without
+/// the cancel request, so without the guard the entry would stay pending
+/// and a later answer would record an outcome no cell can receive.
+struct AskGuard {
+    broker: Arc<UserChoiceBroker>,
+    session: Arc<tokio::sync::Mutex<SessionManager>>,
+    choice_id: String,
+    armed: bool,
+}
+
+impl Drop for AskGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Ok(Delivered::WaiterGone(settlement)) =
+            self.broker.settle(&self.choice_id, None, |_| {
+                Ok(Outcome::Cancelled(CancelReason::Interrupted))
+            })
+        else {
+            // Already settled (answer, timeout, cancel, or shutdown), or
+            // the waiter is somehow still live and records its own.
+            return;
+        };
+        // The recording locks the session: run it on the runtime this
+        // future died on. Outside one (a dropped future with no runtime),
+        // the restart reconciliation settles the log entry instead.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let broker = Arc::clone(&self.broker);
+            let session = Arc::clone(&self.session);
+            let choice_id = self.choice_id.clone();
+            handle.spawn(async move {
+                if let Err(error) = broker.record(&session, settlement, &choice_id).await {
+                    eprintln!("pa-core: recording a dropped ask's settlement failed: {error:#}");
+                }
+            });
+        }
     }
 }
 
@@ -445,12 +574,14 @@ pub fn register_user_choice_host_handlers(
                     .to_string();
                 // The interrupt raced an answer or a timeout: nothing is
                 // left to withdraw.
-                let Ok(recorded) = broker.settle(&choice_id, None, |_| {
+                let Ok(delivered) = broker.settle(&choice_id, None, |_| {
                     Ok(Outcome::Cancelled(CancelReason::Interrupted))
                 }) else {
                     return Ok(json!({ "cancelled": false }));
                 };
-                let _ = recorded.await;
+                if let Delivered::Recorded(recorded) = delivered {
+                    let _ = recorded.await;
+                }
                 Ok(json!({ "cancelled": true }))
             }
         }),
@@ -472,8 +603,10 @@ pub fn reconcile_unsettled_choices(
     session: &mut SessionManager,
     broker: &UserChoiceBroker,
 ) -> std::io::Result<usize> {
-    let mut asked: Vec<String> = Vec::new();
-    let mut settled: Vec<String> = Vec::new();
+    // Asked-but-unsettled ids in log order. A settlement closes the FIRST
+    // still-open ask with the same id, so a reused id cannot borrow an
+    // earlier ask's settlement and leave its own request unsettled.
+    let mut open: VecDeque<String> = VecDeque::new();
     for entry in session.retained_entries() {
         let FileEntry::Custom { payload, .. } = entry else {
             continue;
@@ -487,15 +620,17 @@ pub fn reconcile_unsettled_choices(
             continue;
         };
         if payload.custom_type == USER_CHOICE_ENTRY_TYPE {
-            asked.push(choice_id.to_string());
+            open.push_back(choice_id.to_string());
         } else if payload.custom_type == USER_CHOICE_SETTLED_ENTRY_TYPE {
-            settled.push(choice_id.to_string());
+            if let Some(position) = open.iter().position(|id| id == choice_id) {
+                open.remove(position);
+            }
         }
     }
     let live = broker.pending.lock().expect("user choice pending lock");
-    let orphaned: Vec<String> = asked
+    let orphaned: Vec<String> = open
         .into_iter()
-        .filter(|id| !settled.contains(id) && !live.contains_key(id))
+        .filter(|id| !live.contains_key(id))
         .collect();
     drop(live);
     for choice_id in &orphaned {
@@ -594,6 +729,134 @@ mod tests {
                 json!({ "choiceId": "uc_answered", "outcome": "chosen", "index": 0 }),
                 json!({ "choiceId": "uc_orphaned", "outcome": "cancelled", "reason": "restart" }),
             ]
+        );
+        assert!(broker.pending_requests().is_empty());
+    }
+
+    /// A settlement closes the FIRST open ask with the same id: a reused
+    /// id cannot borrow an earlier settlement, so the second ask is the
+    /// one the restart reconciliation settles.
+    #[tokio::test]
+    async fn reconciliation_matches_settlements_in_log_order() {
+        let mut manager = SessionManager::in_memory(std::path::Path::new("/tmp"));
+        for (choice_id, custom_type) in [
+            ("uc_x", USER_CHOICE_ENTRY_TYPE),
+            ("uc_x", USER_CHOICE_ENTRY_TYPE),
+            ("uc_x", USER_CHOICE_SETTLED_ENTRY_TYPE),
+        ] {
+            manager
+                .append_custom_entry(
+                    custom_type,
+                    Some(json!({ "choiceId": choice_id, "outcome": "chosen", "index": 0 })),
+                )
+                .unwrap();
+        }
+        let broker = UserChoiceBroker::default();
+        let settled = reconcile_unsettled_choices(&mut manager, &broker).unwrap();
+        assert_eq!(settled, 1);
+        assert_eq!(
+            settle_rows(&manager),
+            [
+                json!({ "choiceId": "uc_x", "outcome": "chosen", "index": 0 }),
+                json!({ "choiceId": "uc_x", "outcome": "cancelled", "reason": "restart" }),
+            ]
+        );
+    }
+
+    /// A dropped ask is a kernel that died mid-question: the guard settles
+    /// it `cancelled/interrupted` (with the settle entry recorded and the
+    /// event announced), so a later answer finds nothing pending.
+    #[tokio::test]
+    async fn a_dropped_ask_settles_as_interrupted_for_its_dead_kernel() {
+        let broker = Arc::new(UserChoiceBroker::default());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        broker.set_emit(Arc::new(move |event| sink.lock().unwrap().push(event)));
+        let session = Arc::new(tokio::sync::Mutex::new(SessionManager::in_memory(
+            std::path::Path::new("/tmp"),
+        )));
+        let mut handlers = HostRequestHandlers::default();
+        register_user_choice_host_handlers(&broker, &session, &mut handlers);
+
+        let ask = handlers.get(ASK_USER_CHOICE_REQUEST_TYPE).unwrap();
+        let payload = crate::kernel::shared::HostRequestPayload {
+            data: json!({
+                "choiceId": "uc_dead", "question": "Pick one", "options": ["A", "B"],
+            }),
+        };
+        let mut future = ask(payload);
+        // The future yields past registration, then dies with its kernel.
+        let _ = tokio::time::timeout(Duration::from_millis(50), &mut future).await;
+        drop(future);
+        assert!(
+            broker.pending_requests().is_empty(),
+            "the guard settled the dead ask"
+        );
+        // The guard's spawned recording lands asynchronously.
+        for _ in 0..100 {
+            if !settle_rows(&*session.lock().await).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            events.lock().unwrap().last().unwrap()["type"],
+            "user_choice_settled"
+        );
+        let rows = settle_rows(&*session.lock().await);
+        assert_eq!(
+            rows,
+            [json!({ "choiceId": "uc_dead", "outcome": "cancelled", "reason": "interrupted" })]
+        );
+        // A late answer cannot record an outcome for the dead cell.
+        let late = broker
+            .answer("uc_dead", UserChoiceAnswer::Index(0), None)
+            .await
+            .unwrap_err();
+        assert_eq!(late.to_string(), "user choice \"uc_dead\" is not pending");
+    }
+
+    /// A choiceId the session already asked is refused, so a settlement
+    /// can never be borrowed across asks.
+    #[tokio::test]
+    async fn a_reused_choice_id_is_refused() {
+        let broker = Arc::new(UserChoiceBroker::default());
+        let session = Arc::new(tokio::sync::Mutex::new(SessionManager::in_memory(
+            std::path::Path::new("/tmp"),
+        )));
+        let mut handlers = HostRequestHandlers::default();
+        register_user_choice_host_handlers(&broker, &session, &mut handlers);
+        let ask = handlers.get(ASK_USER_CHOICE_REQUEST_TYPE).unwrap();
+        let request = |choice_id: &str| crate::kernel::shared::HostRequestPayload {
+            data: json!({
+                "choiceId": choice_id, "question": "Pick one", "options": ["A", "B"],
+            }),
+        };
+
+        // Ask, answer, settle - then the same id again.
+        let first = ask(request("uc_again"));
+        let answering = {
+            let broker = Arc::clone(&broker);
+            tokio::spawn(async move {
+                for _ in 0..600 {
+                    if let Some(pending) = broker.pending_requests().first() {
+                        let id = pending["choiceId"].as_str().unwrap().to_string();
+                        broker
+                            .answer(&id, UserChoiceAnswer::Index(0), None)
+                            .await
+                            .unwrap();
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+        };
+        first.await.unwrap();
+        answering.await.unwrap();
+        let refused = ask(request("uc_again")).await.unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "user choice \"uc_again\" was already asked in this session"
         );
         assert!(broker.pending_requests().is_empty());
     }

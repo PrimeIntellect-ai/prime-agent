@@ -144,6 +144,25 @@ impl SessionUi {
         self.note(text, view);
     }
 
+    /// One answered question's `answer_user_choice` outcome: a failure
+    /// re-enables the still-pending question (the answering key press
+    /// latched it) and lands as a transcript note.
+    pub(crate) fn apply_choice_answer_outcome(
+        &mut self,
+        outcome: crate::user_choice::AnswerOutcome,
+        view: &mut AgentView,
+    ) {
+        let Some(error) = outcome.error else {
+            return;
+        };
+        view.user_choice.answer_failed(&outcome.choice_id);
+        self.dirty = true;
+        self.apply_background_note(
+            &format!("the answer to the agent's question failed: {error}"),
+            view,
+        );
+    }
+
     /// Report the first scroll action of the run (`tui_scroll_count`),
     /// fire-and-forget so the keypress never waits on the telemetry flush.
     pub(super) fn track_scroll(&mut self, action: &'static str, resumed_following: bool) {

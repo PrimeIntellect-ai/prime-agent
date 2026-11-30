@@ -2455,6 +2455,32 @@ mod tests {
         }
     }
 
+    /// Two hosted sessions never reuse an outbound request id: the id
+    /// sequence is connection-scoped, so a delayed response from a closed
+    /// session cannot be mistaken for the new session's question.
+    #[test]
+    fn request_permission_ids_never_restart_across_admissions() {
+        let requested = |requests: &mut UserChoiceRequests| {
+            requests
+                .on_event(
+                    &json!({
+                        "type": "user_choice_requested", "choiceId": "uc_1",
+                        "question": "Q?", "options": ["a", "b"],
+                    }),
+                    "acp-1",
+                )
+                .unwrap()
+        };
+        let mut first = UserChoiceRequests::default();
+        let mut second = UserChoiceRequests::default();
+        let first_id = requested(&mut first)["id"].as_u64().unwrap();
+        let second_id = requested(&mut second)["id"].as_u64().unwrap();
+        assert!(
+            second_id > first_id,
+            "a fresh hosted session continued the sequence: {first_id} -> {second_id}"
+        );
+    }
+
     #[tokio::test]
     async fn eof_waits_for_a_reserved_close_before_taking_the_session() {
         let state = Arc::new(Mutex::new(state(Some(hosted_session()))));

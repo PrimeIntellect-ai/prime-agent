@@ -57,6 +57,17 @@ impl ConfirmPanel {
         self.selected
     }
 
+    /// The option labels, in order.
+    #[must_use]
+    pub fn options(&self) -> &[String] {
+        &self.options
+    }
+
+    /// Move the highlight to `index`, clamped to the option list.
+    pub fn select(&mut self, index: usize) {
+        self.selected = index.min(self.options.len().saturating_sub(1));
+    }
+
     /// One key id: up/down move, confirm selects, escape and ctrl+c
     /// cancel.
     pub fn handle_key(&mut self, kb: &KeybindingsManager, id: &str) -> ConfirmAction {

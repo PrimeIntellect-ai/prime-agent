@@ -385,6 +385,10 @@ pub(crate) struct SessionUi {
     ctrl_c_hint_until: Option<Instant>,
     pub(crate) goal_view: GoalView,
     notes: mpsc::UnboundedSender<String>,
+    /// The `answer_user_choice` outcomes of answered questions: a failure
+    /// reaches the UI loop here so it can re-enable the still-pending
+    /// question.
+    choice_answers: mpsc::UnboundedSender<crate::user_choice::AnswerOutcome>,
     compaction_abort_notes: mpsc::UnboundedSender<CompactionAbortNote>,
     /// The ordered inbox the single submit worker drains: one in-flight request at a time keeps the
     /// wire in submit order while the key path stays free of the round trip; the worker owns its

@@ -6,6 +6,7 @@
 //! retires the outbound request id, so a late client response is dropped.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use pa_types::daemon::DaemonCommand;
 use serde_json::{json, Map, Value};
@@ -14,11 +15,16 @@ use tokio::sync::Mutex;
 use super::daemon::{DaemonAcpState, DaemonLink};
 use super::jsonrpc;
 
+/// The outbound request id allocator, scoped to the connection lifetime:
+/// a new hosted session continues the sequence instead of restarting at
+/// 1, so a delayed response from a closed session can never be mistaken
+/// for the new session's outstanding request.
+static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(0);
+
 /// The `session/request_permission` requests still waiting for the client,
 /// by outbound request id. Lives with the hosted session.
 #[derive(Default)]
 pub(crate) struct UserChoiceRequests {
-    next_id: u64,
     /// Outbound request id to choice id.
     outstanding: HashMap<u64, String>,
 }
@@ -31,8 +37,8 @@ impl UserChoiceRequests {
         let choice_id = event.get("choiceId").and_then(Value::as_str)?;
         match event.get("type").and_then(Value::as_str)? {
             "user_choice_requested" => {
-                self.next_id += 1;
-                self.outstanding.insert(self.next_id, choice_id.to_string());
+                let id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed) + 1;
+                self.outstanding.insert(id, choice_id.to_string());
                 let options: Vec<Value> = event
                     .get("options")
                     .and_then(Value::as_array)
@@ -44,7 +50,7 @@ impl UserChoiceRequests {
                     })
                     .collect();
                 Some(jsonrpc::request(
-                    &json!(self.next_id),
+                    &json!(id),
                     "session/request_permission",
                     &json!({
                         "sessionId": acp_session_id,
@@ -92,8 +98,13 @@ pub(crate) async fn answer_client_response(
         };
         (choice_id, hosted.daemon_active_session_id.clone())
     };
-    let Ok(result) = outcome else {
-        return;
+    // The request id is consumed, so the worker's question MUST be
+    // answered whatever the payload says: an error response or a shape
+    // outside the two the ACP spec defines cancels it, or an untimed ask
+    // would wait forever with no request left to resolve it.
+    let result = match outcome {
+        Ok(result) => result,
+        Err(_) => json!({ "outcome": { "outcome": "cancelled" } }),
     };
     let (index, cancel) = match result["outcome"]["outcome"].as_str() {
         Some("selected") => match result["outcome"]["optionId"]
@@ -101,10 +112,12 @@ pub(crate) async fn answer_client_response(
             .and_then(|option| option.parse::<u64>().ok())
         {
             Some(index) => (Some(index), None),
-            None => return,
+            None => (None, Some(true)),
         },
-        Some("cancelled") => (None, Some(true)),
-        _ => return,
+        // `cancelled`, a JSON-RPC error response, or any other shape: the
+        // id is consumed, so the question must be answered, not left
+        // waiting.
+        _ => (None, Some(true)),
     };
     let _ = link
         .request(DaemonCommand::AnswerUserChoice {
