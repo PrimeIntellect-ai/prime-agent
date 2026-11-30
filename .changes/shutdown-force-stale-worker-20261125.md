@@ -1,0 +1,1 @@
+- `prime-agent shutdown --force` no longer reports a worker record whose pid was reused by another process as a failed stop: the stale worker's socket, descriptor and recovery journal are pruned, and the pid's new owner is never signalled. A live worker whose start id cannot be read is not signalled: it is reported as a failed stop and keeps its records.
