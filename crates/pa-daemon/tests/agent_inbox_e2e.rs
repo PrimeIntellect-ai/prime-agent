@@ -1726,14 +1726,32 @@ fn background_wake_script(request: usize) -> Vec<String> {
         10 => text_reply("woken by the failure"),
         11 => text_reply("woken by job d"),
         12 => text_reply("woken by the server"),
+        13 => cell_reply(
+            "call-wake-midturn",
+            "from rlm import bash\nhm = bash('sleep 1; echo WAKE_M')\nprint('mid-turn job started')",
+        ),
+        14 => [vec!["@sleep:3000".to_string()], text_reply("mid-turn job started")].concat(),
+        15 => text_reply("woken by the mid-turn success"),
+        16 => cell_reply(
+            "call-wake-long",
+            &format!(
+                "from rlm import bash\nlong = bash('{}')\nok = bash('sleep 1; echo WAKE_OK')\nprint('server and job started')",
+                gated_job("long")
+            ),
+        ),
+        17 => text_reply("server and job started"),
+        18 => text_reply("woken by ok while the server runs"),
+        19 => text_reply("woken by the long server"),
         _ => text_reply("unexpected wake"),
     }
 }
 
-/// An idle agent is woken by events, never by a timer, and a success
-/// waits only for jobs started in its own cell: two jobs from one cell
-/// report together, a dev server from an earlier cell never holds a
-/// success, and a failure wakes at once.
+/// An idle agent is woken by events, and a success waits only for jobs
+/// started in its own cell, at most `agentInbox.successHoldMs`: two jobs
+/// from one cell report together, a dev server from an earlier cell never
+/// holds a success, a failure wakes at once, a success that lands mid-turn
+/// wakes after the turn, and a server that never exits in the same cell
+/// holds a success only up to the cap.
 #[test]
 fn background_completions_wake_an_idle_agent_once_their_cell_settles_or_fails() {
     static NEXT_WAKE: AtomicUsize = AtomicUsize::new(0);
@@ -1769,6 +1787,11 @@ fn background_completions_wake_an_idle_agent_once_their_cell_settles_or_fails() 
         .to_string(),
     )
     .expect("write models.json");
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        json!({"agentInbox": {"successHoldMs": 10_000}}).to_string(),
+    )
+    .expect("write settings.json");
 
     let _supervisor = spawn_daemon(&socket, &agent_dir, &kernel_venv);
     let mut client = Client::connect(&socket);
@@ -1830,6 +1853,8 @@ fn background_completions_wake_an_idle_agent_once_their_cell_settles_or_fails() 
     // message lands in the inbox, and no wake follows.
     prompt(&mut client, "p2", "start two jobs");
     wait_until(Duration::from_secs(120), || inbox_has("echo WAKE_A"));
+    // A wake would follow the arrival promptly: wait a while before the check.
+    std::thread::sleep(Duration::from_secs(3));
     assert_eq!(
         NEXT_WAKE.load(Ordering::SeqCst),
         4,
@@ -1878,5 +1903,29 @@ fn background_completions_wake_an_idle_agent_once_their_cell_settles_or_fails() 
     wait_for_requests(13);
     assert!(wake_text(12).contains("WAKE_SERVER"), "the server woke");
     reply_landed(&mut client, "woken by the server");
-    assert_eq!(NEXT_WAKE.load(Ordering::SeqCst), 13, "no other wake");
+
+    // A success that lands while the turn's model call runs wakes after it.
+    prompt(&mut client, "p5", "start a job mid-turn");
+    wait_for_requests(16);
+    assert!(
+        wake_text(15).contains("WAKE_M"),
+        "the mid-turn success woke"
+    );
+    reply_landed(&mut client, "woken by the mid-turn success");
+
+    // A server that never exits shares the job's cell: the success wakes
+    // once the hold cap passes, while the server still runs.
+    prompt(&mut client, "p6", "start a server and a job");
+    wait_for_requests(19);
+    let wake = wake_text(18);
+    assert!(
+        wake.contains("WAKE_OK") && !wake.contains("WAKE_LONG"),
+        "the success woke while the server runs: {wake}"
+    );
+    reply_landed(&mut client, "woken by ok while the server runs");
+    std::fs::write(dir.join("long"), "").expect("open the long server gate");
+    wait_for_requests(20);
+    assert!(wake_text(19).contains("WAKE_LONG"), "the long server woke");
+    reply_landed(&mut client, "woken by the long server");
+    assert_eq!(NEXT_WAKE.load(Ordering::SeqCst), 20, "no other wake");
 }

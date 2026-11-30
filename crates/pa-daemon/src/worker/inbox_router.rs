@@ -8,7 +8,9 @@
 //! reaches the agent: a busy session folds it into the live turn, and an
 //! idle session takes the row at once, unless the row holds only
 //! successes while handles from the same cells still run (see
-//! [`only_successes`] and [`creating_cells`]).
+//! [`only_successes`] and [`creating_cells`]); that hold ends at the
+//! latest after [`success_hold`], so an agent that ended its turn to wait
+//! for a command is always woken by it.
 
 #[cfg(test)]
 mod tests;
@@ -17,6 +19,7 @@ use pa_core::session_engine::inbox::{arrival_notice, arrival_summary, InboxMessa
 use pa_types::inbox_notice::INBOX_CLASS_BASH_DONE;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 /// Rule 3: a row covering at most this many items carries their content
 /// under the summary line; a larger one is the summary line only.
@@ -54,6 +57,15 @@ pub(crate) fn creating_cells(batch: &[InboxMessage]) -> BTreeSet<String> {
         .filter_map(|message| message.meta.get("cellId").and_then(Value::as_str))
         .map(str::to_string)
         .collect()
+}
+
+/// The longest an idle session holds a success-only row
+/// (`agentInbox.successHoldMs`): a job that never exits, such as a server
+/// started in the same cell, cannot hold the success forever.
+pub(crate) fn success_hold(engine: &crate::agent_engine::AgentSessionEngine) -> Duration {
+    let settings =
+        pa_core::settings::SettingsManager::create(engine.cwd(), &engine.config.agent_dir);
+    Duration::from_millis(settings.get_agent_inbox_success_hold_ms())
 }
 
 /// Whether a wake row covers only successful bash completions: such a row

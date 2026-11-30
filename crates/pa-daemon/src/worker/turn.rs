@@ -9,7 +9,7 @@ use super::{
     WorkerRecoveryJournal, ABORTED_TURN_SETTLE_ERROR, INBOX_ARRIVAL_QUEUE_KEY,
 };
 
-use super::inbox_router::{creating_cells, only_successes};
+use super::inbox_router::{creating_cells, only_successes, success_hold};
 use std::sync::{Arc, Mutex};
 
 pub(super) struct TurnRunner {
@@ -48,20 +48,27 @@ pub(super) struct PassivationContext {
 
 impl TurnRunner {
     pub(super) async fn run(self) {
+        // When the held inbox arrival row delivers anyway: set by the pass
+        // that starts the hold, cleared by any pass that does not hold.
+        let mut hold_until: Option<tokio::time::Instant> = None;
         loop {
             let engine = self.engine.clone();
             // The live inbox store and the row's same-cell work, read before
             // the core lock (each has its own lock): a picked arrival row
-            // consumes from the store, and the work decides its hold.
+            // consumes from the store, and the work decides its hold. A new
+            // hold's deadline reads the settings here, off the lock.
             let agent_engine = self
                 .inbox_engine
                 .as_ref()
                 .and_then(std::sync::Weak::upgrade);
             let inbox = agent_engine.as_ref().and_then(|engine| engine.inbox());
             let queried_cells = creating_cells(&self.inbox_arrivals.lock().unwrap());
-            let same_cell_work = agent_engine
+            let hold_deadline = agent_engine
                 .as_ref()
-                .is_some_and(|engine| engine.has_background_bash_handle_from(&queried_cells));
+                .filter(|engine| engine.has_background_bash_handle_from(&queried_cells))
+                .map(|engine| {
+                    hold_until.unwrap_or_else(|| tokio::time::Instant::now() + success_hold(engine))
+                });
             let item: Option<(Lane, Vec<QueuedItem>)> = {
                 let mut core = self.core.lock().unwrap();
                 if core.shutdown_requested {
@@ -76,11 +83,11 @@ impl TurnRunner {
                 if !creating_cells(&self.inbox_arrivals.lock().unwrap()).is_subset(&queried_cells) {
                     continue;
                 }
+                hold_until = hold_deadline
+                    .filter(|due| *due > tokio::time::Instant::now() && self.inbox_row_held(&core));
                 // A cleared suspension alone must not admit: a manual
                 // compaction is a busy state the resume sites do NOT clear.
-                if core.queued_input_parked(&self.input_pauses)
-                    || (same_cell_work && self.inbox_row_held(&core))
-                {
+                if core.queued_input_parked(&self.input_pauses) || hold_until.is_some() {
                     core.busy = false;
                     None
                 } else if core.steering.front().is_some() {
@@ -145,6 +152,15 @@ impl TurnRunner {
                 // A parked parent-owned child releases its kernel with
                 // a snapshot flush; the next kernel use revives it.
                 self.maybe_release_settled_child_kernel().await;
+                // A held row delivers at its deadline at the latest; a
+                // settle or any queued work wakes the runner sooner.
+                if let Some(due) = hold_until {
+                    tokio::select! {
+                        () = self.work_notify.notified() => {}
+                        () = tokio::time::sleep_until(due) => {}
+                    }
+                    continue;
+                }
                 // The whole-worker idle passivation (TS's
                 // `idleEvictionMinutes` tier, worker-driven): the same park
                 // state the kernel release proved, plus the idle clock. The
@@ -194,11 +210,12 @@ impl TurnRunner {
     }
 
     /// Whether the queued inbox arrival row waits while handles from its
-    /// cells still run (the caller checks the handles): it covers only
-    /// successful bash completions. Each handle's settle wakes the runner
-    /// (`on_background_work_settled`), and any other queued work takes the
-    /// row with it. A held row parks like idle: the live handles already
-    /// keep the kernel and the worker resident.
+    /// cells still run (the caller checks the handles and the hold's
+    /// deadline): it covers only successful bash completions. Each
+    /// handle's settle wakes the runner (`on_background_work_settled`), and
+    /// any other queued work takes the row with it. A held row parks like
+    /// idle: the live handles already keep the kernel and the worker
+    /// resident.
     fn inbox_row_held(&self, core: &SessionCore) -> bool {
         core.inbox_row_holdable() && only_successes(&self.inbox_arrivals.lock().unwrap())
     }

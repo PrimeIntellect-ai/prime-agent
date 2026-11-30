@@ -279,11 +279,15 @@ pub struct FactorySettings {
 /// `enabled: false` is the kill switch that restores direct notice-row
 /// steering. `reminderIntervalMs` (default 10 minutes, `0` disables)
 /// repeats the waiting count while the inbox stays unread.
+/// `successHoldMs` (default 30 s) is the longest an idle agent's wake
+/// caused only by successful bash completions waits for the other jobs
+/// of their cell.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentInboxSettings {
     pub enabled: Option<bool>,
     pub reminder_interval_ms: Option<u64>,
+    pub success_hold_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -301,6 +305,9 @@ pub const DEFAULT_PYTHON_CELL_TIMEOUT_MS: u64 = 60_000;
 
 /// The default inbox reminder repeat interval: 10 minutes.
 pub const DEFAULT_AGENT_INBOX_REMINDER_INTERVAL_MS: u64 = 600_000;
+
+/// The default longest hold of a success-only idle wake: 30 seconds.
+pub const DEFAULT_AGENT_INBOX_SUCCESS_HOLD_MS: u64 = 30_000;
 
 /// The settings document: every known field optional; unknown keys preserved.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
