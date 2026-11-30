@@ -1,0 +1,1 @@
+- Added fixed GitHub download links and installers for stable Prime Agent releases, with version pins and GitHub-backed stable updates.

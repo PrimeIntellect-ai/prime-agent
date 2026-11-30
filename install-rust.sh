@@ -160,6 +160,8 @@ set -eu
 # the raw repo copy installs out of the box too.
 DOWNLOAD_BASE_URL_DEFAULT="https://pub-728493de92a943e2a9b2d17b4719f318.r2.dev"
 RELEASE_CHANNEL_DEFAULT="stable"
+GITHUB_RELEASE_VERSION_DEFAULT=""
+GITHUB_RELEASE_BASE_URL="https://github.com/PrimeIntellect-ai/prime-agent"
 BASE_URL="${PRIME_AGENT_DOWNLOAD_BASE_URL:-$DOWNLOAD_BASE_URL_DEFAULT}"
 CHANNEL="${PRIME_AGENT_RELEASE_CHANNEL:-$RELEASE_CHANNEL_DEFAULT}"
 PREFIX="${PRIME_AGENT_RUST_PREFIX:-$HOME/.local}"
@@ -833,12 +835,8 @@ compiled against glibc 2.35 (Ubuntu 22.04) and will not start here"
 fi
 say "platform: ${CHANNEL_PLATFORM}"
 
-# --- the R2 channel (the user path never touches GitHub) --------------------
-# THE CHANNEL RESOLUTION (the TS install.sh parity): the channel pointer
-# file gives the version, the channel manifest gives this platform's
-# artifact row, and the versioned release prefix serves the tarball +
-# SHA256SUMS. No gh, no GITHUB_TOKEN, no workflow-artifact API — the
-# download base is the R2-backed domain and everything comes from it.
+# R2 resolves a channel pointer. GitHub installers carry the release tag
+# they were downloaded from so all reads stay on that tag when latest moves.
 case "$CHANNEL" in
   stable) CHANNEL_MANIFEST="latest.json" ;;
   beta) CHANNEL_MANIFEST="beta.json" ;;
@@ -864,6 +862,10 @@ case "$BASE_URL" in
 esac
 fi
 BASE_URL="${BASE_URL%/}"
+github_release="no"
+if [ "$BASE_URL" = "$GITHUB_RELEASE_BASE_URL" ]; then
+  github_release="yes"
+fi
 
 # The channel pointer's one-line body (empty when the read fails).
 read_channel_version() {
@@ -878,9 +880,14 @@ read_channel_version() {
 # resolved (below the Python bootstrap).
 if [ "$MODE" = channel ]; then
 VERSION_PINNED="no"
+if [ "$github_release" = yes ] && [ "$CHANNEL" != stable ]; then
+  die "the GitHub installer serves stable releases. Use the Prime Agent nightly installer for beta builds."
+fi
 if [ -n "${PRIME_AGENT_VERSION:-}" ]; then
   VERSION="${PRIME_AGENT_VERSION#v}"
   VERSION_PINNED="yes"
+elif [ "$github_release" = yes ]; then
+  VERSION="${GITHUB_RELEASE_VERSION_DEFAULT#v}"
 else
   # THE RETRY (the publish's consistency window): the channel pointers
   # flip one after the other (the manifest, then the version pointer), so
@@ -896,6 +903,10 @@ else
     [ "$version_attempt" -le 2 ] || break
     sleep 1
   done
+fi
+if [ "$github_release" = yes ]; then
+  printf '%s\n' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' \
+    || die "use the published GitHub installer or set PRIME_AGENT_VERSION to a stable version such as v0.10.5"
 fi
 case "$VERSION" in
   ""|v)
@@ -1447,6 +1458,12 @@ if [ "$MODE" = rollback ]; then
 fi
 
 if [ "$MODE" = channel ]; then
+RELEASE_ROOT="${BASE_URL}/releases"
+MANIFEST_URL="${BASE_URL}/${CHANNEL_MANIFEST}"
+if [ "$github_release" = yes ]; then
+  RELEASE_ROOT="${RELEASE_ROOT}/download"
+  MANIFEST_URL="${RELEASE_ROOT}/v${VERSION}/${CHANNEL_MANIFEST}"
+fi
 # --- the channel manifest: this platform's artifact row ---------------------
 # The manifest carries the version plus the per-platform rows; the row's
 # file must be the exact channel naming and its sha256 the 64-hex shape —
@@ -1466,8 +1483,8 @@ if [ "$VERSION_PINNED" = "yes" ]; then
 else
 manifest_attempt=1
 while :; do
-  fetch "${BASE_URL}/${CHANNEL_MANIFEST}" "$dl/${CHANNEL_MANIFEST}" 30 \
-    || die "could not read the ${CHANNEL} channel manifest: ${BASE_URL}/${CHANNEL_MANIFEST} (3 attempts)"
+  fetch "$MANIFEST_URL" "$dl/${CHANNEL_MANIFEST}" 30 \
+    || die "could not read the ${CHANNEL} channel manifest: ${MANIFEST_URL} (3 attempts)"
   row_py="$dl/channel_row.py"
   cat > "$row_py" <<'ROW_PY'
 import json, sys
@@ -1491,7 +1508,7 @@ ROW_PY
   row_json="$("$UVPY" "$row_py" "$dl/${CHANNEL_MANIFEST}" "$VERSION" "$CHANNEL_PLATFORM")" \
     || { manifest_err="$("$UVPY" "$row_py" "$dl/${CHANNEL_MANIFEST}" "$VERSION" "$CHANNEL_PLATFORM" 2>&1 | head -n 1)"
          manifest_attempt=$((manifest_attempt + 1))
-         if [ "$manifest_attempt" -le 2 ] && printf '%s' "$manifest_err" | grep -q '!= channel version'; then
+         if [ "$github_release" = no ] && [ "$manifest_attempt" -le 2 ] && printf '%s' "$manifest_err" | grep -q '!= channel version'; then
            # THE CONSISTENCY-WINDOW RETRY: the manifest flipped before the
            # pointer (the publish writes the manifest first) — re-read the
            # PAIR once before refusing.
@@ -1501,7 +1518,7 @@ ROW_PY
            say "installing prime-agent ${VERSION} from the ${CHANNEL} channel (${CHANNEL_PLATFORM})"
            continue
          fi
-         die "the ${CHANNEL} channel manifest is not usable: ${BASE_URL}/${CHANNEL_MANIFEST} (${manifest_err})"; }
+         die "the ${CHANNEL} channel manifest is not usable: ${MANIFEST_URL} (${manifest_err})"; }
   asset_name="$(printf '%s' "$row_json" | "$UVPY" -c 'import json,sys; print(json.load(sys.stdin)["file"])')"
   manifest_sha="$(printf '%s' "$row_json" | "$UVPY" -c 'import json,sys; print(json.load(sys.stdin)["sha256"])')"
   case "$manifest_sha" in
@@ -1512,12 +1529,12 @@ done
 fi
 
 # --- the tarball + SHA256SUMS from the versioned release prefix -------------
-RELEASE_PREFIX="releases/v${VERSION#v}"
+RELEASE_URL="${RELEASE_ROOT}/v${VERSION#v}"
 step_start "Downloading"
-fetch "${BASE_URL}/${RELEASE_PREFIX}/${asset_name}" "$dl/${asset_name}" 1800 bar \
-  || die "could not download ${BASE_URL}/${RELEASE_PREFIX}/${asset_name} (3 attempts${fetch_error:+, last error: $fetch_error}; check the network and re-run)"
-fetch "${BASE_URL}/${RELEASE_PREFIX}/SHA256SUMS" "$dl/SHA256SUMS" 30 \
-  || die "could not download ${BASE_URL}/${RELEASE_PREFIX}/SHA256SUMS (3 attempts${fetch_error:+, last error: $fetch_error}; check the network and re-run)"
+fetch "${RELEASE_URL}/${asset_name}" "$dl/${asset_name}" 1800 bar \
+  || die "could not download ${RELEASE_URL}/${asset_name} (3 attempts${fetch_error:+, last error: $fetch_error}; check the network and re-run)"
+fetch "${RELEASE_URL}/SHA256SUMS" "$dl/SHA256SUMS" 30 \
+  || die "could not download ${RELEASE_URL}/SHA256SUMS (3 attempts${fetch_error:+, last error: $fetch_error}; check the network and re-run)"
 asset="$dl/${asset_name}"
 step_ok "Downloaded" "$(ui_mb "$(wc -c < "$asset" | tr -d ' ')")"
 
@@ -1532,7 +1549,7 @@ step_ok "Downloaded" "$(ui_mb "$(wc -c < "$asset" | tr -d ' ')")"
 # graduation path in RELEASE_SECURITY.md.)
 step_start "Verifying"
 line="$(grep "  ${asset_name}\$" "$dl/SHA256SUMS" || true)"
-[ -n "$line" ] || die "SHA256SUMS in ${RELEASE_PREFIX} has no line for ${asset_name}"
+[ -n "$line" ] || die "SHA256SUMS at ${RELEASE_URL} has no line for ${asset_name}"
 sums_sha="${line%% *}"
 if [ -n "$manifest_sha" ]; then
   [ "$sums_sha" = "$manifest_sha" ] \
@@ -2704,6 +2721,17 @@ on_exit() {
   rm -rf "$dl"
 }
 trap on_exit EXIT
+
+# Read the live preference under the publication lock. A nightly or
+# archive install keeps it, and a rollback restores its own marker.
+if [ "$MODE" != rollback ]; then
+  if { [ "$MODE" = channel ] && [ "$github_release" = yes ]; } || {
+    { [ "$MODE" = archive ] || [ "$CHANNEL" = beta ]; } &&
+      grep -qx 'stable source github' "${share_dir}/.prime-agent-install" 2>/dev/null
+  }; then
+    printf 'stable source github\n' >> "${stage}/.prime-agent-install"
+  fi
+fi
 
 # The rollback source was chosen before the lock: another installer may have
 # swept it since. Re-check under the lock, before the sweep and before

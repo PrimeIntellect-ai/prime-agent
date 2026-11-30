@@ -1219,6 +1219,28 @@ jobs:
             release-out/prime-agent-*.tar.gz
             release-out/prime-agent-*.tgz
             release-out/*.debug.gz
+      - name: Prepare stable GitHub download aliases and installers
+        if: ${{ !contains(github.ref_name, '-') }}
+        run: |
+          set -euo pipefail
+          mkdir -p github-release-assets
+          for platform in darwin-arm64 darwin-x64 linux-arm64 linux-x64 win32-x64; do
+            cp "release-out/prime-agent-${RELEASE_VERSION#v}-${platform}.tar.gz" \
+              "github-release-assets/prime-agent-${platform}.tar.gz"
+          done
+          (cd github-release-assets && sha256sum prime-agent-*.tar.gz > SHA256SUMS-unversioned)
+
+          # A tagged installer resolves that exact release. The latest URL
+          # serves the same installer through GitHub's stable release alias.
+          base_url="https://github.com/${GITHUB_REPOSITORY}"
+          sed -e "s|^DOWNLOAD_BASE_URL_DEFAULT=.*|DOWNLOAD_BASE_URL_DEFAULT=\"${base_url}\"|" \
+              -e "s|^GITHUB_RELEASE_BASE_URL=.*|GITHUB_RELEASE_BASE_URL=\"${base_url}\"|" \
+              -e "s|^GITHUB_RELEASE_VERSION_DEFAULT=.*|GITHUB_RELEASE_VERSION_DEFAULT=\"${RELEASE_VERSION}\"|" \
+              verification-source/install-rust.sh > github-release-assets/install.sh
+          sed -e "s|^\$DownloadBaseUrlDefault = .*|\$DownloadBaseUrlDefault = '${base_url}'|" \
+              -e "s|^\$GitHubReleaseBaseUrl = .*|\$GitHubReleaseBaseUrl = '${base_url}'|" \
+              -e "s|^\$GitHubReleaseVersionDefault = .*|\$GitHubReleaseVersionDefault = '${RELEASE_VERSION}'|" \
+              verification-source/install.ps1 > github-release-assets/install.ps1
       - name: Attach to GitHub release
         if: ${{ !contains(github.ref_name, '-') }}
         uses: softprops/action-gh-release@153bb8e04406b158c6c84fc1615b65b24149a1fe # v2.6.1
@@ -1226,6 +1248,7 @@ jobs:
           tag_name: ${{ github.ref_name }}
           name: ${{ github.ref_name }}
           prerelease: false
+          make_latest: legacy
           fail_on_unmatched_files: true
           files: |
             release-out/prime-agent-*.tar.gz
@@ -1233,6 +1256,10 @@ jobs:
             release-out/*.debug.gz
             release-out/SHA256SUMS
             release-out/*.json
+            github-release-assets/prime-agent-*.tar.gz
+            github-release-assets/SHA256SUMS-unversioned
+            github-release-assets/install.sh
+            github-release-assets/install.ps1
       - name: Upload the nightly refresh payload (the rolling release step consumes it)
         if: contains(github.ref_name, '-')
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0

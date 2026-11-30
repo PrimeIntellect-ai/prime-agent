@@ -1,7 +1,7 @@
 //! The installer-takeover update funnel: `prime-agent update` and the TUI's
-//! `/update` download the update channel's installer and run it — the
-//! official domain endpoint for stable, the download base's
-//! `install-beta.sh` for nightly; never a GitHub raw or workflow URL. The
+//! `/update` download and run the channel's installer. Stable uses the Prime
+//! domain or GitHub Releases, according to the install source. Nightly uses
+//! the download base's `install-beta.sh`. The
 //! script is the single source of truth for the whole move — it resolves
 //! and downloads the latest build, uninstalls the TypeScript version,
 //! publishes the payload, and never touches `~/.prime/agent` (the sessions
@@ -35,10 +35,10 @@ pub const ENV_DOWNLOAD_BASE_URL: &str = "PRIME_AGENT_DOWNLOAD_BASE_URL";
 /// manifests (`latest.json`, `beta.json`) are published.
 pub const DEFAULT_DOWNLOAD_BASE_URL: &str = "https://pub-728493de92a943e2a9b2d17b4719f318.r2.dev";
 
-/// The official domain's install endpoint — the stable channel's installer
-/// source; never a GitHub raw or workflow URL (the override env var stays
-/// for tests and pinned installs).
+/// The installer URL for stable Prime-domain installs.
 pub const OFFICIAL_INSTALLER_URL: &str = "https://app.primeintellect.ai/prime-agent/install.sh";
+const GITHUB_LATEST_ASSET_BASE: &str =
+    "https://github.com/PrimeIntellect-ai/prime-agent/releases/latest/download";
 /// The nightly installer's file under the download base (the domain only
 /// forwards `install.sh`, so nightly updates fetch it from the base).
 pub const BETA_INSTALLER_FILE: &str = "install-beta.sh";
@@ -64,10 +64,9 @@ const SCRIPT_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const LAUNCHER_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The installer script URL for an installer channel (`stable` | `beta`):
-/// `<download base>/install-beta.sh` for beta, the official domain's
-/// install endpoint otherwise. `PRIME_AGENT_RUST_INSTALLER_URL` overrides
-/// both — tests serve their own script, a pinned install can point
-/// elsewhere.
+/// `<download base>/install-beta.sh` for beta, GitHub Releases for GitHub
+/// stable installs, and the Prime domain for other stable installs.
+/// `PRIME_AGENT_RUST_INSTALLER_URL` overrides the selected URL.
 #[must_use]
 pub fn installer_script_url(channel: Option<&str>) -> String {
     if let Ok(url) = std::env::var(ENV_INSTALLER_URL) {
@@ -78,20 +77,47 @@ pub fn installer_script_url(channel: Option<&str>) -> String {
     match channel {
         Some("beta") => format!(
             "{}/{BETA_INSTALLER_FILE}",
-            download_base_url().trim_end_matches('/')
+            download_base_url("beta").trim_end_matches('/')
         ),
+        _ if configured_download_base_url().is_none()
+            && has_github_stable_source(&install_prefix()) =>
+        {
+            format!("{GITHUB_LATEST_ASSET_BASE}/install.sh")
+        }
         _ => OFFICIAL_INSTALLER_URL.to_string(),
     }
 }
 
-/// The download base `--check` reads the channel manifest from: the
-/// installer's own knob, else its default.
+/// The base containing the manifest for `stable` or `beta`. The environment
+/// override takes precedence over the installer source recorded on disk.
 #[must_use]
-pub fn download_base_url() -> String {
+pub fn download_base_url(channel: &str) -> String {
+    configured_download_base_url().unwrap_or_else(|| {
+        if channel == "stable" && has_github_stable_source(&install_prefix()) {
+            GITHUB_LATEST_ASSET_BASE.to_string()
+        } else {
+            DEFAULT_DOWNLOAD_BASE_URL.to_string()
+        }
+    })
+}
+
+fn configured_download_base_url() -> Option<String> {
     std::env::var(ENV_DOWNLOAD_BASE_URL)
         .ok()
         .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_DOWNLOAD_BASE_URL.to_string())
+}
+
+fn has_github_stable_source(prefix: &Path) -> bool {
+    let Ok(marker) = std::fs::read(prefix.join("share/prime-agent/.prime-agent-install")) else {
+        return false;
+    };
+    let bytes = normalize_marker_bytes(&marker);
+    let marker = String::from_utf8_lossy(&bytes);
+    let mut lines = marker.lines();
+    matches!(
+        lines.next(),
+        Some("install-rust.sh channel stable" | "install-rust.sh channel beta")
+    ) && lines.any(|line| line == "stable source github")
 }
 
 /// The install prefix the launcher probe reads (`PRIME_AGENT_RUST_PREFIX`,
@@ -1110,10 +1136,8 @@ echo "installed: 9.9.8-continuous.fedcba9876543210"
         (root, preserve, prefix)
     }
 
-    /// The funnel URL follows the channel: stable fetches the official
-    /// domain's install endpoint, nightly (beta) fetches `install-beta.sh`
-    /// from the download base (the domain forwards only `install.sh`), and
-    /// the override pins both.
+    /// The installer and check follow the recorded stable source.
+    /// Nightly and environment overrides retain their existing behavior.
     #[test]
     fn the_installer_url_follows_the_channel() {
         // The knobs are SAVED and RESTORED around the probe: the env is
@@ -1121,8 +1145,18 @@ echo "installed: 9.9.8-continuous.fedcba9876543210"
         // environment must survive it.
         let prior_override = std::env::var(ENV_INSTALLER_URL).ok();
         let prior_base = std::env::var(ENV_DOWNLOAD_BASE_URL).ok();
+        let prior_prefix = std::env::var_os(ENV_PREFIX);
+        let root = tempfile::tempdir().unwrap();
+        let share = root.path().join("share/prime-agent");
+        std::fs::create_dir_all(&share).unwrap();
+        std::env::set_var(ENV_PREFIX, root.path());
         std::env::remove_var(ENV_INSTALLER_URL);
         std::env::remove_var(ENV_DOWNLOAD_BASE_URL);
+        std::fs::write(
+            share.join(".prime-agent-install"),
+            "install-rust.sh channel stable\nversion 0.10.5\n",
+        )
+        .unwrap();
         assert_eq!(
             installer_script_url(Some("stable")),
             "https://app.primeintellect.ai/prime-agent/install.sh"
@@ -1132,7 +1166,23 @@ echo "installed: 9.9.8-continuous.fedcba9876543210"
             installer_script_url(Some("beta")),
             "https://pub-728493de92a943e2a9b2d17b4719f318.r2.dev/install-beta.sh"
         );
+        std::fs::write(
+            share.join(".prime-agent-install"),
+            "install-rust.sh channel beta\nversion 0.10.6-beta.1\nstable source github\n",
+        )
+        .unwrap();
+        assert_eq!(
+            installer_script_url(Some("stable")),
+            format!("{GITHUB_LATEST_ASSET_BASE}/install.sh")
+        );
+        assert_eq!(download_base_url("stable"), GITHUB_LATEST_ASSET_BASE);
+        assert_eq!(download_base_url("beta"), DEFAULT_DOWNLOAD_BASE_URL);
+        assert_eq!(
+            installer_script_url(Some("beta")),
+            format!("{DEFAULT_DOWNLOAD_BASE_URL}/install-beta.sh")
+        );
         std::env::set_var(ENV_DOWNLOAD_BASE_URL, "https://mirror.example/");
+        assert_eq!(download_base_url("stable"), "https://mirror.example/");
         assert_eq!(
             installer_script_url(Some("beta")),
             "https://mirror.example/install-beta.sh"
@@ -1155,6 +1205,10 @@ echo "installed: 9.9.8-continuous.fedcba9876543210"
                 Some(value) => std::env::set_var(name, value),
                 None => std::env::remove_var(name),
             }
+        }
+        match prior_prefix {
+            Some(value) => std::env::set_var(ENV_PREFIX, value),
+            None => std::env::remove_var(ENV_PREFIX),
         }
     }
 
