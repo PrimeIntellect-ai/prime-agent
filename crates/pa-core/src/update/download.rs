@@ -65,9 +65,7 @@ async fn download_once(
         "{}",
         super::INSECURE_UPDATE_URL_MESSAGE
     );
-    let response = pa_ai::utils::tls::http_client_builder()
-        .build()
-        .expect("download client")
+    let response = super::update_client()
         .get(url)
         .header("User-Agent", user_agent)
         .timeout(timeout)
@@ -852,6 +850,27 @@ mod tests {
             let _ = head_tx.send(head);
         });
         (format!("http://127.0.0.1:{port}"), head_rx)
+    }
+
+    #[tokio::test]
+    async fn a_plaintext_archive_url_is_refused_before_any_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = download_archive(
+            "http://example.com/prime-agent-1.2.3.tar.gz",
+            &sha256_hex(b"unused"),
+            &dir.path().join("update.tar.gz"),
+            DownloadBudget {
+                total_ms: 10_000,
+                attempts: 1,
+            },
+            "prime-agent/1.2.2 (test)",
+        )
+        .await
+        .expect_err("a remote plaintext archive is refused");
+        assert!(
+            format!("{error:#}").contains(crate::update::INSECURE_UPDATE_URL_MESSAGE),
+            "{error:#}"
+        );
     }
 
     #[tokio::test]

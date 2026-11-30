@@ -85,9 +85,7 @@ pub async fn latest_release(
     if !super::is_secure_update_url(&url) {
         return Ok(None);
     }
-    let response = pa_ai::utils::tls::http_client_builder()
-        .build()
-        .expect("release client")
+    let response = super::update_client()
         .get(&url)
         .header("User-Agent", update_user_agent(current_version))
         .header("accept", "application/json")

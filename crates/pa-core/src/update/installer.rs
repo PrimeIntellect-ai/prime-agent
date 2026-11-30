@@ -517,9 +517,7 @@ async fn fetch_script(url: &str) -> Result<(PathBuf, std::fs::File)> {
         "{}",
         super::INSECURE_UPDATE_URL_MESSAGE
     );
-    let response = pa_ai::utils::tls::http_client_builder()
-        .build()
-        .expect("installer client")
+    let response = super::update_client()
         .get(url)
         .header("User-Agent", update_user_agent(env!("CARGO_PKG_VERSION")))
         .timeout(SCRIPT_FETCH_TIMEOUT)
@@ -789,6 +787,14 @@ async fn launcher_version(prefix: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_plaintext_installer_url_is_refused_before_any_request() {
+        let error = fetch_script("http://example.com/install.sh")
+            .await
+            .expect_err("a remote plaintext installer is refused");
+        assert_eq!(error.to_string(), super::super::INSECURE_UPDATE_URL_MESSAGE);
+    }
 
     /// The platform map `prime-agent update --check` names on every
     /// supported platform pair (the same set install-rust.sh's uname case

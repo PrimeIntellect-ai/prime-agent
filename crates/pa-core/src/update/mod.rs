@@ -23,34 +23,48 @@ pub mod version;
 /// manifest the updater trusts carries the archive digests, so a plaintext
 /// manifest is a full compromise - the digest check cannot help when the
 /// document that names the digest arrived over the same channel.
+///
+/// The URL is read with the parser the HTTP client uses, so the checked host
+/// is the host the request reaches (`http://example.com\@localhost/` is
+/// `example.com`).
 #[must_use]
 pub fn is_secure_update_url(url: &str) -> bool {
-    let lower = url.trim().to_ascii_lowercase();
-    if lower.starts_with("https://") {
-        return true;
-    }
-    let Some(rest) = lower.strip_prefix("http://") else {
+    let Ok(parsed) = url::Url::parse(url) else {
         return false;
     };
-    let authority = rest
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or_default()
-        .rsplit('@')
-        .next()
-        .unwrap_or_default();
-    // An IPv6 literal is bracketed (`[::1]:8080`), so its host must be read
-    // from inside the brackets; only a bare host may be split on `:`.
-    let host = match authority.strip_prefix('[') {
-        Some(bracketed) => bracketed.split(']').next().unwrap_or_default(),
-        None => authority.split(':').next().unwrap_or_default(),
-    };
-    matches!(host, "127.0.0.1" | "localhost" | "::1")
+    match parsed.scheme() {
+        "https" => true,
+        "http" => match parsed.host() {
+            Some(url::Host::Domain(domain)) => domain == "localhost",
+            Some(url::Host::Ipv4(address)) => address == std::net::Ipv4Addr::LOCALHOST,
+            Some(url::Host::Ipv6(address)) => address == std::net::Ipv6Addr::LOCALHOST,
+            None => false,
+        },
+        _ => false,
+    }
 }
 
 /// The refusal a caller raises for a URL that is not secure.
 pub const INSECURE_UPDATE_URL_MESSAGE: &str =
     "refusing to fetch an update over an insecure URL: https is required (plain http only to loopback)";
+
+/// The HTTP client for every update fetch: each redirect hop must pass
+/// [`is_secure_update_url`] too, so an https URL cannot hand the fetch to a
+/// plaintext one; the hop limit stays reqwest's default of ten.
+fn update_client() -> reqwest::Client {
+    pa_ai::utils::tls::http_client_builder()
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                attempt.error("too many redirects")
+            } else if is_secure_update_url(attempt.url().as_str()) {
+                attempt.follow()
+            } else {
+                attempt.error(INSECURE_UPDATE_URL_MESSAGE)
+            }
+        }))
+        .build()
+        .expect("update client")
+}
 
 #[cfg(test)]
 mod tests {
@@ -77,5 +91,46 @@ mod tests {
         assert!(!is_secure_update_url("ftp://example.com/x"));
         assert!(!is_secure_update_url("file:///tmp/install.sh"));
         assert!(!is_secure_update_url("http://127.0.0.1.evil.com/x"));
+        // The client's parser reads `\` as `/`: the host here is example.com.
+        assert!(!is_secure_update_url(
+            "http://example.com\\@localhost/install.sh"
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_update_fetch_never_follows_a_redirect_to_plaintext() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut head = Vec::new();
+            let mut buffer = [0u8; 1024];
+            while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                match socket.read(&mut buffer).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => head.extend_from_slice(&buffer[..n]),
+                }
+            }
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 302 Found\r\nlocation: http://example.com/install.sh\r\ncontent-length: 0\r\n\r\n",
+                )
+                .await;
+        });
+        let error = update_client()
+            .get(format!("http://127.0.0.1:{port}/install.sh"))
+            .send()
+            .await
+            .expect_err("the plaintext hop is refused");
+        assert!(error.is_redirect(), "{error:?}");
+        assert!(
+            format!("{error:?}").contains(INSECURE_UPDATE_URL_MESSAGE),
+            "{error:?}"
+        );
     }
 }
