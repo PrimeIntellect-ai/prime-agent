@@ -114,6 +114,19 @@ pub fn secret_name(provider: &str, owner: &str) -> String {
     format!("PRIME_AGENT_LOGIN_{}_{owner}", name_part(provider))
 }
 
+/// The two secrets of a Codex login, scoped to its account: the names
+/// carry the account id's fingerprint, so a changed account id writes a
+/// new pair instead of half-updating the old one. A failed upload then
+/// leaves the previous pair — bearer and account id together — in use
+/// until the bot's rules move to the new names.
+#[must_use]
+pub fn codex_secret_names(provider: &str, owner: &str, account: &str) -> [String; 2] {
+    let account_part = super::sha256_hex(account.as_bytes())[..8].to_ascii_uppercase();
+    let token = format!("{}_{account_part}", secret_name(provider, owner));
+    let account_secret = format!("{token}_ACCOUNT");
+    [token, account_secret]
+}
+
 /// The access-token secret of an MCP server login. The name carries the
 /// id and the endpoint: server names that differ only in punctuation or
 /// case stay apart, and reconnecting a server to a different endpoint
@@ -207,7 +220,12 @@ fn url_host(url: &str) -> Option<String> {
 
 /// What `provider`'s login puts on the platform and in the guest. `None`
 /// for a credential that is not a login, a Codex login without an account
-/// id, or a token past the platform's secret size.
+/// id, or a token past the platform's secret size. The names stay the
+/// same when the token rotates; a Codex pair is account-scoped
+/// ([`codex_secret_names`]), so a changed account id moves the pair —
+/// and the legacy un-scoped pair keeps the fresh token too, so a bot
+/// provisioned before the scoped names keeps working until its next
+/// rules push moves it onto them.
 #[must_use]
 pub fn injection(
     provider: &str,
@@ -231,7 +249,7 @@ pub fn injection(
     }
     let name = secret_name(provider, owner);
     let bearer = format!("Bearer {}", secret_ref(&name));
-    let mut secrets = vec![(name.clone(), access.clone())];
+    let mut secrets = vec![(name, access.clone())];
     let (rules, guest) = match provider {
         ANTHROPIC_PROVIDER_ID => (
             rule("api.anthropic.com", &[("Authorization", bearer)]),
@@ -240,15 +258,25 @@ pub fn injection(
         ),
         OPENAI_CODEX_PROVIDER_ID => {
             let account = account_id.clone().filter(|account| !account.is_empty())?;
-            let account_secret = format!("{name}_ACCOUNT");
+            let [token, account_secret] = codex_secret_names(provider, owner, &account);
             let rules = rule(
                 "chatgpt.com",
                 &[
-                    ("Authorization", bearer),
+                    ("Authorization", format!("Bearer {}", secret_ref(&token))),
                     ("chatgpt-account-id", secret_ref(&account_secret)),
                 ],
             );
-            secrets.push((account_secret, account));
+            // A bot provisioned before the account-scoped names still runs
+            // rules that reference the legacy pair: the fresh token reaches
+            // them too, until the bot's next rules push moves it onto the
+            // scoped names.
+            let legacy = secret_name(provider, owner);
+            secrets = vec![
+                (token, access.clone()),
+                (account_secret, account.clone()),
+                (legacy.clone(), access.clone()),
+                (format!("{legacy}_ACCOUNT"), account),
+            ];
             let mut guest = guest_record(placeholder_codex_token());
             if let AuthCredential::Oauth { account_id, .. } = &mut guest {
                 *account_id = Some(GUEST_API_KEY_PLACEHOLDER.to_string());
@@ -413,7 +441,10 @@ pub fn read_login(
     // Due from here on: the refresh runs when the token expires before then.
     let due_at = now + REFRESH_MARGIN_MS.max((expires - obtained) / 4);
     match auth.refresh_oauth_ahead(provider, due_at) {
-        Some(refreshed @ AuthCredential::Oauth { expires, .. }) if expires > due_at => {
+        // A token valid now is fresh, even when it expires before the
+        // next due date: the refresh ran, and reading it as stale would
+        // keep publishing the older token it just replaced.
+        Some(refreshed @ AuthCredential::Oauth { expires, .. }) if expires > now => {
             Login::Fresh(refreshed)
         }
         _ if now < expires => Login::Stale(credential),
@@ -916,9 +947,14 @@ impl Logins {
             if lock(&self.state).pushed.get(name) == Some(&fingerprint) {
                 continue;
             }
-            self.platform
-                .put_secret(name, value, "Prime Agent bot login")
-                .await?;
+            // Retried like every other platform write: one blip must not
+            // fail a subscription-login bot's spawn or defer its token
+            // update to the next tick.
+            super::manager::retry(|| {
+                self.platform
+                    .put_secret(name, value, "Prime Agent bot login")
+            })
+            .await?;
             lock(&self.state).pushed.insert(name.clone(), fingerprint);
         }
         // Warn again only after a full recovery: a fresh login whose upload
@@ -1077,6 +1113,98 @@ mod tests {
         assert_eq!(state.secrets[&name], "a-3");
     }
 
+    /// A refresh that handed back a token valid now is fresh, even when
+    /// it expires before the next due date: reading it as stale would
+    /// keep publishing the older token the refresh just replaced.
+    #[test]
+    fn a_refreshed_token_valid_now_is_fresh_even_before_the_next_due_date() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = now_ms();
+        write_auth(
+            dir.path(),
+            "anthropic",
+            &login("a-1", "r-1", now + 10 * MINUTE),
+        );
+        // The refreshed token outlives `now` but not the next due date.
+        let refresh = Arc::new(ScriptedRefresh::default());
+        *refresh.0.lock().unwrap() = Some(login("a-2", "r-2", now + 30 * MINUTE));
+        let mut auth = AuthStorage::create_with_oauth(dir.path(), Arc::clone(&refresh) as Arc<_>);
+        let read = read_login(&mut auth, "anthropic", Some(now - 470 * MINUTE), now);
+        assert!(
+            matches!(read, Login::Fresh(_)),
+            "a token valid now is fresh: {read:?}"
+        );
+    }
+
+    /// A Codex login's two secrets are named for its account, so a
+    /// changed account id writes a new pair: a failed upload leaves the
+    /// previous pair — bearer and account id together — in use.
+    #[test]
+    fn a_codex_login_pair_is_named_for_its_account() {
+        let mut credential = login("codex-1", "r-1", now_ms() + MINUTE);
+        let AuthCredential::Oauth { account_id, .. } = &mut credential else {
+            panic!("the login is OAuth");
+        };
+        *account_id = Some("acct-1".to_string());
+        let [token, account_secret] =
+            codex_secret_names(OPENAI_CODEX_PROVIDER_ID, "OWNER", "acct-1");
+        assert_eq!(account_secret, format!("{token}_ACCOUNT"));
+        // A changed account id moves the whole pair, never half of it.
+        let [moved, moved_account] =
+            codex_secret_names(OPENAI_CODEX_PROVIDER_ID, "OWNER", "acct-2");
+        assert_ne!(moved, token);
+        assert_ne!(moved_account, account_secret);
+        // The plan references exactly that pair, and keeps the legacy
+        // un-scoped pair written with the same values: a bot provisioned
+        // before the scoped names still reads them.
+        let injected = injection(OPENAI_CODEX_PROVIDER_ID, "OWNER", &credential).unwrap();
+        assert_eq!(injected.secrets[0].0, token);
+        assert_eq!(injected.secrets[1].0, account_secret);
+        let legacy = secret_name(OPENAI_CODEX_PROVIDER_ID, "OWNER");
+        assert_eq!(injected.secrets[2].0, legacy);
+        assert_eq!(injected.secrets[3].0, format!("{legacy}_ACCOUNT"));
+        assert_eq!(
+            injected.secrets[2].1, injected.secrets[0].1,
+            "the fresh token"
+        );
+        assert_eq!(
+            injected.secrets[3].1, injected.secrets[1].1,
+            "the account id"
+        );
+        assert_eq!(
+            injected.rules["chatgpt.com"].headers["Authorization"],
+            format!("Bearer ${{prime.secrets.{token}}}")
+        );
+        assert_eq!(
+            injected.rules["chatgpt.com"].headers["chatgpt-account-id"],
+            format!("${{prime.secrets.{account_secret}}}")
+        );
+    }
+
+    /// A transient failure of a login secret write is retried like every
+    /// other platform write, so one blip does not defer the token update
+    /// to the next tick.
+    #[tokio::test]
+    async fn a_login_secret_write_retries_a_transient_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let platform = Arc::new(FakePlatform::default());
+        let refresh = Arc::new(ScriptedRefresh::default());
+        write_auth(
+            dir.path(),
+            "anthropic",
+            &login("a-1", "r-1", now_ms() + 5 * MINUTE),
+        );
+        *refresh.0.lock().unwrap() = Some(login("a-2", "r-2", now_ms() + 480 * MINUTE));
+        let logins = logins(dir.path(), &platform, &refresh);
+        platform.state().fail_next_secret_put = true;
+
+        logins.prepare("anthropic").await.unwrap();
+
+        let state = platform.state();
+        assert_eq!(state.secret_puts, 2, "the failed put was retried");
+        assert_eq!(state.secrets[&secret_name("anthropic", "OWNER")], "a-2");
+    }
+
     #[test]
     fn the_guest_gets_a_placeholder_login_without_a_refresh_token() {
         let copilot = AuthCredential::Oauth {
@@ -1139,7 +1267,8 @@ mod tests {
             codex
         })
         .unwrap();
-        let account = format!("{}_ACCOUNT", secret_name("openai-codex", "OWNER"));
+        let [token, account] = codex_secret_names("openai-codex", "OWNER", "acct-1");
+        assert_eq!(codex.secrets[0].0, token);
         assert_eq!(codex.secrets[1], (account.clone(), "acct-1".to_string()));
         assert_eq!(
             codex.rules["chatgpt.com"].headers["chatgpt-account-id"],

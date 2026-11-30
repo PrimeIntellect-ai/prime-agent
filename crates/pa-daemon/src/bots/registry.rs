@@ -119,6 +119,11 @@ pub struct BotRecord {
     /// (a merged child row); `None` for this daemon's own bots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause_at: Option<i64>,
+    /// The bot's own daemon last reported background work holding its
+    /// idle pause (a merged child row); this daemon's own bots read the
+    /// follower map instead, and their cached flag stays false.
+    #[serde(default)]
+    pub pause_held: bool,
     /// Unix milliseconds of the last status change.
     #[serde(default)]
     pub status_since: Option<i64>,

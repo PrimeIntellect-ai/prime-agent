@@ -5,7 +5,7 @@
 //! requests to GitHub, outside the sandbox. The guest holds
 //! [`GUEST_API_KEY_PLACEHOLDER`] as its token.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -16,6 +16,8 @@ use pa_core::platform::lock_dir::LockDir;
 use pa_core::settings::BotGitIdentity;
 use pa_sandbox::transport::SandboxTransport;
 use pa_sandbox::{HeaderRule, PrimeSandboxClient};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::credentials::{key_fingerprint, GUEST_API_KEY_PLACEHOLDER, PLATFORM_CA_PATH};
 use super::secrets::{Candidate, SecretKind};
@@ -203,22 +205,143 @@ pub fn candidate(agent_dir: &Path, owner: &str) -> Option<Candidate> {
     })
 }
 
-/// Delete the GitHub secrets of every Prime account this client sees:
-/// bots lose GitHub access within a minute. The names carry the account
-/// key's fingerprint, but a rotated key must not protect the old account's
-/// secrets, so every [`SECRET_NAME_PREFIX`] name goes.
+/// The GitHub secret names this agent dir may delete: every owner it
+/// recorded when its provisioning wrote GitHub secrets (a rotated key's
+/// old names included, so a rotation cannot protect them), plus the
+/// current owner's.
+#[must_use]
+pub fn deletable_names(recorded: &BTreeSet<String>, owner: &str) -> Vec<String> {
+    recorded
+        .iter()
+        .map(String::as_str)
+        .chain([owner])
+        .flat_map(secret_names)
+        .collect()
+}
+
+/// Delete this machine's GitHub secrets, and only this machine's: the
+/// platform's secret list is team-scoped, so a teammate's
+/// [`SECRET_NAME_PREFIX`] names — their own bots' access — must survive a
+/// clear on this machine. The recorded owners keep the rotated-key
+/// coverage: a key this machine rotated away from is still one it wrote.
 ///
 /// # Errors
 /// Returns an error when listing or a delete fails.
-pub async fn delete_secrets<T: SandboxTransport>(client: &PrimeSandboxClient<T>) -> Result<usize> {
+pub async fn delete_secrets<T: SandboxTransport>(
+    client: &PrimeSandboxClient<T>,
+    agent_dir: &Path,
+    owner: &str,
+) -> Result<usize> {
+    let history = recorded_owners(agent_dir)?;
+    let names: BTreeSet<String> = deletable_names(&history.owners, owner)
+        .into_iter()
+        .collect();
     let mut deleted = 0;
+    let mut survivors = Vec::new();
     for secret in client.list_secrets().await? {
-        if secret.name.starts_with(SECRET_NAME_PREFIX) {
+        if names.contains(&secret.name) {
             client.delete_secret(&secret.id).await?;
             deleted += 1;
+        } else if secret.name.starts_with(SECRET_NAME_PREFIX) {
+            survivors.push(secret.name);
         }
     }
+    // The legacy gap: the owner recording is new, so a machine that
+    // provisioned GitHub before it (the registry proves a bot with
+    // GitHub on), or whose recording began only after that, may hold
+    // secrets no recorded owner explains. A clear that cannot prove the
+    // survivors are another machine's must say so: the operator deletes
+    // them explicitly, and running bots never keep access the clear
+    // silently left behind.
+    if !survivors.is_empty()
+        && (history.legacy_unrecorded || !owners_file(agent_dir).exists())
+        && registry_proves_github(agent_dir)
+    {
+        bail!(
+            "GitHub secrets may remain from an older Prime key on this machine (no owner \
+             history covers them): {}. Delete them on the platform, or rotate the Prime key.",
+            survivors.join(", ")
+        );
+    }
     Ok(deleted)
+}
+
+/// The file under `bots/` that records every owner fingerprint this
+/// agent dir's provisioning wrote GitHub secrets for.
+fn owners_file(agent_dir: &Path) -> PathBuf {
+    agent_dir.join("bots").join("github-owners.json")
+}
+
+/// The GitHub owner history this agent dir records: the owners its
+/// provisioning wrote GitHub secrets for, and whether the recording
+/// began after the machine had already provisioned GitHub (a
+/// pre-recording key's names may survive that no recorded owner
+/// explains).
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OwnerHistory {
+    owners: BTreeSet<String>,
+    #[serde(default)]
+    legacy_unrecorded: bool,
+}
+
+/// The owner history this agent dir recorded.
+///
+/// # Errors
+/// Returns an error when the file exists but cannot be read or parsed:
+/// an unreadable history fails the clear, never reads as none.
+fn recorded_owners(agent_dir: &Path) -> Result<OwnerHistory> {
+    let path = owners_file(agent_dir);
+    if !path.exists() {
+        return Ok(OwnerHistory::default());
+    }
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("the GitHub owner record {} is unreadable", path.display()))?;
+    serde_json::from_str(&text)
+        .with_context(|| format!("the GitHub owner record {} is malformed", path.display()))
+}
+
+/// Whether the registry proves this agent dir ever provisioned GitHub
+/// for a bot: a settled record with GitHub on. The pre-recording
+/// upgrades wrote their GitHub secrets with no owner history, so a clear
+/// that cannot prove the surviving names are another machine's must say
+/// so. A record still `creating` is the bot being provisioned right now
+/// — its own record is written before its secrets are — and never
+/// proof: it would mark every first owner file legacy.
+fn registry_proves_github(agent_dir: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(super::registry::BotRegistry::path_in(agent_dir)) else {
+        return false;
+    };
+    serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|registry| registry["bots"].as_object().cloned())
+        .is_some_and(|bots| {
+            bots.values().any(|record| {
+                record["github"] == Value::Bool(true) && record["status"] != "creating"
+            })
+        })
+}
+
+/// Record `owner` as one whose GitHub secrets this agent dir wrote.
+///
+/// # Errors
+/// Returns an error when the file cannot be written.
+pub fn record_owner(agent_dir: &Path, owner: &str) -> Result<()> {
+    let path = owners_file(agent_dir);
+    let mut history = recorded_owners(agent_dir)?;
+    // The first record on a machine that already provisioned GitHub
+    // (the registry proves it) starts after names it cannot cover.
+    if !path.exists() && registry_proves_github(agent_dir) {
+        history.legacy_unrecorded = true;
+    }
+    if !history.owners.insert(owner.to_string()) {
+        return Ok(());
+    }
+    if let Some(dir) = path.parent() {
+        pa_core::platform::perms::create_dir_all_private(dir)?;
+    }
+    let text = serde_json::to_string(&history)?;
+    crate::descriptor::write_file_atomic(&path, &text)
 }
 
 /// The file whose `{file}.lock` directory is the agent-dir GitHub write
@@ -255,6 +378,7 @@ pub fn lock(agent_dir: &Path) -> Result<LockDir> {
 pub(super) async fn recheck_provisioned_token<T: SandboxTransport>(
     client: &PrimeSandboxClient<T>,
     agent_dir: &Path,
+    owner: &str,
     planned_token: &str,
 ) -> Result<()> {
     let dir = agent_dir.to_path_buf();
@@ -267,7 +391,7 @@ pub(super) async fn recheck_provisioned_token<T: SandboxTransport>(
             "bot credentials: the GitHub token changed while provisioning; the bots' GitHub \
              secrets are removed until the next spawn provisions the current one"
         );
-        delete_secrets(client).await?;
+        delete_secrets(client, agent_dir, owner).await?;
     }
     Ok(())
 }
@@ -536,11 +660,14 @@ mod tests {
         assert!(lock(dir.path()).is_ok());
     }
 
-    /// `clear` deletes every `PRIME_AGENT_GITHUB_` secret, not only the
-    /// current Prime account's: a rotated Prime key must not leave the old
-    /// account's secrets (and the bots' access) behind.
+    /// `bots github clear` deletes the GitHub secrets this machine wrote:
+    /// every recorded owner's (a rotated key's old names included) and the
+    /// current one's. A teammate's names on the shared team survive.
     #[tokio::test]
-    async fn clear_deletes_the_github_secrets_of_every_account() {
+    async fn clear_deletes_only_the_secrets_this_machine_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        record_owner(dir.path(), "OLDFP").unwrap();
+        record_owner(dir.path(), "NEWFP").unwrap();
         let platform = Platform::default();
         platform.answers.lock().unwrap().extend([
             json!({ "data": [
@@ -548,6 +675,8 @@ mod tests {
                 { "id": "id-old-basic", "name": "PRIME_AGENT_GITHUB_OLDFP_BASIC" },
                 { "id": "id-new", "name": "PRIME_AGENT_GITHUB_NEWFP" },
                 { "id": "id-new-basic", "name": "PRIME_AGENT_GITHUB_NEWFP_BASIC" },
+                { "id": "id-mate", "name": "PRIME_AGENT_GITHUB_TEAMMATE" },
+                { "id": "id-mate-basic", "name": "PRIME_AGENT_GITHUB_TEAMMATE_BASIC" },
                 { "id": "id-keep", "name": "PRIME_AGENT_PRIME_INFERENCE_KEY_ABC123" },
             ] }),
             json!({}),
@@ -556,7 +685,10 @@ mod tests {
             json!({}),
         ]);
         let client = client(&platform);
-        assert_eq!(delete_secrets(&client).await.unwrap(), 4);
+        assert_eq!(
+            delete_secrets(&client, dir.path(), "NEWFP").await.unwrap(),
+            4
+        );
         let deletes: Vec<String> = platform
             .requests
             .lock()
@@ -576,6 +708,139 @@ mod tests {
         );
     }
 
+    /// An owner record that exists but cannot be parsed fails the clear:
+    /// an unreadable history never reads as none, or a rotation's old
+    /// secrets would silently survive.
+    #[tokio::test]
+    async fn an_unreadable_owner_record_fails_the_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let bots = dir.path().join("bots");
+        std::fs::create_dir_all(&bots).unwrap();
+        std::fs::write(bots.join("github-owners.json"), "not json").unwrap();
+        let platform = Platform::default();
+        let client = client(&platform);
+        let error = delete_secrets(&client, dir.path(), "NEWFP")
+            .await
+            .expect_err("the unreadable record fails the clear");
+        assert!(
+            error.to_string().contains("github-owners.json"),
+            "{error:#}"
+        );
+    }
+
+    /// A machine with no owner history that the registry proves
+    /// provisioned GitHub (the recording is new) cannot prove which
+    /// surviving names are its own from an older key: the clear deletes
+    /// the current owner's names and fails naming the rest, so running
+    /// bots never keep access the operator believes was revoked.
+    #[tokio::test]
+    async fn a_clear_without_owner_history_names_what_it_cannot_revoke() {
+        let dir = tempfile::tempdir().unwrap();
+        // The registry proves a bot with GitHub on was provisioned here.
+        let bots = dir.path().join("bots");
+        std::fs::create_dir_all(&bots).unwrap();
+        std::fs::write(
+            bots.join("registry.json"),
+            json!({ "bots": { "bot-1": { "botId": "bot-1", "github": true } } }).to_string(),
+        )
+        .unwrap();
+        let platform = Platform::default();
+        platform.answers.lock().unwrap().extend([
+            json!({ "data": [
+                { "id": "id-mine", "name": "PRIME_AGENT_GITHUB_NEWFP" },
+                { "id": "id-mine-basic", "name": "PRIME_AGENT_GITHUB_NEWFP_BASIC" },
+                { "id": "id-old", "name": "PRIME_AGENT_GITHUB_OLDFP" },
+                { "id": "id-keep", "name": "PRIME_AGENT_PRIME_INFERENCE_KEY_ABC123" },
+            ] }),
+            json!({}),
+            json!({}),
+        ]);
+        let client = client(&platform);
+        let error = delete_secrets(&client, dir.path(), "NEWFP")
+            .await
+            .expect_err("the clear cannot prove the survivor");
+        assert!(
+            error.to_string().contains("PRIME_AGENT_GITHUB_OLDFP"),
+            "{error:#}"
+        );
+        // The provably-own names still went.
+        let deletes: Vec<String> = platform
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request.method.as_str() == "DELETE")
+            .map(|request| request.url.clone())
+            .collect();
+        assert_eq!(
+            deletes,
+            [
+                "https://api.test/api/v1/secrets/id-mine",
+                "https://api.test/api/v1/secrets/id-mine-basic",
+            ]
+        );
+    }
+
+    /// A recording that began after the machine had already provisioned
+    /// GitHub is marked so: the clear still fails naming survivors no
+    /// recorded owner explains, instead of treating a pre-recording
+    /// key's names as another machine's.
+    #[tokio::test]
+    async fn a_legacy_marked_history_still_names_what_it_cannot_revoke() {
+        let dir = tempfile::tempdir().unwrap();
+        let bots = dir.path().join("bots");
+        std::fs::create_dir_all(&bots).unwrap();
+        // The recording started after the first GitHub bot: only the
+        // current owner is covered, and the gap is marked.
+        std::fs::write(
+            bots.join("github-owners.json"),
+            json!({ "owners": ["NEWFP"], "legacyUnrecorded": true }).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            bots.join("registry.json"),
+            json!({ "bots": { "bot-1": { "botId": "bot-1", "github": true } } }).to_string(),
+        )
+        .unwrap();
+        let platform = Platform::default();
+        platform.answers.lock().unwrap().extend([json!({ "data": [
+                { "id": "id-old", "name": "PRIME_AGENT_GITHUB_OLDFP" },
+            ] })]);
+        let client = client(&platform);
+        let error = delete_secrets(&client, dir.path(), "NEWFP")
+            .await
+            .expect_err("the marked gap fails the clear");
+        assert!(
+            error.to_string().contains("PRIME_AGENT_GITHUB_OLDFP"),
+            "{error:#}"
+        );
+    }
+
+    /// The bot being provisioned right now never marks the first owner
+    /// file legacy: its own record is written before its secrets are, so
+    /// a `creating` row is the in-flight spawn, not a pre-recording gap.
+    #[test]
+    fn an_in_flight_bot_never_marks_the_first_owner_file_legacy() {
+        let dir = tempfile::tempdir().unwrap();
+        let bots = dir.path().join("bots");
+        std::fs::create_dir_all(&bots).unwrap();
+        std::fs::write(
+            bots.join("registry.json"),
+            json!({ "bots": { "bot-new": {
+                "botId": "bot-new", "github": true, "status": "creating"
+            } } })
+            .to_string(),
+        )
+        .unwrap();
+        record_owner(dir.path(), "NEWFP").unwrap();
+        let history: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(bots.join("github-owners.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(history["owners"], json!(["NEWFP"]));
+        assert_eq!(history["legacyUnrecorded"], false, "no gap was proven");
+    }
+
     /// The post-write recheck: the secrets stay when the machine still
     /// resolves the planned token, and go when a clear removed it.
     #[tokio::test]
@@ -592,7 +857,7 @@ mod tests {
             json!({}),
         ]);
         let client = client(&platform);
-        recheck_provisioned_token(&client, dir.path(), "ghp_first")
+        recheck_provisioned_token(&client, dir.path(), "OWNER1", "ghp_first")
             .await
             .expect("a matching token keeps the recheck green");
         assert!(platform
@@ -602,7 +867,7 @@ mod tests {
             .iter()
             .all(|request| request.method.as_str() != "DELETE"));
         clear_token(dir.path()).unwrap();
-        recheck_provisioned_token(&client, dir.path(), "ghp_first")
+        recheck_provisioned_token(&client, dir.path(), "OWNER1", "ghp_first")
             .await
             .expect("a successful removal keeps the recheck green");
         let deletes: Vec<String> = platform
@@ -640,7 +905,7 @@ mod tests {
         let client = client(&platform);
         clear_token(dir.path()).unwrap();
 
-        let error = recheck_provisioned_token(&client, dir.path(), "ghp_first")
+        let error = recheck_provisioned_token(&client, dir.path(), "OWNER1", "ghp_first")
             .await
             .expect_err("the refused removal fails the recheck");
 

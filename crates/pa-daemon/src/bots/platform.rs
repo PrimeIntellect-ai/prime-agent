@@ -670,7 +670,7 @@ impl BotPlatform for PrimePlatform {
             let request = UploadRequest {
                 path: path.to_string(),
                 filename: "bot-tarball.tar.gz".to_string(),
-                content: bytes.to_vec(),
+                content: bytes,
             };
             self.client
                 .upload_file(
@@ -681,7 +681,6 @@ impl BotPlatform for PrimePlatform {
                     },
                 )
                 .await
-                .map(|_upload| ())
                 .map_err(|error| map_error(&error))
         }
         .boxed()
