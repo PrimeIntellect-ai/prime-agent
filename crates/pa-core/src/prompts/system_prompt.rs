@@ -100,6 +100,9 @@ pub struct BuildSystemPromptOptions<'a> {
     /// Set when this child runs one factory state: it hands its outputs to
     /// the factory, so it does not reply to the parent.
     pub factory_child: Option<FactoryChild>,
+    /// Whether this child is a refinement child: its parent applies its
+    /// final message as the refinement proposal.
+    pub refine_child: bool,
     /// Whether the session runs without a daemon (no scheduler, no
     /// heartbeat firing). The wake-up facts the daemonless line states
     /// must match the embedding's wiring.
@@ -329,9 +332,9 @@ fn session_role_section(options: &BuildSystemPromptOptions, has_ipython: bool) -
             if options.daemonless {
                 "Do not run long blocking work in a cell; start long Python work as an asyncio task and check on it in later cells."
             } else if agent_inbox {
-                "Sleeping and long waits inside a cell are fine (`time.sleep(...)`, awaiting a handle). A user message or inbox arrival ends the wait early: the cell auto-backgrounds (it keeps running; nothing is killed) and its `[cell-done]` completion notice arrives in the inbox. A cell that outlives its wait budget auto-backgrounds the same way."
+                "Waits inside a cell are fine with `await asyncio.sleep(...)` or by awaiting a handle. Blocking code such as `time.sleep(...)` holds the kernel once the cell is backgrounded, so no other cell can run. A user message or inbox arrival ends the wait early: the cell auto-backgrounds (it keeps running; nothing is killed) and its `[cell-done]` completion notice arrives in the inbox. A cell that outlives its wait budget auto-backgrounds the same way."
             } else {
-                "Sleeping and long waits inside a cell are fine (`time.sleep(...)`, awaiting a handle). A user message or another incoming message ends the wait early: the cell auto-backgrounds (it keeps running; nothing is killed) and its completion arrives as a `[cell-done]` notification. A cell that outlives its wait budget auto-backgrounds the same way."
+                "Waits inside a cell are fine with `await asyncio.sleep(...)` or by awaiting a handle. Blocking code such as `time.sleep(...)` holds the kernel once the cell is backgrounded, so no other cell can run. A user message or another incoming message ends the wait early: the cell auto-backgrounds (it keeps running; nothing is killed) and its completion arrives as a `[cell-done]` notification. A cell that outlives its wait budget auto-backgrounds the same way."
             }
             .to_string(),
         );
@@ -359,6 +362,10 @@ fn session_role_section(options: &BuildSystemPromptOptions, has_ipython: bool) -
             );
             lines.push(
                 "- `factory.inputs() -> dict[str, Any]`: this state's bound inputs (and the machine's params) as values".to_string(),
+            );
+        } else if options.refine_child {
+            lines.push(
+                "Your final message is the refinement proposal your parent applies; do not message the parent.".to_string(),
             );
         } else if has_ipython {
             lines.push(
@@ -486,6 +493,7 @@ mod tests {
                 generic_mcp_servers: Vec::new(),
                 rlm_depth: 0,
                 factory_child: None,
+                refine_child: false,
                 daemonless: false,
                 can_spawn: false,
             }

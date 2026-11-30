@@ -5,20 +5,15 @@
 
 use std::sync::Arc;
 
-/// The refine child's reply park: `Some(())` when the message came from
-/// one of the session's in-flight refine children and is parked for the
-/// idle-boundary apply; `None` otherwise.
-pub type RefineChildReplyPark<'a> =
-    std::pin::Pin<Box<dyn std::future::Future<Output = Option<()>> + Send + 'a>>;
-
-/// One parked refine reply's idle-boundary apply outcome (`None` when the
-/// engine has nothing parked).
+/// One parked refinement outcome's idle-boundary apply, with who
+/// triggered the refinement (`None` when the engine has nothing parked).
 pub type PendingRefineApply<'a> = std::pin::Pin<
     Box<
         dyn std::future::Future<
-                Output = Option<
+                Output = Option<(
+                    pa_core::session_engine::refine::RefinementSource,
                     anyhow::Result<pa_core::session_engine::refine::CommittedRefinement>,
-                >,
+                )>,
             > + Send
             + 'a,
     >,
@@ -182,26 +177,10 @@ pub trait SessionEngine: Send + Sync {
         Ok(())
     }
 
-    /// Park a refine child's reply at the child-reply wake: an in-flight
-    /// refinement child's reply (or its failure envelope) is stored for the
-    /// idle-boundary apply — the fire-and-wake contract's
-    /// delivery is answered at once, and the apply never runs inside the
-    /// child's send. The late reply of a refine child that a branch move or
-    /// a replacement abandoned is consumed and dropped. `None` for any
-    /// other sender.
-    fn park_refine_child_reply(
-        &self,
-        sender_active_session_id: &str,
-        message: &str,
-    ) -> RefineChildReplyPark<'_> {
-        let _ = (sender_active_session_id, message);
-        Box::pin(async { None })
-    }
-
-    /// Apply the oldest parked refine reply at the session's idle boundary:
+    /// Apply the oldest parked refinement outcome at the session's idle boundary:
     /// the worker's runner owns turn admission, so this never interleaves
     /// with a running turn's rows. `None` when the engine has nothing parked.
-    fn apply_pending_refine_reply(&self) -> PendingRefineApply<'_> {
+    fn apply_pending_refine_outcome(&self) -> PendingRefineApply<'_> {
         Box::pin(async { None })
     }
 
@@ -314,16 +293,9 @@ pub trait SessionEngine: Send + Sync {
     /// the flags are authoritative and survive every session replacement.
     fn configure_create_model(&self, _selection: EngineModelSelection) {}
 
-    /// The create command's `--models` scope, plus whether the session
-    /// continues an existing file: fresh sessions start on the first
-    /// scoped model or the saved default; continuing sessions keep their own.
-    fn configure_startup_scope(
-        &self,
-        _scoped_models: Vec<pa_core::models::ScopedModel>,
-        _patterns: Vec<String>,
-        _is_continuing: bool,
-    ) {
-    }
+    /// The create's model selection settled (after the saved-model restore),
+    /// plus whether the session continues an existing file.
+    fn configure_startup(&self, _is_continuing: bool) {}
 
     /// Set the session's resolved service-tier preference before the next request.
     fn configure_service_tier(&self, _tier: Option<pa_types::ai::ServiceTier>) {}
@@ -335,14 +307,15 @@ pub trait SessionEngine: Send + Sync {
         None
     }
 
-    /// The session's assembled system prompt, when the engine can produce
-    /// it synchronously (the HTML export embeds it).
-    fn export_system_prompt(&self) -> Option<String> {
-        None
+    /// The session's assembled system prompt (the HTML export embeds it).
+    fn export_system_prompt(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + '_>> {
+        Box::pin(async { None })
     }
 
     /// The session's registered tools for the export's tools section: built
-    /// now when not yet built; `None` mid-turn.
+    /// now when not yet built.
     fn export_tools(
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<Value>>> + Send + '_>> {
@@ -522,7 +495,7 @@ pub trait SessionEngine: Send + Sync {
 
     /// Spawn the refinement child (the daemon `refine` command without a
     /// `rollbackId`): fire-and-wake — the child plans and its proposal
-    /// applies on its reply's arrival. Answers the child's id.
+    /// applies when it settles. Answers the child's id.
     ///
     /// # Errors
     ///

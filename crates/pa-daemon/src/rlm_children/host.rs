@@ -147,8 +147,14 @@ impl RlmSubagentHost for SupervisorChildSessions {
         let this = Arc::clone(&self.inner);
         Box::pin(async move {
             let identity = this.identity.lock().expect("identity lock").clone();
+            // A refinement child spawns nothing: its children would be
+            // ordinary sessions that can write the harness, and only the
+            // refinement's parent commits harness edits.
+            if identity.refine_child {
+                bail!("A refinement child cannot spawn subagents; finish with the proposal as your final message.");
+            }
             // The recursion budget bounds subagents only. A refinement
-            // child is a one-shot planning pass owned by its parent, not a
+            // child is a one-shot refinement run owned by its parent, not a
             // worker of the tree: refusing it at the limit would lock
             // every depth-2 session (or any session with a lowered max
             // depth) out of `refine.run()` and the compaction-triggered
@@ -237,8 +243,8 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 // flag rides the create command's `decisionChild` key
                 // (the admission projects it onto the ledger edge).
                 let mut runtime_metadata = json!({
-                    // The refine child: its worker boots the refinement
-                    // protocol instead of the agent engine.
+                    // The refine child: its engine refuses harness writes and
+                    // spawns, and its settle hands the proposal to the parent.
                     "kind": if request.kind == RlmSpawnKind::Refine { "refine" } else { "subagent" },
                     "rlmChildId": child_id,
                     "parentActiveSessionId": this.parent_active_session_id,
@@ -300,13 +306,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     factory_task_busy: None,
                     refine_child: request.kind == RlmSpawnKind::Refine,
                     retirement: Retirement::live(),
-                    usage_registration_forgotten: false,
                     session_file: created.session_file.clone(),
-                    attributed_rows: Some(0),
-                    pending_usage_report: None,
-                    usage_watch_live: false,
-                    usage_rearm: false,
-                    emit_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
                     last_emitted_status: None,
                     rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
                 };
@@ -367,11 +367,11 @@ impl RlmSubagentHost for SupervisorChildSessions {
             // Capture the spawning turn before detaching. A normal mid-turn
             // spawn waits for this boundary, unless a positive collect releases
             // this child first. An idle parent has no turn to wait for. The
-            // refinement child never waits on the turn: its one prompt is a
-            // planning pass, never a turn contending with the parent's
-            // provider continuation. Its prompt instead stays held until the
-            // parent records its flight and releases it
-            // (`release_child_prompt`), so its reply always finds the flight.
+            // refinement child never waits on the turn: the parent engine
+            // spawns it outside the model's turn (`/refine`, the boundary's
+            // `refine.run`, the compact round). Its prompt instead stays held
+            // until the parent records its flight and releases it
+            // (`release_child_prompt`), so its settle always finds the flight.
             let refine_child = request.kind == RlmSpawnKind::Refine;
             let spawning_turn = if refine_child {
                 None
@@ -601,9 +601,6 @@ impl RlmSubagentHost for SupervisorChildSessions {
     fn delete_subagent(&self, target: String) -> RlmHostFuture<RlmDeleteSubagentResult> {
         let this = Arc::clone(&self.inner);
         Box::pin(async move {
-            if !this.replay_retired_usage(Some(&target)).await {
-                bail!("RLM child usage remains owed after retirement; retry deletion");
-            }
             // Selector errors surface unwrapped (the TS message is the
             // product surface); only the kill below gets a delete context.
             let record = match this.resolve_record(&target, "subagent").await {
@@ -696,10 +693,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 }
                 was_running
             };
-            // Capture before the kill: a deleted running child's durable
-            // rows are its last observable spend on the parent side.
             if !already_terminated {
-                this.emit_child_usage(&record).await;
                 if let Err(error) = this
                     .command(&command, KILL_TIMEOUT_MS)
                     .await
@@ -714,24 +708,19 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     }
                     return Err(error);
                 }
-                this.retain_retired_usage(&record, RetirementIntent::Delete { was_running })
-                    .await;
-                // Observe any rows that landed before the acknowledged kill.
-                this.emit_child_usage(&record).await;
+                record
+                    .lock()
+                    .await
+                    .retirement
+                    .apply(RetirementEvent::KillConfirmed(RetirementIntent::Delete {
+                        was_running,
+                    }));
             }
-            // The final observation landed: the registration drops.
-            let usage_persisted = this.forget_child_usage(&record).await;
             this.finish_retirement(&record).await;
             let entry = {
                 let record = record.lock().await;
                 SupervisorChildSessions::entry(&record)
             };
-            if usage_persisted {
-                this.remove_retired_usage(&record);
-            }
-            if !usage_persisted {
-                bail!("RLM child usage remains owed after retirement; retry deletion");
-            }
             Ok(RlmDeleteSubagentResult {
                 subagent: entry,
                 outcome: Some("deleted"),
@@ -798,15 +787,6 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     || wait_for_prompt_state(record, PromptWait::Admission, Some(deadline)).await;
                 if admission_ready {
                     this.refresh_record(record).await;
-                    // A settled child that is busy again runs a follow-up turn:
-                    // re-arm usage observation (the task-run watcher retired at
-                    // its settle).
-                    if !record.lock().await.run.is_running() {
-                        let active_session_id = record.lock().await.active_session_id.clone();
-                        if matches!(this.child_busy(&active_session_id).await, Ok(true)) {
-                            SupervisorChildSessionsInner::arm_usage_watch(&this, record).await;
-                        }
-                    }
                     let still_running = record.lock().await.run.is_running();
                     if still_running {
                         // Wait inside the shared budget, then re-read the child:

@@ -52,6 +52,11 @@ impl SessionUi {
                 view.toggle_card_expansion(entry);
                 self.dirty = true;
             }
+            ClickAction::ToggleEditDiffs(entry) => {
+                self.track_click("transcript");
+                view.toggle_edit_diffs(entry);
+                self.dirty = true;
+            }
             ClickAction::PlaceCaret {
                 row,
                 col,

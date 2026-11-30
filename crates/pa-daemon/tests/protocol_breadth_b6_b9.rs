@@ -3,6 +3,9 @@
 //! socket and answers the exact TS wire shape (success and error paths).
 #![cfg(unix)]
 
+#[path = "support/daemon_socket.rs"]
+mod daemon_socket;
+
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -46,17 +49,11 @@ fn spawn_daemon(socket: &std::path::Path, agent_dir: &std::path::Path) -> Daemon
         )
         .spawn()
         .expect("spawn pa-daemon supervisor");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if socket.exists() {
-            return Daemon {
-                child,
-                socket: socket.to_path_buf(),
-            };
-        }
-        std::thread::sleep(Duration::from_millis(20));
+    daemon_socket::wait_until_listening(socket, Duration::from_secs(10));
+    Daemon {
+        child,
+        socket: socket.to_path_buf(),
     }
-    panic!("supervisor socket never appeared");
 }
 
 struct Client {
@@ -356,6 +353,39 @@ fn wave_b7_agent_messages_wire_shapes() {
         // nothing is queued to clear — TS clears queued agent messages only.
         assert_eq!(response["data"], json!({ "steering": [], "followUp": [] }));
     }
+}
+
+#[test]
+fn an_attach_after_a_detach_lets_the_session_pause_again() {
+    let _serial = serial_lock();
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let agent_dir = dir.path().join("agent");
+    std::fs::create_dir_all(&agent_dir).expect("agent dir");
+    let (_daemon, mut client, session_id, _socket) = scripted_session(dir.path(), &agent_dir);
+    for (id, command) in [
+        (
+            "at-1",
+            json!({ "type": "attach", "activeSessionId": session_id }),
+        ),
+        (
+            "dt-1",
+            json!({ "type": "detach", "activeSessionId": session_id }),
+        ),
+        (
+            "at-2",
+            json!({ "type": "attach", "activeSessionId": session_id }),
+        ),
+    ] {
+        client.send_command(id, &command);
+        let response = client.read_response(id);
+        assert_eq!(response["success"], true, "{id}: {response}");
+    }
+    client.send_command(
+        "pa-1",
+        &json!({ "type": "acquire_session_input_pause", "activeSessionId": session_id, "leaseKey": "k" }),
+    );
+    let response = client.read_response("pa-1");
+    assert_eq!(response["success"], true, "{response}");
 }
 
 #[test]

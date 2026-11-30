@@ -236,6 +236,19 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
+    /// Worker -> supervisor: one persisted transcript row that carried usage,
+    /// for the supervisor's usage ledger. `entry_id` keys the record, so a
+    /// repeated report never counts twice.
+    WorkerUsage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        worker_token: String,
+        session_id: String,
+        entry_id: String,
+        usage: crate::ai::Usage,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
     RosterUnsubscribe {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -954,14 +967,6 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
-    SetScopedModels {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
-        active_session_id: String,
-        scoped_models: Value,
-        #[serde(flatten)]
-        rest: JsonMap,
-    },
     SetThinkingLevel {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -1064,6 +1069,15 @@ pub enum DaemonCommand {
         rest: JsonMap,
     },
     AbortRetry {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Pause an active goal and drop the queued goal and autonomous
+    /// continuations, so a stopped task's loop does not resume later.
+    RetireContinuations {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
         active_session_id: String,

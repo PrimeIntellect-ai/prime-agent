@@ -30,9 +30,9 @@ pub use queue::QueuePriority;
 pub(crate) use queue::{
     admit_autonomous_follow_up, admit_goal_follow_up, admit_inbox_notice, admit_inbox_reminder,
     admit_kernel_notice, checkpoint_queue_recovery, clear_withdrawn_progress_note,
-    consume_shown_inbox_items_locked, deliver_inbox_arrival_row_locked, enqueue_priority,
-    gather_delivery_batch, parse_custom_message, parse_prompt_images, queue_lanes,
-    queued_bash_completion_notices, queued_cell_completion_deliveries,
+    consume_shown_inbox_items_locked, continues_session_work, deliver_inbox_arrival_row_locked,
+    enqueue_priority, gather_delivery_batch, parse_custom_message, parse_prompt_images,
+    queue_lanes, queued_bash_completion_notices, queued_cell_completion_deliveries,
     refresh_inbox_wake_rows_locked, restore_queue_snapshot, restored_turn_policy, row_wakes_a_cell,
     withdraw_bash_completion_notice, withdraw_drained_inbox_notice, QueueCheckpoint, QueueLanes,
     QueuedItem, TurnPolicy, TurnSettle, ABORTED_TURN_SETTLE_ERROR, INBOX_ARRIVAL_QUEUE_KEY,
@@ -51,8 +51,8 @@ use create::{active_session_id_of, worker_server_capabilities};
 #[allow(unused_imports)]
 pub(crate) use summary::{
     broadcast_custom_row_locked, compact_action_label, emit_worker_event_locked,
-    emit_worker_event_with, persist_custom_row, push_roster_delta, session_snapshot,
-    session_summary, RosterPushContext, SummaryInputs,
+    emit_worker_event_with, persist_and_emit_goal_update, persist_custom_row, push_roster_delta,
+    session_snapshot, session_summary, RosterPushContext, SummaryInputs,
 };
 use turn::TurnRunner;
 
@@ -61,9 +61,8 @@ mod commands;
 pub use env::{
     strip_inherited_worker_env, WORKER_ACTIVE_SESSION_ID_ENV, WORKER_CWD_ENV,
     WORKER_DECISION_CHILD_ENV, WORKER_INSTANCE_ID_ENV, WORKER_RECOVERY_JOURNAL_ENV,
-    WORKER_REFINE_CHILD_ENV, WORKER_ROLE_ENV, WORKER_SCRIPT_ENV, WORKER_SOCKET_ENV,
-    WORKER_SUPERVISOR_LOST_EXIT_MS_ENV, WORKER_SUPERVISOR_SOCKET_ENV,
-    WORKER_TELEMETRY_DISABLED_ENV, WORKER_TOKEN_ENV,
+    WORKER_ROLE_ENV, WORKER_SCRIPT_ENV, WORKER_SOCKET_ENV, WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
+    WORKER_SUPERVISOR_SOCKET_ENV, WORKER_TELEMETRY_DISABLED_ENV, WORKER_TOKEN_ENV,
 };
 use serde_json::Map;
 pub(crate) use session_core::SessionCore;
@@ -318,6 +317,7 @@ impl Worker {
             turn_completed: false,
             suppress_aborted_row: false,
             shutdown_requested: false,
+            supervisor_lost: false,
             last_activity_ms: 0,
             compacting: false,
             auto_compaction_enabled: true,
@@ -336,7 +336,6 @@ impl Worker {
             steering_mode: "all".to_string(),
             follow_up_mode: "one-at-a-time".to_string(),
             forced_all_steering: false,
-            scoped_models: Vec::new(),
             retry_abort_requested: false,
             queued_input_suspended: false,
             pending_next_turn: Vec::new(),
@@ -417,19 +416,13 @@ impl Worker {
             Arc::clone(&events),
             Arc::clone(&recovery),
         ));
-        // The refinement child flag rides the worker's launch env (the
-        // durable create command's `refineChild`): the worker runs the
-        // refinement engine instead of the agent engine.
-        let refine_child =
-            std::env::var_os(WORKER_REFINE_CHILD_ENV).is_some_and(|value| value == "1");
         // The coalescing arrival batch the queued short notice covers:
         // shared by the kernel-notice sink and the agent-message
         // delivery route, so both classes extend the same batch.
         let inbox_arrivals = pa_core::session_engine::inbox::InboxArrivals::default();
-        // The turn runner's passivation context: shared by the engine
+        // The turn runner's passivation context: shared by both engine
         // branches below (the roster context after them moves the worker
-        // token into its queue; the refinement and decision engines take a
-        // clone).
+        // token into its queue; the decision engine takes a clone).
         let passivation = crate::worker::turn::PassivationContext {
             agent_dir: config.agent_dir.clone(),
             link: Arc::clone(&roster_link),
@@ -448,20 +441,9 @@ impl Worker {
         let (engine, agent_engine): (
             std::sync::Arc<dyn SessionEngine>,
             Option<std::sync::Arc<crate::agent_engine::AgentSessionEngine>>,
-        ) = if refine_child {
-            // The refinement child runs the refinement engine, the
-            // decision child the decision engine; every other session
-            // (scripted or not) runs the agent engine family.
-            let engine: std::sync::Arc<dyn SessionEngine> =
-                std::sync::Arc::new(crate::refine_engine::RefineEngine::new(
-                    config.agent_dir.clone(),
-                    Arc::clone(&roster_link),
-                    config.active_session_id.clone(),
-                    worker_token.clone(),
-                ));
-            (engine, None)
-        } else if decision_child {
-            // The Decision API child runs the decision engine.
+        ) = if decision_child {
+            // The Decision API child runs the decision engine; every other
+            // session (scripted or not) runs the agent engine family.
             let engine: std::sync::Arc<dyn SessionEngine> =
                 std::sync::Arc::new(crate::decision_engine::DecisionEngine::new(
                     &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
@@ -548,8 +530,6 @@ impl Worker {
                 // The in-run autonomous continuation seam: the hook holds
                 // itself weakly through the registered arc.
                 concrete.register_arc();
-                concrete
-                    .set_rlm_usage_store(std::sync::Arc::new(CoreUsageStore(Arc::clone(&core))));
                 let sink_core = Arc::clone(&core);
                 let sink_notify = Arc::clone(&work_notify);
                 let autonomous_sink: crate::agent_engine::AutonomousAdmission = {
@@ -653,6 +633,7 @@ impl Worker {
                     );
                 });
                 concrete.set_goal_admission(probe, sink, queue_purge);
+                concrete.wire_refine_child_terminal(Arc::clone(&work_notify));
                 let late_core = Arc::clone(&core);
                 let late_events = Arc::clone(&events);
                 concrete.set_late_agent_message_sink(std::sync::Arc::new(
@@ -706,12 +687,6 @@ impl Worker {
                         );
                     });
                 concrete.set_compaction_summary_sink(summary_sink);
-                // The worker's refinement completion sink: the background
-                // run's durable rows and completion events surface here,
-                // generation-fenced, once the run settles.
-                *concrete.refinement_completion_sink.lock().unwrap() = Some(
-                    refinement::completion_sink(Arc::clone(&core), Arc::clone(&events)),
-                );
                 // The kernel-notice wake seam (TS `_promptInjectedMessage`
                 // for `bash.completed` and `factory.progress`): the handlers
                 // validate, the sinks admit/withdraw through the queue lanes.
@@ -730,12 +705,28 @@ impl Worker {
                 // keeps the batch shared with the agent-message route too.
                 let arrivals_for_sink = std::sync::Arc::clone(&inbox_arrivals);
                 let arrivals_for_consumed = std::sync::Arc::clone(&arrivals_for_sink);
-                let notice_sink: crate::engine::KernelNoticeSink = Arc::new(move |notice| {
+                let notice_sink: crate::engine::KernelNoticeSink = Arc::new(move |mut notice| {
                     let Some(engine) = notice_engine.upgrade() else {
                         return;
                     };
                     if engine.session_is_closed() {
                         return;
+                    }
+                    // An orphaned worker runs no turn nobody watches: the
+                    // notice waits in the durable inbox for the next open.
+                    // The inbox holds text, so a rich notice keeps its text.
+                    if notice_core.lock().unwrap().supervisor_lost {
+                        notice.row.content =
+                            pa_types::ai::UserContent::Text(notice.row.content.text());
+                        if let (Some(inbox), Some(fields)) = (
+                            engine.inbox(),
+                            pa_core::session_engine::inbox::inbox_notice_fields(&notice),
+                        ) {
+                            let now = pa_core::autonomous::now_millis();
+                            if engine.push_to_live_inbox(&inbox, fields, now).is_some() {
+                                return;
+                            }
+                        }
                     }
                     // Revalidated inside the admission's lock section: the
                     // close paths mark the session BEFORE clearing the lanes.
@@ -818,6 +809,15 @@ impl Worker {
             }
             (engine, agent_engine)
         };
+        if let Some(concrete) = agent_engine.as_ref() {
+            concrete.set_usage_store(std::sync::Arc::new(CoreUsageStore {
+                core: Arc::clone(&core),
+                usage_reports: crate::usage_report::UsageReports::spawn(
+                    Arc::clone(&roster_link),
+                    worker_token.clone(),
+                ),
+            }));
+        }
         // The live roster activity feed (TS `observeRosterEvent`): busy
         // flips and trigger events coalesce into `worker_roster_delta`
         // pushes. Every engine family runs it — a decision child's busy
@@ -1171,72 +1171,15 @@ pub(crate) fn emit_refinement_row_for_generation(
     true
 }
 
-struct CoreUsageStore(Arc<Mutex<SessionCore>>);
-
-fn missing_usage_target(target_id: &str) -> std::io::Error {
-    std::io::Error::new(
-        std::io::ErrorKind::InvalidInput,
-        format!("Assistant message entry {target_id} not found"),
-    )
+/// The worker's session transcript as the engine's usage boundary: the
+/// engine's billed rows land in it, and every appended row that carries
+/// usage is reported to the supervisor's usage ledger.
+struct CoreUsageStore {
+    core: Arc<Mutex<SessionCore>>,
+    usage_reports: crate::usage_report::UsageReports,
 }
 
-fn assistant_message(entry: &crate::session_store::SessionEntry) -> Option<&Value> {
-    if entry.type_ != "message" {
-        return None;
-    }
-    let message = entry.fields.get("message")?;
-    (crate::types::message_role(message) == Some("assistant")).then_some(message)
-}
-
-impl pa_core::session_engine::rlm_usage::RlmChildUsageStore for CoreUsageStore {
-    fn last_assistant(
-        &self,
-    ) -> pa_core::session_engine::rlm_usage::RlmChildUsageFuture<
-        '_,
-        Option<(String, pa_types::ai::Usage)>,
-    > {
-        let core = Arc::clone(&self.0);
-        Box::pin(async move {
-            let core = core.lock().unwrap();
-            let store = core.store.as_ref()?;
-            store.entries().iter().rev().find_map(|entry| {
-                let message = assistant_message(entry)?;
-                Some((
-                    entry.id.clone(),
-                    message
-                        .get("usage")
-                        .cloned()
-                        .and_then(|usage| serde_json::from_value(usage).ok())
-                        .unwrap_or_default(),
-                ))
-            })
-        })
-    }
-
-    fn append_attribution(
-        &self,
-        row_id: &str,
-        target_id: &str,
-        child_usage: pa_types::ai::Usage,
-        origin: Option<pa_types::session::ChildUsageOrigin>,
-    ) -> pa_core::session_engine::rlm_usage::RlmChildUsageFuture<
-        '_,
-        std::io::Result<pa_core::session_engine::rlm_usage::ChildUsageAppendResult>,
-    > {
-        let core = Arc::clone(&self.0);
-        let row_id = row_id.to_owned();
-        let target_id = target_id.to_owned();
-        Box::pin(async move {
-            let mut core = core.lock().unwrap();
-            let Some(store) = core.store.as_mut() else {
-                return Err(missing_usage_target(&target_id));
-            };
-            store
-                .append_child_usage_once(&row_id, &target_id, child_usage, origin)
-                .map_err(|error| std::io::Error::other(format!("{error:#}")))
-        })
-    }
-
+impl pa_core::session_engine::usage_store::UsageStore for CoreUsageStore {
     /// The worker swaps `core.store` on a session replace, so a bill made
     /// before the swap lands only if its session is still the open one
     /// (the fence `emit_refinement_event_for_session` applies to events).
@@ -1244,8 +1187,8 @@ impl pa_core::session_engine::rlm_usage::RlmChildUsageStore for CoreUsageStore {
         &self,
         session_id: String,
         usage: pa_core::session_engine::model_usage::ModelUsage,
-    ) -> pa_core::session_engine::rlm_usage::RlmChildUsageFuture<'_, std::io::Result<()>> {
-        let core = Arc::clone(&self.0);
+    ) -> pa_core::session_engine::usage_store::UsageStoreFuture<'_, std::io::Result<()>> {
+        let core = Arc::clone(&self.core);
         Box::pin(async move {
             let data = serde_json::to_value(&usage)?;
             let mut core = core.lock().unwrap();
@@ -1274,15 +1217,25 @@ impl pa_core::session_engine::rlm_usage::RlmChildUsageStore for CoreUsageStore {
     }
 
     /// The engine builds on the store a create or a replacement installed;
-    /// a replacement retires the engine, so the rebuild re-observes.
+    /// a replacement retires the engine, so the rebuild re-observes. The
+    /// store's one row sink hands billed rows to the engine and reports
+    /// every usage row.
     fn observe_billed_rows(
         &self,
         sink: pa_core::session::billed_row::BilledRowSink,
-    ) -> pa_core::session_engine::rlm_usage::RlmChildUsageFuture<'_, ()> {
-        let core = Arc::clone(&self.0);
+    ) -> pa_core::session_engine::usage_store::UsageStoreFuture<'_, ()> {
+        let core = Arc::clone(&self.core);
+        let usage_reports = self.usage_reports.clone();
         Box::pin(async move {
             if let Some(store) = core.lock().unwrap().store.as_mut() {
-                store.billed_row_sink = crate::session_store::BilledRowSinkSlot(Some(sink));
+                store.usage_row_sink = crate::session_store::UsageRowSinkSlot(Some(Arc::new(
+                    move |row: &crate::session_store::UsageRow<'_>| {
+                        if let Some(billed) = &row.billed {
+                            sink(billed);
+                        }
+                        usage_reports.report(row);
+                    },
+                )));
             }
         })
     }

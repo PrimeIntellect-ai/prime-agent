@@ -3,6 +3,32 @@ use super::AgentView;
 use crate::chat::ChatEntry;
 
 impl AgentView {
+    /// The entry-local rows of a python card's edit summaries and diff rows: the click target
+    /// that toggles its diff rows (empty for other tools and cells without edits).
+    pub(super) fn edit_diff_rows(
+        &self,
+        index: usize,
+        card: &crate::tool_card::ToolCallCard,
+    ) -> std::ops::Range<usize> {
+        if !pa_types::ai::is_python_tool_name(&card.name) {
+            return 0..0;
+        }
+        let preceded_by_tool = index > 0 && Self::is_compact_neighbor(&self.chat[index - 1]);
+        let lead =
+            usize::from(self.entry_spacing(index, &self.chat[index], index == 0, preceded_by_tool));
+        let rows = crate::tool_card::ipython::edit_diff_rows(
+            card,
+            self.pulse_frame,
+            self.entry_detail(index),
+            self.detail,
+            self.entry_edit_diffs(index),
+            &self.theme,
+            self.layout_width,
+            self.show_images,
+        );
+        rows.start + lead..rows.end + lead
+    }
+
     pub(super) fn count_entry_rows(&self, index: usize, width: usize) -> usize {
         #[cfg(test)]
         super::layout::ENTRY_VISITS.with(|count| count.set(count.get() + 1));
@@ -71,6 +97,7 @@ impl AgentView {
                         self.pulse_frame,
                         detail,
                         self.detail,
+                        self.entry_edit_diffs(index),
                         &self.theme,
                         width,
                         self.show_images,
@@ -107,6 +134,7 @@ impl AgentView {
                     detail,
                     &self.theme,
                     width,
+                    true,
                 )
             }
             ChatEntry::RefinementOutcome(row) => {
@@ -367,18 +395,15 @@ mod tests {
             1 => (injected_kind(), prop::option::of(markdown_text())).prop_map(|(kind, body)| {
                 ChatEntry::InjectedPrompt(Box::new(InjectedPromptRow { kind, body }))
             }),
-            1 => (
-                prop::option::of(0i64..9),
-                prop::option::of(0i64..3),
-                markdown_text()
-            )
-                .prop_map(|(pid, exit_code, content)| {
+            1 => (markdown_text(), any::<bool>(), markdown_text()).prop_map(
+                |(label, failed, content)| {
                     ChatEntry::ShellCompletion(Box::new(ShellCompletionRow {
-                        pid,
-                        exit_code,
+                        label,
+                        failed,
                         content,
                     }))
-                }),
+                }
+            ),
             1 => (markdown_text(), markdown_text()).prop_map(|(summary, meta)| {
                 ChatEntry::RefinementOutcome(Box::new(RefinementOutcomeRow {
                     header: "Refined".to_string(),

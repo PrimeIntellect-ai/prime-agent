@@ -451,6 +451,7 @@ fn ipython_card_done_line() {
         0,
         Detail::Overview,
         Detail::Overview,
+        false,
         &theme(),
         100,
         true,

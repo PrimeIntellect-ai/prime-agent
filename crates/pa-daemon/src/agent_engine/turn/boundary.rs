@@ -72,19 +72,10 @@ impl AgentSessionEngine {
                 None => None,
             }
         };
-        if let Some(pending) = scheduled {
-            if !emit(EngineEvent::CompactionStart {
-                event: crate::compaction::compaction_start_event(
-                    "requested",
-                    pending.instructions.as_deref(),
-                ),
-            }) {
-                return BoundaryRun::Cancelled;
-            }
-        }
         // The requested run owns the abort slot for its duration: an
         // `abort_compaction` lands in the slot and cancels the in-flight
-        // summarizer.
+        // summarizer. The slot is set before the start event, so an abort
+        // sent on that event lands.
         let controller = std::sync::Arc::new(AbortController::new());
         let signal = controller.signal();
         {
@@ -92,6 +83,17 @@ impl AgentSessionEngine {
                 .auto_compaction_abort
                 .lock()
                 .expect("auto compaction abort lock") = Some(std::sync::Arc::clone(&controller));
+        }
+        if let Some(pending) = scheduled {
+            if !emit(EngineEvent::CompactionStart {
+                event: crate::compaction::compaction_start_event(
+                    "requested",
+                    pending.instructions.as_deref(),
+                ),
+            }) {
+                self.clear_auto_compaction_abort(&controller);
+                return BoundaryRun::Cancelled;
+            }
         }
         let compaction = {
             let engine = self.session.blocking_lock().clone();
@@ -110,7 +112,7 @@ impl AgentSessionEngine {
         // The kernel's scheduled `refine.run` consumes here: the pending
         // refinement is the refinement child's, so the boundary spawns it
         // (fire-and-wake) — the session lock and the compaction flight are
-        // never held; the child's proposal applies on its reply's arrival.
+        // never held; the child's proposal applies when it settles.
         {
             let guard = self.session.blocking_lock();
             let pending = match guard.as_deref() {
@@ -133,6 +135,7 @@ impl AgentSessionEngine {
                     eprintln!("pa-daemon: the requested refinement failed: {error:#}");
                     if !emit(EngineEvent::RefineFailed {
                         error: format!("{error:#}"),
+                        source: pa_core::session_engine::refine::RefinementSource::SelfRefine,
                     }) {
                         return BoundaryRun::Cancelled;
                     }
@@ -269,7 +272,7 @@ mod tests {
             .iter()
             .find(|event| matches!(event, EngineEvent::RefineFailed { .. }))
             .expect("the refusal surfaced");
-        let EngineEvent::RefineFailed { error } = failure else {
+        let EngineEvent::RefineFailed { error, .. } = failure else {
             unreachable!("matched above")
         };
         assert!(

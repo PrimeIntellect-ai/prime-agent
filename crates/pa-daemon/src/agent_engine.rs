@@ -66,16 +66,13 @@ mod core_state;
 
 mod artifacts;
 
-pub(crate) use artifacts::{artifact_reference, now_millis};
+pub(crate) use artifacts::artifact_reference;
 
 pub use config::AgentEngineConfig;
 pub(crate) use config::AutonomousAdmission;
 pub(crate) use config::CreateSessionResources;
 pub use config::SupervisorLinkConfig;
-use config::{
-    GoalRuntimeHandles, ModelResolutionWarning, ProducerUsageSink, RestoredSessionModel,
-    StartupScope,
-};
+use config::{GoalRuntimeHandles, ModelResolutionWarning, RestoredSessionModel};
 
 mod reload;
 mod session_engine_impl;
@@ -113,24 +110,12 @@ enum PromptContextBoundary {
     Leaf(String),
 }
 
-/// Transfers completion reporting to the worker without retaining its turn runner.
-pub(crate) type RefinementCompletionSink = std::sync::Arc<
-    dyn Fn(
-            tokio::task::JoinHandle<
-                anyhow::Result<pa_core::session_engine::refine::CommittedRefinement>,
-            >,
-        ) + Send
-        + Sync,
->;
-
 /// A [`SessionEngine`] running real agent turns.
 pub struct AgentSessionEngine {
     pub(crate) runtime: crate::async_safe_runtime::AsyncSafeRuntime,
     pub(crate) config: AgentEngineConfig,
     /// The session-scoped ACP MCP store, shared with the core engine's prompt gating.
     pub(crate) mcp: std::sync::Arc<std::sync::Mutex<pa_core::mcp::McpManager>>,
-    /// Transfers refinement completion reporting to the worker sink.
-    pub(crate) refinement_completion_sink: std::sync::Mutex<Option<RefinementCompletionSink>>,
     pub(crate) late_agent_message_sink:
         std::sync::Mutex<Option<pa_core::LateSentAgentMessageHandler>>,
     /// Whether this run's usage crossed the goal's token budget: the boundary
@@ -190,9 +175,9 @@ pub struct AgentSessionEngine {
     /// explicit flag wins.
     restored_model: std::sync::Mutex<Option<RestoredSessionModel>>,
     model_resolution_warning: std::sync::Mutex<ModelResolutionWarning>,
-    /// The create-time `--models` scope (see [`config::StartupScope`]);
-    /// `None` keeps the unscoped chain.
-    startup_scope: std::sync::Mutex<Option<StartupScope>>,
+    /// Whether the create continued an existing session file: a continuing
+    /// session keeps its own model, so the startup chain records no default fallback.
+    startup_is_continuing: std::sync::atomic::AtomicBool,
     /// The session runtime config the reset returns to at every restore: the
     /// create's flags survive every replacement; a mid-session `/model` switch
     /// belongs to the session it switched.
@@ -248,22 +233,15 @@ pub struct AgentSessionEngine {
     /// Supervisor-backed RLM children; `None` for standalone workers.
     pub(crate) children: Option<Arc<SupervisorChildSessions>>,
     /// The in-flight refinement children, keyed by the child's active
-    /// session id for the child-reply wake.
+    /// session id for the settle's terminal hook.
     pub(crate) refine_flights: std::sync::Mutex<
         std::collections::HashMap<String, crate::refine_children::RefineChildFlight>,
     >,
-    /// The parked refinement replies, oldest first: each waits for the
-    /// session's idle boundary, where it applies — the wake answers the
-    /// delivery at once, and the apply never interleaves with a running
-    /// turn's rows.
-    pub(crate) pending_refine_replies:
-        std::sync::Mutex<Vec<crate::refine_children::PendingRefineReply>>,
-    /// The active session ids of the refinement children that a branch
-    /// move or a replacement abandoned. The cancel cannot recall a reply
-    /// that is already in delivery, so the park drops that late reply and
-    /// removes its id. An id whose child never replied stays, as the child
-    /// registry also keeps its own record of that child.
-    pub(crate) abandoned_refine_children: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// The settled refinement children's outcomes, oldest first: each waits
+    /// for the session's idle boundary, where it applies, so the apply
+    /// never interleaves with a running turn's rows.
+    pub(crate) pending_refine_outcomes:
+        std::sync::Mutex<Vec<crate::refine_children::PendingRefineOutcome>>,
     /// Orders refinement-child admissions (prepare, spawn, flight record,
     /// prompt release) against an abandon.
     pub(crate) refine_spawn_lock: tokio::sync::Mutex<()>,
@@ -275,14 +253,8 @@ pub struct AgentSessionEngine {
     /// build; `None` without a worker pump.
     progress_note_emit:
         std::sync::Mutex<Option<pa_core::session_engine::rlm_host::RlmProgressNoteEmit>>,
-    /// The attribution producer the children registry's sink last got:
-    /// children outlive a rebuild, so their spawn registrations are adopted
-    /// forward.
-    usage_producer: std::sync::Mutex<
-        Option<std::sync::Arc<pa_core::session_engine::rlm_usage::RlmChildUsageAttributions>>,
-    >,
-    rlm_usage_store: std::sync::Mutex<
-        Option<std::sync::Arc<dyn pa_core::session_engine::rlm_usage::RlmChildUsageStore>>,
+    usage_store: std::sync::Mutex<
+        Option<std::sync::Arc<dyn pa_core::session_engine::usage_store::UsageStore>>,
     >,
     own_summary: std::sync::Arc<std::sync::Mutex<Option<Value>>>,
     pub(crate) create_resources: std::sync::RwLock<CreateSessionResources>,
@@ -321,6 +293,10 @@ pub struct AgentSessionEngine {
     /// The factory state's output contract from the create, which the
     /// engine registers as the child's `factory.emit` and `factory.inputs`.
     factory_contract: std::sync::Mutex<Option<serde_json::Value>>,
+    /// Whether this session is a refinement child (its create's
+    /// runtimeMetadata kind is `refine`): its final message is the proposal
+    /// its parent applies, and it neither writes harness entries nor spawns.
+    refine_child: std::sync::atomic::AtomicBool,
     /// The depth bound's source stamp (`default` | `env` | `global` |
     /// `inherited` | `chat`).
     rlm_max_depth_source: std::sync::Mutex<&'static str>,

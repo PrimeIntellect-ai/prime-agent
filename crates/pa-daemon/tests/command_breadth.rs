@@ -239,10 +239,6 @@ const WIRE_FIXTURES: &[(&str, &str)] = &[
         r#"{"type": "cycle_model", "activeSessionId": "sess"}"#,
     ),
     (
-        "set_scoped_models",
-        r#"{"type": "set_scoped_models", "activeSessionId": "sess", "scopedModels": [ ]}"#,
-    ),
-    (
         "set_thinking_level",
         r#"{"type": "set_thinking_level", "activeSessionId": "sess", "level": "high"}"#,
     ),
@@ -385,6 +381,10 @@ const WIRE_FIXTURES: &[(&str, &str)] = &[
     (
         "worker_roster_delta",
         r#"{"type": "worker_roster_delta", "workerToken": "token", "summary": { }}"#,
+    ),
+    (
+        "worker_usage",
+        r#"{"type": "worker_usage", "workerToken": "token", "sessionId": "s", "entryId": "e", "usage": {"input": 1, "output": 1, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 2, "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}}}"#,
     ),
     (
         "get_worker_peer_transport",

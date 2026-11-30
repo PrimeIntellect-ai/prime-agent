@@ -165,13 +165,14 @@ pub(crate) async fn build_faux_engine_with(
             additional_prompt_paths: vec![],
             extra_builtin_skill_overrides: vec![],
             rlm_subagent_host,
-            rlm_usage_store: None,
+            usage_store: None,
 
             inbox: None,
             progress_note_emit: None,
             rlm_depth,
             factory_child,
             factory_contract,
+            refine_child: false,
             daemonless: true,
             model_info: Some(model.clone()),
             // A Rust-only verification harness: no background kernel boot in tests.
