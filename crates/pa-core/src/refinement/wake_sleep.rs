@@ -5,7 +5,7 @@
 //! [`decide`] is the whole rule. [`Watermark`] is the state it reads, saved
 //! as JSON under the global harness dir. [`measure_volume`] counts the volume
 //! from the session logs, and [`observe`] puts the three together without
-//! changing any state.
+//! changing any state. [`gate`] reads the `wakeSleep` opt-in (off by default).
 
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
@@ -378,6 +378,45 @@ pub fn observe(
     Observation { decision, scan }
 }
 
+/// The `wakeSleep` opt-in, read from the GLOBAL settings document
+/// (`<agent_dir>/settings.json`) only, like `factory.enabled`: a checked-out
+/// project's `.prime/agent/settings.json` never starts background passes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gate {
+    /// `wakeSleep.enabled` is not `true`: the default, and the reading of a
+    /// missing, malformed, or unreadable settings file.
+    Off,
+    /// Enabled, but `wakeSleep.utcOffsetMinutes` is not an integer: the
+    /// quiet hours have no zone, so nothing is decided.
+    NoUtcOffset,
+    /// Enabled, with the local zone's offset for the quiet hours.
+    On { utc_offset_minutes: i32 },
+}
+
+/// Read the [`Gate`] from the global settings under `agent_dir`.
+#[must_use]
+pub fn gate(agent_dir: &Path) -> Gate {
+    let document = std::fs::read_to_string(agent_dir.join(super::FACTORY_SETTINGS_FILE_NAME))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+    let field = |name: &str| {
+        document
+            .as_ref()
+            .and_then(|document| document.get("wakeSleep"))
+            .and_then(|block| block.get(name))
+    };
+    if field("enabled").and_then(serde_json::Value::as_bool) != Some(true) {
+        return Gate::Off;
+    }
+    match field("utcOffsetMinutes")
+        .and_then(serde_json::Value::as_i64)
+        .and_then(|minutes| i32::try_from(minutes).ok())
+    {
+        Some(utc_offset_minutes) => Gate::On { utc_offset_minutes },
+        None => Gate::NoUtcOffset,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -669,5 +708,34 @@ mod tests {
 
         std::fs::write(&path, "{ not json").unwrap();
         assert_eq!(Watermark::load(dir.path(), NOON), Watermark::fresh(NOON));
+    }
+
+    #[test]
+    fn the_gate_is_off_unless_global_settings_enable_it_with_an_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(gate(dir.path()), Gate::Off);
+        let cases = [
+            (
+                r#"{"wakeSleep": {"enabled": false, "utcOffsetMinutes": 0}}"#,
+                Gate::Off,
+            ),
+            (
+                r#"{"wakeSleep": {"enabled": "true", "utcOffsetMinutes": 0}}"#,
+                Gate::Off,
+            ),
+            (r#"{"wakeSleep": [true, -480]}"#, Gate::Off),
+            (r#"{"wakeSleep": {"enabled": tru"#, Gate::Off),
+            (r#"{"wakeSleep": {"enabled": true}}"#, Gate::NoUtcOffset),
+            (
+                r#"{"wakeSleep": {"enabled": true, "utcOffsetMinutes": -480}}"#,
+                Gate::On {
+                    utc_offset_minutes: -480,
+                },
+            ),
+        ];
+        for (settings, expected) in cases {
+            std::fs::write(dir.path().join("settings.json"), settings).unwrap();
+            assert_eq!(gate(dir.path()), expected, "{settings}");
+        }
     }
 }

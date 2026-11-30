@@ -551,6 +551,10 @@ impl Supervisor {
             });
         }
 
+        // The machine's one wake-sleep refinement timer; inert unless the
+        // global `wakeSleep.enabled` setting is on.
+        tokio::spawn(Arc::clone(&self).run_wake_sleep_timer());
+
         accept_loop::serve(&self, listener).await?;
         // The accept loop OWNED the listener, so its return already
         // closed it (TS daemon-supervisor.ts:7436-7491 awaits the
