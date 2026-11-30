@@ -25,12 +25,13 @@ use super::platform::{
 use super::registry::{BotRecord, BotRegistry, BotStatus};
 use super::version::{self, Install, ReleaseSource};
 use super::{
-    bot_label, login_label, owner_label, sha256_hex, BotSpec, BOT_IMAGE_ENV, BOT_LABEL,
-    DEFAULT_BOT_IMAGE, GITHUB_LABEL, LOGIN_LABEL_PREFIX,
+    bot_label, login_label, owner_label, resolve_bot_image, sha256_hex, BotSpec, BOT_IMAGE_ENV,
+    BOT_LABEL, GITHUB_LABEL, LOGIN_LABEL_PREFIX,
 };
 
-/// The budget for one wake, create, or pause.
-const OPERATION_BUDGET: Duration = Duration::from_mins(15);
+/// The budget for one wake, create, pause, or in-place refresh. The
+/// CLI's whole-pass timeout is sized from it.
+pub const OPERATION_BUDGET: Duration = Duration::from_mins(15);
 /// Delete-cascade sweeps: a child the guest creates mid-delete is caught
 /// by the next listing; the delete ends once a sweep finds nothing left.
 const DESCENDANT_SWEEPS: usize = 3;
@@ -359,10 +360,22 @@ impl Drop for AttachGuard {
 pub enum BotRefresh {
     /// The bot runs this binary's version now; the upgraded record.
     Refreshed(BotRecord),
-    /// The bot no longer ran when its turn came, so nothing was done; the
-    /// record as it was left (a paused bot installs on its next wake).
-    Skipped(BotRecord),
+    /// The bot was left exactly as it was: a guest that no longer ran
+    /// (or that paused while this refresh waited for its lock), or one
+    /// that runs a turn or background work. The record is its state, and
+    /// `report` is what the pass says in its row: the live status the
+    /// probe observed, `busy` for a guest mid-work, or `unknown` when
+    /// the probe could not resolve the bot's sandbox. A skipped bot
+    /// installs the version on its next wake.
+    Skipped(BotRecord, &'static str),
 }
+
+/// The install's own busy re-check refused the daemon stop: the guest
+/// started work while the install ran, so it was left exactly as it was
+/// and upgrades on its next wake.
+#[derive(Debug, thiserror::Error)]
+#[error("the bot guest started work while the install ran; it upgrades on its next wake")]
+struct InstallBusy;
 
 /// The bot lifecycle for one Prime account. Lives in the supervisor process.
 pub struct BotManager {
@@ -409,10 +422,7 @@ impl BotManager {
             locks: Mutex::new(HashMap::new()),
             attached: Arc::new(Mutex::new(HashMap::new())),
             guest_auth: Mutex::new(HashMap::new()),
-            image: std::env::var(BOT_IMAGE_ENV)
-                .ok()
-                .filter(|image| !image.is_empty())
-                .unwrap_or_else(|| DEFAULT_BOT_IMAGE.to_string()),
+            image: resolve_bot_image(std::env::var(BOT_IMAGE_ENV).ok().as_deref()),
             agent_dir: agent_dir.to_path_buf(),
             // The relay calls are best effort, so a client that cannot be
             // built only skips them (as a per-call build failure did).
@@ -821,6 +831,7 @@ impl BotManager {
             parent_bot_id: super::nested::NestedContext::read(&self.agent_dir)
                 .map(|context| context.bot_id),
             pause_at: None,
+            pause_held: false,
             cpu: spec.cpu,
             memory_gb: spec.memory_gb,
         })?;
@@ -863,6 +874,13 @@ impl BotManager {
     /// under the bot's lock, so a pause that completes first is never
     /// undone.
     ///
+    /// The refresh never wakes or recreates: the install runs against the
+    /// sandbox the probe found running, and a bot that stopped being the
+    /// platform's `Running` between the probe and the install is skipped,
+    /// not resumed. A guest that runs a turn or background work is
+    /// skipped as busy for the same reason — the install stops its
+    /// daemon — and installs the version on its next wake.
+    ///
     /// # Errors
     /// Returns an error for an unknown bot, a bot another bot's daemon
     /// owns, or a failed upgrade.
@@ -872,24 +890,129 @@ impl BotManager {
         let record = self.record(bot_id)?;
         if !self.manages(&record) {
             bail!(
-                "the bot {} belongs to another bot; its parent bot refreshes it",
+                "the bot {} belongs to another bot; it upgrades on its next wake",
                 record.name
             );
         }
         if record.status != BotStatus::Running {
-            return Ok(BotRefresh::Skipped(record));
+            let status = record.status.as_str();
+            return Ok(BotRefresh::Skipped(record, status));
         }
-        // The probe never touches the registry: its mutations land on the
-        // clone, and the refresh only reads what the platform says runs.
+        // The probe resolves like every other path: it can delete an
+        // Error sandbox, drop duplicates, and record what it observed
+        // about a stale Running row, so the skip row is re-read after it.
         let mut probe = record.clone();
         let live = self.resolve_existing(&mut probe).await?;
-        if live.as_ref().map(|sandbox| sandbox.status) != Some(BotStatus::Running) {
-            let mut skipped = record;
-            skipped.status = live.map_or(BotStatus::Stopped, |sandbox| sandbox.status);
-            return Ok(BotRefresh::Skipped(skipped));
+        let Some(sandbox) = live.filter(|sandbox| sandbox.status == BotStatus::Running) else {
+            let (skipped, report) = self.skipped_after_probe(bot_id, &probe);
+            return Ok(BotRefresh::Skipped(skipped, report));
+        };
+        let mut record = self.record(bot_id)?;
+        record.sandbox_id = Some(sandbox.id.clone());
+        // A guest mid-turn loses its answer to the install's daemon stop,
+        // so a busy guest is skipped, not upgraded.
+        if self.guest_busy(&record).await {
+            return Ok(BotRefresh::Skipped(record, "busy"));
         }
-        let record = self.ensure_running_locked(bot_id).await?;
+        // The pause the probe could still have missed: re-check what the
+        // platform says before the install runs against the sandbox.
+        let rechecked = retry(|| self.platform.get(&sandbox.id)).await?;
+        if rechecked.status != BotStatus::Running {
+            record.status = rechecked.status;
+            // The observed status lands in the registry, so the /bots
+            // listing and the running-time accounting do not keep a
+            // stale Running row.
+            self.commit_observed(&record).await?;
+            return Ok(BotRefresh::Skipped(record, rechecked.status.as_str()));
+        }
+        let deadline = Instant::now() + OPERATION_BUDGET;
+        if let Err(error) = self.install_and_bootstrap(&mut record, deadline).await {
+            // The install's busy refusal leaves the guest running: the
+            // pass reports it skipped, not failed.
+            if error.downcast_ref::<InstallBusy>().is_some() {
+                return Ok(BotRefresh::Skipped(record, "busy"));
+            }
+            return Err(error);
+        }
+        let record = self.commit(&record)?;
         Ok(BotRefresh::Refreshed(record))
+    }
+
+    /// The skip row after a probe that found no live sandbox: the record
+    /// the probe left (its observations are committed), and what the row
+    /// reports. A probe that observed the sandbox paused or ended reports
+    /// that state; one that only found nothing reports `unknown`, because
+    /// a platform answer that showed no sandbox does not prove the bot
+    /// stopped, and an operator must not read a live bot as down.
+    fn skipped_after_probe(&self, bot_id: &str, probe: &BotRecord) -> (BotRecord, &'static str) {
+        let record = self.record(bot_id).unwrap_or_else(|_| probe.clone());
+        let report = if record.status == BotStatus::Running {
+            "unknown"
+        } else {
+            record.status.as_str()
+        };
+        (record, report)
+    }
+
+    /// Whether the bot's guest runs work the refresh must not kill: the
+    /// same predicate the idle pause reads, asked over the guest daemon's
+    /// own socket. Only a valid idle report allows the install: a probe
+    /// that times out, fails, or answers garbage reads as busy, so an
+    /// unreadable guest is left to upgrade on its next wake instead of
+    /// being killed mid-answer.
+    async fn guest_busy(&self, record: &BotRecord) -> bool {
+        let Some(sandbox_id) = record.sandbox_id.as_deref() else {
+            return false;
+        };
+        let env = BTreeMap::from([
+            (
+                "BOT_DAEMON_SOCKET".to_string(),
+                super::GUEST_DAEMON_SOCKET.to_string(),
+            ),
+            ("BOT_SESSION".to_string(), record.guest_session_id.clone()),
+            // The command envelope's protocol is this build's own: the
+            // guest runs the same version, so the probe speaks it.
+            (
+                "BOT_PROTOCOL_NAME".to_string(),
+                pa_types::daemon::DAEMON_PROTOCOL_NAME.to_string(),
+            ),
+            (
+                "BOT_PROTOCOL_VERSION".to_string(),
+                pa_types::daemon::DAEMON_PROTOCOL_VERSION.to_string(),
+            ),
+        ]);
+        // Short of the operation budget: a guest whose daemon hung must
+        // not stretch the refresh. The script's own socket timeout bounds
+        // it, and the whole await is wrapped: the platform exec's own
+        // wait is minutes, and the probe must not hold the bot's lock
+        // past its deadline waiting on a silent guest.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let probe = tokio::time::timeout(
+            Duration::from_secs(60),
+            self.exec_ready(
+                sandbox_id,
+                version::GUEST_STATE_SCRIPT,
+                &env,
+                None,
+                deadline,
+            ),
+        )
+        .await;
+        // Every failure reads as busy: only a valid report that answers
+        // idle lets the install run.
+        let Ok(output) = probe else {
+            return true;
+        };
+        let Ok(output) = output else {
+            return true;
+        };
+        if output.exit_code != 0 {
+            return true;
+        }
+        let Ok(state) = serde_json::from_str::<serde_json::Value>(output.stdout.trim()) else {
+            return true;
+        };
+        super::replies::guest_pause_busy_flags(&state)
     }
 
     /// Pause a bot. Records the pause checkpoint. When the platform refuses
@@ -1986,21 +2109,36 @@ impl BotManager {
                 "PRIME_AGENT_DAEMON_SOCKET".to_string(),
                 super::GUEST_DAEMON_SOCKET.to_string(),
             );
-            // One multipart request carries a local tarball. The exec stream
-            // stays as the fallback: a guest whose gateway has no transfer
+            // The install's own busy re-check (it runs right before the
+            // daemon stop, after this side's upload or its download): a
+            // turn that started in that window must not be killed.
+            env.insert(
+                "BOT_DAEMON_SOCKET".to_string(),
+                super::GUEST_DAEMON_SOCKET.to_string(),
+            );
+            env.insert("BOT_SESSION".to_string(), record.guest_session_id.clone());
+            env.insert(
+                "BOT_PROTOCOL_NAME".to_string(),
+                pa_types::daemon::DAEMON_PROTOCOL_NAME.to_string(),
+            );
+            env.insert(
+                "BOT_PROTOCOL_VERSION".to_string(),
+                pa_types::daemon::DAEMON_PROTOCOL_VERSION.to_string(),
+            );
+            // One multipart request carries a local tarball, straight to
+            // the guest's durable tarball path, where it stays for a
+            // retried attempt and for nested spawns. The exec stream stays
+            // as the fallback: a guest whose gateway has no transfer
             // endpoint must still get the build.
             let mut stdin = None;
             if let Some(bytes) = install.tarball.as_deref() {
+                let guest_path = version::guest_tarball_path(local);
                 match self
-                    .platform
-                    .upload(&sandbox_id, Install::UPLOAD_PATH, bytes)
+                    .upload_tarball(&sandbox_id, local, bytes, deadline)
                     .await
                 {
                     Ok(()) => {
-                        env.insert(
-                            "PA_TARBALL_PATH".to_string(),
-                            Install::UPLOAD_PATH.to_string(),
-                        );
+                        env.insert("PA_TARBALL_PATH".to_string(), guest_path);
                     }
                     Err(error) => {
                         eprintln!(
@@ -2014,6 +2152,11 @@ impl BotManager {
             let output = self
                 .exec_ready(&sandbox_id, version::INSTALL_SCRIPT, &env, stdin, deadline)
                 .await?;
+            // The install's own busy re-check refused the daemon stop:
+            // a typed error, so the refresh can skip instead of fail.
+            if output.exit_code == version::INSTALL_BUSY_EXIT_CODE {
+                return Err(InstallBusy.into());
+            }
             if let Some(message) = version::install_failure(output.exit_code, local) {
                 bail!(message);
             }
@@ -2164,8 +2307,13 @@ impl BotManager {
 
     /// Ensure the guest still holds the local-tarball copy a bot that
     /// spawns bots installs its children from: a sandbox restored from
-    /// an older checkpoint may have lost it. The check is one guest
-    /// command; a missing copy is re-streamed from the local tarball.
+    /// an older checkpoint may have lost it, and the check's digest
+    /// catches one it truncated. The check is one guest command; a bad
+    /// copy is uploaded again over the gateway transfer endpoint, and
+    /// only when that fails does the install script's stdin path
+    /// re-stream the tarball (it writes and verifies the durable copy
+    /// and skips the install, because the guest already runs this
+    /// version).
     async fn ensure_guest_tarball(
         &self,
         sandbox_id: &str,
@@ -2177,7 +2325,12 @@ impl BotManager {
             return Ok(());
         };
         let guest_path = version::guest_tarball_path(local);
-        let check_env = BTreeMap::from([("PA_GUEST_TARBALL".to_string(), guest_path.clone())]);
+        let bytes = std::fs::read(path)?;
+        let sha = super::sha256_hex(&bytes);
+        let check_env = BTreeMap::from([
+            ("PA_GUEST_TARBALL".to_string(), guest_path.clone()),
+            ("PA_TARBALL_SHA256".to_string(), sha.clone()),
+        ]);
         let check = self
             .exec_ready(
                 sandbox_id,
@@ -2190,21 +2343,63 @@ impl BotManager {
         if matches!(&check, Ok(output) if output.exit_code == 0) {
             return Ok(());
         }
-        let bytes = std::fs::read(path)?;
-        let restore_env = BTreeMap::from([
+        if self
+            .upload_tarball(sandbox_id, local, &bytes, deadline)
+            .await
+            .is_ok()
+        {
+            return Ok(());
+        }
+        // The exec-stream fallback COPIES the tarball only: the guest may
+        // be an older, running bot whose archive this repairs — the
+        // install itself (its daemon stop above all) is not this path's
+        // to run.
+        let env = BTreeMap::from([
             ("PA_GUEST_TARBALL".to_string(), guest_path),
             ("PA_TARBALL_BYTES".to_string(), bytes.len().to_string()),
+            ("PA_TARBALL_SHA256".to_string(), sha),
         ]);
         let output = self
             .exec_ready(
                 sandbox_id,
                 version::TARBALL_RESTORE_SCRIPT,
-                &restore_env,
+                &env,
                 Some(&bytes),
                 deadline,
             )
             .await?;
         check_exit("restore the bot tarball in the guest", &output)
+    }
+
+    /// Upload the local tarball to the guest's durable tarball path. The
+    /// directory is made first: the gateway writes files, not
+    /// directories.
+    async fn upload_tarball(
+        &self,
+        sandbox_id: &str,
+        local: &str,
+        bytes: &[u8],
+        deadline: Instant,
+    ) -> Result<()> {
+        let dir_env = BTreeMap::from([(
+            "PA_TARBALL_DIR".to_string(),
+            version::GUEST_TARBALL_DIR.to_string(),
+        )]);
+        let output = self
+            .exec_ready(
+                sandbox_id,
+                version::TARBALL_DIR_SCRIPT,
+                &dir_env,
+                None,
+                deadline,
+            )
+            .await?;
+        check_exit("make the guest tarball directory", &output)?;
+        let guest_path = version::guest_tarball_path(local);
+        self.platform
+            .upload(sandbox_id, &guest_path, bytes)
+            .await
+            .map_err(anyhow::Error::new)
     }
 
     /// The relay self-pause settings, off the runtime thread.
@@ -3095,6 +3290,8 @@ fn child_record(
         bots: false,
         parent_bot_id: Some(parent_bot_id.to_string()),
         pause_at: field("pauseAt").as_i64(),
+        // The child's own follower verdict, as its daemon reported it.
+        pause_held: row.get("pauseHeld").and_then(Value::as_bool) == Some(true),
         status_since: Some(status_since),
         // The record adds the open interval from `status_since` itself.
         running_ms,
@@ -3153,6 +3350,7 @@ fn rebuilt_record(bot_id: &str, sandbox: &BotSandbox) -> BotRecord {
         pause_rule_host: None,
         parent_bot_id: label_value(&sandbox.labels, &format!("{BOT_LABEL}-parent:")),
         pause_at: None,
+        pause_held: false,
         status_since: Some(now),
         running_ms: 0,
         // The size labels a sized create wrote survive the lost registry.
@@ -3224,7 +3422,7 @@ fn agent_dir_sessions(agent_dir: &Path) -> BTreeSet<String> {
 }
 
 /// Retry 409, 5xx, and network failures with backoff (orbs `_request_resume_with_retry`).
-async fn retry<T, F, Fut>(mut call: F) -> PlatformResult<T>
+pub(super) async fn retry<T, F, Fut>(mut call: F) -> PlatformResult<T>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = PlatformResult<T>>,

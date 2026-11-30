@@ -43,15 +43,17 @@ use pa_core::settings::BotGitIdentity;
 use pa_sandbox::{ClientOptions, PrimeSandboxClient, DEFAULT_BASE_URL};
 use sha2::{Digest, Sha256};
 
-pub use manager::{AttachGuard, BotManager, BotRefresh};
+pub use manager::{AttachGuard, BotManager, BotRefresh, OPERATION_BUDGET};
 pub use registry::{BotRecord, BotStatus};
 
-/// The image a new bot boots: the team bot image, which already carries the
-/// pinned guest tools, uv, the kernel venv and a prime-agent release. A bot
-/// whose version matches that release skips the install. Rebuild it with
-/// `make bot-image` (packaging/bot-image/README.md).
-pub const DEFAULT_BOT_IMAGE: &str = "prime/primeintellect/prime-agent-bot:latest";
-/// Overrides [`DEFAULT_BOT_IMAGE`].
+/// The image a new bot boots: the public Python base every Prime account
+/// can pull. The daemon installs its own exact release and the guest
+/// tools into it at create, so no private image is needed.
+pub const DEFAULT_BOT_IMAGE: &str = "python:3.12-bookworm";
+/// Overrides [`DEFAULT_BOT_IMAGE`] with the prebuilt bot image
+/// (`make bot-image`, packaging/bot-image/README.md), which already
+/// carries the guest tools, uv, the kernel venv and a prime-agent
+/// release, so a bot on that release skips the install.
 pub const BOT_IMAGE_ENV: &str = "PRIME_AGENT_BOT_IMAGE";
 /// The label every bot sandbox carries.
 pub const BOT_LABEL: &str = "prime-agent-bot";
@@ -74,6 +76,18 @@ pub const GUEST_DAEMON_SOCKET: &str = "/root/.prime/agent/bot-daemon.sock";
 /// The guest daemon's self-pause configuration file, rewritten by the
 /// bootstrap at every wake.
 pub const GUEST_SELF_PAUSE_FILE: &str = "/root/.prime/agent/bot-self-pause.json";
+
+/// The image a new bot sandbox boots: [`BOT_IMAGE_ENV`]'s value when it
+/// names one, else [`DEFAULT_BOT_IMAGE`]. The public default keeps bot
+/// spawns working for accounts outside the team that publishes the
+/// prebuilt image.
+#[must_use]
+pub fn resolve_bot_image(override_image: Option<&str>) -> String {
+    override_image
+        .filter(|image| !image.is_empty())
+        .unwrap_or(DEFAULT_BOT_IMAGE)
+        .to_string()
+}
 
 /// The label that names one bot.
 #[must_use]

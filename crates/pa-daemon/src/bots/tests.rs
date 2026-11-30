@@ -85,8 +85,9 @@ pub(crate) struct FakeState {
     pub upload_fails: bool,
     /// The guest's tarball copy is gone: the check script fails.
     pub tarball_missing: bool,
-    /// The tarball copy restore fails.
-    pub tarball_restore_fails: bool,
+    /// The guest daemon's session state, as the busy probe reads it;
+    /// `None` = the guest daemon does not answer.
+    pub guest_states: HashMap<String, serde_json::Value>,
     /// API-key rule hosts each credentials request returns.
     pub key_hosts: usize,
     /// Platform secrets by name, and how many puts ran.
@@ -94,6 +95,8 @@ pub(crate) struct FakeState {
     pub secret_puts: usize,
     /// The names every secret delete was asked for, in order.
     pub secret_deletes: Vec<String>,
+    /// The next `put_secret` answers a transport error, then succeeds.
+    pub fail_next_secret_put: bool,
     /// Each network rules update: the sandbox and its rule hosts.
     pub rule_updates: Vec<(String, Vec<String>)>,
     /// Every label the platform listing was asked for, in order.
@@ -464,15 +467,33 @@ impl BotPlatform for FakePlatform {
             } else if script == ALLOW_SPAWNS_SCRIPT {
                 // The nested-spawn settings write: it succeeds.
             } else if script == version::TARBALL_CHECK_SCRIPT {
-                // The guest's tarball copy is present unless the test
-                // removed it.
-                if state.tarball_missing {
-                    output.exit_code = 1;
-                }
+                // The guest's tarball copy, digested like the real check:
+                // present with the right bytes unless the test removed or
+                // truncated it.
+                let copy = state
+                    .harness_files
+                    .get(sandbox_id)
+                    .and_then(|files| files.get(&env["PA_GUEST_TARBALL"]));
+                output.exit_code = match copy {
+                    Some(bytes)
+                        if state.tarball_missing
+                            || super::sha256_hex(bytes) != env["PA_TARBALL_SHA256"] =>
+                    {
+                        1
+                    }
+                    Some(_) => 0,
+                    None => 1,
+                };
+            } else if script == version::TARBALL_DIR_SCRIPT {
+                // The durable tarball directory is made.
             } else if script == version::TARBALL_RESTORE_SCRIPT {
-                state.installs += 1;
-                if state.tarball_restore_fails {
-                    output.exit_code = 1;
+                // The copy-only restore: honors the simulated failure.
+                output.exit_code = state.install_exit_code;
+            } else if script == version::GUEST_STATE_SCRIPT {
+                // The guest daemon's session state, when it answers.
+                match state.guest_states.get(sandbox_id) {
+                    Some(state) => output.stdout = state.to_string(),
+                    None => output.exit_code = 1,
                 }
             } else if script == super::harness_sync::HARNESS_PROBE_SCRIPT {
                 // The sha256 probe of the bot's global harness state.
@@ -722,6 +743,9 @@ impl BotPlatform for FakePlatform {
         async move {
             let mut state = self.state();
             state.secret_puts += 1;
+            if std::mem::take(&mut state.fail_next_secret_put) {
+                return Err(PlatformError::Transient("secret put refused".into()));
+            }
             state.secrets.insert(name.to_string(), value.to_string());
             Ok(())
         }
@@ -763,6 +787,19 @@ pub(crate) fn setup() -> (tempfile::TempDir, Arc<FakePlatform>, BotManager) {
     let manager =
         BotManager::new(dir.path(), Arc::clone(&platform) as Arc<dyn BotPlatform>).unwrap();
     (dir, platform, manager)
+}
+
+/// New bots boot the public Python base, so any Prime account can spawn
+/// one; `PRIME_AGENT_BOT_IMAGE` opts a machine into the prebuilt image.
+#[test]
+fn the_default_bot_image_is_public() {
+    assert_eq!(super::DEFAULT_BOT_IMAGE, "python:3.12-bookworm");
+    assert_eq!(super::resolve_bot_image(None), "python:3.12-bookworm");
+    assert_eq!(super::resolve_bot_image(Some("")), "python:3.12-bookworm");
+    assert_eq!(
+        super::resolve_bot_image(Some("prime/primeintellect/prime-agent-bot:latest")),
+        "prime/primeintellect/prime-agent-bot:latest"
+    );
 }
 
 /// Write one saved session file under the agent dir's sessions root and
@@ -1308,6 +1345,177 @@ async fn a_failed_relay_rules_push_does_not_block_the_wake() {
         platform.state().rule_updates.is_empty(),
         "nothing was pushed"
     );
+}
+
+/// Serves one probe connection the way the guest daemon does: a hello
+/// line, then the reply the caller chose for the request line. The
+/// listener is bound before the thread spawns (a probe that connects
+/// first would otherwise fail its connection and leave the thread
+/// blocked in accept forever), and the accept itself is bounded: a
+/// probe that never connects must not hang the suite.
+#[cfg(unix)]
+fn serve_probe(socket: &Path, reply: String) -> std::thread::JoinHandle<String> {
+    serve_probe_hello(socket, r#"{"type":"daemon_hello"}"#.to_string(), reply)
+}
+
+/// The same server with the hello line chosen: a guest waiting for an
+/// upgrade names the protocol its own supervisor accepts.
+#[cfg(unix)]
+fn serve_probe_hello(
+    socket: &Path,
+    hello: String,
+    reply: String,
+) -> std::thread::JoinHandle<String> {
+    use std::io::BufRead as _;
+    use std::io::Write as _;
+    let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+    std::thread::spawn(move || {
+        listener
+            .set_nonblocking(true)
+            .expect("the probe listener goes nonblocking");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let (stream, _) = loop {
+            match listener.accept() {
+                Ok(pair) => break pair,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the probe never connected"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(error) => panic!("the probe accept failed: {error}"),
+            }
+        };
+        stream
+            .set_nonblocking(false)
+            .expect("the probe stream goes blocking");
+        let mut writer = stream.try_clone().unwrap();
+        writeln!(writer, "{hello}").unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(stream)
+            .read_line(&mut line)
+            .unwrap();
+        writeln!(writer, "{reply}").unwrap();
+        line
+    })
+}
+
+/// The guest state probe speaks the supervisor's command envelope: a
+/// bare command line is refused, so the request must carry it, and a
+/// successful reply hands back the guest's own state.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_guest_state_probe_speaks_the_command_envelope() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("probe.sock");
+    let served = serve_probe(
+        &socket,
+        r#"{"type":"response","command":"getState","success":true,"data":{"isStreaming":true}}"#
+            .to_string(),
+    );
+    let status = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(version::GUEST_STATE_SCRIPT)
+        .env("BOT_DAEMON_SOCKET", &socket)
+        .env("BOT_SESSION", "session-1")
+        .env("BOT_PROTOCOL_NAME", pa_types::daemon::DAEMON_PROTOCOL_NAME)
+        .env(
+            "BOT_PROTOCOL_VERSION",
+            pa_types::daemon::DAEMON_PROTOCOL_VERSION.to_string(),
+        )
+        .output()
+        .expect("the probe runs");
+    let requested = served.join().unwrap();
+    // A hello without a protocol leaves the request on this build's own,
+    // which this build itself accepts.
+    let envelope =
+        crate::protocol::parse_supervisor_command_line(requested.trim()).expect("the envelope");
+    assert!(matches!(
+        envelope.command,
+        crate::protocol::DaemonCommand::GetState { .. }
+    ));
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let state: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(state["isStreaming"], true);
+}
+
+/// A guest whose hello names another protocol — an older guest waiting
+/// for the very upgrade the probe guards — is asked in ITS protocol: the
+/// request echoes the hello's, so its supervisor accepts the command.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_guest_state_probe_echoes_the_hello_protocol() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("probe.sock");
+    let served = serve_probe_hello(
+        &socket,
+        r#"{"type":"daemon_hello","protocol":{"name":"prime-agent.daemon","version":6}}"#
+            .to_string(),
+        r#"{"type":"response","command":"getState","success":true,"data":{"isStreaming":false}}"#
+            .to_string(),
+    );
+    let status = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(version::GUEST_STATE_SCRIPT)
+        .env("BOT_DAEMON_SOCKET", &socket)
+        .env("BOT_SESSION", "session-1")
+        .env("BOT_PROTOCOL_NAME", pa_types::daemon::DAEMON_PROTOCOL_NAME)
+        .env(
+            "BOT_PROTOCOL_VERSION",
+            pa_types::daemon::DAEMON_PROTOCOL_VERSION.to_string(),
+        )
+        .output()
+        .expect("the probe runs");
+    let requested = served.join().unwrap();
+    assert!(
+        requested.contains(r#""version": 6"#),
+        "the request echoes the hello's protocol: {requested}"
+    );
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let state: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(state["isStreaming"], false);
+}
+
+/// An unsuccessful response fails the probe instead of printing an empty
+/// state: a refused request must never read as an idle guest, or the
+/// install would kill a running answer.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_guest_state_probe_fails_an_unsuccessful_response() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("probe.sock");
+    let served = serve_probe(
+        &socket,
+        r#"{"type":"response","command":"getState","success":false,"error":"no session"}"#
+            .to_string(),
+    );
+    let status = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(version::GUEST_STATE_SCRIPT)
+        .env("BOT_DAEMON_SOCKET", &socket)
+        .env("BOT_SESSION", "session-1")
+        .env("BOT_PROTOCOL_NAME", pa_types::daemon::DAEMON_PROTOCOL_NAME)
+        .env(
+            "BOT_PROTOCOL_VERSION",
+            pa_types::daemon::DAEMON_PROTOCOL_VERSION.to_string(),
+        )
+        .output()
+        .expect("the probe runs");
+    served.join().unwrap();
+    assert!(
+        !status.status.success(),
+        "the refused request fails the probe"
+    );
+    assert!(status.stdout.is_empty(), "no state is printed");
 }
 
 #[tokio::test(start_paused = true)]
@@ -2439,13 +2647,13 @@ async fn a_local_tarball_rides_the_upload_endpoint_or_the_exec_stream() {
 
     let sandbox_id = spawned.sandbox_id.clone().unwrap();
     assert_eq!(platform.state().installs, 1);
+    // The upload lands straight on the guest's durable tarball path, so
+    // the install script installs from it in place and a nested spawn
+    // finds the same copy.
+    let guest_path = version::guest_tarball_path(version::local_version());
     assert_eq!(
         platform.state().uploads,
-        [(
-            sandbox_id,
-            version::Install::UPLOAD_PATH.to_string(),
-            bytes.len(),
-        )]
+        [(sandbox_id, guest_path.clone(), bytes.len())]
     );
     let (_, install) = platform
         .state()
@@ -2456,7 +2664,7 @@ async fn a_local_tarball_rides_the_upload_endpoint_or_the_exec_stream() {
         .expect("an install ran");
     assert_eq!(install["PA_TARBALL_BYTES"], bytes.len().to_string());
     assert_eq!(install["PA_TARBALL_SHA256"], super::sha256_hex(&bytes));
-    assert_eq!(install["PA_TARBALL_PATH"], version::Install::UPLOAD_PATH);
+    assert_eq!(install["PA_TARBALL_PATH"], guest_path);
 
     // The guest gateway refuses the transfer endpoint: the next install
     // falls back to the exec stream.
@@ -2554,6 +2762,8 @@ async fn allow_spawns_restores_the_guest_tarball_copy() {
     manager.spawn(&spec("bot-a")).await.unwrap();
     // The guest lost its tarball copy.
     platform.state().tarball_missing = true;
+    let uploads_before = platform.state().uploads.len();
+    let installs_before = platform.state().installs;
 
     manager.allow_spawns("bot-a").await.unwrap();
 
@@ -2581,12 +2791,28 @@ async fn allow_spawns_restores_the_guest_tarball_copy() {
         check.1["PA_GUEST_TARBALL"],
         version::guest_tarball_path(version::local_version())
     );
-    let restore = state
-        .execs
-        .iter()
-        .find(|(script, _)| script == version::TARBALL_RESTORE_SCRIPT)
-        .expect("the grant restored the missing copy");
-    assert_eq!(restore.1["PA_TARBALL_BYTES"], bytes.len().to_string());
+    assert_eq!(
+        check.1["PA_TARBALL_SHA256"],
+        super::sha256_hex(&bytes),
+        "the check digests the copy"
+    );
+    // The missing copy is uploaded again over the transfer endpoint,
+    // straight to the durable path: no exec-stdin re-stream when the
+    // upload works.
+    let sandbox_id = manager.get("bot-a").unwrap().sandbox_id.unwrap();
+    assert_eq!(state.uploads.len(), uploads_before + 1);
+    assert_eq!(
+        state.uploads.last(),
+        Some(&(
+            sandbox_id,
+            version::guest_tarball_path(version::local_version()),
+            bytes.len()
+        ))
+    );
+    assert_eq!(
+        state.installs, installs_before,
+        "the restore ran no install: nothing streamed over the exec stdin"
+    );
 }
 
 /// A failed copy restore refuses the grant: the nested context is never
@@ -2604,7 +2830,10 @@ async fn a_failed_tarball_restore_refuses_the_grant() {
     )]);
     manager.spawn(&spec("bot-a")).await.unwrap();
     platform.state().tarball_missing = true;
-    platform.state().tarball_restore_fails = true;
+    // The transfer endpoint refuses, and so does the exec-stream fallback
+    // (the copy script the restore runs): every path to a copy fails.
+    platform.state().upload_fails = true;
+    platform.state().install_exit_code = 4;
 
     let refused = manager
         .allow_spawns("bot-a")
@@ -2936,9 +3165,11 @@ async fn github_live_push_and_draft_pr() {
     let dir = tempfile::tempdir().unwrap();
     super::github::store_token(dir.path(), &token).unwrap();
     // A per-run owner: the test's GitHub secrets never touch the secret
-    // namespace real bots on this account use.
+    // namespace real bots on this account use. The separator is an
+    // underscore: a secret name may carry uppercase letters, digits and
+    // underscores only.
     let owner = format!(
-        "{}-LIVE-{}",
+        "{}_LIVE_{}",
         super::github::owner_fingerprint(&api_key),
         uuid::Uuid::new_v4().simple().to_string()[..12].to_ascii_uppercase()
     );

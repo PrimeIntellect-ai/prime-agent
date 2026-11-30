@@ -369,6 +369,11 @@ fn pass_another_model() -> String {
 /// in the client's team, the scope its sandboxes bill to, which a header
 /// rule's secret must share. `reserved_hosts` rule hosts are left for the
 /// bot's logins.
+///
+/// # Panics
+///
+/// Panics when the GitHub lock or the planned GitHub token vanishes
+/// between their discovery and their use (an internal invariant).
 pub async fn provision<T: SandboxTransport>(
     client: &PrimeSandboxClient<T>,
     agent_dir: &Path,
@@ -390,7 +395,9 @@ pub async fn provision<T: SandboxTransport>(
     // clear can no longer recreate the cleared secrets after it. Without
     // the lock (a live holder), this bot runs without GitHub.
     let (github_wanted, plan_dir) = (github, agent_dir.clone());
-    let ((planned, prime_team), github_lock) = match tokio::task::spawn_blocking(move || {
+    // The owner outlives the planning closure, which moves its own copy.
+    let owner_after_plan = owner.clone();
+    let ((mut planned, prime_team), github_lock) = match tokio::task::spawn_blocking(move || {
         let github_lock = match github_wanted.then(|| super::github::lock(&plan_dir)) {
             Some(Ok(lock)) => Some(lock),
             Some(Err(error)) => {
@@ -435,16 +442,42 @@ pub async fn provision<T: SandboxTransport>(
     let planned_github_hosts: Vec<String> = planned_github
         .map(|entry| entry.candidate.rules.keys().cloned().collect())
         .unwrap_or_default();
+    // The owner whose GitHub secrets this machine is about to write:
+    // `bots github clear` may delete them, and only them. The record
+    // lands BEFORE the upload, and a failed recording drops GitHub from
+    // this bot: a secret the clear cannot revoke must never be written.
+    let github_recorded = match (&github_lock, &planned_github_token) {
+        (Some(_), Some(_)) => match super::github::record_owner(&agent_dir, &owner_after_plan) {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!(
+                    "bot credentials: GitHub is left out of this bot: the owner record failed: \
+                     {error:#}"
+                );
+                false
+            }
+        },
+        _ => false,
+    };
+    if !github_recorded {
+        planned.retain(|entry| entry.candidate.kind != SecretKind::GitHub);
+    }
     let mut provisioned = provision_planned(client, planned).await;
     provisioned.prime_team = prime_team;
-    if let (Some(lock), Some(planned_token)) = (github_lock, planned_github_token) {
-        let recheck =
-            super::github::recheck_provisioned_token(client, &agent_dir, &planned_token).await;
+    if github_recorded {
+        let planned_token = planned_github_token.expect("the planned GitHub token");
+        let recheck = super::github::recheck_provisioned_token(
+            client,
+            &agent_dir,
+            &owner_after_plan,
+            &planned_token,
+        )
+        .await;
         // A stale-reclaimed lock means a clear may have run while this
         // provisioning wrote: a wedged holder must not outlive its lock
         // silently. Treat the takeover like a failed recheck.
-        let stolen = !lock.owns();
-        drop(lock);
+        let stolen = !github_lock.as_ref().expect("the held GitHub lock").owns();
+        drop(github_lock);
         let failure = recheck.err().or_else(|| {
             stolen
                 .then(|| anyhow::anyhow!("the bots github lock was taken over while provisioning"))

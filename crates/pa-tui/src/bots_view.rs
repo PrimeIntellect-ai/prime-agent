@@ -41,6 +41,8 @@ pub struct BotRow {
     pub login_stale: Vec<String>,
     /// The bot may spawn its own bots, or already has children.
     pub spawns_bots: bool,
+    /// The follower's last verdict held the idle pause on background work.
+    pub pause_held: bool,
     /// The bot that spawned this one, when a bot did.
     pub parent_bot_id: Option<String>,
     /// Unix milliseconds of the last status change.
@@ -105,10 +107,13 @@ impl BotRow {
         note
     }
 
-    /// The pause line: when the idle bot pauses, or since when it is paused.
+    /// The pause line: when the idle bot pauses, since when it is paused,
+    /// or that background work holds the pause (no countdown that keeps
+    /// resetting while the bot stays up).
     fn pause_note(&self, now_ms: i64) -> String {
         match (self.status.as_str(), self.pause_at, self.status_since) {
             ("running", _, _) if self.attached => "stays running while attached".into(),
+            ("running", _, _) if self.pause_held => "held by background work".into(),
             ("running", Some(at), _) => {
                 let minutes = ((at - now_ms).max(0) + 59_999) / 60_000;
                 let minutes = minutes.max(1);
@@ -250,6 +255,10 @@ pub fn parse_bots(value: &Value) -> Result<BotsCatalog, String> {
                     .unwrap_or_default(),
                 spawns_bots: row
                     .get("spawnsBots")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                pause_held: row
+                    .get("pauseHeld")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
                 parent_bot_id: text(row, "parentBotId"),

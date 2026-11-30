@@ -110,9 +110,9 @@ async fn the_upload_deadline_override_wins_the_race() {
         .upload_file(
             "sb-1",
             UploadRequest {
-                path: "/root/.prime-agent-install.tar.gz".to_string(),
+                path: "/root/.prime-agent-bot-tarball/prime-agent.tar.gz".to_string(),
                 filename: "bot-tarball.tar.gz".to_string(),
-                content: vec![0_u8; 1024],
+                content: &[0_u8; 1024],
             },
             &GatewayOptions {
                 request_timeout: Some(Duration::from_millis(250)),
