@@ -26,6 +26,34 @@ pub const MAX_PULL_BYTES: u64 = 256 * 1024 * 1024;
 /// bound a gzip archive of near-empty entries, so the count does.
 pub const MAX_PULL_ENTRIES: usize = 100_000;
 
+/// The most bytes one pull decodes. The tar reader consumes GNU long
+/// names and PAX extension records without a limit of its own, so the
+/// decoded stream itself is capped: twice the pull limit covers the
+/// data of an archive at both caps plus its framing and names.
+pub const MAX_PULL_DECODED_BYTES: u64 = 2 * MAX_PULL_BYTES;
+
+/// A reader that fails once more than `cap` bytes were read: the decoded
+/// stream of a gzip archive stays bounded even where the tar reader
+/// reads extension data without a limit of its own.
+struct Capped<R> {
+    reader: R,
+    remaining: u64,
+}
+
+impl<R: std::io::Read> std::io::Read for Capped<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.reader.read(buf)?;
+        if u64::try_from(read).is_ok_and(|read| read > self.remaining) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the bot archive decodes past the pull limit",
+            ));
+        }
+        self.remaining -= read as u64;
+        Ok(read)
+    }
+}
+
 /// The bot's working directory: relative bot paths start here.
 const GUEST_HOME: &str = "/root";
 
@@ -131,12 +159,18 @@ fn preflight_conflicts(dest: &Path, target: &Path) -> Result<()> {
 /// checked before the first write, so a refused archive writes nothing.
 /// Returns the written files.
 fn unpack(archive: &Path, dest: &Path, expected: &str) -> Result<Vec<PathBuf>> {
-    let open = || -> Result<tar::Archive<flate2::read::GzDecoder<std::fs::File>>> {
-        Ok(tar::Archive::new(flate2::read::GzDecoder::new(
-            std::fs::File::open(archive)?,
-        )))
+    let open = || -> Result<tar::Archive<Capped<flate2::read::GzDecoder<std::fs::File>>>> {
+        Ok(tar::Archive::new(Capped {
+            reader: flate2::read::GzDecoder::new(std::fs::File::open(archive)?),
+            remaining: MAX_PULL_DECODED_BYTES,
+        }))
     };
-    let mut seen = std::collections::HashSet::new();
+    // The planned members, by target: whether each is a directory. A
+    // member never writes through a file the same archive places above
+    // or under it, so the write pass cannot fail midway either.
+    let mut seen: std::collections::HashMap<PathBuf, bool> = std::collections::HashMap::new();
+    // Every path some planned member sits under.
+    let mut parents = std::collections::HashSet::new();
     let mut declared = 0u64;
     for entry in open()?.entries()? {
         let entry = entry?;
@@ -162,10 +196,29 @@ fn unpack(archive: &Path, dest: &Path, expected: &str) -> Result<Vec<PathBuf>> {
             bail!("the bot archive holds more than {MAX_PULL_ENTRIES} entries");
         }
         let target = member_target(dest, &name)?;
-        // A name the archive holds twice would fail the write pass after
-        // earlier members were written.
-        if !seen.insert(target.clone()) {
+        let directory = kind == tar::EntryType::Directory;
+        // A name the archive holds twice, whatever its kinds, would fail
+        // the write pass after earlier members were written.
+        if seen.insert(target.clone(), directory).is_some() {
             bail!("the bot archive holds {} twice", name.display());
+        }
+        if !directory && parents.contains(&target) {
+            bail!(
+                "{} is both a file and a directory in the bot archive",
+                target.display()
+            );
+        }
+        for ancestor in target.ancestors().skip(1) {
+            if ancestor == dest {
+                break;
+            }
+            parents.insert(ancestor.to_path_buf());
+            if seen.get(ancestor) == Some(&false) {
+                bail!(
+                    "{} is both a file and a directory in the bot archive",
+                    ancestor.display()
+                );
+            }
         }
         preflight_conflicts(dest, &target)?;
         match kind {
@@ -175,8 +228,10 @@ fn unpack(archive: &Path, dest: &Path, expected: &str) -> Result<Vec<PathBuf>> {
                     bail!("{} exists; a pull never replaces a file", target.display());
                 }
                 // The declared sizes bound what the write pass can write,
-                // before any of it is written.
-                declared = declared.saturating_add(entry.header().size()?);
+                // before any of it is written. The entry's own size is
+                // the effective one: a PAX record can override the
+                // header's field.
+                declared = declared.saturating_add(entry.size());
                 if declared > MAX_PULL_BYTES {
                     bail!("the bot path is larger than the pull limit of {MAX_PULL_BYTES} bytes");
                 }
@@ -665,6 +720,104 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_decoded_stream_past_the_cap_fails() {
+        let mut capped = Capped {
+            reader: &[7u8; 100][..],
+            remaining: 99,
+        };
+        let mut sink = Vec::new();
+        assert!(std::io::Read::read_to_end(&mut capped, &mut sink).is_err());
+        let mut capped = Capped {
+            reader: &[7u8; 100][..],
+            remaining: 100,
+        };
+        let mut sink = Vec::new();
+        std::io::Read::read_to_end(&mut capped, &mut sink).unwrap();
+        assert_eq!(sink.len(), 100);
+    }
+
+    /// A PAX record that overrides the next member's size: "<len>
+    /// size=<value>\n", the length counting the whole record.
+    fn pax_size_record(value: u64) -> Vec<u8> {
+        let mut len = 0;
+        loop {
+            let record = format!("{len} size={value}\n");
+            if record.len() == len {
+                return record.into_bytes();
+            }
+            len = record.len();
+        }
+    }
+
+    /// A raw entry header of `kind` with `name` and `size`, checksummed.
+    fn raw_header(kind: u8, name: &str, size: u64) -> Vec<u8> {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::new(kind));
+        header.set_size(size);
+        header.set_mode(0o644);
+        let name = name.as_bytes();
+        header.as_old_mut().name[..name.len()].copy_from_slice(name);
+        header.set_cksum();
+        header.as_bytes().to_vec()
+    }
+
+    #[test]
+    fn a_pax_size_override_cannot_bypass_the_limit() {
+        let dest = tempfile::tempdir().unwrap();
+        // The header says an empty file; the PAX record before it says
+        // past the pull limit. The entry's effective size is the record's.
+        let record = pax_size_record(MAX_PULL_BYTES + 1);
+        let mut bytes = raw_header(b'x', "PaxHeader", record.len() as u64);
+        bytes.extend_from_slice(&record);
+        let padding = 512 - record.len() % 512;
+        bytes.extend_from_slice(&vec![0u8; padding]);
+        bytes.extend_from_slice(&raw_header(b'0', "run/big", 0));
+        bytes.extend_from_slice(&[0u8; 1024]);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), gzipped(&bytes)).unwrap();
+        assert!(unpack(file.path(), dest.path(), "run").is_err());
+        assert!(!dest.path().join("run").exists());
+    }
+
+    #[test]
+    fn a_member_never_writes_through_another_member() {
+        let dest = tempfile::tempdir().unwrap();
+        // The file first, then a member under it.
+        let file_first = archive_with(|builder| {
+            builder
+                .append_data(&mut header(tar::EntryType::Regular, 2), "run", &b"hi"[..])
+                .unwrap();
+            builder
+                .append_data(
+                    &mut header(tar::EntryType::Regular, 2),
+                    "run/a.txt",
+                    &b"hi"[..],
+                )
+                .unwrap();
+        });
+        assert!(unpack(file_first.path(), dest.path(), "run").is_err());
+        assert!(!dest.path().join("run").exists());
+
+        // The member first, then a file above it.
+        let clean = tempfile::tempdir().unwrap();
+        let file_last = archive_with(|builder| {
+            builder
+                .append_data(
+                    &mut header(tar::EntryType::Regular, 2),
+                    "run/a.txt",
+                    &b"hi"[..],
+                )
+                .unwrap();
+            builder
+                .append_data(&mut header(tar::EntryType::Regular, 2), "run", &b"hi"[..])
+                .unwrap();
+        });
+        assert!(unpack(file_last.path(), clean.path(), "run").is_err());
+        assert!(!clean.path().join("run").exists());
+        assert!(!clean.path().join("run/a.txt").exists());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_tar_that_fails_in_the_bot_fails_the_archive() {
         let dir = tempfile::tempdir().unwrap();
@@ -727,5 +880,33 @@ mod tests {
         let dest = tempfile::tempdir().unwrap();
         let files = unpack(&archive, dest.path(), "report ").unwrap();
         assert_eq!(std::fs::read(&files[0]).unwrap(), b"hi");
+    }
+
+    /// A guest stream larger than the fake's duplex buffer still pulls:
+    /// the write runs in its own task, so `open_stream` returns before
+    /// the buffer fills.
+    #[tokio::test(start_paused = true)]
+    async fn a_large_tar_stream_still_pulls() {
+        let dir = tempfile::tempdir().unwrap();
+        let platform = Arc::new(FakePlatform::default());
+        let manager =
+            BotManager::new(dir.path(), Arc::clone(&platform) as Arc<dyn BotPlatform>).unwrap();
+        let bot = manager.spawn(&spec("bot-pull")).await.unwrap();
+        // Incompressible bytes: the gzip stream stays over the duplex
+        // buffer's 64 KiB.
+        let mut state = 0x2545_f491_u32;
+        let bytes: Vec<u8> = (0..200_000)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 24) as u8
+            })
+            .collect();
+        platform.state().tar_bytes = gzipped(&bytes);
+        let archive = dir.path().join("pull.tgz");
+        let size = manager
+            .archive_path(&bot, "/root", "report ", &archive)
+            .await
+            .unwrap();
+        assert!(size > 64 * 1024);
     }
 }

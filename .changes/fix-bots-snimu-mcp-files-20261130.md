@@ -5,3 +5,5 @@
 - Bots: a guest settings file with `"mcpServers": null` no longer crashes the bootstrap's settings merge.
 - Bots: file pulls keep exact file names (leading or trailing spaces), take only the named entry, refuse duplicate or over-cap archives before any write, refuse a member that would write into an existing file, and stage the gzip archive outside the destination directory.
 - Bots: a guest command's success is read from its structured exit, not from parsing the human end-of-stream text.
+- Bots: the pull's decoded stream is capped, so gzip long-name and PAX records cannot exhaust daemon memory; a PAX size override cannot bypass the pull limit; and a member never writes through a file the same archive places above or under it.
+- Bots: an MCP login whose refresh fails or moves endpoints frees its host slot in the same pass, so a later login can take it; and the pre-endpoint secret name keeps the fresh token, so sandboxes whose rules predate the endpoint-qualified name keep working.

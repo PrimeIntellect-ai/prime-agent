@@ -620,10 +620,15 @@ impl BotPlatform for FakePlatform {
                 let (read, mut guest_stdout) = tokio::io::duplex(64 * 1024);
                 let (guest_stdin, write) = tokio::io::duplex(64 * 1024);
                 let (ended_send, ended) = tokio::sync::oneshot::channel();
-                guest_stdout.write_all(&bytes).await.unwrap();
-                drop(guest_stdout);
+                // The write runs in its own task: a stream larger than
+                // the duplex buffer would otherwise fill it before any
+                // consumer drains it and this call could never return.
+                tokio::spawn(async move {
+                    let _ = guest_stdout.write_all(&bytes).await;
+                    drop(guest_stdout);
+                    let _ = ended_send.send(end);
+                });
                 drop(guest_stdin);
-                let _ = ended_send.send(end);
                 return Ok(ExecStreamHalves { read, write, ended });
             }
             assert_eq!(command.args[1], super::link::RELAY_SCRIPT);

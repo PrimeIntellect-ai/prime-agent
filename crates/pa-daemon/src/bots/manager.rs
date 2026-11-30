@@ -2319,21 +2319,36 @@ impl BotManager {
                 left_out.push(injection.provider);
             }
         }
-        let mut picked = Vec::new();
-        for candidate in &logins.mcp_candidates {
-            if taken.len() < super::secrets::MAX_RULE_HOSTS && !taken.contains(&candidate.host) {
-                taken.insert(candidate.host.clone());
-                picked.push(candidate.clone());
-            } else {
-                left_out.push(candidate.provider.clone());
+        // A candidate whose refresh fails or moves endpoints frees its
+        // host slot for the next one, in the same pass: the fit never
+        // stays wasted on a login the sandbox cannot use.
+        let mut remaining = std::mem::take(&mut logins.mcp_candidates);
+        while !remaining.is_empty() {
+            let mut picked = Vec::new();
+            let mut rest = Vec::new();
+            for candidate in remaining {
+                if taken.len() < super::secrets::MAX_RULE_HOSTS && !taken.contains(&candidate.host)
+                {
+                    taken.insert(candidate.host.clone());
+                    picked.push(candidate);
+                } else {
+                    rest.push(candidate);
+                }
             }
-        }
-        if !picked.is_empty() {
-            let (mut injected, mcp_servers, mcp_connections) =
+            if picked.is_empty() {
+                left_out.extend(rest.iter().map(|candidate| candidate.provider.clone()));
+                break;
+            }
+            remaining = rest;
+            let (mut injected, mcp_servers, mcp_connections, not_injected) =
                 self.logins.prepare_mcp(&picked).await?;
             injections.append(&mut injected);
             logins.mcp_servers.extend(mcp_servers);
             logins.mcp_connections.extend(mcp_connections);
+            for candidate in not_injected {
+                taken.remove(&candidate.host);
+                left_out.push(candidate.provider);
+            }
         }
         if !left_out.is_empty() {
             eprintln!(

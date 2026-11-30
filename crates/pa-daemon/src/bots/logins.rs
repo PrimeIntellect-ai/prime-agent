@@ -128,6 +128,16 @@ pub fn mcp_secret_name(provider: &str, endpoint: &str, owner: &str) -> String {
     format!("PRIME_AGENT_LOGIN_{id}_{id_hash}_{endpoint_hash}_{owner}")
 }
 
+/// The MCP login secret name before it carried the endpoint. Rules a
+/// sandbox created before that change still name it, so the fresh token
+/// is written under both names until every rule moved.
+#[must_use]
+pub fn legacy_mcp_secret_name(provider: &str, owner: &str) -> String {
+    let id = name_part(provider);
+    let id_hash = super::sha256_hex(provider.as_bytes())[..8].to_ascii_uppercase();
+    format!("PRIME_AGENT_LOGIN_{id}_{id_hash}_{owner}")
+}
+
 fn secret_ref(name: &str) -> String {
     format!("${{prime.secrets.{name}}}")
 }
@@ -333,13 +343,17 @@ fn mcp_injection(
     }
     let host = mcp_host(endpoint)?;
     let name = mcp_secret_name(provider, endpoint, owner);
+    // The upgrade bridge: a sandbox whose rules predate the
+    // endpoint-qualified name keeps reading the legacy secret, so the
+    // fresh token is written under both names.
+    let legacy = legacy_mcp_secret_name(provider, owner);
     Some(LoginInjection {
         provider: provider.to_string(),
         rules: rule(
             &host,
             &[("Authorization", format!("Bearer {}", secret_ref(&name)))],
         ),
-        secrets: vec![(name, token.clone())],
+        secrets: vec![(name, token.clone()), (legacy, token.clone())],
         guest,
     })
 }
@@ -745,7 +759,9 @@ impl Logins {
     /// secrets on the platform. A candidate the fit left home is never
     /// refreshed, so its token never reaches the platform. Returns the
     /// injections with the guest `mcpServers` entries and connection
-    /// records they carry.
+    /// records they carry, and the picked candidates that did not
+    /// inject: the caller frees their host slots for the next
+    /// candidate.
     ///
     /// # Errors
     /// Returns an error when the settings the entries are built from
@@ -757,6 +773,7 @@ impl Logins {
         Vec<LoginInjection>,
         BTreeMap<String, Value>,
         BTreeMap<String, Value>,
+        Vec<McpCandidate>,
     )> {
         let (user_servers, records) = {
             let agent_dir = self.agent_dir.clone();
@@ -765,9 +782,23 @@ impl Logins {
         let mut injections = Vec::new();
         let mut mcp_servers = BTreeMap::new();
         let mut mcp_connections = BTreeMap::new();
+        let mut not_injected = Vec::new();
         for candidate in picked {
             match self.refresh(&candidate.provider).await {
                 Ok(Some(injection)) => {
+                    // The refresh can land on a different endpoint than
+                    // the one the fit reserved: that host was never
+                    // checked against the rules, so the login stays home
+                    // instead of landing on it.
+                    if injection.rules.keys().any(|host| host != &candidate.host) {
+                        eprintln!(
+                            "bot credentials: the {} login moved endpoints; \
+                             it is not injected this pass",
+                            candidate.provider
+                        );
+                        not_injected.push(candidate.clone());
+                        continue;
+                    }
                     let Some(server) = candidate.provider.strip_prefix(MCP_PREFIX) else {
                         continue;
                     };
@@ -787,14 +818,17 @@ impl Logins {
                     }
                     injections.push(injection);
                 }
-                Ok(None) => {}
-                Err(error) => eprintln!(
-                    "bot credentials: the {} login is not injected: {error:#}",
-                    candidate.provider
-                ),
+                Ok(None) => not_injected.push(candidate.clone()),
+                Err(error) => {
+                    eprintln!(
+                        "bot credentials: the {} login is not injected: {error:#}",
+                        candidate.provider
+                    );
+                    not_injected.push(candidate.clone());
+                }
             }
         }
-        Ok((injections, mcp_servers, mcp_connections))
+        Ok((injections, mcp_servers, mcp_connections, not_injected))
     }
 
     /// Refresh each of `providers` when due and update the secrets that
@@ -1255,7 +1289,15 @@ mod tests {
             [
                 secret_name("anthropic", "OWNER"),
                 mcp_secret_name("mcp:alpha", "https://alpha.example.org/mcp", "OWNER"),
+                legacy_mcp_secret_name("mcp:alpha", "OWNER"),
             ]
+        );
+        // The upgrade bridge: the legacy secret holds the same fresh
+        // token, so a sandbox whose rules predate the endpoint-qualified
+        // name keeps working.
+        assert_eq!(
+            state.secrets[&legacy_mcp_secret_name("mcp:alpha", "OWNER")],
+            state.secrets[&mcp_secret_name("mcp:alpha", "https://alpha.example.org/mcp", "OWNER")]
         );
         // The user-declared server is declared in the guest, without its
         // client secret, and the owner's tool restrictions ride along.
@@ -1328,7 +1370,8 @@ mod tests {
             mcp_secret_name("mcp:foo", endpoint, "OWNER"),
             mcp_secret_name("mcp:foo", endpoint, "OWNER")
         );
-        // The injection's secret follows its endpoint.
+        // The injection's secret follows its endpoint, and the legacy
+        // name rides along with the same token.
         let credential =
             serde_json::from_value::<AuthCredential>(mcp_login(endpoint, "token")).unwrap();
         let injection = super::mcp_injection("mcp:foo", "OWNER", &credential).unwrap();
@@ -1336,6 +1379,14 @@ mod tests {
             injection.secrets[0].0,
             mcp_secret_name("mcp:foo", endpoint, "OWNER")
         );
+        assert_eq!(
+            injection.secrets[1],
+            (
+                legacy_mcp_secret_name("mcp:foo", "OWNER"),
+                "token".to_string()
+            )
+        );
+        assert_ne!(injection.secrets[0].0, injection.secrets[1].0);
         let moved = serde_json::from_value::<AuthCredential>(mcp_login(
             "https://other.example.org/mcp",
             "token",
@@ -1347,5 +1398,106 @@ mod tests {
             moved.rules.keys().collect::<Vec<_>>(),
             ["other.example.org"]
         );
+    }
+
+    /// A candidate whose refresh fails frees its host slot in the same
+    /// pass: the next login that fits takes it, so a broken login never
+    /// wastes the platform's host limit on a sandbox that cannot use it.
+    #[tokio::test]
+    async fn a_failed_mcp_candidate_frees_its_host_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let platform = Arc::new(FakePlatform::default());
+        platform.state().key_hosts = 30;
+        let refresh = Arc::new(ScriptedRefresh::default());
+        // Alpha is expired: the refresh cannot hand out a token.
+        let mut alpha = mcp_login("https://alpha.example.org/mcp", "alpha-token");
+        alpha["expires"] = json!(now_ms() - MINUTE);
+        let mut document = serde_json::Map::new();
+        document.insert(
+            "anthropic".to_string(),
+            serde_json::to_value(login("a-1", "r-1", now_ms() + 480 * MINUTE)).unwrap(),
+        );
+        document.insert("mcp:alpha".to_string(), alpha);
+        document.insert(
+            "mcp:beta".to_string(),
+            mcp_login("https://beta.example.org/mcp", "beta-token"),
+        );
+        std::fs::write(
+            dir.path().join("auth.json"),
+            Value::Object(document).to_string(),
+        )
+        .unwrap();
+        let manager = BotManager::with_logins(
+            dir.path(),
+            Arc::clone(&platform) as Arc<dyn BotPlatform>,
+            logins(dir.path(), &platform, &refresh),
+        )
+        .unwrap();
+        let mut bot = spec("bot-slot");
+        bot.model = Some("anthropic/claude-sonnet-4-5".into());
+        let record = manager.spawn(&bot).await.unwrap();
+
+        // Alpha expired and freed its slot; beta took it in the same pass.
+        assert_eq!(record.logins, ["anthropic", "mcp:beta"]);
+        let state = platform.state();
+        let rules = &state.creates[0].network_rules;
+        assert_eq!(rules.len(), 32);
+        assert!(rules.contains_key("beta.example.org"));
+        assert!(!rules.contains_key("alpha.example.org"));
+        assert!(state.secrets.contains_key(&mcp_secret_name(
+            "mcp:beta",
+            "https://beta.example.org/mcp",
+            "OWNER"
+        )));
+        assert!(!state.secrets.contains_key(&mcp_secret_name(
+            "mcp:alpha",
+            "https://alpha.example.org/mcp",
+            "OWNER"
+        )));
+    }
+
+    /// A login whose refresh lands on a different endpoint than the one
+    /// the host fit reserved stays home: its new host was never checked
+    /// against the rules.
+    #[tokio::test]
+    async fn a_login_that_moves_endpoints_stays_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let platform = Arc::new(FakePlatform::default());
+        let refresh = Arc::new(ScriptedRefresh::default());
+        // The stored login is due and points at alpha; the scripted
+        // refresh hands out a credential for the other host.
+        let mut due = mcp_login("https://alpha.example.org/mcp", "alpha-token");
+        due["expires"] = json!(now_ms() + 3 * MINUTE);
+        due["refresh"] = json!("alpha-refresh");
+        *refresh.0.lock().unwrap() = Some(
+            serde_json::from_value(mcp_login("https://other.example.org/mcp", "alpha-token-2"))
+                .unwrap(),
+        );
+        let mut document = serde_json::Map::new();
+        document.insert("mcp:alpha".to_string(), due);
+        document.insert(
+            "anthropic".to_string(),
+            serde_json::to_value(login("a-1", "r-1", now_ms() + 480 * MINUTE)).unwrap(),
+        );
+        std::fs::write(
+            dir.path().join("auth.json"),
+            Value::Object(document).to_string(),
+        )
+        .unwrap();
+        let manager = BotManager::with_logins(
+            dir.path(),
+            Arc::clone(&platform) as Arc<dyn BotPlatform>,
+            logins(dir.path(), &platform, &refresh),
+        )
+        .unwrap();
+        let mut bot = spec("bot-move");
+        bot.model = Some("anthropic/claude-sonnet-4-5".into());
+        let record = manager.spawn(&bot).await.unwrap();
+
+        assert_eq!(record.logins, ["anthropic"]);
+        let state = platform.state();
+        let rules = &state.creates[0].network_rules;
+        assert!(!rules.contains_key("alpha.example.org"));
+        assert!(!rules.contains_key("other.example.org"));
     }
 }
