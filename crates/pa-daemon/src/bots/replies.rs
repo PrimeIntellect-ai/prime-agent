@@ -133,9 +133,18 @@ fn guest_turn_busy_flags(state: &Value) -> bool {
 /// settled turn. Only the pause verdict reads it — never the delivery
 /// lane, whose answers must not wait on work the turn already ended
 /// with.
-fn guest_pause_busy_flags(state: &Value) -> bool {
+///
+/// This is the ONE busy predicate both pause sides read: the owner's
+/// verdict over the link's `get_state`, and the guest's own self-pause
+/// over its roster summary. The two shapes carry the same queue
+/// differently — `sessionActions.queuedCount` in a `get_state`,
+/// `isSessionActive` in a roster summary — so both are read here and
+/// later pause inputs are added in one place.
+pub(super) fn guest_pause_busy_flags(state: &Value) -> bool {
     let flag = |name: &str| state[name].as_bool().unwrap_or(false);
-    guest_turn_busy_flags(state) || ["hasBackgroundKernelWork"].into_iter().any(flag)
+    guest_turn_busy_flags(state)
+        || flag("isSessionActive")
+        || ["hasBackgroundKernelWork"].into_iter().any(flag)
 }
 
 /// The guest session's live state over the link.

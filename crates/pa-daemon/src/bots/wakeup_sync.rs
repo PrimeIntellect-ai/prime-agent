@@ -1,22 +1,25 @@
-//! The guest daemon's relay wake-up mirror for `rlm_heartbeat` jobs.
+//! The guest daemon's relay wake-up mirror for heartbeat jobs.
 //!
 //! A paused bot's sandbox freezes, so its local scheduler cannot fire. When
 //! the bootstrap gives the guest a relay URL, the daemon mirrors the whole
-//! `rlm_heartbeat` schedule set to the relay. The relay resumes the sandbox
-//! when one is due; the local scheduler remains the only firing path, so
-//! this mirror never delivers a prompt and cannot double-fire.
+//! heartbeat schedule set (`/heartbeat` and `rlm_heartbeat` jobs alike) of
+//! its LIVE sessions to the relay. The relay resumes the sandbox when one is
+//! due; the local scheduler remains the only firing path, so this mirror
+//! never delivers a prompt and cannot double-fire.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
-use pa_core::cron::{parse_iso_millis, JobStatus, ScheduleKind};
+use futures::future::BoxFuture;
+use pa_core::cron::{is_heartbeat_cron_job, parse_iso_millis, JobStatus, ScheduleKind};
 use serde_json::{json, Value};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Mutex;
 
 use super::credentials::GUEST_API_KEY_PLACEHOLDER;
-use super::self_pause::{SelfPauseConfig, HEARTBEAT_GUARD_MAX_OVERDUE_MS};
+use super::self_pause::{heartbeat_due_soon, SelfPauseConfig};
 
 /// How often the mirror re-reads the schedule set when no change wakes it.
 const POLL: Duration = Duration::from_secs(10);
@@ -29,8 +32,11 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// The agent-dir file a worker touches to wake the supervisor's mirror.
 const SYNC_REQUEST_FILE: &str = "bot-wakeup-sync.request";
 
-/// Wakes the mirror after a heartbeat mutation or fire.
-static WAKEUP_SYNC_NOTIFY: LazyLock<Notify> = LazyLock::new(Notify::new);
+/// The daemon's live session files, as the mirror's liveness filter: a job
+/// whose session has no resident worker never fires, so it must neither
+/// wake the sandbox nor hold off its pause.
+pub(crate) type LiveSessionFiles =
+    Arc<dyn Fn() -> BoxFuture<'static, HashSet<String>> + Send + Sync>;
 
 /// The supervisor's sync request file: the self-pause config's directory.
 fn sync_request_path() -> Option<PathBuf> {
@@ -40,11 +46,10 @@ fn sync_request_path() -> Option<PathBuf> {
         .map(|dir| dir.join(SYNC_REQUEST_FILE))
 }
 
-/// Wake the guest's mirror. Session workers and the supervisor are separate
-/// processes, so the in-process `Notify` cannot cross that boundary: the
-/// request file wakes the supervisor's loop too.
+/// Wake the guest's mirror after a heartbeat mutation or fire. Session
+/// workers and the supervisor are separate processes, so the wake is the
+/// request file: the supervisor's loop checks it every second.
 pub(crate) fn notify() {
-    WAKEUP_SYNC_NOTIFY.notify_one();
     if let Some(path) = sync_request_path() {
         let _ = std::fs::write(path, crate::util::now_ms().to_string());
     }
@@ -55,14 +60,23 @@ pub(crate) struct WakeupSync {
     config_path: PathBuf,
     agent_dir: PathBuf,
     client: reqwest::Client,
+    live_files: LiveSessionFiles,
+    /// The last computed wake-up set, mirrored or not: the pause guard
+    /// reads it, so a relay outage must not blind the guard to due work.
+    last_set: std::sync::Mutex<Vec<Value>>,
     /// The last payload the relay accepted. A failed send leaves it
     /// untouched, so the next poll (or pre-pause sync) retries.
     last_sent: Mutex<Option<String>>,
 }
 
 impl WakeupSync {
-    /// Build the mirror for one guest daemon.
-    pub(crate) fn new(config_path: PathBuf, agent_dir: PathBuf) -> Result<Self> {
+    /// Build the mirror for one guest daemon; `live_files` answers its
+    /// live session files (the liveness filter of the mirrored set).
+    pub(crate) fn new(
+        config_path: PathBuf,
+        agent_dir: PathBuf,
+        live_files: LiveSessionFiles,
+    ) -> Result<Self> {
         let client = pa_ai::utils::tls::http_client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(REQUEST_TIMEOUT)
@@ -72,8 +86,19 @@ impl WakeupSync {
             config_path,
             agent_dir,
             client,
+            live_files,
+            last_set: std::sync::Mutex::new(Vec::new()),
             last_sent: Mutex::new(None),
         })
+    }
+
+    /// Whether any mirrored heartbeat is due within the next tick,
+    /// including one the relay woke but the local scheduler has not fired
+    /// yet: the pause guard reads the set the mirror last computed, so
+    /// the guard and the relay share one filter (and one scan).
+    pub(crate) fn due_soon(&self, now_ms: u64) -> bool {
+        let set = self.last_set.lock().unwrap();
+        heartbeat_due_soon(&set, now_ms)
     }
 
     /// Mirror the current set to the relay. `Ok(false)` means there is no
@@ -93,15 +118,18 @@ impl WakeupSync {
         {
             return Ok(false);
         }
+        let live = (self.live_files)().await;
         let agent_dir = self.agent_dir.clone();
-        let wakeups =
-            tokio::task::spawn_blocking(move || wakeup_set(&agent_dir, crate::util::now_ms()))
-                .await
-                .context("the relay wake-up scan task failed")?;
+        let wakeups = tokio::task::spawn_blocking(move || wakeup_set(&agent_dir, &live))
+            .await
+            .context("the relay wake-up scan task failed")?;
         let body = serde_json::to_string(&json!({
             "sandboxId": config.sandbox_id,
-            "wakeups": wakeups,
+            "wakeups": &wakeups,
         }))?;
+        // The pause guard reads the computed set even when the relay
+        // refuses it: an outage must not blind the guard to due work.
+        *self.last_set.lock().unwrap() = wakeups;
         if !force && last_sent.as_deref() == Some(body.as_str()) {
             return Ok(false);
         }
@@ -154,7 +182,6 @@ impl WakeupSync {
             loop {
                 tokio::select! {
                     () = tokio::time::sleep_until(poll_deadline) => break,
-                    () = WAKEUP_SYNC_NOTIFY.notified() => break,
                     () = tokio::time::sleep(FILE_POLL) => {
                         let current = request_path
                             .as_ref()
@@ -169,24 +196,26 @@ impl WakeupSync {
     }
 }
 
-/// The whole `rlm_heartbeat` set to mirror: every active job in every
-/// session artifact partition. Paused, cancelled, and non-RLM jobs stay
-/// local. `nextRunAt` is unix seconds, rounded up so the relay never wakes
-/// the sandbox before the native due time.
-pub(crate) fn wakeup_set(agent_dir: &Path, now_ms: u64) -> Vec<Value> {
-    let floor = now_ms.saturating_sub(HEARTBEAT_GUARD_MAX_OVERDUE_MS);
+/// The whole heartbeat set to mirror: every active heartbeat job
+/// (`/heartbeat` and `rlm_heartbeat` alike) of a LIVE session in every
+/// session artifact partition. Paused, cancelled, and plain cron jobs stay
+/// local, and so does a job whose session has no resident worker: a
+/// dormant job never fires, so it must neither wake the sandbox nor hold
+/// off its pause. `nextRunAt` is unix seconds, rounded up so the relay
+/// never wakes the sandbox before the native due time.
+pub(crate) fn wakeup_set(agent_dir: &Path, live: &HashSet<String>) -> Vec<Value> {
     let mut wakeups: Vec<Value> = crate::update_roster::scan_all_scheduled_jobs(agent_dir)
         .into_iter()
-        .filter(|job| job.source.as_deref() == Some("rlm_heartbeat"))
-        .filter(|job| job.status == JobStatus::Active)
+        .filter(|job| is_heartbeat_cron_job(job) && job.status == JobStatus::Active)
+        .filter(|job| {
+            live.contains(
+                &crate::lease::canonical_session_path(Path::new(&job.session_file))
+                    .to_string_lossy()
+                    .to_string(),
+            )
+        })
         .filter_map(|job| {
             let next = job.next_run_at.as_deref().and_then(parse_iso_millis)?;
-            // A dormant heartbeat is exactly the job the pause guard
-            // ignores. Mirroring it would wake the bot the guard just let
-            // pause, and nothing advances it while the sandbox is frozen.
-            if next < floor {
-                return None;
-            }
             let mut entry = json!({
                 "id": job.id,
                 "nextRunAt": next.div_ceil(1000),
@@ -264,6 +293,16 @@ mod tests {
         root.join("session-artifacts").join(session)
     }
 
+    /// A fixed live-session set: the sessions whose jobs mirror and hold
+    /// the pause guard.
+    fn live_files_of(files: &[&str]) -> LiveSessionFiles {
+        let live: HashSet<String> = files.iter().map(|file| (*file).to_string()).collect();
+        Arc::new(move || {
+            let live = live.clone();
+            Box::pin(async move { live })
+        })
+    }
+
     #[test]
     fn the_wakeup_set_is_daemon_wide_and_filters_local_jobs() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -276,9 +315,29 @@ mod tests {
         std::fs::create_dir_all(&child).unwrap();
         store.register_session_artifact("main", &main);
         store.register_session_artifact("child", &child);
+        // A session with no live worker: its artifacts persist, but its
+        // jobs never fire, so they must not wake the sandbox either.
+        let dormant_partition = artifact(root, "dormant");
+        std::fs::create_dir_all(&dormant_partition).unwrap();
+        store.register_session_artifact("dormant", &dormant_partition);
 
         let interval = add_rlm(&store, "live-main", "main", now, "every 10m");
         let cron = add_rlm(&store, "live-main", "main", now, "*/15 * * * *");
+        // A `/heartbeat` job mirrors like an `rlm_heartbeat` one: the pause
+        // guard counts both, so the relay must too.
+        let user_heartbeat = store
+            .create(&CreateAgentCronJobInput {
+                active_session_id: "live-main".to_string(),
+                session_id: "main".to_string(),
+                session_file: "/w/main.jsonl".to_string(),
+                cwd: "/w".to_string(),
+                prompt: "check".to_string(),
+                schedule_text: "every 10m".to_string(),
+                source: Some("heartbeat".to_string()),
+                now: Some(now),
+                ..Default::default()
+            })
+            .expect("user heartbeat");
         add_plain(&store, "live-main", "main", now);
         let paused = add_rlm(&store, "live-main", "main", now, "every 10m");
         store
@@ -293,31 +352,31 @@ mod tests {
             )
             .unwrap();
         let subagent = add_rlm(&store, "live-child", "child", now, "every 5m");
-        // Overdue by two minutes: still inside the pause guard's window.
+        // A live job overdue by ten minutes still mirrors: it is due, and
+        // the local scheduler fires it within a tick or moves it forward.
         let late = add_rlm(
-            &store,
-            "live-main",
-            "main",
-            now - 12 * 60 * 1000,
-            "every 10m",
-        );
-        // Overdue by ten minutes: dormant, so the pause guard ignores it.
-        let dormant = add_rlm(
             &store,
             "live-main",
             "main",
             now - 20 * 60 * 1000,
             "every 10m",
         );
+        // The dormant session's job never mirrors, however due it is.
+        let dormant = add_rlm(&store, "live-dormant", "dormant", now, "every 10m");
 
-        let set = wakeup_set(root, now);
-        assert_eq!(set.len(), 4);
+        let live: HashSet<String> = ["/w/main.jsonl", "/w/child.jsonl"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let set = wakeup_set(root, &live);
+        assert_eq!(set.len(), 5);
         let ids: BTreeSet<&str> = set
             .iter()
             .filter_map(|entry| entry["id"].as_str())
             .collect();
         assert!(ids.contains(interval.id.as_str()));
         assert!(ids.contains(cron.id.as_str()));
+        assert!(ids.contains(user_heartbeat.id.as_str()));
         assert!(ids.contains(subagent.id.as_str()));
         assert!(ids.contains(late.id.as_str()));
         assert!(!ids.contains(paused.id.as_str()));
@@ -444,7 +503,12 @@ mod tests {
 
         let (address, server) = one_shot_relay().await;
         let config = write_config(root, address, "bot-1", "sbx-1");
-        let sync = WakeupSync::new(config, root.to_path_buf()).unwrap();
+        let sync = WakeupSync::new(
+            config,
+            root.to_path_buf(),
+            live_files_of(&["/w/main.jsonl", "/w/child.jsonl"]),
+        )
+        .unwrap();
         assert!(sync.sync(true).await.unwrap());
 
         let request = server.await.unwrap();
@@ -482,7 +546,14 @@ mod tests {
 
         let (address, server) = one_shot_relay().await;
         let config = write_config(root, address, "bot-1", "sbx-1");
-        let sync = Arc::new(WakeupSync::new(config, root.to_path_buf()).unwrap());
+        let sync = Arc::new(
+            WakeupSync::new(
+                config,
+                root.to_path_buf(),
+                live_files_of(&["/w/main.jsonl", "/w/child.jsonl"]),
+            )
+            .unwrap(),
+        );
         let loop_task = tokio::spawn(
             Arc::clone(&sync).run_loop(Duration::from_millis(10), Duration::from_secs(3600)),
         );
@@ -511,11 +582,50 @@ mod tests {
 
         let (address, server) = one_shot_relay().await;
         let config = write_config(root, address, "bot-1", "sbx-1");
-        let sync = WakeupSync::new(config, root.to_path_buf()).unwrap();
+        let sync = WakeupSync::new(
+            config,
+            root.to_path_buf(),
+            live_files_of(&["/w/main.jsonl", "/w/child.jsonl"]),
+        )
+        .unwrap();
         assert!(sync.sync(false).await.unwrap());
         let request = server.await.unwrap();
         assert!(!request.is_empty());
         assert!(!sync.sync(false).await.unwrap(), "unchanged set skipped");
+    }
+
+    /// A relay that refuses the PUT still leaves the computed set for the
+    /// pause guard: an outage must not blind the guard to due work.
+    #[tokio::test]
+    async fn a_refused_put_still_feeds_the_pause_guard() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let now = crate::util::now_ms();
+        let store = AgentCronJobStore::for_session_artifacts();
+        let main = artifact(root, "main");
+        std::fs::create_dir_all(&main).unwrap();
+        store.register_session_artifact("main", &main);
+        // Due in five seconds: inside the guard's one-tick horizon.
+        add_rlm(
+            &store,
+            "live-main",
+            "main",
+            now - 10 * 60 * 1000 + 5 * 1000,
+            "every 10m",
+        );
+
+        let (address, requests, relay) = flaky_relay().await;
+        let config = write_config(root, address, "bot-1", "sbx-1");
+        let sync = WakeupSync::new(
+            config,
+            root.to_path_buf(),
+            live_files_of(&["/w/main.jsonl"]),
+        )
+        .unwrap();
+        assert!(sync.sync(true).await.is_err(), "the relay refused");
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert!(sync.due_soon(now), "the guard sees the due heartbeat");
+        relay.abort();
     }
 
     /// A failed PUT must retry on the poll deadline. The 1s file checks
@@ -533,7 +643,14 @@ mod tests {
 
         let (address, requests, relay) = flaky_relay().await;
         let config = write_config(root, address, "bot-1", "sbx-1");
-        let sync = Arc::new(WakeupSync::new(config, root.to_path_buf()).unwrap());
+        let sync = Arc::new(
+            WakeupSync::new(
+                config,
+                root.to_path_buf(),
+                live_files_of(&["/w/main.jsonl", "/w/child.jsonl"]),
+            )
+            .unwrap(),
+        );
         // The poll is longer than the 1s file check, so the file check
         // must not restart it.
         let loop_task = tokio::spawn(
