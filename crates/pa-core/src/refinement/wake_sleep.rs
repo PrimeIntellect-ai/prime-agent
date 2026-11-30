@@ -199,35 +199,41 @@ impl Watermark {
         }
     }
 
-    /// The watermark after `decision`: a pass resets the counters and the
-    /// pass time; any other decision adds `volume` to the counters.
-    #[must_use]
-    pub fn advance(self, volume: Volume, decision: &Decision, now_ms: i64) -> Watermark {
-        if decision.starts_pass() {
-            return Watermark::fresh(now_ms);
-        }
-        let total = self.pending().plus(volume);
-        Watermark {
-            last_pass_at_ms: self.last_pass_at_ms,
-            turns: total.turns,
-            sessions: total.sessions,
-            bytes: total.bytes,
-        }
-    }
-
     #[must_use]
     pub fn path(agent_dir: &Path) -> PathBuf {
         super::get_global_harness_state_dir(agent_dir).join(WATERMARK_FILE_NAME)
     }
 
-    /// The saved watermark, or a fresh one at `now_ms` when the file is
-    /// missing or unreadable.
-    #[must_use]
-    pub fn load(agent_dir: &Path, now_ms: i64) -> Watermark {
+    fn read_saved(agent_dir: &Path) -> Option<Watermark> {
         std::fs::read_to_string(Watermark::path(agent_dir))
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_else(|| Watermark::fresh(now_ms))
+    }
+
+    /// The saved watermark, or a fresh one at `now_ms` when the file is
+    /// missing or unreadable. Read-only: nothing is written.
+    #[must_use]
+    pub fn load(agent_dir: &Path, now_ms: i64) -> Watermark {
+        Watermark::read_saved(agent_dir).unwrap_or_else(|| Watermark::fresh(now_ms))
+    }
+
+    /// The saved watermark, saving a fresh one at `now_ms` first when the
+    /// file is missing or corrupt.
+    ///
+    /// The one-time save starts the idle clock once. Without it every check
+    /// would read a fresh watermark at its own `now_ms`, so the 2 h floor
+    /// would hold forever and the first pass would never run.
+    ///
+    /// # Errors
+    ///
+    /// Error when the directory cannot be created or the save fails.
+    pub fn load_or_init(agent_dir: &Path, now_ms: i64) -> anyhow::Result<Watermark> {
+        if let Some(saved) = Watermark::read_saved(agent_dir) {
+            return Ok(saved);
+        }
+        let fresh = Watermark::fresh(now_ms);
+        fresh.save(agent_dir)?;
+        Ok(fresh)
     }
 
     /// Atomically write the watermark (temp file + rename).
@@ -362,9 +368,7 @@ pub struct Observation {
 ///
 /// This neither runs a pass nor saves the watermark: whoever runs the pass
 /// saves [`Watermark::fresh`] when it starts. Because the volume is measured
-/// from the last pass, the saved counters are expected to be zero; a
-/// watermark advanced with [`Watermark::advance`] on a non-pass decision
-/// would count that volume twice.
+/// from the last pass, the saved counters are expected to be zero.
 #[must_use]
 pub fn observe(
     agent_dir: &Path,
@@ -539,37 +543,24 @@ mod tests {
     }
 
     #[test]
-    fn counters_reset_only_when_a_pass_starts() {
-        let since = Watermark {
-            last_pass_at_ms: NOON - 3 * HOUR_MS,
-            turns: 10,
-            sessions: 1,
-            bytes: 100,
-        };
-        let volume = Volume {
-            turns: 5,
-            sessions: 2,
-            bytes: 50,
-        };
-        let held = Decision::NotYet {
-            reason: String::new(),
-        };
-        let deferred = Decision::Defer {
-            until_ms: NOON,
-            reason: String::new(),
-        };
-        let accumulated = Watermark {
-            last_pass_at_ms: NOON - 3 * HOUR_MS,
-            turns: 15,
-            sessions: 3,
-            bytes: 150,
-        };
-        assert_eq!(since.advance(volume, &held, NOON), accumulated);
-        assert_eq!(since.advance(volume, &deferred, NOON), accumulated);
-        let ran = Decision::Run {
-            reason: String::new(),
-        };
-        assert_eq!(since.advance(volume, &ran, NOON), Watermark::fresh(NOON));
+    fn load_or_init_saves_a_fresh_watermark_once_and_keeps_a_saved_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = Watermark::path(dir.path());
+        assert_eq!(
+            Watermark::load_or_init(dir.path(), NOON).unwrap(),
+            Watermark::fresh(NOON)
+        );
+        // A later check reads the first save instead of restarting the clock.
+        assert_eq!(
+            Watermark::load_or_init(dir.path(), NOON + 2 * HOUR_MS).unwrap(),
+            Watermark::fresh(NOON)
+        );
+
+        std::fs::write(&path, "{ not json").unwrap();
+        assert_eq!(
+            Watermark::load_or_init(dir.path(), NOON + 3 * HOUR_MS).unwrap(),
+            Watermark::fresh(NOON + 3 * HOUR_MS)
+        );
     }
 
     /// One session log line: a message row with `role` at `at_ms`.

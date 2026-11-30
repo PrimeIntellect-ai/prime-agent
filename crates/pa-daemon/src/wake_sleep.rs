@@ -20,7 +20,7 @@ use crate::registry::ResidentWorker;
 use crate::supervisor::{client_command_payload, Supervisor, ROUTE_TIMEOUT_MS};
 
 /// How often the supervisor observes the trigger.
-pub const TICK_INTERVAL: Duration = Duration::from_mins(15);
+const TICK_INTERVAL: Duration = Duration::from_mins(15);
 
 /// The client id the supervisor's `refine` route carries.
 const WAKE_SLEEP_CLIENT_ID: &str = "wake-sleep";
@@ -28,7 +28,7 @@ const WAKE_SLEEP_CLIENT_ID: &str = "wake-sleep";
 /// Observe the trigger for `agent_dir` over the session logs in
 /// `sessions_root`, logging the decision when `PA_DAEMON_DEBUG` is set.
 #[must_use]
-pub fn observe(
+fn observe(
     agent_dir: &Path,
     sessions_root: &Path,
     now_ms: i64,
@@ -106,6 +106,10 @@ where
         Gate::NoUtcOffset => return Ok(Tick::NoUtcOffset),
         Gate::On { utc_offset_minutes } => utc_offset_minutes,
     };
+    // Start the idle clock on the first enabled tick: `observe` alone reads a
+    // fresh watermark at its own `now_ms` every time and never clears the 2 h
+    // floor. A saved watermark is left untouched.
+    Watermark::load_or_init(agent_dir, now_ms)?;
     let (observed_dir, observed_root) = (agent_dir.to_path_buf(), sessions_root.to_path_buf());
     let Observation { decision, .. } = tokio::task::spawn_blocking(move || {
         observe(&observed_dir, &observed_root, now_ms, utc_offset_minutes)
@@ -149,14 +153,42 @@ impl Supervisor {
     }
 }
 
+/// Whether a durable create belongs to a child runtime: an RLM subagent, a
+/// refinement child, or any session spawned from a parent path. Such a
+/// session cannot host a pass.
+fn is_child_create(create: &pa_types::JsonMap) -> bool {
+    let kind = create
+        .get("runtimeMetadata")
+        .and_then(|metadata| metadata.get("kind"))
+        .and_then(serde_json::Value::as_str);
+    matches!(kind, Some("subagent" | "refine"))
+        || create
+            .get("parentSessionPath")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|path| !path.is_empty())
+}
+
 impl PassHost for Supervisor {
     type Session = Arc<ResidentWorker>;
 
-    /// The live session whose log was written most recently.
+    /// The live top-level session whose log was written most recently.
+    ///
+    /// Subagent and refinement children never host a pass: their `refine`
+    /// route is refused, and the refusal would come after the watermark was
+    /// saved, burning the due cycle.
     async fn pick_session(&self) -> Option<Arc<ResidentWorker>> {
         let mut newest: Option<(std::time::SystemTime, Arc<ResidentWorker>)> = None;
         for resident in self.live_workers_in_creation_order().await {
-            let session_file = resident.descriptor.lock().await.session_file.clone();
+            let (session_file, is_child) = {
+                let descriptor = resident.descriptor.lock().await;
+                (
+                    descriptor.session_file.clone(),
+                    is_child_create(&descriptor.create_command.rest),
+                )
+            };
+            if is_child {
+                continue;
+            }
             let Some(modified) = session_file
                 .and_then(|file| std::fs::metadata(file).ok())
                 .and_then(|metadata| metadata.modified().ok())
@@ -374,5 +406,82 @@ mod tests {
             Tick::NoHost(_)
         ));
         assert_eq!(watermark_bytes(&dir), before);
+    }
+
+    /// A log of one assistant row per session, every row at `at`.
+    fn write_session_logs(sessions: &Path, at: i64) {
+        let at = pa_core::session::manager::format_iso(at);
+        for index in 0..wake_sleep::SESSION_THRESHOLD {
+            std::fs::write(
+                sessions.join(format!("session-{index}.jsonl")),
+                format!(
+                    r#"{{"type":"message","timestamp":"{at}","message":{{"role":"assistant"}}}}"#
+                ) + "\n",
+            )
+            .unwrap();
+        }
+    }
+
+    fn agent_dir_without_watermark(settings: &str) -> (tempfile::TempDir, RecordingHost) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("settings.json"), settings).unwrap();
+        std::fs::create_dir_all(dir.path().join("sessions")).unwrap();
+        let host = RecordingHost {
+            agent_dir: dir.path().to_path_buf(),
+            has_session: true,
+            starts: Mutex::new(Vec::new()),
+        };
+        (dir, host)
+    }
+
+    #[tokio::test]
+    async fn a_missing_watermark_is_saved_once_and_a_later_tick_starts_the_pass() {
+        let (dir, host) = agent_dir_without_watermark(&enabled(0));
+        let sessions = dir.path().join("sessions");
+        write_session_logs(&sessions, NOON - HOUR_MS);
+        assert_eq!(
+            tick(&host, dir.path(), &sessions, NOON).await.unwrap(),
+            Tick::Held(Decision::NotYet {
+                reason: "2 h floor: last pass 0 min ago".to_owned()
+            })
+        );
+        // The first enabled tick saved the starting clock, so the next one
+        // measures from it instead of resetting the floor again.
+        assert_eq!(
+            Watermark::load(dir.path(), NOON + 1),
+            Watermark::fresh(NOON)
+        );
+        write_session_logs(&sessions, NOON + HOUR_MS);
+        assert_eq!(
+            tick(&host, dir.path(), &sessions, NOON + 2 * HOUR_MS)
+                .await
+                .unwrap(),
+            Tick::Started(Decision::Run {
+                reason: "6 sessions >= 6".to_owned()
+            })
+        );
+        assert_eq!(host.starts(), vec![Watermark::fresh(NOON + 2 * HOUR_MS)]);
+    }
+
+    fn create(value: &serde_json::Value) -> pa_types::JsonMap {
+        value.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn child_creates_never_host_a_pass() {
+        for value in [
+            serde_json::json!({"runtimeMetadata": {"kind": "subagent"}}),
+            serde_json::json!({"runtimeMetadata": {"kind": "refine"}}),
+            serde_json::json!({"parentSessionPath": "/tmp/parent.jsonl"}),
+        ] {
+            assert!(is_child_create(&create(&value)), "{value}");
+        }
+        for value in [
+            serde_json::json!({}),
+            serde_json::json!({"runtimeMetadata": {"kind": "top-level"}}),
+            serde_json::json!({"parentSessionPath": ""}),
+        ] {
+            assert!(!is_child_create(&create(&value)), "{value}");
+        }
     }
 }

@@ -128,7 +128,7 @@ pub(crate) mod usage_ledger;
 pub(crate) mod usage_report;
 pub(crate) mod user_bash;
 pub mod util;
-pub mod wake_sleep;
+pub(crate) mod wake_sleep;
 pub mod worker;
 pub(crate) mod worker_stderr;
 
