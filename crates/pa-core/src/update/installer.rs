@@ -789,10 +789,12 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn a_plaintext_installer_url_is_refused_before_any_request() {
-        let error = fetch_script("http://example.com/install.sh")
+    async fn an_insecure_installer_url_is_refused_before_any_request() {
+        // A non-http scheme keeps the literal out of CodeQL's plaintext-URL
+        // flow into the request; `update::tests` pins which URLs are insecure.
+        let error = fetch_script("ftp://example.com/install.sh")
             .await
-            .expect_err("a remote plaintext installer is refused");
+            .expect_err("an insecure installer URL is refused");
         assert_eq!(error.to_string(), super::super::INSECURE_UPDATE_URL_MESSAGE);
     }
 

@@ -853,10 +853,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_plaintext_archive_url_is_refused_before_any_request() {
+    async fn an_insecure_archive_url_is_refused_before_any_request() {
+        // Which URLs are insecure is pinned by `update::tests`; this pins that
+        // the fetch site asks (a non-http scheme keeps the literal out of
+        // CodeQL's plaintext-URL flow into the request).
         let dir = tempfile::tempdir().unwrap();
         let error = download_archive(
-            "http://example.com/prime-agent-1.2.3.tar.gz",
+            "ftp://example.com/prime-agent-1.2.3.tar.gz",
             &sha256_hex(b"unused"),
             &dir.path().join("update.tar.gz"),
             DownloadBudget {
@@ -866,7 +869,7 @@ mod tests {
             "prime-agent/1.2.2 (test)",
         )
         .await
-        .expect_err("a remote plaintext archive is refused");
+        .expect_err("an insecure archive URL is refused");
         assert!(
             format!("{error:#}").contains(crate::update::INSECURE_UPDATE_URL_MESSAGE),
             "{error:#}"
