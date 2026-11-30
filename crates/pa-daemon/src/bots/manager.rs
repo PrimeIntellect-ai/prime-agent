@@ -110,11 +110,14 @@ locked_update(os.path.join(os.environ["HOME"], ".prime/agent/settings.json"), se
 
 if os.environ.get("BOT_NESTED_JSON"):
     # The nested-spawn context lands next to the guest registry, where the
-    # daemon reads it fresh at every spawn.
+    # daemon reads it fresh at every spawn. A temp file plus an atomic
+    # replace keeps a crash from leaving a torn context behind.
     nested = os.path.join(os.environ["HOME"], ".prime/agent/bots/nested.json")
     os.makedirs(os.path.dirname(nested), exist_ok=True)
-    with open(nested, "w") as file:
+    temp = nested + ".tmp" + str(os.getpid())
+    with open(temp, "w") as file:
         file.write(os.environ["BOT_NESTED_JSON"])
+    os.replace(temp, nested)
 
 
 def connections_update(store):
@@ -309,11 +312,14 @@ home = os.environ["HOME"]
 locked_update(os.path.join(home, ".prime/agent/settings.json"), settings_update)
 locked_update(os.path.join(home, ".prime/agent/auth.json"), auth_update)
 # The nested context lands next to the guest registry, where the daemon
-# reads it fresh at every spawn.
+# reads it fresh at every spawn. A temp file plus an atomic replace keeps
+# a crash from leaving a torn context behind.
 nested = os.path.join(home, ".prime/agent/bots/nested.json")
 os.makedirs(os.path.dirname(nested), exist_ok=True)
-with open(nested, "w") as file:
+temp = nested + ".tmp" + str(os.getpid())
+with open(temp, "w") as file:
     file.write(os.environ["BOT_NESTED_JSON"])
+os.replace(temp, nested)
 PY
 "#;
 
@@ -511,6 +517,12 @@ impl BotManager {
             let Ok(mut record) = self.record(&bot.bot_id) else {
                 continue;
             };
+            // A mirrored child row belongs to its parent bot's daemon,
+            // which provisions its rules. Its sandbox id is a guest
+            // claim: this account's policy never reaches it from here.
+            if !self.manages(&record) {
+                continue;
+            }
             let Some(sandbox_id) = record
                 .sandbox_id
                 .clone()
@@ -596,7 +608,6 @@ impl BotManager {
         let context = super::nested::NestedContext {
             bot_id: record.bot_id.clone(),
             owner_session_id: record.owner_session_id.clone(),
-            depth: 1,
             max_bots,
             max_cpu,
             max_memory_gb,
@@ -932,6 +943,12 @@ impl BotManager {
                 .collect();
             let parent = super::parent_label(bot_id);
             for sandbox in retry(|| self.platform.list(&parent)).await? {
+                // Terminated sandboxes stay listed but are already gone:
+                // sweeping them again would keep every pass non-empty and
+                // redo deletes the earlier passes did.
+                if sandbox.status == BotStatus::Stopped {
+                    continue;
+                }
                 if let Some(child) = label_value(&sandbox.labels, &format!("{BOT_LABEL}:")) {
                     children.push(child);
                 }
@@ -1007,7 +1024,9 @@ impl BotManager {
     /// Merge a bot's children (its daemon's `list_bots` rows) into this
     /// registry: each row upserts, a child that vanished from the rows is
     /// deleted (the bot deleted it itself). A row without a sandbox or
-    /// checkpoint never provisioned and is skipped.
+    /// checkpoint never provisioned and is skipped. A parent without the
+    /// spawns grant merges nothing: only a bot that may spawn bots has
+    /// children, so a plain bot's guest cannot inject rows.
     ///
     /// # Errors
     /// Returns an error when a vanished child cannot be deleted or the
@@ -1018,7 +1037,13 @@ impl BotManager {
         // guest snapshot must not resurrect children the cascade removed.
         let parent_lock = self.lock_for(parent_bot_id);
         let _held = parent_lock.lock().await;
-        if self.get(parent_bot_id).is_none() {
+        let Some(parent) = self.get(parent_bot_id) else {
+            return Ok(());
+        };
+        // Only a bot allowed to spawn bots has children. A guest without
+        // that grant cannot make this daemon adopt rows at all, so its
+        // answer is never trusted enough to merge or delete through.
+        if !parent.bots {
             return Ok(());
         }
         let mut seen = BTreeSet::new();
@@ -1131,38 +1156,11 @@ impl BotManager {
             self.refresh_logins(&record).await;
             self.watch_logins();
         }
-        let (max_bots, max_cpu, max_memory_gb) = self.nested_limits().await?;
-        let context = super::nested::NestedContext {
-            bot_id: record.bot_id.clone(),
-            owner_session_id: record.owner_session_id.clone(),
-            depth: 1,
-            max_bots,
-            max_cpu,
-            max_memory_gb,
-            network_rules: credentials.network_rules.clone(),
-        };
-        let team = self.sandbox_key_and_team().await?.1;
-        let prime = serde_json::to_value(pa_core::auth::AuthCredential::ApiKey {
-            key: super::credentials::GUEST_API_KEY_PLACEHOLDER.to_string(),
-            prime_team: team,
-        })?;
-        let env = BTreeMap::from([
-            (
-                "BOT_NESTED_JSON".to_string(),
-                serde_json::to_string(&context)?,
-            ),
-            ("BOT_PRIME_RECORD".to_string(), prime.to_string()),
-        ]);
-        let output = self
-            .exec_ready(
-                &sandbox_id,
-                ALLOW_SPAWNS_SCRIPT,
-                &env,
-                None,
-                Instant::now() + OPERATION_BUDGET,
-            )
+        // The same guest write `refresh_network_rules` performs for a
+        // spawning bot: the settings, the auth record, and the nested
+        // context built from the rules this call just set.
+        self.rewrite_nested_context(&record, &sandbox_id, credentials.network_rules)
             .await?;
-        check_exit("write the bot's spawn settings", &output)?;
         self.commit(&record)
     }
 
@@ -1971,7 +1969,6 @@ impl BotManager {
                 let context = super::nested::NestedContext {
                     bot_id: record.bot_id.clone(),
                     owner_session_id: record.owner_session_id.clone(),
-                    depth: 1,
                     max_bots,
                     max_cpu,
                     max_memory_gb,
@@ -1987,38 +1984,42 @@ impl BotManager {
         // that spawns bots installs the same build into its children. A
         // wake that skipped the install (the guest already runs this
         // version) still verifies the copy exists: a sandbox restored
-        // from an older checkpoint may have lost it.
+        // from an older checkpoint may have lost it. A bot without the
+        // spawns grant never installs children, so it keeps no copy and
+        // runs no check.
         if let ReleaseSource::LocalTarball(path) = &source {
-            let installed = guest_already_local;
-            let guest_path = version::guest_tarball_path(local);
-            if installed {
-                let check_env =
-                    BTreeMap::from([("PA_GUEST_TARBALL".to_string(), guest_path.clone())]);
-                let check = self
-                    .exec_ready(
-                        &sandbox_id,
-                        version::TARBALL_CHECK_SCRIPT,
-                        &check_env,
-                        None,
-                        deadline,
-                    )
-                    .await;
-                if !matches!(&check, Ok(output) if output.exit_code == 0) {
-                    let bytes = std::fs::read(path)?;
-                    let restore_env = BTreeMap::from([
-                        ("PA_GUEST_TARBALL".to_string(), guest_path.clone()),
-                        ("PA_TARBALL_BYTES".to_string(), bytes.len().to_string()),
-                    ]);
-                    let output = self
+            if record.bots {
+                let installed = guest_already_local;
+                let guest_path = version::guest_tarball_path(local);
+                if installed {
+                    let check_env =
+                        BTreeMap::from([("PA_GUEST_TARBALL".to_string(), guest_path.clone())]);
+                    let check = self
                         .exec_ready(
                             &sandbox_id,
-                            version::TARBALL_RESTORE_SCRIPT,
-                            &restore_env,
-                            Some(&bytes),
+                            version::TARBALL_CHECK_SCRIPT,
+                            &check_env,
+                            None,
                             deadline,
                         )
-                        .await?;
-                    check_exit("restore the bot tarball in the guest", &output)?;
+                        .await;
+                    if !matches!(&check, Ok(output) if output.exit_code == 0) {
+                        let bytes = std::fs::read(path)?;
+                        let restore_env = BTreeMap::from([
+                            ("PA_GUEST_TARBALL".to_string(), guest_path.clone()),
+                            ("PA_TARBALL_BYTES".to_string(), bytes.len().to_string()),
+                        ]);
+                        let output = self
+                            .exec_ready(
+                                &sandbox_id,
+                                version::TARBALL_RESTORE_SCRIPT,
+                                &restore_env,
+                                Some(&bytes),
+                                deadline,
+                            )
+                            .await?;
+                        check_exit("restore the bot tarball in the guest", &output)?;
+                    }
                 }
             }
             env.insert(
@@ -2514,16 +2515,44 @@ impl BotManager {
         self.delete_relay_bot(bot_id).await;
         let record = self.get(bot_id);
         let label = bot_label(bot_id);
-        // An errored sandbox still exists on the account, so it is deleted too.
-        let mut sandbox_ids: Vec<String> = retry(|| self.platform.list(&label))
-            .await?
-            .into_iter()
-            .filter(|sandbox| sandbox.status != BotStatus::Stopped)
-            .map(|sandbox| sandbox.id)
-            .collect();
-        if let Some(cached) = record.as_ref().and_then(|record| record.sandbox_id.clone()) {
-            if !sandbox_ids.contains(&cached) {
-                sandbox_ids.push(cached);
+        // A mirrored child row (a bot's child this daemon never spawned)
+        // carries ids its parent bot's guest reported, so they are claims,
+        // not facts. Only what the platform's labels confirm is deleted:
+        // the parent label must name the sandbox, this child's label must
+        // name it with it, and the child label's checkpoint list must own
+        // each checkpoint. A forged row therefore cannot delete another
+        // bot's sandbox or checkpoint, and the cached ids are never
+        // deleted as-is.
+        let mirror_parent = record
+            .as_ref()
+            .filter(|record| !self.manages(record))
+            .and_then(|record| record.parent_bot_id.clone());
+        let mut sandbox_ids: Vec<String> = match mirror_parent.as_deref() {
+            Some(parent) => {
+                let scoped = super::parent_label(parent);
+                retry(|| self.platform.list(&scoped))
+                    .await?
+                    .into_iter()
+                    .filter(|sandbox| {
+                        sandbox.status != BotStatus::Stopped && sandbox.labels.contains(&label)
+                    })
+                    .map(|sandbox| sandbox.id)
+                    .collect()
+            }
+            // An errored sandbox still exists on the account, so it is
+            // deleted too.
+            None => retry(|| self.platform.list(&label))
+                .await?
+                .into_iter()
+                .filter(|sandbox| sandbox.status != BotStatus::Stopped)
+                .map(|sandbox| sandbox.id)
+                .collect(),
+        };
+        if mirror_parent.is_none() {
+            if let Some(cached) = record.as_ref().and_then(|record| record.sandbox_id.clone()) {
+                if !sandbox_ids.contains(&cached) {
+                    sandbox_ids.push(cached);
+                }
             }
         }
         for sandbox_id in &sandbox_ids {
@@ -2534,6 +2563,14 @@ impl BotManager {
         };
         let mut checkpoints = record.older_checkpoint_ids;
         checkpoints.extend(record.checkpoint_id);
+        if mirror_parent.is_some() {
+            let owned: BTreeSet<String> = retry(|| self.platform.list_checkpoints(&label))
+                .await?
+                .into_iter()
+                .map(|checkpoint| checkpoint.id)
+                .collect();
+            checkpoints.retain(|id| owned.contains(id));
+        }
         {
             let mut registry = lock(&self.registry);
             registry.add_orphans(&checkpoints)?;

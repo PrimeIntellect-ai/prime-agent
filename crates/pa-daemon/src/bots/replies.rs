@@ -404,6 +404,14 @@ async fn wait_grace(bot_id: &str, grace: Duration) -> bool {
     sent
 }
 
+/// The records the boot follower catches up: running, and managed by
+/// this daemon. A mirrored child row belongs to its parent bot's daemon,
+/// which follows and pauses it; following it here would pause a bot its
+/// parent still runs and prune the checkpoint its parent still points at.
+fn boot_follows(manager: &BotManager, record: &BotRecord) -> bool {
+    record.status == BotStatus::Running && manager.manages(record)
+}
+
 impl Supervisor {
     /// Follow one bot after an owner → bot send: deliver its settled answer
     /// and outbox lines, then pause it after [`PAUSE_GRACE`] with no new work.
@@ -440,7 +448,7 @@ impl Supervisor {
             return;
         }
         for record in manager.list() {
-            if record.status == BotStatus::Running {
+            if boot_follows(&manager, &record) {
                 self.follow_bot_then_pause(&record.bot_id, Duration::ZERO);
             }
         }
@@ -608,9 +616,13 @@ impl Supervisor {
         }
         // The bot's children land in this registry, so the /bots tree and
         // the delete cascade know them; a child the bot deleted itself goes
-        // again. A bot without children answers an empty list.
-        if let Err(error) = self.sync_child_bots(&manager, record, &mut client).await {
-            eprintln!("pa-daemon: bots: {bot_id}: child bot sync failed: {error:#}");
+        // again. Only a bot allowed to spawn bots is asked: a guest
+        // without the grant has no children, so its rows could only be
+        // forged, and `merge_children` refuses them a second time.
+        if record.bots {
+            if let Err(error) = self.sync_child_bots(&manager, record, &mut client).await {
+                eprintln!("pa-daemon: bots: {bot_id}: child bot sync failed: {error:#}");
+            }
         }
         // The bot's global-harness refinements merge into the owner's. The
         // probe is one cheap guest call; a failure never blocks delivery,
