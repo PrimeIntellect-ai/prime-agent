@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use pa_core::platform::process::{kill_pid, Signal};
-use pa_types::platform::process::{is_process_alive, process_start_id};
+use pa_types::platform::process::{is_process_alive, process_start_id, RecordedProcess};
 
 use super::{evaluate_shutdown_quiet_period, DaemonStateRoot, DiscoveredDaemonProcess};
 
@@ -60,8 +60,9 @@ pub(super) fn remove_socket_file(socket_path: &Path) -> bool {
 
 /// Stop every worker tracked for one supervisor socket and clean up its records.
 /// A tracked pid whose start id no longer matches belongs to a recycled pid, so
-/// its worker is already gone and only the stale records are pruned. Returns the
-/// failure reasons. Workers are read from the given agent dir.
+/// its worker is already gone and only the stale records are pruned. A worker
+/// whose identity cannot be checked is reported and keeps its records. Returns
+/// the failure reasons. Workers are read from the given agent dir.
 pub(super) fn force_stop_tracked_workers(
     supervisor_socket_path: &Path,
     agent_dir: &Path,
@@ -82,37 +83,28 @@ pub(super) fn force_stop_tracked_workers(
     failures
 }
 
-/// True when the pid no longer names the tracked process: it is dead, or its
-/// start id proves the pid was recycled by an unrelated process.
-fn tracked_process_gone(pid: u32, expected_start_id: Option<&str>) -> bool {
-    if !is_alive(pid) {
-        return true;
-    }
-    expected_start_id.is_some_and(|expected| process_start_id(pid).as_deref() != Some(expected))
-}
-
 /// Identity-gated stop: SIGTERM the worker (it exits keeping its resume entry),
-/// then SIGKILL if it hangs. The start-id gate defeats pid reuse: a pid whose
-/// start id no longer matches belongs to a recycled pid, so the tracked worker
-/// is already gone — reported as stopped and never signalled.
+/// then SIGKILL if it hangs. Before each signal and after the last wait the pid
+/// is checked against the recorded start id: a gone worker (dead, or its pid
+/// recycled) counts as stopped and is never signalled; a worker whose identity
+/// cannot be checked is never signalled and counts as not stopped.
 pub(super) fn stop_tracked_process(pid: u32, expected_start_id: Option<&str>) -> bool {
-    if tracked_process_gone(pid, expected_start_id) {
-        return true;
+    for (signal, grace) in [
+        (Signal::Term, std::time::Duration::from_millis(500)),
+        (Signal::Kill, std::time::Duration::from_secs(1)),
+    ] {
+        match RecordedProcess::probe(pid, expected_start_id) {
+            RecordedProcess::Gone => return true,
+            RecordedProcess::Unknown => return false,
+            RecordedProcess::Live => {}
+        }
+        let _ = kill_pid(pid as i32, signal);
+        let deadline = std::time::Instant::now() + grace;
+        while is_alive(pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
     }
-    let _ = kill_pid(pid as i32, Signal::Term);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
-    while is_alive(pid) && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
-    if tracked_process_gone(pid, expected_start_id) {
-        return true;
-    }
-    let _ = kill_pid(pid as i32, Signal::Kill);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-    while is_alive(pid) && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
-    tracked_process_gone(pid, expected_start_id)
+    RecordedProcess::probe(pid, expected_start_id) == RecordedProcess::Gone
 }
 
 /// The `--force` residual sweep: kill whatever product listeners remain in
