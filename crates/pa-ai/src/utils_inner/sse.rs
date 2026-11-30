@@ -72,12 +72,13 @@ impl SseDecoder {
 
     /// Feed a chunk of decoded text; returns complete events in order.
     pub fn push_text(&mut self, text: &str) -> Vec<ServerSentEvent> {
-        // Scan from the start of the retained tail, not from the new chunk: the
-        // tail can end in a `\r` that this chunk's first byte completes as CRLF,
-        // and a scan that began at the new chunk would see a bare `\n` and keep
-        // the `\r` inside the line. Completed lines are drained below, so the
-        // retained tail is one partial line.
-        let mut index = 0;
+        // The retained tail is one partial line, already scanned: resume at the
+        // new chunk, one byte early when the tail ends in a held `\r` that this
+        // chunk's first byte may complete as CRLF.
+        let mut index = self.buffer.len();
+        if self.buffer.ends_with('\r') {
+            index -= 1;
+        }
         self.buffer.push_str(text);
         let mut events = Vec::new();
         let mut line_start = 0;
