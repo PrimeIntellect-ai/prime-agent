@@ -132,6 +132,7 @@ async fn engine_runs_tool_loop_and_persists() {
         usage_store: None,
 
         inbox: None,
+        user_choices: None,
         progress_note_emit: None,
         rlm_depth: None,
         factory_child: false,
@@ -246,6 +247,7 @@ async fn spawned_child_prompt_stamps_its_depth() {
         usage_store: None,
 
         inbox: None,
+        user_choices: None,
         progress_note_emit: None,
         rlm_depth: Some(2),
         factory_child: false,
@@ -323,6 +325,7 @@ async fn oauth_creds_unlock_generic_mcp_gating_in_new_sessions() {
             usage_store: None,
 
             inbox: None,
+            user_choices: None,
             progress_note_emit: None,
             rlm_depth: None,
             factory_child: false,
@@ -527,6 +530,7 @@ async fn create_session_appends_missing_resume_settings_rows() {
         usage_store: None,
 
         inbox: None,
+        user_choices: None,
         progress_note_emit: None,
         rlm_depth: None,
         factory_child: false,
@@ -920,6 +924,7 @@ async fn late_receipts_recorded_before_the_row_lands_apply_on_landing() {
         usage_store: None,
 
         inbox: None,
+        user_choices: None,
         progress_note_emit: None,
         rlm_depth: None,
         factory_child: false,

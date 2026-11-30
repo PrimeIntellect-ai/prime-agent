@@ -53,6 +53,9 @@ pub struct SessionEngineConfig {
     /// Announces every accepted `rlm.progress.note`; `None` keeps the store
     /// the only surface.
     pub progress_note_emit: Option<super::rlm_host::RlmProgressNoteEmit>,
+    /// The daemon worker's pending user choices behind
+    /// `rlm.ask_user_choice`; daemonless embeddings pass `None`.
+    pub user_choices: Option<Arc<super::user_choice::UserChoiceBroker>>,
     /// The session's depth in the RLM recursion tree (0 for top-level
     /// sessions); gates the `refine.*` host requests.
     pub rlm_depth: Option<u32>,
@@ -319,6 +322,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
             usage_store: config.usage_store.clone(),
             progress_note_emit: config.progress_note_emit.clone(),
             inbox: config.inbox.clone(),
+            user_choices: config.user_choices.clone(),
         },
         config.queued_goal_context_purge.clone(),
         config.cron_store.clone(),

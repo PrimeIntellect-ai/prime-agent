@@ -1205,6 +1205,7 @@ mod tests {
                 usage_store: None,
                 progress_note_emit: None,
                 inbox: None,
+                user_choices: None,
             },
             None,
             None,
@@ -1381,6 +1382,7 @@ mod tests {
                     sink.lock().unwrap().push((message.to_string(), timestamp));
                 })),
                 inbox: None,
+                user_choices: None,
             },
             None,
             None,

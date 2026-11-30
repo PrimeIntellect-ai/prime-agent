@@ -986,6 +986,7 @@ pub(crate) async fn build_headless_engine_with(
             usage_store: None,
 
             inbox: None,
+            user_choices: None,
             progress_note_emit: None,
             rlm_depth,
             factory_child,

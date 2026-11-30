@@ -27,7 +27,7 @@ fn supervisor_end_to_end_scripted_session_lifecycle() {
         hello["schemaId"]
             .as_str()
             .map(std::string::ToString::to_string),
-        Some("protocol-7-schema-31-8a8a7105aeeb".to_string())
+        Some("protocol-7-schema-32-4c1a7f9e2d6b".to_string())
     );
     assert!(hello["supervisorOwnerToken"].is_string());
     assert!(hello["supervisorProcessStartId"]
@@ -66,6 +66,7 @@ fn supervisor_end_to_end_scripted_session_lifecycle() {
             "background_cell_abort",
             "agent_roster",
             "direct_peer_transport",
+            "user_choice",
         ])
     );
 

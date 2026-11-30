@@ -136,6 +136,11 @@ pub struct DaemonSessionSnapshot {
     pub parent: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub children: Option<Value>,
+    /// The `user_choice_requested` payloads still pending, oldest first:
+    /// late or offline clients learn of open questions here, not from
+    /// event replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_user_choices: Option<Vec<Value>>,
     #[serde(flatten)]
     pub rest: JsonMap,
 }

@@ -198,6 +198,7 @@ async fn an_end_turn_cell_ends_the_turn_without_another_assistant_response() {
         usage_store: None,
 
         inbox: None,
+        user_choices: None,
         progress_note_emit: None,
         rlm_depth: None,
         factory_child: false,

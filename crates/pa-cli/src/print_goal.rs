@@ -831,6 +831,7 @@ mod tests {
                     usage_store: None,
 
                     inbox: None,
+                    user_choices: None,
                     progress_note_emit: None,
                     factory_child: false,
                     refine_child: false,
@@ -1438,6 +1439,7 @@ mod tests {
                     usage_store: None,
 
                     inbox: None,
+                    user_choices: None,
                     progress_note_emit: None,
                     factory_child: false,
                     refine_child: false,

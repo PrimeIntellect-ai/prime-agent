@@ -668,6 +668,20 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
+    /// Answer (`index`) or cancel (`cancel: true`) one pending
+    /// `rlm.ask_user_choice` question; the first answer wins.
+    AnswerUserChoice {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        choice_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cancel: Option<bool>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
     WaitForIdle {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,

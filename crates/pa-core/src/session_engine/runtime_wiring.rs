@@ -41,6 +41,9 @@ pub struct RlmWiring {
     /// The daemon-owned agent inbox whose `rlm.inbox.*` host requests
     /// register here; `None` (daemonless) keeps the requests unregistered.
     pub inbox: Option<Arc<super::inbox::SessionInbox>>,
+    /// The daemon worker's pending user choices behind
+    /// `rlm.ask_user_choice`; daemonless embeddings pass `None`.
+    pub user_choices: Option<Arc<super::user_choice::UserChoiceBroker>>,
 }
 
 /// The embedding's cron wiring for the kernel's `rlm_heartbeat.*` host
@@ -96,9 +99,16 @@ pub struct SessionKernelWiring {
 }
 
 /// Build the session runtime and register the `goal.*`, `rlm.*`, the
-/// `rlm.inbox.*` requests when an inbox store is supplied, and — only
+/// `rlm.inbox.*` requests when an inbox store is supplied, the
+/// `rlm.ask_user_choice*` requests when a choice broker is supplied, and — only
 /// when `cron_store` wiring exists — the `rlm_heartbeat.*` host
 /// handlers; `goal_complete_purge` is the embedding's queued-goal-context purge.
+///
+/// # Panics
+///
+/// Panics when the session manager is already shared (the wiring takes it by
+/// value, so a lock left behind by the caller is a wiring bug), and when the
+/// user-choice broker's pending or emit lock is poisoned.
 #[must_use]
 pub fn wire_session_runtime(
     session: SessionManager,
@@ -183,6 +193,13 @@ pub fn wire_session_runtime(
     super::factory_host::register_factory_check_host_handler(&mut handlers);
     if let Some(inbox) = &rlm.inbox {
         super::inbox::register_inbox_host_handlers(inbox, &mut handlers);
+    }
+    if let Some(broker) = &rlm.user_choices {
+        super::user_choice::register_user_choice_host_handlers(broker, &session, &mut handlers);
+        let mut manager = session.try_lock().expect("the session is not shared yet");
+        if let Err(error) = super::user_choice::reconcile_unsettled_choices(&mut manager, broker) {
+            eprintln!("pa-core: user choice restart reconciliation failed: {error:#}");
+        }
     }
     SessionKernelWiring {
         session,

@@ -128,6 +128,7 @@ async fn faux_engine_with_telemetry(
         usage_store: None,
 
         inbox: None,
+        user_choices: None,
         progress_note_emit: None,
         rlm_depth: None,
         factory_child: false,

@@ -188,6 +188,7 @@ async fn run_cells(kernel_python: &std::path::Path, calls: Vec<(&str, Value)>) -
         usage_store: None,
 
         inbox: None,
+        user_choices: None,
         progress_note_emit: None,
         rlm_depth: None,
         daemonless: false,
