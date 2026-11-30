@@ -463,7 +463,12 @@ impl AgentView {
             // The entry's visible span feeds the click surface's window
             // map — bounded by the rows on screen.
             if from < rows.len() {
-                self.click.record_window_section(index, from, rows.len());
+                self.click.record_window_section(
+                    index,
+                    start.saturating_sub(offset),
+                    from,
+                    rows.len(),
+                );
             }
         }
         Self::slice_rows(
