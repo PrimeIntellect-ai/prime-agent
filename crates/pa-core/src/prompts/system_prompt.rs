@@ -675,6 +675,17 @@ mod tests {
     }
 
     #[test]
+    fn blocked_images_replace_the_vision_line_on_an_image_capable_model() {
+        let mut fixture = Fixture::new();
+        fixture.settings.set_block_images(true).unwrap();
+        let mut options = fixture.options();
+        options.model_input = &[ModelInput::Text, ModelInput::Image];
+        let prompt = build_system_prompt(&options);
+        assert!(prompt.contains("Image input: images are disabled by settings"));
+        assert!(!prompt.contains("this model can see images"));
+    }
+
+    #[test]
     fn model_prompt_extras_form_the_last_static_segment() {
         let fixture = Fixture::new();
         let mut options = fixture.options();
