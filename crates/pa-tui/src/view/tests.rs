@@ -1780,7 +1780,7 @@ fn a_bare_end_turn_cell_is_invisible_to_the_transcript() {
     ];
     for detail in [Detail::Overview, Detail::Details, Detail::All] {
         for base in &sequences {
-            for at in 1..=base.len() {
+            for at in 0..=base.len() {
                 let mut with_cell = base.clone();
                 with_cell.insert(at, python_cell("await rlm.end_turn()"));
                 let mut expected = view_with(base.clone());

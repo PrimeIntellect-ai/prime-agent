@@ -223,8 +223,6 @@ impl AgentView {
             | ChatEntry::InjectedPrompt(_)
             | ChatEntry::RefinementOutcome(_)
             | ChatEntry::CustomPanel(_) => true,
-            // A collapsed run's counter line counts the notices AFTER its head.
-            ChatEntry::InboxNotice(_) => false,
             ChatEntry::Assistant(message) => !message.streaming,
             ChatEntry::Tool(card) => {
                 !matches!(
@@ -262,9 +260,6 @@ impl AgentView {
             | ChatEntry::CompactionSummary { .. } => !first,
             ChatEntry::AgentMessage(_) | ChatEntry::ShellCompletion(_) | ChatEntry::Tool(_) => {
                 self.conversation_leading(index, self.entry_detail(index).tool_output_expanded())
-            }
-            ChatEntry::InboxNotice(_) => {
-                self.conversation_leading(index, self.inbox_run_expanded(index))
             }
             // The bash card's own mount rule (TS `Spacer(1)` unless the
             // chat's last child is an agent message).
@@ -318,7 +313,8 @@ impl AgentView {
                 self.entry_heights[index][detail] = Some((spacing, count));
             }
             offsets.push(offsets.last().copied().unwrap_or(0) + count);
-            first = false;
+            // A zero-row card (a bare `rlm.end_turn()` cell) does not start the transcript.
+            first = first && Self::renders_nothing(entry);
         }
         let tail = self.render_transcript_tail(width);
         let total = offsets.last().copied().unwrap_or(splash.len()) + tail.len();

@@ -120,7 +120,12 @@ pub(crate) fn renders_nothing(card: &ToolCallCard) -> bool {
 }
 
 fn is_hidden_end_turn(card: &ToolCallCard, code: &str, details: &IpythonDetails) -> bool {
-    is_end_turn_cell(code) && !matches!(CardStatus::of(card, details), CardStatus::Error)
+    // A failed or aborted end_turn keeps its card: the error is the news.
+    is_end_turn_cell(code)
+        && !matches!(
+            CardStatus::of(card, details),
+            CardStatus::Error | CardStatus::Aborted
+        )
 }
 
 /// Render the ipython cell card: the fixed summary line, the edit

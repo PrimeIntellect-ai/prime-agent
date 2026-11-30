@@ -299,7 +299,7 @@ fn a_bare_end_turn_cell_renders_no_card() {
         let card = cell_card(code, done.clone(), false, false);
         assert_eq!(render_card(&card, Detail::Overview).len(), 1, "{code:?}");
     }
-    // A failed end_turn keeps its card: the error is the news.
+    // A failed or aborted end_turn keeps its card: the error is the news.
     let failed = cell_card(
         "await rlm.end_turn()",
         json!({
@@ -310,6 +310,13 @@ fn a_bare_end_turn_cell_renders_no_card() {
         false,
     );
     assert_eq!(render_card(&failed, Detail::Overview).len(), 1);
+    let aborted = cell_card(
+        "await rlm.end_turn()",
+        json!({ "status": "aborted", "durationMs": 4 }),
+        false,
+        false,
+    );
+    assert_eq!(render_card(&aborted, Detail::Overview).len(), 1);
 }
 
 #[test]

@@ -14,8 +14,12 @@ impl AgentView {
             return 0..0;
         }
         let preceded_by_tool = self.preceded_by_tool_activity(index);
-        let lead =
-            usize::from(self.entry_spacing(index, &self.chat[index], index == 0, preceded_by_tool));
+        let lead = usize::from(self.entry_spacing(
+            index,
+            &self.chat[index],
+            self.paints_first(index),
+            preceded_by_tool,
+        ));
         let rows = crate::tool_card::ipython::edit_diff_rows(
             card,
             self.pulse_frame,
@@ -34,7 +38,7 @@ impl AgentView {
         super::layout::ENTRY_VISITS.with(|count| count.set(count.get() + 1));
         let entry = &self.chat[index];
         let preceded_by_tool = self.preceded_by_tool_activity(index);
-        let spacing = self.entry_spacing(index, entry, index == 0, preceded_by_tool);
+        let spacing = self.entry_spacing(index, entry, self.paints_first(index), preceded_by_tool);
         let detail = self.entry_detail(index);
         match entry {
             ChatEntry::Status { text, .. } => {
@@ -80,7 +84,6 @@ impl AgentView {
                     spacing,
                 )
             }
-            ChatEntry::InboxNotice(row) => self.count_inbox_notice_entry(index, row, width),
             ChatEntry::ShellCompletion(row) => {
                 crate::custom_message::geometry::shell_completion_row_count(
                     row, detail, width, spacing,
@@ -377,18 +380,6 @@ mod tests {
                     message,
                 }))
             }),
-            1 => (
-                prop::sample::select(vec!["arrival", "reminder"]),
-                prop::option::of(any::<u64>()),
-                markdown_text()
-            )
-                .prop_map(|(class, count, text)| {
-                    ChatEntry::InboxNotice(Box::new(InboxNoticeRow {
-                        class: class.to_string(),
-                        count,
-                        text,
-                    }))
-                }),
             1 => markdown_text().prop_map(|content| {
                 ChatEntry::SkillInvocation(Box::new(SkillInvocationRow {
                     name: "skill 数据".to_string(),

@@ -185,9 +185,9 @@ impl AgentView {
         let Some(mut window) = self.sparse_window.take() else {
             return;
         };
-        // The old first entry's rows: a collapsed inbox run it joined paints
-        // them on the run's new head.
-        let seam = (self.chat.len() > count).then(|| self.painting_entry(count));
+        // The old first entry's rows: the seam entry's count keeps the
+        // window's cursor on its absolute row.
+        let seam = (self.chat.len() > count).then_some(count);
         let seam_after = seam.map_or(0, |index| self.count_entry_rows(index, self.layout_width));
         window.cursor = match (window.cursor.take(), seam) {
             (Some((0, _)), Some(seam)) => Some((seam + 1, seam_after.saturating_sub(seam_before))),
@@ -626,7 +626,7 @@ impl AgentView {
         let entry = &self.chat[index];
         // TS `precededByToolActivity` = the compact set.
         let preceded_by_tool = self.preceded_by_tool_activity(index);
-        let spacing = self.entry_spacing(index, entry, index == 0, preceded_by_tool);
+        let spacing = self.entry_spacing(index, entry, self.paints_first(index), preceded_by_tool);
         if Self::entry_cacheable(entry) {
             if let Some(layout) = &self.entry_layout[index][detail] {
                 if layout.spacing == spacing {
@@ -638,7 +638,7 @@ impl AgentView {
             index,
             entry,
             width,
-            index == 0,
+            self.paints_first(index),
             preceded_by_tool,
         ));
         if Self::entry_cacheable(entry) {

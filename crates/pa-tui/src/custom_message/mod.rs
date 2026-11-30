@@ -38,7 +38,6 @@
 //! `rlm.inbox.read` output.
 
 pub(crate) mod geometry;
-pub(crate) mod inbox_counter;
 pub(crate) mod injected_prompt;
 pub(crate) mod refinement;
 pub(crate) mod render;
@@ -110,21 +109,6 @@ pub struct AgentMessageRow {
     /// `details.message` (the body shown expanded; never a collapsed
     /// preview).
     pub message: String,
-}
-
-/// One inbox-notice row: the daemon's inbox system announcing waiting
-/// machine messages. Collapsed, a run of consecutive notices paints one dim
-/// counter line; expanded, each notice paints the summary line (the inbox
-/// system and how many messages are new or unread) over the notice text.
-#[derive(Debug, Clone, PartialEq)]
-pub struct InboxNoticeRow {
-    /// `details.class`: `arrival` or `reminder`.
-    pub class: String,
-    /// `details.count`: the number the notice announces; absent on rows
-    /// journaled before the field existed.
-    pub count: Option<u64>,
-    /// The notice text (the row's content; the model-visible prompt).
-    pub text: String,
 }
 
 /// One background completion row, standalone form (the TS live path attaches
@@ -1019,11 +1003,6 @@ mod tests {
             custom_type: "notice".to_string(),
             content: body.clone(),
         };
-        let inbox = InboxNoticeRow {
-            class: "arrival".to_string(),
-            count: Some(1),
-            text: body.clone(),
-        };
         let compacted = format!(" {body}");
         // (collapsed rows + their expected text, expanded rows, expanded
         // header text)
@@ -1068,11 +1047,6 @@ mod tests {
                 None,
                 render::render_custom_panel(&panel, &theme, 60),
                 vec!["", " [notice]"],
-            ),
-            (
-                None,
-                render::render_inbox_notice(&inbox, &theme, 60, true),
-                vec!["", " \u{2709} Agent inbox \u{b7} 1 new message"],
             ),
             (
                 Some((
