@@ -20,6 +20,27 @@ pub(crate) fn blocked(settings: &crate::settings::SettingsManager) -> bool {
         .unwrap_or(false)
 }
 
+/// Gate a stream fn the session hands to a run that does not use the
+/// session's `convert_to_llm` (the side question clones the parent
+/// transcript onto an agent with the default conversion): the request's
+/// messages pass through [`without_images`] while the block is set.
+pub(crate) fn gate_stream_fn(
+    settings: crate::settings::SettingsManager,
+    stream_fn: pa_agent::stream::StreamFn,
+) -> pa_agent::stream::StreamFn {
+    let settings = std::sync::Arc::new(settings);
+    std::sync::Arc::new(move |model, mut context, options| {
+        let settings = std::sync::Arc::clone(&settings);
+        let stream_fn = std::sync::Arc::clone(&stream_fn);
+        Box::pin(async move {
+            if tokio::task::spawn_blocking(move || blocked(&settings.reopen())).await? {
+                context.messages = without_images(std::mem::take(&mut context.messages));
+            }
+            stream_fn(model, context, options).await
+        })
+    })
+}
+
 fn placeholder() -> TextContent {
     TextContent {
         text: IMAGE_PLACEHOLDER.to_string(),
@@ -145,5 +166,49 @@ mod tests {
             }),
         ];
         assert_eq!(without_images(vec![user, tool_result]), expected);
+    }
+
+    #[tokio::test]
+    async fn a_gated_stream_fn_sends_no_image_while_images_are_blocked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut settings =
+            crate::settings::SettingsManager::create(tmp.path(), tmp.path().join("agent"));
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorder: pa_agent::stream::StreamFn = {
+            let seen = std::sync::Arc::clone(&seen);
+            std::sync::Arc::new(
+                move |_model, context: pa_agent::stream::LlmContext, _options| {
+                    seen.lock().unwrap().push(context.messages);
+                    Box::pin(async { Err(anyhow::anyhow!("recorded")) })
+                },
+            )
+        };
+        let gated = gate_stream_fn(settings.reopen(), recorder);
+        let with_image = Message::User(UserMessage {
+            content: UserContent::Parts(vec![UserPart::Image(image())]),
+            timestamp: 0,
+        });
+        let send = |gated: &pa_agent::stream::StreamFn| {
+            gated(
+                pa_agent::types::Model::unknown(),
+                pa_agent::stream::LlmContext {
+                    system_prompt: None,
+                    messages: vec![with_image.clone()],
+                    tools: Vec::new(),
+                },
+                pa_agent::stream::StreamRequestOptions::default(),
+            )
+        };
+        assert!(send(&gated).await.is_err());
+        settings.set_block_images(true).unwrap();
+        assert!(send(&gated).await.is_err());
+        let placeholder_row = Message::User(UserMessage {
+            content: UserContent::Parts(vec![UserPart::Text(placeholder())]),
+            timestamp: 0,
+        });
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![vec![with_image.clone()], vec![placeholder_row]]
+        );
     }
 }
