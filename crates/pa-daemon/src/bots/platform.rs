@@ -9,15 +9,14 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use futures::FutureExt;
 use pa_sandbox::{
-    CommandSessionClient, CommandSessionErrorCode, CommandSessionEvent, CommandSessionOptions,
-    CommandSpec, GatewayOptions, HeaderRule, InputChannel, OutputChannel,
-    PlatformGatewayAuthSource, PrimeSandboxClient, SandboxError, SandboxErrorCode, SandboxStatus,
-    SendInputOptions, SendSignalOptions, StartOptions, StartRequest, StreamOptions, UploadRequest,
+    CommandSessionErrorCode, CommandSessionEvent, CommandSpec, GatewayOptions, HeaderRule,
+    OutputChannel, PlatformGatewayAuthSource, PrimeSandboxClient, SandboxError, SandboxErrorCode,
+    SandboxStatus, SendInputOptions, SendSignalOptions, StartOptions, StartRequest, UploadRequest,
     VmCreateRequest, VmSignal, MAX_PROCESS_INPUT_BYTES, NO_TIMEOUT_MINUTES,
 };
 
 use super::credentials;
-use super::exec_stream::{spawn_exec_halves, ExecStreamHalves, SandboxAuthSource};
+use super::exec_stream::{spawn_exec_halves, ExecStreamHalves, SandboxSessions};
 use super::BotStatus;
 use tokio::io::AsyncReadExt;
 
@@ -276,6 +275,9 @@ pub const MAX_DOWNLOAD_BYTES: usize = 32 * 1024 * 1024;
 /// [`BotPlatform`] over the Prime Sandboxes REST client and the VM command session.
 pub struct PrimePlatform {
     client: Arc<PrimeSandboxClient>,
+    /// One command-session client per sandbox, so every exec, link, and
+    /// signal for it reuses its cached gateway credentials.
+    sessions: std::sync::Mutex<std::collections::HashMap<String, Arc<SandboxSessions>>>,
     /// Where the provider keys to inject are stored.
     agent_dir: PathBuf,
     /// The Prime account's fingerprint, which names its GitHub secrets.
@@ -287,9 +289,26 @@ impl PrimePlatform {
     pub fn new(client: PrimeSandboxClient, agent_dir: &Path, owner: String) -> Self {
         Self {
             client: Arc::new(client),
+            sessions: std::sync::Mutex::default(),
             agent_dir: agent_dir.to_path_buf(),
             owner,
         }
+    }
+
+    /// The sandbox's command-session client, made at its first use.
+    fn sessions(&self, sandbox_id: &str) -> PlatformResult<Arc<SandboxSessions>> {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = sessions.get(sandbox_id) {
+            return Ok(Arc::clone(existing));
+        }
+        let auth = PlatformGatewayAuthSource::new(Arc::clone(&self.client), sandbox_id)
+            .map_err(|error| map_error(&error))?;
+        let created = Arc::new(SandboxSessions::new(auth));
+        sessions.insert(sandbox_id.to_string(), Arc::clone(&created));
+        Ok(created)
     }
 
     async fn run(
@@ -299,10 +318,7 @@ impl PrimePlatform {
         env: &BTreeMap<String, String>,
         stdin: Option<&[u8]>,
     ) -> PlatformResult<ExecOutput> {
-        let auth = PlatformGatewayAuthSource::new(Arc::clone(&self.client), sandbox_id)
-            .map_err(|error| map_error(&error))?;
-        let sessions = CommandSessionClient::new(auth, CommandSessionOptions::default())
-            .map_err(|error| PlatformError::Other(error.to_string()))?;
+        let sessions = self.sessions(sandbox_id)?;
         let session_uuid = uuid::Uuid::new_v4().to_string();
         let request = StartRequest {
             command: CommandSpec {
@@ -311,18 +327,23 @@ impl PrimePlatform {
                 envs: env.clone(),
                 cwd: Some("/".into()),
             },
-            pty: None,
             stdin: stdin.is_some(),
             session_uuid: session_uuid.clone(),
         };
-        // The stream does not reattach on its own: a silent reattach loses
-        // output, so the loop below reattaches and marks the run attached.
+        // The stream does not reattach on its own: a reattach loses output,
+        // so the loop below re-issues the Start (create-or-attach) and
+        // marks the run attached.
         let options = StartOptions {
-            stream: StreamOptions {
-                max_reconnects: Some(0),
-                ..StreamOptions::default()
-            },
             connect_timeout_ms: Some(EXEC_DEADLINE_MS),
+        };
+        let attach = || async {
+            tokio::time::timeout(STREAM_START_WAIT, sessions.start(&request, options.clone()))
+                .await
+                .unwrap_or_else(|_| {
+                    Err(pa_sandbox::CommandSessionError::timeout(
+                        "the guest process sent no start event in time",
+                    ))
+                })
         };
         // A definitive answer fails now. Any other start fault may have
         // reached sandboxd, so attach to the session if it exists: a second
@@ -330,7 +351,7 @@ impl PrimePlatform {
         // earlier output is lost, so it runs again after it ends; the guest
         // scripts are safe to rerun in sequence. When the gateway cannot
         // confirm the session, the guest is not up yet.
-        let (mut stream, mut attached) = match sessions.start(&request, options).await {
+        let (mut stream, mut attached) = match attach().await {
             Ok(stream) => (stream, false),
             Err(error)
                 if matches!(
@@ -345,8 +366,7 @@ impl PrimePlatform {
                 return Err(PlatformError::Other(error.to_string()));
             }
             Err(error) => {
-                let stream = sessions
-                    .connect(&session_uuid, StreamOptions::default())
+                let stream = attach()
                     .await
                     .map_err(|_| PlatformError::Transient(error.to_string()))?;
                 (stream, true)
@@ -354,12 +374,7 @@ impl PrimePlatform {
         };
         for chunk in stdin.unwrap_or_default().chunks(MAX_PROCESS_INPUT_BYTES) {
             sessions
-                .send_input(
-                    &session_uuid,
-                    InputChannel::Stdin,
-                    chunk,
-                    SendInputOptions::default(),
-                )
+                .send_input(&session_uuid, chunk, SendInputOptions::default())
                 .await
                 .map_err(|error| {
                     // An attached command may have ended before it got input.
@@ -375,8 +390,7 @@ impl PrimePlatform {
             let event = match event {
                 Ok(event) => event,
                 Err(error) if error.is_recoverable_stream_fault() => {
-                    stream = sessions
-                        .connect(&session_uuid, StreamOptions::default())
+                    stream = attach()
                         .await
                         .map_err(|_| PlatformError::Transient(error.to_string()))?;
                     attached = true;
@@ -742,28 +756,22 @@ impl BotPlatform for PrimePlatform {
         command: &'a CommandSpec,
     ) -> BoxFuture<'a, PlatformResult<ExecStreamHalves>> {
         async move {
-            let source = SandboxAuthSource::new(Arc::clone(&self.client), sandbox_id.to_string());
+            let sessions = self.sessions(sandbox_id)?;
             let session_uuid = uuid::Uuid::new_v4().to_string();
             let request = StartRequest {
                 command: command.clone(),
-                pty: None,
                 stdin: true,
                 session_uuid: session_uuid.clone(),
             };
             let started = tokio::time::timeout(
                 STREAM_START_WAIT,
-                // The relay lives as long as the link: no deadline header
-                // (sandboxd reads `Connect-Timeout-Ms: 0` as an expired
-                // deadline). A silent reattach loses stdout, so a stream
-                // fault ends the link.
+                // The relay lives as long as the link: no deadline. A
+                // stream fault ends the link.
                 spawn_exec_halves(
-                    &source,
+                    Arc::clone(&sessions),
+                    sandbox_id,
                     &request,
                     StartOptions {
-                        stream: StreamOptions {
-                            max_reconnects: Some(0),
-                            ..StreamOptions::default()
-                        },
                         connect_timeout_ms: None,
                     },
                 ),
@@ -776,15 +784,13 @@ impl BotPlatform for PrimePlatform {
             };
             // The process may have started without its start event reaching
             // us; do not leave it running.
-            if let Ok(client) = source.command_client() {
-                let _ = client
-                    .send_signal(
-                        &session_uuid,
-                        VmSignal::Terminate,
-                        SendSignalOptions::default(),
-                    )
-                    .await;
-            }
+            let _ = sessions
+                .send_signal(
+                    &session_uuid,
+                    VmSignal::Terminate,
+                    SendSignalOptions::default(),
+                )
+                .await;
             Err(PlatformError::Transient(error))
         }
         .boxed()

@@ -7,77 +7,55 @@ use thiserror::Error;
 
 /// The client failure codes plus the Connect codes this surface can
 /// surface; wire names identical to the TS `VmProcessErrorCode` set.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+/// `Display` writes the wire name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandSessionErrorCode {
     /// Bad caller input; nothing was sent.
-    #[error("invalid_request")]
     InvalidRequest,
     /// Transport-level fault before/at HTTP.
-    #[error("network")]
     Network,
     /// Client-side deadline elapsed.
-    #[error("timeout")]
     Timeout,
     /// Peer response violated the wire contract.
-    #[error("invalid_response")]
     InvalidResponse,
     /// Peer data exceeded a bound.
-    #[error("too_large")]
     TooLarge,
     /// The stream was released locally before the process ended.
-    #[error("released")]
     Released,
     /// The stream operation was canceled.
-    #[error("canceled")]
     Canceled,
     /// An unknown Connect-level failure.
-    #[error("unknown")]
     Unknown,
     /// Connect `invalid_argument`.
-    #[error("invalid_argument")]
     InvalidArgument,
     /// Connect `deadline_exceeded`.
-    #[error("deadline_exceeded")]
     DeadlineExceeded,
     /// Connect `not_found`.
-    #[error("not_found")]
     NotFound,
     /// Connect `already_exists`.
-    #[error("already_exists")]
     AlreadyExists,
     /// Connect `permission_denied`.
-    #[error("permission_denied")]
     PermissionDenied,
     /// Connect `resource_exhausted`.
-    #[error("resource_exhausted")]
     ResourceExhausted,
     /// Connect `failed_precondition`.
-    #[error("failed_precondition")]
     FailedPrecondition,
     /// Connect `aborted`.
-    #[error("aborted")]
     Aborted,
     /// Connect `out_of_range`.
-    #[error("out_of_range")]
     OutOfRange,
     /// Connect `unimplemented`.
-    #[error("unimplemented")]
     Unimplemented,
     /// Connect `internal`.
-    #[error("internal")]
     Internal,
     /// Connect `unavailable`.
-    #[error("unavailable")]
     Unavailable,
     /// Connect `data_loss`.
-    #[error("data_loss")]
     DataLoss,
     /// Connect `unauthenticated`.
-    #[error("unauthenticated")]
     Unauthenticated,
     /// Gateway 502 with `{ "error": "sandbox_not_found" }`: the sandbox
     /// is gone.
-    #[error("sandbox_not_found")]
     SandboxNotFound,
 }
 
@@ -150,6 +128,12 @@ impl CommandSessionErrorCode {
             500 => Self::Internal,
             _ => Self::Unknown,
         }
+    }
+}
+
+impl std::fmt::Display for CommandSessionErrorCode {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
     }
 }
 
@@ -273,12 +257,12 @@ impl CommandSessionError {
         self
     }
 
-    /// Recoverable-for-reattach faults: link-level trouble and retryable
-    /// server codes, not definitive protocol answers (TS
+    /// Recoverable stream faults: link-level trouble and retryable server
+    /// codes, not definitive protocol answers (TS
     /// `isRecoverableStreamFault`). The stricter allow-list means
     /// permanent answers (`invalid_argument`,
     /// `unauthenticated`-after-refresh, `permission_denied`,
-    /// `sandbox_not_found`) do not burn the reconnect budget retrying a
+    /// `sandbox_not_found`) do not burn a re-issue budget retrying a
     /// request that cannot succeed.
     #[must_use]
     pub fn is_recoverable_stream_fault(&self) -> bool {

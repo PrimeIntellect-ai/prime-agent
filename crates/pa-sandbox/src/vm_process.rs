@@ -17,18 +17,17 @@
 //!   {gateway}/{ns}/{job}/command_session.CommandSession/{Method}`,
 //!   request body `application/proto`, response body the empty response
 //!   message;
-//! - server-streaming RPCs (Start/Connect): request body one enveloped
-//!   frame (`application/connect+proto`), response frames of
-//!   StartResponse/ConnectResponse events, terminated by an end-of-stream
-//!   JSON frame;
+//! - the server-streaming Start RPC: request body one enveloped frame
+//!   (`application/connect+proto`), response frames of `StartResponse`
+//!   events, terminated by an end-of-stream JSON frame;
 //! - errors: Connect JSON bodies (`{"code","message"}`) win;
 //!   gateway-shaped bodies (`{"error","message"}`) and bare statuses fall
 //!   back to an HTTP-status map. 401/unauthenticated re-auths exactly once
 //!   per operation;
 //! - `Connect-Timeout-Ms` on Start also bounds the remote process
-//!   (sandboxd reads it as the process deadline; `0` disables the
-//!   deadline). Reattach attempts do not extend the deadline the first
-//!   Start set;
+//!   (sandboxd reads it as the process deadline, and reads `0` as an
+//!   already expired one: omit the header for no deadline). A re-issued
+//!   Start does not extend the deadline the first Start set;
 //! - `Keepalive-Ping-Interval` (seconds) paces sandboxd's keepalive
 //!   events, which keep long-lived attachment streams from being reaped
 //!   as idle.
@@ -40,13 +39,14 @@
 //! RPCs resend byte-identical requests across retries, and input and
 //! signal UUIDs make duplicates at-most-once on the server.
 //!
-//! The stream half — the live event pump, its reattach budget, and the
-//! release path — lives in [`crate::vm_stream`]; the pure wire helpers
-//! live in [`crate::vm_wire`]. A reviewed deviation from the TS module:
-//! [`CommandSessionClient::start`]/[`CommandSessionClient::connect`]
-//! resolve once the start event arrives (the pid is on the stream) and
-//! the consumer never re-receives that event (see `vm_stream` for the
-//! rationale).
+//! The stream half — the live event pump, its pre-start re-issue, and
+//! the release path — lives in [`crate::vm_stream`]; the pure wire
+//! helpers live in [`crate::vm_wire`]. A reviewed deviation from the TS
+//! module: [`CommandSessionClient::start`] resolves once the start event
+//! arrives (the pid is on the stream) and the consumer never re-receives
+//! that event (see `vm_stream` for the rationale). A fault after the
+//! start event ends the stream instead of reattaching: output produced
+//! in between would be lost without a signal, so the caller decides.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -55,8 +55,8 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use crate::command_session::{
-    encode_connect_request, encode_send_input_request, encode_send_signal_request,
-    encode_start_request, InputChannel, StartRequest, VmSignal,
+    encode_send_input_request, encode_send_signal_request, encode_start_request, StartRequest,
+    VmSignal,
 };
 use crate::gateway::{GatewayAuth, GatewayOptions};
 use crate::proto::{ProtoError, ProtoErrorKind};
@@ -90,27 +90,28 @@ pub const DEFAULT_UNARY_ATTEMPTS: u32 = 3;
 /// `DEFAULT_UNARY_RETRY_BASE_DELAY_MS`).
 pub const DEFAULT_UNARY_RETRY_BASE_DELAY: Duration = Duration::from_millis(500);
 
-/// Default reattach budget for a stream (TS `DEFAULT_MAX_RECONNECTS`).
+/// How often a Start whose stream faults before its start event is
+/// re-issued (TS `DEFAULT_MAX_RECONNECTS`).
 pub const DEFAULT_MAX_RECONNECTS: u32 = 5;
 
-/// Default reattach backoff base (TS `DEFAULT_RECONNECT_BASE_DELAY_MS`).
+/// Re-issue backoff base: `base * 2^(n-1)` (TS
+/// `DEFAULT_RECONNECT_BASE_DELAY_MS`).
 pub const DEFAULT_RECONNECT_BASE_DELAY: Duration = Duration::from_millis(500);
 
-/// Default in-memory event backlog bound (TS
-/// `DEFAULT_MAX_PENDING_EVENTS`); the stream stops reading the wire when
-/// the consumer is this many events behind.
+/// In-memory event backlog bound (TS `DEFAULT_MAX_PENDING_EVENTS`); the
+/// stream stops reading the wire when the consumer is this many events
+/// behind.
 pub const DEFAULT_MAX_PENDING_EVENTS: usize = 1024;
 
-/// sandboxd's own default keepalive cadence (TS
-/// `DEFAULT_KEEPALIVE_INTERVAL_SECONDS`).
+/// The `Keepalive-Ping-Interval` sent on streams: sandboxd's own default
+/// cadence (TS `DEFAULT_KEEPALIVE_INTERVAL_SECONDS`).
 pub const DEFAULT_KEEPALIVE_INTERVAL_SECONDS: u32 = 90;
 
 /// Cap on a unary proto response body (TS `MAX_UNARY_BODY_BYTES`).
 pub const MAX_UNARY_BODY_BYTES: usize = 1024 * 1024;
 
 /// The sandbox-bound gateway credentials the client needs, resolved per
-/// operation from an injected source. Callers own caching and proactive
-/// expiry refresh (TS contract).
+/// operation from an injected source.
 pub trait GatewayAuthSource: Send + Sync {
     /// Current (cached) sandbox auth.
     fn get_auth(&self) -> impl Future<Output = Result<GatewayAuth, CommandSessionError>> + Send;
@@ -124,46 +125,15 @@ pub trait GatewayAuthSource: Send + Sync {
     }
 }
 
-/// Client construction options; every field except the frame bound and
-/// the keepalive cadence has a safe default.
-#[derive(Debug, Clone, Default)]
-pub struct CommandSessionOptions {
-    /// Hard cap on a single streaming frame; default 4 MiB.
-    pub max_event_frame_bytes: Option<usize>,
-    /// `Keepalive-Ping-Interval` seconds header on streaming RPCs;
-    /// default 90.
-    pub keepalive_interval_seconds: Option<u32>,
-    /// Permit plain `http://` for loopback gateway URLs.
-    pub allow_insecure_localhost: bool,
-    /// Exponential retry backoff base for unary control RPCs; default
-    /// 500 ms. Tests shrink it.
-    pub unary_retry_base_delay: Option<Duration>,
-}
-
-/// Stream attach tuning, per [`CommandSessionClient::start`] or
-/// [`CommandSessionClient::connect`] call.
-#[derive(Debug, Clone, Default)]
-pub struct StreamOptions {
-    /// Reattach budget for recoverable stream faults; default 5.
-    pub max_reconnects: Option<u32>,
-    /// Exponential backoff base: `base * 2^(n-1)`; default 500 ms. Tests
-    /// shrink it.
-    pub reconnect_base_delay: Option<Duration>,
-    /// In-memory event backlog bound; default 1024.
-    pub max_pending_events: Option<usize>,
-}
-
 /// Start options ([`CommandSessionClient::start`]).
 #[derive(Debug, Clone, Default)]
 pub struct StartOptions {
-    /// Stream attach tuning.
-    pub stream: StreamOptions,
     /// `Connect-Timeout-Ms` on Start: sandboxd kills the process at this
-    /// deadline (the attachment aborts at it too). `Some(0)` sends an
-    /// explicit no-deadline; `None` inherits the server default.
-    /// Reconnecting does not extend the deadline the first Start set.
-    /// Unary control RPCs never set the process deadline; sandboxd reads
-    /// the header as one only in Start.
+    /// deadline (the attachment aborts at it too). `None` sends no header:
+    /// the only no-deadline form, since sandboxd reads `0` as a deadline
+    /// that already passed. A re-issued Start does not extend the
+    /// deadline the first Start set. Unary control RPCs never set the
+    /// process deadline; sandboxd reads the header as one only in Start.
     pub connect_timeout_ms: Option<u64>,
 }
 
@@ -212,27 +182,14 @@ where
 pub(crate) struct ClientInner<T, A> {
     pub(crate) transport: T,
     pub(crate) auth: A,
-    pub(crate) max_event_frame_bytes: usize,
-    pub(crate) keepalive_interval_seconds: u32,
-    pub(crate) allow_insecure_localhost: bool,
-    pub(crate) unary_retry_base_delay: Duration,
 }
 
 impl<A: GatewayAuthSource + 'static>
     CommandSessionClient<crate::transport::ReqwestSandboxTransport, A>
 {
     /// The production client with the reqwest transport.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CommandSessionErrorCode::InvalidRequest`] when an
-    /// option fails validation (zero frame bound or keepalive cadence).
-    pub fn new(auth: A, options: CommandSessionOptions) -> Result<Self, CommandSessionError> {
-        Self::with_transport(
-            crate::transport::ReqwestSandboxTransport::new(),
-            auth,
-            options,
-        )
+    pub fn new(auth: A) -> Self {
+        Self::with_transport(crate::transport::ReqwestSandboxTransport::new(), auth)
     }
 }
 
@@ -242,105 +199,44 @@ where
     A: GatewayAuthSource + 'static,
 {
     /// A client over an injected transport.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CommandSessionErrorCode::InvalidRequest`] when an option
-    /// fails validation (zero frame bound or keepalive cadence).
-    /// The options mirror the TS constructor's single options object;
-    /// taking it by value keeps the call one-line for callers.
-    #[allow(clippy::needless_pass_by_value)]
-    pub fn with_transport(
-        transport: T,
-        auth: A,
-        options: CommandSessionOptions,
-    ) -> Result<Self, CommandSessionError> {
-        let max_event_frame_bytes = options
-            .max_event_frame_bytes
-            .unwrap_or(DEFAULT_EVENT_FRAME_MAX_BYTES);
-        if max_event_frame_bytes == 0 {
-            return Err(CommandSessionError::invalid_request(
-                "maxEventFrameBytes must be a positive integer",
-            ));
+    pub fn with_transport(transport: T, auth: A) -> Self {
+        Self {
+            inner: Arc::new(ClientInner { transport, auth }),
         }
-        let keepalive_interval_seconds = options
-            .keepalive_interval_seconds
-            .unwrap_or(DEFAULT_KEEPALIVE_INTERVAL_SECONDS);
-        if keepalive_interval_seconds == 0 {
-            return Err(CommandSessionError::invalid_request(
-                "keepaliveIntervalSeconds must be a positive integer",
-            ));
-        }
-        Ok(Self {
-            inner: Arc::new(ClientInner {
-                transport,
-                auth,
-                max_event_frame_bytes,
-                keepalive_interval_seconds,
-                allow_insecure_localhost: options.allow_insecure_localhost,
-                unary_retry_base_delay: options
-                    .unary_retry_base_delay
-                    .unwrap_or(DEFAULT_UNARY_RETRY_BASE_DELAY),
-            }),
-        })
     }
 
     /// Start (or attach to) a process. Resolves once the start event
     /// confirms the session, making it the resident-launch primitive:
     /// call [`CommandSessionStream::release`] right after to leave the
     /// process running. A Start whose stream faults before its start
-    /// event is re-issued with identical bytes (create-or-attach); after
-    /// it, reattach uses Connect with the session selector.
+    /// event is re-issued with identical bytes (create-or-attach); a
+    /// fault after it ends the stream. The wait for the start event has
+    /// no deadline of its own: callers bound the call.
     ///
     /// # Errors
     ///
     /// Returns [`CommandSessionErrorCode::InvalidRequest`] for an invalid
-    /// request or options; the typed fault when the first start event
-    /// never arrives (reconnect budget exhausted, stream released, or a
-    /// definitive protocol answer).
+    /// request; the typed fault when the first start event never arrives
+    /// (re-issue budget exhausted, stream released, or a definitive
+    /// protocol answer).
     pub async fn start(
         &self,
         request: &StartRequest,
         options: StartOptions,
     ) -> Result<CommandSessionStream, CommandSessionError> {
         let start_bytes = self.encode_request("Start", || encode_start_request(request))?;
-        let connect_bytes =
-            self.encode_request("Connect", || encode_connect_request(&request.session_uuid))?;
-        let stream = self
-            .open_stream(
+        let stream = spawn_stream(
+            Arc::clone(&self.inner),
+            PumpConfig {
                 start_bytes,
-                connect_bytes,
-                false,
-                &options.stream,
-                options.connect_timeout_ms,
-            )
-            .await?;
-        Ok(stream)
+                connect_timeout_ms: options.connect_timeout_ms,
+            },
+        );
+        // TS `await stream.started`; dropping the stream releases it.
+        await_started(stream).await
     }
 
-    /// Attach to a session by its UUID without starting anything. Replays
-    /// the retained start+end events of a session that exited within the
-    /// retention window. Reattach on recoverable faults re-Connects.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CommandSessionErrorCode::InvalidRequest`] for an invalid
-    /// UUID or options; the typed fault when the replayed start event
-    /// never arrives.
-    pub async fn connect(
-        &self,
-        session_uuid: &str,
-        options: StreamOptions,
-    ) -> Result<CommandSessionStream, CommandSessionError> {
-        let connect_bytes =
-            self.encode_request("Connect", || encode_connect_request(session_uuid))?;
-        let stream = self
-            .open_stream(connect_bytes.clone(), connect_bytes, true, &options, None)
-            .await?;
-        Ok(stream)
-    }
-
-    /// Write bytes to the process's stdin (or its PTY). Retries transient
+    /// Write bytes to the process's stdin. Retries transient
     /// faults with the same input UUID, so a duplicate application is
     /// acknowledged by the server without writing again.
     ///
@@ -352,7 +248,6 @@ where
     pub async fn send_input(
         &self,
         session_uuid: &str,
-        channel: InputChannel,
         data: &[u8],
         options: SendInputOptions,
     ) -> Result<(), CommandSessionError> {
@@ -370,7 +265,7 @@ where
             .input_uuid
             .unwrap_or_else(|| Uuid::new_v4().to_string());
         let request_bytes = self.encode_request("SendInput", || {
-            encode_send_input_request(session_uuid, channel, data, &input_uuid)
+            encode_send_input_request(session_uuid, data, &input_uuid)
         })?;
         let timeout = options
             .control
@@ -380,7 +275,7 @@ where
             .await
     }
 
-    /// Deliver SIGTERM (`terminate`) or SIGKILL (`kill`) to the session.
+    /// Deliver `signal` to the session.
     ///
     /// # Errors
     ///
@@ -440,57 +335,6 @@ where
     T: SandboxTransport + 'static,
     A: GatewayAuthSource + 'static,
 {
-    /// Spawn the pump and await its first start event.
-    async fn open_stream(
-        &self,
-        start_bytes: Vec<u8>,
-        connect_bytes: Vec<u8>,
-        initial_route_connect: bool,
-        options: &StreamOptions,
-        connect_timeout_ms: Option<u64>,
-    ) -> Result<CommandSessionStream, CommandSessionError> {
-        let max_reconnects = options.max_reconnects.unwrap_or(DEFAULT_MAX_RECONNECTS);
-        let reconnect_base_delay = options
-            .reconnect_base_delay
-            .unwrap_or(DEFAULT_RECONNECT_BASE_DELAY);
-        let max_pending_events = options
-            .max_pending_events
-            .unwrap_or(DEFAULT_MAX_PENDING_EVENTS);
-        if max_pending_events == 0 {
-            return Err(CommandSessionError::invalid_request(
-                "maxPendingEvents must be a positive integer",
-            ));
-        }
-        let stream = spawn_stream(
-            Arc::clone(&self.inner),
-            PumpConfig {
-                start_bytes,
-                connect_bytes,
-                initial_route_connect,
-                max_reconnects,
-                reconnect_base_delay,
-                connect_timeout_ms,
-            },
-            max_pending_events,
-        );
-        // Resolve the start event before handing the stream out (TS
-        // `await stream.started`). A positive Start deadline also bounds
-        // the wait, so a peer that stalls after its headers cannot hang
-        // the call; dropping the stream releases it.
-        match connect_timeout_ms.filter(|timeout_ms| *timeout_ms != 0) {
-            Some(timeout_ms) => {
-                tokio::time::timeout(Duration::from_millis(timeout_ms), await_started(stream))
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(CommandSessionError::timeout(
-                            "Command session stream sent no start event before its deadline",
-                        ))
-                    })
-            }
-            None => await_started(stream).await,
-        }
-    }
-
     async fn unary_with_retry(
         &self,
         method: &'static str,
@@ -498,8 +342,7 @@ where
         timeout: Duration,
     ) -> Result<(), CommandSessionError> {
         // TS parity: an explicitly supplied control-RPC deadline must be
-        // positive (the streaming Start has its own zero-disables
-        // semantics).
+        // positive.
         if timeout.is_zero() {
             return Err(CommandSessionError::invalid_request(
                 "connectTimeoutMs must be a positive duration",
@@ -524,10 +367,8 @@ where
                     if attempt >= DEFAULT_UNARY_ATTEMPTS || !error.is_transient_control_fault() {
                         return Err(error);
                     }
-                    let backoff = self
-                        .inner
-                        .unary_retry_base_delay
-                        .saturating_mul(1 << (attempt - 1).min(30));
+                    let backoff =
+                        DEFAULT_UNARY_RETRY_BASE_DELAY.saturating_mul(1 << (attempt - 1).min(30));
                     tokio::time::sleep(backoff).await;
                 }
             }
@@ -545,7 +386,7 @@ where
         with_auth_retry_on(&self.inner, method, false, |auth| {
             let inner = &self.inner;
             async move {
-                let url = rpc_url(inner, &auth, method)?;
+                let url = rpc_url(&auth, method);
                 let request = TransportRequest {
                     method: Method::Post,
                     headers: unary_headers(&auth, timeout),
@@ -677,14 +518,15 @@ where
 // The platform-backed auth source
 // ---------------------------------------------------------------------------
 
-/// An uncached [`GatewayAuthSource`] over the platform auth endpoint:
-/// every resolution (including refresh) fetches fresh sandbox-bound
-/// gateway credentials. Callers that want caching wrap this and own the
-/// expiry bookkeeping (TS contract: caching stays with the caller).
+/// A [`GatewayAuthSource`] over the platform auth endpoint that caches
+/// one sandbox's gateway credentials: the first resolution fetches them,
+/// later ones reuse them, and a call the gateway answers
+/// `unauthenticated` (an expired token) refreshes them. Share one source
+/// per sandbox so every call for it reuses the cached credentials.
 pub struct PlatformGatewayAuthSource<T: SandboxTransport> {
     client: Arc<crate::client::PrimeSandboxClient<T>>,
     sandbox_id: String,
-    request_timeout: Option<Duration>,
+    cached: std::sync::Mutex<Option<GatewayAuth>>,
 }
 
 impl<T: SandboxTransport> PlatformGatewayAuthSource<T> {
@@ -703,26 +545,33 @@ impl<T: SandboxTransport> PlatformGatewayAuthSource<T> {
         Ok(Self {
             client,
             sandbox_id,
-            request_timeout: None,
+            cached: std::sync::Mutex::new(None),
         })
     }
 
-    /// Per-auth-fetch deadline override.
-    #[must_use]
-    pub fn with_request_timeout(mut self, timeout: Option<Duration>) -> Self {
-        self.request_timeout = timeout;
-        self
+    fn cached(&self) -> std::sync::MutexGuard<'_, Option<GatewayAuth>> {
+        self.cached
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
 impl<T: SandboxTransport> GatewayAuthSource for PlatformGatewayAuthSource<T> {
     async fn get_auth(&self) -> Result<GatewayAuth, CommandSessionError> {
-        let options = GatewayOptions {
-            request_timeout: self.request_timeout,
-        };
-        self.client
-            .get_sandbox_auth(&self.sandbox_id, &options)
+        let cached = self.cached().clone();
+        match cached {
+            Some(auth) => Ok(auth),
+            None => self.refresh_auth().await,
+        }
+    }
+
+    async fn refresh_auth(&self) -> Result<GatewayAuth, CommandSessionError> {
+        let auth = self
+            .client
+            .get_sandbox_auth(&self.sandbox_id, &GatewayOptions::default())
             .await
-            .map_err(|error| CommandSessionError::from_sandbox_error(&error))
+            .map_err(|error| CommandSessionError::from_sandbox_error(&error))?;
+        *self.cached() = Some(auth.clone());
+        Ok(auth)
     }
 }
