@@ -1,1 +1,0 @@
-- Fixed the newest Prime Inference models running with guessed limits: a served model whose specs the endpoint omits now resolves its real context window, output limit, and capabilities from the runtime-fetched provider catalog, and only falls back to conservative limits when nothing knows the model. A catalog update is all a new model needs — no prime-agent release.
