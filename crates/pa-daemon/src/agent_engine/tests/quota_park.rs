@@ -419,7 +419,6 @@ fn reopen_park_engine(
         }),
         telemetry_disabled: Some(true),
         cron_store: Some(cron_store),
-        orphan_journal_path: None,
         queued_steering_probe: None,
     })
     .unwrap()
