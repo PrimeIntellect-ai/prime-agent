@@ -813,8 +813,8 @@ mod tests {
     #[tokio::test]
     async fn corrupt_store_fails_closed_on_next_active_run_at_and_stops_cleanly() {
         let dir = tempfile::TempDir::new().unwrap();
-        let store = Arc::new(AgentCronJobStore::new(dir.path().to_path_buf()));
         let jobs_file = dir.path().join("scheduled-jobs.json");
+        let store = Arc::new(AgentCronJobStore::new(jobs_file.clone()));
         std::fs::write(&jobs_file, b"{corrupt").unwrap();
         assert!(
             store.try_next_active_run_at().is_err(),
