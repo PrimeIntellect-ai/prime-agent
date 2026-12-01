@@ -483,12 +483,21 @@ impl AgentCronJobStore {
             .find(|job| job.id == id && is_due_job(job, now))
     }
 
-    pub fn next_active_run_at(&self) -> Option<u64> {
-        self.read_jobs()
+    /// Earliest scheduled run timestamp across all active cron jobs.
+    ///
+    /// # Errors
+    /// Returns an error if any cron job store file cannot be read or parsed.
+    pub fn try_next_active_run_at(&self) -> anyhow::Result<Option<u64>> {
+        Ok(self
+            .try_read_jobs()?
             .iter()
             .filter(|job| job.status == JobStatus::Active)
             .filter_map(|job| job.next_run_at.as_deref().and_then(parse_iso_millis))
-            .min()
+            .min())
+    }
+
+    pub fn next_active_run_at(&self) -> Option<u64> {
+        self.try_next_active_run_at().ok().flatten()
     }
 }
 

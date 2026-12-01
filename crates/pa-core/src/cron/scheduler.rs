@@ -312,19 +312,42 @@ impl<H: AgentCronSchedulerHooks + 'static> AgentCronScheduler<H> {
         timer.take();
         let core = self.core.clone();
         let handle = tokio::spawn(async move {
+            const ERROR_BACKOFF_MIN_MS: u64 = 5_000;
+            const ERROR_BACKOFF_MAX_MS: u64 = 60_000;
+            let mut error_backoff_ms = ERROR_BACKOFF_MIN_MS;
             loop {
                 // The wake is registered before the store read, so a notify landing between the
                 // read and the wait is captured.
                 let notified = core.wake.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                let Some(next) = core.store.next_active_run_at() else {
-                    // Nothing to fire: park until a mutation re-arms.
-                    if core.stopped.load(Ordering::SeqCst) {
-                        return;
+                let next = match core.store.try_next_active_run_at() {
+                    Ok(Some(next)) => next,
+                    Ok(None) => {
+                        error_backoff_ms = ERROR_BACKOFF_MIN_MS;
+                        // Nothing to fire: park until a mutation re-arms.
+                        if core.stopped.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        notified.await;
+                        continue;
                     }
-                    notified.await;
-                    continue;
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            backoff_ms = error_backoff_ms,
+                            "cron scheduler failed to read store; backing off before retry"
+                        );
+                        if core.stopped.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        tokio::select! {
+                            () = tokio::time::sleep(tokio::time::Duration::from_millis(error_backoff_ms)) => {}
+                            () = &mut notified => {}
+                        }
+                        error_backoff_ms = (error_backoff_ms * 2).min(ERROR_BACKOFF_MAX_MS);
+                        continue;
+                    }
                 };
                 let now = core.hooks.now();
                 let delay = tokio::time::Duration::from_millis(
@@ -337,7 +360,26 @@ impl<H: AgentCronSchedulerHooks + 'static> AgentCronScheduler<H> {
                 if core.stopped.load(Ordering::SeqCst) {
                     return;
                 }
-                core.run_due_at(core.hooks.now()).await.ok();
+                if let Err(error) = core.run_due_at(core.hooks.now()).await {
+                    tracing::warn!(
+                        %error,
+                        backoff_ms = error_backoff_ms,
+                        "cron scheduler run_due_at failed; backing off before retry"
+                    );
+                    let retry_notified = core.wake.notified();
+                    tokio::pin!(retry_notified);
+                    retry_notified.as_mut().enable();
+                    if core.stopped.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    tokio::select! {
+                        () = tokio::time::sleep(tokio::time::Duration::from_millis(error_backoff_ms)) => {}
+                        () = &mut retry_notified => {}
+                    }
+                    error_backoff_ms = (error_backoff_ms * 2).min(ERROR_BACKOFF_MAX_MS);
+                } else {
+                    error_backoff_ms = ERROR_BACKOFF_MIN_MS;
+                }
             }
         });
         timer.replace(handle);
