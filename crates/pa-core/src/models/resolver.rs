@@ -481,6 +481,11 @@ pub struct InitialModelOptions<'a> {
     /// The full catalog (custom + built-in, auth not filtered).
     pub all_models: &'a [Model],
     pub available_models: &'a [Model],
+    /// The live-served models a credentialed fetch reached this process,
+    /// in server order. Empty when only the static snapshot is known:
+    /// a saved default missing from the catalog then survives on the
+    /// provider template rather than 404ing against the endpoint.
+    pub live_models: &'a [Model],
 }
 
 /// The startup model, in the TS priority order:
@@ -505,6 +510,17 @@ pub fn find_initial_model(options: &InitialModelOptions<'_>) -> Option<Model> {
             .find(|model| model.provider == provider && model.id == id)
         {
             return Some(found.clone());
+        }
+        // The default the live endpoint does not serve: substitute the
+        // first live-served model of the same provider rather than send
+        // a request that will 404. This runs BEFORE the template rebuild
+        // because a served model is always better than a rebuilt one.
+        if let Some(live) = options
+            .live_models
+            .iter()
+            .find(|model| model.provider == provider)
+        {
+            return Some(live.clone());
         }
         // A saved id missing from this build's snapshot survives on the
         // provider template — except private Prime Inference ids, whose
@@ -693,6 +709,7 @@ mod tests {
             default_model_id: Some("openai/gpt-4o"),
             all_models: &catalog,
             available_models: &catalog,
+            live_models: &[],
         };
         let model = find_initial_model(&options).expect("flagged model resolves");
         assert_eq!(model.provider, "anthropic");
@@ -709,6 +726,7 @@ mod tests {
             default_model_id: Some("claude-sonnet-4-5"),
             all_models: &catalog,
             available_models: &catalog,
+            live_models: &[],
         };
         let model = find_initial_model(&options).expect("saved default resolves");
         assert_eq!(model.provider, "anthropic");
@@ -725,6 +743,7 @@ mod tests {
             default_model_id: Some("claude-future-model"),
             all_models: &catalog,
             available_models: &catalog,
+            live_models: &[],
         };
         let model = find_initial_model(&options).expect("template rebuild resolves");
         assert_eq!(model.provider, "anthropic");
@@ -741,6 +760,7 @@ mod tests {
             default_model_id: None,
             all_models: &catalog,
             available_models: &catalog,
+            live_models: &[],
         };
         let model = find_initial_model(&options).expect("featured default resolves");
         assert_eq!(model.provider, "prime-inference");
@@ -762,5 +782,29 @@ mod tests {
             ..options
         };
         assert_eq!(find_initial_model(&empty), None);
+    }
+    #[test]
+    fn a_default_the_live_catalog_lacks_falls_back_to_the_first_served_model() {
+        // The saved default names a model the endpoint does not serve; the
+        // first live-served model of the same provider substitutes.
+        let live = vec![model(
+            "prime-inference",
+            "internal/glm-5.3-fast",
+            "GLM Fast",
+        )];
+        let options = InitialModelOptions {
+            cli_provider: None,
+            cli_model: None,
+            default_provider: Some("prime-inference"),
+            default_model_id: Some("z-ai/glm-5.3"),
+            all_models: &live,
+            available_models: &live,
+            live_models: &live,
+        };
+        let resolved = find_initial_model(&options).expect("the live fallback resolves");
+        assert_eq!(
+            resolved.id, "internal/glm-5.3-fast",
+            "the first live model substitutes"
+        );
     }
 }

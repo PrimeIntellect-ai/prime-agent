@@ -24,6 +24,7 @@ impl AgentSessionEngine {
             default_model_id: default.as_ref().map(|(_, model)| model.as_str()),
             all_models: &all,
             available_models: &available,
+            live_models: &[],
         })
         .or_else(|| all.first().cloned());
         if let (Some(model), Some(default)) = (&resolved, &default) {
