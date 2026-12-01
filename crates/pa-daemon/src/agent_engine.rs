@@ -316,10 +316,12 @@ pub struct AgentSessionEngine {
     /// every model-turn attempt so retries keep serving it; cleared when the
     /// episode settles.
     pub(crate) image_route: std::sync::Mutex<Option<ImageRoute>>,
-    /// The provider-slot writers' fence (`set_model`, the build, the
-    /// failover switch and restore, the image-route apply/clear): the
-    /// last writer leaves the newest target standing.
-    pub(crate) reload_lock: std::sync::Mutex<()>,
+    /// The model-state writers' fence (`set_model`, the build, the
+    /// failover switch and restore, the image-route apply/clear): serializes
+    /// `model_switch_generation` checks with `provider_target`, live agent
+    /// model/thinking, turn-boundary model facts, and in-memory persistence
+    /// writes so the last writer leaves the newest target standing.
+    pub(crate) reload_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     /// Monotonic counter bumped on every explicit `switch_model` call:
     /// provider-failover restore skips when a mid-turn user switch moved
     /// the session model after the failover snapshot.

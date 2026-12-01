@@ -463,19 +463,19 @@ impl SessionEngine for AgentSessionEngine {
                 return false;
             }
         }
-        self.configure_model(selection);
-        let Ok(model) = self.resolve_model() else {
-            return false;
-        };
         self.rebuild_request_auth_registry();
-        {
-            // The switch's slot install serializes with the other slot
-            // writers' fence (the failover callbacks take the same lock),
-            // so a mid-switch turn never sees a half-swapped target.
-            let _reload_serialized = self
-                .reload_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let model = {
+            // Serialize the generation bump and every session-model write
+            // (`selection`, `provider_target`, live agent model/thinking,
+            // in-memory persistence, and turn-boundary model facts) under
+            // `reload_lock` with the failover callbacks and image-route
+            // swaps, so a concurrent failover switch or restore can never
+            // overtake or overwrite the user's selected model.
+            let _reload_serialized = self.reload_lock.blocking_lock();
+            self.configure_model(selection);
+            let Ok(model) = self.resolve_model() else {
+                return false;
+            };
             self.model_switch_generation
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             // When an image-model route is armed for an in-flight batch, keep
@@ -497,23 +497,26 @@ impl SessionEngine for AgentSessionEngine {
                     headers: None,
                 });
             }
-        }
-        let session = self.session.blocking_lock();
-        if let Some(core) = session.as_deref() {
-            let provider = model.provider.clone();
-            let model_id = model.id.clone();
-            // ONE agent-lock acquisition updates model and level together
-            // (a mid-switch turn never sees a mismatch). No durable
-            // `thinking_level_change` row — `/thinking` owns it.
-            let level = map_thinking_level(self.effective_thinking());
-            let _ = self.runtime.block_on(
-                core.session
-                    .set_model_and_thinking_level(&model, &provider, &model_id, level),
-            );
-            // The turn-boundary model facts and the system prompt follow the
-            // switch. A core that is not built yet builds for the new model.
-            self.runtime.block_on(core.update_model_facts(&model));
-        }
+            let core = self.session.blocking_lock().clone();
+            if let Some(core) = core {
+                let provider = model.provider.clone();
+                let model_id = model.id.clone();
+                // ONE agent-lock acquisition updates model and level together
+                // (a mid-switch turn never sees a mismatch). No durable
+                // `thinking_level_change` row — `/thinking` owns it.
+                let level = map_thinking_level(self.effective_thinking());
+                self.runtime.block_on(async {
+                    let _ = core
+                        .session
+                        .set_model_and_thinking_level(&model, &provider, &model_id, level)
+                        .await;
+                    // The turn-boundary model facts and the system prompt follow the
+                    // switch. A core that is not built yet builds for the new model.
+                    core.update_model_facts(&model).await;
+                });
+            }
+            model
+        };
         if let Some(children) = &self.children {
             children.set_model(format!("{}/{}", model.provider, model.id));
         }

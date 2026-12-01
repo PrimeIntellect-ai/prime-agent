@@ -233,6 +233,7 @@ impl AgentSessionEngine {
             let primary_state = primary_state.clone();
             let pending_model_changes = pending_model_changes.clone();
             let model_switch_generation = std::sync::Arc::clone(&self.model_switch_generation);
+            let reload_lock = std::sync::Arc::clone(&self.reload_lock);
             let agent_weak = std::sync::Arc::downgrade(&agent);
             let core = core.clone();
             let persistence = persistence.clone();
@@ -241,6 +242,7 @@ impl AgentSessionEngine {
                     let primary_state = primary_state.clone();
                     let pending_model_changes = pending_model_changes.clone();
                     let model_switch_generation = std::sync::Arc::clone(&model_switch_generation);
+                    let reload_lock = std::sync::Arc::clone(&reload_lock);
                     let agent_weak = agent_weak.clone();
                     let core = core.clone();
                     let persistence = persistence.clone();
@@ -260,6 +262,18 @@ impl AgentSessionEngine {
                         ) {
                             return Ok(());
                         }
+                        let needs_restore = primary_state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .as_ref()
+                            .is_some_and(|primary| !primary.routed && !primary.session_restored);
+                        if !needs_restore {
+                            return Ok(());
+                        }
+                        // Hold `reload_lock` across the generation check and
+                        // every session-model write so a concurrent
+                        // `switch_model` cannot race past the fence.
+                        let _reload_serialized = reload_lock.lock().await;
                         let primary = primary_state
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -316,60 +330,43 @@ impl AgentSessionEngine {
             let agent = agent.clone();
             let persistence = persistence.clone();
             let core = core.clone();
-            let primary = primary_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
             async move {
-                let Some(FailoverPrimary {
-                    model: primary_model,
-                    thinking_level,
-                    generation,
-                    routed,
-                    session_restored,
-                }) = primary
-                else {
-                    return Ok(None);
-                };
-                if routed {
-                    let restored_route = {
-                        let _reload_serialized = self
-                            .reload_lock
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        self.restore_armed_route_target(&agent)
-                    };
-                    return Ok(restored_route.map(|route| {
-                        format!("{}/{}", route.target.model.provider, route.target.model.id)
-                    }));
-                }
-                // A user `set_model` after the failover snapshot owns the
-                // session model: do not overwrite their selection on settle.
-                if self
-                    .model_switch_generation
-                    .load(std::sync::atomic::Ordering::SeqCst)
-                    != generation
+                if primary_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_none()
                 {
                     return Ok(None);
                 }
-                let agent_model = json_round_trip(&primary_model)
-                    .ok_or_else(|| anyhow::anyhow!("model conversion failed"))?;
-                {
-                    // The restore serializes with the other
-                    // slot writers (`set_model`, the failover
-                    // switch, the image-route apply/clear): the
-                    // lock makes the last writer leave the newest
-                    // target standing. The whole turn (this
-                    // closure included) runs on the blocking
-                    // pool — the worker parks the turn there
-                    // (`worker/turn.rs`) — so the slot write
-                    // below never touches an async executor
-                    // worker; only a concurrently reloading
-                    // session waits on this span.
-                    let _reload_serialized = self
-                        .reload_lock
+                let (restored, emit_entry) = {
+                    // Serialize the generation check and every session-model
+                    // restore write (`provider_target`, live agent model and
+                    // thinking level, turn-boundary model facts, and in-memory
+                    // persistence) under `reload_lock` with `switch_model`,
+                    // failover `switch`, and image-route swaps.
+                    let _reload_serialized = self.reload_lock.lock().await;
+                    let primary = primary_state
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    let Some(FailoverPrimary {
+                        model: primary_model,
+                        thinking_level,
+                        generation,
+                        routed,
+                        session_restored,
+                    }) = primary
+                    else {
+                        return Ok(None);
+                    };
+                    if routed {
+                        let restored_route = self.restore_armed_route_target(&agent);
+                        return Ok(restored_route.map(|route| {
+                            format!("{}/{}", route.target.model.provider, route.target.model.id)
+                        }));
+                    }
+                    // A user `set_model` after the failover snapshot owns the
+                    // session model: do not overwrite their selection on settle.
                     if self
                         .model_switch_generation
                         .load(std::sync::atomic::Ordering::SeqCst)
@@ -377,51 +374,56 @@ impl AgentSessionEngine {
                     {
                         return Ok(None);
                     }
+                    let agent_model = if session_restored {
+                        None
+                    } else {
+                        Some(
+                            json_round_trip(&primary_model)
+                                .ok_or_else(|| anyhow::anyhow!("model conversion failed"))?,
+                        )
+                    };
                     // The restored target carries the model and the tier: the
                     // daemon's stream re-resolves request auth per provider
                     // call, so the slot's auth half is write-only here.
                     let target = self.restored_primary_target(&primary_model);
                     *self.provider_target.write().expect("provider target lock") = Some(target);
-                }
-                if self
-                    .model_switch_generation
-                    .load(std::sync::atomic::Ordering::SeqCst)
-                    != generation
-                {
-                    return Ok(None);
-                }
-                agent.set_model(agent_model).await;
-                agent.set_thinking_level(thinking_level).await;
-                if let Some(core) = &core {
-                    core.update_model_facts(&primary_model).await;
-                }
-                if let Some(persistence) = persistence.filter(|_| !session_restored) {
-                    persistence
-                        .lock()
-                        .await
-                        .append_model_change(&primary_model.provider, &primary_model.id)?;
-                }
-                if !session_restored
-                    && !(emit_cell.borrow_mut())(EngineEvent::ModelChange(
-                        pa_types::session::ModelChangeEntry {
+                    if let Some(agent_model) = agent_model {
+                        agent
+                            .set_model_and_thinking_level(agent_model, thinking_level)
+                            .await;
+                        if let Some(core) = &core {
+                            core.update_model_facts(&primary_model).await;
+                        }
+                        if let Some(persistence) = persistence {
+                            persistence
+                                .lock()
+                                .await
+                                .append_model_change(&primary_model.provider, &primary_model.id)?;
+                        }
+                        if let Some(primary) = primary_state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .as_mut()
+                        {
+                            primary.session_restored = true;
+                        }
+                    }
+                    let emit_entry =
+                        (!session_restored).then(|| pa_types::session::ModelChangeEntry {
                             provider: primary_model.provider.clone(),
                             model_id: primary_model.id.clone(),
-                        },
-                    ))
+                        });
+                    (
+                        format!("{}/{}", primary_model.provider, primary_model.id),
+                        emit_entry,
+                    )
+                };
+                if emit_entry
+                    .is_some_and(|entry| !(emit_cell.borrow_mut())(EngineEvent::ModelChange(entry)))
                 {
                     anyhow::bail!("Model restoration persistence was cancelled");
                 }
-                if let Some(primary) = primary_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .as_mut()
-                {
-                    primary.session_restored = true;
-                }
-                Ok(Some(format!(
-                    "{}/{}",
-                    primary_model.provider, primary_model.id
-                )))
+                Ok(Some(restored))
             }
         };
         let result = self.runtime.block_on(
@@ -585,23 +587,17 @@ impl AgentSessionEngine {
                     let turn_start_model = model.clone();
                     let next = next.clone();
                     async move {
-                        // Clamp the level to the switched-to model (TS
-                        // `clampThinkingLevel`); the primary restores with
-                        // the primary.
-                        let clamped =
-                            pa_ai::models::clamp_thinking_level(&next, self.effective_thinking());
-                        // The stream's provider target follows the switch (the same slot
-                        // `set_model` swaps).
+                        // The stream's provider target and session model follow
+                        // the switch under `reload_lock`, serialized with
+                        // `switch_model` and failover restore.
                         let switched_routed = {
-                            // The switch's install serializes with the other
-                            // slot writers (the restore path in the sibling
-                            // callback takes the same lock): the turn runs on
-                            // the blocking pool, so the write never touches an
-                            // async executor worker.
-                            let _reload_serialized = self
-                                .reload_lock
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let _reload_serialized = self.reload_lock.lock().await;
+                            // Clamp the level to the switched-to model (TS
+                            // `clampThinkingLevel`); the primary restores with
+                            // the primary.
+                            let effective_thinking = self.effective_thinking();
+                            let clamped =
+                                pa_ai::models::clamp_thinking_level(&next, effective_thinking);
                             let current_generation = self
                                 .model_switch_generation
                                 .load(std::sync::atomic::Ordering::SeqCst);
@@ -622,6 +618,8 @@ impl AgentSessionEngine {
                                 }
                                 true
                             } else {
+                                let agent_model = json_round_trip(&next)
+                                    .ok_or_else(|| anyhow::anyhow!("model conversion failed"))?;
                                 {
                                     let mut primary = primary_state
                                         .lock()
@@ -642,9 +640,7 @@ impl AgentSessionEngine {
                                             };
                                         *primary = Some(FailoverPrimary {
                                             model: captured_model,
-                                            thinking_level: map_thinking_level(
-                                                self.effective_thinking(),
-                                            ),
+                                            thinking_level: map_thinking_level(effective_thinking),
                                             generation: current_generation,
                                             routed: false,
                                             session_restored: false,
@@ -653,36 +649,37 @@ impl AgentSessionEngine {
                                         primary.session_restored = false;
                                     }
                                 }
-                                let mut target =
-                                    self.provider_target.write().expect("provider target lock");
                                 // The daemon's stream re-resolves
                                 // request auth per provider call: the
                                 // slot's auth half is write-only here.
-                                *target = Some(ProviderTarget {
-                                    service_tier: *self
-                                        .service_tier
-                                        .read()
-                                        .expect("service tier lock"),
-                                    api_key: None,
-                                    model: next.clone(),
-                                    headers: None,
-                                });
+                                *self.provider_target.write().expect("provider target lock") =
+                                    Some(ProviderTarget {
+                                        service_tier: *self
+                                            .service_tier
+                                            .read()
+                                            .expect("service tier lock"),
+                                        api_key: None,
+                                        model: next.clone(),
+                                        headers: None,
+                                    });
+                                agent
+                                    .set_model_and_thinking_level(
+                                        agent_model,
+                                        map_thinking_level(clamped),
+                                    )
+                                    .await;
+                                if let Some(core) = &core {
+                                    core.update_model_facts(&next).await;
+                                }
+                                if let Some(persistence) = persistence {
+                                    let mut session = persistence.lock().await;
+                                    session.append_model_change(&next.provider, &next.id)?;
+                                }
                                 false
                             }
                         };
                         if switched_routed {
                             return Ok(());
-                        }
-                        let agent_model = json_round_trip(&next)
-                            .ok_or_else(|| anyhow::anyhow!("model conversion failed"))?;
-                        agent.set_model(agent_model).await;
-                        agent.set_thinking_level(map_thinking_level(clamped)).await;
-                        if let Some(core) = &core {
-                            core.update_model_facts(&next).await;
-                        }
-                        if let Some(persistence) = persistence {
-                            let mut session = persistence.lock().await;
-                            session.append_model_change(&next.provider, &next.id)?;
                         }
                         if !(emit_cell.borrow_mut())(EngineEvent::ModelChange(
                             pa_types::session::ModelChangeEntry {
