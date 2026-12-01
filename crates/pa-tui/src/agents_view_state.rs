@@ -136,8 +136,8 @@ fn saved_aliases(saved: &Value) -> Vec<String> {
 }
 
 /// The SESSION column's width cap (TS `Math.min(28, ...)` originally; widened for the agents
-/// view's machine rows, whose chip-prefixed names — `⚙` machine children — cut off at 28
-/// cells): the widest the name column ever renders.
+/// view's machine and bot rows, whose chip-prefixed names — `⚙` machine children, `◈ bot ☁
+/// remote` — cut off at 28 cells): the widest the name column ever renders.
 const SESSION_NAME_COLUMN_MAX_CELLS: usize = 40;
 
 /// The widest title the SESSION column renders: the column cap minus the two cells every agent
@@ -657,7 +657,11 @@ pub fn build_layout(rows: &[crate::agents_view_forest::AgentsViewRow], width: us
         .filter(|row| row.kind != crate::agents_view_forest::RowKind::Code)
         .collect();
     let cost = |row: &crate::agents_view_forest::AgentsViewRow| {
-        if row.kind == crate::agents_view_forest::RowKind::PersistentShell {
+        if matches!(
+            row.kind,
+            crate::agents_view_forest::RowKind::PersistentShell
+                | crate::agents_view_forest::RowKind::Bot
+        ) {
             "-".to_string()
         } else {
             format!("${:.2}", row.cost)
