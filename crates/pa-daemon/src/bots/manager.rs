@@ -2346,8 +2346,12 @@ impl BotManager {
             logins.mcp_servers.extend(mcp_servers);
             logins.mcp_connections.extend(mcp_connections);
             for candidate in not_injected {
+                // The skip's reason was already reported where it
+                // happened (an endpoint move, a failed refresh, an
+                // expired login): only free the slot here, so the
+                // host-limit summary below names the logins the cap
+                // alone kept out.
                 taken.remove(&candidate.host);
-                left_out.push(candidate.provider);
             }
         }
         if !left_out.is_empty() {

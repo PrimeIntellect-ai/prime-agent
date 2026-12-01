@@ -128,11 +128,10 @@ pub fn mcp_secret_name(provider: &str, endpoint: &str, owner: &str) -> String {
     format!("PRIME_AGENT_LOGIN_{id}_{id_hash}_{endpoint_hash}_{owner}")
 }
 
-/// The MCP login secret name before it carried the endpoint. Rules a
-/// sandbox created before that change still name it, so the fresh token
-/// is written under both names until every rule moved.
-#[must_use]
-pub fn legacy_mcp_secret_name(provider: &str, owner: &str) -> String {
+/// The MCP login secret name without its endpoint qualifier. Rules a
+/// sandbox created before the endpoint-qualified name still read it, so
+/// the fresh token is written under both names until every rule moved.
+fn mcp_secret_name_without_endpoint(provider: &str, owner: &str) -> String {
     let id = mcp_name_part(provider);
     let id_hash = super::sha256_hex(provider.as_bytes())[..8].to_ascii_uppercase();
     format!("PRIME_AGENT_LOGIN_{id}_{id_hash}_{owner}")
@@ -357,17 +356,17 @@ fn mcp_injection(
     }
     let host = mcp_host(endpoint)?;
     let name = mcp_secret_name(provider, endpoint, owner);
-    // The upgrade bridge: a sandbox whose rules predate the
-    // endpoint-qualified name keeps reading the legacy secret, so the
-    // fresh token is written under both names.
-    let legacy = legacy_mcp_secret_name(provider, owner);
+    // Rules that predate the endpoint-qualified name keep reading the
+    // unqualified secret, so the fresh token is written under both
+    // names until every rule moved.
+    let unqualified = mcp_secret_name_without_endpoint(provider, owner);
     Some(LoginInjection {
         provider: provider.to_string(),
         rules: rule(
             &host,
             &[("Authorization", format!("Bearer {}", secret_ref(&name)))],
         ),
-        secrets: vec![(name, token.clone()), (legacy, token.clone())],
+        secrets: vec![(name, token.clone()), (unqualified, token.clone())],
         guest,
     })
 }
@@ -774,8 +773,10 @@ impl Logins {
     /// refreshed, so its token never reaches the platform. Returns the
     /// injections with the guest `mcpServers` entries and connection
     /// records they carry, and the picked candidates that did not
-    /// inject: the caller frees their host slots for the next
-    /// candidate.
+    /// inject — each already reported with its own reason (an endpoint
+    /// move, a failed refresh, an expired login) — so the caller frees
+    /// their host slots for the next candidate without re-reporting
+    /// them as cap exclusions.
     ///
     /// # Errors
     /// Returns an error when the settings the entries are built from
@@ -1303,14 +1304,14 @@ mod tests {
             [
                 secret_name("anthropic", "OWNER"),
                 mcp_secret_name("mcp:alpha", "https://alpha.example.org/mcp", "OWNER"),
-                legacy_mcp_secret_name("mcp:alpha", "OWNER"),
+                mcp_secret_name_without_endpoint("mcp:alpha", "OWNER"),
             ]
         );
-        // The upgrade bridge: the legacy secret holds the same fresh
-        // token, so a sandbox whose rules predate the endpoint-qualified
-        // name keeps working.
+        // The unqualified secret holds the same fresh token, so a
+        // sandbox whose rules predate the endpoint-qualified name keeps
+        // working.
         assert_eq!(
-            state.secrets[&legacy_mcp_secret_name("mcp:alpha", "OWNER")],
+            state.secrets[&mcp_secret_name_without_endpoint("mcp:alpha", "OWNER")],
             state.secrets[&mcp_secret_name("mcp:alpha", "https://alpha.example.org/mcp", "OWNER")]
         );
         // The user-declared server is declared in the guest, without its
@@ -1392,8 +1393,8 @@ mod tests {
             mcp_secret_name("mcp:foo", endpoint, "OWNER"),
             mcp_secret_name("mcp:foo", endpoint, "OWNER")
         );
-        // The injection's secret follows its endpoint, and the legacy
-        // name rides along with the same token.
+        // The injection's secret follows its endpoint, and the
+        // unqualified name rides along with the same token.
         let credential =
             serde_json::from_value::<AuthCredential>(mcp_login(endpoint, "token")).unwrap();
         let injection = super::mcp_injection("mcp:foo", "OWNER", &credential).unwrap();
@@ -1404,7 +1405,7 @@ mod tests {
         assert_eq!(
             injection.secrets[1],
             (
-                legacy_mcp_secret_name("mcp:foo", "OWNER"),
+                mcp_secret_name_without_endpoint("mcp:foo", "OWNER"),
                 "token".to_string()
             )
         );
