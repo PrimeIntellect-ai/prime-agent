@@ -958,12 +958,31 @@ impl SupervisorChildSessionsInner {
             )
         };
         let outcome = if finished {
-            self.last_assistant_text(&active_session_id, session_file)
-                .await
-                .map_or(
-                    RefineChildOutcome::Failed(None),
-                    RefineChildOutcome::Answered,
-                )
+            let cut_off_at_output_limit = match session_file.as_ref() {
+                Some(path) => {
+                    let path = path.clone();
+                    tokio::task::spawn_blocking(move || {
+                        last_assistant_stopped_on_length_from_file(&path)
+                    })
+                    .await
+                    .ok()
+                    .unwrap_or(false)
+                }
+                None => false,
+            };
+            if cut_off_at_output_limit {
+                RefineChildOutcome::Failed(Some(
+                    "Refinement reply was cut off at its output limit before finishing."
+                        .to_string(),
+                ))
+            } else {
+                self.last_assistant_text(&active_session_id, session_file)
+                    .await
+                    .map_or(
+                        RefineChildOutcome::Failed(None),
+                        RefineChildOutcome::Answered,
+                    )
+            }
         } else {
             RefineChildOutcome::Failed(error)
         };
@@ -996,6 +1015,23 @@ pub(super) fn should_mark_error(state: &ChildRecord) -> bool {
 /// the child's final say even after a crash. The newest non-empty text row
 /// wins, read with the live worker's text rule; a file with no assistant
 /// rows (the prompt arm's never-started turn) answers nothing.
+/// Whether the child's newest persisted assistant row stopped at the output limit.
+pub(super) fn last_assistant_stopped_on_length_from_file(session_file: &str) -> bool {
+    let Ok(content) = std::fs::read_to_string(session_file) else {
+        return false;
+    };
+    content
+        .lines()
+        .rev()
+        .find_map(|line| {
+            let row: Value = serde_json::from_str(line.trim()).ok()?;
+            let message = row.get("message").filter(|_| row["type"] == "message")?;
+            (crate::types::message_role(message) == Some("assistant"))
+                .then(|| message.get("stopReason").and_then(Value::as_str) == Some("length"))
+        })
+        .unwrap_or(false)
+}
+
 pub(super) fn last_assistant_text_from_file(session_file: &str) -> Option<String> {
     let content = std::fs::read_to_string(session_file).ok()?;
     content.lines().rev().find_map(|line| {

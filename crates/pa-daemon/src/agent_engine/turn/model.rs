@@ -211,10 +211,11 @@ impl AgentSessionEngine {
             Some(route) => route.target.model.context_window,
             None => model.context_window,
         };
-        // A final reply that cannot end the turn (cut off at the output
-        // limit, or no visible text where an answer is owed) becomes a
-        // retryable failure for the retry driver. Custom-row turns (harness
-        // notices, agent messages) owe no answer: silence acknowledges them.
+        // A final clean-stop reply with no visible text where an answer is
+        // owed becomes a retryable failure for the retry driver. Replies cut
+        // off at the output limit (`StopReason::Length`) settle cleanly with
+        // their own stop reason. Custom-row turns (harness notices, agent
+        // messages) owe no answer: silence acknowledges them.
         let owes_answer = matches!(prompt, TurnPrompt::User { .. });
         let settle = move |assistant: pa_agent::types::AssistantMessage| {
             use pa_core::session_engine::provider_retry::{
