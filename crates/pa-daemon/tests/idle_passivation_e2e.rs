@@ -301,6 +301,7 @@ async fn a_settled_child_passivates_stays_listable_and_revives_by_agent_message(
         .spawn(RlmSpawnRequest {
             target: pa_core::session_engine::rlm_host::RlmSpawnTarget::default(),
             github: None,
+            bots: false,
             prompt: "work on the lane".to_string(),
             name: Some("parked-kid".to_string()),
             model: None,
@@ -624,6 +625,7 @@ async fn a_parent_rename_after_a_revival_and_second_passivation_reaches_the_chil
         .spawn(RlmSpawnRequest {
             target: pa_core::session_engine::rlm_host::RlmSpawnTarget::default(),
             github: None,
+            bots: false,
             prompt: "work on the lane".to_string(),
             name: Some("parked-kid".to_string()),
             model: None,
