@@ -409,6 +409,8 @@ jobs:
           set -euo pipefail
           "${PY}" scripts/release/bundle_catalog.py generate --network \
             --catalog-ref "${CATALOG_REF}" --out "target/${{ matrix.target }}/catalog-assets"
+      - name: Install cargo-about
+        uses: ./.github/actions/install-cargo-about
       - name: Assemble tarball + checksums + manifest (commit-stamped)
         shell: bash
         run: |
@@ -438,7 +440,7 @@ jobs:
       - name: Upload artifacts
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: artifacts-${{ matrix.target }}
+          name: windows-continuous-${{ matrix.target }}
           path: |
             target/${{ matrix.target }}/dist/prime-agent-*
             target/${{ matrix.target }}/dist/SHA256SUMS
