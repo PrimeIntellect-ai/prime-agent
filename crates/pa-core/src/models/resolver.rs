@@ -513,14 +513,19 @@ pub fn find_initial_model(options: &InitialModelOptions<'_>) -> Option<Model> {
         }
         // The default the live endpoint does not serve: substitute the
         // first live-served model of the same provider rather than send
-        // a request that will 404. This runs BEFORE the template rebuild
-        // because a served model is always better than a rebuilt one.
+        // a request that will 404. A configured twin (endpoint and compat
+        // overrides from the catalog) is preferred over the raw live entry,
+        // which carries only the endpoint's own view of the model.
         if let Some(live) = options
             .live_models
             .iter()
             .find(|model| model.provider == provider)
         {
-            return Some(live.clone());
+            let configured = options
+                .available_models
+                .iter()
+                .find(|model| model.provider == live.provider && model.id == live.id);
+            return Some(configured.unwrap_or(live).clone());
         }
         // A saved id missing from this build's snapshot survives on the
         // provider template — except private Prime Inference ids, whose

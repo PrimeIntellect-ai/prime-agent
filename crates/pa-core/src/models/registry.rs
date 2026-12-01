@@ -222,6 +222,17 @@ impl ModelRegistry {
 
     /// Models `rlm.find_models` may search: auth-configured, and not on a
     /// stale or expired provider credential (probe answered once per provider).
+    /// The live Prime Inference models the catalog chain last resolved,
+    /// in server order. Empty when no credentialed fetch has landed.
+    #[must_use]
+    pub fn live_prime_inference_models(&self) -> Vec<Model> {
+        self.catalog
+            .resolve(None)
+            .into_iter()
+            .filter(|model| model.provider == "prime-inference")
+            .collect()
+    }
+
     pub fn get_rlm_searchable_models(&self) -> Vec<&Model> {
         let mut status_by_provider: HashMap<&str, bool> = HashMap::new();
         self.get_available()

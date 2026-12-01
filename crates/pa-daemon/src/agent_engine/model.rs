@@ -8,6 +8,12 @@ use super::{AgentSessionEngine, EngineModelSelection, Model, RestoredSessionMode
 impl AgentSessionEngine {
     /// The startup chain: the saved settings default, then the featured
     /// default, then the first available model.
+    /// The live Prime Inference models for the startup chain's default
+    /// fallback, in server order. Empty until a credentialed fetch lands.
+    fn live_startup_models(&self, registry: &pa_core::models::ModelRegistry) -> Vec<Model> {
+        registry.live_prime_inference_models()
+    }
+
     fn startup_chain_model(&self, registry: &pa_core::models::ModelRegistry) -> Option<Model> {
         let available: Vec<Model> = registry.get_available().into_iter().cloned().collect();
         let all: Vec<Model> = registry.get_all().to_vec();
@@ -24,7 +30,7 @@ impl AgentSessionEngine {
             default_model_id: default.as_ref().map(|(_, model)| model.as_str()),
             all_models: &all,
             available_models: &available,
-            live_models: &[],
+            live_models: &self.live_startup_models(registry),
         })
         .or_else(|| all.first().cloned());
         if let (Some(model), Some(default)) = (&resolved, &default) {
