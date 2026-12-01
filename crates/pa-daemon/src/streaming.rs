@@ -67,13 +67,15 @@ impl TurnStreamCoalescer {
     }
 
     /// Park one streamed update: the newest snapshot wins; the delta merges into the
-    /// parked run (same kind) or starts a fresh one. `false` when the turn already ended.
+    /// parked run (same kind) or flushes any non-empty parked delta before starting
+    /// a fresh run on a kind switch. `false` when the turn already ended.
     pub(crate) fn park_update(
         &self,
         message: AssistantSnapshot,
         kind: &str,
         delta: &str,
         sequence: u64,
+        events: &crate::worker::EventPump,
     ) -> bool {
         let mut inner = self.inner.lock().unwrap();
         if inner.closed {
@@ -87,9 +89,17 @@ impl TurnStreamCoalescer {
                 pending.message = message;
                 pending.sequence = sequence;
             }
-            // Kind switch: the newer snapshot wins whole. A `*_start`
-            // event carries no delta, so nothing additive is lost.
+            // Kind switch: flush any parked update carrying an additive delta
+            // before replacing the slot so delta-mapping consumers never lose
+            // a trailing `thinking_delta` or `text_delta`.
             _ => {
+                if inner
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| !pending.delta.is_empty())
+                {
+                    self.flush_locked(&mut inner, events);
+                }
                 inner.pending = Some(PendingUpdate {
                     message,
                     kind: kind.to_string(),
@@ -123,11 +133,20 @@ impl TurnStreamCoalescer {
         true
     }
 
-    /// End of turn: nothing parked after this point is broadcast (an aborted
-    /// turn's stale partial must not appear after its settle events), and
-    /// anything still parked is dropped.
-    pub(crate) fn close(&self) {
+    /// End of turn: flush any remaining non-empty parked delta when `flush` is
+    /// `true` (suppressed/aborted turns pass `false` so stale partials never
+    /// surface after suppressed or aborted settle events), then reject further
+    /// parking and stop the flusher.
+    pub(crate) fn close(&self, events: &crate::worker::EventPump, flush: bool) {
         let mut inner = self.inner.lock().unwrap();
+        if flush
+            && inner
+                .pending
+                .as_ref()
+                .is_some_and(|pending| !pending.delta.is_empty())
+        {
+            self.flush_locked(&mut inner, events);
+        }
         inner.closed = true;
         inner.pending = None;
     }
@@ -202,7 +221,8 @@ mod tests {
             AssistantSnapshot::Wire(json!({ "text": "partial" })),
             "text_delta",
             "part",
-            1
+            1,
+            &pump
         ));
         // The parked update waits for the flusher until a direct frame
         // arrives: the direct send must broadcast the parked snapshot first.
@@ -223,19 +243,22 @@ mod tests {
             AssistantSnapshot::Wire(json!({ "text": "The" })),
             "text_delta",
             "The ",
-            1
+            1,
+            &pump
         ));
         assert!(coalescer.park_update(
             AssistantSnapshot::Wire(json!({ "text": "The Thames" })),
             "text_delta",
             "Thames ",
-            2
+            2,
+            &pump
         ));
         assert!(coalescer.park_update(
             AssistantSnapshot::Wire(json!({ "text": "The Thames flows" })),
             "text_delta",
             "flows",
-            3
+            3,
+            &pump
         ));
         assert!(coalescer.flush_pending(&pump));
         let flushed = session_event_of(&rx.try_recv().unwrap());
@@ -253,55 +276,183 @@ mod tests {
     }
 
     #[test]
-    fn a_kind_switch_replaces_the_run() {
+    fn kind_switch_flushes_parked_thinking_delta_before_text_start() {
         let (pump, mut rx) = subscribe();
         let coalescer = TurnStreamCoalescer::new("s1".to_string(), "g1".to_string());
         assert!(coalescer.park_update(
-            AssistantSnapshot::Wire(json!({ "text": "think" })),
+            AssistantSnapshot::Wire(json!({ "text": "think-1" })),
             "thinking_delta",
-            "think",
-            1
+            "think ",
+            1,
+            &pump
         ));
         assert!(coalescer.park_update(
-            AssistantSnapshot::Wire(json!({ "text": "thinkanswer" })),
+            AssistantSnapshot::Wire(json!({ "text": "think-2" })),
+            "thinking_delta",
+            "deeply",
+            2,
+            &pump
+        ));
+        assert!(coalescer.park_update(
+            AssistantSnapshot::Wire(json!({ "text": "start-text" })),
+            "text_start",
+            "",
+            3,
+            &pump
+        ));
+        assert!(coalescer.park_update(
+            AssistantSnapshot::Wire(json!({ "text": "answer" })),
             "text_delta",
             "answer",
-            2
+            4,
+            &pump
         ));
         coalescer.send_direct(&[event_payload(&json!({ "type": "turn_end" }))], &pump);
+
+        let first = session_event_of(&rx.try_recv().unwrap());
+        assert_eq!(
+            first["event"]["assistantMessageEvent"]["type"],
+            "thinking_delta"
+        );
+        assert_eq!(
+            first["event"]["assistantMessageEvent"]["delta"],
+            "think deeply"
+        );
+        assert_eq!(first["meta"]["sequence"], 2);
+
+        let second = session_event_of(&rx.try_recv().unwrap());
+        assert_eq!(
+            second["event"]["assistantMessageEvent"]["type"],
+            "text_delta"
+        );
+        assert_eq!(second["event"]["assistantMessageEvent"]["delta"], "answer");
+        assert_eq!(second["meta"]["sequence"], 4);
+
+        let direct = session_event_of(&rx.try_recv().unwrap());
+        assert_eq!(direct["event"]["type"], "turn_end");
+        assert!(rx.try_recv().is_err(), "no extra frames");
+    }
+
+    #[test]
+    fn kind_switch_flushes_parked_thinking_delta_before_toolcall_start() {
+        let (pump, mut rx) = subscribe();
+        let coalescer = TurnStreamCoalescer::new("s1".to_string(), "g1".to_string());
+        assert!(coalescer.park_update(
+            AssistantSnapshot::Wire(json!({ "text": "plan" })),
+            "thinking_delta",
+            "plan tool call",
+            1,
+            &pump
+        ));
+        assert!(coalescer.park_update(
+            AssistantSnapshot::Wire(json!({ "text": "tool" })),
+            "toolcall_start",
+            "",
+            2,
+            &pump
+        ));
+
+        let flushed = session_event_of(&rx.try_recv().unwrap());
+        assert_eq!(
+            flushed["event"]["assistantMessageEvent"]["type"],
+            "thinking_delta"
+        );
+        assert_eq!(
+            flushed["event"]["assistantMessageEvent"]["delta"],
+            "plan tool call"
+        );
+        assert_eq!(flushed["meta"]["sequence"], 1);
+        assert!(rx.try_recv().is_err(), "toolcall_start remains parked");
+    }
+
+    #[test]
+    fn kind_switch_flushes_parked_text_delta_before_toolcall_start() {
+        let (pump, mut rx) = subscribe();
+        let coalescer = TurnStreamCoalescer::new("s1".to_string(), "g1".to_string());
+        assert!(coalescer.park_update(
+            AssistantSnapshot::Wire(json!({ "text": "calling tool" })),
+            "text_delta",
+            "calling tool",
+            1,
+            &pump
+        ));
+        assert!(coalescer.park_update(
+            AssistantSnapshot::Wire(json!({ "text": "tool" })),
+            "toolcall_start",
+            "",
+            2,
+            &pump
+        ));
+
         let flushed = session_event_of(&rx.try_recv().unwrap());
         assert_eq!(
             flushed["event"]["assistantMessageEvent"]["type"],
             "text_delta"
         );
-        assert_eq!(flushed["event"]["assistantMessageEvent"]["delta"], "answer");
-        let direct = session_event_of(&rx.try_recv().unwrap());
-        assert_eq!(direct["event"]["type"], "turn_end");
-        assert!(
-            rx.try_recv().is_err(),
-            "no frames beyond the flushed run and the direct one"
+        assert_eq!(
+            flushed["event"]["assistantMessageEvent"]["delta"],
+            "calling tool"
         );
+        assert_eq!(flushed["meta"]["sequence"], 1);
+        assert!(rx.try_recv().is_err(), "toolcall_start remains parked");
     }
 
     #[test]
-    fn close_stops_parking_and_flushing() {
+    fn close_flushes_pending_delta_and_stops_parking() {
         let (pump, mut rx) = subscribe();
         let coalescer = TurnStreamCoalescer::new("s1".to_string(), "g1".to_string());
         assert!(coalescer.park_update(
             AssistantSnapshot::Wire(json!({ "text": "partial" })),
             "text_delta",
-            "p",
-            1
+            "final bytes",
+            1,
+            &pump
         ));
-        coalescer.close();
+        coalescer.close(&pump, true);
+        let flushed = session_event_of(&rx.try_recv().unwrap());
+        assert_eq!(
+            flushed["event"]["assistantMessageEvent"]["type"],
+            "text_delta"
+        );
+        assert_eq!(
+            flushed["event"]["assistantMessageEvent"]["delta"],
+            "final bytes"
+        );
         assert!(!coalescer.park_update(
             AssistantSnapshot::Wire(json!({ "text": "stale" })),
             "text_delta",
             "s",
-            2
+            2,
+            &pump
         ));
         assert!(!coalescer.flush_pending(&pump), "the flusher stops");
         assert!(rx.try_recv().is_err(), "a closed turn parks nothing");
+    }
+
+    #[test]
+    fn close_suppressed_drops_pending_delta_and_stops_parking() {
+        let (pump, mut rx) = subscribe();
+        let coalescer = TurnStreamCoalescer::new("s1".to_string(), "g1".to_string());
+        assert!(coalescer.park_update(
+            AssistantSnapshot::Wire(json!({ "text": "partial" })),
+            "text_delta",
+            "suppressed",
+            1,
+            &pump
+        ));
+        coalescer.close(&pump, false);
+        assert!(!coalescer.park_update(
+            AssistantSnapshot::Wire(json!({ "text": "stale" })),
+            "text_delta",
+            "s",
+            2,
+            &pump
+        ));
+        assert!(!coalescer.flush_pending(&pump), "the flusher stops");
+        assert!(
+            rx.try_recv().is_err(),
+            "a suppressed close drops the stale partial"
+        );
     }
 
     #[test]
