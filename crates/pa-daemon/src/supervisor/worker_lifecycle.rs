@@ -641,8 +641,7 @@ impl Supervisor {
             .and_then(crate::rlm_ledger::RlmLedgerDeleteReason::from_wire)
             .map(|_| crate::stop_cleanup::DeletedChild);
         self.finalize_worker_stop(resident, deleted_child.as_ref())
-            .await;
-        true
+            .await
     }
 
     /// The worker-driven idle passivation (TS's `idleEvictionMinutes`
