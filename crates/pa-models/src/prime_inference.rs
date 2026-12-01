@@ -495,11 +495,10 @@ fn load_cross_spec_index(path: Option<&Path>) -> CrossSpecIndex {
 }
 
 /// The cross index for one catalog instance, loaded from the provider
-/// cache file and reloaded when that snapshot changes: the chain's own
-/// refresh replaces the file, and a later Prime Inference parse must see
-/// the new catalog (a `OnceLock` here froze the first snapshot for the
-/// process lifetime, so new catalog models kept conservative specs until
-/// a restart).
+/// cache file and reloaded when that snapshot changes (keyed by mtime
+/// and byte length). Unchanged snapshots keep the cached parse; when the
+/// chain's provider refresh replaces the file, the next Prime Inference
+/// parse sees the new catalog.
 #[derive(Debug, Default)]
 struct LazyCrossSpecIndex {
     path: Option<PathBuf>,
@@ -1228,10 +1227,9 @@ mod tests {
 
     #[test]
     fn the_cross_index_reloads_when_the_provider_cache_file_changes() {
-        // The chain's provider refresh REPLACES the cache file; a later
-        // Prime Inference parse must see the new catalog, not the first
-        // snapshot the process read (the OnceLock freeze the review
-        // caught).
+        // Pin that a replaced provider-cache snapshot is visible to the
+        // next `get()` call so later Prime Inference parses see refreshed
+        // catalog entries.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(PROVIDER_CATALOG_CACHE_FILE);
         let snapshot = |id: &str| {
