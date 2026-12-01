@@ -170,6 +170,10 @@ impl SessionUi {
                     format!("{} {state}", bot.name)
                 })
                 .collect(),
+            // The group renders exactly while the gate is on: a disabled
+            // `bots.enabled` mounts no bots row anywhere (the factory
+            // lane's opt-in pattern).
+            bots_group: self.bots_enabled,
             factory_specs: crate::factory_view::stored_spec_count(&self.factory_graph),
             factory_runs,
             factory_running: crate::factory_view::FactoryRunCounts::of(&runs).running,
