@@ -498,8 +498,11 @@ impl UserChoiceBroker {
                 };
             }
         }
-        let waited = match request.timeout_s {
-            Some(seconds) => tokio::time::timeout(Duration::from_secs_f64(seconds), &mut rx).await,
+        let waited = match deadline_ms {
+            Some(deadline) => {
+                let remaining = Duration::from_millis(deadline.saturating_sub(now_ms()));
+                tokio::time::timeout(remaining, &mut rx).await
+            }
             None => Ok((&mut rx).await),
         };
         let settled = match waited {
