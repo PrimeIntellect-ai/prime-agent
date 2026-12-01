@@ -49,6 +49,9 @@ url = "2"
 # `test-util` (tokio time pause) is test-only: the goal backoff-wake tests
 # drive the 10s/20s windows through the paused clock.
 tokio = { workspace = true, features = ["test-util"] }
+# The login-completion test installs a hermetic process-shared catalog
+# (`ModelCatalog::with_urls`) against a loopback server.
+pa-models = { path = "../pa-models" }
 
 [lints.clippy]
 # pa-cli keeps its OWN lints table (not `workspace = true`): the

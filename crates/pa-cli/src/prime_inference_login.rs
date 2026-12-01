@@ -222,6 +222,17 @@ async fn complete_login(
         ));
     }
     let team_status = select_team(&mut auth, inputs, api_key, ui).await;
+    // A fresh install's startup refresh ran before auth.json existed, so
+    // the shared catalog's Prime Inference layer never populated (and a
+    // team switch changes the header the layer fetches under): refresh
+    // under the just-written credentials, awaited so the models are there
+    // when the login panel closes — no restart or hourly tick needed.
+    pa_core::models::catalog_for(Some(&inputs.agent_dir.join("models.json")))
+        .refresh_with_credentials(
+            true,
+            pa_core::models::prime_credentials_for_dir(inputs.agent_dir).as_ref(),
+        )
+        .await;
     ProviderAuthOutcome::Status(format!(
         "Saved API key for {}. Credentials saved to {}. {team_status}",
         inputs.provider_name,
@@ -1142,5 +1153,222 @@ mod tests {
         let (_, auth, prompts) = ui.logs();
         assert!(auth.is_empty(), "no browser URL on the failed browser");
         assert_eq!(prompts, vec![FALLBACK_PROMPT.to_string()]);
+    }
+
+    /// A loopback catalog server: every request head lands in the log
+    /// (headers included) and the answer is chosen by request path.
+    struct CatalogServer {
+        port: u16,
+        requests: Arc<tokio::sync::watch::Sender<Vec<String>>>,
+        _task: tokio::task::JoinHandle<()>,
+    }
+
+    impl CatalogServer {
+        async fn start() -> Self {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind catalog server");
+            let port = listener.local_addr().expect("catalog addr").port();
+            let requests: Arc<tokio::sync::watch::Sender<Vec<String>>> =
+                Arc::new(tokio::sync::watch::Sender::new(Vec::new()));
+            let log = Arc::clone(&requests);
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let log = Arc::clone(&log);
+                    tokio::spawn(async move {
+                        let mut buffer = [0u8; 8_192];
+                        let mut read = 0usize;
+                        loop {
+                            let Ok(n) = socket.read(&mut buffer[read..]).await else {
+                                return;
+                            };
+                            if n == 0 {
+                                return;
+                            }
+                            read += n;
+                            if buffer[..read].windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                            if read == buffer.len() {
+                                break;
+                            }
+                        }
+                        let head = String::from_utf8_lossy(&buffer[..read]).to_string();
+                        log.send_modify(|log| log.push(head.clone()));
+                        let body = if head.starts_with("GET /api/v1/models") {
+                            pi_catalog_payload()
+                        } else {
+                            provider_catalog_payload()
+                        };
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = socket.write_all(response.as_bytes()).await;
+                        let _ = socket.flush().await;
+                    });
+                }
+            });
+            Self {
+                port,
+                requests,
+                _task: task,
+            }
+        }
+
+        fn url(&self, path: &str) -> String {
+            format!("http://127.0.0.1:{}{path}", self.port)
+        }
+
+        fn recorded(&self) -> Vec<String> {
+            self.requests.borrow().clone()
+        }
+
+        async fn wait_for(&self, count: usize) {
+            self.requests
+                .subscribe()
+                .wait_for(|log| log.len() >= count)
+                .await
+                .expect("the server owns the request log");
+        }
+    }
+
+    /// The live-shaped Prime Inference `/models` payload: every compiled
+    /// entry with full specs (enough to pass the catalog coverage gate).
+    fn pi_catalog_payload() -> String {
+        let data: Vec<serde_json::Value> = pa_models::transports::prime_inference_offline_entries()
+            .iter()
+            .map(|model| {
+                serde_json::json!({
+                    "id": model.id,
+                    "display_name": model.name,
+                    "pricing": {
+                        "input_usd_per_mtok": model.cost.input.as_f64(),
+                        "output_usd_per_mtok": model.cost.output.as_f64(),
+                    },
+                    "specs": {
+                        "context_window": model.context_window,
+                        "max_output_tokens": model.max_tokens,
+                        "supports_reasoning": model.reasoning,
+                        "modalities": {"input": ["text"], "output": ["text"]},
+                    },
+                })
+            })
+            .collect();
+        serde_json::json!({"data": data}).to_string()
+    }
+
+    /// A minimal valid provider catalog (one pinned anthropic transport).
+    fn provider_catalog_payload() -> String {
+        let anthropic = pa_models::transports::compiled_models()
+            .iter()
+            .find(|model| model.provider == "anthropic")
+            .expect("compiled anthropic")
+            .clone();
+        serde_json::json!({
+            "schemaVersion": 1,
+            "models": [{
+                "id": anthropic.id,
+                "name": anthropic.name,
+                "api": anthropic.api,
+                "provider": anthropic.provider,
+                "baseUrl": anthropic.base_url,
+                "reasoning": anthropic.reasoning,
+                "input": ["text"],
+                "cost": {
+                    "input": anthropic.cost.input.as_f64(),
+                    "output": anthropic.cost.output.as_f64(),
+                    "cacheRead": anthropic.cost.cache_read.as_f64(),
+                    "cacheWrite": anthropic.cost.cache_write.as_f64(),
+                },
+                "contextWindow": anthropic.context_window,
+                "maxTokens": anthropic.max_tokens,
+            }]
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn the_login_completion_refreshes_the_catalog_with_the_new_credentials() {
+        // The fresh-install sequence: no auth.json, the daemon's startup
+        // refresh runs without credentials (the Prime Inference layer is
+        // skipped, no cache is written), then the login writes auth.json
+        // and its completion must refresh under the new credentials.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let agent_dir = dir.path().join("agent");
+        std::fs::create_dir_all(agent_dir.join("models")).expect("models dir");
+        let server = CatalogServer::start().await;
+        // The hermetic process-shared catalog: both fetch layers point at
+        // the loopback server.
+        let catalog = Arc::new(pa_models::ModelCatalog::with_urls(
+            Some(agent_dir.join("models")),
+            Some(dir.path().join("bundled")),
+            &server.url("/catalog"),
+            &server.url("/api/v1"),
+        ));
+        pa_core::models::install_catalog(&agent_dir.join("models.json"), catalog);
+
+        // Startup with no credentials: only the public layer fetches.
+        let _ = pa_core::models::startup_refresh(&agent_dir);
+        server.wait_for(1).await;
+        assert!(
+            server
+                .recorded()
+                .iter()
+                .all(|head| !head.contains("GET /api/v1/models")),
+            "startup without credentials never fetches the Prime Inference catalog"
+        );
+        assert!(!agent_dir
+            .join("models/prime-inference-models-cache.json")
+            .exists());
+
+        // The login: a pasted key plus a team pick (the team header lands
+        // before the completion refresh fires).
+        let http = ScriptedHttp::new(vec![
+            whoami_ok(),
+            (
+                teams_request(),
+                200,
+                r#"{"total_count":1,"data":[{"teamId":"t-1","name":"Team One","slug":"one","role":"member"}]}"#,
+            ),
+        ]);
+        let ui = ScriptedUi::new(
+            vec![Some("sk-new".to_string())],
+            vec![TeamChoice::Team(PrimeTeamCredential {
+                slug: Some("one".to_string()),
+                role: Some("member".to_string()),
+                ..team("t-1", "Team One")
+            })],
+        );
+        assert!(matches!(
+            login(&agent_dir, &ui, &http, None, None).await,
+            ProviderAuthOutcome::Status(_)
+        ));
+
+        // The completion refreshed the Prime Inference layer under the new
+        // credentials: the credentialed request landed and the cache was
+        // written (on the unfixed login path neither happens before a
+        // restart or the hourly tick).
+        let credentialed = server
+            .recorded()
+            .into_iter()
+            .find(|head| head.contains("GET /api/v1/models"))
+            .expect("the login completion refreshed the Prime Inference catalog");
+        let lowered = credentialed.to_ascii_lowercase();
+        assert!(
+            lowered.contains("authorization: bearer sk-new"),
+            "the refresh rode the just-written key: {credentialed}"
+        );
+        assert!(
+            lowered.contains("x-prime-team-id: t-1"),
+            "the refresh rode the picked team: {credentialed}"
+        );
+        assert!(agent_dir
+            .join("models/prime-inference-models-cache.json")
+            .exists());
     }
 }

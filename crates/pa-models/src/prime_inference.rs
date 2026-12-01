@@ -23,7 +23,8 @@ pub const PRIME_INFERENCE_BASE_URL: &str = "https://api.pinference.ai/api/v1";
 
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
-/// Minimum share of compiled entries a live fetch must cover.
+/// Minimum share of the compiled entries a live fetch lists that the built
+/// catalog must cover.
 const MIN_CATALOG_COVERAGE: f64 = 0.5;
 
 const CACHE_FILE: &str = "prime-inference-models-cache.json";
@@ -182,7 +183,7 @@ struct WireItem {
     #[serde(default)]
     pricing: WirePricing,
     #[serde(default)]
-    specs: WireSpecs,
+    specs: Option<WireSpecs>,
     /// The raw `supported_parameters` list: non-strings drop during
     /// sanitization, so a mixed array must not fail the whole item. Feeds
     /// the tool-capability filter and the reasoning controls.
@@ -274,15 +275,8 @@ pub fn parse_prime_inference_model_catalog(
     };
     let mut entries = Vec::with_capacity(items.len());
     let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    let mut null_specs: Vec<&str> = Vec::new();
     for item in items {
         let Ok(wire) = serde_json::from_value::<WireItem>(item.clone()) else {
-            if let (Some(serde_json::Value::Null), Some(id)) = (
-                item.get("specs"),
-                item.get("id").and_then(serde_json::Value::as_str),
-            ) {
-                null_specs.push(id);
-            }
             continue;
         };
         if wire.id.is_empty() || wire.id.chars().count() > 1_024 {
@@ -333,11 +327,17 @@ pub fn parse_prime_inference_model_catalog(
                     .to_string()
             })
             .filter(|name| !name.is_empty());
-        let has_specs = wire.specs.context_window.is_some()
-            && wire.specs.max_output_tokens.is_some()
-            && wire.specs.supports_reasoning.is_some()
-            && !wire.specs.modalities.input.is_empty()
-            && !wire.specs.modalities.output.is_empty();
+        // A `null` specs object parses as absent: the entry keeps no live
+        // shape and `build_prime_inference_models` falls back to the
+        // compiled template (the gateway rows the live catalog ships
+        // without specs).
+        let specs = wire.specs.as_ref().filter(|specs| {
+            specs.context_window.is_some()
+                && specs.max_output_tokens.is_some()
+                && specs.supports_reasoning.is_some()
+                && !specs.modalities.input.is_empty()
+                && !specs.modalities.output.is_empty()
+        });
         let reasoning_spec = wire
             .reasoning
             .as_ref()
@@ -376,23 +376,17 @@ pub fn parse_prime_inference_model_catalog(
             reasoning_mandatory,
             ..PrimeInferenceEntry::default()
         };
-        if has_specs {
-            let context_window = positive_integer(wire.specs.context_window).unwrap_or_default();
-            let max_tokens = positive_integer(wire.specs.max_output_tokens)
+        if let Some(specs) = specs {
+            let context_window = positive_integer(specs.context_window).unwrap_or_default();
+            let max_tokens = positive_integer(specs.max_output_tokens)
                 .map(|max| max.min(context_window))
                 .unwrap_or_default();
             entry.context_window = Some(context_window);
             entry.max_tokens = Some(max_tokens);
-            entry.vision = Some(wire.specs.modalities.input.iter().any(|m| m == "image"));
-            entry.reasoning = wire.specs.supports_reasoning;
+            entry.vision = Some(specs.modalities.input.iter().any(|m| m == "image"));
+            entry.reasoning = specs.supports_reasoning;
         }
         entries.push(entry);
-    }
-    if !null_specs.is_empty() {
-        tracing::warn!(
-            models = ?null_specs,
-            "dropped Prime Inference models whose /models entry has null specs"
-        );
     }
     if entries.is_empty() && !allow_empty {
         return Err("Prime Inference model catalog is empty".into());
@@ -554,20 +548,35 @@ pub fn build_prime_inference_models(
             compat: Some(compat),
         });
     }
-    // Coverage gate: the float round-trip is the intended computation;
-    // `ceil()` fits `usize` for any real catalog.
+    // Coverage gate: only the compiled templates the live catalog actually
+    // lists are comparable — an account's catalog legitimately offers fewer
+    // models than the compiled table (null-specs gateway rows, team
+    // entitlements), and those must not drag the hosted coverage below the
+    // threshold.
+    let covered = models
+        .iter()
+        .filter(|model| templates.contains_key(&model.id.to_ascii_lowercase()))
+        .count();
+    // An explicit minimum (the private-entitlements lane) stays
+    // authoritative, including the ungated `Some(0)`.
+    if let Some(minimum) = minimum_models {
+        return (covered >= minimum).then_some(models);
+    }
+    // Private ids never ship compiled, so the template match alone keeps
+    // `comparable` on the same entries the loop above built.
+    let comparable = entries
+        .iter()
+        .filter(|entry| templates.contains_key(&entry.id.to_ascii_lowercase()))
+        .count();
+    // The float round-trip is the intended computation; `ceil()` fits
+    // `usize` for any real catalog.
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_precision_loss,
         clippy::cast_sign_loss
     )]
-    let minimum_models = minimum_models
-        .unwrap_or_else(|| ((bundled.len() as f64) * MIN_CATALOG_COVERAGE).ceil() as usize);
-    let covered = models
-        .iter()
-        .filter(|model| templates.contains_key(&model.id.to_ascii_lowercase()))
-        .count();
-    (covered >= minimum_models).then_some(models)
+    let minimum = ((comparable as f64) * MIN_CATALOG_COVERAGE).ceil() as usize;
+    (covered > 0 && covered >= minimum).then_some(models)
 }
 
 /// Replace the base list's prime-inference section with the live models.
@@ -762,7 +771,8 @@ mod tests {
         ]});
         let entries = parse_prime_inference_model_catalog(&value, false).expect("kept rest");
         assert_eq!(entries.len(), 1);
-        // Routes without tool support or with null specs drop; an
+        // Routes without tool support drop; a null specs object parses as
+        // absent (the build falls back to the compiled template); an
         // undeclared parameter list stays.
         let mut with_tools = wire_entry("z-ai/glm-5.3", 1.0, 2.0);
         with_tools["supported_parameters"] =
@@ -775,7 +785,13 @@ mod tests {
         let value = json!({"data": [with_tools, without_tools, null_specs, undeclared]});
         let entries = parse_prime_inference_model_catalog(&value, false).expect("entries");
         let ids: Vec<&str> = entries.iter().map(|entry| entry.id.as_str()).collect();
-        assert_eq!(ids, vec!["z-ai/glm-5.3", "qwen/qwen3.8-max"]);
+        assert_eq!(
+            ids,
+            vec!["z-ai/glm-5.3", "openai/gpt-5.6", "qwen/qwen3.8-max"]
+        );
+        let null_specs_entry = &entries[1];
+        assert!(null_specs_entry.context_window.is_none());
+        assert!(null_specs_entry.reasoning.is_none());
         assert!(parse_prime_inference_model_catalog(&json!({"data": []}), false).is_err());
         assert!(parse_prime_inference_model_catalog(&json!({"data": []}), true).is_ok());
         assert!(parse_prime_inference_model_catalog(&json!({}), false).is_err());
@@ -815,11 +831,26 @@ mod tests {
         assert_eq!(built.len(), 60);
         assert!(built.iter().all(|m| m.provider == "prime-inference"));
 
+        // A thin catalog is the account's view, not a degraded fetch: the
+        // gate judges the fetch against the compiled entries it lists, so
+        // five listed models build (the old absolute-share gate rejected
+        // any fetch under half the compiled table).
         let thin: Vec<&str> = compiled.iter().map(|m| m.id.as_str()).take(5).collect();
         let entries = parse_prime_inference_model_catalog(&payload(&thin), false).expect("entries");
+        let built = build_prime_inference_models(&compiled, &entries, false, None)
+            .expect("a thin account catalog builds");
+        assert_eq!(built.len(), 5);
+
+        // A fetch that lists nothing the compiled table knows builds no
+        // comparable model: the gate still rejects it.
+        let unknown = json!({"data": [{
+            "id": "gateway/unknown-model",
+            "pricing": {"input_usd_per_mtok": 1.0, "output_usd_per_mtok": 1.0},
+        }]});
+        let entries = parse_prime_inference_model_catalog(&unknown, false).expect("entries");
         assert!(
             build_prime_inference_models(&compiled, &entries, false, None).is_none(),
-            "coverage gate rejects thin fetches"
+            "coverage gate rejects a fetch with no comparable models"
         );
 
         let unknown = json!({"data": [{
@@ -830,6 +861,58 @@ mod tests {
         let built =
             build_prime_inference_models(&compiled, &entries, false, Some(0)).expect("built");
         assert_eq!(built.len(), 0, "entry without template and specs dropped");
+    }
+
+    #[test]
+    fn null_specs_rows_fall_back_to_templates_and_pass_the_gate() {
+        let compiled = transports::prime_inference_offline_entries();
+        // A live-shaped catalog: hosted rows (half with null specs) plus
+        // gateway rows the compiled table never shipped (null specs).
+        let mut data = Vec::new();
+        for (index, model) in compiled.iter().take(60).enumerate() {
+            let mut entry = json!({
+                "id": model.id,
+                "display_name": model.name,
+                "pricing": {"input_usd_per_mtok": 1.0, "output_usd_per_mtok": 2.0},
+            });
+            entry["specs"] = if index % 2 == 0 {
+                json!({
+                    "context_window": 200_000,
+                    "max_output_tokens": 32_768,
+                    "supports_reasoning": true,
+                    "modalities": {"input": ["text"], "output": ["text"]},
+                })
+            } else {
+                Value::Null
+            };
+            data.push(entry);
+        }
+        data.push(json!({
+            "id": "gateway/null-specs-only",
+            "pricing": {"input_usd_per_mtok": 1.0, "output_usd_per_mtok": 2.0},
+            "specs": null,
+        }));
+        let value = json!({"data": data});
+        let entries = parse_prime_inference_model_catalog(&value, false).expect("entries");
+        // The null-specs rows parse (the old parser dropped them wholesale,
+        // which starved the coverage gate and rejected the whole catalog).
+        assert_eq!(entries.len(), 61);
+        let built = build_prime_inference_models(&compiled, &entries, false, None)
+            .expect("the gate passes (60 covered of 60 comparable)");
+        assert_eq!(built.len(), 60);
+        // The gateway-only row cannot build (no template, no specs).
+        assert!(!built.iter().any(|m| m.id == "gateway/null-specs-only"));
+        // A null-specs hosted row builds from its compiled template's shape.
+        let fallback = built
+            .iter()
+            .find(|m| m.id == compiled[1].id)
+            .expect("the null-specs hosted row built");
+        assert_eq!(fallback.context_window, compiled[1].context_window);
+        assert_eq!(fallback.max_tokens, compiled[1].max_tokens);
+        assert_eq!(
+            fallback.input.contains(&ModelInput::Image),
+            compiled[1].input.contains(&ModelInput::Image)
+        );
     }
 
     #[test]

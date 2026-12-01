@@ -1,0 +1,2 @@
+- Fixed the Prime Inference model catalog staying empty after `/login` on a fresh install: the login completion now refreshes the catalog under the just-written credentials (a team switch included), so Prime-hosted and internal models appear without a restart or the hourly refresh.
+- Fixed the live Prime Inference catalog being rejected wholesale when the `/models` endpoint ships gateway rows with `specs: null`: those rows now fall back to their compiled template specs, and the coverage gate only judges the models the catalog actually lists.
