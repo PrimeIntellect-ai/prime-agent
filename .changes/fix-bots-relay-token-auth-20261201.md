@@ -1,0 +1,1 @@
+- The bots relay's registration token moved out of settings.json into the auth storage: store it with `prime-agent bots relay set` (clear it with `prime-agent bots relay clear`); a `bots.relay.token` setting is no longer read.

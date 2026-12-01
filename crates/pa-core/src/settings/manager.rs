@@ -1433,8 +1433,8 @@ mod tests {
     /// must be an `https` origin with a host (plain `http` is loopback
     /// only; anything else reads as unset, so the guest-side self-pause
     /// stays off and no token rides a clear-text URL), userinfo, a query,
-    /// or a fragment refuses it too, and the token and the idle minutes
-    /// tolerate every malformed shape.
+    /// or a fragment refuses it too, and the idle minutes tolerate every
+    /// malformed shape.
     #[test]
     fn bots_relay_settings_read_the_global_scope_strictly() {
         let dir = tempfile::tempdir().unwrap();
@@ -1451,7 +1451,6 @@ mod tests {
             let manager = SettingsManager::create(&cwd, &agent_dir);
             (
                 manager.get_bots_relay_url(),
-                manager.get_bots_relay_token(),
                 manager.get_bots_self_pause_minutes(),
             )
         };
@@ -1461,36 +1460,31 @@ mod tests {
         std::fs::create_dir_all(&agent_dir).unwrap();
         let manager = SettingsManager::create(&cwd, &agent_dir);
         assert_eq!(manager.get_bots_relay_url(), None);
-        assert_eq!(manager.get_bots_relay_token(), None);
         assert_eq!(manager.get_bots_self_pause_minutes(), None);
 
         assert_eq!(
             read(r#"{"bots": {"relay": {"url": "https://relay.example/"}}}"#),
-            (Some("https://relay.example/".to_string()), None, None)
+            (Some("https://relay.example/".to_string()), None)
         );
-        // A trimmed URL with a token and minutes.
+        // A trimmed URL with minutes.
         assert_eq!(
             read(
-                r#"{"bots": {"relay": {"url": " https://relay.example ", "token": " t "}, "selfPauseMinutes": 3}}"#
+                r#"{"bots": {"relay": {"url": " https://relay.example "}, "selfPauseMinutes": 3}}"#
             ),
-            (
-                Some("https://relay.example".to_string()),
-                Some("t".to_string()),
-                Some(3)
-            )
+            (Some("https://relay.example".to_string()), Some(3))
         );
         // A plain http origin is allowed only on loopback (a local relay).
         assert_eq!(
             read(r#"{"bots": {"relay": {"url": "http://127.0.0.1:8080"}}}"#),
-            (Some("http://127.0.0.1:8080".to_string()), None, None)
+            (Some("http://127.0.0.1:8080".to_string()), None)
         );
         assert_eq!(
             read(r#"{"bots": {"relay": {"url": "http://localhost:9000"}}}"#),
-            (Some("http://localhost:9000".to_string()), None, None)
+            (Some("http://localhost:9000".to_string()), None)
         );
         assert_eq!(
             read(r#"{"bots": {"relay": {"url": "http://[::1]:8080"}}}"#),
-            (Some("http://[::1]:8080".to_string()), None, None)
+            (Some("http://[::1]:8080".to_string()), None)
         );
         // Wrong shapes stay unset.
         for document in [
@@ -1509,16 +1503,12 @@ mod tests {
             r#"{"bots": {"relay": {"url": "https://relay.example/?token=x"}}}"#,
             r#"{"bots": {"relay": {"url": "https://relay.example/#fragment"}}}"#,
         ] {
-            let (url, _, _) = read(document);
+            let (url, _) = read(document);
             assert_eq!(url, None, "{document} reads as unset");
         }
-        // An empty token reads as unset; a non-number window as unset.
+        // A non-number window reads as unset.
         assert_eq!(
-            read(r#"{"bots": {"relay": {"url": "https://r.example", "token": " "}}}"#).1,
-            None
-        );
-        assert_eq!(
-            read(r#"{"bots": {"selfPauseMinutes": "10"}}"#).2,
+            read(r#"{"bots": {"selfPauseMinutes": "10"}}"#).1,
             None,
             "a string window reads as unset"
         );

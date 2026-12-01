@@ -886,16 +886,14 @@ async fn a_relay_configured_spawn_arms_the_guest_self_pause() {
         dir.path().join("settings.json"),
         serde_json::json!({
             "bots": {
-                "relay": {
-                    "url": format!("http://{address}"),
-                    "token": "relay-owner-token",
-                },
+                "relay": { "url": format!("http://{address}") },
                 "selfPauseMinutes": 3,
             }
         })
         .to_string(),
     )
     .unwrap();
+    super::manager::store_relay_token(dir.path(), Some("relay-owner-token")).unwrap();
 
     let spawned = manager.spawn(&spec("bot-relay")).await.unwrap();
     let sandbox_id = spawned.sandbox_id.clone().unwrap();
@@ -1053,15 +1051,13 @@ async fn deleting_a_bot_clears_its_relay_wakeups() {
         dir.path().join("settings.json"),
         serde_json::json!({
             "bots": {
-                "relay": {
-                    "url": format!("http://{address}"),
-                    "token": "relay-owner-token",
-                }
+                "relay": { "url": format!("http://{address}") }
             }
         })
         .to_string(),
     )
     .unwrap();
+    super::manager::store_relay_token(dir.path(), Some("relay-owner-token")).unwrap();
     let spawned = manager.spawn(&spec("bot-relay-delete")).await.unwrap();
     let bot_id = spawned.bot_id.clone();
 
@@ -1143,7 +1139,7 @@ async fn a_relay_host_already_in_use_fails_the_spawn() {
         dir.path().join("settings.json"),
         serde_json::json!({
             "bots": {
-                "relay": { "url": "https://key0.example.com", "token": "t" },
+                "relay": { "url": "https://key0.example.com" },
                 "selfPauseMinutes": 3,
             }
         })
@@ -1175,7 +1171,7 @@ async fn a_relay_added_after_the_spawn_reaches_the_existing_sandbox() {
         dir.path().join("settings.json"),
         serde_json::json!({
             "bots": {
-                "relay": { "url": "https://relay.example", "token": "t" },
+                "relay": { "url": "https://relay.example" },
                 "selfPauseMinutes": 3,
             }
         })

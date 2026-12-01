@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use futures::stream::{self, StreamExt};
-use pa_core::auth::PRIME_INFERENCE_PROVIDER_ID;
+use pa_core::auth::{AuthCredential, AuthStorage, PRIME_INFERENCE_PROVIDER_ID};
 use pa_core::cron::parse_iso_millis;
 use serde_json::{json, Value};
 use tokio::time::Instant;
@@ -3117,10 +3117,41 @@ fn guest_provider(record: &BotRecord) -> &str {
         .map_or(PRIME_INFERENCE_PROVIDER_ID, |(provider, _)| provider)
 }
 
+/// The auth storage entry that holds the relay's registration token
+/// (`prime-agent bots relay set`).
+pub const RELAY_TOKEN_AUTH_ID: &str = "prime-agent-bots-relay";
+
+/// Store the relay's registration token, or remove it with `None`. True
+/// when a token was stored before. Blocking.
+///
+/// # Errors
+/// Returns an error when the auth storage cannot be read or written.
+pub fn store_relay_token(agent_dir: &Path, token: Option<&str>) -> Result<bool> {
+    let mut auth = AuthStorage::create(agent_dir);
+    if let Some(error) = auth.load_error() {
+        bail!("the auth storage could not be read: {error}");
+    }
+    let stored = auth.has(RELAY_TOKEN_AUTH_ID);
+    match token {
+        Some(token) => auth.set(
+            RELAY_TOKEN_AUTH_ID,
+            AuthCredential::ApiKey {
+                key: token.to_string(),
+                prime_team: None,
+            },
+        ),
+        None => auth.remove(RELAY_TOKEN_AUTH_ID),
+    }
+    if let Some(error) = auth.drain_errors().into_iter().next() {
+        bail!("the relay token was not saved: {error}");
+    }
+    Ok(stored)
+}
+
 /// The relay self-pause settings: `bots.relay.url` (the relay; unset
-/// turns the guest-side self-pause off), `bots.relay.token` (the
-/// registration credential), and `bots.selfPauseMinutes` (the idle
-/// window; `0` disables it).
+/// turns the guest-side self-pause off), the registration token from the
+/// auth storage ([`RELAY_TOKEN_AUTH_ID`]), and `bots.selfPauseMinutes`
+/// (the idle window; `0` disables it).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SelfPauseSettings {
     pub url: String,
@@ -3129,12 +3160,19 @@ pub(crate) struct SelfPauseSettings {
 }
 
 impl SelfPauseSettings {
-    /// Read from the global settings of `agent_dir`.
+    /// Read from the global settings and the auth storage of `agent_dir`.
     fn read(agent_dir: &Path) -> Self {
         let settings = pa_core::settings::SettingsManager::create(agent_dir, agent_dir);
+        let token = match AuthStorage::create(agent_dir)
+            .get_all()
+            .credential(RELAY_TOKEN_AUTH_ID)
+        {
+            Some(AuthCredential::ApiKey { key, .. }) if !key.is_empty() => Some(key),
+            _ => None,
+        };
         Self {
             url: settings.get_bots_relay_url().unwrap_or_default(),
-            token: settings.get_bots_relay_token(),
+            token,
             minutes: settings
                 .get_bots_self_pause_minutes()
                 .unwrap_or(super::self_pause::DEFAULT_IDLE_MINUTES),
