@@ -1281,6 +1281,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/release
       - name: Download the nightly refresh payload
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -1289,12 +1293,9 @@ jobs:
       - name: Refresh the rolling nightly release
         env:
           GH_TOKEN: ${{ github.token }}
-          # gh resolves the repo from the git remote - absent: this job never
-          # checks out - or GH_REPO, and never from GITHUB_REPOSITORY, so
-          # without this row every `gh release ...` call below dies with
-          # "failed to run git: not a git repository" (probe-pinned: the gate
-          # fix alone let the job run and its first gh call failed exactly
-          # so).
+          # Keep GH_REPO explicit so gh calls never depend on git remote
+          # discovery (and local workflow tests can run this step outside a git
+          # checkout).
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
@@ -1325,6 +1326,7 @@ jobs:
           if gh release view nightly --json assets > "$state/release.json"; then
             jq -e '.assets | type == "array" and all(.[]; .name | type == "string")' "$state/release.json" >/dev/null
             jq -r '.assets[].name' "$state/release.json" > "$state/assets"
+            current=""
             # The newest-wins guard protects the CURRENT beta.json, and it
             # fails CLOSED: a release that carries a beta.json we cannot read
             # is never clobbered (Bugbot: a discarded download failure fell
@@ -1387,6 +1389,14 @@ jobs:
                 exit 0
               fi
             fi
+            # Prune old versioned beta assets BEFORE uploading so the rolling
+            # release stays well below GitHub's hard 1,000-asset cap and
+            # self-heals even if it is already at the cap.
+            python3 scripts/release/prune_nightly_assets.py \
+              --repo "$GH_REPO" \
+              --tag nightly \
+              --target-version "$RELEASE_VERSION" \
+              --current-version "$current"
             gh release upload nightly \
               release-out/prime-agent-*.tar.gz \
               release-out/prime-agent-*.tgz \
