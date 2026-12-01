@@ -494,48 +494,62 @@ fn load_cross_spec_index(path: Option<&Path>) -> CrossSpecIndex {
     )
 }
 
+#[derive(Debug, Default)]
+struct CrossSpecCache {
+    stamp: Option<(SystemTime, u64)>,
+    generation: u64,
+    index: Arc<CrossSpecIndex>,
+}
+
 /// The cross index for one catalog instance, loaded from the provider
-/// cache file and reloaded when that snapshot changes (keyed by mtime
-/// and byte length). Unchanged snapshots keep the cached parse; when the
-/// chain's provider refresh replaces the file, the next Prime Inference
-/// parse sees the new catalog.
+/// cache file and reloaded when that snapshot appears, changes, or is
+/// removed (keyed by mtime and byte length). Unchanged snapshots keep
+/// the cached parse; every reload increments `generation` so cached
+/// Prime Inference snapshots reparse against the updated catalog.
 #[derive(Debug, Default)]
 struct LazyCrossSpecIndex {
     path: Option<PathBuf>,
-    cache: std::sync::Mutex<Option<(SystemTime, u64, Arc<CrossSpecIndex>)>>,
+    cache: std::sync::Mutex<CrossSpecCache>,
 }
 
 impl LazyCrossSpecIndex {
     fn new(provider_catalog_path: Option<PathBuf>) -> Self {
         Self {
             path: provider_catalog_path,
-            cache: std::sync::Mutex::new(None),
+            cache: std::sync::Mutex::new(CrossSpecCache::default()),
         }
     }
 
-    fn get(&self) -> Arc<CrossSpecIndex> {
-        let Some(path) = self.path.as_deref() else {
-            return Arc::new(CrossSpecIndex::default());
-        };
-        let Ok(metadata) = std::fs::metadata(path) else {
-            return Arc::new(CrossSpecIndex::default());
-        };
-        let Ok(modified) = metadata.modified() else {
-            return Arc::new(CrossSpecIndex::default());
-        };
-        let len = metadata.len();
+    fn current(&self) -> (u64, Arc<CrossSpecIndex>) {
         let mut cache = self
             .cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((seen_modified, seen_len, index)) = cache.as_ref() {
-            if *seen_modified == modified && *seen_len == len {
-                return Arc::clone(index);
-            }
+        let stamp = self.path.as_deref().and_then(|path| {
+            let metadata = std::fs::metadata(path).ok()?;
+            let modified = metadata.modified().ok()?;
+            Some((modified, metadata.len()))
+        });
+        if cache.stamp == stamp {
+            return (cache.generation, Arc::clone(&cache.index));
         }
-        let index = Arc::new(load_cross_spec_index(Some(path)));
-        *cache = Some((modified, len, Arc::clone(&index)));
-        index
+        let index = match stamp {
+            Some(_) => Arc::new(load_cross_spec_index(self.path.as_deref())),
+            None => Arc::new(CrossSpecIndex::default()),
+        };
+        cache.stamp = stamp;
+        cache.generation += 1;
+        cache.index = Arc::clone(&index);
+        (cache.generation, index)
+    }
+
+    fn current_generation(&self) -> u64 {
+        self.current().0
+    }
+
+    #[cfg(test)]
+    fn get(&self) -> Arc<CrossSpecIndex> {
+        self.current().1
     }
 }
 
@@ -763,13 +777,21 @@ pub fn merge_prime_inference_models(bundled: &[Model], live: Option<&[Model]>) -
     }
 }
 
+#[derive(Clone)]
+struct ParsedSnapshot {
+    cross_spec_generation: u64,
+    models: Arc<Vec<Model>>,
+}
+
 /// The scope-keyed Prime Inference catalog: one last-good snapshot per
 /// credential+team scope, fetched live with credentials. The snapshot keeps
 /// the scope's private routes, so it is the private-model authorization. The
 /// coverage gate counts only public templates: an empty or thin response
 /// keeps the last-good snapshot instead of wiping the public routes.
 pub struct PrimeInferenceCatalog {
-    cache: CatalogCache<Vec<Model>>,
+    cache: CatalogCache<ParsedSnapshot>,
+    cross_specs: Arc<LazyCrossSpecIndex>,
+    reparse_lock: std::sync::Mutex<()>,
 }
 
 impl PrimeInferenceCatalog {
@@ -777,35 +799,7 @@ impl PrimeInferenceCatalog {
     /// as templates.
     #[must_use]
     pub fn new(models_dir: Option<PathBuf>) -> Self {
-        let templates = Arc::new(transports::prime_inference_offline_entries());
-        let cache_path = models_dir.as_ref().map(|dir| dir.join(CACHE_FILE));
-        let cross_specs = Arc::new(LazyCrossSpecIndex::new(
-            models_dir.map(|dir| dir.join(PROVIDER_CATALOG_CACHE_FILE)),
-        ));
-        let parse_templates = Arc::clone(&templates);
-        let parse_cross_specs = Arc::clone(&cross_specs);
-        let parse: crate::cache::CatalogParse<Vec<Model>> = Arc::new(move |payload, _scope| {
-            let entries = parse_prime_inference_model_catalog(payload, false)?;
-            build_prime_inference_models(
-                &parse_templates,
-                &entries,
-                true,
-                None,
-                &parse_cross_specs.get(),
-            )
-            .ok_or_else(|| "Prime Inference catalog coverage gate failed".to_string())
-        });
-        Self {
-            cache: CatalogCache::new(
-                &format!("{PRIME_INFERENCE_BASE_URL}/models"),
-                cache_path,
-                Arc::new(CatalogFetcher::with_limits(
-                    crate::fetch::FETCH_TIMEOUT,
-                    MAX_RESPONSE_BYTES,
-                )),
-                parse,
-            ),
-        }
+        Self::with_base_url(models_dir, PRIME_INFERENCE_BASE_URL)
     }
 
     /// [`PrimeInferenceCatalog::new`] with an explicit API base URL (test
@@ -819,16 +813,16 @@ impl PrimeInferenceCatalog {
         ));
         let parse_templates = Arc::clone(&templates);
         let parse_cross_specs = Arc::clone(&cross_specs);
-        let parse: crate::cache::CatalogParse<Vec<Model>> = Arc::new(move |payload, _scope| {
+        let parse: crate::cache::CatalogParse<ParsedSnapshot> = Arc::new(move |payload, _scope| {
             let entries = parse_prime_inference_model_catalog(payload, false)?;
-            build_prime_inference_models(
-                &parse_templates,
-                &entries,
-                true,
-                None,
-                &parse_cross_specs.get(),
-            )
-            .ok_or_else(|| "Prime Inference catalog coverage gate failed".to_string())
+            let (cross_spec_generation, cross) = parse_cross_specs.current();
+            let models =
+                build_prime_inference_models(&parse_templates, &entries, true, None, &cross)
+                    .ok_or_else(|| "Prime Inference catalog coverage gate failed".to_string())?;
+            Ok(ParsedSnapshot {
+                cross_spec_generation,
+                models: Arc::new(models),
+            })
         });
         Self {
             cache: CatalogCache::new(
@@ -840,6 +834,8 @@ impl PrimeInferenceCatalog {
                 )),
                 parse,
             ),
+            cross_specs,
+            reparse_lock: std::sync::Mutex::new(()),
         }
     }
 
@@ -857,10 +853,37 @@ impl PrimeInferenceCatalog {
         self.cache.stored_scope()
     }
 
+    /// Reparse the cached snapshot when the provider-catalog cross index has
+    /// advanced past the generation that built `snapshot`.
+    fn ensure_current_cross_specs(
+        &self,
+        scope: &str,
+        snapshot: &ParsedSnapshot,
+    ) -> Option<Vec<Model>> {
+        if snapshot.cross_spec_generation == self.cross_specs.current_generation() {
+            return Some(snapshot.models.as_ref().clone());
+        }
+        let _guard = self
+            .reparse_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let generation = self.cross_specs.current_generation();
+        let current = self.cache.get(scope)?;
+        if current.cross_spec_generation == generation {
+            return Some(current.models.as_ref().clone());
+        }
+        self.cache.reparse();
+        self.cache
+            .get(scope)
+            .map(|updated| updated.models.as_ref().clone())
+    }
+
     /// The last-good snapshot for a scope, or None (callers fall back to the
     /// compiled offline entries).
     pub fn get(&self, credentials: &PrimeInferenceCredentials) -> Option<Vec<Model>> {
-        self.cache.get(&self.scope_for(credentials))
+        let scope = self.scope_for(credentials);
+        let snapshot = self.cache.get(&scope)?;
+        self.ensure_current_cross_specs(&scope, &snapshot)
     }
 
     /// Clear one scope's cache (revocation, logout).
@@ -882,16 +905,19 @@ impl PrimeInferenceCatalog {
         if let Some(team_id) = &credentials.team_id {
             headers.push(("X-Prime-Team-ID".to_string(), team_id.clone()));
         }
-        self.cache
+        let scope = self.scope_for(credentials);
+        let snapshot = self
+            .cache
             .refresh(
-                &self.scope_for(credentials),
+                &scope,
                 RefreshOptions {
                     force,
                     headers,
                     is_current: None,
                 },
             )
-            .await
+            .await?;
+        self.ensure_current_cross_specs(&scope, &snapshot)
     }
 }
 
