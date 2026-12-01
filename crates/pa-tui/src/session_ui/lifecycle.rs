@@ -171,6 +171,10 @@ impl SessionUi {
             bots_catalog: Vec::new(),
             bots_dock_request: None,
             bots_catalog_request: 0,
+            bots_enabled: options
+                .client_settings
+                .as_ref()
+                .is_some_and(|settings| settings.bots_enabled()),
             bot_link_closed: false,
             subagents_focused: false,
             activity_group: crate::chrome::ActivityGroup::Subagents,

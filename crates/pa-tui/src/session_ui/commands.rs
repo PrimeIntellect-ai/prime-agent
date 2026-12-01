@@ -413,6 +413,18 @@ impl SessionUi {
                             self.error_row(&format!("{error:#}"), view);
                             return Ok(());
                         }
+                        // The dock's gate follows the write live: the
+                        // cached flag flips, the summary repaint mounts
+                        // (with a fresh roster fetch) or unmounts the
+                        // group on this very frame — no client restart.
+                        // A focused selection on the now-hidden group
+                        // heals inside the same repaint (the goal
+                        // group's own unmount rule).
+                        self.bots_enabled = enabled;
+                        if enabled {
+                            self.spawn_bots_dock_refresh();
+                        }
+                        self.update_subagent_summary(view);
                         let note = if enabled {
                             "Bots are enabled: new sandbox spawns are admitted. Existing bots keep their lifecycle (collect, delete) either way."
                         } else {

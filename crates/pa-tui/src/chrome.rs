@@ -95,8 +95,10 @@ pub enum ActivityGroup {
     Subagents,
     Heartbeats,
     Bash,
-    /// The sandbox bots this daemon owns (the `/bots` page's roster). The group always renders
-    /// — the bots lane ships with the daemon — and opens the full bots page.
+    /// The sandbox bots this daemon owns (the `/bots` page's roster). The
+    /// group renders exactly while `bots.enabled` is on (the bot-spawn
+    /// opt-in; a disabled gate mounts no bots row anywhere) and opens
+    /// the full bots page.
     Bots,
     /// The machines page: live factory runs. Its group renders exactly
     /// while the daemon advertises the `factory_activity` lane (the
@@ -157,6 +159,13 @@ pub struct ActivityDock {
     pub bots_alive: usize,
     /// Each bot as one `<name> <state>` item (the expanded row).
     pub bots_items: Vec<String>,
+    /// Whether the bots group renders at all: the `bots.enabled`
+    /// opt-in gate (off by default — the operator's directive: the
+    /// bots lane stays invisible until the user turns it on).
+    /// A disabled gate mounts no bots group anywhere: no row, no
+    /// traversal, no click, no page — the factory group's opt-in
+    /// pattern, one lane over.
+    pub bots_group: bool,
     /// The current session's stored factory specs (the expanded factory
     /// row's breakdown; the collapsed segment counts live runs only).
     pub factory_specs: usize,
@@ -190,9 +199,10 @@ impl ActivityDock {
     /// The groups this dock renders — left to right collapsed, top to
     /// bottom expanded — and the Up/Down traversal order. The subagents,
     /// heartbeats, and shells groups always render (an empty one reads its
-    /// zero count or its dimmed row and stays traversable); the factory
-    /// group renders exactly while the daemon advertises the
-    /// `factory_activity` lane (the opt-in gate), and the goal group
+    /// zero count or its dimmed row and stays traversable); the bots
+    /// group renders exactly while `bots.enabled` is on (the opt-in
+    /// gate), the factory group exactly while the daemon advertises the
+    /// `factory_activity` lane (its own opt-in gate), and the goal group
     /// exactly while a live goal keeps its row mounted.
     #[must_use]
     pub fn groups(&self) -> Vec<ActivityGroup> {
@@ -200,8 +210,10 @@ impl ActivityDock {
             ActivityGroup::Subagents,
             ActivityGroup::Heartbeats,
             ActivityGroup::Bash,
-            ActivityGroup::Bots,
         ];
+        if self.bots_group {
+            groups.push(ActivityGroup::Bots);
+        }
         if self.factory_group {
             groups.push(ActivityGroup::Factory);
         }

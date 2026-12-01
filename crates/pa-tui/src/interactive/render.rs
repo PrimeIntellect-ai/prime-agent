@@ -35,7 +35,17 @@ pub(super) fn apply_startup_chrome(view: &mut AgentView, options: &InteractiveOp
     view.chrome.chat_name = crate::chrome::display_name(&view.chrome.cwd);
     view.chrome.show_manage = !options.no_session;
     view.chrome.tray_depth = options.session_rlm_depth;
-    view.chrome.activity = Some(crate::chrome::ActivityDock::default());
+    // The placeholder dock carries the same bots gate the landed dock
+    // will: a disabled `bots.enabled` shows no bots row before the
+    // attach either, so the placeholder never flashes a group the real
+    // dock then unmounts.
+    view.chrome.activity = Some(crate::chrome::ActivityDock {
+        bots_group: options
+            .client_settings
+            .as_ref()
+            .is_some_and(|settings| settings.bots_enabled()),
+        ..crate::chrome::ActivityDock::default()
+    });
 }
 
 /// The tmux keyboard notice (TS `checkTmuxKeyboardSetup`): warn once per start when tmux runs
