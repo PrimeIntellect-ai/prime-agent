@@ -820,4 +820,30 @@ mod tests {
             "the first live model substitutes"
         );
     }
+
+    #[test]
+    fn a_private_default_the_team_no_longer_entitles_skips_the_live_fallback() {
+        // A private default that lost its entitlement is a team miss, not an
+        // endpoint miss: the chain falls to the preferred default (or the
+        // first available), never an arbitrary live entry.
+        let live = vec![
+            model("prime-inference", "anthropic/claude-something", "Live"),
+            model("prime-inference", "z-ai/glm-5.3", "Compiled Default"),
+        ];
+        let available = vec![model("prime-inference", "z-ai/glm-5.3", "Compiled Default")];
+        let options = InitialModelOptions {
+            cli_provider: None,
+            cli_model: None,
+            default_provider: Some("prime-inference"),
+            default_model_id: Some("internal/glm-5.3-fast"),
+            all_models: &live,
+            available_models: &available,
+            live_models: &live,
+        };
+        let resolved = find_initial_model(&options).expect("the preferred default resolves");
+        assert_eq!(
+            resolved.id, "z-ai/glm-5.3",
+            "a lost private entitlement lands on the preferred default, not a live entry"
+        );
+    }
 }
