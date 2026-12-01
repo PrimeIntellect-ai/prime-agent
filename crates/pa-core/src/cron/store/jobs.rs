@@ -495,10 +495,6 @@ impl AgentCronJobStore {
             .filter_map(|job| job.next_run_at.as_deref().and_then(parse_iso_millis))
             .min())
     }
-
-    pub fn next_active_run_at(&self) -> Option<u64> {
-        self.try_next_active_run_at().ok().flatten()
-    }
 }
 
 #[cfg(test)]

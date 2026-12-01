@@ -360,15 +360,17 @@ impl<H: AgentCronSchedulerHooks + 'static> AgentCronScheduler<H> {
                 if core.stopped.load(Ordering::SeqCst) {
                     return;
                 }
+                // Register wake waiter before `run_due_at` so a mutation or stop
+                // arriving mid-run is captured instead of sitting through backoff.
+                let retry_notified = core.wake.notified();
+                tokio::pin!(retry_notified);
+                retry_notified.as_mut().enable();
                 if let Err(error) = core.run_due_at(core.hooks.now()).await {
                     tracing::warn!(
                         %error,
                         backoff_ms = error_backoff_ms,
                         "cron scheduler run_due_at failed; backing off before retry"
                     );
-                    let retry_notified = core.wake.notified();
-                    tokio::pin!(retry_notified);
-                    retry_notified.as_mut().enable();
                     if core.stopped.load(Ordering::SeqCst) {
                         return;
                     }
@@ -806,5 +808,29 @@ mod tests {
         fn now(&self) -> u64 {
             *self.now.lock().unwrap()
         }
+    }
+
+    #[tokio::test]
+    async fn corrupt_store_fails_closed_on_next_active_run_at_and_stops_cleanly() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(AgentCronJobStore::new(dir.path().to_path_buf()));
+        let jobs_file = dir.path().join("scheduled-jobs.json");
+        std::fs::write(&jobs_file, b"{corrupt").unwrap();
+        assert!(
+            store.try_next_active_run_at().is_err(),
+            "corrupt store must fail closed on try_next_active_run_at"
+        );
+        let runs = Arc::new(AtomicUsize::new(0));
+        let scheduler = AgentCronScheduler::new(
+            Arc::clone(&store),
+            Arc::new(CountingHooks {
+                runs: Arc::clone(&runs),
+                outcomes: Mutex::new(Vec::new()),
+            }),
+        );
+        scheduler.start().await;
+        tokio::time::sleep(tokio::time::Duration::from_millis(30)).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        scheduler.stop().await;
     }
 }
