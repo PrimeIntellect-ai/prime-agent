@@ -256,7 +256,7 @@ async fn print_model_provider_flag_never_picks_live_prime_inference_model() {
     )
     .unwrap();
 
-    let pi_key = "synthetic-pi-key";
+    let pi_key = dir.path().to_string_lossy().into_owned();
     let live_entries: Vec<serde_json::Value> =
         pa_models::transports::prime_inference_offline_entries()
             .iter()
@@ -284,7 +284,7 @@ async fn print_model_provider_flag_never_picks_live_prime_inference_model() {
     );
     let snapshot = json!({
         "url": format!("{}/models", pa_core::models::PRIME_INFERENCE_BASE_URL),
-        "scope": pa_models::prime_inference::scope_key(pi_key, ""),
+        "scope": pa_models::prime_inference::scope_key(&pi_key, ""),
         "fetchedAt": 1_000_000_000_000u64,
         "payload": {"data": live_entries},
     });
