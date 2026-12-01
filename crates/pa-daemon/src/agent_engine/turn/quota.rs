@@ -71,9 +71,14 @@ impl AgentSessionEngine {
         let Some(wiring) = self.cron_wiring() else {
             return false;
         };
-        let matches_job = wiring
-            .store
-            .list()
+        let jobs = match wiring.store.try_list() {
+            Ok(jobs) => jobs,
+            Err(error) => {
+                eprintln!("failed to read cron store while cancelling quota resume job: {error}");
+                return false;
+            }
+        };
+        let matches_job = jobs
             .iter()
             .any(|job| job.id == job_id && job.status == pa_core::cron::JobStatus::Active);
         if matches_job {
@@ -116,10 +121,20 @@ impl AgentSessionEngine {
             .clone();
         let now_ms = crate::util::now_ms();
         if let Some(park) = &existing {
-            let wake_armed = park
-                .job_id
-                .as_deref()
-                .is_some_and(|job_id| self.quota_wake_job_active(job_id));
+            let wake_armed = match park.job_id.as_deref() {
+                Some(job_id) => match self.quota_wake_job_active(job_id) {
+                    Ok(active) => active,
+                    Err(error) => {
+                        eprintln!(
+                            "pa-daemon: failed to read cron store while checking quota wake job: {error}"
+                        );
+                        // Fail closed: keep the persisted wake reference rather than treating
+                        // an unreadable store as a vanished wake and rebuilding a duplicate.
+                        true
+                    }
+                },
+                None => false,
+            };
             if park.resume_at_ms > now_ms {
                 // A live park whose wake is still armed owns the resume; a vanished
                 // wake (a `/cron` cancel) is rebuilt.
@@ -335,15 +350,18 @@ impl AgentSessionEngine {
         }
     }
 
-    pub(in crate::agent_engine) fn quota_wake_job_active(&self, job_id: &str) -> bool {
+    pub(in crate::agent_engine) fn quota_wake_job_active(
+        &self,
+        job_id: &str,
+    ) -> anyhow::Result<bool> {
         let Some(wiring) = self.cron_wiring() else {
-            return false;
+            return Ok(false);
         };
-        wiring
+        Ok(wiring
             .store
-            .list()
+            .try_list()?
             .iter()
-            .any(|job| job.id == job_id && job.status == pa_core::cron::JobStatus::Active)
+            .any(|job| job.id == job_id && job.status == pa_core::cron::JobStatus::Active))
     }
 
     /// Record the parked transition in the session log, so a restart

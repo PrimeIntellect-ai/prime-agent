@@ -759,3 +759,146 @@ async fn reopen_with_pause_until_reset_true_still_restores_active_park() {
     assert_eq!(store.list()[0].status, pa_core::cron::JobStatus::Active);
     engine.dispose_kernel().await;
 }
+
+#[tokio::test]
+async fn corrupt_cron_store_keeps_persisted_quota_park_wake_without_clobbering() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let engine = park_engine(dir.path());
+    let message = quota_failure_message(Some("rate_limit"), Some(3_600_000));
+    engine
+        .park_for_quota_reset(&message, "abort")
+        .await
+        .expect("the initial park fires");
+    let before = engine
+        .quota_park
+        .lock()
+        .expect("park state")
+        .clone()
+        .expect("parked");
+    let job_id = before.job_id.clone().expect("armed wake job id");
+
+    // Seed the persisted session file with an assistant entry + quota park entry
+    // referencing `job_id`, then corrupt `scheduled-jobs.json`.
+    let session_file = dir.path().join("session.jsonl");
+    let manager = std::sync::Arc::new(tokio::sync::Mutex::new(
+        pa_core::session::manager::SessionManager::open(dir.path(), dir.path(), &session_file),
+    ));
+    manager
+        .lock()
+        .await
+        .append_message(pa_types::session::AgentMessage::Assistant(
+            pa_types::ai::AssistantMessage {
+                content: vec![pa_types::ai::AssistantContentBlock::Text(
+                    pa_types::ai::TextContent {
+                        text: "seed".to_string(),
+                        text_signature: None,
+                        rest: Map::default(),
+                    },
+                )],
+                api: "faux".to_string(),
+                provider: "faux".to_string(),
+                model: "faux-1".to_string(),
+                response_model: None,
+                response_id: None,
+                diagnostics: None,
+                usage: pa_types::ai::Usage::default(),
+                stop_reason: pa_types::ai::StopReason::Stop,
+                stop_reason_raw: None,
+                error_message: None,
+                timestamp: 2,
+                rest: Map::default(),
+            },
+        ))
+        .expect("seed assistant entry");
+    engine
+        .append_quota_park_entry(
+            Some(std::sync::Arc::clone(&manager)),
+            before.resume_at_ms,
+            before.park_count,
+            Some(&job_id),
+            Some("battery"),
+        )
+        .await
+        .expect("persist park entry");
+
+    let jobs_file = dir
+        .path()
+        .join("artifacts")
+        .join(pa_core::cron::store::SESSION_SCHEDULED_JOBS_FILENAME);
+    let corrupt = b"{corrupt scheduled jobs";
+    std::fs::write(&jobs_file, corrupt).unwrap();
+
+    // Repeat failure while parked must fail closed: keep the existing wake id
+    // and never overwrite the corrupt cron store.
+    let repeat = engine
+        .park_for_quota_reset(&message, "abort")
+        .await
+        .expect("still parked");
+    assert!(repeat
+        .status_message
+        .starts_with("Session is parked until "));
+    let after = engine
+        .quota_park
+        .lock()
+        .expect("park state")
+        .clone()
+        .expect("still parked");
+    assert_eq!(after.job_id.as_deref(), Some(job_id.as_str()));
+    assert_eq!(std::fs::read(&jobs_file).unwrap(), corrupt);
+
+    // Restoring the park from disk in a fresh engine with a corrupt cron store
+    // must keep the persisted wake id instead of treating it as missing or overwriting it.
+    let restored_store =
+        std::sync::Arc::new(pa_core::cron::store::AgentCronJobStore::for_session_artifacts());
+    restored_store.register_session_artifact("park-session", &dir.path().join("artifacts"));
+    let restored_engine = std::sync::Arc::new(
+        AgentSessionEngine::new(AgentEngineConfig {
+            cwd: dir.path().to_path_buf(),
+            agent_dir: dir.path().join("agent"),
+            provider: None,
+            model: None,
+            api_key: None,
+            thinking: None,
+            session_dir: None,
+            session_file: Some(session_file.clone()),
+            faux_script: Some(serde_json::json!({ "responses": ["ack"] }).to_string()),
+            supervisor_link: Some(SupervisorLinkConfig {
+                socket_path: dir.path().join("supervisor.sock"),
+                active_session_id: "active-park".to_string(),
+                worker_token: "token".to_string(),
+            }),
+            telemetry_disabled: None,
+            cron_store: Some(pa_core::session_engine::runtime_wiring::KernelCronWiring {
+                store: restored_store,
+                binding: None,
+                mutation_hook: None,
+            }),
+            queued_steering_probe: None,
+        })
+        .unwrap(),
+    );
+    restored_engine.register_arc();
+    let model = restored_engine.resolve_model().expect("faux model");
+    restored_engine
+        .ensure_core_session_async(&model)
+        .await
+        .expect("restore core session");
+    let restored = restored_engine
+        .quota_park
+        .lock()
+        .expect("park state")
+        .clone()
+        .expect("park restored");
+    assert_eq!(restored.job_id.as_deref(), Some(job_id.as_str()));
+    assert_eq!(std::fs::read(&jobs_file).unwrap(), corrupt);
+    let reopened =
+        pa_core::session::manager::SessionManager::open(dir.path(), dir.path(), &session_file);
+    assert_eq!(
+        reopened
+            .latest_quota_park()
+            .and_then(|entry| entry.job_id)
+            .as_deref(),
+        Some(job_id.as_str()),
+        "restore must not append a null jobId entry over the persisted wake id"
+    );
+}

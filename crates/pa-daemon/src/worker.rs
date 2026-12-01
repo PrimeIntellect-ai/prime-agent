@@ -665,13 +665,22 @@ impl Worker {
                             .active_session_id
                             .clone()
                     };
-                    jobs_store.list().into_iter().any(|job| {
-                        job.active_session_id == active_session_id
-                            && matches!(
-                                job.status,
-                                pa_core::cron::JobStatus::Active | pa_core::cron::JobStatus::Paused
-                            )
-                    })
+                    match jobs_store.try_list() {
+                        Ok(jobs) => jobs.into_iter().any(|job| {
+                            job.active_session_id == active_session_id
+                                && matches!(
+                                    job.status,
+                                    pa_core::cron::JobStatus::Active
+                                        | pa_core::cron::JobStatus::Paused
+                                )
+                        }),
+                        Err(error) => {
+                            eprintln!(
+                                "pa-daemon: failed to read cron store for registered-jobs probe; deferring passivation: {error}"
+                            );
+                            true
+                        }
+                    }
                 }));
                 // The live compaction summary-delta sink: every summarizer
                 // text delta reaches clients as one ephemeral frame (never

@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::state::{
-    merge_fresh_jobs, read_jobs_state, recover_interrupted_in_state, with_state_locks,
-    write_jobs_state,
+    merge_fresh_jobs, read_jobs_state, recover_interrupted_in_state, try_read_jobs_state,
+    with_state_locks, write_jobs_state,
 };
 use super::{
     AgentCronDispatchRecord, AgentCronJobStore, CronJobsState, SESSION_SCHEDULED_JOBS_FILENAME,
@@ -61,7 +61,7 @@ impl AgentCronJobStore {
         with_state_locks(
             std::slice::from_ref(&path),
             || -> anyhow::Result<Vec<AgentCronJob>> {
-                let mut state = read_jobs_state(&path);
+                let mut state = try_read_jobs_state(&path)?;
                 let mut recovered = Vec::new();
                 if !state.dispatches.is_empty() {
                     recover_interrupted_in_state(&mut state, now, &mut recovered, None);
@@ -90,10 +90,11 @@ impl AgentCronJobStore {
         }
         let paths: Vec<PathBuf> = artifact_files.values().cloned().collect();
         let with_locks = with_state_locks(&paths, || -> anyhow::Result<()> {
-            let current_by_session_id: HashMap<String, CronJobsState> = artifact_files
-                .iter()
-                .map(|(session_id, path)| (session_id.clone(), read_jobs_state(path)))
-                .collect();
+            let mut current_by_session_id: HashMap<String, CronJobsState> =
+                HashMap::with_capacity(artifact_files.len());
+            for (session_id, path) in &artifact_files {
+                current_by_session_id.insert(session_id.clone(), try_read_jobs_state(path)?);
+            }
             let incoming_by_id: HashMap<&str, &AgentCronJob> =
                 jobs.iter().map(|job| (job.id.as_str(), job)).collect();
             let mut merged_by_session_id: HashMap<String, Vec<AgentCronJob>> = HashMap::new();
@@ -214,5 +215,30 @@ mod tests {
             .unwrap();
         // Both jobs share the session file (the rebind moved both), so both cancel.
         assert_eq!(cancelled.len(), 2);
+    }
+
+    #[test]
+    fn session_artifact_corrupt_partition_fails_closed_without_clobbering() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = AgentCronJobStore::for_session_artifacts();
+        let artifacts_a = dir.path().join("a");
+        let artifacts_b = dir.path().join("b");
+        std::fs::create_dir_all(&artifacts_a).unwrap();
+        std::fs::create_dir_all(&artifacts_b).unwrap();
+        store.register_session_artifact("session-1", &artifacts_a);
+        store.register_session_artifact("session-2", &artifacts_b);
+        let now = 1_700_000_000_000;
+        let job_a = store.create(&input("job a", "every 10m", now)).unwrap();
+        let file_a = artifacts_a.join(SESSION_SCHEDULED_JOBS_FILENAME);
+        let file_b = artifacts_b.join(SESSION_SCHEDULED_JOBS_FILENAME);
+        let before_a = std::fs::read(&file_a).unwrap();
+        let corrupt_b = b"{corrupt partition";
+        std::fs::write(&file_b, corrupt_b).unwrap();
+
+        assert!(store.recover_session_artifact("session-2", now).is_err());
+        assert!(store.create(&input("job c", "every 10m", now)).is_err());
+        assert!(store.cancel(&job_a.id, now + 1).is_err());
+        assert_eq!(std::fs::read(&file_a).unwrap(), before_a);
+        assert_eq!(std::fs::read(&file_b).unwrap(), corrupt_b);
     }
 }

@@ -204,18 +204,29 @@ impl<H: AgentCronSchedulerHooks + 'static> SchedulerCore<H> {
         end_dispatch: Option<Box<dyn FnOnce() + Send>>,
     ) -> Option<&'static str> {
         let outcome = async {
-            let Some(job) = self.store.get_claimed_job(&dispatch.job.id) else {
-                if let Err(error) = self.store.record_dispatch_result(
-                    &dispatch.id,
-                    &DispatchResultOptions {
-                        now: Some(self.hooks.now()),
-                        outcome: "skipped",
-                        error: None,
-                    },
-                ) {
-                    tracing::warn!(%error, "cron dispatch result not saved");
+            let job = match self.store.try_get_claimed_job(&dispatch.job.id) {
+                Ok(Some(job)) => job,
+                Ok(None) => {
+                    if let Err(error) = self.store.record_dispatch_result(
+                        &dispatch.id,
+                        &DispatchResultOptions {
+                            now: Some(self.hooks.now()),
+                            outcome: "skipped",
+                            error: None,
+                        },
+                    ) {
+                        tracing::warn!(%error, "cron dispatch result not saved");
+                    }
+                    return Some("skipped");
                 }
-                return Some("skipped");
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        job_id = %dispatch.job.id,
+                        "failed to read claimed cron job; skipping dispatch"
+                    );
+                    return Some("skipped");
+                }
             };
             let mut run_error: Option<String> = None;
             let run_result = match self.hooks.run_job(&job).await {
