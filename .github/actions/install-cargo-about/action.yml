@@ -74,7 +74,7 @@ runs:
         "${install_dir}/${bin_name}" --version
         echo "${path_entry}" >> "${GITHUB_PATH}"
     - name: Save cargo-about cache
-      if: steps.cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+      if: steps.cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/cargo-about-0.9.3
