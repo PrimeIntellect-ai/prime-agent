@@ -107,7 +107,7 @@ jobs:
       - name: The release bot token (a GitHub App installation, never a user PAT)
         if: env.HAS_RELEASE_BOT == 'true'
         id: app-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ secrets.RELEASE_BOT_CLIENT_ID }}
           private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
@@ -237,11 +237,15 @@ jobs:
           fi
           # The rolling nightly release's beta.json (informational: the
           # published channel state; the counter comes from the ledger).
+          # Use the GitHub API asset `.url` with `Accept: application/octet-stream`
+          # so authenticated downloads succeed on both public and private repos.
           if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/nightly" \
-               | jq -e '[.assets[] | select(.name == "beta.json")][0].browser_download_url // empty' \
+               | jq -e -r '[.assets[] | select(.name == "beta.json")][0].url // empty' \
                > "${out}/beta-url" 2>/dev/null && [ -s "${out}/beta-url" ]; then
-            curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" \
-              "$(tr -d '"' < "${out}/beta-url")" -o "${out}/beta.json"
+            curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/octet-stream" \
+              "$(cat "${out}/beta-url")" -o "${out}/beta.json"
             echo "rolling nightly beta.json: $(jq -c . "${out}/beta.json")"
           else
             echo "no rolling nightly release yet: the channel starts empty"
