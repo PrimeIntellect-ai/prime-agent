@@ -5,7 +5,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+use std::time::SystemTime;
 
 use hmac::{Hmac, KeyInit, Mac};
 use pa_types::ai::{
@@ -494,26 +495,48 @@ fn load_cross_spec_index(path: Option<&Path>) -> CrossSpecIndex {
 }
 
 /// The cross index for one catalog instance, loaded from the provider
-/// cache file on first use and shared by every later parse: the provider
-/// snapshot lands with the chain's own refresh, so a lazy read can see a
-/// file an eager constructor read would have missed.
+/// cache file and reloaded when that snapshot changes: the chain's own
+/// refresh replaces the file, and a later Prime Inference parse must see
+/// the new catalog (a `OnceLock` here froze the first snapshot for the
+/// process lifetime, so new catalog models kept conservative specs until
+/// a restart).
 #[derive(Debug, Default)]
 struct LazyCrossSpecIndex {
     path: Option<PathBuf>,
-    index: OnceLock<Arc<CrossSpecIndex>>,
+    cache: std::sync::Mutex<Option<(SystemTime, u64, Arc<CrossSpecIndex>)>>,
 }
 
 impl LazyCrossSpecIndex {
     fn new(provider_catalog_path: Option<PathBuf>) -> Self {
         Self {
             path: provider_catalog_path,
-            index: OnceLock::new(),
+            cache: std::sync::Mutex::new(None),
         }
     }
 
-    fn get(&self) -> &CrossSpecIndex {
-        self.index
-            .get_or_init(|| Arc::new(load_cross_spec_index(self.path.as_deref())))
+    fn get(&self) -> Arc<CrossSpecIndex> {
+        let Some(path) = self.path.as_deref() else {
+            return Arc::new(CrossSpecIndex::default());
+        };
+        let Ok(metadata) = std::fs::metadata(path) else {
+            return Arc::new(CrossSpecIndex::default());
+        };
+        let Ok(modified) = metadata.modified() else {
+            return Arc::new(CrossSpecIndex::default());
+        };
+        let len = metadata.len();
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((seen_modified, seen_len, index)) = cache.as_ref() {
+            if *seen_modified == modified && *seen_len == len {
+                return Arc::clone(index);
+            }
+        }
+        let index = Arc::new(load_cross_spec_index(Some(path)));
+        *cache = Some((modified, len, Arc::clone(&index)));
+        index
     }
 }
 
@@ -769,7 +792,7 @@ impl PrimeInferenceCatalog {
                 &entries,
                 true,
                 None,
-                parse_cross_specs.get(),
+                &parse_cross_specs.get(),
             )
             .ok_or_else(|| "Prime Inference catalog coverage gate failed".to_string())
         });
@@ -804,7 +827,7 @@ impl PrimeInferenceCatalog {
                 &entries,
                 true,
                 None,
-                parse_cross_specs.get(),
+                &parse_cross_specs.get(),
             )
             .ok_or_else(|| "Prime Inference catalog coverage gate failed".to_string())
         });
@@ -1204,6 +1227,56 @@ mod tests {
     }
 
     #[test]
+    fn the_cross_index_reloads_when_the_provider_cache_file_changes() {
+        // The chain's provider refresh REPLACES the cache file; a later
+        // Prime Inference parse must see the new catalog, not the first
+        // snapshot the process read (the OnceLock freeze the review
+        // caught).
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PROVIDER_CATALOG_CACHE_FILE);
+        let snapshot = |id: &str| {
+            json!({
+                "url": "https://example.com/catalog",
+                "scope": "public",
+                "fetchedAt": 1,
+                "payload": {"schemaVersion": 1, "models": [{
+                    "id": id, "name": id, "api": "openai-completions",
+                    "provider": "openai", "baseUrl": "https://api.openai.com/v1",
+                    "reasoning": true, "input": ["text"],
+                    "cost": {"input": 1, "output": 2, "cacheRead": 0, "cacheWrite": 0},
+                    "contextWindow": 400_000, "maxTokens": 50_000,
+                }]}
+            })
+        };
+        std::fs::write(&path, snapshot("first-model").to_string()).unwrap();
+        let lazy = LazyCrossSpecIndex::new(Some(path.clone()));
+        let first = lazy.get();
+        assert!(
+            first.resolve("openai/first-model").is_some(),
+            "the first snapshot is indexed"
+        );
+        assert!(
+            first.resolve("openai/second-model").is_none(),
+            "the second model is not in the first snapshot"
+        );
+        // The provider refresh replaces the file (a different mtime, or
+        // the same mtime with a different length on coarse-mtime
+        // filesystems).
+        std::fs::write(
+            &path,
+            snapshot("first-model-second-model-longer").to_string(),
+        )
+        .unwrap();
+        let second = lazy.get();
+        assert!(
+            second
+                .resolve("openai/first-model-second-model-longer")
+                .is_some(),
+            "the replaced snapshot is indexed"
+        );
+    }
+
+    #[test]
     fn the_cross_index_loads_from_the_provider_cache_file() {
         let dir = tempfile::tempdir().unwrap();
         // The snapshot the chain's provider cache writes beside
@@ -1228,8 +1301,8 @@ mod tests {
         )
         .unwrap();
         let lazy = LazyCrossSpecIndex::new(Some(dir.path().join(PROVIDER_CATALOG_CACHE_FILE)));
-        let specs = lazy
-            .get()
+        let index = lazy.get();
+        let specs = index
             .resolve("openai/test-file-model")
             .expect("the snapshot payload indexes by provider/id");
         assert_eq!(specs.context_window, 300_000);
