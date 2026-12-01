@@ -1,0 +1,1 @@
+- Fixed Prime Inference gateway models with dot version numbers or omitted display names falling back to conservative limits or raw IDs: they now match native provider catalog entries (including dot-to-dash versions) to adopt clean display names and real limits without importing unconfirmed thinking maps.
