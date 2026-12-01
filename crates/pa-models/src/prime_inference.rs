@@ -404,23 +404,33 @@ pub fn parse_prime_inference_model_catalog(
     Ok(entries)
 }
 
-/// The specs a live row can adopt from the provider catalog: the shape of
-/// one non-prime-inference model in the chain's provider catalog cache.
+/// The specs a live row can adopt from the provider catalog: display
+/// name, context window, output limit, input modalities, and reasoning
+/// flag of one non-prime-inference model in the chain's provider catalog
+/// cache. `thinking_level_map` is excluded because undeclared routes use
+/// `default_compat()` (`supports_reasoning_effort: Some(false)`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CrossSpecs {
+    name: String,
     context_window: u64,
     max_tokens: u64,
     input: Vec<ModelInput>,
     reasoning: bool,
-    thinking_level_map: Option<ThinkingLevelMap>,
 }
 
-/// The provider-catalog cross index: a live row the endpoint ships with
-/// null specs and no compiled template adopts the real specs of the
-/// provider catalog's model for the same id, instead of the conservative
-/// defaults. Every non-prime-inference model is indexed under two
-/// lowercase keys: `provider/id` (a Prime Inference row id is
-/// `provider/model`) and its full id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResolvedCrossSpecs<'a> {
+    specs: &'a CrossSpecs,
+    adopt_name: bool,
+}
+
+/// The provider-catalog cross index: a live row with missing metadata and no
+/// compiled template adopts `context_window`, `max_tokens`, input modalities,
+/// and `reasoning` (and `name` for native provider matches) from the provider
+/// catalog's model for the same id before falling back to conservative
+/// defaults. Every non-prime-inference model is indexed under two lowercase
+/// keys: `provider/id` (a Prime Inference row id is `provider/model`) and its
+/// full id.
 #[derive(Debug, Default)]
 pub struct CrossSpecIndex {
     by_provider_id: HashMap<String, CrossSpecs>,
@@ -440,11 +450,11 @@ impl CrossSpecIndex {
                 continue;
             }
             let specs = CrossSpecs {
+                name: model.name,
                 context_window: model.context_window,
                 max_tokens: model.max_tokens,
                 input: model.input,
                 reasoning: model.reasoning,
-                thinking_level_map: model.thinking_level_map,
             };
             index
                 .by_provider_id
@@ -458,12 +468,33 @@ impl CrossSpecIndex {
         index
     }
 
-    /// Resolve a live row id, in order: a catalog model matching
-    /// `(provider, id)` as `provider/id`, then a catalog model whose full
-    /// id matches.
-    fn resolve(&self, id: &str) -> Option<&CrossSpecs> {
+    /// Resolve a live row id, in order: an exact native `(provider, id)`
+    /// match as `provider/id`, a native `(provider, id)` match with dots in
+    /// the model portion normalized to dashes, then an aggregator catalog
+    /// model whose full id matches. Only native matches adopt display names
+    /// because aggregators prefix names with the vendor.
+    fn resolve(&self, id: &str) -> Option<ResolvedCrossSpecs<'_>> {
         let id = id.to_ascii_lowercase();
-        self.by_provider_id.get(&id).or_else(|| self.by_id.get(&id))
+        if let Some(specs) = self.by_provider_id.get(&id) {
+            return Some(ResolvedCrossSpecs {
+                specs,
+                adopt_name: true,
+            });
+        }
+        if let Some((provider, model)) = id.split_once('/').filter(|(_, model)| model.contains('.'))
+        {
+            let dashed = model.replace('.', "-");
+            if let Some(specs) = self.by_provider_id.get(&format!("{provider}/{dashed}")) {
+                return Some(ResolvedCrossSpecs {
+                    specs,
+                    adopt_name: true,
+                });
+            }
+        }
+        self.by_id.get(&id).map(|specs| ResolvedCrossSpecs {
+            specs,
+            adopt_name: false,
+        })
     }
 }
 
@@ -572,7 +603,7 @@ fn default_compat() -> ModelCompat {
 
 /// Build the live model list from fetched entries against the compiled
 /// templates. `None` means the coverage gate rejected the result. Rows
-/// with null specs and no compiled template adopt the provider catalog's
+/// with missing specs and no compiled template adopt the provider catalog's
 /// specs from `cross_specs` before the conservative defaults.
 ///
 /// # Panics
@@ -598,26 +629,26 @@ pub fn build_prime_inference_models(
         }
         let template = templates.get(&entry.id.to_ascii_lowercase()).copied();
         // A served row is never dropped for missing metadata. When the
-        // endpoint ships a gateway row with null specs and no compiled
-        // template exists yet (a model newer than this build), the row
-        // first adopts the provider catalog's specs for the same model
-        // id; a row with no match anywhere builds with conservative
+        // endpoint omits display_name or specs and no compiled template
+        // exists yet (a model newer than this build), the row first fills
+        // missing fields from the provider catalog's specs for the same
+        // model id; a row with no match anywhere builds with conservative
         // defaults: a 128K window keeps the route usable without risking
         // oversized requests.
-        let cross = if template.is_none() && entry.context_window.is_none() {
-            cross_specs.resolve(&entry.id)
-        } else {
-            None
-        };
+        let needs_cross =
+            template.is_none() && (entry.name.is_none() || entry.context_window.is_none());
+        let cross = needs_cross
+            .then(|| cross_specs.resolve(&entry.id))
+            .flatten();
         let context_window = entry
             .context_window
             .or_else(|| template.map(|t| t.context_window))
-            .or_else(|| cross.map(|specs| specs.context_window))
+            .or_else(|| cross.map(|resolved| resolved.specs.context_window))
             .unwrap_or(FALLBACK_CONTEXT_WINDOW);
         let max_tokens = entry
             .max_tokens
             .or_else(|| template.map(|t| t.max_tokens))
-            .or_else(|| cross.map(|specs| specs.max_tokens))
+            .or_else(|| cross.map(|resolved| resolved.specs.max_tokens))
             .unwrap_or(FALLBACK_MAX_TOKENS)
             .min(context_window);
         let anthropic = entry.id.to_ascii_lowercase().starts_with("anthropic/");
@@ -651,13 +682,12 @@ pub fn build_prime_inference_models(
             }
         }
         // Live declarations rebuild the thinking levels; routes without
-        // declarations keep the stale template map, then the provider
-        // catalog's map.
+        // declarations keep only a compiled template's map (never
+        // `cross_specs`, because undeclared gateway rows use
+        // `default_compat()` with `supports_reasoning_effort: Some(false)`).
         let thinking_level_map = match &controls {
             Some(controls) => controls.thinking_level_map.clone(),
-            None => template
-                .and_then(|t| t.thinking_level_map.clone())
-                .or_else(|| cross.and_then(|specs| specs.thinking_level_map.clone())),
+            None => template.and_then(|t| t.thinking_level_map.clone()),
         };
         let cache_read = entry.cache_read.or_else(|| {
             template.map(|t| t.cost.cache_read.as_f64()).or({
@@ -683,8 +713,9 @@ pub fn build_prime_inference_models(
                 template.map(|t| t.input.iter().any(|mode| matches!(mode, ModelInput::Image)))
             })
             .or_else(|| {
-                cross.map(|specs| {
-                    specs
+                cross.map(|resolved| {
+                    resolved
+                        .specs
                         .input
                         .iter()
                         .any(|mode| matches!(mode, ModelInput::Image))
@@ -697,6 +728,13 @@ pub fn build_prime_inference_models(
                 .name
                 .clone()
                 .or_else(|| template.map(|t| t.name.clone()))
+                .or_else(|| {
+                    cross
+                        .filter(|resolved| resolved.adopt_name)
+                        .map(|resolved| resolved.specs.name.trim())
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_string)
+                })
                 .unwrap_or_else(|| entry.id.clone()),
             api: "openai-completions".into(),
             provider: "prime-inference".into(),
@@ -704,7 +742,7 @@ pub fn build_prime_inference_models(
             reasoning: entry
                 .reasoning
                 .or_else(|| template.map(|t| t.reasoning))
-                .or_else(|| cross.map(|specs| specs.reasoning))
+                .or_else(|| cross.map(|resolved| resolved.specs.reasoning))
                 .unwrap_or_default(),
             thinking_level_map,
             input: if vision {
@@ -854,7 +892,8 @@ impl PrimeInferenceCatalog {
     }
 
     /// Reparse the cached snapshot when the provider-catalog cross index has
-    /// advanced past the generation that built `snapshot`.
+    /// advanced past the generation that built `snapshot`, retrying a bounded
+    /// number of times if a concurrent snapshot write supersedes the CAS.
     fn ensure_current_cross_specs(
         &self,
         scope: &str,
@@ -867,12 +906,14 @@ impl PrimeInferenceCatalog {
             .reparse_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let generation = self.cross_specs.current_generation();
-        let current = self.cache.get(scope)?;
-        if current.cross_spec_generation == generation {
-            return Some(current.models.as_ref().clone());
+        for _ in 0..3 {
+            let generation = self.cross_specs.current_generation();
+            let current = self.cache.get(scope)?;
+            if current.cross_spec_generation == generation {
+                return Some(current.models.as_ref().clone());
+            }
+            self.cache.reparse();
         }
-        self.cache.reparse();
         self.cache
             .get(scope)
             .map(|updated| updated.models.as_ref().clone())
@@ -1221,11 +1262,6 @@ mod tests {
         assert_eq!(split.context_window, 500_000);
         assert_eq!(split.max_tokens, 64_000);
         assert!(split.reasoning, "the provider's reasoning flag is adopted");
-        assert_eq!(
-            split.thinking_level_map,
-            template_model("test-cross-model").thinking_level_map,
-            "the provider's thinking level map is adopted"
-        );
         // The PI row keeps its own provider, api, base URL, and pricing.
         assert_eq!(split.provider, "prime-inference");
         assert_eq!(split.api, "openai-completions");
@@ -1252,6 +1288,71 @@ mod tests {
     }
 
     #[test]
+    fn gateway_rows_adopt_native_cross_spec_names_but_not_aggregator_names() {
+        let catalog_model = |provider: &str, id: &str, name: &str| {
+            let mut m = template_model(id);
+            m.provider = provider.into();
+            m.name = name.into();
+            m
+        };
+        let mut aggregator = catalog_model("openrouter", "z-ai/glm-5.9", "Z.ai: GLM 5.9");
+        aggregator.context_window = 500_000;
+        aggregator.max_tokens = 64_000;
+        aggregator.input = vec![ModelInput::Text, ModelInput::Image];
+        aggregator.reasoning = true;
+        let cross = CrossSpecIndex::from_provider_models(vec![
+            catalog_model("openai", "gpt-6.2-astra", "GPT-6.2 Astra"),
+            catalog_model("anthropic", "claude-sonnet-5-5", "Claude Sonnet 5.5"),
+            catalog_model("openai", "gpt-6.2-full", "GPT-6.2 Full"),
+            catalog_model("openai", "gpt-6.2-explicit", "Catalog Name"),
+            catalog_model("openai", "gpt-6.2-blank", "   "),
+            aggregator,
+        ]);
+        let value = json!({"data": [
+            {"id": "openai/gpt-6.2-astra", "display_name": null,
+             "pricing": {"input_usd_per_mtok": 1.0, "output_usd_per_mtok": 2.0}, "specs": null},
+            {"id": "anthropic/claude-sonnet-5.5", "display_name": null,
+             "pricing": {"input_usd_per_mtok": 1.0, "output_usd_per_mtok": 2.0}, "specs": null},
+            {"id": "openai/gpt-6.2-full", "display_name": null,
+             "pricing": {"input_usd_per_mtok": 1.0, "output_usd_per_mtok": 2.0},
+             "specs": {"context_window": 200_000, "max_output_tokens": 32_000,
+                       "supports_reasoning": true, "modalities": {"input": ["text"], "output": ["text"]}}},
+            {"id": "openai/gpt-6.2-explicit", "display_name": "Endpoint Display Name",
+             "pricing": {"input_usd_per_mtok": 1.0, "output_usd_per_mtok": 2.0}, "specs": null},
+            {"id": "openai/gpt-6.2-blank", "display_name": null,
+             "pricing": {"input_usd_per_mtok": 1.0, "output_usd_per_mtok": 2.0}, "specs": null},
+            {"id": "z-ai/glm-5.9", "display_name": null,
+             "pricing": {"input_usd_per_mtok": 1.0, "output_usd_per_mtok": 2.0}, "specs": null},
+        ]});
+        let entries = parse_prime_inference_model_catalog(&value, false).expect("entries");
+        let built =
+            build_prime_inference_models(&[], &entries, false, Some(0), &cross).expect("built");
+        let names: Vec<(&str, &str)> = built
+            .iter()
+            .map(|m| (m.id.as_str(), m.name.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                ("openai/gpt-6.2-astra", "GPT-6.2 Astra"),
+                ("anthropic/claude-sonnet-5.5", "Claude Sonnet 5.5"),
+                ("openai/gpt-6.2-full", "GPT-6.2 Full"),
+                ("openai/gpt-6.2-explicit", "Endpoint Display Name"),
+                ("openai/gpt-6.2-blank", "openai/gpt-6.2-blank"),
+                ("z-ai/glm-5.9", "z-ai/glm-5.9"),
+            ]
+        );
+        let agg_row = built
+            .iter()
+            .find(|m| m.id == "z-ai/glm-5.9")
+            .expect("aggregator-matched row builds");
+        assert_eq!(agg_row.context_window, 500_000);
+        assert_eq!(agg_row.max_tokens, 64_000);
+        assert_eq!(agg_row.input, vec![ModelInput::Text, ModelInput::Image]);
+        assert!(agg_row.reasoning);
+    }
+
+    #[test]
     fn cross_index_prefers_native_provider_id_over_aggregator_full_id() {
         let mut aggregator = template_model("openai/gpt-6.2-astra");
         aggregator.provider = "openrouter".into();
@@ -1270,18 +1371,18 @@ mod tests {
         full_id_only.max_tokens = 32_768;
 
         let expected_native = CrossSpecs {
+            name: native.name.clone(),
             context_window: native.context_window,
             max_tokens: native.max_tokens,
             input: native.input.clone(),
             reasoning: native.reasoning,
-            thinking_level_map: native.thinking_level_map.clone(),
         };
         let expected_full_id = CrossSpecs {
+            name: full_id_only.name.clone(),
             context_window: full_id_only.context_window,
             max_tokens: full_id_only.max_tokens,
             input: full_id_only.input.clone(),
             reasoning: full_id_only.reasoning,
-            thinking_level_map: full_id_only.thinking_level_map.clone(),
         };
 
         // Add the aggregator before the native entry so iteration order alone
@@ -1290,11 +1391,100 @@ mod tests {
 
         assert_eq!(
             index.resolve("openai/gpt-6.2-astra"),
-            Some(&expected_native)
+            Some(ResolvedCrossSpecs {
+                specs: &expected_native,
+                adopt_name: true,
+            })
         );
         assert_eq!(
             index.resolve("vendor/only-full-id"),
-            Some(&expected_full_id)
+            Some(ResolvedCrossSpecs {
+                specs: &expected_full_id,
+                adopt_name: false,
+            })
+        );
+    }
+
+    #[test]
+    fn cross_index_matches_dot_version_to_dash_native_with_exact_precedence() {
+        let mut native_dashed = template_model("claude-sonnet-5-5");
+        native_dashed.provider = "anthropic".into();
+        native_dashed.context_window = 1_000_000;
+        native_dashed.max_tokens = 128_000;
+        native_dashed.reasoning = true;
+        native_dashed.input = vec![ModelInput::Text, ModelInput::Image];
+
+        let mut dashed_for_provider_exact = template_model("claude-fable-5-2");
+        dashed_for_provider_exact.provider = "anthropic".into();
+        dashed_for_provider_exact.context_window = 200_000;
+        dashed_for_provider_exact.max_tokens = 32_000;
+
+        let mut exact_provider_id = template_model("claude-fable-5.2");
+        exact_provider_id.provider = "anthropic".into();
+        exact_provider_id.context_window = 500_000;
+        exact_provider_id.max_tokens = 64_000;
+
+        let mut native_dashed_over_aggregator = template_model("claude-opus-5-1");
+        native_dashed_over_aggregator.provider = "anthropic".into();
+        native_dashed_over_aggregator.context_window = 200_000;
+        native_dashed_over_aggregator.max_tokens = 32_000;
+
+        let mut aggregator_full_id = template_model("anthropic/claude-opus-5.1");
+        aggregator_full_id.provider = "openrouter".into();
+        aggregator_full_id.context_window = 400_000;
+        aggregator_full_id.max_tokens = 48_000;
+
+        let expected_dashed = CrossSpecs {
+            name: native_dashed.name.clone(),
+            context_window: native_dashed.context_window,
+            max_tokens: native_dashed.max_tokens,
+            input: native_dashed.input.clone(),
+            reasoning: native_dashed.reasoning,
+        };
+        let expected_exact_provider_id = CrossSpecs {
+            name: exact_provider_id.name.clone(),
+            context_window: exact_provider_id.context_window,
+            max_tokens: exact_provider_id.max_tokens,
+            input: exact_provider_id.input.clone(),
+            reasoning: exact_provider_id.reasoning,
+        };
+        let expected_native_dashed_over_aggregator = CrossSpecs {
+            name: native_dashed_over_aggregator.name.clone(),
+            context_window: native_dashed_over_aggregator.context_window,
+            max_tokens: native_dashed_over_aggregator.max_tokens,
+            input: native_dashed_over_aggregator.input.clone(),
+            reasoning: native_dashed_over_aggregator.reasoning,
+        };
+
+        let index = CrossSpecIndex::from_provider_models(vec![
+            native_dashed,
+            dashed_for_provider_exact,
+            exact_provider_id,
+            aggregator_full_id,
+            native_dashed_over_aggregator,
+        ]);
+
+        assert_eq!(
+            index.resolve("anthropic/claude-sonnet-5.5"),
+            Some(ResolvedCrossSpecs {
+                specs: &expected_dashed,
+                adopt_name: true,
+            })
+        );
+        assert_eq!(index.resolve("other/claude-sonnet-5.5"), None);
+        assert_eq!(
+            index.resolve("anthropic/claude-fable-5.2"),
+            Some(ResolvedCrossSpecs {
+                specs: &expected_exact_provider_id,
+                adopt_name: true,
+            })
+        );
+        assert_eq!(
+            index.resolve("anthropic/claude-opus-5.1"),
+            Some(ResolvedCrossSpecs {
+                specs: &expected_native_dashed_over_aggregator,
+                adopt_name: true,
+            })
         );
     }
 
@@ -1373,9 +1563,11 @@ mod tests {
         .unwrap();
         let lazy = LazyCrossSpecIndex::new(Some(dir.path().join(PROVIDER_CATALOG_CACHE_FILE)));
         let index = lazy.get();
-        let specs = index
+        let resolved = index
             .resolve("openai/test-file-model")
             .expect("the snapshot payload indexes by provider/id");
+        assert!(resolved.adopt_name);
+        let specs = resolved.specs;
         assert_eq!(specs.context_window, 300_000);
         assert_eq!(specs.max_tokens, 40_000);
         assert!(specs.input.contains(&ModelInput::Image));
@@ -1385,10 +1577,113 @@ mod tests {
             lazy.get()
                 .resolve("OPENAI/Test-File-Model")
                 .expect("same index")
+                .specs
         ));
         // A missing file means an empty index.
         let empty = LazyCrossSpecIndex::new(Some(dir.path().join("nowhere")));
         assert!(empty.get().resolve("openai/test-file-model").is_none());
+    }
+
+    #[tokio::test]
+    async fn ensure_current_cross_specs_retries_after_concurrent_overwrite() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Mutex;
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}/models");
+        let server = tokio::spawn(async move {
+            let body = r#"{"kind":"overwrite"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            while let Ok((mut s, _)) = listener.accept().await {
+                let _ = s.read(&mut [0u8; 1024]).await;
+                let _ = s.write_all(resp.as_bytes()).await;
+                let _ = s.shutdown().await;
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let creds = PrimeInferenceCredentials {
+            api_key: "key-retry".into(),
+            team_id: None,
+        };
+        let cache_path = dir.path().join(CACHE_FILE);
+        let provider_path = dir.path().join(PROVIDER_CATALOG_CACHE_FILE);
+        let scope = scope_key(&creds.api_key, "");
+        let seed =
+            json!({"url": url, "scope": scope, "fetchedAt": 1, "payload": {"kind": "initial"}});
+        std::fs::write(&cache_path, seed.to_string()).unwrap();
+
+        let timeout = Duration::from_secs(5);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+        let (entered, proceed) = (Mutex::new(Some(entered_tx)), Mutex::new(Some(proceed_rx)));
+        let overwrite_pending = AtomicBool::new(true);
+        let reparse_attempts = Arc::new(AtomicUsize::new(0));
+        let p_attempts = Arc::clone(&reparse_attempts);
+        let cross_specs = Arc::new(LazyCrossSpecIndex::new(Some(provider_path.clone())));
+        let cross = Arc::clone(&cross_specs);
+        let parse: crate::cache::CatalogParse<ParsedSnapshot> = Arc::new(move |payload, _| {
+            let snap = |generation, window| {
+                let mut m = template_model("openai/retry-model");
+                m.context_window = window;
+                Ok(ParsedSnapshot {
+                    cross_spec_generation: generation,
+                    models: Arc::new(vec![m]),
+                })
+            };
+            if payload.get("kind").and_then(Value::as_str) == Some("overwrite")
+                && overwrite_pending.swap(false, Ordering::SeqCst)
+            {
+                return snap(0, 200_000);
+            }
+            let (generation, _) = cross.current();
+            if generation > 0 && p_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                let _ = entered.lock().unwrap().take().unwrap().send(());
+                let rx = proceed.lock().unwrap().take().unwrap();
+                rx.recv_timeout(timeout).unwrap();
+            }
+            snap(generation, if generation == 0 { 100_000 } else { 500_000 })
+        });
+        let catalog = Arc::new(PrimeInferenceCatalog {
+            cache: CatalogCache::new(
+                &url,
+                Some(cache_path),
+                Arc::new(CatalogFetcher::default()),
+                parse,
+            ),
+            cross_specs,
+            reparse_lock: Mutex::new(()),
+        });
+
+        assert_eq!(catalog.get(&creds).unwrap()[0].context_window, 100_000);
+        std::fs::write(&provider_path, "{}").unwrap();
+        let (c2, creds2) = (Arc::clone(&catalog), creds.clone());
+        let get_task = tokio::task::spawn_blocking(move || c2.get(&creds2));
+        tokio::time::timeout(timeout, entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let opts = RefreshOptions {
+            force: true,
+            ..RefreshOptions::default()
+        };
+        let overwritten = catalog.cache.refresh(&scope, opts).await.unwrap();
+        assert_eq!(overwritten.models[0].context_window, 200_000);
+        proceed_tx.send(()).unwrap();
+
+        let updated = tokio::time::timeout(timeout, get_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated[0].context_window, 500_000);
+        assert_eq!(reparse_attempts.load(Ordering::SeqCst), 2);
+        server.abort();
     }
 
     #[test]
