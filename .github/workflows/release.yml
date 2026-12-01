@@ -467,6 +467,7 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           key: ${{ matrix.target }}
+          save-if: false
       # The Windows runner images ship `python` (python3 is not a stable alias
       # there); the release scripts run under whichever spelling exists.
       - name: Resolve the Python interpreter

@@ -250,9 +250,10 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
-          # Red gates cache too: an iterating PR keeps its dependency set
+          # Red gates cache too: an iterating push keeps its dependency set
           # warm instead of paying a cold rebuild per fix push.
           cache-on-failure: true
+          save-if: ${{ github.event_name == 'push' }}
       # --locked everywhere: the lockfile is committed, so a PR that changes
       # Cargo.toml without its lockfile in the same push fails here instead
       # of in a teammate's local build.
@@ -260,8 +261,6 @@ jobs:
       # builds never touch (#2632's missed `initial_images` fixture was
       # exactly this class: a latent test-target compile break no workflow
       # could see).
-      - name: Check (workspace, all targets, locked)
-        run: cargo check --workspace --all-targets --locked
       - name: Clippy (workspace, all targets, deny warnings)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
@@ -492,7 +491,7 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           key: windows-cross
-      - run: cargo check --locked --workspace --target x86_64-pc-windows-gnu --all-targets
+          save-if: ${{ github.event_name == 'push' }}
       - run: cargo clippy --locked --workspace --target x86_64-pc-windows-gnu --all-targets -- -D warnings
 
   deny:
