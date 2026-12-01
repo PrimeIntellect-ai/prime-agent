@@ -36,8 +36,8 @@ pub use prime_inference::{
 };
 pub use resolver::{
     build_fallback_model, failover_candidates, find_exact_model_reference_match,
-    find_initial_model, find_preferred_default_model, resolve_cli_model, InitialModelOptions,
-    ResolveCliModelResult, PRIME_INFERENCE_DEFAULT_MODEL_ID,
+    find_initial_model, find_preferred_default_model, find_startup_model, resolve_cli_model,
+    InitialModelOptions, ResolveCliModelResult, PRIME_INFERENCE_DEFAULT_MODEL_ID,
 };
 pub use session_restore::{
     find_session_model_with_readiness_wait, SESSION_MODEL_RESTORE_READINESS_TIMEOUT_MS,

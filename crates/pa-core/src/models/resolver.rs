@@ -571,6 +571,16 @@ pub fn find_initial_model(options: &InitialModelOptions<'_>) -> Option<Model> {
         .or_else(|| options.available_models.first().cloned())
 }
 
+/// Startup model resolution: the initial-model chain (`find_initial_model`),
+/// then the preferred default across `all_models` when no provider has auth
+/// yet, then the first model in `all_models`.
+#[must_use]
+pub fn find_startup_model(options: &InitialModelOptions<'_>) -> Option<Model> {
+    find_initial_model(options)
+        .or_else(|| find_preferred_default_model(options.all_models, &[]))
+        .or_else(|| options.all_models.first().cloned())
+}
+
 /// The private-model predicate without a full `Model` value (TS
 /// `isPrivatePrimeInferenceModel({ provider, id })`).
 #[must_use]
@@ -923,6 +933,32 @@ mod tests {
         assert_eq!(
             resolved.id, "z-ai/glm-5.3",
             "a lost private entitlement lands on the preferred default, not a live entry"
+        );
+    }
+
+    #[test]
+    fn find_startup_model_prefers_default_over_first_catalog_entry_without_auth() {
+        let all = vec![
+            model(
+                "amazon-bedrock",
+                "anthropic.claude-3-haiku",
+                "Bedrock Haiku",
+            ),
+            model("prime-inference", "z-ai/glm-5.3", "GLM 5.3"),
+        ];
+        let options = InitialModelOptions {
+            cli_provider: None,
+            cli_model: None,
+            default_provider: None,
+            default_model_id: None,
+            all_models: &all,
+            available_models: &[],
+            live_models: &[],
+        };
+        let resolved = find_startup_model(&options).expect("startup model resolves");
+        assert_eq!(
+            (resolved.provider.as_str(), resolved.id.as_str()),
+            ("prime-inference", "z-ai/glm-5.3")
         );
     }
 }
