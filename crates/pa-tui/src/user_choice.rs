@@ -5,12 +5,13 @@
 //! selector, its options numbered from 1.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::Value;
 
 use crate::confirm::{ConfirmAction, ConfirmPanel};
 use crate::keybindings::KeybindingsManager;
-use crate::menu_panel::menu_row;
+use crate::menu_panel::{hint_row, key_hint, menu_row};
 use crate::theme::Theme;
 use crate::{Line, Span};
 
@@ -78,6 +79,11 @@ pub struct UserChoicePanel {
     /// The shown question's answer is on its way: keys stay inert until
     /// its settle arrives.
     answering: bool,
+    /// Scroll offset into omitted multiline question lines in the compact view.
+    message_scroll: usize,
+    /// Upper scroll bound from the latest layout (updated on render and when
+    /// the front choice changes).
+    max_message_scroll: AtomicUsize,
 }
 
 impl UserChoicePanel {
@@ -134,15 +140,26 @@ impl UserChoicePanel {
         }
     }
 
-    /// One key id: a digit picks that option, the confirm selector's keys
-    /// move, pick, or cancel. Returns the answer to send; every key is inert
-    /// while an answer is on its way.
+    /// One key id: a digit picks that option, page keys scroll omitted
+    /// multiline question details in the compact view, and the confirm
+    /// selector's keys move, pick, or cancel. Returns the answer to send;
+    /// every key is inert while an answer is on its way.
     pub fn handle_key(&mut self, kb: &KeybindingsManager, id: &str) -> Option<UserChoiceReply> {
         if self.answering {
             return None;
         }
         let choice = self.pending.front()?;
         let selector = self.selector.as_mut()?;
+        if kb.matches(id, "tui.select.pageUp") {
+            let max_scroll = self.max_message_scroll.load(Ordering::Relaxed);
+            self.message_scroll = self.message_scroll.min(max_scroll).saturating_sub(1);
+            return None;
+        }
+        if kb.matches(id, "tui.select.pageDown") {
+            let max_scroll = self.max_message_scroll.load(Ordering::Relaxed);
+            self.message_scroll = (self.message_scroll + 1).min(max_scroll);
+            return None;
+        }
         let digit = id
             .parse::<usize>()
             .ok()
@@ -166,7 +183,8 @@ impl UserChoicePanel {
     /// beyond `budget` would be front-cropped off the dock (the crop keeps
     /// the trailing rows), which can hide the highlighted option while
     /// Enter still submits it — so an over-budget question re-renders as
-    /// a compact panel whose option window keeps the highlight visible.
+    /// a compact panel that keeps both the highlighted option and
+    /// scrollable access to multiline question details visible.
     #[must_use]
     pub fn render(
         &self,
@@ -178,21 +196,19 @@ impl UserChoicePanel {
         let selector = self.selector.as_ref()?;
         let rows = selector.render(theme, width, kb);
         if rows.len() <= budget {
+            self.max_message_scroll.store(0, Ordering::Relaxed);
             return Some(rows);
         }
         // The confirm chrome: blank + title + message + blank + options +
-        // blank + hint — five rows besides the options. The compact panel
-        // keeps the title only (the message lines are usually what
-        // overflows) and windows the options to the rows the budget has
-        // left, so the render never leans on the frame's front crop to
-        // keep the highlighted option visible.
-        let max_options = budget.saturating_sub(5);
+        // blank + hint — five rows besides the message lines and options.
+        let body_budget = budget.saturating_sub(5);
         let options = selector.options();
         let selected = selector.selected().min(options.len() - 1);
-        if max_options == 0 {
+        if body_budget == 0 {
             // The dock cannot hold the chrome at all: option rows alone,
             // windowed to the budget with the highlighted option inside —
             // the crop keeps trailing rows, so the highlight rides them.
+            self.max_message_scroll.store(0, Ordering::Relaxed);
             return Some(bare_option_rows(
                 theme,
                 width,
@@ -201,31 +217,86 @@ impl UserChoicePanel {
                 budget.max(1),
             ));
         }
-        let shown = options.len().min(max_options);
+        let (title, message_lines) = self.front_title_and_message();
+        // Reserve at least one row for multiline detail lines whenever the
+        // body budget holds both a detail row and an option row, and give any
+        // leftover option rows back to the detail window.
+        let max_options = if message_lines.is_empty() || body_budget < 2 {
+            body_budget
+        } else {
+            body_budget - 1
+        };
+        let shown_options = options.len().min(max_options);
+        let message_budget = body_budget.saturating_sub(shown_options);
         let start = selected
-            .saturating_sub(shown - 1)
-            .min(options.len() - shown);
-        let window: Vec<String> = options[start..start + shown].to_vec();
-        let (title, message) = self.front_title_and_message();
-        let mut compact = ConfirmPanel::with_options(title, message, window);
+            .saturating_sub(shown_options - 1)
+            .min(options.len() - shown_options);
+        let window: Vec<String> = options[start..start + shown_options].to_vec();
+        let (compact_title, compact_message, detail_range) = if message_lines.is_empty() {
+            self.max_message_scroll.store(0, Ordering::Relaxed);
+            (title, String::new(), None)
+        } else if message_budget == 0 {
+            // Only one body row fits (budget == 6): keep the highlighted
+            // option and let page keys cycle the title slot across every
+            // line of the question.
+            let max_scroll = message_lines.len();
+            self.max_message_scroll.store(max_scroll, Ordering::Relaxed);
+            let scroll = self.message_scroll.min(max_scroll);
+            let line = if scroll == 0 {
+                title
+            } else {
+                message_lines[scroll - 1]
+            };
+            let range = format!("{}/{}", scroll + 1, message_lines.len() + 1);
+            (line, String::new(), Some(range))
+        } else {
+            let max_scroll = message_lines.len().saturating_sub(message_budget);
+            self.max_message_scroll.store(max_scroll, Ordering::Relaxed);
+            let scroll = self.message_scroll.min(max_scroll);
+            let end = (scroll + message_budget).min(message_lines.len());
+            let visible = &message_lines[scroll..end];
+            let range = (message_lines.len() > visible.len()).then(|| {
+                if scroll + 1 == end {
+                    format!("{}/{}", scroll + 1, message_lines.len())
+                } else {
+                    format!("{}-{end}/{}", scroll + 1, message_lines.len())
+                }
+            });
+            (title, visible.join("\n"), range)
+        };
+        let mut compact = ConfirmPanel::with_options(compact_title, &compact_message, window);
         compact.select(selected - start);
-        Some(compact.render(theme, width, kb))
+        let mut rendered = compact.render(theme, width, kb);
+        if let Some(range) = detail_range {
+            if let Some(last) = rendered.last_mut() {
+                *last = hint_row(theme, width, &compact_detail_hint(kb, &range));
+            }
+        }
+        Some(rendered)
     }
 
-    /// The shown question's title and a one-line message, for the compact
-    /// re-render of an over-budget dock.
-    fn front_title_and_message(&self) -> (&str, &str) {
-        self.pending.front().map_or(("", ""), |choice| {
-            let (title, _rest) = choice
+    /// The shown question's title and its non-empty detail lines (lines after
+    /// the first), matching [`ConfirmPanel::with_options`].
+    fn front_title_and_message(&self) -> (&str, Vec<&str>) {
+        self.pending.front().map_or(("", Vec::new()), |choice| {
+            let (title, rest) = choice
                 .question
                 .split_once('\n')
                 .unwrap_or((choice.question.as_str(), ""));
-            (title, "")
+            let lines = rest
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect();
+            (title, lines)
         })
     }
 
     fn show_front(&mut self) {
         self.answering = false;
+        self.message_scroll = 0;
+        let max_scroll = self.front_title_and_message().1.len().saturating_sub(1);
+        self.max_message_scroll.store(max_scroll, Ordering::Relaxed);
         self.selector = self.pending.front().map(|choice| {
             let (title, message) = choice
                 .question
@@ -240,6 +311,26 @@ impl UserChoicePanel {
             ConfirmPanel::with_options(title, message, options)
         });
     }
+}
+
+fn compact_detail_hint(kb: &KeybindingsManager, range: &str) -> String {
+    let details_label = format!("details ({range})");
+    let details = key_hint(
+        kb,
+        &["tui.select.pageUp", "tui.select.pageDown"],
+        &details_label,
+    )
+    .unwrap_or(details_label);
+    [
+        key_hint(kb, &["tui.select.up", "tui.select.down"], "navigate"),
+        Some(details),
+        key_hint(kb, &["tui.select.confirm"], "select"),
+        key_hint(kb, &["tui.select.cancel"], "close"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<String>>()
+    .join(" \u{b7} ")
 }
 
 /// The option rows alone, for a dock too short for the compact chrome:
@@ -455,5 +546,79 @@ mod tests {
             answer("c1", UserChoiceAnswer::Index(1)),
             "the keys answer again"
         );
+    }
+
+    /// A multiline question that exceeds the dock budget keeps detail lines
+    /// visible and lets the user page through omitted lines without losing
+    /// the highlighted option.
+    #[test]
+    fn compact_view_preserves_and_scrolls_multiline_question_details() {
+        let mut panel = UserChoicePanel::default();
+        panel.request(choice(
+            "c1",
+            "Deploy release?\nTarget: production\nRegion: us-east-1\nCluster: prod-01",
+            &["Deploy", "Abort"],
+        ));
+        // Full render needs 5 chrome + 3 detail + 2 option = 10 rows.
+        // At budget 8, compact view gets 2 options + 1 scrollable detail row.
+        let rows = rendered_with_budget(&panel, 8);
+        assert!(rows.len() <= 8, "fits budget: {rows:?}");
+        assert!(rows.iter().any(|row| row.contains("Deploy release?")));
+        assert!(rows.iter().any(|row| row.contains("Target: production")));
+        assert!(rows.iter().any(|row| row.contains("details (1/3)")));
+        assert!(rows.iter().any(|row| row.contains("› 1. Deploy")));
+
+        // PageDown reveals the next omitted detail line without answering.
+        assert_eq!(panel.handle_key(&kb(), "pageDown"), None);
+        let rows = rendered_with_budget(&panel, 8);
+        assert!(rows.len() <= 8, "fits budget: {rows:?}");
+        assert!(rows.iter().any(|row| row.contains("Region: us-east-1")));
+        assert!(rows.iter().any(|row| row.contains("details (2/3)")));
+
+        assert_eq!(panel.handle_key(&kb(), "pageDown"), None);
+        let rows = rendered_with_budget(&panel, 8);
+        assert!(rows.iter().any(|row| row.contains("Cluster: prod-01")));
+        assert!(rows.iter().any(|row| row.contains("details (3/3)")));
+
+        // PageUp returns immediately from the bottom without extra presses.
+        assert_eq!(panel.handle_key(&kb(), "pageDown"), None);
+        assert_eq!(panel.handle_key(&kb(), "pageUp"), None);
+        let rows = rendered_with_budget(&panel, 8);
+        assert!(rows.iter().any(|row| row.contains("Region: us-east-1")));
+
+        // Options still answer normally after scrolling details.
+        assert_eq!(panel.handle_key(&kb(), "down"), None);
+        assert_eq!(
+            panel.handle_key(&kb(), "enter"),
+            answer("c1", UserChoiceAnswer::Index(1))
+        );
+    }
+
+    /// Even at the tightest compact chrome budget (6 rows: 5 chrome + 1
+    /// option), multiline detail lines remain reachable via page keys.
+    #[test]
+    fn compact_view_at_minimum_chrome_budget_cycles_question_lines() {
+        let mut panel = UserChoicePanel::default();
+        panel.request(choice(
+            "c1",
+            "Deploy release?\nTarget: production\nRegion: us-east-1",
+            &["Deploy", "Abort"],
+        ));
+        let rows = rendered_with_budget(&panel, 6);
+        assert!(rows.len() <= 6, "fits budget: {rows:?}");
+        assert!(rows.iter().any(|row| row.contains("Deploy release?")));
+        assert!(rows.iter().any(|row| row.contains("details (1/3)")));
+        assert!(rows.iter().any(|row| row.contains("› 1. Deploy")));
+
+        assert_eq!(panel.handle_key(&kb(), "pageDown"), None);
+        let rows = rendered_with_budget(&panel, 6);
+        assert!(rows.len() <= 6, "fits budget: {rows:?}");
+        assert!(rows.iter().any(|row| row.contains("Target: production")));
+        assert!(rows.iter().any(|row| row.contains("details (2/3)")));
+
+        assert_eq!(panel.handle_key(&kb(), "pageDown"), None);
+        let rows = rendered_with_budget(&panel, 6);
+        assert!(rows.iter().any(|row| row.contains("Region: us-east-1")));
+        assert!(rows.iter().any(|row| row.contains("details (3/3)")));
     }
 }

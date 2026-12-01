@@ -342,7 +342,12 @@ impl WindowedSessionStore {
                     (meta.kind.as_str(), meta.custom_type.as_deref()),
                     (
                         "custom",
-                        Some("provider_quota_park" | "provider_quota_resume")
+                        Some(
+                            "provider_quota_park"
+                                | "provider_quota_resume"
+                                | crate::session_engine::user_choice::USER_CHOICE_ENTRY_TYPE
+                                | crate::session_engine::user_choice::USER_CHOICE_SETTLED_ENTRY_TYPE
+                        )
                     )
                 ))
             {
@@ -538,12 +543,18 @@ impl WindowedSessionStore {
                 {
                     latest.insert(format!("attribution:{}", value["targetId"]), index);
                 }
-                // Quota-park episodes end on resume rows, so every
-                // park/resume row must survive the keep filter.
+                // Quota-park episodes end on resume rows, and user-choice
+                // history drives restart reconciliation and id uniqueness, so
+                // every row of both kinds survives the keep filter.
                 "custom"
                     if matches!(
                         value["customType"].as_str(),
-                        Some("provider_quota_park" | "provider_quota_resume")
+                        Some(
+                            "provider_quota_park"
+                                | "provider_quota_resume"
+                                | crate::session_engine::user_choice::USER_CHOICE_ENTRY_TYPE
+                                | crate::session_engine::user_choice::USER_CHOICE_SETTLED_ENTRY_TYPE
+                        )
                     ) =>
                 {
                     keep.insert(index);
