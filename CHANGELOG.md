@@ -2,6 +2,17 @@
 
 Release notes for Prime Agent. Historical TypeScript release notes are recorded in the [TypeScript changelog](https://github.com/PrimeIntellect-ai/prime-agent/blob/v0.9.8/packages/coding-agent/CHANGELOG.md).
 
+## [0.10.7] - 2026-12-01
+
+- A default model the live endpoint does not serve falls back to the first live-served model of the same provider, instead of 404ing on the first prompt.
+- Fixed the Prime Inference model catalog staying empty after `/login` on a fresh install: the login completion now refreshes the catalog under the just-written credentials (a team switch included), so Prime-hosted and internal models appear without a restart or the hourly refresh.
+- Fixed the live Prime Inference catalog being rejected wholesale when the `/models` endpoint ships gateway rows with `specs: null`: those rows now fall back to their compiled template specs, and the coverage gate only judges the models the catalog actually lists.
+- Fixed the startup default falling through to another provider when z-ai/glm-5.3 is not served: any live Prime Inference model now wins over another provider's default, so a Prime Inference install never routes to a provider it may have no credentials for.
+- Fixed newly served Prime Inference models being invisible: a served model is never dropped for missing metadata — a gateway row with null specs and no compiled template now builds with conservative limits (128K window, 32K output, text-only) until the endpoint ships real specs.
+- Fixed the newest Prime Inference models running with guessed limits: a served model whose specs the endpoint omits now resolves its real context window, output limit, and capabilities from the runtime-fetched provider catalog, and only falls back to conservative limits when nothing knows the model. A catalog update is all a new model needs — no prime-agent release.
+- Fixed Prime Inference gateway models with dot version numbers or omitted display names falling back to conservative limits or raw IDs: they now match native provider catalog entries (including dot-to-dash versions) to adopt clean display names and real limits without importing unconfirmed thinking maps.
+- Fixed unauthenticated startup picking the first catalog model instead of the preferred default, and fixed first-run sign-in showing a "Model not found" error when Prime Inference does not list z-ai/glm-5.3: onboarding now switches to z-ai/glm-5.3 only when the daemon's catalog lists it and otherwise shows the session's current model.
+
 ## [0.10.6] - 2026-11-30
 
 - Made inline code easier to spot in the default terminal theme and preserved Markdown emphasis in your prompts.

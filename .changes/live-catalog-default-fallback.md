@@ -1,1 +1,0 @@
-- A default model the live endpoint does not serve falls back to the first live-served model of the same provider, instead of 404ing on the first prompt.
