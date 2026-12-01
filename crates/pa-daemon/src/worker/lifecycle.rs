@@ -636,10 +636,12 @@ impl Worker {
         }
     }
 
-    /// The idle predicate: no turn running, and no queued input left to
-    /// run (or input paused).
+    /// The idle predicate: no turn running, no owed refinement outcome
+    /// pending emission (unless shutdown is requested), and no queued input
+    /// left to run (or input paused).
     fn is_idle(&self, core: &SessionCore) -> bool {
         !core.busy
+            && (!self.engine.refine_outcome_owed() || core.shutdown_requested)
             && (core.steering.is_empty() && core.follow_up.is_empty() || self.input_pauses.paused())
     }
 
@@ -668,17 +670,27 @@ impl Worker {
             };
             // Register the permit before the unsettled-work read: a run
             // that settles between the read and the await still wakes
-            // this waiter.
+            // this waiter (`notify_waiters` only reaches enabled futures).
             let settled = children.settle_notified();
+            tokio::pin!(settled);
+            settled.as_mut().enable();
             if !children.any_running().await {
                 // A settle funnel queues its terminal-notice follow-up BEFORE it
                 // marks the run settled, so one more idle wait drains the owed
-                // notices before the barrier answers.
+                // notices (and any parked refinement outcomes) before the
+                // barrier answers.
                 self.wait_until_idle().await;
                 // A notice can start new child work during that drain (a settle
                 // hook spawning a descendant): re-read before answering, so the
-                // barrier holds for the new work too.
-                if !children.any_running().await {
+                // barrier holds for the new work too. The same verdict reads
+                // the owed debt: a refinement child parks its outcome BEFORE
+                // the settle funnel marks it settled, so this read order
+                // (settled, then owed) cannot miss a park whose settle this
+                // verdict observed.
+                if !children.any_running().await
+                    && (!self.engine.refine_outcome_owed()
+                        || self.core.lock().unwrap().shutdown_requested)
+                {
                     return;
                 }
                 continue;

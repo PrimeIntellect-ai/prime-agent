@@ -156,6 +156,8 @@ impl SupervisorChildSessionsInner {
     /// an already-deleted child (the user's own delete raced it) answers
     /// `not_found` as a no-op.
     pub(super) async fn retire_refine_child_record(&self, record: &Arc<Mutex<ChildRecord>>) {
+        const MAX_RETIRE_ATTEMPTS: usize = 3;
+        const RETIRE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
         let rlm_child_id = {
             let record = record.lock().await;
             if !record.refine_child {
@@ -165,10 +167,24 @@ impl SupervisorChildSessionsInner {
         };
         // The delete on a settled record is one bounded kill round trip; it
         // runs inline at the funnel's end, where the watcher has nothing
-        // left to do. A failure surfaces loudly and leaves the settled
-        // row visible for an operator's delete.
-        if let Err(error) = self.delete_inactive_subagent(&rlm_child_id).await {
-            eprintln!("pa-daemon: the refinement child {rlm_child_id} never retired: {error:#}");
+        // left to do. Retry transient kill/teardown failures with a short
+        // bound so a worker disconnecting right after cancel does not strand
+        // the cancelled row in `self.children`.
+        for attempt in 1..=MAX_RETIRE_ATTEMPTS {
+            match self.delete_inactive_subagent(&rlm_child_id).await {
+                Ok(_) => return,
+                Err(error) if attempt < MAX_RETIRE_ATTEMPTS => {
+                    eprintln!(
+                        "pa-daemon: refinement child {rlm_child_id} retire attempt {attempt}/{MAX_RETIRE_ATTEMPTS} failed: {error:#}; retrying"
+                    );
+                    tokio::time::sleep(RETIRE_RETRY_DELAY).await;
+                }
+                Err(error) => {
+                    eprintln!(
+                        "pa-daemon: the refinement child {rlm_child_id} never retired: {error:#}"
+                    );
+                }
+            }
         }
     }
 
@@ -214,9 +230,15 @@ impl SupervisorChildSessionsInner {
                         ("rlmChildId".to_string(), json!(child_id)),
                     ]),
                 };
-                self.command(&command, KILL_TIMEOUT_MS)
+                if let Err(error) = self
+                    .command(&command, KILL_TIMEOUT_MS)
                     .await
-                    .with_context(|| format!("kill RLM child \"{child_id}\""))?;
+                    .with_context(|| format!("kill RLM child \"{child_id}\""))
+                {
+                    if unknown_session(&error).is_none() {
+                        return Err(error);
+                    }
+                }
                 record
                     .lock()
                     .await

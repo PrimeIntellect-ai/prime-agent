@@ -19,7 +19,7 @@ use anyhow::{anyhow, bail, Context as _};
 use pa_core::session_engine::refine::{
     CommittedRefinement, PreparedRefinement, RefineOptions, RefinementSource,
 };
-use pa_core::session_engine::rlm_host::{RlmSpawnKind, RlmSpawnRequest, RlmSubagentHost};
+use pa_core::session_engine::rlm_host::{RlmSpawnKind, RlmSpawnRequest};
 
 use crate::agent_engine::AgentSessionEngine;
 use crate::rlm_children::{RefineChildOutcome, SupervisorChildSessions};
@@ -66,20 +66,40 @@ impl AgentSessionEngine {
         // Under the spawn lock, no admission sits between its prepare and
         // its flight's record, so every live child is in the map.
         let _spawn = self.refine_spawn_lock.lock().await;
-        let running: Vec<String> = {
+        let (running, dropped_pending): (Vec<String>, usize) = {
             let mut flights = self
                 .refine_flights
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            self.pending_refine_outcomes
+            let mut pending = self
+                .pending_refine_outcomes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let dropped = pending.len();
+            pending.clear();
+            if dropped > 0 {
+                // Only drop the debt of outcomes still parked; an apply
+                // already popped keeps its debt until its own emission clears it.
+                self.release_refine_outcomes_owed(dropped);
+            }
+            (
+                flights
+                    .drain()
+                    .map(|(_, flight)| flight.rlm_child_id)
+                    .collect(),
+                dropped,
+            )
+        };
+        if dropped_pending > 0 {
+            if let Some(idle_notify) = self
+                .refine_idle_notify
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .clear();
-            flights
-                .drain()
-                .map(|(_, flight)| flight.rlm_child_id)
-                .collect()
-        };
+                .clone()
+            {
+                idle_notify.notify_waiters();
+            }
+        }
         if let Some(children) = self.children.as_ref() {
             for rlm_child_id in &running {
                 children.cancel_child_run(rlm_child_id).await;
@@ -111,40 +131,43 @@ impl AgentSessionEngine {
         };
         let (prepared, prompt) = core.session.prepare_refinement(options, &model).await?;
         // The standard spawn semantics: the model and thinking default to
-        // the session's. A refine child's task prompt stays held until the
-        // release below.
+        // the session's. Record the flight synchronously on registry admission,
+        // BEFORE the detached kickoff/settle watcher starts, so a fast-settling
+        // child can never invoke `park_refine_child_outcome` against a missing
+        // flight entry.
+        let mut flight_payload = Some((prepared, source));
         let handle = children
-            .spawn(RlmSpawnRequest {
-                prompt,
-                name: None,
-                model: None,
-                thinking: None,
-                kind: RlmSpawnKind::Refine,
-                cwd: None,
-                spawned_by_request_id: None,
-                factory: None,
-            })
+            .spawn_with_admission_hook(
+                RlmSpawnRequest {
+                    prompt,
+                    name: None,
+                    model: None,
+                    thinking: None,
+                    kind: RlmSpawnKind::Refine,
+                    cwd: None,
+                    spawned_by_request_id: None,
+                    factory: None,
+                },
+                |rlm_child_id, active_session_id| {
+                    let Some((prepared, source)) = flight_payload.take() else {
+                        return;
+                    };
+                    self.refine_flights
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(
+                            active_session_id.to_string(),
+                            RefineChildFlight {
+                                rlm_child_id: rlm_child_id.to_string(),
+                                prepared,
+                                source,
+                            },
+                        );
+                },
+            )
             .await
             .context("the refinement child spawn failed")?;
         let rlm_child_id = handle.rlm_child_id;
-        let active_session_id = children
-            .child_identities()
-            .await
-            .into_iter()
-            .find(|identity| identity.rlm_child_id == rlm_child_id)
-            .map(|identity| identity.active_session_id)
-            .ok_or_else(|| anyhow!("the refinement child admitted without a registry identity"))?;
-        self.refine_flights
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(
-                active_session_id,
-                RefineChildFlight {
-                    rlm_child_id: rlm_child_id.clone(),
-                    prepared,
-                    source,
-                },
-            );
         children.release_child_prompt(&rlm_child_id).await;
         Ok(rlm_child_id)
     }
@@ -155,7 +178,12 @@ impl AgentSessionEngine {
     pub(crate) fn wire_refine_child_terminal(
         self: &Arc<Self>,
         work_notify: Arc<crate::worker::WorkNotify>,
+        idle_notify: Arc<tokio::sync::Notify>,
     ) {
+        *self
+            .refine_idle_notify
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(idle_notify);
         let Some(children) = self.children.as_ref() else {
             return;
         };
@@ -187,11 +215,41 @@ impl AgentSessionEngine {
         let Some(flight) = flights.remove(active_session_id) else {
             return false;
         };
-        self.pending_refine_outcomes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(PendingRefineOutcome { flight, outcome });
+        {
+            let mut pending = self
+                .pending_refine_outcomes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            pending.push(PendingRefineOutcome { flight, outcome });
+            // The outcome is owed from the park until the runner has emitted
+            // its rows and event (or abandon drops it while still parked).
+            self.refine_outcomes_owed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         true
+    }
+
+    /// Whether any refinement outcome is still owed: parked for the runner's
+    /// idle-boundary apply, or popped for apply and not yet emitted.
+    /// The worker's idle and quiescence barriers hold on this debt.
+    #[must_use]
+    pub(crate) fn refine_outcome_owed(&self) -> bool {
+        self.refine_outcomes_owed
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0
+    }
+
+    /// The runner emitted one parked outcome's rows and event: release its debt.
+    pub(crate) fn clear_refine_outcome_owed(&self) {
+        self.release_refine_outcomes_owed(1);
+    }
+
+    fn release_refine_outcomes_owed(&self, count: usize) {
+        let _ = self.refine_outcomes_owed.fetch_update(
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+            |current| Some(current.saturating_sub(count)),
+        );
     }
 
     /// Apply the oldest parked outcome at the session's idle boundary,
@@ -548,5 +606,73 @@ mod tests {
             );
         }
         assert_eq!(pending_count(&engine), 0, "no abandoned outcome parks");
+    }
+
+    /// The owed debt spans the park and the emit across overlapping outcomes:
+    /// parking raises the count, applying keeps it raised until the runner
+    /// emits and clears each outcome, and abandoning parked outcomes drops
+    /// their debt and wakes `refine_idle_notify`.
+    #[test]
+    fn the_owed_debt_spans_the_park_and_the_emit() {
+        let _faux = FAUX_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (engine, _dir) = park_engine();
+        let idle_notify = std::sync::Arc::new(tokio::sync::Notify::new());
+        *engine
+            .refine_idle_notify
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(std::sync::Arc::clone(&idle_notify));
+
+        assert!(!engine.refine_outcome_owed(), "nothing owed at rest");
+        park_flight(&engine, "active-1");
+        park_flight(&engine, "active-2");
+        assert!(engine.park_refine_child_outcome("active-1", proposal()));
+        assert!(engine.park_refine_child_outcome("active-2", proposal()));
+        assert!(engine.refine_outcome_owed(), "the parks owe outcomes");
+
+        let first = engine
+            .runtime
+            .block_on(async { engine.apply_pending_refine_outcome().await });
+        assert!(first.is_some(), "the first parked outcome applied");
+        assert!(
+            engine.refine_outcome_owed(),
+            "the first apply's rows are not emitted yet, and the second is still parked"
+        );
+        engine.clear_refine_outcome_owed();
+        assert!(
+            engine.refine_outcome_owed(),
+            "the second parked outcome still owes its emit"
+        );
+
+        let second = engine
+            .runtime
+            .block_on(async { engine.apply_pending_refine_outcome().await });
+        assert!(second.is_some(), "the second parked outcome applied");
+        assert!(
+            engine.refine_outcome_owed(),
+            "the second apply's rows are not emitted yet"
+        );
+        engine.clear_refine_outcome_owed();
+        assert!(!engine.refine_outcome_owed(), "all emits cleared the debt");
+
+        // An abandoned parked outcome drops its debt and wakes idle waiters.
+        park_flight(&engine, "active-3");
+        assert!(engine.park_refine_child_outcome("active-3", proposal()));
+        assert!(engine.refine_outcome_owed());
+        let woke = engine.runtime.block_on(async {
+            let notified = idle_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            engine.abandon_refine_children().await;
+            tokio::time::timeout(std::time::Duration::from_secs(1), notified)
+                .await
+                .is_ok()
+        });
+        assert!(woke, "abandoning a parked outcome wakes idle_notify");
+        assert!(
+            !engine.refine_outcome_owed(),
+            "the abandoned outcome is not owed"
+        );
     }
 }

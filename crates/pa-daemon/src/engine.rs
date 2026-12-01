@@ -184,6 +184,17 @@ pub trait SessionEngine: Send + Sync {
         Box::pin(async { None })
     }
 
+    /// Whether a settled refinement outcome is still owed to the session:
+    /// parked for the runner's idle-boundary apply, or mid-apply/mid-emit.
+    /// `Worker::wait_until_idle` and `wait_until_quiescent` hold on this debt.
+    fn refine_outcome_owed(&self) -> bool {
+        false
+    }
+
+    /// Release one owed refinement outcome after the runner has emitted its
+    /// durable rows and event.
+    fn clear_refine_outcome_owed(&self) {}
+
     /// Run one branch summary (`navigate_tree` with `summarize`): summarize
     /// the abandoned branch's entries; the engine owns the model call.
     fn run_branch_summary(

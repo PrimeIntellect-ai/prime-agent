@@ -341,6 +341,14 @@ impl SessionEngine for AgentSessionEngine {
         Box::pin(async move { AgentSessionEngine::apply_pending_refine_outcome(self).await })
     }
 
+    fn refine_outcome_owed(&self) -> bool {
+        AgentSessionEngine::refine_outcome_owed(self)
+    }
+
+    fn clear_refine_outcome_owed(&self) {
+        AgentSessionEngine::clear_refine_outcome_owed(self);
+    }
+
     /// The worker's live session summary, rendered into the sender identity block.
     fn set_session_summary(&self, summary: Value) {
         *self

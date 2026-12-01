@@ -180,6 +180,8 @@ impl AgentSessionEngine {
             children,
             refine_flights: std::sync::Mutex::default(),
             pending_refine_outcomes: std::sync::Mutex::default(),
+            refine_outcomes_owed: std::sync::atomic::AtomicUsize::new(0),
+            refine_idle_notify: std::sync::Mutex::new(None),
             refine_spawn_lock: tokio::sync::Mutex::new(()),
             usage_store: std::sync::Mutex::new(None),
             quota_park: std::sync::Arc::new(std::sync::Mutex::new(None)),

@@ -192,6 +192,11 @@ impl TurnRunner {
                     outcome,
                 );
             }
+            // The outcome's rows and event are out: release this outcome's
+            // debt. A quiescence waiter holds on this debt, so the clear comes
+            // after the emission, never at the apply's take.
+            self.engine.clear_refine_outcome_owed();
+            self.idle_notify.notify_waiters();
         }
     }
 
