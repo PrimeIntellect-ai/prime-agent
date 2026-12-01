@@ -1,0 +1,1 @@
+- Fixed the startup default falling through to another provider when z-ai/glm-5.3 is not served: any live Prime Inference model now wins over another provider's default, so a Prime Inference install never routes to a provider it may have no credentials for.

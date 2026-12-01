@@ -178,15 +178,34 @@ fn wire_skeleton() -> Model {
 
 /// Preferred default: prime-inference glm-5.3 first, then per-provider defaults.
 #[must_use]
-pub fn find_preferred_default_model(available_models: &[Model]) -> Option<&Model> {
+pub fn find_preferred_default_model(
+    available_models: &[Model],
+    live_models: &[Model],
+) -> Option<Model> {
     if let Some(model) = available_models.iter().find(|model| {
         model.provider == "prime-inference" && model.id == PRIME_INFERENCE_DEFAULT_MODEL_ID
     }) {
-        return Some(model);
+        return Some(model.clone());
+    }
+    // The compiled Prime Inference default (glm-5.3) may be absent from
+    // the live endpoint — a serving gap, not a user choice. Any live
+    // Prime Inference model beats another provider's default: routing a
+    // Prime Inference install to a provider it may have no credentials
+    // for (the Nova 2 Lite pick on Bedrock) is always wrong. The
+    // configured twin wins over the raw live entry.
+    if let Some(live) = live_models
+        .iter()
+        .find(|model| model.provider == "prime-inference")
+    {
+        let configured = available_models
+            .iter()
+            .find(|model| model.provider == live.provider && model.id == live.id);
+        return Some(configured.unwrap_or(live).clone());
     }
     available_models
         .iter()
         .find(|model| default_model_per_provider(&model.provider).is_some_and(|id| model.id == id))
+        .cloned()
 }
 
 pub(crate) fn is_valid_thinking_level(value: &str) -> bool {
@@ -544,8 +563,7 @@ pub fn find_initial_model(options: &InitialModelOptions<'_>) -> Option<Model> {
             }
         }
     }
-    find_preferred_default_model(options.available_models)
-        .cloned()
+    find_preferred_default_model(options.available_models, options.live_models)
         .or_else(|| options.available_models.first().cloned())
 }
 
