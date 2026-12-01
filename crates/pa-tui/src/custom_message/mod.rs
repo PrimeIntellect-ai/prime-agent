@@ -387,6 +387,13 @@ fn agent_message_entry(details: &Value) -> Option<ChatEntry> {
                 .filter(|name| !name.trim().is_empty())
         })
         .unwrap_or_else(|| "unknown".to_string());
+    // A bot's text is external content, so its row never reads like a
+    // local agent's.
+    let counterpart = if from.get("runtimeKind").and_then(Value::as_str) == Some("bot") {
+        format!("bot:{counterpart}")
+    } else {
+        counterpart
+    };
     Some(ChatEntry::AgentMessage(Box::new(AgentMessageRow {
         direction: AgentMessageDirection::Received,
         counterpart,
@@ -684,6 +691,12 @@ mod tests {
         assert_eq!(
             entry(base(json!({ "sessionName": "model-probe" }))),
             "model-probe"
+        );
+        assert_eq!(
+            entry(base(
+                json!({ "sessionName": "triage", "runtimeKind": "bot" })
+            )),
+            "bot:triage"
         );
         // Without valid id/message details the row is not an agent message;
         // it falls through to the generic box.

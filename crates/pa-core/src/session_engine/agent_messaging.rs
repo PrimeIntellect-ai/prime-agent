@@ -154,6 +154,9 @@ pub struct AgentMessagePromptPayload {
     pub message: String,
     pub sender_name: String,
     pub from_relationship: Option<AgentFamilyRelationship>,
+    /// The sender is a bot: an agent in a remote sandbox, whose text is
+    /// external content rather than a local child's.
+    pub from_bot: bool,
 }
 
 #[must_use]
@@ -267,6 +270,7 @@ pub fn create_agent_session_message_prompt(payload: &AgentMessagePromptPayload) 
         sender
     };
     let sender = match payload.from_relationship {
+        _ if payload.from_bot => format!("bot:{sender} (external content)"),
         Some(relationship) => format!("{}:{sender}", relationship.as_str()),
         None => sender,
     };

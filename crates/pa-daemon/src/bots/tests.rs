@@ -3167,7 +3167,8 @@ async fn live_ask(
                 &ledger,
                 &bot.guest_session_id,
                 || Some(NO_ANSWER.to_string()),
-                |text| {
+                || async { anyhow::Ok(()) },
+                |(), text| {
                     reply = text;
                     async { anyhow::Ok(()) }
                 },
@@ -3637,7 +3638,8 @@ async fn live_ask_long(
                 &ledger,
                 &bot.guest_session_id,
                 || Some(NO_ANSWER.to_string()),
-                |text| {
+                || async { anyhow::Ok(()) },
+                |(), text| {
                     reply = text;
                     async { anyhow::Ok(()) }
                 },
