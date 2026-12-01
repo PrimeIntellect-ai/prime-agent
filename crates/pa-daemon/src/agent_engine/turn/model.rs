@@ -22,8 +22,13 @@ impl AgentSessionEngine {
         struct FailoverPrimary {
             model: pa_types::ai::Model,
             thinking_level: pa_agent::types::ThinkingLevel,
+            generation: u64,
+            routed: bool,
             session_restored: bool,
         }
+        let turn_model_generation = self
+            .model_switch_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
         let model = match self.resolve_model() {
             Ok(model) => model,
             Err(error) => {
@@ -110,9 +115,14 @@ impl AgentSessionEngine {
         let policy = self.retry_policy();
         let failover_policy = self.failover_policy();
         // A routed episode serves (and fails over within) the ROUTED
-        // model: the candidate chain derives from the serving model.
+        // model: the candidate chain derives from the serving model and keeps
+        // only image-capable provider entries.
         let candidates = match self.armed_image_route() {
-            Some(route) => self.failover_candidates(&route.target.model),
+            Some(route) => self
+                .failover_candidates(&route.target.model)
+                .into_iter()
+                .filter(|candidate| candidate.input.contains(&pa_types::ai::ModelInput::Image))
+                .collect(),
             None => self.failover_candidates(&model),
         };
         // The pa-core retry driver owns the attempt loop; this engine
@@ -222,6 +232,7 @@ impl AgentSessionEngine {
             // does not redirect the remaining backup provider requests.
             let primary_state = primary_state.clone();
             let pending_model_changes = pending_model_changes.clone();
+            let model_switch_generation = std::sync::Arc::clone(&self.model_switch_generation);
             let agent_weak = std::sync::Arc::downgrade(&agent);
             let core = core.clone();
             let persistence = persistence.clone();
@@ -229,6 +240,7 @@ impl AgentSessionEngine {
                 .subscribe(move |event, _signal| {
                     let primary_state = primary_state.clone();
                     let pending_model_changes = pending_model_changes.clone();
+                    let model_switch_generation = std::sync::Arc::clone(&model_switch_generation);
                     let agent_weak = agent_weak.clone();
                     let core = core.clone();
                     let persistence = persistence.clone();
@@ -252,8 +264,12 @@ impl AgentSessionEngine {
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .clone();
-                        let Some(primary) = primary.filter(|primary| !primary.session_restored)
-                        else {
+                        let Some(primary) = primary.filter(|primary| {
+                            !primary.routed
+                                && !primary.session_restored
+                                && model_switch_generation.load(std::sync::atomic::Ordering::SeqCst)
+                                    == primary.generation
+                        }) else {
                             return Ok(());
                         };
                         let Some(agent) = agent_weak.upgrade() else {
@@ -308,11 +324,34 @@ impl AgentSessionEngine {
                 let Some(FailoverPrimary {
                     model: primary_model,
                     thinking_level,
+                    generation,
+                    routed,
                     session_restored,
                 }) = primary
                 else {
                     return Ok(None);
                 };
+                if routed {
+                    let restored_route = {
+                        let _reload_serialized = self
+                            .reload_lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        self.restore_armed_route_target(&agent)
+                    };
+                    return Ok(restored_route.map(|route| {
+                        format!("{}/{}", route.target.model.provider, route.target.model.id)
+                    }));
+                }
+                // A user `set_model` after the failover snapshot owns the
+                // session model: do not overwrite their selection on settle.
+                if self
+                    .model_switch_generation
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    != generation
+                {
+                    return Ok(None);
+                }
                 let agent_model = json_round_trip(&primary_model)
                     .ok_or_else(|| anyhow::anyhow!("model conversion failed"))?;
                 {
@@ -331,17 +370,25 @@ impl AgentSessionEngine {
                         .reload_lock
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    // The armed-route install goes through the
-                    // fenced helper (no provider-slot lock held
-                    // across the route read).
-                    if !self.install_armed_route_target() {
-                        // The restored target carries the model and
-                        // the tier: the daemon's stream re-resolves
-                        // request auth per provider call, so the
-                        // slot's auth half is write-only here.
-                        let target = self.restored_primary_target(&primary_model);
-                        *self.provider_target.write().expect("provider target lock") = Some(target);
+                    if self
+                        .model_switch_generation
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        != generation
+                    {
+                        return Ok(None);
                     }
+                    // The restored target carries the model and the tier: the
+                    // daemon's stream re-resolves request auth per provider
+                    // call, so the slot's auth half is write-only here.
+                    let target = self.restored_primary_target(&primary_model);
+                    *self.provider_target.write().expect("provider target lock") = Some(target);
+                }
+                if self
+                    .model_switch_generation
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    != generation
+                {
+                    return Ok(None);
                 }
                 agent.set_model(agent_model).await;
                 agent.set_thinking_level(thinking_level).await;
@@ -534,26 +581,10 @@ impl AgentSessionEngine {
                     let agent = agent.clone();
                     let persistence = persistence.clone();
                     let core = core.clone();
-                    {
-                        let mut primary = primary_state
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        // Capture the primary state once (TS `_backupModel`), restored when the
-                        // successful backup response arrives.
-                        if primary.is_none() {
-                            *primary = Some(FailoverPrimary {
-                                model: model.clone(),
-                                thinking_level: map_thinking_level(self.effective_thinking()),
-                                session_restored: false,
-                            });
-                        } else if let Some(primary) = primary.as_mut() {
-                            primary.session_restored = false;
-                        }
-                    }
+                    let primary_state = primary_state.clone();
+                    let turn_start_model = model.clone();
                     let next = next.clone();
                     async move {
-                        let agent_model = json_round_trip(&next)
-                            .ok_or_else(|| anyhow::anyhow!("model conversion failed"))?;
                         // Clamp the level to the switched-to model (TS
                         // `clampThinkingLevel`); the primary restores with
                         // the primary.
@@ -561,22 +592,67 @@ impl AgentSessionEngine {
                             pa_ai::models::clamp_thinking_level(&next, self.effective_thinking());
                         // The stream's provider target follows the switch (the same slot
                         // `set_model` swaps).
-                        {
-                            // The switch's install serializes with the
-                            // other slot writers (the restore path in
-                            // the sibling callback takes the same lock):
-                            // the turn runs on the blocking pool, so the
-                            // write never touches an async executor
-                            // worker.
+                        let switched_routed = {
+                            // The switch's install serializes with the other
+                            // slot writers (the restore path in the sibling
+                            // callback takes the same lock): the turn runs on
+                            // the blocking pool, so the write never touches an
+                            // async executor worker.
                             let _reload_serialized = self
                                 .reload_lock
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            // A routed episode keeps serving the route's
-                            // target across the failover switch — through
-                            // the fenced install (the route lock covers
-                            // the clone and the slot write together).
-                            if !self.install_armed_route_target() {
+                            let current_generation = self
+                                .model_switch_generation
+                                .load(std::sync::atomic::Ordering::SeqCst);
+                            if let Some(route) =
+                                self.install_armed_route_failover_target(&next, &agent, clamped)?
+                            {
+                                let mut primary = primary_state
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if primary.is_none() {
+                                    *primary = Some(FailoverPrimary {
+                                        model: route.target.model,
+                                        thinking_level: route.agent_override.thinking_level,
+                                        generation: current_generation,
+                                        routed: true,
+                                        session_restored: true,
+                                    });
+                                }
+                                true
+                            } else {
+                                {
+                                    let mut primary = primary_state
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    // Capture the primary state once (TS `_backupModel`),
+                                    // or refresh it if the user ran `set_model` since the
+                                    // last snapshot.
+                                    let needs_capture = primary.as_ref().is_none_or(|existing| {
+                                        existing.generation != current_generation
+                                    });
+                                    if needs_capture {
+                                        let captured_model =
+                                            if current_generation == turn_model_generation {
+                                                turn_start_model.clone()
+                                            } else {
+                                                self.resolve_model()
+                                                    .unwrap_or_else(|_| turn_start_model.clone())
+                                            };
+                                        *primary = Some(FailoverPrimary {
+                                            model: captured_model,
+                                            thinking_level: map_thinking_level(
+                                                self.effective_thinking(),
+                                            ),
+                                            generation: current_generation,
+                                            routed: false,
+                                            session_restored: false,
+                                        });
+                                    } else if let Some(primary) = primary.as_mut() {
+                                        primary.session_restored = false;
+                                    }
+                                }
                                 let mut target =
                                     self.provider_target.write().expect("provider target lock");
                                 // The daemon's stream re-resolves
@@ -591,8 +667,14 @@ impl AgentSessionEngine {
                                     model: next.clone(),
                                     headers: None,
                                 });
+                                false
                             }
+                        };
+                        if switched_routed {
+                            return Ok(());
                         }
+                        let agent_model = json_round_trip(&next)
+                            .ok_or_else(|| anyhow::anyhow!("model conversion failed"))?;
                         agent.set_model(agent_model).await;
                         agent.set_thinking_level(map_thinking_level(clamped)).await;
                         if let Some(core) = &core {

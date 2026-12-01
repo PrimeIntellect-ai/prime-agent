@@ -171,6 +171,7 @@ impl AgentSessionEngine {
             selection_api_key_provider: std::sync::RwLock::new(None),
             image_route: std::sync::Mutex::new(None),
             reload_lock: std::sync::Mutex::new(()),
+            model_switch_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             own_summary: std::sync::Arc::new(std::sync::Mutex::new(None)),
             create_resources: std::sync::RwLock::default(),
             autonomous: std::sync::Arc::new(tokio::sync::Mutex::new(

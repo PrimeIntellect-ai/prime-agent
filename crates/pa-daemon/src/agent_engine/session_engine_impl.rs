@@ -476,15 +476,27 @@ impl SessionEngine for AgentSessionEngine {
                 .reload_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut target = self.provider_target.write().expect("provider target lock");
-            // The daemon's stream re-resolves request auth per provider
-            // call; the slot's auth half is write-only here.
-            *target = Some(ProviderTarget {
-                service_tier: *self.service_tier.read().expect("service tier lock"),
-                api_key: None,
-                model: model.clone(),
-                headers: None,
-            });
+            self.model_switch_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // When an image-model route is armed for an in-flight batch, keep
+            // the routed serving target active for this turn; `clear_image_route`
+            // installs the new session model as soon as the episode settles.
+            let image_route_armed = self
+                .image_route
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some();
+            if !image_route_armed {
+                let mut target = self.provider_target.write().expect("provider target lock");
+                // The daemon's stream re-resolves request auth per provider
+                // call; the slot's auth half is write-only here.
+                *target = Some(ProviderTarget {
+                    service_tier: *self.service_tier.read().expect("service tier lock"),
+                    api_key: None,
+                    model: model.clone(),
+                    headers: None,
+                });
+            }
         }
         let session = self.session.blocking_lock();
         if let Some(core) = session.as_deref() {

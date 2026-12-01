@@ -320,6 +320,10 @@ pub struct AgentSessionEngine {
     /// failover switch and restore, the image-route apply/clear): the
     /// last writer leaves the newest target standing.
     pub(crate) reload_lock: std::sync::Mutex<()>,
+    /// Monotonic counter bumped on every explicit `switch_model` call:
+    /// provider-failover restore skips when a mid-turn user switch moved
+    /// the session model after the failover snapshot.
+    pub(crate) model_switch_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
 
     /// Turn-boundary runs and the prompt-route `/compact` register their controller here;
     /// [`SessionEngine::abort_auto_compaction`] aborts whatever holds it.
