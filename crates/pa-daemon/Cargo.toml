@@ -25,6 +25,7 @@ tokio = { workspace = true }
 tokio-util = "0.7"
 sha2 = "0.11"
 hmac = "0.13"
+tar = "0.4"
 uuid = { version = "1", features = ["v4", "v7"] }
 # The A2A mode's HTTP/SSE listener (the hyper stack reqwest already pulls in).
 hyper = { version = "1", features = ["server", "http1"] }
