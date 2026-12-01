@@ -1,0 +1,3 @@
+- Fixed newly served Prime Inference models being invisible: a served model is never dropped for missing metadata — a gateway row with null specs and no compiled template now builds with conservative limits, and the 27 newest models (gemini-4-neon, gpt-6.2-astra, claude-sonnet-5.5, and others) carry their real specs.
+- Fixed the startup default falling through to another provider when z-ai/glm-5.3 is not served: any live Prime Inference model now wins over another provider's default, so a Prime Inference install never routes to a provider it may have no credentials for.
+- Entitled private Prime Inference routes (internal/*) resolve their real specs through the compiled templates instead of conservative defaults.

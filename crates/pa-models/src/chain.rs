@@ -357,8 +357,8 @@ mod tests {
         let models = catalog.resolve(None);
         assert_eq!(
             models.len(),
-            111,
-            "1 pinned bundled entry + 110 offline prime-inference entries"
+            135,
+            "1 pinned bundled entry + 134 offline prime-inference entries"
         );
         assert!(models.iter().any(|m| m.id == "bundled-a"));
     }
