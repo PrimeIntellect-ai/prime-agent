@@ -901,8 +901,12 @@ impl Supervisor {
         if let Err(error) = result {
             return response_failure(Some(command_id), type_name, &format!("{error:#}"), None);
         }
-        if changed && super::registry::BotRegistry::path_in(&agent_dir).exists() {
-            refresh_bot_rules(&agent_dir).await;
+        if changed {
+            if super::registry::BotRegistry::path_in(&agent_dir).exists() {
+                refresh_bot_rules(&agent_dir).await;
+            } else {
+                delete_unused_secrets(&agent_dir).await;
+            }
         }
         let dir = agent_dir.clone();
         match blocking(move || {
@@ -961,14 +965,15 @@ async fn refresh_bot_rules(agent_dir: &Path) {
             return;
         }
     };
-    if refresh_pass(&manager, generation, false).await {
+    if refresh_pass(&manager, agent_dir, generation, false).await {
         return;
     }
+    let agent_dir = agent_dir.to_path_buf();
     tokio::spawn(async move {
         for (retry, delay) in RULES_RETRY_DELAYS.into_iter().enumerate() {
             tokio::time::sleep(delay).await;
             let last = retry + 1 == RULES_RETRY_DELAYS.len();
-            if refresh_pass(&manager, generation, last).await {
+            if refresh_pass(&manager, &agent_dir, generation, last).await {
                 return;
             }
         }
@@ -976,8 +981,9 @@ async fn refresh_bot_rules(agent_dir: &Path) {
 }
 
 /// One pass of the refresh run `generation`. True when the run is over:
-/// every bot got its rules, or a newer run started.
-async fn refresh_pass(manager: &BotManager, generation: u64, last: bool) -> bool {
+/// every bot got its rules (then no bot names a replaced or turned-off
+/// custom secret, so those are deleted), or a newer run started.
+async fn refresh_pass(manager: &BotManager, agent_dir: &Path, generation: u64, last: bool) -> bool {
     use std::sync::atomic::Ordering;
     let _refresh = RULES_REFRESH.lock().await;
     if RULES_GENERATION.load(Ordering::SeqCst) != generation {
@@ -991,7 +997,18 @@ async fn refresh_pass(manager: &BotManager, generation: u64, last: bool) -> bool
         }
     }
     *lock_failures() = failures;
+    if done {
+        delete_unused_secrets(agent_dir).await;
+    }
     done
+}
+
+/// Delete the custom platform secrets no bot names any more. Best effort:
+/// a failure leaves them for the next change.
+async fn delete_unused_secrets(agent_dir: &Path) {
+    if let Err(error) = super::secrets::delete_unused(agent_dir).await {
+        eprintln!("bot secrets: unused platform secrets were not deleted: {error:#}");
+    }
 }
 
 /// The Prime account fingerprint that names its GitHub secrets; empty
