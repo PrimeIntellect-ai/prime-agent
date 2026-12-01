@@ -65,9 +65,11 @@ impl AgentSessionEngine {
     }
 
     /// Cancel a park's pending wake job; a completed (fired) job stays.
-    pub(super) fn cancel_quota_resume_job(&self, job_id: &str) {
+    /// Returns `true` once no active wake job remains, or `false` when no cron
+    /// store is wired or cancellation failed.
+    pub(in crate::agent_engine) fn cancel_quota_resume_job(&self, job_id: &str) -> bool {
         let Some(wiring) = self.cron_wiring() else {
-            return;
+            return false;
         };
         let matches_job = wiring
             .store
@@ -77,8 +79,10 @@ impl AgentSessionEngine {
         if matches_job {
             if let Err(error) = wiring.store.cancel(job_id, crate::util::now_ms()) {
                 eprintln!("failed to cancel quota resume job: {error}");
+                return false;
             }
         }
+        true
     }
 
     /// The park callback the retry chain consults at its give-up: a quota
@@ -298,14 +302,22 @@ impl AgentSessionEngine {
         })
     }
 
-    /// Record a park's resume (or drop) transition.
+    /// Record a park's resume (or drop) transition on the installed session.
     pub(super) async fn append_quota_resume_entry(&self, outcome: &str) {
-        let persistence = self
-            .session
-            .lock()
-            .await
-            .as_ref()
-            .map(|engine| engine.session.shared_persistence());
+        self.append_quota_resume_entry_for(self.installed_persistence().await, outcome)
+            .await;
+    }
+
+    /// Record a park's resume (or drop) transition through an explicit
+    /// persistence handle (used during build-time restore before the session
+    /// slot is installed).
+    pub(in crate::agent_engine) async fn append_quota_resume_entry_for(
+        &self,
+        persistence: Option<
+            std::sync::Arc<tokio::sync::Mutex<pa_core::session::manager::SessionManager>>,
+        >,
+        outcome: &str,
+    ) {
         let Some(persistence) = persistence else {
             return;
         };
