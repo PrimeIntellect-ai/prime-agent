@@ -1331,7 +1331,7 @@ async fn select_model(
             flag_provider.is_none_or(|provider| model.provider.eq_ignore_ascii_case(provider))
         })
         .collect();
-    pa_core::models::find_preferred_default_model(&candidates, &[])
+    pa_core::models::find_preferred_default_model(&candidates, &registry.live_prime_inference_models())
         .or_else(|| candidates.first().cloned())
         .ok_or_else(|| match flag_provider {
             Some(provider) => format!("No available models for provider \"{provider}\". Check models.json and provider authentication."),

@@ -840,6 +840,33 @@ mod tests {
     }
 
     #[test]
+    fn no_default_with_glm_53_unserved_prefers_a_live_prime_inference_model() {
+        // The compiled default is absent from the live endpoint (a serving
+        // gap); with no saved default, any live Prime Inference model wins
+        // over another provider's default — never route an install to a
+        // provider it may have no credentials for.
+        let live = vec![model("prime-inference", "anthropic/claude-fable-5", "Live")];
+        let available = vec![
+            model("amazon-bedrock", "amazon.nova-2-lite-v1:0", "Nova 2 Lite"),
+            model("prime-inference", "anthropic/claude-fable-5", "Live"),
+        ];
+        let options = InitialModelOptions {
+            cli_provider: None,
+            cli_model: None,
+            default_provider: None,
+            default_model_id: None,
+            all_models: &available,
+            available_models: &available,
+            live_models: &live,
+        };
+        let resolved = find_initial_model(&options).expect("the live preference resolves");
+        assert_eq!(
+            resolved.provider, "prime-inference",
+            "a live Prime Inference model beats another provider's default"
+        );
+    }
+
+    #[test]
     fn a_private_default_the_team_no_longer_entitles_skips_the_live_fallback() {
         // A private default that lost its entitlement is a team miss, not an
         // endpoint miss: the chain falls to the preferred default (or the
