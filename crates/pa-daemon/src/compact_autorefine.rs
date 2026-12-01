@@ -83,9 +83,16 @@ impl AgentSessionEngine {
                     "The refine command requires a daemon-backed session: the refinement child is a spawned session, and this session has no RLM child runtime."
                 );
             };
-            self.admit_refine_child(children, &options, RefinementSource::Auto)
-                .await
-                .map(|_| ())
+            match self
+                .admit_refine_child(children, &options, RefinementSource::Auto, false)
+                .await?
+            {
+                crate::refine_children::RefineChildAdmission::Spawned(_) => Ok(()),
+                crate::refine_children::RefineChildAdmission::Busy(_) => {
+                    core.session.finish_compact_auto_refine_round();
+                    Ok(())
+                }
+            }
         });
         if let Err(error) = outcome {
             // A failed spawn releases the round here — its error surfaced,

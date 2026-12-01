@@ -45,6 +45,18 @@ fn observe(
     observation
 }
 
+/// Outcome of attempting to start one wake-sleep pass atomically in a host
+/// session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartOutcome {
+    /// The refine child was admitted.
+    Started,
+    /// The host session already runs an RLM child or refinement (a manual
+    /// `/refine` plan, an earlier pass, or an active subagent); nothing was
+    /// admitted.
+    Busy,
+}
+
 /// Where a wake-sleep pass runs. The supervisor implements it over its live
 /// sessions; implementations only pick and start, while [`tick`] owns the
 /// decision and the watermark.
@@ -56,18 +68,14 @@ pub(crate) trait PassHost {
     /// can host one now.
     fn pick_session(&self) -> impl Future<Output = Option<Self::Session>> + Send;
 
-    /// Start one pass in `session`, returning once the refine child is
-    /// admitted (not when it finishes).
-    fn start_pass(&self, session: Self::Session)
-        -> impl Future<Output = anyhow::Result<()>> + Send;
-
-    /// Whether `session` already runs an RLM child: the quiescence
-    /// barrier's outstanding-subagent signal, which a manual `/refine` plan
-    /// and an earlier pass both raise.
-    fn has_running_child(
+    /// Atomically verify that `session` has no conflicting running child or
+    /// refinement and admit one pass, returning once the refine child is
+    /// admitted (not when it finishes) or [`StartOutcome::Busy`] when the
+    /// worker refuses admission.
+    fn start_pass(
         &self,
-        session: &Self::Session,
-    ) -> impl Future<Output = anyhow::Result<bool>> + Send;
+        session: Self::Session,
+    ) -> impl Future<Output = anyhow::Result<StartOutcome>> + Send;
 }
 
 /// What one tick did.
@@ -94,18 +102,18 @@ pub(crate) enum Tick {
 }
 
 /// One timer tick at `now_ms`: read the gate, observe, and on `Run` or
-/// `IdleFloor` advance the watermark, then start one pass.
+/// `IdleFloor` attempt an atomic start in the chosen host session.
 ///
-/// The watermark is saved before the start: it is the lock against a second
-/// pass (the next ticks decide `NotYet` under the pass floor), and a crash
-/// after it costs one skipped cycle instead of a pass on every tick. A host
-/// session that already runs an RLM child holds the tick before the save, so
-/// a manual refinement and a pass never plan at the same time.
+/// The busy check and refine-child admission happen atomically in the host
+/// worker under its refinement spawn lock, so a concurrent manual `/refine`
+/// and a wake-sleep pass can never both be admitted. A [`StartOutcome::Busy`]
+/// refusal leaves the watermark untouched so the next tick decides again;
+/// [`StartOutcome::Started`] and start failures advance the watermark so the
+/// cycle is never retried on every tick.
 ///
 /// # Errors
 ///
-/// Error when the measurement task fails or the watermark cannot be saved;
-/// no pass starts then.
+/// Error when the measurement task fails or the watermark cannot be saved.
 pub(crate) async fn tick<H>(
     host: &H,
     agent_dir: &Path,
@@ -135,14 +143,17 @@ where
     let Some(session) = host.pick_session().await else {
         return Ok(Tick::NoHost(decision));
     };
-    if host.has_running_child(&session).await? {
-        return Ok(Tick::Busy(decision));
+    match host.start_pass(session).await {
+        Ok(StartOutcome::Busy) => Ok(Tick::Busy(decision)),
+        Ok(StartOutcome::Started) => {
+            Watermark::fresh(now_ms).save(agent_dir)?;
+            Ok(Tick::Started(decision))
+        }
+        Err(error) => {
+            Watermark::fresh(now_ms).save(agent_dir)?;
+            Ok(Tick::StartFailed(format!("{error:#}")))
+        }
     }
-    Watermark::fresh(now_ms).save(agent_dir)?;
-    Ok(match host.start_pass(session).await {
-        Ok(()) => Tick::Started(decision),
-        Err(error) => Tick::StartFailed(format!("{error:#}")),
-    })
 }
 
 impl Supervisor {
@@ -219,62 +230,22 @@ impl PassHost for Supervisor {
         newest.map(|(_, resident)| resident)
     }
 
-    async fn has_running_child(&self, resident: &Arc<ResidentWorker>) -> anyhow::Result<bool> {
+    async fn start_pass(&self, resident: Arc<ResidentWorker>) -> anyhow::Result<StartOutcome> {
         let active_session_id = resident
             .descriptor
             .lock()
             .await
             .root_active_session_id
             .clone();
-        let command = DaemonCommand::GetRlmChildren {
-            id: None,
-            active_session_id,
-            rest: pa_types::JsonMap::new(),
-        };
-        let (command_type, payload) = client_command_payload(&command, WAKE_SLEEP_CLIENT_ID)?;
-        let response = self
-            .route_command_typed(
-                resident,
-                command_type,
-                payload,
-                ROUTE_TIMEOUT_MS,
-                RouteAdmission::SupervisorInternal,
-            )
-            .await?;
-        if !response.success {
-            bail!(response
-                .error
-                .unwrap_or_else(|| "get_rlm_children failed".to_owned()));
-        }
-        Ok(response
-            .data
-            .as_ref()
-            .and_then(|data| data.get("children"))
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|children| {
-                children.iter().any(|child| {
-                    matches!(
-                        child.get("status").and_then(serde_json::Value::as_str),
-                        Some("queued" | "running")
-                    )
-                })
-            }))
-    }
-
-    async fn start_pass(&self, resident: Arc<ResidentWorker>) -> anyhow::Result<()> {
-        let active_session_id = resident
-            .descriptor
-            .lock()
-            .await
-            .root_active_session_id
-            .clone();
+        let mut rest = pa_types::JsonMap::new();
+        rest.insert("wakeSleep".to_owned(), serde_json::json!(true));
         let command = DaemonCommand::Refine {
             id: None,
             active_session_id,
             instructions: None,
             rollback_id: None,
             global: None,
-            rest: pa_types::JsonMap::new(),
+            rest,
         };
         let (command_type, payload) = client_command_payload(&command, WAKE_SLEEP_CLIENT_ID)?;
         let response = self
@@ -289,13 +260,21 @@ impl PassHost for Supervisor {
         if !response.success {
             bail!(response.error.unwrap_or_else(|| "refine failed".to_owned()));
         }
-        Ok(())
+        if response
+            .data
+            .as_ref()
+            .and_then(|data| data.get("busy"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+        {
+            return Ok(StartOutcome::Busy);
+        }
+        Ok(StartOutcome::Started)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
     use std::sync::Mutex;
 
     use super::*;
@@ -305,26 +284,29 @@ mod tests {
     const HOUR_MS: i64 = 60 * 60 * 1_000;
     const PACIFIC: i32 = -8 * 60;
 
-    /// A host that records the watermark on disk at each start attempt.
+    /// A host that records admitted starts and simulates busy or failing
+    /// atomic worker admission.
     struct RecordingHost {
-        agent_dir: PathBuf,
         has_session: bool,
         busy: bool,
-        starts: Mutex<Vec<Watermark>>,
+        fail: Option<String>,
+        starts: Mutex<usize>,
     }
 
     impl RecordingHost {
-        fn starts(&self) -> Vec<Watermark> {
-            self.starts.lock().unwrap().clone()
+        fn starts(&self) -> usize {
+            *self.starts.lock().unwrap()
         }
 
-        fn record_start(&self) -> anyhow::Result<()> {
-            let on_disk = std::fs::read_to_string(Watermark::path(&self.agent_dir))?;
-            self.starts
-                .lock()
-                .unwrap()
-                .push(serde_json::from_str(&on_disk)?);
-            Ok(())
+        fn attempt_start(&self) -> anyhow::Result<StartOutcome> {
+            if let Some(error) = &self.fail {
+                bail!("{error}");
+            }
+            if self.busy {
+                return Ok(StartOutcome::Busy);
+            }
+            *self.starts.lock().unwrap() += 1;
+            Ok(StartOutcome::Started)
         }
     }
 
@@ -335,12 +317,8 @@ mod tests {
             std::future::ready(self.has_session.then_some(()))
         }
 
-        fn start_pass(&self, (): ()) -> impl Future<Output = anyhow::Result<()>> + Send {
-            std::future::ready(self.record_start())
-        }
-
-        fn has_running_child(&self, (): &()) -> impl Future<Output = anyhow::Result<bool>> + Send {
-            std::future::ready(Ok(self.busy))
+        fn start_pass(&self, (): ()) -> impl Future<Output = anyhow::Result<StartOutcome>> + Send {
+            std::future::ready(self.attempt_start())
         }
     }
 
@@ -360,15 +338,16 @@ mod tests {
                 sessions.join(format!("session-{index}.jsonl")),
                 format!(
                     r#"{{"type":"message","timestamp":"{at}","message":{{"role":"assistant"}}}}"#
-                ) + "\n",
+                ) + "
+",
             )
             .unwrap();
         }
         let host = RecordingHost {
-            agent_dir: dir.path().to_path_buf(),
             has_session: true,
             busy: false,
-            starts: Mutex::new(Vec::new()),
+            fail: None,
+            starts: Mutex::new(0),
         };
         (dir, host)
     }
@@ -395,13 +374,13 @@ mod tests {
                     .unwrap(),
                 Tick::Disabled
             );
-            assert_eq!(host.starts(), Vec::new());
+            assert_eq!(host.starts(), 0);
             assert_eq!(watermark_bytes(&dir), before);
         }
     }
 
     #[tokio::test]
-    async fn a_due_pass_advances_the_watermark_before_it_starts() {
+    async fn a_due_pass_starts_and_advances_the_watermark() {
         let (dir, host) = agent_dir_due(&enabled(0));
         assert_eq!(
             tick(&host, dir.path(), &dir.path().join("sessions"), NOON)
@@ -411,7 +390,11 @@ mod tests {
                 reason: "6 sessions >= 6".to_owned()
             })
         );
-        assert_eq!(host.starts(), vec![Watermark::fresh(NOON)]);
+        assert_eq!(host.starts(), 1);
+        assert_eq!(
+            Watermark::load(dir.path(), NOON + 1),
+            Watermark::fresh(NOON)
+        );
     }
 
     #[tokio::test]
@@ -430,7 +413,7 @@ mod tests {
                 .unwrap(),
             Tick::Held(Decision::NotYet { .. })
         ));
-        assert_eq!(host.starts().len(), 1);
+        assert_eq!(host.starts(), 1);
     }
 
     #[tokio::test]
@@ -449,7 +432,7 @@ mod tests {
                 })
             );
         }
-        assert_eq!(host.starts(), Vec::new());
+        assert_eq!(host.starts(), 0);
         assert_eq!(watermark_bytes(&dir), before);
         assert!(matches!(
             tick(&host, dir.path(), &dir.path().join("sessions"), eight_am)
@@ -486,8 +469,25 @@ mod tests {
                 reason: "6 sessions >= 6".to_owned()
             })
         );
-        assert_eq!(host.starts(), Vec::new());
+        assert_eq!(host.starts(), 0);
         assert_eq!(watermark_bytes(&dir), before);
+    }
+
+    #[tokio::test]
+    async fn a_failed_start_advances_the_watermark_to_skip_the_cycle() {
+        let (dir, mut host) = agent_dir_due(&enabled(0));
+        host.fail = Some("worker refine failed".to_owned());
+        assert_eq!(
+            tick(&host, dir.path(), &dir.path().join("sessions"), NOON)
+                .await
+                .unwrap(),
+            Tick::StartFailed("worker refine failed".to_owned())
+        );
+        assert_eq!(host.starts(), 0);
+        assert_eq!(
+            Watermark::load(dir.path(), NOON + 1),
+            Watermark::fresh(NOON)
+        );
     }
 
     /// A log of one assistant row per session, every row at `at`.
@@ -498,7 +498,8 @@ mod tests {
                 sessions.join(format!("session-{index}.jsonl")),
                 format!(
                     r#"{{"type":"message","timestamp":"{at}","message":{{"role":"assistant"}}}}"#
-                ) + "\n",
+                ) + "
+",
             )
             .unwrap();
         }
@@ -509,10 +510,10 @@ mod tests {
         std::fs::write(dir.path().join("settings.json"), settings).unwrap();
         std::fs::create_dir_all(dir.path().join("sessions")).unwrap();
         let host = RecordingHost {
-            agent_dir: dir.path().to_path_buf(),
             has_session: true,
             busy: false,
-            starts: Mutex::new(Vec::new()),
+            fail: None,
+            starts: Mutex::new(0),
         };
         (dir, host)
     }
@@ -543,7 +544,11 @@ mod tests {
                 reason: "6 sessions >= 6".to_owned()
             })
         );
-        assert_eq!(host.starts(), vec![Watermark::fresh(NOON + 2 * HOUR_MS)]);
+        assert_eq!(host.starts(), 1);
+        assert_eq!(
+            Watermark::load(dir.path(), NOON + 2 * HOUR_MS + 1),
+            Watermark::fresh(NOON + 2 * HOUR_MS)
+        );
     }
 
     fn create(value: &serde_json::Value) -> pa_types::JsonMap {

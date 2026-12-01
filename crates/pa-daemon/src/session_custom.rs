@@ -319,6 +319,10 @@ impl Worker {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
         };
+        let wake_sleep = payload
+            .get("wakeSleep")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let origin = {
             let core = self.core.lock().unwrap();
             core.store
@@ -330,6 +334,24 @@ impl Worker {
         let result = tokio::task::spawn_blocking(move || {
             if is_rollback {
                 engine.run_rollback_refinement(options)
+            } else if wake_sleep {
+                engine
+                    .spawn_wake_sleep_refinement_child(options)
+                    .map(|admission| match admission {
+                        crate::refine_children::RefineChildAdmission::Spawned(child_id) => {
+                            serde_json::json!({
+                                "refinementChildSpawned": true,
+                                "rlmChildId": child_id,
+                            })
+                        }
+                        crate::refine_children::RefineChildAdmission::Busy(reason) => {
+                            serde_json::json!({
+                                "refinementChildSpawned": false,
+                                "busy": true,
+                                "reason": reason,
+                            })
+                        }
+                    })
             } else {
                 engine
                     .spawn_refinement_child(
@@ -364,8 +386,11 @@ impl Worker {
             }
         };
         // The spawned child answers immediately; its proposal's outcome rows
-        // and completion event arrive when it settles.
-        if result.get("refinementChildSpawned") == Some(&serde_json::json!(true)) {
+        // and completion event arrive when it settles. A busy wake-sleep
+        // refusal answers immediately too (no rollback, no failure event).
+        if result.get("refinementChildSpawned") == Some(&serde_json::json!(true))
+            || result.get("busy") == Some(&serde_json::json!(true))
+        {
             return response_success(None, "refine", Some(result));
         }
         // The rollback's durable rows: the TUI outcome, plus the model-facing
@@ -1540,5 +1565,112 @@ mod tests {
             .await;
         assert!(response.success, "failed: {response:?}");
         assert!(response.data.is_none());
+    }
+
+    struct BusyWakeSleepEngine;
+
+    impl crate::engine::SessionEngine for BusyWakeSleepEngine {
+        fn run_prompt(
+            &self,
+            _: usize,
+            _: crate::engine::PromptRequest,
+            _: &dyn Fn() -> bool,
+            _: &mut dyn FnMut(crate::engine::EngineEvent) -> bool,
+        ) {
+        }
+
+        fn run_side_question(
+            &self,
+            request: crate::engine::SideQuestionRequest,
+            signal: &pa_agent::abort::AbortSignal,
+            sink: &pa_core::session_engine::side_question::SideQuestionSink,
+        ) -> crate::engine::SideQuestionOutcome {
+            crate::engine::ScriptedEngine::default().run_side_question(request, signal, sink)
+        }
+
+        fn run_compaction(
+            &self,
+            request: crate::engine::CompactionRequest,
+            signal: &pa_agent::abort::AbortSignal,
+        ) -> crate::engine::CompactionOutcome {
+            crate::engine::ScriptedEngine::default().run_compaction(request, signal)
+        }
+
+        fn run_branch_summary(
+            &self,
+            request: crate::engine::BranchSummaryRequest,
+            signal: &pa_agent::abort::AbortSignal,
+        ) -> crate::engine::BranchSummaryOutcome {
+            crate::engine::ScriptedEngine::default().run_branch_summary(request, signal)
+        }
+
+        fn rebuild_session_context(
+            &self,
+            _: Vec<pa_types::session::FileEntry>,
+            _: pa_core::session_engine::goal_driver::GoalBranchReload,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn spawn_wake_sleep_refinement_child(
+            &self,
+            _: pa_core::session_engine::refine::RefineOptions,
+        ) -> anyhow::Result<crate::refine_children::RefineChildAdmission> {
+            Ok(crate::refine_children::RefineChildAdmission::Busy(
+                "a child or refinement is already running in this session".to_owned(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn wake_sleep_refine_busy_answers_without_refine_failed_event() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = crate::worker::WorkerConfig {
+            socket_path: dir.path().join("worker.sock"),
+            supervisor_socket_path: std::path::PathBuf::new(),
+            token: "token".to_string(),
+            worker_instance_id: String::new(),
+            active_session_id: "custom-session".to_string(),
+            agent_dir: dir.path().join("agent"),
+            recovery_journal_path: dir.path().join("recovery.jsonl"),
+            telemetry_disabled: None,
+            script: Some(json!({ "responses": ["ack"] })),
+        };
+        let mut worker = crate::worker::Worker::new(config, None);
+        worker.engine = Arc::new(BusyWakeSleepEngine);
+        let worker = Arc::new(worker);
+        let created = worker
+            .dispatch("create", &json!({ "noSession": true, "cwd": "/tmp" }))
+            .await;
+        assert!(created.success, "create failed: {created:?}");
+
+        let mut subscription = worker.events.subscribe();
+        let response = worker
+            .dispatch(
+                "refine",
+                &json!({ "activeSessionId": "custom-session", "wakeSleep": true }),
+            )
+            .await;
+        assert!(
+            response.success,
+            "busy wake-sleep answers success: {response:?}"
+        );
+        assert_eq!(
+            response.data,
+            Some(json!({
+                "refinementChildSpawned": false,
+                "busy": true,
+                "reason": "a child or refinement is already running in this session",
+            }))
+        );
+        while let Ok(frame) = subscription.try_recv() {
+            if frame.outbound_type == "session_event" {
+                let event: Value = serde_json::from_slice(&frame.payload).unwrap();
+                assert_ne!(
+                    event["event"]["type"], "refine_failed",
+                    "busy wake-sleep refusal must not emit refine_failed: {event}"
+                );
+            }
+        }
     }
 }

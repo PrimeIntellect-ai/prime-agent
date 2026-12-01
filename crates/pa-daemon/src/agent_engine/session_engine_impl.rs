@@ -1303,8 +1303,29 @@ impl SessionEngine for AgentSessionEngine {
     ) -> anyhow::Result<String> {
         // Fire-and-wake: the spawn returns once the child is admitted; the
         // child's proposal applies when it settles.
-        self.runtime
-            .block_on(async { self.spawn_refine_child(&options, source).await })
+        match self
+            .runtime
+            .block_on(async { self.spawn_refine_child(&options, source, false).await })?
+        {
+            crate::refine_children::RefineChildAdmission::Spawned(child_id) => Ok(child_id),
+            crate::refine_children::RefineChildAdmission::Busy(reason) => {
+                anyhow::bail!("{reason}")
+            }
+        }
+    }
+
+    fn spawn_wake_sleep_refinement_child(
+        &self,
+        options: pa_core::session_engine::refine::RefineOptions,
+    ) -> anyhow::Result<crate::engine::RefineChildAdmission> {
+        self.runtime.block_on(async {
+            self.spawn_refine_child(
+                &options,
+                pa_core::session_engine::refine::RefinementSource::User,
+                true,
+            )
+            .await
+        })
     }
 
     fn rlm_max_depth_status(&self) -> Value {

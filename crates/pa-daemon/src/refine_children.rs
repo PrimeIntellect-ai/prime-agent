@@ -30,7 +30,12 @@ pub(crate) struct RefineChildFlight {
     pub rlm_child_id: String,
     pub prepared: PreparedRefinement,
     pub source: RefinementSource,
+    /// True when this flight belongs to a wake-sleep pass, which cannot run
+    /// concurrently with any other refinement or RLM child.
+    pub wake_sleep: bool,
 }
+
+pub(crate) use crate::engine::RefineChildAdmission;
 
 /// One settled refinement child's outcome, applied at the session's idle
 /// boundary.
@@ -40,8 +45,9 @@ pub(crate) struct PendingRefineOutcome {
 }
 
 impl AgentSessionEngine {
-    /// Spawn a refinement child (fire) and return its id once it is
-    /// admitted; its proposal applies when it settles.
+    /// Spawn a refinement child (fire) and return its admission outcome once
+    /// the check and spawn complete under `refine_spawn_lock`; its proposal
+    /// applies when it settles.
     ///
     /// # Errors
     ///
@@ -51,11 +57,13 @@ impl AgentSessionEngine {
         &self,
         options: &RefineOptions,
         source: RefinementSource,
-    ) -> anyhow::Result<String> {
+        wake_sleep: bool,
+    ) -> anyhow::Result<RefineChildAdmission> {
         let children = self.children.as_ref().ok_or_else(|| {
             anyhow!("the refine command requires a daemon-backed session: this session has no RLM child runtime")
         })?;
-        self.admit_refine_child(children, options, source).await
+        self.admit_refine_child(children, options, source, wake_sleep)
+            .await
     }
 
     /// A branch move or a replacement teardown abandons the conversation
@@ -87,6 +95,41 @@ impl AgentSessionEngine {
         }
     }
 
+    /// Check under `refine_spawn_lock` whether admitting this refinement child
+    /// conflicts with work already in flight.
+    ///
+    /// A wake-sleep pass refuses while any RLM child is running (a manual
+    /// `/refine`, an earlier pass, or an active subagent) or any refinement
+    /// flight is open. Any other refinement refuses while a wake-sleep pass is
+    /// in flight, so a manual `/refine` and a wake-sleep pass can never both
+    /// be admitted simultaneously.
+    async fn refine_admission_conflict(
+        &self,
+        children: &Arc<SupervisorChildSessions>,
+        wake_sleep: bool,
+    ) -> Option<String> {
+        let (any_flight, wake_sleep_flight) = {
+            let flights = self
+                .refine_flights
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            (
+                !flights.is_empty(),
+                flights.values().any(|flight| flight.wake_sleep),
+            )
+        };
+        if wake_sleep {
+            if any_flight || children.any_running().await {
+                return Some("a child or refinement is already running in this session".to_owned());
+            }
+        } else if wake_sleep_flight {
+            return Some(
+                "a wake-sleep refinement pass is already running in this session".to_owned(),
+            );
+        }
+        None
+    }
+
     /// Prepare the planning task, admit the refinement child, and record
     /// its flight before the child's task prompt is released, so its settle
     /// always finds the flight.
@@ -95,11 +138,15 @@ impl AgentSessionEngine {
         children: &Arc<SupervisorChildSessions>,
         options: &RefineOptions,
         source: RefinementSource,
-    ) -> anyhow::Result<String> {
-        // The spawn lock orders the whole admission against an abandon: a
-        // branch move either sees this child's flight or runs before its
-        // prepare reads the conversation.
+        wake_sleep: bool,
+    ) -> anyhow::Result<RefineChildAdmission> {
+        // The spawn lock orders the whole admission against an abandon and
+        // makes the busy check atomic with flight registration and spawn, so
+        // a concurrent manual `/refine` and wake-sleep pass never both admit.
         let _spawn = self.refine_spawn_lock.lock().await;
+        if let Some(reason) = self.refine_admission_conflict(children, wake_sleep).await {
+            return Ok(RefineChildAdmission::Busy(reason));
+        }
         let model = self.session_model()?;
         self.ensure_core_session_async(&model).await?;
         let core = {
@@ -143,10 +190,11 @@ impl AgentSessionEngine {
                     rlm_child_id: rlm_child_id.clone(),
                     prepared,
                     source,
+                    wake_sleep,
                 },
             );
         children.release_child_prompt(&rlm_child_id).await;
-        Ok(rlm_child_id)
+        Ok(RefineChildAdmission::Spawned(rlm_child_id))
     }
 
     /// Route the registry's refinement-child terminal outcomes here: the
@@ -332,6 +380,7 @@ mod tests {
                     rlm_child_id: format!("rlm-{active_session_id}"),
                     prepared,
                     source: RefinementSource::User,
+                    wake_sleep: false,
                 },
             );
     }
@@ -548,5 +597,322 @@ mod tests {
             );
         }
         assert_eq!(pending_count(&engine), 0, "no abandoned outcome parks");
+    }
+
+    /// Minimal fake supervisor for atomic refinement-admission tests: counts
+    /// child creates, optionally gates the first create so a racing caller can
+    /// queue behind `refine_spawn_lock`, and holds `wait_for_idle` until
+    /// released so spawned children remain genuinely running.
+    struct FakeRefineSupervisor {
+        socket: std::path::PathBuf,
+        creates: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        release_idle: tokio::sync::watch::Sender<bool>,
+    }
+
+    impl FakeRefineSupervisor {
+        async fn start(
+            dir: &std::path::Path,
+            create_seen: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+            create_release: Option<tokio::sync::mpsc::UnboundedReceiver<()>>,
+        ) -> Self {
+            use crate::protocol::{response_failure, response_success};
+            use pa_types::platform::transport::bind_transport;
+            use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+            let socket = dir.join("fake-supervisor.sock");
+            let listener = bind_transport(&socket).await.unwrap();
+            let creates = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let creates_bg = std::sync::Arc::clone(&creates);
+            let (release_idle, release_idle_rx) = tokio::sync::watch::channel(false);
+            let create_release =
+                create_release.map(|rx| std::sync::Arc::new(tokio::sync::Mutex::new(rx)));
+            tokio::spawn(async move {
+                loop {
+                    let Ok(stream) = listener.accept().await else {
+                        return;
+                    };
+                    let creates = std::sync::Arc::clone(&creates_bg);
+                    let mut idle_rx = release_idle_rx.clone();
+                    let create_seen = create_seen.clone();
+                    let create_release = create_release.clone();
+                    tokio::spawn(async move {
+                        let (reader, mut writer) = stream.split();
+                        let mut reader = BufReader::new(reader);
+                        let _ = writer
+                            .write_all(
+                                br#"{"type":"daemon_hello","protocol":{"name":"prime-agent.daemon","version":7}}"#,
+                            )
+                            .await;
+                        let _ = writer.write_all(b"\n").await;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let value: serde_json::Value =
+                                serde_json::from_str(line.trim()).unwrap();
+                            let id = value["id"].as_str().unwrap_or_default().to_string();
+                            let command = &value["command"];
+                            let command_type = command["type"].as_str().unwrap_or_default();
+                            let response = match command_type {
+                                "create" => {
+                                    let seq = creates
+                                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                                        + 1;
+                                    if let Some(seen) = &create_seen {
+                                        let _ = seen.send(());
+                                    }
+                                    if let Some(gate) = &create_release {
+                                        let _ = gate.lock().await.recv().await;
+                                    }
+                                    let session_name = command["name"].as_str().unwrap_or_default();
+                                    response_success(
+                                        Some(&id),
+                                        command_type,
+                                        Some(json!({
+                                            "activeSessionId": format!("child-live-{seq}"),
+                                            "sessionId": format!("child-file-{seq}"),
+                                            "sessionFile": format!("/tmp/child-{seq}.jsonl"),
+                                            "sessionName": session_name,
+                                        })),
+                                    )
+                                }
+                                "prompt" | "abort" | "kill" => {
+                                    response_success(Some(&id), command_type, None)
+                                }
+                                "wait_for_idle" => {
+                                    let _ = idle_rx.wait_for(|released| *released).await;
+                                    response_success(Some(&id), command_type, None)
+                                }
+                                "get_state" => response_success(
+                                    Some(&id),
+                                    command_type,
+                                    Some(json!({
+                                        "isStreaming": false,
+                                        "sessionActions": { "queuedCount": 0 },
+                                    })),
+                                ),
+                                "get_last_assistant_text" => response_success(
+                                    Some(&id),
+                                    command_type,
+                                    Some(json!({ "text": "{}" })),
+                                ),
+                                "follow_up" => response_success(
+                                    Some(&id),
+                                    command_type,
+                                    Some(json!({ "queued": true })),
+                                ),
+                                other => {
+                                    response_failure(Some(&id), other, "unexpected command", None)
+                                }
+                            };
+                            let mut encoded = serde_json::to_string(&response).unwrap();
+                            encoded.push('\n');
+                            if writer.write_all(encoded.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        }
+                    });
+                }
+            });
+            Self {
+                socket,
+                creates,
+                release_idle,
+            }
+        }
+
+        fn create_count(&self) -> usize {
+            self.creates.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    fn linked_engine(
+        dir: &std::path::Path,
+        socket: std::path::PathBuf,
+    ) -> std::sync::Arc<AgentSessionEngine> {
+        use crate::agent_engine::{AgentEngineConfig, AgentSessionEngine, SupervisorLinkConfig};
+        use crate::rlm_children::ParentIdentity;
+
+        crate::agent_engine::tests::write_compaction_settings(dir, 1);
+        let sessions = dir.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let engine = std::sync::Arc::new(
+            AgentSessionEngine::new(AgentEngineConfig {
+                cwd: dir.to_path_buf(),
+                agent_dir: dir.join("agent"),
+                provider: None,
+                model: None,
+                api_key: None,
+                thinking: None,
+                session_dir: Some(sessions.clone()),
+                session_file: Some(sessions.join("linked-session.jsonl")),
+                faux_script: Some(json!({ "responses": [{"text": "seed reply"}] }).to_string()),
+                supervisor_link: Some(SupervisorLinkConfig {
+                    socket_path: socket,
+                    active_session_id: "parent-live".to_string(),
+                    worker_token: String::new(),
+                }),
+                telemetry_disabled: Some(true),
+                cron_store: None,
+                queued_steering_probe: None,
+            })
+            .unwrap(),
+        );
+        engine.register_arc();
+        engine
+            .children
+            .as_ref()
+            .unwrap()
+            .set_identity(ParentIdentity {
+                model: Some("mock/mock-1".to_string()),
+                cwd: Some(dir.to_string_lossy().to_string()),
+                ..ParentIdentity::with_default_depth()
+            });
+        let mut events = Vec::new();
+        admit(&engine, "seed turn".to_string(), &mut events);
+        engine
+    }
+
+    /// A wake-sleep pass is refused atomically when a manual `/refine` is
+    /// already admitted, and vice versa: a manual `/refine` is refused
+    /// atomically while a wake-sleep pass is already admitted.
+    #[test]
+    fn wake_sleep_pass_refused_when_manual_refine_is_admitted_and_vice_versa() {
+        let _faux = FAUX_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::TempDir::new().unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let supervisor = rt.block_on(FakeRefineSupervisor::start(dir.path(), None, None));
+        let engine = linked_engine(dir.path(), supervisor.socket.clone());
+
+        // Direction 1: manual `/refine` admitted first -> wake-sleep refused atomically.
+        let manual = engine
+            .spawn_refinement_child(RefineOptions::default(), RefinementSource::User)
+            .expect("manual refine admits");
+        assert_eq!(supervisor.create_count(), 1);
+        assert_eq!(flight_count(&engine), 1);
+
+        let wake_sleep = engine
+            .spawn_wake_sleep_refinement_child(RefineOptions::default())
+            .expect("wake-sleep returns typed busy outcome");
+        assert!(
+            matches!(wake_sleep, RefineChildAdmission::Busy(_)),
+            "wake-sleep must be refused while manual refine {manual} is running: {wake_sleep:?}"
+        );
+        assert_eq!(supervisor.create_count(), 1, "no second child spawned");
+        assert_eq!(flight_count(&engine), 1);
+
+        // Settle/abandon the manual refinement so the session is idle again.
+        let _ = supervisor.release_idle.send(true);
+        engine.runtime.block_on(engine.abandon_refine_children());
+        engine.runtime.block_on(async {
+            let children = engine.children.as_ref().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while children.any_running().await {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "abandoned manual child never settled"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        });
+        assert_eq!(flight_count(&engine), 0);
+
+        // Direction 2 (vice versa): wake-sleep pass admitted first -> manual `/refine` refused.
+        let _ = supervisor.release_idle.send(false);
+        let ws = engine
+            .spawn_wake_sleep_refinement_child(RefineOptions::default())
+            .expect("wake-sleep admits once idle");
+        assert!(
+            matches!(ws, RefineChildAdmission::Spawned(_)),
+            "expected wake-sleep spawn, got {ws:?}"
+        );
+        assert_eq!(supervisor.create_count(), 2);
+        assert_eq!(flight_count(&engine), 1);
+
+        let manual_during_ws = engine
+            .spawn_refinement_child(RefineOptions::default(), RefinementSource::User)
+            .expect_err("manual /refine must be refused while wake-sleep pass is running");
+        assert!(
+            manual_during_ws.to_string().contains("wake-sleep"),
+            "refusal should name the active wake-sleep pass: {manual_during_ws}"
+        );
+        assert_eq!(supervisor.create_count(), 2, "no second child spawned");
+        assert_eq!(flight_count(&engine), 1);
+
+        let _ = supervisor.release_idle.send(true);
+        engine.runtime.block_on(engine.abandon_refine_children());
+    }
+
+    /// A concurrent manual `/refine` and wake-sleep pass contend on the same
+    /// `refine_spawn_lock`: whichever wins admission records its flight before
+    /// releasing the lock, so the loser always observes the conflict and
+    /// never spawns a second child.
+    #[test]
+    fn concurrent_manual_refine_and_wake_sleep_pass_never_both_admit() {
+        let _faux = FAUX_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::TempDir::new().unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (release_tx, release_rx) = tokio::sync::mpsc::unbounded_channel();
+        let supervisor = rt.block_on(FakeRefineSupervisor::start(
+            dir.path(),
+            Some(seen_tx),
+            Some(release_rx),
+        ));
+        let engine = linked_engine(dir.path(), supervisor.socket.clone());
+
+        let (manual_outcome, ws_outcome) = engine.runtime.block_on(async {
+            let e1 = std::sync::Arc::clone(&engine);
+            let e2 = std::sync::Arc::clone(&engine);
+            let manual_task = tokio::spawn(async move {
+                e1.spawn_refine_child(&RefineOptions::default(), RefinementSource::User, false)
+                    .await
+                    .unwrap()
+            });
+            let ws_task = tokio::spawn(async move {
+                e2.spawn_refine_child(&RefineOptions::default(), RefinementSource::User, true)
+                    .await
+                    .unwrap()
+            });
+            // Wait for the winner to reach the gated supervisor `create` while
+            // the loser is queued on `refine_spawn_lock`, then release.
+            seen_rx
+                .recv()
+                .await
+                .expect("first create reached supervisor");
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            release_tx.send(()).unwrap();
+            (manual_task.await.unwrap(), ws_task.await.unwrap())
+        });
+
+        let spawned = usize::from(matches!(manual_outcome, RefineChildAdmission::Spawned(_)))
+            + usize::from(matches!(ws_outcome, RefineChildAdmission::Spawned(_)));
+        let busy = usize::from(matches!(manual_outcome, RefineChildAdmission::Busy(_)))
+            + usize::from(matches!(ws_outcome, RefineChildAdmission::Busy(_)));
+        assert_eq!(
+            (spawned, busy),
+            (1, 1),
+            "exactly one admission must succeed and the other must be Busy: manual={manual_outcome:?} ws={ws_outcome:?}"
+        );
+        assert_eq!(
+            supervisor.create_count(),
+            1,
+            "only one refine child created"
+        );
+        assert_eq!(flight_count(&engine), 1, "only one flight recorded");
+
+        let _ = supervisor.release_idle.send(true);
+        engine.runtime.block_on(engine.abandon_refine_children());
     }
 }
