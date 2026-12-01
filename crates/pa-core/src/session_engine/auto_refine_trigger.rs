@@ -28,6 +28,9 @@ pub(crate) struct CompactAutoRefineState {
     /// The last round attempt's timestamp (millis); every attempt
     /// stamps the cooldown window.
     last_review_at: Option<u64>,
+    /// The cooldown timestamp before the current in-flight attempt stamped
+    /// `last_review_at`, restored if admission defers on `Busy`.
+    previous_review_at: Option<u64>,
     /// A refinement child the round spawned and whose reply has not
     /// applied yet: a second consumption re-arms the trigger instead of
     /// stacking a second child.
@@ -147,7 +150,9 @@ impl AgentSession {
         }
         state.pending = false;
         state.in_flight = true;
-        // Every fresh attempt stamps the cooldown.
+        // Every fresh attempt stamps the cooldown; keep the prior stamp so a
+        // `Busy` deferral before spawn can undo it cleanly.
+        state.previous_review_at = state.last_review_at;
         state.last_review_at = Some(now_millis());
         Some(RefineOptions {
             global: false,
@@ -156,6 +161,31 @@ impl AgentSession {
             )),
             rollback_id: None,
         })
+    }
+
+    /// Undo a taken round whose admission was deferred before spawning (e.g.,
+    /// because a wake-sleep pass was already in flight): release the in-flight
+    /// guard, restore the previous cooldown timestamp, and re-arm `pending` so
+    /// the next safe boundary retries without consuming the cooldown.
+    ///
+    /// No-op if the round was already discarded by a branch move or disposal.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the compact auto-refine state mutex is poisoned.
+    pub fn defer_compact_auto_refine_round(&self) {
+        let mut state = self
+            .compact_auto_refine
+            .lock()
+            .expect("compact auto-refine state lock");
+        if !state.in_flight {
+            return;
+        }
+        state.in_flight = false;
+        state.last_review_at = state.previous_review_at;
+        if self.auto_refine_allowed() {
+            state.pending = true;
+        }
     }
 
     /// Release the in-flight round: the child-reply wake applied (or
@@ -384,6 +414,45 @@ mod tests {
         assert!(
             !session.compact_auto_refine_pending(),
             "the disposal dropped the trigger"
+        );
+    }
+
+    #[tokio::test]
+    async fn defer_rearms_pending_without_consuming_the_cooldown() {
+        let session = session(true).await;
+        session.mark_compact_auto_refine_pending();
+        assert!(session
+            .take_compact_auto_refine_round(CompactAutoRefineSurface::Checkpoint)
+            .is_some());
+        assert!(!session.compact_auto_refine_pending());
+
+        session.defer_compact_auto_refine_round();
+        assert!(
+            session.compact_auto_refine_pending(),
+            "deferral must re-arm pending"
+        );
+        // With default non-zero cooldown, the next boundary still takes the
+        // round immediately because the deferred attempt did not stamp it.
+        assert!(
+            session
+                .take_compact_auto_refine_round(CompactAutoRefineSurface::Checkpoint)
+                .is_some(),
+            "deferral must not consume the cooldown"
+        );
+    }
+
+    #[tokio::test]
+    async fn defer_after_discard_does_not_rearm_abandoned_trigger() {
+        let session = session(true).await;
+        session.mark_compact_auto_refine_pending();
+        assert!(session
+            .take_compact_auto_refine_round(CompactAutoRefineSurface::Checkpoint)
+            .is_some());
+        session.discard_compact_auto_refine();
+        session.defer_compact_auto_refine_round();
+        assert!(
+            !session.compact_auto_refine_pending(),
+            "a discarded branch's trigger must stay cleared"
         );
     }
 }

@@ -89,7 +89,10 @@ impl AgentSessionEngine {
             {
                 crate::refine_children::RefineChildAdmission::Spawned(_) => Ok(()),
                 crate::refine_children::RefineChildAdmission::Busy(_) => {
-                    core.session.finish_compact_auto_refine_round();
+                    // Undo the taken round (re-arm `pending` and restore the
+                    // prior cooldown stamp) so the next safe boundary retries
+                    // once the conflicting wake-sleep pass finishes.
+                    core.session.defer_compact_auto_refine_round();
                     Ok(())
                 }
             }
@@ -481,5 +484,80 @@ mod tests {
         };
         parse_session_command(&SlashCommandRegistry::builtin(), "/refine")
             .expect("the test text is a session command")
+    }
+
+    /// When compact auto-refine gets `Busy` because a wake-sleep pass is
+    /// already in flight, it re-arms `pending` without stamping the cooldown
+    /// so the next boundary retries immediately once the wake-sleep pass ends.
+    #[test]
+    fn busy_admission_rearms_pending_without_consuming_cooldown() {
+        use crate::refine_children::tests::{
+            flight_count, linked_engine, wait_children_idle, FakeRefineSupervisor,
+        };
+        use crate::refine_children::RefineChildAdmission;
+        use pa_core::session_engine::refine::RefineOptions;
+
+        let _faux = FAUX_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::TempDir::new().unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let supervisor = rt.block_on(FakeRefineSupervisor::start(dir.path(), None, None));
+        let engine = linked_engine(dir.path(), supervisor.socket.clone());
+
+        // Start a wake-sleep pass so compact auto-refine hits `Busy`.
+        let ws = engine
+            .spawn_wake_sleep_refinement_child(RefineOptions::default())
+            .expect("wake-sleep admits");
+        assert!(matches!(ws, RefineChildAdmission::Spawned(_)));
+        assert_eq!(supervisor.create_count(), 1);
+        assert_eq!(flight_count(&engine), 1);
+
+        // Arm compact auto-refine and service it while wake-sleep is in flight.
+        engine.mark_compact_auto_refine_pending();
+        assert!(engine.compact_auto_refine_pending());
+        engine
+            .consume_compact_auto_refine()
+            .expect("Busy returns Ok(())");
+        assert_eq!(
+            supervisor.create_count(),
+            1,
+            "no compact refine child spawned while wake-sleep is running"
+        );
+        assert!(
+            engine.compact_auto_refine_pending(),
+            "Busy must re-arm the pending compact auto-refine trigger"
+        );
+
+        // Finish/abandon the wake-sleep pass so the session is idle again.
+        let _ = supervisor.release_idle.send(true);
+        engine.runtime.block_on(engine.abandon_refine_children());
+        engine.runtime.block_on(wait_children_idle(&engine));
+        assert_eq!(flight_count(&engine), 0);
+
+        // Immediately retry at the next boundary (well within the default 20m
+        // cooldown): because `Busy` did not consume the cooldown, the retry
+        // spawns right away and consumes `pending`.
+        let _ = supervisor.release_idle.send(false);
+        engine
+            .consume_compact_auto_refine()
+            .expect("retry after wake-sleep spawns");
+        assert_eq!(
+            supervisor.create_count(),
+            2,
+            "compact auto-refine must spawn immediately without hitting cooldown"
+        );
+        assert!(
+            !engine.compact_auto_refine_pending(),
+            "spawned retry consumes pending"
+        );
+        assert_eq!(flight_count(&engine), 1);
+
+        let _ = supervisor.release_idle.send(true);
+        engine.runtime.block_on(engine.abandon_refine_children());
+        engine.runtime.block_on(wait_children_idle(&engine));
     }
 }

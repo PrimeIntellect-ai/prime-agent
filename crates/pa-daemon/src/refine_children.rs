@@ -310,7 +310,7 @@ impl AgentSessionEngine {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::agent_engine::tests::admit;
     use crate::agent_engine::FAUX_TEST_LOCK;
@@ -393,7 +393,7 @@ mod tests {
             .len()
     }
 
-    fn flight_count(engine: &AgentSessionEngine) -> usize {
+    pub(crate) fn flight_count(engine: &AgentSessionEngine) -> usize {
         engine
             .refine_flights
             .lock()
@@ -603,14 +603,14 @@ mod tests {
     /// child creates, optionally gates the first create so a racing caller can
     /// queue behind `refine_spawn_lock`, and holds `wait_for_idle` until
     /// released so spawned children remain genuinely running.
-    struct FakeRefineSupervisor {
-        socket: std::path::PathBuf,
+    pub(crate) struct FakeRefineSupervisor {
+        pub(crate) socket: std::path::PathBuf,
         creates: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-        release_idle: tokio::sync::watch::Sender<bool>,
+        pub(crate) release_idle: tokio::sync::watch::Sender<bool>,
     }
 
     impl FakeRefineSupervisor {
-        async fn start(
+        pub(crate) async fn start(
             dir: &std::path::Path,
             create_seen: Option<tokio::sync::mpsc::UnboundedSender<()>>,
             create_release: Option<tokio::sync::mpsc::UnboundedReceiver<()>>,
@@ -722,12 +722,28 @@ mod tests {
             }
         }
 
-        fn create_count(&self) -> usize {
+        pub(crate) fn create_count(&self) -> usize {
             self.creates.load(std::sync::atomic::Ordering::SeqCst)
         }
     }
 
-    fn linked_engine(
+    pub(crate) async fn wait_children_idle(engine: &AgentSessionEngine) {
+        let children = engine.children.as_ref().unwrap();
+        let mut running = children.subscribe_running();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            running.wait_for(|is_running| !*is_running),
+        )
+        .await
+        .expect("abandoned child never settled")
+        .expect("running watch channel closed");
+        assert!(
+            !children.any_running().await,
+            "children reported idle while still running"
+        );
+    }
+
+    pub(crate) fn linked_engine(
         dir: &std::path::Path,
         socket: std::path::PathBuf,
     ) -> std::sync::Arc<AgentSessionEngine> {
@@ -810,17 +826,7 @@ mod tests {
         // Settle/abandon the manual refinement so the session is idle again.
         let _ = supervisor.release_idle.send(true);
         engine.runtime.block_on(engine.abandon_refine_children());
-        engine.runtime.block_on(async {
-            let children = engine.children.as_ref().unwrap();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while children.any_running().await {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "abandoned manual child never settled"
-                );
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        });
+        engine.runtime.block_on(wait_children_idle(&engine));
         assert_eq!(flight_count(&engine), 0);
 
         // Direction 2 (vice versa): wake-sleep pass admitted first -> manual `/refine` refused.
@@ -858,61 +864,90 @@ mod tests {
         let _faux = FAUX_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let dir = tempfile::TempDir::new().unwrap();
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (release_tx, release_rx) = tokio::sync::mpsc::unbounded_channel();
-        let supervisor = rt.block_on(FakeRefineSupervisor::start(
-            dir.path(),
-            Some(seen_tx),
-            Some(release_rx),
-        ));
-        let engine = linked_engine(dir.path(), supervisor.socket.clone());
+        for (first_wake_sleep, second_wake_sleep) in [(false, true), (true, false)] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (release_tx, release_rx) = tokio::sync::mpsc::unbounded_channel();
+            let supervisor = rt.block_on(FakeRefineSupervisor::start(
+                dir.path(),
+                Some(seen_tx),
+                Some(release_rx),
+            ));
+            let engine = linked_engine(dir.path(), supervisor.socket.clone());
 
-        let (manual_outcome, ws_outcome) = engine.runtime.block_on(async {
-            let e1 = std::sync::Arc::clone(&engine);
-            let e2 = std::sync::Arc::clone(&engine);
-            let manual_task = tokio::spawn(async move {
-                e1.spawn_refine_child(&RefineOptions::default(), RefinementSource::User, false)
+            let (first_outcome, second_outcome) = engine.runtime.block_on(async {
+                let e1 = std::sync::Arc::clone(&engine);
+                let first_task = tokio::spawn(async move {
+                    e1.spawn_refine_child(
+                        &RefineOptions::default(),
+                        RefinementSource::User,
+                        first_wake_sleep,
+                    )
                     .await
                     .unwrap()
-            });
-            let ws_task = tokio::spawn(async move {
-                e2.spawn_refine_child(&RefineOptions::default(), RefinementSource::User, true)
+                });
+                // Wait for the first caller to acquire `refine_spawn_lock` and
+                // reach the gated supervisor `create`.
+                tokio::time::timeout(std::time::Duration::from_secs(5), seen_rx.recv())
                     .await
-                    .unwrap()
+                    .expect("timed out waiting for first create to reach supervisor")
+                    .expect("first create reached supervisor");
+                assert!(
+                    engine.refine_spawn_lock.try_lock().is_err(),
+                    "first caller must hold refine_spawn_lock across create"
+                );
+
+                // Poll the second caller once while the lock is held: its first
+                // `.await` is `refine_spawn_lock.lock().await`, so `Poll::Pending`
+                // observably queues it on the mutex before releasing `create`.
+                let second_options = RefineOptions::default();
+                let second_fut = engine.spawn_refine_child(
+                    &second_options,
+                    RefinementSource::User,
+                    second_wake_sleep,
+                );
+                tokio::pin!(second_fut);
+                let first_poll = std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(std::future::Future::poll(second_fut.as_mut(), cx))
+                })
+                .await;
+                assert!(
+                    first_poll.is_pending(),
+                    "second caller must queue on refine_spawn_lock while first create is gated"
+                );
+
+                release_tx.send(()).unwrap();
+                let (first_res, second_res) =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                        tokio::join!(first_task, second_fut)
+                    })
+                    .await
+                    .expect("timed out waiting for contending admissions to finish");
+                (first_res.unwrap(), second_res.unwrap())
             });
-            // Wait for the winner to reach the gated supervisor `create` while
-            // the loser is queued on `refine_spawn_lock`, then release.
-            seen_rx
-                .recv()
-                .await
-                .expect("first create reached supervisor");
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            release_tx.send(()).unwrap();
-            (manual_task.await.unwrap(), ws_task.await.unwrap())
-        });
 
-        let spawned = usize::from(matches!(manual_outcome, RefineChildAdmission::Spawned(_)))
-            + usize::from(matches!(ws_outcome, RefineChildAdmission::Spawned(_)));
-        let busy = usize::from(matches!(manual_outcome, RefineChildAdmission::Busy(_)))
-            + usize::from(matches!(ws_outcome, RefineChildAdmission::Busy(_)));
-        assert_eq!(
-            (spawned, busy),
-            (1, 1),
-            "exactly one admission must succeed and the other must be Busy: manual={manual_outcome:?} ws={ws_outcome:?}"
-        );
-        assert_eq!(
-            supervisor.create_count(),
-            1,
-            "only one refine child created"
-        );
-        assert_eq!(flight_count(&engine), 1, "only one flight recorded");
+            assert!(
+                matches!(first_outcome, RefineChildAdmission::Spawned(_)),
+                "first caller (wake_sleep={first_wake_sleep}) must spawn: {first_outcome:?}"
+            );
+            assert!(
+                matches!(second_outcome, RefineChildAdmission::Busy(_)),
+                "queued caller (wake_sleep={second_wake_sleep}) must observe Busy: {second_outcome:?}"
+            );
+            assert_eq!(
+                supervisor.create_count(),
+                1,
+                "only one refine child created"
+            );
+            assert_eq!(flight_count(&engine), 1, "only one flight recorded");
 
-        let _ = supervisor.release_idle.send(true);
-        engine.runtime.block_on(engine.abandon_refine_children());
+            let _ = supervisor.release_idle.send(true);
+            engine.runtime.block_on(engine.abandon_refine_children());
+            engine.runtime.block_on(wait_children_idle(&engine));
+        }
     }
 }

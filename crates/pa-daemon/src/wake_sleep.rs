@@ -106,10 +106,12 @@ pub(crate) enum Tick {
 ///
 /// The busy check and refine-child admission happen atomically in the host
 /// worker under its refinement spawn lock, so a concurrent manual `/refine`
-/// and a wake-sleep pass can never both be admitted. A [`StartOutcome::Busy`]
-/// refusal leaves the watermark untouched so the next tick decides again;
-/// [`StartOutcome::Started`] and start failures advance the watermark so the
-/// cycle is never retried on every tick.
+/// and a wake-sleep pass can never both be admitted. The fresh watermark is
+/// persisted before `start_pass` runs so a disk write failure never spawns a
+/// child with a stale due watermark; [`StartOutcome::Started`] and start
+/// failures keep that saved watermark so the cycle is never retried on every
+/// tick, while [`StartOutcome::Busy`] restores the previous watermark
+/// (best-effort) so the next tick decides again.
 ///
 /// # Errors
 ///
@@ -131,7 +133,7 @@ where
     // Start the idle clock on the first enabled tick: `observe` alone reads a
     // fresh watermark at its own `now_ms` every time and never clears the 2 h
     // floor. A saved watermark is left untouched.
-    Watermark::load_or_init(agent_dir, now_ms)?;
+    let previous_watermark = Watermark::load_or_init(agent_dir, now_ms)?;
     let (observed_dir, observed_root) = (agent_dir.to_path_buf(), sessions_root.to_path_buf());
     let Observation { decision, .. } = tokio::task::spawn_blocking(move || {
         observe(&observed_dir, &observed_root, now_ms, utc_offset_minutes)
@@ -143,16 +145,18 @@ where
     let Some(session) = host.pick_session().await else {
         return Ok(Tick::NoHost(decision));
     };
+    // Advance the watermark before spawning: if saving fails, return the error
+    // immediately without admitting any child.
+    Watermark::fresh(now_ms).save(agent_dir)?;
     match host.start_pass(session).await {
-        Ok(StartOutcome::Busy) => Ok(Tick::Busy(decision)),
-        Ok(StartOutcome::Started) => {
-            Watermark::fresh(now_ms).save(agent_dir)?;
-            Ok(Tick::Started(decision))
+        Ok(StartOutcome::Busy) => {
+            // Best-effort restore so the next tick retries; if restoring fails,
+            // worst case one cycle is skipped rather than re-spawning forever.
+            let _ = previous_watermark.save(agent_dir);
+            Ok(Tick::Busy(decision))
         }
-        Err(error) => {
-            Watermark::fresh(now_ms).save(agent_dir)?;
-            Ok(Tick::StartFailed(format!("{error:#}")))
-        }
+        Ok(StartOutcome::Started) => Ok(Tick::Started(decision)),
+        Err(error) => Ok(Tick::StartFailed(format!("{error:#}"))),
     }
 }
 
@@ -458,8 +462,41 @@ mod tests {
 
     #[tokio::test]
     async fn a_running_refinement_holds_the_tick_without_advancing_the_watermark() {
-        let (dir, mut host) = agent_dir_due(&enabled(0));
-        host.busy = true;
+        struct InspectingBusyHost {
+            agent_dir: std::path::PathBuf,
+            busy: std::sync::atomic::AtomicBool,
+            watermark_seen_during_start: Mutex<Option<Watermark>>,
+            starts: Mutex<usize>,
+        }
+
+        impl PassHost for InspectingBusyHost {
+            type Session = ();
+
+            fn pick_session(&self) -> impl Future<Output = Option<()>> + Send {
+                std::future::ready(Some(()))
+            }
+
+            fn start_pass(
+                &self,
+                (): (),
+            ) -> impl Future<Output = anyhow::Result<StartOutcome>> + Send {
+                *self.watermark_seen_during_start.lock().unwrap() =
+                    Some(Watermark::load(&self.agent_dir, NOON + 1));
+                if self.busy.load(std::sync::atomic::Ordering::SeqCst) {
+                    return std::future::ready(Ok(StartOutcome::Busy));
+                }
+                *self.starts.lock().unwrap() += 1;
+                std::future::ready(Ok(StartOutcome::Started))
+            }
+        }
+
+        let (dir, _unused_host) = agent_dir_due(&enabled(0));
+        let host = InspectingBusyHost {
+            agent_dir: dir.path().to_path_buf(),
+            busy: std::sync::atomic::AtomicBool::new(true),
+            watermark_seen_during_start: Mutex::new(None),
+            starts: Mutex::new(0),
+        };
         let before = watermark_bytes(&dir);
         assert_eq!(
             tick(&host, dir.path(), &dir.path().join("sessions"), NOON)
@@ -469,8 +506,83 @@ mod tests {
                 reason: "6 sessions >= 6".to_owned()
             })
         );
-        assert_eq!(host.starts(), 0);
-        assert_eq!(watermark_bytes(&dir), before);
+        assert_eq!(
+            *host.watermark_seen_during_start.lock().unwrap(),
+            Some(Watermark::fresh(NOON)),
+            "fresh watermark must be persisted before start_pass runs"
+        );
+        assert_eq!(*host.starts.lock().unwrap(), 0);
+        assert_eq!(
+            watermark_bytes(&dir),
+            before,
+            "Busy must restore the previous watermark on disk"
+        );
+
+        // Once the session is no longer busy, the next tick sees the restored
+        // due watermark and starts the pass.
+        host.busy.store(false, std::sync::atomic::Ordering::SeqCst);
+        let next = NOON + i64::try_from(TICK_INTERVAL.as_millis()).unwrap();
+        assert_eq!(
+            tick(&host, dir.path(), &dir.path().join("sessions"), next)
+                .await
+                .unwrap(),
+            Tick::Started(Decision::Run {
+                reason: "6 sessions >= 6".to_owned()
+            })
+        );
+        assert_eq!(*host.starts.lock().unwrap(), 1);
+        assert_eq!(
+            Watermark::load(dir.path(), next + 1),
+            Watermark::fresh(next)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_watermark_save_prevents_start_pass_from_running() {
+        struct BlockSaveOnPickHost {
+            watermark_path: std::path::PathBuf,
+            start_attempts: Mutex<usize>,
+        }
+
+        impl PassHost for BlockSaveOnPickHost {
+            type Session = ();
+
+            fn pick_session(&self) -> impl Future<Output = Option<()>> + Send {
+                // Replace the watermark file with a non-empty directory after
+                // `load_or_init` and `observe` have succeeded so the pre-spawn
+                // `Watermark::save` fails on every platform (even as root).
+                std::fs::remove_file(&self.watermark_path).unwrap();
+                std::fs::create_dir_all(&self.watermark_path).unwrap();
+                std::fs::write(self.watermark_path.join("blocker"), b"x").unwrap();
+                std::future::ready(Some(()))
+            }
+
+            fn start_pass(
+                &self,
+                (): (),
+            ) -> impl Future<Output = anyhow::Result<StartOutcome>> + Send {
+                *self.start_attempts.lock().unwrap() += 1;
+                std::future::ready(Ok(StartOutcome::Started))
+            }
+        }
+
+        let (dir, _unused_host) = agent_dir_due(&enabled(0));
+        let host = BlockSaveOnPickHost {
+            watermark_path: Watermark::path(dir.path()),
+            start_attempts: Mutex::new(0),
+        };
+        let err = tick(&host, dir.path(), &dir.path().join("sessions"), NOON)
+            .await
+            .expect_err("failed watermark save must error");
+        assert!(
+            !err.to_string().is_empty(),
+            "save error should surface: {err:#}"
+        );
+        assert_eq!(
+            *host.start_attempts.lock().unwrap(),
+            0,
+            "start_pass must never run when saving the fresh watermark fails"
+        );
     }
 
     #[tokio::test]
