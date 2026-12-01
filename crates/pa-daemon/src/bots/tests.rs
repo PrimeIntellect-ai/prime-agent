@@ -14,8 +14,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use super::exec_stream::ExecStreamHalves;
 use super::manager::ALLOW_SPAWNS_SCRIPT;
 use super::platform::{
-    BotCheckpoint, BotCreate, BotPlatform, BotSandbox, ExecOutput, GuestCredentials, PlatformError,
-    PlatformResult,
+    BotCheckpoint, BotCreate, BotPlatform, BotSandbox, ExecOutput, ExecRun, GuestCredentials,
+    PlatformError, PlatformResult,
 };
 use super::version::{self, GUEST_VERSION_SCRIPT, INSTALL_SCRIPT};
 use super::{bot_label, owner_label, BotManager, BotSpec, BotStatus, BOT_LABEL};
@@ -439,6 +439,7 @@ impl BotPlatform for FakePlatform {
     fn exec<'a>(
         &'a self,
         sandbox_id: &'a str,
+        _run: &'a mut ExecRun,
         script: &'a str,
         env: &'a BTreeMap<String, String>,
         _stdin: Option<&'a [u8]>,
@@ -1541,11 +1542,22 @@ async fn spawn_pause_resume_delete() {
     assert_eq!(paused.status, BotStatus::Paused);
     let checkpoint = paused.checkpoint_id.clone().unwrap();
 
-    // Same version: resume reuses the sandbox and the guest session, no reinstall.
+    // Same version: resume reuses the sandbox and the guest session, no
+    // reinstall and no version probe (the record's version is the guest's).
+    let version_probes = |platform: &FakePlatform| {
+        platform
+            .state()
+            .execs
+            .iter()
+            .filter(|(script, _)| script == version::GUEST_VERSION_SCRIPT)
+            .count()
+    };
+    let probes = version_probes(&platform);
     let resumed = manager.ensure_running("bot-a").await.unwrap();
     assert_eq!(resumed.sandbox_id.as_deref(), Some(sandbox_id.as_str()));
     assert_eq!(resumed.guest_session_file, spawned.guest_session_file);
     assert_eq!(platform.state().installs, 1);
+    assert_eq!(version_probes(&platform), probes);
 
     // The Mac upgraded while the bot slept: resume installs the Mac's version.
     manager.pause("bot-a").await.unwrap();
@@ -1557,6 +1569,9 @@ async fn spawn_pause_resume_delete() {
         .state()
         .guest_versions
         .insert(sandbox_id.clone(), "0.0.1".into());
+    manager
+        .update("bot-a", |record| record.version = "0.0.1".into())
+        .unwrap();
     let upgraded = manager.ensure_running("bot-a").await.unwrap();
     assert_eq!(platform.state().installs, 2);
     assert_eq!(
@@ -3242,6 +3257,7 @@ async fn github_live_push_and_draft_pr() {
         let guest_files = platform
             .exec(
                 bot.sandbox_id.as_deref().unwrap(),
+                &mut ExecRun::default(),
                 r#"cat "$HOME/.gitconfig" "$HOME/.prime-agent-git-credential""#,
                 &BTreeMap::new(),
                 None,
@@ -3323,11 +3339,12 @@ impl BotPlatform for ThrowawaySecret {
     fn exec<'a>(
         &'a self,
         sandbox_id: &'a str,
+        run: &'a mut ExecRun,
         script: &'a str,
         env: &'a BTreeMap<String, String>,
         stdin: Option<&'a [u8]>,
     ) -> BoxFuture<'a, PlatformResult<ExecOutput>> {
-        self.inner.exec(sandbox_id, script, env, stdin)
+        self.inner.exec(sandbox_id, run, script, env, stdin)
     }
     fn upload<'a>(
         &'a self,

@@ -19,8 +19,8 @@ use tokio::time::Instant;
 
 use super::logins::{Logins, REFRESH_TICK};
 use super::platform::{
-    BotCheckpoint, BotCreate, BotPlatform, BotSandbox, ExecOutput, GuestCredentials, PlatformError,
-    PlatformResult,
+    BotCheckpoint, BotCreate, BotPlatform, BotSandbox, ExecOutput, ExecRun, GuestCredentials,
+    PlatformError, PlatformResult,
 };
 use super::registry::{BotRecord, BotRegistry, BotStatus};
 use super::version::{self, Install, ReleaseSource};
@@ -923,7 +923,10 @@ impl BotManager {
             return Ok(BotRefresh::Skipped(record, rechecked.status.as_str()));
         }
         let deadline = Instant::now() + OPERATION_BUDGET;
-        if let Err(error) = self.install_and_bootstrap(&mut record, deadline).await {
+        if let Err(error) = self
+            .install_and_bootstrap(&mut record, false, deadline)
+            .await
+        {
             // The install's busy refusal leaves the guest running: the
             // pass reports it skipped, not failed.
             if error.downcast_ref::<InstallBusy>().is_some() {
@@ -1048,7 +1051,7 @@ impl BotManager {
                 }
                 Err(PlatformError::Other(reason)) => {
                     eprintln!("pa-daemon: bot {bot_id}: pause refused ({reason}); checkpointing and deleting");
-                    let checkpoint = self.platform.checkpoint(&sandbox.id).await?;
+                    let checkpoint = retry(|| self.platform.checkpoint(&sandbox.id)).await?;
                     self.replace_checkpoint(&mut record, checkpoint.clone())
                         .await?;
                     self.platform.wait_checkpoint(&checkpoint).await?;
@@ -1458,7 +1461,7 @@ impl BotManager {
                 let Some(sandbox_id) = record.sandbox_id.clone() else {
                     return Ok(());
                 };
-                match self.platform.get(&sandbox_id).await {
+                match retry(|| self.platform.get(&sandbox_id)).await {
                     Ok(sandbox) if !sandbox.status.is_terminal() => record.status = sandbox.status,
                     Ok(_) | Err(PlatformError::NotFound(_)) => lose_sandbox(&mut record),
                     Err(error) => return Err(error.into()),
@@ -1640,7 +1643,8 @@ impl BotManager {
         if !record.logins.is_empty() {
             self.watch_logins();
         }
-        self.install_and_bootstrap(&mut record, deadline).await?;
+        self.install_and_bootstrap(&mut record, reused, deadline)
+            .await?;
         self.commit(&record)
     }
 
@@ -1666,7 +1670,7 @@ impl BotManager {
     async fn resolve_existing(&self, record: &mut BotRecord) -> Result<Option<BotSandbox>> {
         let mut lost = false;
         if let Some(sandbox_id) = record.sandbox_id.clone() {
-            match self.platform.get(&sandbox_id).await {
+            match retry(|| self.platform.get(&sandbox_id)).await {
                 Ok(sandbox) if !sandbox.status.is_terminal() => {
                     if record.status == BotStatus::Running && sandbox.status != BotStatus::Running {
                         record.status = sandbox.status;
@@ -1931,7 +1935,7 @@ impl BotManager {
         for checkpoint in candidates {
             // The checkpoint's own metadata sets the restore mode: one a
             // pause froze holds memory and restores only with it.
-            let Some(meta) = self.platform.durable_checkpoint(&checkpoint).await? else {
+            let Some(meta) = retry(|| self.platform.durable_checkpoint(&checkpoint)).await? else {
                 continue;
             };
             match self.create(record, Some(&meta), deadline).await {
@@ -2084,24 +2088,37 @@ impl BotManager {
     }
 
     /// Install this binary's version when the guest runs another one, then
-    /// start the guest daemon and open the bot session.
-    async fn install_and_bootstrap(&self, record: &mut BotRecord, deadline: Instant) -> Result<()> {
+    /// start the guest daemon and open the bot session. `same_guest` says
+    /// the sandbox is the one the record's last bootstrap ran in (running
+    /// or resumed, never recreated): when that bootstrap left this version,
+    /// the guest still runs it and the version probe is skipped.
+    async fn install_and_bootstrap(
+        &self,
+        record: &mut BotRecord,
+        same_guest: bool,
+        deadline: Instant,
+    ) -> Result<()> {
         let sandbox_id = record.sandbox_id.clone().context("bot has no sandbox")?;
         let local = version::local_version();
         // Resolved per install, not cached at manager creation: a tarball
         // placed next to the binary after the daemon started is used.
         let source = ReleaseSource::resolve();
-        let no_env = BTreeMap::new();
-        let guest = self
-            .exec_ready(
+        let guest_version = if same_guest && record.version == local {
+            local.to_string()
+        } else {
+            self.exec_ready(
                 &sandbox_id,
                 version::GUEST_VERSION_SCRIPT,
-                &no_env,
+                &BTreeMap::new(),
                 None,
                 deadline,
             )
-            .await?;
-        if guest.stdout.trim() != local {
+            .await?
+            .stdout
+            .trim()
+            .to_string()
+        };
+        if guest_version != local {
             let install = Install::prepare(local, &source)?;
             let mut env: BTreeMap<String, String> = install.env.into_iter().collect();
             // The install stops a guest daemon that runs another version.
@@ -2163,7 +2180,7 @@ impl BotManager {
             check_exit("install prime-agent in the bot", &output)?;
         }
         record.version = local.to_string();
-        let guest_already_local = guest.stdout.trim() == local;
+        let guest_already_local = guest_version == local;
         let agent_dir = self.agent_dir.clone();
         // A record rebuilt from labels carries no git author: fall back to
         // the owner's (`bots.gitIdentity`, else this machine's git author)
@@ -2772,8 +2789,13 @@ impl BotManager {
     ) -> Result<ExecOutput> {
         let started = Instant::now();
         let mut attempt = 0_u32;
+        let mut run = ExecRun::default();
         loop {
-            match self.platform.exec(sandbox_id, script, env, stdin).await {
+            match self
+                .platform
+                .exec(sandbox_id, &mut run, script, env, stdin)
+                .await
+            {
                 Ok(output) => return Ok(output),
                 Err(PlatformError::Transient(reason) | PlatformError::Conflict(reason)) => {
                     attempt += 1;
@@ -2830,9 +2852,7 @@ impl BotManager {
         oldest_first.extend(record.checkpoint_id.clone());
         let mut newest_durable = None;
         for (index, checkpoint) in oldest_first.iter().enumerate().rev() {
-            if self
-                .platform
-                .durable_checkpoint(checkpoint)
+            if retry(|| self.platform.durable_checkpoint(checkpoint))
                 .await?
                 .is_some()
             {
@@ -3512,21 +3532,21 @@ where
     }
 }
 
-/// Poll tightly during short boot and resume windows, then ease off (orbs `_fast_poll_delay`).
+/// Poll every 500 ms while a boot or resume is likely to finish, then
+/// ease off to 2 s: VM boot and resume take seconds, and every poll is a
+/// platform API call.
 async fn sleep_poll(started: Instant, deadline: Instant) -> Result<()> {
     let now = Instant::now();
     if now >= deadline {
         bail!("bot operation timed out");
     }
     let elapsed = now - started;
-    let delay = if elapsed < Duration::from_secs(3) {
-        Duration::from_millis(150)
-    } else if elapsed < Duration::from_secs(15) {
-        Duration::from_millis(250)
-    } else if elapsed < Duration::from_secs(45) {
+    let delay = if elapsed < Duration::from_secs(5) {
         Duration::from_millis(500)
-    } else {
+    } else if elapsed < Duration::from_secs(20) {
         Duration::from_secs(1)
+    } else {
+        Duration::from_secs(2)
     };
     tokio::time::sleep(delay.min(deadline - now)).await;
     Ok(())
