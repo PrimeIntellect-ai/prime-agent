@@ -1,0 +1,1 @@
+- Bots: a bot run longer than 400 transcript rows now delivers its answer; the owner's daemon reads back to the last delivered row (up to 10,000 rows) instead of skipping the answer.
