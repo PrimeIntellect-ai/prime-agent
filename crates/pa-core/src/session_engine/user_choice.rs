@@ -139,13 +139,14 @@ impl UserChoiceBroker {
     ///
     /// # Errors
     ///
-    /// Returns an error when the choice is not pending or the index is out
-    /// of range.
+    /// Returns an error when the choice is not pending, the index is out
+    /// of range, or the settle entry could not be written.
     pub async fn answer(
         &self,
         choice_id: &str,
         answer: UserChoiceAnswer,
         client_id: Option<String>,
+        session: &Arc<tokio::sync::Mutex<SessionManager>>,
     ) -> anyhow::Result<()> {
         let delivered = self.settle(choice_id, client_id, |options| match answer {
             UserChoiceAnswer::Index(index) => options
@@ -163,9 +164,11 @@ impl UserChoiceBroker {
             UserChoiceAnswer::Cancel => Ok(Outcome::Cancelled(CancelReason::User)),
         })?;
         match delivered {
-            // A waiter that is already gone (its kernel died) records
-            // nothing: the restart reconciliation settles the log entry.
-            Delivered::WaiterGone(_) => Ok(()),
+            // The asking cell died with its kernel after the entry was
+            // removed but before the guard could settle it: the answering
+            // caller owns the recording, exactly like the ask's drop
+            // guard, so the settle event still pops the client's panel.
+            Delivered::WaiterGone(settlement) => self.record(session, settlement, choice_id).await,
             Delivered::Recorded(recorded) => match recorded.await {
                 Ok(Err(error)) => Err(anyhow::anyhow!("recording the settlement failed: {error}")),
                 // Delivered and recorded, or the waiter died after
@@ -353,9 +356,11 @@ impl UserChoiceBroker {
                 .any(|data| {
                     data.get("choiceId").and_then(Value::as_str) == Some(request.choice_id.as_str())
                 });
-            let append = manager.append_custom_entry(USER_CHOICE_ENTRY_TYPE, Some(record));
-            drop(manager);
+            // The refusal must not write the request row: an unsettled
+            // entry would make the restart reconciliation record a
+            // spurious cancellation for an ask that never waited.
             if reused {
+                drop(manager);
                 self.pending
                     .lock()
                     .expect("user choice pending lock")
@@ -365,7 +370,8 @@ impl UserChoiceBroker {
                     request.choice_id
                 );
             }
-            if let Err(error) = append {
+            if let Err(error) = manager.append_custom_entry(USER_CHOICE_ENTRY_TYPE, Some(record)) {
+                drop(manager);
                 self.pending
                     .lock()
                     .expect("user choice pending lock")
@@ -399,8 +405,25 @@ impl UserChoiceBroker {
                 json!({ "outcome": "cancelled", "reason": reason.as_str() })
             }
         };
-        self.record(session, settlement, &request.choice_id).await?;
-        Ok(reply)
+        // The recording must survive this future: a kernel that dies (or a
+        // host task aborted at teardown) while it runs would otherwise
+        // drop a settlement the settle point already removed from
+        // `pending`, and no one would log or announce it. The spawned task
+        // also owns the acknowledgment, so the answering caller still
+        // hears the write outcome after the asker is gone.
+        let broker = Arc::clone(self);
+        let session = Arc::clone(session);
+        let choice_id = request.choice_id.clone();
+        let recorded =
+            tokio::spawn(async move { broker.record(&session, settlement, &choice_id).await });
+        let join_label = request.choice_id.clone();
+        match recorded.await {
+            Ok(Ok(())) => Ok(reply),
+            Ok(Err(error)) => Err(error),
+            Err(join_error) => Err(anyhow::anyhow!(
+                "recording the settlement of \"{join_label}\" failed: {join_error}"
+            )),
+        }
     }
 }
 
@@ -561,10 +584,12 @@ pub fn register_user_choice_host_handlers(
         }),
     );
     let cancel_broker = Arc::clone(broker);
+    let cancel_session = Arc::clone(session);
     handlers.register(
         CANCEL_USER_CHOICE_REQUEST_TYPE,
         host_handler(move |payload| {
             let broker = Arc::clone(&cancel_broker);
+            let session = Arc::clone(&cancel_session);
             async move {
                 let choice_id = payload
                     .data
@@ -579,8 +604,16 @@ pub fn register_user_choice_host_handlers(
                 }) else {
                     return Ok(json!({ "cancelled": false }));
                 };
-                if let Delivered::Recorded(recorded) = delivered {
-                    let _ = recorded.await;
+                match delivered {
+                    Delivered::Recorded(recorded) => {
+                        let _ = recorded.await;
+                    }
+                    // The asking cell died with its kernel before the
+                    // cancel arrived: the cancelling caller owns the
+                    // recording, like the answering caller does.
+                    Delivered::WaiterGone(settlement) => {
+                        broker.record(&session, settlement, &choice_id).await?;
+                    }
                 }
                 Ok(json!({ "cancelled": true }))
             }
@@ -810,10 +843,128 @@ mod tests {
         );
         // A late answer cannot record an outcome for the dead cell.
         let late = broker
-            .answer("uc_dead", UserChoiceAnswer::Index(0), None)
+            .answer("uc_dead", UserChoiceAnswer::Index(0), None, &session)
             .await
             .unwrap_err();
         assert_eq!(late.to_string(), "user choice \"uc_dead\" is not pending");
+    }
+
+    /// Insert a pending choice whose waiter is already gone, as when the
+    /// asking kernel died between registration and the answer.
+    fn insert_dead_waiter(broker: &UserChoiceBroker, choice_id: &str, options: &[&str]) {
+        let (tx, rx) = oneshot::channel();
+        drop(rx);
+        broker
+            .pending
+            .lock()
+            .expect("user choice pending lock")
+            .insert(
+                choice_id.to_string(),
+                Pending {
+                    tx,
+                    requested: json!({
+                        "type": "user_choice_requested", "choiceId": choice_id,
+                        "question": "Pick one", "options": options, "requestedAtMs": 0,
+                    }),
+                    options: options.iter().copied().map(str::to_string).collect(),
+                },
+            );
+    }
+
+    /// A keypress that lands after its asking cell died still settles and
+    /// records: the answering caller owns the recording, so the settle
+    /// event pops the client's panel instead of leaving its answer
+    /// latched.
+    #[tokio::test]
+    async fn an_answer_for_a_dead_waiter_records_the_settlement() {
+        let broker = Arc::new(UserChoiceBroker::default());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        broker.set_emit(Arc::new(move |event| sink.lock().unwrap().push(event)));
+        let session = Arc::new(tokio::sync::Mutex::new(SessionManager::in_memory(
+            std::path::Path::new("/tmp"),
+        )));
+        insert_dead_waiter(&broker, "uc_dead", &["A", "B"]);
+
+        broker
+            .answer(
+                "uc_dead",
+                UserChoiceAnswer::Index(1),
+                Some("tui-1".to_string()),
+                &session,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            settle_rows(&*session.lock().await),
+            [json!({
+                "choiceId": "uc_dead", "outcome": "chosen", "index": 1, "clientId": "tui-1",
+            })]
+        );
+        assert_eq!(
+            events.lock().unwrap().last().unwrap()["type"],
+            "user_choice_settled"
+        );
+        assert!(broker.pending_requests().is_empty());
+    }
+
+    /// A cancelled asking future cannot lose a settlement the settle point
+    /// already removed from `pending`: the recording runs in a task that
+    /// survives the asker, and the answering caller's acknowledgment still
+    /// carries the write outcome.
+    #[tokio::test]
+    async fn an_ask_dropped_mid_recording_still_records_the_settlement() {
+        let broker = Arc::new(UserChoiceBroker::default());
+        let session = Arc::new(tokio::sync::Mutex::new(SessionManager::in_memory(
+            std::path::Path::new("/tmp"),
+        )));
+        let mut handlers = HostRequestHandlers::default();
+        register_user_choice_host_handlers(&broker, &session, &mut handlers);
+        let ask = handlers.get(ASK_USER_CHOICE_REQUEST_TYPE).unwrap().clone();
+        let payload = crate::kernel::shared::HostRequestPayload {
+            data: json!({
+                "choiceId": "uc_mid", "question": "Pick one", "options": ["A", "B"],
+            }),
+        };
+        let asker = tokio::spawn(async move { ask(payload).await });
+
+        // Park the asker on its waiter.
+        for _ in 0..600 {
+            if !broker.pending_requests().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Hold the session lock so the asker parks inside `record`.
+        let held = session.lock().await;
+        let answering = {
+            let broker = Arc::clone(&broker);
+            let session = Arc::clone(&session);
+            tokio::spawn(async move {
+                broker
+                    .answer("uc_mid", UserChoiceAnswer::Index(0), None, &session)
+                    .await
+            })
+        };
+        // The settle point removed the entry; let the asker take the
+        // settlement and park on the lock, then die with its kernel.
+        for _ in 0..600 {
+            if broker.pending_requests().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        asker.abort();
+        drop(held);
+
+        answering.await.unwrap().unwrap();
+        assert_eq!(
+            settle_rows(&*session.lock().await),
+            [json!({ "choiceId": "uc_mid", "outcome": "chosen", "index": 0 })]
+        );
+        assert!(broker.pending_requests().is_empty());
     }
 
     /// A choiceId the session already asked is refused, so a settlement
@@ -837,12 +988,13 @@ mod tests {
         let first = ask(request("uc_again"));
         let answering = {
             let broker = Arc::clone(&broker);
+            let session = Arc::clone(&session);
             tokio::spawn(async move {
                 for _ in 0..600 {
                     if let Some(pending) = broker.pending_requests().first() {
                         let id = pending["choiceId"].as_str().unwrap().to_string();
                         broker
-                            .answer(&id, UserChoiceAnswer::Index(0), None)
+                            .answer(&id, UserChoiceAnswer::Index(0), None, &session)
                             .await
                             .unwrap();
                         return;
@@ -859,5 +1011,18 @@ mod tests {
             "user choice \"uc_again\" was already asked in this session"
         );
         assert!(broker.pending_requests().is_empty());
+        // The refusal wrote no request row: an unsettled entry would make
+        // the restart reconciliation record a spurious cancellation.
+        let request_rows = session
+            .lock()
+            .await
+            .retained_entries()
+            .iter()
+            .filter(|entry| {
+                matches!(entry, FileEntry::Custom { payload, .. }
+                    if payload.custom_type == USER_CHOICE_ENTRY_TYPE)
+            })
+            .count();
+        assert_eq!(request_rows, 1, "one ask, one request row");
     }
 }

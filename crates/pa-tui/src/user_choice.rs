@@ -10,8 +10,9 @@ use serde_json::Value;
 
 use crate::confirm::{ConfirmAction, ConfirmPanel};
 use crate::keybindings::KeybindingsManager;
+use crate::menu_panel::menu_row;
 use crate::theme::Theme;
-use crate::Line;
+use crate::{Line, Span};
 
 /// One pending question as the worker announced it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,22 +181,31 @@ impl UserChoicePanel {
             return Some(rows);
         }
         // The confirm chrome: blank + title + message + blank + options +
-        // blank + hint. The compact panel keeps the title and ONE message
-        // line (the question's first line), leaving the rest for options.
-        let max_options = budget.saturating_sub(6).max(1);
+        // blank + hint — five rows besides the options. The compact panel
+        // keeps the title only (the message lines are usually what
+        // overflows) and windows the options to the rows the budget has
+        // left, so the render never leans on the frame's front crop to
+        // keep the highlighted option visible.
+        let max_options = budget.saturating_sub(5);
         let options = selector.options();
-        if options.len() <= max_options {
-            // The message lines are what overflows: show the title only.
-            let (title, message) = self.front_title_and_message();
-            let mut compact = ConfirmPanel::with_options(title, message, options.to_vec());
-            compact.select(selector.selected());
-            return Some(compact.render(theme, width, kb));
-        }
         let selected = selector.selected().min(options.len() - 1);
+        if max_options == 0 {
+            // The dock cannot hold the chrome at all: option rows alone,
+            // windowed to the budget with the highlighted option inside —
+            // the crop keeps trailing rows, so the highlight rides them.
+            return Some(bare_option_rows(
+                theme,
+                width,
+                options,
+                selected,
+                budget.max(1),
+            ));
+        }
+        let shown = options.len().min(max_options);
         let start = selected
-            .saturating_sub(max_options - 1)
-            .min(options.len() - max_options);
-        let window: Vec<String> = options[start..start + max_options].to_vec();
+            .saturating_sub(shown - 1)
+            .min(options.len() - shown);
+        let window: Vec<String> = options[start..start + shown].to_vec();
         let (title, message) = self.front_title_and_message();
         let mut compact = ConfirmPanel::with_options(title, message, window);
         compact.select(selected - start);
@@ -230,6 +240,33 @@ impl UserChoicePanel {
             ConfirmPanel::with_options(title, message, options)
         });
     }
+}
+
+/// The option rows alone, for a dock too short for the compact chrome:
+/// `count` rows windowed so the highlighted option sits inside them (the
+/// frame's front crop keeps trailing rows, so the highlight rides them).
+fn bare_option_rows(
+    theme: &Theme,
+    width: usize,
+    options: &[String],
+    selected: usize,
+    count: usize,
+) -> Vec<Line> {
+    let count = count.min(options.len()).max(1);
+    let start = selected
+        .saturating_sub(count - 1)
+        .min(options.len() - count);
+    (start..start + count)
+        .map(|index| {
+            menu_row(
+                theme,
+                width,
+                vec![Span::raw(options[index].clone())],
+                &[],
+                index == selected,
+            )
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -372,6 +409,36 @@ mod tests {
             highlighted.contains("opt7"),
             "the highlight is visible: {highlighted}"
         );
+    }
+
+    /// A dock too short for even the compact chrome (a small terminal
+    /// height minus the prompt-context and footer rows) still shows the
+    /// highlighted option: the render degrades to bare option rows
+    /// windowed around the highlight instead of leaning on the frame's
+    /// front crop, which keeps only trailing rows.
+    #[test]
+    fn a_dock_too_short_for_the_chrome_still_shows_the_highlight() {
+        let mut panel = UserChoicePanel::default();
+        let options = ["opt1", "opt2", "opt3", "opt4"];
+        panel.request(choice("c1", "Which?", &options));
+        for _ in 0..2 {
+            assert_eq!(panel.handle_key(&kb(), "down"), None);
+        }
+        for budget in [1, 2, 3, 4, 5] {
+            let rows = rendered_with_budget(&panel, budget);
+            assert!(
+                rows.len() <= budget.max(1),
+                "the bare window fits the budget {budget}: {rows:?}"
+            );
+            let highlighted = rows
+                .iter()
+                .find(|row| row.contains('›'))
+                .expect("one highlighted option");
+            assert!(
+                highlighted.contains("opt3"),
+                "the highlight is visible at budget {budget}: {highlighted}"
+            );
+        }
     }
 
     /// A failed answer re-enables the still-pending question, so a

@@ -184,6 +184,7 @@ async fn answer_returns_index_and_persists_request_then_settle() {
                     &choice_id,
                     UserChoiceAnswer::Index(1),
                     Some("tui-1".to_string()),
+                    &harness.session,
                 )
                 .await
                 .unwrap();
@@ -252,7 +253,12 @@ async fn timeout_settles_once_and_late_answer_is_not_pending() {
     let choice_id = entries[0].1["choiceId"].as_str().unwrap().to_string();
     let late = harness
         .broker
-        .answer(&choice_id, UserChoiceAnswer::Index(0), None)
+        .answer(
+            &choice_id,
+            UserChoiceAnswer::Index(0),
+            None,
+            &harness.session,
+        )
         .await
         .unwrap_err();
     assert_eq!(
@@ -282,7 +288,7 @@ async fn cancel_paths_settle_with_reason() {
             let choice_id = harness.pending_choice_id().await;
             harness
                 .broker
-                .answer(&choice_id, UserChoiceAnswer::Cancel, None)
+                .answer(&choice_id, UserChoiceAnswer::Cancel, None, &harness.session)
                 .await
                 .unwrap();
         })
@@ -364,7 +370,12 @@ async fn detached_choice_keeps_worker_resident_and_answer_lands_as_cell_done() {
     let choice_id = harness.pending_choice_id().await;
     harness
         .broker
-        .answer(&choice_id, UserChoiceAnswer::Index(1), None)
+        .answer(
+            &choice_id,
+            UserChoiceAnswer::Index(1),
+            None,
+            &harness.session,
+        )
         .await
         .unwrap();
     let outcome = tokio::time::timeout(Duration::from_secs(30), outcome_rx.recv())
@@ -372,4 +383,80 @@ async fn detached_choice_keeps_worker_resident_and_answer_lands_as_cell_done() {
         .expect("the background completion arrives")
         .unwrap();
     assert_eq!(outcome.result.result.as_deref(), Some("1"));
+}
+
+/// A kernel that dies mid-question settles the choice `cancelled/
+/// interrupted`: the exit cleanup aborts the in-flight host request task,
+/// the ask's drop guard settles the question, and the recording lands in
+/// the session log — the next answer finds nothing pending.
+#[tokio::test]
+async fn a_kernel_that_dies_mid_ask_settles_the_choice_as_interrupted() {
+    let Some(python) = kernel_python() else {
+        return;
+    };
+    let harness = harness(python, Some(Arc::default()));
+    let (outcome_tx, _outcome_rx) = tokio::sync::mpsc::unbounded_channel();
+    let result = harness
+        .run(
+            r"import os, signal, threading, time
+
+def _die():
+    time.sleep(2.0)
+    os.kill(os.getpid(), signal.SIGKILL)
+
+threading.Thread(target=_die, daemon=True).start()
+await rlm.ask_user_choice('Pick one', ['A', 'B'])",
+            ExecuteOptions {
+                cell_timeout_ms: Some(300),
+                on_background_cell: Some(Arc::new(move |outcome: BackgroundCellOutcome| {
+                    let _ = outcome_tx.send(outcome);
+                })),
+                ..ExecuteOptions::default()
+            },
+        )
+        .await;
+    assert!(
+        result.detached.is_some(),
+        "the wait budget detaches the cell"
+    );
+    let choice_id = harness.pending_choice_id().await;
+
+    // The kernel dies; the exit cleanup aborts the ask's host task, the
+    // guard settles the question, and the recording lands.
+    let mut settled = None;
+    for _ in 0..1200 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let rows = harness.choice_entries().await;
+        if rows.len() >= 2 {
+            settled = Some(rows);
+            break;
+        }
+    }
+    let settled = settled.expect("the dead kernel's ask settled within 60s");
+    assert!(
+        harness.broker.pending_requests().is_empty(),
+        "the guard withdrew the dead kernel's question"
+    );
+    assert_eq!(
+        settled,
+        vec![
+            (
+                "user_choice".to_string(),
+                json!({
+                    "choiceId": choice_id,
+                    "question": "Pick one",
+                    "options": ["A", "B"],
+                    "deadlineMs": null,
+                }),
+            ),
+            (
+                "user_choice_settled".to_string(),
+                json!({
+                    "choiceId": choice_id,
+                    "outcome": "cancelled",
+                    "reason": "interrupted",
+                }),
+            ),
+        ]
+    );
 }

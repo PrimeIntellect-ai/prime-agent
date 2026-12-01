@@ -152,18 +152,19 @@ impl AgentView {
             }
         };
         // A pending `rlm.ask_user_choice` question takes the editor's place
-        // only while no overlay the user opened owns the dock. The dock's
-        // row budget (minus the speed footer's row) is the crop the frame
-        // applies below, so the panel keeps the highlighted option inside
-        // it instead of losing leading rows to the crop.
+        // only while no overlay the user opened owns the dock. The budget
+        // is the dock's room below (the crop the frame applies) minus the
+        // rows the dock itself already holds — the prompt context and the
+        // speed footer — so the panel's render, not the crop, decides what
+        // stays visible.
         let overlay_dock = overlay_dock.or_else(|| {
-            let budget = height
-                .saturating_sub(FULLSCREEN_MIN_TRANSCRIPT_ROWS)
-                .saturating_sub(1);
+            let mut dock = render_prompt_context(&self.detail_label(), &self.theme, width);
+            let dock_room = height.saturating_sub(FULLSCREEN_MIN_TRANSCRIPT_ROWS);
+            let footer_rows = usize::from(self.chrome.speed_text.is_some());
+            let budget = dock_room.saturating_sub(dock.len() + footer_rows);
             let rows =
                 self.user_choice
                     .render(&self.theme, width, self.editor.keybindings(), budget)?;
-            let mut dock = render_prompt_context(&self.detail_label(), &self.theme, width);
             dock.extend(rows);
             Some(dock)
         });

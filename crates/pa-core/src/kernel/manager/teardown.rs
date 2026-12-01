@@ -160,6 +160,14 @@ impl Inner {
             if let Some(timer) = lock(&self.snapshot_timer).take() {
                 timer.abort();
             }
+            // In-flight host requests wait on a kernel that is now gone:
+            // their reply pipe closes with the child, so dropping their
+            // tasks fires the waiters' drop guards (a pending ask settles
+            // as interrupted and records itself) instead of stranding
+            // them. The graceful path drains the set before this.
+            for task in std::mem::take(&mut g.host_inflight) {
+                task.abort();
+            }
             g.late_handlers.clear();
             g.pending_done_waiters.clear();
             g.bash_activity_waiters.clear();

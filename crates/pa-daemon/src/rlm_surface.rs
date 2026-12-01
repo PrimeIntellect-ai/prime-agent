@@ -100,10 +100,26 @@ impl Worker {
             .map(str::to_string);
         let result = match &self.agent_engine {
             Some(agent_engine) => {
-                agent_engine
-                    .user_choices
-                    .answer(choice_id, answer, client_id)
+                // The answering caller records a settlement whose waiter
+                // died with its kernel, so it needs the session the ask
+                // recorded its request row into.
+                let session = agent_engine
+                    .session
+                    .lock()
                     .await
+                    .clone()
+                    .map(|engine| engine.session.shared_persistence());
+                match session {
+                    Some(session) => {
+                        agent_engine
+                            .user_choices
+                            .answer(choice_id, answer, client_id, &session)
+                            .await
+                    }
+                    None => Err(anyhow::anyhow!(
+                        "user choice \"{choice_id}\" is not pending"
+                    )),
+                }
             }
             None => Err(anyhow::anyhow!(
                 "user choice \"{choice_id}\" is not pending"

@@ -2481,6 +2481,33 @@ mod tests {
         );
     }
 
+    /// A `selected` reply whose optionId is outside the sent option range
+    /// cancels the question: the worker's `answer` would reject the index,
+    /// and the consumed request mapping would leave it waiting forever.
+    #[test]
+    fn an_out_of_range_option_id_cancels_the_choice() {
+        let selected = json!({ "outcome": { "outcome": "selected", "optionId": "7" } });
+        assert_eq!(
+            user_choice::selected_response(&selected, 2),
+            (None, Some(true))
+        );
+        let unparseable = json!({ "outcome": { "outcome": "selected", "optionId": "x" } });
+        assert_eq!(
+            user_choice::selected_response(&unparseable, 2),
+            (None, Some(true))
+        );
+        let in_range = json!({ "outcome": { "outcome": "selected", "optionId": "1" } });
+        assert_eq!(
+            user_choice::selected_response(&in_range, 2),
+            (Some(1), None)
+        );
+        let cancelled = json!({ "outcome": { "outcome": "cancelled" } });
+        assert_eq!(
+            user_choice::selected_response(&cancelled, 2),
+            (None, Some(true))
+        );
+    }
+
     #[tokio::test]
     async fn eof_waits_for_a_reserved_close_before_taking_the_session() {
         let state = Arc::new(Mutex::new(state(Some(hosted_session()))));
