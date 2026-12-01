@@ -874,6 +874,9 @@ impl SessionUi {
 }
 
 #[cfg(all(test, unix))]
+pub(super) use backfill_tests::mock_session_with_handler;
+
+#[cfg(all(test, unix))]
 mod backfill_tests {
     use super::*;
     use serde_json::json;
@@ -893,6 +896,25 @@ mod backfill_tests {
         backfill_tx: mpsc::UnboundedSender<TranscriptPageNote>,
         capabilities: &[&str],
     ) -> (SessionUi, tokio::task::JoinHandle<()>) {
+        mock_session_with_handler(socket, backfill_tx, capabilities, |kind, _| {
+            (kind == "get_messages").then(|| {
+                json!({"messages": [{"role": "user", "content": "rebuilt transcript", "timestamp": 1}]})
+            })
+        })
+        .await
+    }
+
+    /// Mock session whose daemon server delegates each incoming command to `handle_command`
+    /// (`None` falls back to the standard `attach` snapshot or `{}`).
+    pub(in crate::session_ui) async fn mock_session_with_handler<F>(
+        socket: &std::path::Path,
+        backfill_tx: mpsc::UnboundedSender<TranscriptPageNote>,
+        capabilities: &[&str],
+        mut handle_command: F,
+    ) -> (SessionUi, tokio::task::JoinHandle<()>)
+    where
+        F: FnMut(&str, &Value) -> Option<Value> + Send + 'static,
+    {
         let listener = tokio::net::UnixListener::bind(socket).unwrap();
         let mut hello = serde_json::to_vec(&json!({
             "type": "daemon_hello",
@@ -909,8 +931,9 @@ mod backfill_tests {
             let mut lines = BufReader::new(read).lines();
             while let Some(line) = lines.next_line().await.unwrap() {
                 let request: Value = serde_json::from_str(&line).unwrap();
-                let kind = request["command"]["type"].as_str().unwrap();
-                let data = match kind {
+                let command = &request["command"];
+                let kind = command["type"].as_str().unwrap();
+                let data = handle_command(kind, command).unwrap_or_else(|| match kind {
                     "attach" => json!({
                         "activeSessionId": "s1", "snapshot": {
                             "activeSessionId": "s1", "summary": {"id": "s1", "cwd": "/tmp"},
@@ -919,11 +942,8 @@ mod backfill_tests {
                         }, "replay": {"status": "complete", "toSequence": 0},
                         "lastEventSequence": 0,
                     }),
-                    "get_messages" => {
-                        json!({"messages": [{"role": "user", "content": "rebuilt transcript", "timestamp": 1}]})
-                    }
                     _ => json!({}),
-                };
+                });
                 let mut reply = serde_json::to_vec(&json!({
                     "type": "response", "id": request["id"], "command": kind,
                     "success": true, "data": data,

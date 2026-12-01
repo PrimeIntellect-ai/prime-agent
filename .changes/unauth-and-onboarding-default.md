@@ -1,0 +1,1 @@
+- Fixed unauthenticated startup picking the first catalog model instead of the preferred default, and fixed first-run sign-in showing a "Model not found" error when Prime Inference does not list z-ai/glm-5.3: onboarding now switches to z-ai/glm-5.3 only when the daemon's catalog lists it and otherwise shows the session's current model.

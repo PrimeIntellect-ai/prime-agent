@@ -6,9 +6,14 @@
 use super::{AgentSessionEngine, EngineModelSelection, Model, RestoredSessionModel, SessionEngine};
 
 impl AgentSessionEngine {
-    /// The startup chain: the saved settings default, then the featured
-    /// default, then the first available model.
-    fn startup_chain_model(&self, registry: &mut pa_core::models::ModelRegistry) -> Option<Model> {
+    /// The startup chain: the saved settings default, then the preferred
+    /// default, then the first available model; when no provider has
+    /// configured auth, falls back to the preferred default in the full
+    /// catalog before its first entry.
+    pub(super) fn startup_chain_model(
+        &self,
+        registry: &mut pa_core::models::ModelRegistry,
+    ) -> Option<Model> {
         let available: Vec<Model> = registry.get_available().into_iter().cloned().collect();
         let all: Vec<Model> = registry.get_all().to_vec();
         let settings =
@@ -17,7 +22,7 @@ impl AgentSessionEngine {
             .get_default_provider()
             .zip(settings.get_default_model())
             .map(|(provider, model)| (provider.to_string(), model.to_string()));
-        let resolved = pa_core::models::find_initial_model(&pa_core::models::InitialModelOptions {
+        let resolved = pa_core::models::find_startup_model(&pa_core::models::InitialModelOptions {
             cli_provider: None,
             cli_model: None,
             default_provider: default.as_ref().map(|(provider, _)| provider.as_str()),
@@ -25,8 +30,7 @@ impl AgentSessionEngine {
             all_models: &all,
             available_models: &available,
             live_models: &registry.live_prime_inference_models(),
-        })
-        .or_else(|| all.first().cloned());
+        });
         if let (Some(model), Some(default)) = (&resolved, &default) {
             self.record_startup_default_fallback(model, default);
         }
