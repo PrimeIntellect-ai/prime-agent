@@ -1640,6 +1640,7 @@ name = "pa-daemon"
 version = "0.10.7"
 dependencies = [
  "anyhow",
+ "base64",
  "filetime",
  "futures",
  "globset",
