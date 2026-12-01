@@ -1579,6 +1579,7 @@ dependencies = [
  "pa-core",
  "pa-daemon",
  "pa-factory",
+ "pa-models",
  "pa-telemetry",
  "pa-tui",
  "pa-types",

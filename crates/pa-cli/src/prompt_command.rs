@@ -124,6 +124,7 @@ fn session_model(
         default_model_id: settings.get_default_model(),
         all_models: all,
         available_models: &available,
+        live_models: &[],
     })
     .or_else(|| all.first().cloned())
     .ok_or_else(|| anyhow::anyhow!("No models available."))
