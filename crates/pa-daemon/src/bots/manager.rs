@@ -32,9 +32,6 @@ use super::{
 /// The budget for one wake, create, pause, or in-place refresh. The
 /// CLI's whole-pass timeout is sized from it.
 pub const OPERATION_BUDGET: Duration = Duration::from_mins(15);
-/// Delete-cascade sweeps: a child the guest creates mid-delete is caught
-/// by the next listing; the delete ends once a sweep finds nothing left.
-const DESCENDANT_SWEEPS: usize = 3;
 /// The relay registration call's deadline.
 const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(15);
 /// Attempts for one platform call that answers 409, 429, 5xx, or a network
@@ -463,6 +460,15 @@ impl BotManager {
         record.parent_bot_id.is_none()
             || record.parent_bot_id
                 == super::nested::NestedContext::read(&self.agent_dir).map(|context| context.bot_id)
+    }
+
+    /// Whether a bot `bot_id` spawned runs: a merged child row or a child
+    /// this daemon spawned for it.
+    #[must_use]
+    pub fn runs_child(&self, bot_id: &str) -> bool {
+        lock(&self.registry).all().iter().any(|child| {
+            child.parent_bot_id.as_deref() == Some(bot_id) && child.status == BotStatus::Running
+        })
     }
 
     /// True while an [`AttachGuard`] for `bot_id` is alive.
@@ -1070,70 +1076,50 @@ impl BotManager {
     /// Delete every sandbox the bot's label names and its checkpoints, then
     /// forget the bot. A checkpoint that fails to delete is kept in the
     /// registry, and boot reconcile tries it again. Deleting an unknown bot succeeds.
-    /// The bot's descendants go first, deepest first.
+    /// The bot's descendants go too.
     ///
     /// # Errors
     /// Returns an error when a sandbox delete fails.
     pub async fn delete(&self, bot_id: &str) -> Result<()> {
         let bot_lock = self.lock_for(bot_id);
         let _held = bot_lock.lock().await;
-        self.delete_descendants_locked(bot_id).await?;
-        self.delete_locked(bot_id).await
+        self.delete_tree_locked(bot_id).await
     }
 
-    /// Delete the bots `bot_id` spawned: the registry's children plus every
-    /// sandbox the parent label names, so children this daemon never
-    /// learned go too. Called with the parent's lock held; each child is
-    /// settled under its own lock, so a concurrent delete of the child
-    /// cannot interleave.
-    async fn delete_descendants_locked(&self, bot_id: &str) -> Result<()> {
-        // The guest can create a child while this delete runs, so the
-        // sweep repeats until the parent label names nothing live: one
-        // pass can miss a create that landed after its listing.
-        for _ in 0..DESCENDANT_SWEEPS {
-            let mut children: Vec<String> = lock(&self.registry)
-                .all()
-                .into_iter()
-                .filter(|record| record.parent_bot_id.as_deref() == Some(bot_id))
-                .map(|record| record.bot_id)
-                .collect();
-            let parent = super::parent_label(bot_id);
-            for sandbox in retry(|| self.platform.list(&parent)).await? {
-                // Terminated sandboxes stay listed but are already gone:
-                // sweeping them again would keep every pass non-empty and
-                // redo deletes the earlier passes did.
-                if sandbox.status == BotStatus::Stopped {
-                    continue;
-                }
-                if let Some(child) = label_value(&sandbox.labels, &format!("{BOT_LABEL}:")) {
-                    children.push(child);
-                }
-            }
-            children.sort();
-            children.dedup();
-            if children.is_empty() {
-                return Ok(());
-            }
-            for child in children {
-                let child_lock = self.lock_for(&child);
-                let _held = child_lock.lock().await;
-                Box::pin(self.delete_descendants_locked(&child)).await?;
-                self.delete_locked(&child).await?;
-            }
-        }
-        let parent = super::parent_label(bot_id);
-        let left = retry(|| self.platform.list(&parent))
-            .await?
+    /// Delete `bot_id` and the bots it spawned. Its own sandboxes go first,
+    /// so it cannot create a child after the sweep looked. One sweep then
+    /// finds its children: the registry's plus every live sandbox the
+    /// parent label names, so children this daemon never learned go too.
+    /// Called with the bot's lock held; each child is settled the same way
+    /// under its own lock, so a concurrent delete of the child cannot
+    /// interleave.
+    async fn delete_tree_locked(&self, bot_id: &str) -> Result<()> {
+        let record = self.get(bot_id);
+        self.delete_sandboxes(bot_id, record.as_ref()).await?;
+        let mut children: Vec<String> = lock(&self.registry)
+            .all()
             .into_iter()
-            .filter(|sandbox| !sandbox.status.is_terminal())
-            .count();
-        if left > 0 {
-            bail!(
-                "bot {bot_id}: {left} descendant sandboxes survived the delete sweeps; \
-                 retry the delete"
-            );
+            .filter(|record| record.parent_bot_id.as_deref() == Some(bot_id))
+            .map(|record| record.bot_id)
+            .collect();
+        let parent = super::parent_label(bot_id);
+        for sandbox in retry(|| self.platform.list(&parent)).await? {
+            // Terminated sandboxes stay listed but are already gone.
+            if sandbox.status == BotStatus::Stopped {
+                continue;
+            }
+            if let Some(child) = label_value(&sandbox.labels, &format!("{BOT_LABEL}:")) {
+                children.push(child);
+            }
         }
-        Ok(())
+        children.sort();
+        children.dedup();
+        for child in children {
+            let child_lock = self.lock_for(&child);
+            let _held = child_lock.lock().await;
+            Box::pin(self.delete_tree_locked(&child)).await?;
+        }
+        self.delete_locked(bot_id).await
     }
 
     /// The bots of `owner_session_id` this daemon can see: its registry's
@@ -2950,50 +2936,11 @@ impl BotManager {
                 );
             }
         }
+        self.delete_sandboxes(bot_id, record.as_ref()).await?;
         let label = bot_label(bot_id);
-        // A mirrored child row (a bot's child this daemon never spawned)
-        // carries ids its parent bot's guest reported, so they are claims,
-        // not facts. Only what the platform's labels confirm is deleted:
-        // the parent label must name the sandbox, this child's label must
-        // name it with it, and the child label's checkpoint list must own
-        // each checkpoint. A forged row therefore cannot delete another
-        // bot's sandbox or checkpoint, and the cached ids are never
-        // deleted as-is.
         let mirror_parent = record
             .as_ref()
-            .filter(|record| !self.manages(record))
-            .and_then(|record| record.parent_bot_id.clone());
-        let mut sandbox_ids: Vec<String> = match mirror_parent.as_deref() {
-            Some(parent) => {
-                let scoped = super::parent_label(parent);
-                retry(|| self.platform.list(&scoped))
-                    .await?
-                    .into_iter()
-                    .filter(|sandbox| {
-                        sandbox.status != BotStatus::Stopped && sandbox.labels.contains(&label)
-                    })
-                    .map(|sandbox| sandbox.id)
-                    .collect()
-            }
-            // An errored sandbox still exists on the account, so it is
-            // deleted too.
-            None => retry(|| self.platform.list(&label))
-                .await?
-                .into_iter()
-                .filter(|sandbox| sandbox.status != BotStatus::Stopped)
-                .map(|sandbox| sandbox.id)
-                .collect(),
-        };
-        if mirror_parent.is_none() {
-            if let Some(cached) = record.as_ref().and_then(|record| record.sandbox_id.clone()) {
-                if !sandbox_ids.contains(&cached) {
-                    sandbox_ids.push(cached);
-                }
-            }
-        }
-        for sandbox_id in &sandbox_ids {
-            retry(|| self.platform.delete(sandbox_id)).await?;
-        }
+            .and_then(|record| self.mirror_parent(record));
         let Some(record) = record else {
             return Ok(());
         };
@@ -3033,6 +2980,62 @@ impl BotManager {
         super::harness_sync::remove_base(&self.agent_dir, bot_id);
         super::ledger::BotLedger::new(&self.agent_dir, bot_id).delete();
         self.delete_orphans(checkpoints).await
+    }
+
+    /// The parent bot of a mirrored child row: a bot's child this daemon
+    /// never spawned, whose ids are claims its parent bot's guest made.
+    fn mirror_parent(&self, record: &BotRecord) -> Option<String> {
+        record
+            .parent_bot_id
+            .clone()
+            .filter(|_| !self.manages(record))
+    }
+
+    /// Delete every live sandbox of `bot_id`; `record` is its registry
+    /// record, when it has one.
+    async fn delete_sandboxes(&self, bot_id: &str, record: Option<&BotRecord>) -> Result<()> {
+        let label = bot_label(bot_id);
+        // A mirrored child row (a bot's child this daemon never spawned)
+        // carries ids its parent bot's guest reported, so they are claims,
+        // not facts. Only what the platform's labels confirm is deleted:
+        // the parent label must name the sandbox, this child's label must
+        // name it with it, and the child label's checkpoint list must own
+        // each checkpoint. A forged row therefore cannot delete another
+        // bot's sandbox or checkpoint, and the cached ids are never
+        // deleted as-is.
+        let mirror_parent = record.and_then(|record| self.mirror_parent(record));
+        let mut sandbox_ids: Vec<String> = match mirror_parent.as_deref() {
+            Some(parent) => {
+                let scoped = super::parent_label(parent);
+                retry(|| self.platform.list(&scoped))
+                    .await?
+                    .into_iter()
+                    .filter(|sandbox| {
+                        sandbox.status != BotStatus::Stopped && sandbox.labels.contains(&label)
+                    })
+                    .map(|sandbox| sandbox.id)
+                    .collect()
+            }
+            // An errored sandbox still exists on the account, so it is
+            // deleted too.
+            None => retry(|| self.platform.list(&label))
+                .await?
+                .into_iter()
+                .filter(|sandbox| sandbox.status != BotStatus::Stopped)
+                .map(|sandbox| sandbox.id)
+                .collect(),
+        };
+        if mirror_parent.is_none() {
+            if let Some(cached) = record.and_then(|record| record.sandbox_id.clone()) {
+                if !sandbox_ids.contains(&cached) {
+                    sandbox_ids.push(cached);
+                }
+            }
+        }
+        for sandbox_id in &sandbox_ids {
+            retry(|| self.platform.delete(sandbox_id)).await?;
+        }
+        Ok(())
     }
 }
 
@@ -3303,15 +3306,22 @@ fn checkpoint_millis(checkpoint: &BotCheckpoint) -> u64 {
 
 /// One `list_bots` row of a bot's daemon, as this daemon's record for the
 /// child: the row's facts over an existing record's, the fields the row
-/// does not carry kept from it. `None` for a row without identity, or one
-/// whose bot never provisioned (no sandbox and no checkpoint).
+/// does not carry kept from it. `None` for a row without an id that is a
+/// plain path segment, or one whose bot never provisioned (no sandbox and no checkpoint).
 fn child_record(
     row: &Value,
     parent_bot_id: &str,
     existing: Option<BotRecord>,
 ) -> Option<BotRecord> {
     let text = |key: &str| row.get(key).and_then(Value::as_str);
-    let bot_id = text("botId")?;
+    // The id names the child's relay URL and its files under `bots/`, so a
+    // guest-reported one must be a plain segment, as minted ids are.
+    let bot_id = text("botId").filter(|id| {
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    })?;
     if row.get("sandboxId").and_then(Value::as_str).is_none()
         && row.get("checkpointId").and_then(Value::as_str).is_none()
     {

@@ -924,7 +924,14 @@ impl Supervisor {
                 .is_some_and(|follow| follow.again)
                 && !manager.attached(bot_id)
         };
-        let verdict = pause_verdict(&mut client, &record.guest_session_id, quiet).await?;
+        // A bot whose child bot still runs is held: its own daemon follows
+        // that child, delivers its answer and pauses it, and a paused
+        // parent does neither while the child keeps billing.
+        let verdict = if manager.runs_child(bot_id) {
+            PauseVerdict::Held
+        } else {
+            pause_verdict(&mut client, &record.guest_session_id, quiet).await?
+        };
         if let Some(follow) = follows().lock().unwrap().get_mut(bot_id) {
             follow.held = verdict == PauseVerdict::Held;
         }

@@ -4081,6 +4081,10 @@ async fn merged_child_rows_upsert_and_vanished_children_go() {
     assert_eq!(merged.parent_bot_id.as_deref(), Some("bot-a"));
     assert_eq!(merged.owner_session_id, "guest-session");
     assert_eq!(merged.status, BotStatus::Running);
+    assert!(
+        manager.runs_child("bot-a"),
+        "the running child holds its parent's pause"
+    );
 
     // A row that never provisioned (no sandbox, no checkpoint) is skipped.
     let phantom = serde_json::json!({
@@ -4120,6 +4124,7 @@ async fn merged_child_rows_upsert_and_vanished_children_go() {
     manager.merge_children("bot-a", &[]).await.unwrap();
     assert!(manager.get("bot-c").is_none());
     assert!(manager.get("bot-a").is_some(), "the parent stays");
+    assert!(!manager.runs_child("bot-a"));
 
     // A vanished row with a LIVE sandbox is not a deletion: an older guest
     // snapshot must not delete a child that still runs.
@@ -4243,7 +4248,8 @@ async fn a_plain_bot_merges_no_guest_child_rows() {
 /// so they are claims, not facts. A forged row may adopt a record, but
 /// the row vanishing deletes only what the platform's labels confirm:
 /// another bot's sandbox and checkpoint survive, while a real child
-/// (the parent label names its sandbox) still goes.
+/// (the parent label names its sandbox) still goes. A row whose id is
+/// not a plain segment (the id names files and a relay URL) is dropped.
 #[tokio::test(start_paused = true)]
 async fn a_forged_child_row_cannot_delete_a_foreign_sandbox() {
     let (dir, platform, manager) = setup();
@@ -4293,10 +4299,15 @@ async fn a_forged_child_row_cannot_delete_a_foreign_sandbox() {
             &[
                 row("bot-evil", &victim_sandbox, &checkpoint),
                 row("bot-real", &child, &child_checkpoint),
+                row("../../registry", &child, &child_checkpoint),
             ],
         )
         .await
         .unwrap();
+    assert!(
+        manager.get("../../registry").is_none(),
+        "an id that is not a plain segment never becomes a record"
+    );
     assert_eq!(
         manager.get("bot-evil").unwrap().sandbox_id.as_deref(),
         Some(victim_sandbox.as_str()),
@@ -4378,10 +4389,10 @@ async fn a_rules_refresh_skips_mirrored_children() {
     );
 }
 
-/// Deleting a bot deletes its descendants first: the registry's children
-/// and the ones only the parent label names.
+/// Deleting a bot deletes its descendants: the registry's children and
+/// the ones only the parent label names.
 #[tokio::test(start_paused = true)]
-async fn deleting_a_bot_deletes_its_children_first() {
+async fn deleting_a_bot_deletes_its_children() {
     let (_dir, platform, manager) = setup();
     manager.spawn(&spec("bot-a")).await.unwrap();
     // A child only the parent label names (no registry record).
@@ -4403,10 +4414,9 @@ async fn deleting_a_bot_deletes_its_children_first() {
     assert!(manager.get("bot-a").is_none());
 }
 
-/// The delete cascade sweeps until a parent-label listing finds nothing
-/// live. Terminated sandboxes stay listed, so the sweep skips them: the
-/// confirming listing comes back empty instead of redoing deletes for
-/// every pass.
+/// The delete cascade stops the parent first, so one parent-label sweep
+/// finds every child. Terminated sandboxes stay listed, so the sweep
+/// skips them instead of redoing their deletes.
 #[tokio::test(start_paused = true)]
 async fn a_delete_cascade_skips_terminated_sandboxes() {
     let (_dir, platform, manager) = setup();
@@ -4444,15 +4454,13 @@ async fn a_delete_cascade_skips_terminated_sandboxes() {
         BotStatus::Stopped,
         "the terminated child stays as it was"
     );
-    // One sweep that finds the live child, one confirming listing that
-    // finds nothing: no third redo pass over the terminated sandbox.
     let sweeps = platform
         .state()
         .label_lists
         .iter()
         .filter(|label| **label == super::parent_label("bot-a"))
         .count();
-    assert_eq!(sweeps, 2, "the sweep lists the parent label twice");
+    assert_eq!(sweeps, 1, "one sweep lists the parent label");
 }
 
 /// `allow_spawns` on a running bot: the merged policy keeps the plan's
