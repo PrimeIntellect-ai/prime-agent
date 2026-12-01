@@ -62,3 +62,16 @@ pub fn prime_inference_offline_entries() -> Vec<Model> {
         .cloned()
         .collect()
 }
+
+/// The full compiled Prime Inference section, private ids included: the
+/// template source for the live build. Entitled private routes (internal/*)
+/// resolve their real specs through these templates; the offline entries
+/// above stay the public, unauthenticated view.
+#[must_use]
+pub fn prime_inference_template_entries() -> Vec<Model> {
+    compiled_models()
+        .iter()
+        .filter(|model| model.provider == "prime-inference")
+        .cloned()
+        .collect()
+}

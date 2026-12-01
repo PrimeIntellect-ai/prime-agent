@@ -354,7 +354,7 @@ async fn not_modified_keeps_snapshot_and_updates_fetched_at() {
 async fn prime_inference_cache_is_scope_keyed_and_isolated() {
     let dir = tempfile::tempdir().unwrap();
     let compiled = pa_models::transports::prime_inference_offline_entries();
-    let ids: Vec<String> = compiled.iter().map(|m| m.id.clone()).take(60).collect();
+    let ids: Vec<String> = compiled.iter().map(|m| m.id.clone()).take(100).collect();
     let entry = |id: &str| {
         json!({
             "id": id,
@@ -392,7 +392,7 @@ async fn prime_inference_cache_is_scope_keyed_and_isolated() {
         .expect("team-a live models");
     assert_eq!(
         a.len(),
-        61,
+        101,
         "public live entries plus the scope's private route"
     );
     assert!(
@@ -489,7 +489,7 @@ async fn private_routes_revoke_through_normal_responses_but_public_routes_surviv
 async fn unauthorized_prime_inference_clears_only_that_scope() {
     let dir = tempfile::tempdir().unwrap();
     let compiled = pa_models::transports::prime_inference_offline_entries();
-    let ids: Vec<String> = compiled.iter().map(|m| m.id.clone()).take(60).collect();
+    let ids: Vec<String> = compiled.iter().map(|m| m.id.clone()).take(100).collect();
     let data: Vec<Value> = ids
         .iter()
         .map(|id| {

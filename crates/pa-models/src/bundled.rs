@@ -173,15 +173,15 @@ mod tests {
         let models =
             load_bundled_models(&asset, &PinnedTemplates::from_compiled()).expect("loaded");
         assert!(
-            models.len() > 110,
-            "pinned entries + 110 offline prime entries"
+            models.len() > 135,
+            "pinned entries + 134 offline prime entries"
         );
         assert_eq!(
             models
                 .iter()
                 .filter(|m| m.provider == "prime-inference")
                 .count(),
-            110
+            134
         );
     }
 

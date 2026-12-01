@@ -27,6 +27,12 @@ const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 /// catalog must cover.
 const MIN_CATALOG_COVERAGE: f64 = 0.5;
 
+/// Conservative specs for a served gateway row that carries null specs and
+/// has no compiled template: small enough that no request built against
+/// them can overrun a real route, large enough that the model is usable.
+const FALLBACK_CONTEXT_WINDOW: u64 = 131_072;
+const FALLBACK_MAX_TOKENS: u64 = 32_768;
+
 const CACHE_FILE: &str = "prime-inference-models-cache.json";
 
 /// One entry of the Prime Inference `/models` response.
@@ -435,21 +441,22 @@ pub fn build_prime_inference_models(
             continue;
         }
         let template = templates.get(&entry.id.to_ascii_lowercase()).copied();
-        if template.is_none()
-            && (entry.context_window.is_none()
-                || entry.max_tokens.is_none()
-                || entry.reasoning.is_none())
-        {
-            continue;
-        }
+        // A served row is never dropped for missing metadata. When the
+        // endpoint ships a gateway row with null specs and no compiled
+        // template exists yet (a model newer than this build), the row
+        // builds with conservative defaults: a 128K window keeps the
+        // route usable without risking oversized requests, and the
+        // compiled table catches up on the next release. The old behavior
+        // — dropping the row — is what made newly served models invisible
+        // until a client update landed.
         let context_window = entry
             .context_window
             .or_else(|| template.map(|t| t.context_window))
-            .unwrap_or_default();
+            .unwrap_or(FALLBACK_CONTEXT_WINDOW);
         let max_tokens = entry
             .max_tokens
             .or_else(|| template.map(|t| t.max_tokens))
-            .unwrap_or_default()
+            .unwrap_or(FALLBACK_MAX_TOKENS)
             .min(context_window);
         let anthropic = entry.id.to_ascii_lowercase().starts_with("anthropic/");
         let mut compat = template
@@ -610,7 +617,7 @@ impl PrimeInferenceCatalog {
     /// as templates.
     #[must_use]
     pub fn new(models_dir: Option<PathBuf>) -> Self {
-        let templates = Arc::new(transports::prime_inference_offline_entries());
+        let templates = Arc::new(transports::prime_inference_template_entries());
         let cache_path = models_dir.map(|dir| dir.join(CACHE_FILE));
         let parse_templates = Arc::clone(&templates);
         let parse: crate::cache::CatalogParse<Vec<Model>> = Arc::new(move |payload, _scope| {
@@ -635,7 +642,7 @@ impl PrimeInferenceCatalog {
     /// seam for running the credentialed flow against a local server).
     #[must_use]
     pub fn with_base_url(models_dir: Option<PathBuf>, base_url: &str) -> Self {
-        let templates = Arc::new(transports::prime_inference_offline_entries());
+        let templates = Arc::new(transports::prime_inference_template_entries());
         let cache_path = models_dir.map(|dir| dir.join(CACHE_FILE));
         let parse_templates = Arc::clone(&templates);
         let parse: crate::cache::CatalogParse<Vec<Model>> = Arc::new(move |payload, _scope| {
@@ -824,11 +831,11 @@ mod tests {
     #[test]
     fn build_gates_on_coverage() {
         let compiled = transports::prime_inference_offline_entries();
-        let ids: Vec<&str> = compiled.iter().map(|m| m.id.as_str()).take(60).collect();
+        let ids: Vec<&str> = compiled.iter().map(|m| m.id.as_str()).take(100).collect();
         let entries = parse_prime_inference_model_catalog(&payload(&ids), false).expect("entries");
         let built = build_prime_inference_models(&compiled, &entries, false, None)
-            .expect("coverage met (60 >= 55)");
-        assert_eq!(built.len(), 60);
+            .expect("coverage met (100 of 137 compiled)");
+        assert_eq!(built.len(), 100);
         assert!(built.iter().all(|m| m.provider == "prime-inference"));
 
         // A thin catalog without an explicit minimum is a degraded fetch:
@@ -866,7 +873,12 @@ mod tests {
         let entries = parse_prime_inference_model_catalog(&unknown, false).expect("entries");
         let built =
             build_prime_inference_models(&compiled, &entries, false, Some(0)).expect("built");
-        assert_eq!(built.len(), 0, "entry without template and specs dropped");
+        assert_eq!(
+            built.len(),
+            1,
+            "a served row builds with conservative defaults"
+        );
+        assert_eq!(built[0].context_window, FALLBACK_CONTEXT_WINDOW);
     }
 
     #[test]
@@ -875,7 +887,7 @@ mod tests {
         // A live-shaped catalog: hosted rows (half with null specs) plus
         // gateway rows the compiled table never shipped (null specs).
         let mut data = Vec::new();
-        for (index, model) in compiled.iter().take(60).enumerate() {
+        for (index, model) in compiled.iter().take(100).enumerate() {
             let mut entry = json!({
                 "id": model.id,
                 "display_name": model.name,
@@ -902,12 +914,22 @@ mod tests {
         let entries = parse_prime_inference_model_catalog(&value, false).expect("entries");
         // The null-specs rows parse (the old parser dropped them wholesale,
         // which starved the coverage gate and rejected the whole catalog).
-        assert_eq!(entries.len(), 61);
+        assert_eq!(entries.len(), 101);
         let built = build_prime_inference_models(&compiled, &entries, false, None)
-            .expect("the gate passes (60 covered of 60 comparable)");
-        assert_eq!(built.len(), 60);
-        // The gateway-only row cannot build (no template, no specs).
-        assert!(!built.iter().any(|m| m.id == "gateway/null-specs-only"));
+            .expect("the gate passes (100 covered of 137 compiled)");
+        assert_eq!(built.len(), 101);
+        // The gateway-only row builds with conservative defaults now —
+        // a served model is never dropped for missing metadata.
+        let gateway = built
+            .iter()
+            .find(|m| m.id == "gateway/null-specs-only")
+            .expect("the gateway row builds with conservative defaults");
+        assert_eq!(gateway.context_window, FALLBACK_CONTEXT_WINDOW);
+        assert_eq!(
+            gateway.max_tokens as u64,
+            FALLBACK_MAX_TOKENS.min(FALLBACK_CONTEXT_WINDOW)
+        );
+        assert!(!gateway.input.contains(&ModelInput::Image));
         // A null-specs hosted row builds from its compiled template's shape.
         let fallback = built
             .iter()
@@ -928,7 +950,7 @@ mod tests {
             &compiled
                 .iter()
                 .map(|m| m.id.as_str())
-                .take(60)
+                .take(100)
                 .collect::<Vec<_>>(),
         );
         // A live-only anthropic entry (no compiled template): cache economics
@@ -962,7 +984,7 @@ mod tests {
         let mut live = transports::prime_inference_offline_entries();
         live.truncate(3);
         let merged = merge_prime_inference_models(compiled, Some(&live));
-        assert_eq!(merged.len(), compiled.len() - 110 + 3);
+        assert_eq!(merged.len(), compiled.len() - 137 + 3);
         let kept = merge_prime_inference_models(compiled, None);
         assert_eq!(kept.len(), compiled.len());
     }
