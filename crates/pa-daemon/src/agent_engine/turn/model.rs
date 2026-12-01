@@ -162,9 +162,10 @@ impl AgentSessionEngine {
         // Session state restores at successful message_end; request auth
         // stays on the backup until the active run settles.
         let primary_state = std::sync::Arc::new(std::sync::Mutex::new(None::<FailoverPrimary>));
-        let pending_model_changes = std::sync::Arc::new(std::sync::Mutex::new(Vec::<
+        let pending_model_changes = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(
+            u64,
             pa_types::session::ModelChangeEntry,
-        >::new()));
+        )>::new()));
         // The quota-park seam (TS #2375): the retry chain consults the
         // engine at its give-up; a quota failure whose reset exceeds
         // the wait cap parks the session. The weak self keeps the
@@ -308,10 +309,13 @@ impl AgentSessionEngine {
                         pending_model_changes
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .push(pa_types::session::ModelChangeEntry {
-                                provider: primary.model.provider.clone(),
-                                model_id: primary.model.id.clone(),
-                            });
+                            .push((
+                                primary.generation,
+                                pa_types::session::ModelChangeEntry {
+                                    provider: primary.model.provider.clone(),
+                                    model_id: primary.model.id.clone(),
+                                },
+                            ));
                         if let Some(primary) = primary_state
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -408,20 +412,29 @@ impl AgentSessionEngine {
                             primary.session_restored = true;
                         }
                     }
-                    let emit_entry =
-                        (!session_restored).then(|| pa_types::session::ModelChangeEntry {
-                            provider: primary_model.provider.clone(),
-                            model_id: primary_model.id.clone(),
-                        });
+                    let emit_entry = (!session_restored).then(|| {
+                        (
+                            generation,
+                            pa_types::session::ModelChangeEntry {
+                                provider: primary_model.provider.clone(),
+                                model_id: primary_model.id.clone(),
+                            },
+                        )
+                    });
                     (
                         format!("{}/{}", primary_model.provider, primary_model.id),
                         emit_entry,
                     )
                 };
-                if emit_entry
-                    .is_some_and(|entry| !(emit_cell.borrow_mut())(EngineEvent::ModelChange(entry)))
-                {
-                    anyhow::bail!("Model restoration persistence was cancelled");
+                if let Some((emit_generation, entry)) = emit_entry {
+                    if self
+                        .model_switch_generation
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        == emit_generation
+                        && !(emit_cell.borrow_mut())(EngineEvent::ModelChange(entry))
+                    {
+                        anyhow::bail!("Model restoration persistence was cancelled");
+                    }
                 }
                 Ok(Some(restored))
             }
@@ -590,7 +603,7 @@ impl AgentSessionEngine {
                         // The stream's provider target and session model follow
                         // the switch under `reload_lock`, serialized with
                         // `switch_model` and failover restore.
-                        let switched_routed = {
+                        let switch_generation = {
                             let _reload_serialized = self.reload_lock.lock().await;
                             // Clamp the level to the switched-to model (TS
                             // `clampThinkingLevel`); the primary restores with
@@ -616,7 +629,7 @@ impl AgentSessionEngine {
                                         session_restored: true,
                                     });
                                 }
-                                true
+                                None
                             } else {
                                 let agent_model = json_round_trip(&next)
                                     .ok_or_else(|| anyhow::anyhow!("model conversion failed"))?;
@@ -675,18 +688,23 @@ impl AgentSessionEngine {
                                     let mut session = persistence.lock().await;
                                     session.append_model_change(&next.provider, &next.id)?;
                                 }
-                                false
+                                Some(current_generation)
                             }
                         };
-                        if switched_routed {
+                        let Some(switch_generation) = switch_generation else {
                             return Ok(());
-                        }
-                        if !(emit_cell.borrow_mut())(EngineEvent::ModelChange(
-                            pa_types::session::ModelChangeEntry {
-                                provider: next.provider.clone(),
-                                model_id: next.id.clone(),
-                            },
-                        )) {
+                        };
+                        if self
+                            .model_switch_generation
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                            == switch_generation
+                            && !(emit_cell.borrow_mut())(EngineEvent::ModelChange(
+                                pa_types::session::ModelChangeEntry {
+                                    provider: next.provider.clone(),
+                                    model_id: next.id.clone(),
+                                },
+                            ))
+                        {
                             anyhow::bail!("Model switch persistence was cancelled");
                         }
                         Ok(())
