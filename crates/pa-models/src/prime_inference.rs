@@ -872,7 +872,11 @@ mod tests {
         let entries = parse_prime_inference_model_catalog(&unknown, false).expect("entries");
         let built =
             build_prime_inference_models(&compiled, &entries, false, Some(0)).expect("built");
-        assert_eq!(built.len(), 1, "a served row builds with conservative defaults");
+        assert_eq!(
+            built.len(),
+            1,
+            "a served row builds with conservative defaults"
+        );
         assert_eq!(built[0].context_window, FALLBACK_CONTEXT_WINDOW);
     }
 
