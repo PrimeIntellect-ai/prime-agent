@@ -109,7 +109,7 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           key: windows-tui-battery
-          save-if: ${{ github.event_name == 'push' }}
+          save-if: ${{ github.event_name != 'pull_request' }}
       # The binary the battery boots is `CARGO_BIN_EXE_prime-agent` - the
       # same commit's fresh build. The explicit step names the freshly
       # built binary and warms the test run's build.
@@ -160,7 +160,7 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           key: windows-triage
-          save-if: ${{ github.event_name == 'push' }}
+          save-if: ${{ github.event_name != 'pull_request' }}
       # The strip rides INSIDE each battery step: a step is its own
       # process, so a strip in a prior step never reaches the test
       # process (Macroscope's finding).
