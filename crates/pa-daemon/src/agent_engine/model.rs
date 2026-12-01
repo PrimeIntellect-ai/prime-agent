@@ -8,13 +8,7 @@ use super::{AgentSessionEngine, EngineModelSelection, Model, RestoredSessionMode
 impl AgentSessionEngine {
     /// The startup chain: the saved settings default, then the featured
     /// default, then the first available model.
-    /// The live Prime Inference models for the startup chain's default
-    /// fallback, in server order. Empty until a credentialed fetch lands.
-    fn live_startup_models(&self, registry: &pa_core::models::ModelRegistry) -> Vec<Model> {
-        registry.live_prime_inference_models()
-    }
-
-    fn startup_chain_model(&self, registry: &pa_core::models::ModelRegistry) -> Option<Model> {
+    fn startup_chain_model(&self, registry: &mut pa_core::models::ModelRegistry) -> Option<Model> {
         let available: Vec<Model> = registry.get_available().into_iter().cloned().collect();
         let all: Vec<Model> = registry.get_all().to_vec();
         let settings =
@@ -30,7 +24,7 @@ impl AgentSessionEngine {
             default_model_id: default.as_ref().map(|(_, model)| model.as_str()),
             all_models: &all,
             available_models: &available,
-            live_models: &self.live_startup_models(registry),
+            live_models: &registry.live_prime_inference_models(),
         })
         .or_else(|| all.first().cloned());
         if let (Some(model), Some(default)) = (&resolved, &default) {
@@ -170,7 +164,7 @@ impl AgentSessionEngine {
         } else {
             // The restore miss is on the record — the startup chain owns the
             // session.
-            let fallback = self.startup_chain_model(&registry);
+            let fallback = self.startup_chain_model(&mut registry);
             let message = match &fallback {
                 Some(fallback) => format!(
                     "Could not restore model {provider}/{model_id}. Using {}/{}",
@@ -251,14 +245,14 @@ impl AgentSessionEngine {
     /// arm or the startup chain.
     fn resolve_registry_model_unchecked(&self) -> anyhow::Result<Model> {
         let auth = pa_core::auth::AuthStorage::create(&self.config.agent_dir);
-        let registry =
+        let mut registry =
             pa_core::models::ModelRegistry::create(auth, self.config.agent_dir.join("models.json"));
         let selection = self.current_selection();
         let Some(model_name) = selection.model.as_deref() else {
             if let Some(model) = self.restored_model_resolution(&registry) {
                 return Ok(model);
             }
-            let Some(model) = self.startup_chain_model(&registry) else {
+            let Some(model) = self.startup_chain_model(&mut registry) else {
                 anyhow::bail!(
                     "No models available. Check your installation or add models to models.json."
                 );

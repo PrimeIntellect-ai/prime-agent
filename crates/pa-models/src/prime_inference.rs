@@ -553,29 +553,29 @@ pub fn build_prime_inference_models(
     // models than the compiled table (null-specs gateway rows, team
     // entitlements), and those must not drag the hosted coverage below the
     // threshold.
-    let covered = models
-        .iter()
-        .filter(|model| templates.contains_key(&model.id.to_ascii_lowercase()))
-        .count();
+    // The gate counts the TOTAL parsed entries against the compiled table:
+    // a thin response (2 live models against 111 compiled) is a bad fetch
+    // that should keep the last good snapshot, while a full response whose
+    // gateway rows carry null specs is legitimate. Counting only
+    // template-matched entries made the gate vacuous - every entry with a
+    // template builds, so a 2-model response always passed.
+    let covered = models.len();
     // An explicit minimum (the private-entitlements lane) stays
     // authoritative, including the ungated `Some(0)`.
     if let Some(minimum) = minimum_models {
         return (covered >= minimum).then_some(models);
     }
-    // Private ids never ship compiled, so the template match alone keeps
-    // `comparable` on the same entries the loop above built.
-    let comparable = entries
-        .iter()
-        .filter(|entry| templates.contains_key(&entry.id.to_ascii_lowercase()))
-        .count();
-    // The float round-trip is the intended computation; `ceil()` fits
-    // `usize` for any real catalog.
+    // The denominator is the compiled table, not the fetch: a thin
+    // response (2 live models against 111 compiled) is a bad fetch that
+    // keeps the last good snapshot. The #259 fix makes null-specs rows
+    // parse (template fallback), so a full response carries them and
+    // the total naturally covers the compiled set.
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_precision_loss,
         clippy::cast_sign_loss
     )]
-    let minimum = ((comparable as f64) * MIN_CATALOG_COVERAGE).ceil() as usize;
+    let minimum = ((bundled.len() as f64) * MIN_CATALOG_COVERAGE).ceil() as usize;
     (covered > 0 && covered >= minimum).then_some(models)
 }
 
@@ -831,15 +831,21 @@ mod tests {
         assert_eq!(built.len(), 60);
         assert!(built.iter().all(|m| m.provider == "prime-inference"));
 
-        // A thin catalog is the account's view, not a degraded fetch: the
-        // gate judges the fetch against the compiled entries it lists, so
-        // five listed models build (the old absolute-share gate rejected
-        // any fetch under half the compiled table).
+        // A thin catalog without an explicit minimum is a degraded fetch:
+        // the refresh path keeps the last good snapshot (the
+        // refresh_compat tests pin this for empty and thin responses).
+        // An account's narrower view uses the explicit `minimum_models`
+        // parameter (the private-entitlements lane).
         let thin: Vec<&str> = compiled.iter().map(|m| m.id.as_str()).take(5).collect();
         let entries = parse_prime_inference_model_catalog(&payload(&thin), false).expect("entries");
-        let built = build_prime_inference_models(&compiled, &entries, false, None)
-            .expect("a thin account catalog builds");
-        assert_eq!(built.len(), 5);
+        assert!(
+            build_prime_inference_models(&compiled, &entries, false, None).is_none(),
+            "a thin catalog without an explicit minimum is rejected"
+        );
+        assert!(
+            build_prime_inference_models(&compiled, &entries, false, Some(5)).is_some(),
+            "a thin catalog with an explicit minimum builds"
+        );
 
         // A fetch that lists nothing the compiled table knows builds no
         // comparable model: the gate still rejects it.
