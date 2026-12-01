@@ -79,6 +79,33 @@ struct Pending {
     session: Arc<tokio::sync::Mutex<SessionManager>>,
 }
 
+enum ChoiceSlot {
+    /// `ask()` reserved `choice_id` while acquiring `session.lock().await` and
+    /// persisting the `user_choice` row before publishing
+    /// `user_choice_requested`.
+    Registering { cancelled: Option<CancelReason> },
+    /// The request row is persisted and `user_choice_requested` is published
+    /// (or being published under `emit`). Ready for client answers and normal
+    /// settlement.
+    Active(Pending),
+}
+
+enum CancelOutcome {
+    /// No active or in-progress choice with this id (or already marked
+    /// cancelled during registration).
+    NotFound,
+    /// Marked an in-progress registration as cancelled; `ask()` observes it
+    /// and terminates without publishing `user_choice_requested` or parking.
+    MarkedRegistering,
+    /// Settled an active choice; await the receiver for the durable write.
+    Settled(oneshot::Receiver<Result<(), String>>),
+}
+
+enum RegisterOutcome {
+    Registered,
+    Cancelled(CancelReason),
+}
+
 /// Announces `user_choice_requested`/`user_choice_settled` worker events.
 pub type UserChoiceEmit = Arc<dyn Fn(Value) + Send + Sync>;
 
@@ -86,7 +113,7 @@ pub type UserChoiceEmit = Arc<dyn Fn(Value) + Send + Sync>;
 /// `rlm.ask_user_choice` requests park on, keyed by choice id.
 #[derive(Default)]
 pub struct UserChoiceBroker {
-    pending: Mutex<HashMap<String, Pending>>,
+    pending: Mutex<HashMap<String, ChoiceSlot>>,
     emit: Arc<Mutex<Option<UserChoiceEmit>>>,
     /// The session's RLM depth: only the root session (0) may ask.
     depth: AtomicU32,
@@ -118,7 +145,10 @@ impl UserChoiceBroker {
             .lock()
             .expect("user choice pending lock")
             .values()
-            .map(|pending| pending.requested.clone())
+            .filter_map(|slot| match slot {
+                ChoiceSlot::Active(pending) => Some(pending.requested.clone()),
+                ChoiceSlot::Registering { .. } => None,
+            })
             .collect();
         requests.sort_by_key(|request| request["requestedAtMs"].as_u64());
         requests
@@ -170,13 +200,26 @@ impl UserChoiceBroker {
     ///
     /// Panics when the pending lock is poisoned.
     pub fn cancel_all(&self) {
-        let drained: Vec<(String, Pending)> = self
-            .pending
-            .lock()
-            .expect("user choice pending lock")
-            .drain()
-            .collect();
-        for (choice_id, pending) in drained {
+        let mut active = Vec::new();
+        {
+            let mut map = self.pending.lock().expect("user choice pending lock");
+            let mut registering = HashMap::new();
+            for (choice_id, slot) in map.drain() {
+                match slot {
+                    ChoiceSlot::Active(pending) => active.push((choice_id, pending)),
+                    ChoiceSlot::Registering { cancelled } => {
+                        registering.insert(
+                            choice_id,
+                            ChoiceSlot::Registering {
+                                cancelled: Some(cancelled.unwrap_or(CancelReason::SessionClosed)),
+                            },
+                        );
+                    }
+                }
+            }
+            *map = registering;
+        }
+        for (choice_id, pending) in active {
             drop(self.finish_settlement(
                 &choice_id,
                 pending,
@@ -186,9 +229,56 @@ impl UserChoiceBroker {
         }
     }
 
-    /// The one settle point: remove the entry, spawn its durable recording
-    /// and event announcement independently of the asking task, and wake the
-    /// waiter with the outcome and recording handle.
+    /// Cancel an active choice or mark an in-progress registration so `ask()`
+    /// terminates immediately without publishing `user_choice_requested` or
+    /// parking. Never emits `user_choice_settled` for an unpublished choice.
+    fn cancel_choice(&self, choice_id: &str, reason: CancelReason) -> CancelOutcome {
+        let active = {
+            let mut map = self.pending.lock().expect("user choice pending lock");
+            match map.get_mut(choice_id) {
+                Some(ChoiceSlot::Registering { cancelled }) => {
+                    if cancelled.is_some() {
+                        return CancelOutcome::NotFound;
+                    }
+                    *cancelled = Some(reason);
+                    return CancelOutcome::MarkedRegistering;
+                }
+                Some(ChoiceSlot::Active(_)) => {
+                    let Some(ChoiceSlot::Active(entry)) = map.remove(choice_id) else {
+                        unreachable!("checked Active above");
+                    };
+                    entry
+                }
+                None => return CancelOutcome::NotFound,
+            }
+        };
+        CancelOutcome::Settled(self.finish_settlement(
+            choice_id,
+            active,
+            Outcome::Cancelled(reason),
+            None,
+        ))
+    }
+
+    /// If `choice_id` was cancelled while `ask()` was still registering, remove
+    /// its slot and return the cancellation reason.
+    fn take_cancelled_registration(&self, choice_id: &str) -> Option<CancelReason> {
+        let mut map = self.pending.lock().expect("user choice pending lock");
+        if let Some(ChoiceSlot::Registering {
+            cancelled: Some(reason),
+        }) = map.get(choice_id)
+        {
+            let reason = *reason;
+            map.remove(choice_id);
+            Some(reason)
+        } else {
+            None
+        }
+    }
+
+    /// The one settle point for active choices: remove the entry, spawn its
+    /// durable recording and event announcement independently of the asking
+    /// task, and wake the waiter with the outcome and recording handle.
     fn settle(
         &self,
         choice_id: &str,
@@ -197,9 +287,15 @@ impl UserChoiceBroker {
     ) -> anyhow::Result<oneshot::Receiver<Result<(), String>>> {
         let (entry, outcome) = {
             let mut map = self.pending.lock().expect("user choice pending lock");
-            let pending = map.get(choice_id).ok_or_else(|| not_pending(choice_id))?;
+            let pending = match map.get(choice_id) {
+                Some(ChoiceSlot::Active(pending)) => pending,
+                Some(ChoiceSlot::Registering { .. }) | None => return Err(not_pending(choice_id)),
+            };
             let outcome = decide(&pending.options)?;
-            (map.remove(choice_id).expect("checked above"), outcome)
+            let Some(ChoiceSlot::Active(entry)) = map.remove(choice_id) else {
+                unreachable!("checked Active above");
+            };
+            (entry, outcome)
         };
         Ok(self.finish_settlement(choice_id, entry, outcome, client_id))
     }
@@ -230,7 +326,7 @@ impl UserChoiceBroker {
             let choice_id = choice_id.to_string();
             handle.spawn(async move {
                 record_settlement(
-                    emit,
+                    Some(emit),
                     session,
                     &choice_id,
                     outcome,
@@ -243,8 +339,11 @@ impl UserChoiceBroker {
         caller_rx
     }
 
-    /// Insert the pending waiter and announce `user_choice_requested` under the
-    /// same `emit` lock that serializes `user_choice_settled`.
+    /// Transition an in-progress registration to `Active` and announce
+    /// `user_choice_requested` under the same `emit` lock that serializes
+    /// `user_choice_settled`. If the registration was cancelled before
+    /// publication, remove it and return `RegisterOutcome::Cancelled` without
+    /// emitting `user_choice_requested`.
     ///
     /// Lock order is strictly `emit` -> `pending` (with `pending` dropped
     /// before invoking the callback). Settlement always removes from `pending`
@@ -256,19 +355,33 @@ impl UserChoiceBroker {
         choice_id: String,
         entry: Pending,
         event: Value,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<RegisterOutcome> {
         let emit = self.emit.lock().expect("user choice emit lock");
         {
             let mut map = self.pending.lock().expect("user choice pending lock");
-            if map.contains_key(&choice_id) {
-                anyhow::bail!("user choice \"{choice_id}\" is already pending");
+            match map.get(&choice_id) {
+                Some(ChoiceSlot::Registering {
+                    cancelled: Some(reason),
+                }) => {
+                    let reason = *reason;
+                    map.remove(&choice_id);
+                    return Ok(RegisterOutcome::Cancelled(reason));
+                }
+                Some(ChoiceSlot::Registering { cancelled: None }) => {
+                    map.insert(choice_id, ChoiceSlot::Active(entry));
+                }
+                Some(ChoiceSlot::Active(_)) => {
+                    anyhow::bail!("user choice \"{choice_id}\" is already pending");
+                }
+                None => {
+                    anyhow::bail!("user choice \"{choice_id}\" registration disappeared");
+                }
             }
-            map.insert(choice_id, entry);
         }
         if let Some(emit) = emit.as_ref() {
             emit(event);
         }
-        Ok(())
+        Ok(RegisterOutcome::Registered)
     }
 
     async fn ask(
@@ -298,23 +411,35 @@ impl UserChoiceBroker {
             .extend(record.as_object().expect("an object literal").clone());
         // Declared before `rx` so it drops LAST (locals drop in reverse
         // order): when this future dies with its kernel (a replaced kernel
-        // drops the host request without the cancel request), the guard
-        // settles any still-pending entry as interrupted.
+        // drops the host request without the cancel request) or returns early,
+        // the guard removes an in-progress registration or settles any
+        // still-pending active entry as interrupted.
         let mut guard = AskGuard {
             broker: Arc::clone(self),
+            session: Arc::clone(session),
             choice_id: request.choice_id.clone(),
             armed: false,
+            row_written: false,
         };
+        // Reserve `choice_id` before awaiting `session.lock().await` so a
+        // cancel or `cancel_all` arriving while we wait is never lost.
+        {
+            let mut map = self.pending.lock().expect("user choice pending lock");
+            if map.contains_key(&request.choice_id) {
+                anyhow::bail!("user choice \"{}\" is already pending", request.choice_id);
+            }
+            map.insert(
+                request.choice_id.clone(),
+                ChoiceSlot::Registering { cancelled: None },
+            );
+        }
+        guard.armed = true;
         let (tx, mut rx) = oneshot::channel();
         {
             let mut manager = session.lock().await;
-            if self
-                .pending
-                .lock()
-                .expect("user choice pending lock")
-                .contains_key(&request.choice_id)
-            {
-                anyhow::bail!("user choice \"{}\" is already pending", request.choice_id);
+            if let Some(reason) = self.take_cancelled_registration(&request.choice_id) {
+                guard.armed = false;
+                return Ok(cancelled_reply(reason));
             }
             // A reused id would borrow the earlier ask's settlement in the
             // restart reconciliation, so the full session choice history is
@@ -343,8 +468,9 @@ impl UserChoiceBroker {
                 );
             }
             manager.append_custom_entry(USER_CHOICE_ENTRY_TYPE, Some(record))?;
+            guard.row_written = true;
         }
-        self.register_and_announce(
+        match self.register_and_announce(
             request.choice_id.clone(),
             Pending {
                 tx,
@@ -353,15 +479,33 @@ impl UserChoiceBroker {
                 session: Arc::clone(session),
             },
             requested,
-        )?;
-        guard.armed = true;
+        )? {
+            RegisterOutcome::Registered => {}
+            RegisterOutcome::Cancelled(reason) => {
+                guard.armed = false;
+                let recorded = spawn_unannounced_settlement(
+                    Arc::clone(session),
+                    &request.choice_id,
+                    Outcome::Cancelled(reason),
+                );
+                return match recorded.await {
+                    Ok(Ok(())) => Ok(cancelled_reply(reason)),
+                    Ok(Err(error)) => Err(anyhow::anyhow!("{error}")),
+                    Err(_) => Err(anyhow::anyhow!(
+                        "recording the settlement of \"{}\" did not complete",
+                        request.choice_id
+                    )),
+                };
+            }
+        }
         let waited = match request.timeout_s {
             Some(seconds) => tokio::time::timeout(Duration::from_secs_f64(seconds), &mut rx).await,
             None => Ok((&mut rx).await),
         };
         let settled = match waited {
             Ok(Ok(settled)) => settled,
-            // Only `cancel_all` and `settle` remove an entry, and both send.
+            // Only `cancel_all`, `cancel_choice`, and `settle` remove an active
+            // entry, and all three send.
             Ok(Err(_)) => anyhow::bail!("user choice \"{}\" lost its waiter", request.choice_id),
             // Either the timeout or an answer that won the race to the
             // settle point is now waiting in `rx`.
@@ -375,9 +519,7 @@ impl UserChoiceBroker {
                 json!({ "outcome": "chosen", "index": index, "label": label })
             }
             Outcome::Timeout => json!({ "outcome": "timeout" }),
-            Outcome::Cancelled(reason) => {
-                json!({ "outcome": "cancelled", "reason": reason.as_str() })
-            }
+            Outcome::Cancelled(reason) => cancelled_reply(*reason),
         };
         match settled.recorded.await {
             Ok(Ok(())) => Ok(reply),
@@ -390,16 +532,39 @@ impl UserChoiceBroker {
     }
 }
 
-/// Append the settle entry, announce `user_choice_settled`, and deliver the
-/// write outcome to every waiting caller. The announcement runs even when the
-/// durable write fails so clients always clear their panel.
+fn cancelled_reply(reason: CancelReason) -> Value {
+    json!({ "outcome": "cancelled", "reason": reason.as_str() })
+}
+
+/// Record a `user_choice_settled` log entry without announcing
+/// `user_choice_settled` to clients (used when a choice was cancelled after
+/// persisting `user_choice` but before `user_choice_requested` was emitted).
+fn spawn_unannounced_settlement(
+    session: Arc<tokio::sync::Mutex<SessionManager>>,
+    choice_id: &str,
+    outcome: Outcome,
+) -> oneshot::Receiver<Result<(), String>> {
+    let (caller_tx, caller_rx) = oneshot::channel();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let choice_id = choice_id.to_string();
+        handle.spawn(async move {
+            record_settlement(None, session, &choice_id, outcome, None, [caller_tx]).await;
+        });
+    }
+    caller_rx
+}
+
+/// Append the settle entry, optionally announce `user_choice_settled`, and
+/// deliver the write outcome to every waiting caller. When `emit` is `Some`,
+/// the announcement runs even when the durable write fails so clients always
+/// clear their panel.
 async fn record_settlement(
-    emit: Arc<Mutex<Option<UserChoiceEmit>>>,
+    emit: Option<Arc<Mutex<Option<UserChoiceEmit>>>>,
     session: Arc<tokio::sync::Mutex<SessionManager>>,
     choice_id: &str,
     outcome: Outcome,
     client_id: Option<String>,
-    notify: [oneshot::Sender<Result<(), String>>; 2],
+    notify: impl IntoIterator<Item = oneshot::Sender<Result<(), String>>>,
 ) {
     let mut settled = json!({
         "choiceId": choice_id,
@@ -424,8 +589,10 @@ async fn record_settlement(
         .lock()
         .await
         .append_custom_entry(USER_CHOICE_SETTLED_ENTRY_TYPE, Some(entry));
-    settled["type"] = json!("user_choice_settled");
-    announce_event(&emit, settled);
+    if let Some(emit) = emit {
+        settled["type"] = json!("user_choice_settled");
+        announce_event(&emit, settled);
+    }
     let result = write
         .map(|_| ())
         .map_err(|error| format!("recording the settlement failed: {error}"));
@@ -451,24 +618,65 @@ fn announce_event(emit: &Mutex<Option<UserChoiceEmit>>, event: Value) {
     }
 }
 
-/// Settles a pending choice when its asking future dies with its kernel:
-/// a replaced kernel drops the `rlm.ask_user_choice` host request without
-/// the cancel request, so without the guard the entry would stay pending
-/// and a later answer would record an outcome no cell can receive.
+/// Cleans up an in-progress registration or settles an active pending choice
+/// when its asking future dies with its kernel or exits early: a replaced
+/// kernel drops the `rlm.ask_user_choice` host request without the cancel
+/// request, so without the guard the entry would stay pending and a later
+/// answer would record an outcome no cell can receive.
 struct AskGuard {
     broker: Arc<UserChoiceBroker>,
+    session: Arc<tokio::sync::Mutex<SessionManager>>,
     choice_id: String,
     armed: bool,
+    row_written: bool,
 }
 
 impl Drop for AskGuard {
     fn drop(&mut self) {
+        enum Cleanup {
+            None,
+            Unpublished(CancelReason),
+            Active(Pending),
+        }
         if !self.armed {
             return;
         }
-        let _ = self.broker.settle(&self.choice_id, None, |_| {
-            Ok(Outcome::Cancelled(CancelReason::Interrupted))
-        });
+        let cleanup = {
+            let mut map = self
+                .broker
+                .pending
+                .lock()
+                .expect("user choice pending lock");
+            match map.remove(&self.choice_id) {
+                Some(ChoiceSlot::Registering { cancelled }) => {
+                    if self.row_written {
+                        Cleanup::Unpublished(cancelled.unwrap_or(CancelReason::Interrupted))
+                    } else {
+                        Cleanup::None
+                    }
+                }
+                Some(ChoiceSlot::Active(pending)) => Cleanup::Active(pending),
+                None => Cleanup::None,
+            }
+        };
+        match cleanup {
+            Cleanup::None => {}
+            Cleanup::Unpublished(reason) => {
+                drop(spawn_unannounced_settlement(
+                    Arc::clone(&self.session),
+                    &self.choice_id,
+                    Outcome::Cancelled(reason),
+                ));
+            }
+            Cleanup::Active(pending) => {
+                drop(self.broker.finish_settlement(
+                    &self.choice_id,
+                    pending,
+                    Outcome::Cancelled(CancelReason::Interrupted),
+                    None,
+                ));
+            }
+        }
     }
 }
 
@@ -601,20 +809,20 @@ pub fn register_user_choice_host_handlers(
                     .to_string();
                 // The interrupt raced an answer or a timeout: nothing is
                 // left to withdraw.
-                let Ok(recorded) = broker.settle(&choice_id, None, |_| {
-                    Ok(Outcome::Cancelled(CancelReason::Interrupted))
-                }) else {
-                    return Ok(json!({ "cancelled": false }));
-                };
-                if let Ok(Err(error)) = recorded.await {
-                    anyhow::bail!("{error}");
+                match broker.cancel_choice(&choice_id, CancelReason::Interrupted) {
+                    CancelOutcome::NotFound => Ok(json!({ "cancelled": false })),
+                    CancelOutcome::MarkedRegistering => Ok(json!({ "cancelled": true })),
+                    CancelOutcome::Settled(recorded) => {
+                        if let Ok(Err(error)) = recorded.await {
+                            anyhow::bail!("{error}");
+                        }
+                        Ok(json!({ "cancelled": true }))
+                    }
                 }
-                Ok(json!({ "cancelled": true }))
             }
         }),
     );
 }
-
 /// Settle every `user_choice` entry that has no settle entry and no live
 /// waiter as `cancelled/restart`: its asking kernel died with the previous
 /// worker, so no one can receive an answer. Returns the settled count.
@@ -859,7 +1067,7 @@ mod tests {
             .expect("user choice pending lock")
             .insert(
                 choice_id.to_string(),
-                Pending {
+                ChoiceSlot::Active(Pending {
                     tx,
                     requested: json!({
                         "type": "user_choice_requested", "choiceId": choice_id,
@@ -867,10 +1075,9 @@ mod tests {
                     }),
                     options: options.iter().copied().map(str::to_string).collect(),
                     session: Arc::clone(session),
-                },
+                }),
             );
     }
-
     /// A keypress that lands after its asking cell died still settles and
     /// records: the answering caller owns the recording, so the settle
     /// event pops the client's panel instead of leaving its answer
@@ -1520,5 +1727,268 @@ mod tests {
             [USER_CHOICE_ENTRY_TYPE, USER_CHOICE_SETTLED_ENTRY_TYPE]
         );
         assert!(broker.pending_requests().is_empty());
+    }
+
+    /// Calling `rlm.ask_user_choice.cancel` while `ask()` is blocked on
+    /// `session.lock().await` returns `cancelled: true`, terminates `ask()`
+    /// immediately without parking indefinitely, leaves no orphan session row,
+    /// and never emits `user_choice_settled` ahead of `user_choice_requested`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancel_during_session_lock_cancels_in_progress_ask_without_parking() {
+        let broker = Arc::new(UserChoiceBroker::default());
+        let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let sink = Arc::clone(&events);
+        broker.set_emit(Arc::new(move |event| sink.lock().unwrap().push(event)));
+        let session = Arc::new(tokio::sync::Mutex::new(SessionManager::in_memory(
+            std::path::Path::new("/tmp"),
+        )));
+        let mut handlers = HostRequestHandlers::default();
+        register_user_choice_host_handlers(&broker, &session, &mut handlers);
+        let ask = handlers.get(ASK_USER_CHOICE_REQUEST_TYPE).unwrap().clone();
+        let cancel = handlers
+            .get(CANCEL_USER_CHOICE_REQUEST_TYPE)
+            .unwrap()
+            .clone();
+
+        let held = session.lock().await;
+        let asker = tokio::spawn(async move {
+            ask(crate::kernel::shared::HostRequestPayload {
+                data: json!({
+                    "choiceId": "uc_cancel_during_lock",
+                    "question": "Pick one",
+                    "options": ["A", "B"],
+                }),
+            })
+            .await
+        });
+
+        // Wait deterministically until `ask()` has reserved its registration
+        // slot and is waiting on `session.lock().await`.
+        let mut registered = false;
+        for _ in 0..1000 {
+            if broker
+                .pending
+                .lock()
+                .unwrap()
+                .contains_key("uc_cancel_during_lock")
+            {
+                registered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(
+            registered,
+            "ask should reserve its slot before locking session"
+        );
+        assert!(
+            broker.pending_requests().is_empty(),
+            "in-progress registration must not be exposed as pending"
+        );
+
+        let cancel_reply = tokio::time::timeout(
+            Duration::from_secs(2),
+            cancel(crate::kernel::shared::HostRequestPayload {
+                data: json!({ "choiceId": "uc_cancel_during_lock" }),
+            }),
+        )
+        .await
+        .expect("cancel must not block on session.lock()")
+        .unwrap();
+        assert_eq!(cancel_reply, json!({ "cancelled": true }));
+
+        let second_cancel = cancel(crate::kernel::shared::HostRequestPayload {
+            data: json!({ "choiceId": "uc_cancel_during_lock" }),
+        })
+        .await
+        .unwrap();
+        assert_eq!(second_cancel, json!({ "cancelled": false }));
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "cancel during registration must not emit user_choice_settled"
+        );
+
+        drop(held);
+        let reply = tokio::time::timeout(Duration::from_secs(2), asker)
+            .await
+            .expect("cancelled ask must terminate immediately without parking")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reply,
+            json!({ "outcome": "cancelled", "reason": "interrupted" })
+        );
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "neither requested nor settled should be emitted"
+        );
+        assert!(session.lock().await.user_choice_entries().is_empty());
+        assert!(broker.pending.lock().unwrap().is_empty());
+        assert!(broker.pending_requests().is_empty());
+    }
+
+    /// Calling `cancel_all()` while `ask()` is blocked on `session.lock().await`
+    /// cancels the in-progress registration so `ask()` returns immediately as
+    /// `session_closed` without parking or emitting `user_choice_settled`
+    /// without `user_choice_requested`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancel_all_during_session_lock_cancels_in_progress_ask_without_parking() {
+        let broker = Arc::new(UserChoiceBroker::default());
+        let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let sink = Arc::clone(&events);
+        broker.set_emit(Arc::new(move |event| sink.lock().unwrap().push(event)));
+        let session = Arc::new(tokio::sync::Mutex::new(SessionManager::in_memory(
+            std::path::Path::new("/tmp"),
+        )));
+        let mut handlers = HostRequestHandlers::default();
+        register_user_choice_host_handlers(&broker, &session, &mut handlers);
+        let ask = handlers.get(ASK_USER_CHOICE_REQUEST_TYPE).unwrap().clone();
+
+        let held = session.lock().await;
+        let asker = tokio::spawn(async move {
+            ask(crate::kernel::shared::HostRequestPayload {
+                data: json!({
+                    "choiceId": "uc_cancel_all_lock",
+                    "question": "Pick one",
+                    "options": ["A", "B"],
+                }),
+            })
+            .await
+        });
+
+        let mut registered = false;
+        for _ in 0..1000 {
+            if broker
+                .pending
+                .lock()
+                .unwrap()
+                .contains_key("uc_cancel_all_lock")
+            {
+                registered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(
+            registered,
+            "ask should reserve its slot before locking session"
+        );
+
+        broker.cancel_all();
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "cancel_all during registration must not emit user_choice_settled"
+        );
+
+        drop(held);
+        let reply = tokio::time::timeout(Duration::from_secs(2), asker)
+            .await
+            .expect("cancelled ask must terminate immediately without parking")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reply,
+            json!({ "outcome": "cancelled", "reason": "session_closed" })
+        );
+        assert!(events.lock().unwrap().is_empty());
+        assert!(session.lock().await.user_choice_entries().is_empty());
+        assert!(broker.pending.lock().unwrap().is_empty());
+    }
+
+    /// If `cancel` lands after `ask()` persists the `user_choice` row but
+    /// before `register_and_announce` publishes `user_choice_requested`,
+    /// `ask()` records a matching `user_choice_settled` row for disk balance,
+    /// returns cancelled without parking, and emits neither event.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancel_after_session_write_before_announce_records_balanced_settlement() {
+        let broker = Arc::new(UserChoiceBroker::default());
+        let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let sink = Arc::clone(&events);
+        broker.set_emit(Arc::new(move |event| sink.lock().unwrap().push(event)));
+        let session = Arc::new(tokio::sync::Mutex::new(SessionManager::in_memory(
+            std::path::Path::new("/tmp"),
+        )));
+        let mut handlers = HostRequestHandlers::default();
+        register_user_choice_host_handlers(&broker, &session, &mut handlers);
+        let ask = handlers.get(ASK_USER_CHOICE_REQUEST_TYPE).unwrap().clone();
+        let cancel = handlers
+            .get(CANCEL_USER_CHOICE_REQUEST_TYPE)
+            .unwrap()
+            .clone();
+
+        // Hold `broker.emit` on a helper thread so `ask()` persists the
+        // `user_choice` row and then pauses at the entry to
+        // `register_and_announce`.
+        let (locked_tx, locked_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let emit_holder = {
+            let emit = Arc::clone(&broker.emit);
+            std::thread::spawn(move || {
+                let _guard = emit.lock().unwrap();
+                let _ = locked_tx.send(());
+                release_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("release emit lock");
+            })
+        };
+        locked_rx.await.unwrap();
+
+        let asker = tokio::spawn(async move {
+            ask(crate::kernel::shared::HostRequestPayload {
+                data: json!({
+                    "choiceId": "uc_cancel_before_announce",
+                    "question": "Pick one",
+                    "options": ["A", "B"],
+                }),
+            })
+            .await
+        });
+
+        let mut row_written = false;
+        for _ in 0..1000 {
+            if !session.lock().await.user_choice_entries().is_empty() {
+                row_written = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(row_written, "ask should persist the user_choice row");
+
+        let cancel_reply = cancel(crate::kernel::shared::HostRequestPayload {
+            data: json!({ "choiceId": "uc_cancel_before_announce" }),
+        })
+        .await
+        .unwrap();
+        assert_eq!(cancel_reply, json!({ "cancelled": true }));
+
+        let _ = release_tx.send(());
+        emit_holder.join().unwrap();
+
+        let reply = tokio::time::timeout(Duration::from_secs(2), asker)
+            .await
+            .expect("cancelled ask must terminate immediately without parking")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reply,
+            json!({ "outcome": "cancelled", "reason": "interrupted" })
+        );
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "must not emit user_choice_requested or user_choice_settled"
+        );
+        {
+            let mut guard = session.lock().await;
+            assert_eq!(
+                settle_rows(&guard),
+                [json!({
+                    "choiceId": "uc_cancel_before_announce",
+                    "outcome": "cancelled",
+                    "reason": "interrupted",
+                })]
+            );
+            assert_eq!(reconcile_unsettled_choices(&mut guard, &broker).unwrap(), 0);
+        }
+        assert!(broker.pending.lock().unwrap().is_empty());
     }
 }
