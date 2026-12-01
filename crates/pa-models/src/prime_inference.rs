@@ -406,7 +406,7 @@ pub fn parse_prime_inference_model_catalog(
 
 /// The specs a live row can adopt from the provider catalog: the shape of
 /// one non-prime-inference model in the chain's provider catalog cache.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct CrossSpecs {
     context_window: u64,
     max_tokens: u64,
@@ -419,12 +419,12 @@ struct CrossSpecs {
 /// null specs and no compiled template adopts the real specs of the
 /// provider catalog's model for the same id, instead of the conservative
 /// defaults. Every non-prime-inference model is indexed under two
-/// lowercase keys: its full id, and `provider/id` (a Prime Inference row
-/// id is `provider/model`).
+/// lowercase keys: `provider/id` (a Prime Inference row id is
+/// `provider/model`) and its full id.
 #[derive(Debug, Default)]
 pub struct CrossSpecIndex {
-    by_id: HashMap<String, CrossSpecs>,
     by_provider_id: HashMap<String, CrossSpecs>,
+    by_id: HashMap<String, CrossSpecs>,
 }
 
 impl CrossSpecIndex {
@@ -447,23 +447,23 @@ impl CrossSpecIndex {
                 thinking_level_map: model.thinking_level_map,
             };
             index
-                .by_id
-                .entry(model.id.to_ascii_lowercase())
-                .or_insert_with(|| specs.clone());
-            index
                 .by_provider_id
                 .entry(format!("{}/{}", model.provider, model.id).to_ascii_lowercase())
+                .or_insert_with(|| specs.clone());
+            index
+                .by_id
+                .entry(model.id.to_ascii_lowercase())
                 .or_insert(specs);
         }
         index
     }
 
-    /// Resolve a live row id, in order: a catalog model whose full id
-    /// matches, then a catalog model whose provider and id match the row
-    /// id split at its first slash.
+    /// Resolve a live row id, in order: a catalog model matching
+    /// `(provider, id)` as `provider/id`, then a catalog model whose full
+    /// id matches.
     fn resolve(&self, id: &str) -> Option<&CrossSpecs> {
         let id = id.to_ascii_lowercase();
-        self.by_id.get(&id).or_else(|| self.by_provider_id.get(&id))
+        self.by_provider_id.get(&id).or_else(|| self.by_id.get(&id))
     }
 }
 
@@ -1223,6 +1223,53 @@ mod tests {
         assert_eq!(unmatched.max_tokens, FALLBACK_MAX_TOKENS);
         assert!(!unmatched.reasoning);
         assert_eq!(unmatched.thinking_level_map, None);
+    }
+
+    #[test]
+    fn cross_index_prefers_native_provider_id_over_aggregator_full_id() {
+        let mut aggregator = template_model("openai/gpt-6.2-astra");
+        aggregator.provider = "openrouter".into();
+        aggregator.context_window = 128_000;
+        aggregator.max_tokens = 16_384;
+        aggregator.reasoning = false;
+
+        let mut native = template_model("gpt-6.2-astra");
+        native.provider = "openai".into();
+        native.context_window = 1_050_000;
+        native.max_tokens = 128_000;
+
+        let mut full_id_only = template_model("vendor/only-full-id");
+        full_id_only.provider = "openrouter".into();
+        full_id_only.context_window = 256_000;
+        full_id_only.max_tokens = 32_768;
+
+        let expected_native = CrossSpecs {
+            context_window: native.context_window,
+            max_tokens: native.max_tokens,
+            input: native.input.clone(),
+            reasoning: native.reasoning,
+            thinking_level_map: native.thinking_level_map.clone(),
+        };
+        let expected_full_id = CrossSpecs {
+            context_window: full_id_only.context_window,
+            max_tokens: full_id_only.max_tokens,
+            input: full_id_only.input.clone(),
+            reasoning: full_id_only.reasoning,
+            thinking_level_map: full_id_only.thinking_level_map.clone(),
+        };
+
+        // Add the aggregator before the native entry so iteration order alone
+        // cannot pick the native specs.
+        let index = CrossSpecIndex::from_provider_models(vec![aggregator, native, full_id_only]);
+
+        assert_eq!(
+            index.resolve("openai/gpt-6.2-astra"),
+            Some(&expected_native)
+        );
+        assert_eq!(
+            index.resolve("vendor/only-full-id"),
+            Some(&expected_full_id)
+        );
     }
 
     #[test]
