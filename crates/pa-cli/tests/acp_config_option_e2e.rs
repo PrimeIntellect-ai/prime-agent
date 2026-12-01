@@ -454,7 +454,14 @@ fn acp_daemon_attached_config_option_pickers() {
 
     let close = client.request("session/close", &json!({ "sessionId": session_id }));
     let (close_response, _) = client.wait_response(close, TIMEOUT);
-    assert_eq!(close_response["result"], json!({}));
+    assert!(
+        close_response["error"].is_null(),
+        "close failed: {close_response}"
+    );
+    assert!(
+        close_response["result"].is_object(),
+        "close result should be an object: {close_response}"
+    );
     drop(client);
     shutdown_sandboxed_daemon(&socket);
 }

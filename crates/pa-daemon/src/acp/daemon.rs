@@ -37,8 +37,8 @@ use super::meta::{self, PrimeAgentEventPhase, PrimeAgentOutcome, PrimeAgentSessi
 use super::producer::{self, UpdateProducer};
 use super::types;
 use super::wire_config::{
-    fetch_available_models, fetch_connection_state, handle_set_config_option,
-    picker_options_from_state, refresh_wire_config, HostedConfig,
+    context_window_from_state, fetch_available_models, fetch_connection_state,
+    handle_set_config_option, picker_options_from_state, refresh_wire_config, HostedConfig,
 };
 use super::wire_events::{self, WireMappingState};
 
@@ -360,6 +360,9 @@ pub(crate) struct HostedSession {
     /// previous turn's stop reason (read after the settlement for the
     /// stop-reason response).
     assistant_stop_reason: Option<pa_types::ai::StopReason>,
+    /// Aggregated token usage across assistant model calls in the running
+    /// prompt turn, cleared at `admit_prompt` so model-less turns emit `None`.
+    turn_usage: Option<types::AcpUsage>,
     /// The event mapping state lives and dies with the session, like TS.
     mapping: WireMappingState,
     observed_children: std::collections::HashSet<String>,
@@ -445,6 +448,12 @@ pub async fn run_daemon_attached_acp_mode(options: DaemonAcpOptions) -> anyhow::
                             if let Some(stop) = wire_events::assistant_stop(&event) {
                                 current.assistant_stop_reason = stop.stop_reason;
                             }
+                            if let Some(call_usage) = wire_events::assistant_usage(&event) {
+                                current
+                                    .turn_usage
+                                    .get_or_insert_with(types::AcpUsage::default)
+                                    .add(&call_usage);
+                            }
                             if event.get("type").and_then(Value::as_str) == Some("rlm_child_update")
                             {
                                 if let Some(id) = event
@@ -455,6 +464,12 @@ pub async fn run_daemon_attached_acp_mode(options: DaemonAcpOptions) -> anyhow::
                                     current.observed_children.insert(id.to_string());
                                 }
                             }
+                            current.mapping.set_context_window(
+                                current
+                                    .config
+                                    .context_window
+                                    .load(std::sync::atomic::Ordering::Relaxed),
+                            );
                             let turn_id = current.producer.active_prompt_turn().await;
                             for update in wire_events::wire_updates(&event, &mut current.mapping) {
                                 let _ = current
@@ -834,9 +849,10 @@ async fn admit_prompt(
         return Err("A prompt turn is already running for this ACP session".to_string());
     }
     let admission_id = format!("prompt-admission:{}", uuid::Uuid::new_v4());
-    // The stop reason is per-turn: a turn that runs no model call (a
-    // slash command) must not inherit the previous turn's stop reason.
+    // Stop reason and token usage are per-turn: a turn that runs no model
+    // call (a slash command) must not inherit the previous turn's values.
     hosted.assistant_stop_reason = None;
+    hosted.turn_usage = None;
     hosted.turn = Some(ActiveTurn {
         admission_id: admission_id.clone(),
         cancelled: false,
@@ -1324,12 +1340,16 @@ pub(crate) async fn admit_session(
             .await
             .unwrap_or_default(),
     );
+    let context_window = context_window_from_state(state_value.as_ref(), &models);
     let published = picker_options_from_state(state_value.as_ref(), &models);
     let config = Arc::new(HostedConfig {
         queue: tokio::sync::Mutex::new(()),
         published: tokio::sync::Mutex::new(published),
         models: tokio::sync::Mutex::new(models),
+        context_window: std::sync::atomic::AtomicU64::new(context_window),
     });
+    let mut mapping = WireMappingState::default();
+    mapping.set_context_window(context_window);
     let mut hosted = HostedSession {
         acp_session_id: acp_session_id.clone(),
         daemon_active_session_id: binding.active_session_id.clone(),
@@ -1342,7 +1362,8 @@ pub(crate) async fn admit_session(
         cancel_task: None,
         turn: None,
         assistant_stop_reason: None,
-        mapping: WireMappingState::default(),
+        turn_usage: None,
+        mapping,
         observed_children: std::collections::HashSet::new(),
         steering: Arc::default(),
     };
@@ -1806,6 +1827,8 @@ fn cancelled_response(id: &Value) -> Value {
         id,
         &serde_json::to_value(types::AcpStopReasonResponse {
             stop_reason: types::AcpStopReason::Cancelled,
+            usage: None,
+            meta: None,
         })
         .expect("serializes"),
     )
@@ -2081,7 +2104,7 @@ async fn prompt_turn(
     // continuations' included, since they run inside the waits above) before
     // the response that ended each wait resolved, so this read after the
     // settlement sees the run's final one.
-    let (cancelled, assistant_stop_reason) = {
+    let (cancelled, assistant_stop_reason, turn_usage) = {
         let guard = state.lock().await;
         (
             turn_cancelled(&guard, admission_id),
@@ -2089,13 +2112,23 @@ async fn prompt_turn(
                 .session
                 .as_ref()
                 .and_then(|hosted| hosted.assistant_stop_reason),
+            guard
+                .session
+                .as_ref()
+                .and_then(|hosted| hosted.turn_usage.clone()),
         )
     };
+    let semantic_meta = fetch_semantic_edges_meta(link, &hosted_daemon_session_id).await;
     let stop_reason =
         meta::acp_stop_reason_for_status(cancelled, Some(&settled_status), assistant_stop_reason);
     jsonrpc::response(
         &id,
-        &serde_json::to_value(types::AcpStopReasonResponse { stop_reason }).expect("serializes"),
+        &serde_json::to_value(types::AcpStopReasonResponse {
+            stop_reason,
+            usage: turn_usage,
+            meta: semantic_meta,
+        })
+        .expect("serializes"),
     )
 }
 
@@ -2191,6 +2224,30 @@ async fn fetch_rlm_children(
         .cloned()
         .and_then(|children| children.as_array().cloned())
         .ok_or_else(|| anyhow::anyhow!("get_rlm_children answered no children array"))
+}
+
+/// Fetch the session tree's folded Verifiers semantic-edge set from the worker
+/// (`get_semantic_edges`) and wrap it in `_meta["ai.prime.acp/semantic-edges-v1"]`
+/// when non-empty. Best-effort: an older daemon or failed read degrades to `None`
+/// rather than failing the prompt or close.
+async fn fetch_semantic_edges_meta(
+    link: &Arc<DaemonLink>,
+    active_session_id: &str,
+) -> Option<Value> {
+    let response = link
+        .request(DaemonCommand::GetSemanticEdges {
+            id: None,
+            active_session_id: active_session_id.to_string(),
+            rest: Map::default(),
+        })
+        .await
+        .ok()?;
+    if !response.success {
+        return None;
+    }
+    let edge_set: pa_core::session_engine::semantic_edges::SemanticEdgeSet =
+        serde_json::from_value(response.data?).ok()?;
+    meta::semantic_edges_meta(&edge_set)
 }
 
 /// TS `outstandingSubagentCount`: the roster's live statuses, verbatim.
@@ -2296,6 +2353,7 @@ async fn handle_session_close(
                     // producer fences (TS `await configTask`).
                     let _ = config.queue.lock().await;
                     producer.close().await;
+                    let semantic_meta = fetch_semantic_edges_meta(link, &daemon_session_id).await;
                     let _ =
                         clear_connection_servers(link, &daemon_session_id, &owner_id, state).await;
                     let mut guard = state.lock().await;
@@ -2317,7 +2375,7 @@ async fn handle_session_close(
                     guard
                         .session
                         .take_if(|hosted| hosted.acp_session_id == session_id);
-                    Ok(())
+                    Ok(semantic_meta)
                 }
                 Err(error) => Err(error),
             }
@@ -2340,8 +2398,12 @@ async fn handle_session_close(
     }
     let _ = close_done.send(true);
     match close_result {
-        Ok(()) => {
-            let _ = tx.send(jsonrpc::response(&id, &json!({})));
+        Ok(semantic_meta) => {
+            let payload = match semantic_meta {
+                Some(meta) => json!({ "_meta": meta }),
+                None => json!({}),
+            };
+            let _ = tx.send(jsonrpc::response(&id, &payload));
         }
         Err(error) => {
             let _ = tx.send(super::internal_error(&id, &error.to_string()));
@@ -2414,6 +2476,7 @@ mod tests {
                 queue: tokio::sync::Mutex::new(()),
                 published: tokio::sync::Mutex::new(Vec::new()),
                 models: tokio::sync::Mutex::new(Vec::new()),
+                context_window: std::sync::atomic::AtomicU64::new(0),
             }),
             cancelling: false,
             stop_failure: None,
@@ -2422,6 +2485,7 @@ mod tests {
             cancel_task: None,
             turn: None,
             assistant_stop_reason: None,
+            turn_usage: None,
             mapping: WireMappingState::default(),
             observed_children: std::collections::HashSet::new(),
             steering: Arc::default(),
@@ -2958,5 +3022,92 @@ mod tests {
             panic!("the cancel starts after the steer settles");
         };
         assert_eq!(stop.admission_id.as_deref(), Some("prompt-admission:1"));
+    }
+
+    #[tokio::test]
+    async fn fetch_semantic_edges_meta_wraps_edges_and_degrades_on_empty_or_error() {
+        let (writer, mut commands) = mpsc::unbounded_channel::<String>();
+        let (_frames_tx, frames) = mpsc::unbounded_channel();
+        let pending = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let link = Arc::new(DaemonLink {
+            writer,
+            pending: Arc::clone(&pending),
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            frames: Mutex::new(frames),
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            server_capabilities: Vec::new(),
+            next_request_id: std::sync::atomic::AtomicU64::new(0),
+            label: "acp",
+        });
+        let task = tokio::spawn({
+            let link = Arc::clone(&link);
+            async move {
+                let non_empty = fetch_semantic_edges_meta(&link, "daemon-1").await;
+                let empty = fetch_semantic_edges_meta(&link, "daemon-1").await;
+                let errored = fetch_semantic_edges_meta(&link, "daemon-1").await;
+                (non_empty, empty, errored)
+            }
+        });
+        let replies = [
+            DaemonResponse {
+                id: None,
+                command: "get_semantic_edges".to_string(),
+                success: true,
+                data: Some(json!({
+                    "edges": [{
+                        "source_request_id": "req-1",
+                        "target_request_id": "req-2",
+                        "type": "continuation",
+                    }]
+                })),
+                error: None,
+                error_info: None,
+            },
+            DaemonResponse {
+                id: None,
+                command: "get_semantic_edges".to_string(),
+                success: true,
+                data: Some(json!({ "edges": [] })),
+                error: None,
+                error_info: None,
+            },
+            DaemonResponse {
+                id: None,
+                command: "get_semantic_edges".to_string(),
+                success: false,
+                data: None,
+                error: Some("unsupported".to_string()),
+                error_info: None,
+            },
+        ];
+        for mut response in replies {
+            let sent = commands
+                .recv()
+                .await
+                .expect("get_semantic_edges command sent");
+            let envelope: DaemonCommandEnvelope = serde_json::from_str(&sent).unwrap();
+            assert!(
+                matches!(envelope.command, DaemonCommand::GetSemanticEdges { .. }),
+                "expected GetSemanticEdges: {sent}"
+            );
+            response.id = Some(envelope.id.clone());
+            let reply = pending.lock().unwrap().remove(&envelope.id).unwrap();
+            reply.send(response).unwrap();
+        }
+        let (non_empty, empty, errored) = task.await.unwrap();
+        assert_eq!(
+            non_empty,
+            Some(json!({
+                "ai.prime.acp/semantic-edges-v1": {
+                    "edges": [{
+                        "source_request_id": "req-1",
+                        "target_request_id": "req-2",
+                        "type": "continuation",
+                    }]
+                }
+            }))
+        );
+        assert_eq!(empty, None);
+        assert_eq!(errored, None);
     }
 }

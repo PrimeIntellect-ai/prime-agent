@@ -1111,6 +1111,89 @@ impl SessionEngine for AgentSessionEngine {
         })
     }
 
+    fn semantic_edges_export(
+        &self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = pa_core::session_engine::semantic_edges::SemanticEdgeSet,
+                > + Send
+                + '_,
+        >,
+    > {
+        let children = self.children.clone();
+        let fallback_ledger_path = self
+            .semantic_identity
+            .lock()
+            .expect("semantic identity lock")
+            .as_ref()
+            .and_then(|identity| identity.ledger_path.clone());
+        Box::pin(async move {
+            use pa_core::session_engine::semantic_edges::{
+                fold_semantic_edges, read_ledger_events, semantic_edge_ledger_path,
+                SEMANTIC_EDGES_LEDGER_FILENAME,
+            };
+            let root_recorder = {
+                let guard = self.session.lock().await;
+                guard
+                    .as_deref()
+                    .and_then(|engine| engine.session.semantic_edges())
+            };
+            let root_events = root_recorder.map(|recorder| recorder.events());
+            let child_dirs: Vec<std::path::PathBuf> = match children {
+                Some(children) => children
+                    .child_snapshots()
+                    .await
+                    .into_iter()
+                    .filter_map(|child| {
+                        child
+                            .get("sessionDir")
+                            .and_then(Value::as_str)
+                            .filter(|dir| !dir.is_empty())
+                            .map(std::path::PathBuf::from)
+                    })
+                    .collect(),
+                None => Vec::new(),
+            };
+            tokio::task::spawn_blocking(move || {
+                let mut ledgers = Vec::new();
+                if let Some(events) = root_events {
+                    ledgers.push(events);
+                } else if let Some(path) = fallback_ledger_path {
+                    let events = read_ledger_events(&path);
+                    if !events.is_empty() {
+                        ledgers.push(events);
+                    }
+                }
+                let mut seen_paths = std::collections::HashSet::new();
+                let mut stack = child_dirs;
+                while let Some(dir) = stack.pop() {
+                    if let Some(ledger_path) = semantic_edge_ledger_path(Some(&dir), None) {
+                        if seen_paths.insert(ledger_path.clone()) {
+                            let events = read_ledger_events(&ledger_path);
+                            if !events.is_empty() {
+                                ledgers.push(events);
+                            }
+                        }
+                    }
+                    // Walk nested `rlm-sessions` directories for grandchildren.
+                    let nested = dir.join("rlm-sessions");
+                    if let Ok(entries) = std::fs::read_dir(&nested) {
+                        for entry in entries.flatten() {
+                            let path = entry.path();
+                            if path.is_dir() && path.join(SEMANTIC_EDGES_LEDGER_FILENAME).exists() {
+                                stack.push(path);
+                            }
+                        }
+                    }
+                }
+                fold_semantic_edges(&ledgers)
+            })
+            .await
+            .unwrap_or_default()
+        })
+    }
+
     fn connection_commands(
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<Value>> + Send + '_>> {
