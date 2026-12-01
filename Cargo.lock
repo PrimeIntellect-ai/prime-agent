@@ -1643,6 +1643,7 @@ dependencies = [
  "filetime",
  "futures",
  "globset",
+ "hmac",
  "http-body-util",
  "hyper",
  "hyper-util",
