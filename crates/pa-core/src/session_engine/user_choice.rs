@@ -243,8 +243,32 @@ impl UserChoiceBroker {
         caller_rx
     }
 
-    fn announce(&self, event: Value) {
-        announce_event(&self.emit, event);
+    /// Insert the pending waiter and announce `user_choice_requested` under the
+    /// same `emit` lock that serializes `user_choice_settled`.
+    ///
+    /// Lock order is strictly `emit` -> `pending` (with `pending` dropped
+    /// before invoking the callback). Settlement always removes from `pending`
+    /// before spawning the recording task that later acquires `emit`, so no
+    /// deadlock is possible and `user_choice_settled` can never overtake
+    /// `user_choice_requested`.
+    fn register_and_announce(
+        &self,
+        choice_id: String,
+        entry: Pending,
+        event: Value,
+    ) -> anyhow::Result<()> {
+        let emit = self.emit.lock().expect("user choice emit lock");
+        {
+            let mut map = self.pending.lock().expect("user choice pending lock");
+            if map.contains_key(&choice_id) {
+                anyhow::bail!("user choice \"{choice_id}\" is already pending");
+            }
+            map.insert(choice_id, entry);
+        }
+        if let Some(emit) = emit.as_ref() {
+            emit(event);
+        }
+        Ok(())
     }
 
     async fn ask(
@@ -283,22 +307,15 @@ impl UserChoiceBroker {
         };
         let (tx, mut rx) = oneshot::channel();
         {
-            let mut map = self.pending.lock().expect("user choice pending lock");
-            if map.contains_key(&request.choice_id) {
+            let mut manager = session.lock().await;
+            if self
+                .pending
+                .lock()
+                .expect("user choice pending lock")
+                .contains_key(&request.choice_id)
+            {
                 anyhow::bail!("user choice \"{}\" is already pending", request.choice_id);
             }
-            map.insert(
-                request.choice_id.clone(),
-                Pending {
-                    tx,
-                    requested: requested.clone(),
-                    options: request.options.clone(),
-                    session: Arc::clone(session),
-                },
-            );
-        }
-        {
-            let mut manager = session.lock().await;
             // A reused id would borrow the earlier ask's settlement in the
             // restart reconciliation, so the full session choice history is
             // the authority: an id is askable exactly once per session.
@@ -320,26 +337,23 @@ impl UserChoiceBroker {
             // entry would make the restart reconciliation record a
             // spurious cancellation for an ask that never waited.
             if reused {
-                drop(manager);
-                self.pending
-                    .lock()
-                    .expect("user choice pending lock")
-                    .remove(&request.choice_id);
                 anyhow::bail!(
                     "user choice \"{}\" was already asked in this session",
                     request.choice_id
                 );
             }
-            if let Err(error) = manager.append_custom_entry(USER_CHOICE_ENTRY_TYPE, Some(record)) {
-                drop(manager);
-                self.pending
-                    .lock()
-                    .expect("user choice pending lock")
-                    .remove(&request.choice_id);
-                return Err(error.into());
-            }
+            manager.append_custom_entry(USER_CHOICE_ENTRY_TYPE, Some(record))?;
         }
-        self.announce(requested);
+        self.register_and_announce(
+            request.choice_id.clone(),
+            Pending {
+                tx,
+                requested: requested.clone(),
+                options: request.options,
+                session: Arc::clone(session),
+            },
+            requested,
+        )?;
         guard.armed = true;
         let waited = match request.timeout_s {
             Some(seconds) => tokio::time::timeout(Duration::from_secs_f64(seconds), &mut rx).await,
@@ -428,9 +442,11 @@ async fn record_settlement(
     }
 }
 
+/// Publish one worker event while holding the `emit` lock so request and
+/// settlement announcements are strictly serialized.
 fn announce_event(emit: &Mutex<Option<UserChoiceEmit>>, event: Value) {
-    let emit = emit.lock().expect("user choice emit lock").clone();
-    if let Some(emit) = emit {
+    let emit = emit.lock().expect("user choice emit lock");
+    if let Some(emit) = emit.as_ref() {
         emit(event);
     }
 }
@@ -1287,5 +1303,222 @@ mod tests {
             reconcile_unsettled_choices(&mut reopened, &UserChoiceBroker::default()).unwrap(),
             0
         );
+    }
+
+    /// Settling a choice via `cancel_all` while `user_choice_requested`
+    /// publication is still in flight must never deliver
+    /// `user_choice_settled` ahead of `user_choice_requested`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancel_all_during_request_publication_never_emits_settled_before_requested() {
+        let broker = Arc::new(UserChoiceBroker::default());
+        let session = Arc::new(tokio::sync::Mutex::new(SessionManager::in_memory(
+            std::path::Path::new("/tmp"),
+        )));
+        let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let (trigger_tx, trigger_rx) = oneshot::channel::<()>();
+        let trigger_tx = Arc::new(Mutex::new(Some(trigger_tx)));
+        let (settled_written_tx, settled_written_rx) = std::sync::mpsc::channel::<()>();
+        let settled_written_rx = Arc::new(Mutex::new(settled_written_rx));
+
+        let sink = Arc::clone(&events);
+        let trigger_slot = Arc::clone(&trigger_tx);
+        let written_rx = Arc::clone(&settled_written_rx);
+        broker.set_emit(Arc::new(move |event| {
+            if event["type"] == "user_choice_requested" {
+                if let Some(tx) = trigger_slot.lock().unwrap().take() {
+                    let _ = tx.send(());
+                    tokio::task::block_in_place(|| {
+                        written_rx
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(5))
+                            .expect("settlement row written while request publication waited");
+                        std::thread::sleep(Duration::from_millis(20));
+                    });
+                }
+            }
+            sink.lock().unwrap().push(event);
+        }));
+
+        let mut handlers = HostRequestHandlers::default();
+        register_user_choice_host_handlers(&broker, &session, &mut handlers);
+        let ask = handlers.get(ASK_USER_CHOICE_REQUEST_TYPE).unwrap().clone();
+
+        let settler = {
+            let broker = Arc::clone(&broker);
+            let session = Arc::clone(&session);
+            tokio::spawn(async move {
+                trigger_rx.await.unwrap();
+                broker.cancel_all();
+                for _ in 0..1000 {
+                    if !settle_rows(&*session.lock().await).is_empty() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                let _ = settled_written_tx.send(());
+            })
+        };
+
+        let reply = ask(crate::kernel::shared::HostRequestPayload {
+            data: json!({
+                "choiceId": "uc_cancel_race", "question": "Pick one", "options": ["A", "B"],
+            }),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            reply,
+            json!({ "outcome": "cancelled", "reason": "session_closed" })
+        );
+        settler.await.unwrap();
+
+        for _ in 0..200 {
+            if events.lock().unwrap().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let event_types: Vec<String> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|event| event["type"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            event_types,
+            ["user_choice_requested", "user_choice_settled"]
+        );
+        assert!(broker.pending_requests().is_empty());
+    }
+
+    /// A choice cannot be answered before its request row is persisted and
+    /// ready to publish, and an answer racing with `user_choice_requested`
+    /// publication still delivers `user_choice_requested` before
+    /// `user_choice_settled`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn answer_racing_with_ask_never_emits_settled_before_requested() {
+        let broker = Arc::new(UserChoiceBroker::default());
+        let session = Arc::new(tokio::sync::Mutex::new(SessionManager::in_memory(
+            std::path::Path::new("/tmp"),
+        )));
+        let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let (trigger_tx, trigger_rx) = oneshot::channel::<()>();
+        let trigger_tx = Arc::new(Mutex::new(Some(trigger_tx)));
+        let (settled_written_tx, settled_written_rx) = std::sync::mpsc::channel::<()>();
+        let settled_written_rx = Arc::new(Mutex::new(settled_written_rx));
+
+        let sink = Arc::clone(&events);
+        let trigger_slot = Arc::clone(&trigger_tx);
+        let written_rx = Arc::clone(&settled_written_rx);
+        broker.set_emit(Arc::new(move |event| {
+            if event["type"] == "user_choice_requested" {
+                if let Some(tx) = trigger_slot.lock().unwrap().take() {
+                    let _ = tx.send(());
+                    tokio::task::block_in_place(|| {
+                        written_rx
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(5))
+                            .expect("settlement row written while request publication waited");
+                        std::thread::sleep(Duration::from_millis(20));
+                    });
+                }
+            }
+            sink.lock().unwrap().push(event);
+        }));
+
+        let mut handlers = HostRequestHandlers::default();
+        register_user_choice_host_handlers(&broker, &session, &mut handlers);
+        let ask = handlers.get(ASK_USER_CHOICE_REQUEST_TYPE).unwrap().clone();
+
+        // Hold the session lock while `ask` starts: before the request row is
+        // written, the choice must not be exposed in `pending` for settlement.
+        let held = session.lock().await;
+        let asker = tokio::spawn(async move {
+            ask(crate::kernel::shared::HostRequestPayload {
+                data: json!({
+                    "choiceId": "uc_answer_race", "question": "Pick one", "options": ["A", "B"],
+                }),
+            })
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            broker.pending_requests().is_empty(),
+            "choice must not enter pending before the session write completes"
+        );
+        let early = broker
+            .answer("uc_answer_race", UserChoiceAnswer::Index(0), None, &session)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            early.to_string(),
+            "user choice \"uc_answer_race\" is not pending"
+        );
+
+        let answerer = {
+            let broker = Arc::clone(&broker);
+            let session = Arc::clone(&session);
+            tokio::spawn(async move {
+                trigger_rx.await.unwrap();
+                let answer_task = {
+                    let broker = Arc::clone(&broker);
+                    let session = Arc::clone(&session);
+                    tokio::spawn(async move {
+                        broker
+                            .answer(
+                                "uc_answer_race",
+                                UserChoiceAnswer::Index(1),
+                                Some("tui-1".to_string()),
+                                &session,
+                            )
+                            .await
+                    })
+                };
+                for _ in 0..1000 {
+                    if !settle_rows(&*session.lock().await).is_empty() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                let _ = settled_written_tx.send(());
+                answer_task.await.unwrap()
+            })
+        };
+
+        drop(held);
+        let reply = asker.await.unwrap().unwrap();
+        assert_eq!(
+            reply,
+            json!({ "outcome": "chosen", "index": 1, "label": "B" })
+        );
+        answerer.await.unwrap().unwrap();
+
+        let event_types: Vec<String> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|event| event["type"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            event_types,
+            ["user_choice_requested", "user_choice_settled"]
+        );
+        let entry_types: Vec<String> = session
+            .lock()
+            .await
+            .user_choice_entries()
+            .iter()
+            .filter_map(|entry| match entry {
+                FileEntry::Custom { payload, .. } => Some(payload.custom_type.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            entry_types,
+            [USER_CHOICE_ENTRY_TYPE, USER_CHOICE_SETTLED_ENTRY_TYPE]
+        );
+        assert!(broker.pending_requests().is_empty());
     }
 }
