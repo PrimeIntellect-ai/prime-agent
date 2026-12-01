@@ -1,0 +1,1 @@
+- Fixed newly served Prime Inference models being invisible: a served model is never dropped for missing metadata — a gateway row with null specs and no compiled template now builds with conservative limits (128K window, 32K output, text-only) until the endpoint ships real specs.

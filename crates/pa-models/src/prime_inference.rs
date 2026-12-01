@@ -27,6 +27,12 @@ const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 /// catalog must cover.
 const MIN_CATALOG_COVERAGE: f64 = 0.5;
 
+/// Conservative specs for a served gateway row that carries null specs and
+/// has no compiled template: small enough that no request built against
+/// them can overrun a real route, large enough that the model is usable.
+const FALLBACK_CONTEXT_WINDOW: u64 = 131_072;
+const FALLBACK_MAX_TOKENS: u64 = 32_768;
+
 const CACHE_FILE: &str = "prime-inference-models-cache.json";
 
 /// One entry of the Prime Inference `/models` response.
@@ -435,21 +441,21 @@ pub fn build_prime_inference_models(
             continue;
         }
         let template = templates.get(&entry.id.to_ascii_lowercase()).copied();
-        if template.is_none()
-            && (entry.context_window.is_none()
-                || entry.max_tokens.is_none()
-                || entry.reasoning.is_none())
-        {
-            continue;
-        }
+        // A served row is never dropped for missing metadata. When the
+        // endpoint ships a gateway row with null specs and no compiled
+        // template exists yet (a model newer than this build), the row
+        // builds with conservative defaults: a 128K window keeps the
+        // route usable without risking oversized requests. The old
+        // behavior — dropping the row — is what made newly served models
+        // invisible until a client update landed.
         let context_window = entry
             .context_window
             .or_else(|| template.map(|t| t.context_window))
-            .unwrap_or_default();
+            .unwrap_or(FALLBACK_CONTEXT_WINDOW);
         let max_tokens = entry
             .max_tokens
             .or_else(|| template.map(|t| t.max_tokens))
-            .unwrap_or_default()
+            .unwrap_or(FALLBACK_MAX_TOKENS)
             .min(context_window);
         let anthropic = entry.id.to_ascii_lowercase().starts_with("anthropic/");
         let mut compat = template
@@ -866,7 +872,8 @@ mod tests {
         let entries = parse_prime_inference_model_catalog(&unknown, false).expect("entries");
         let built =
             build_prime_inference_models(&compiled, &entries, false, Some(0)).expect("built");
-        assert_eq!(built.len(), 0, "entry without template and specs dropped");
+        assert_eq!(built.len(), 1, "a served row builds with conservative defaults");
+        assert_eq!(built[0].context_window, FALLBACK_CONTEXT_WINDOW);
     }
 
     #[test]
@@ -905,9 +912,15 @@ mod tests {
         assert_eq!(entries.len(), 61);
         let built = build_prime_inference_models(&compiled, &entries, false, None)
             .expect("the gate passes (60 covered of 60 comparable)");
-        assert_eq!(built.len(), 60);
-        // The gateway-only row cannot build (no template, no specs).
-        assert!(!built.iter().any(|m| m.id == "gateway/null-specs-only"));
+        assert_eq!(built.len(), 61);
+        // The gateway-only row builds with conservative defaults now —
+        // a served model is never dropped for missing metadata.
+        let gateway = built
+            .iter()
+            .find(|m| m.id == "gateway/null-specs-only")
+            .expect("the gateway row builds with conservative defaults");
+        assert_eq!(gateway.context_window, FALLBACK_CONTEXT_WINDOW);
+        assert!(!gateway.input.contains(&ModelInput::Image));
         // A null-specs hosted row builds from its compiled template's shape.
         let fallback = built
             .iter()
