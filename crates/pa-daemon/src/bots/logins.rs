@@ -469,6 +469,9 @@ struct LoginState {
     seen: HashMap<String, (String, i64)>,
     /// Secret name -> fingerprint of the value the platform holds.
     pushed: HashMap<String, String>,
+    /// Provider -> every secret name its injections put on the platform,
+    /// so a logout can delete them.
+    written: HashMap<String, BTreeSet<String>>,
     stale: BTreeSet<String>,
     expired: BTreeSet<String>,
     warned: BTreeSet<String>,
@@ -914,11 +917,28 @@ impl Logins {
                 credential
             }
             Login::Expired => {
-                let mut state = lock(&self.state);
-                state.stale.insert(provider.to_string());
-                state.expired.insert(provider.to_string());
-                drop(state);
+                {
+                    let mut state = lock(&self.state);
+                    state.stale.insert(provider.to_string());
+                    state.expired.insert(provider.to_string());
+                }
                 self.warn_once(provider, "it expired; log in again on the Mac");
+                // A logged-out login (an MCP static token never expires)
+                // must not stay on the platform for the rules naming it.
+                let names = lock(&self.state).written.remove(provider);
+                for name in names.iter().flatten() {
+                    if let Err(error) =
+                        super::manager::retry(|| self.platform.delete_secret(name)).await
+                    {
+                        // Deleting a missing secret succeeds: the next tick
+                        // retries every name.
+                        lock(&self.state)
+                            .written
+                            .insert(provider.to_string(), names.clone().unwrap_or_default());
+                        return Err(error.into());
+                    }
+                    lock(&self.state).pushed.remove(name);
+                }
                 return Ok(None);
             }
         };
@@ -954,7 +974,13 @@ impl Logins {
                     .put_secret(name, value, "Prime Agent bot login")
             })
             .await?;
-            lock(&self.state).pushed.insert(name.clone(), fingerprint);
+            let mut state = lock(&self.state);
+            state.pushed.insert(name.clone(), fingerprint);
+            state
+                .written
+                .entry(provider.to_string())
+                .or_default()
+                .insert(name.clone());
         }
         // Warn again only after a full recovery: a fresh login whose upload
         // keeps failing warns once.
@@ -1066,6 +1092,43 @@ mod tests {
     }
 
     const MINUTE: i64 = 60_000;
+
+    /// A logout deletes every secret the login put on the platform (an MCP
+    /// static token never expires, so nothing else would end it), and a new
+    /// login puts them back.
+    #[tokio::test]
+    async fn a_logout_deletes_the_login_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let platform = Arc::new(FakePlatform::default());
+        let refresh = Arc::new(ScriptedRefresh::default());
+        let auth = json!({
+            "anthropic": login("a-1", "r-1", now_ms() + 480 * MINUTE),
+            "mcp:alpha": AuthCredential::McpStaticToken {
+                bearer: "alpha-token".into(),
+                endpoint: Some("https://alpha.example.org/mcp".into()),
+            },
+        });
+        std::fs::write(dir.path().join("auth.json"), auth.to_string()).unwrap();
+        let logins = logins(dir.path(), &platform, &refresh);
+        let providers = BTreeSet::from(["anthropic".to_string(), "mcp:alpha".to_string()]);
+        logins.tick(&providers).await;
+        assert!(platform.state().secrets.len() >= 2);
+
+        std::fs::write(dir.path().join("auth.json"), "{}").unwrap();
+        logins.tick(&providers).await;
+        assert!(platform.state().secrets.is_empty());
+
+        write_auth(
+            dir.path(),
+            "anthropic",
+            &login("a-1", "r-1", now_ms() + 480 * MINUTE),
+        );
+        logins.tick(&providers).await;
+        assert_eq!(
+            platform.state().secrets[&secret_name("anthropic", "OWNER")],
+            "a-1"
+        );
+    }
 
     #[tokio::test]
     async fn a_due_login_refreshes_on_the_mac_and_updates_the_same_secret() {
