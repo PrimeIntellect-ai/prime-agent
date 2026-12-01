@@ -516,16 +516,24 @@ pub fn find_initial_model(options: &InitialModelOptions<'_>) -> Option<Model> {
         // a request that will 404. A configured twin (endpoint and compat
         // overrides from the catalog) is preferred over the raw live entry,
         // which carries only the endpoint's own view of the model.
-        if let Some(live) = options
-            .live_models
-            .iter()
-            .find(|model| model.provider == provider)
-        {
-            let configured = options
-                .available_models
+        // A private Prime Inference default that lost its entitlement is a
+        // different failure: the team lost the route, not the endpoint the
+        // model. It falls through to the normal chain (preferred default,
+        // then first available) exactly like the template-rebuild skip
+        // below, so the user lands on a model they configured rather than
+        // an arbitrary live entry.
+        if !is_private_prime_inference_reference(provider, id) {
+            if let Some(live) = options
+                .live_models
                 .iter()
-                .find(|model| model.provider == live.provider && model.id == live.id);
-            return Some(configured.unwrap_or(live).clone());
+                .find(|model| model.provider == provider)
+            {
+                let configured = options
+                    .available_models
+                    .iter()
+                    .find(|model| model.provider == live.provider && model.id == live.id);
+                return Some(configured.unwrap_or(live).clone());
+            }
         }
         // A saved id missing from this build's snapshot survives on the
         // provider template — except private Prime Inference ids, whose
