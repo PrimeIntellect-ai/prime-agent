@@ -445,9 +445,7 @@ pub fn build_prime_inference_models(
         // endpoint ships a gateway row with null specs and no compiled
         // template exists yet (a model newer than this build), the row
         // builds with conservative defaults: a 128K window keeps the
-        // route usable without risking oversized requests. The old
-        // behavior — dropping the row — is what made newly served models
-        // invisible until a client update landed.
+        // route usable without risking oversized requests.
         let context_window = entry
             .context_window
             .or_else(|| template.map(|t| t.context_window))
@@ -917,8 +915,7 @@ mod tests {
         let built = build_prime_inference_models(&compiled, &entries, false, None)
             .expect("the gate passes (60 covered of 60 comparable)");
         assert_eq!(built.len(), 61);
-        // The gateway-only row builds with conservative defaults now —
-        // a served model is never dropped for missing metadata.
+        // The gateway-only row builds with conservative defaults.
         let gateway = built
             .iter()
             .find(|m| m.id == "gateway/null-specs-only")
