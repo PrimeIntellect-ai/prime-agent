@@ -3,8 +3,10 @@
 //! `X-Prime-Team-ID` (when a team is configured) is what makes
 //! private/internal models appear for entitled users.
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use hmac::{Hmac, KeyInit, Mac};
 use pa_types::ai::{
@@ -16,7 +18,9 @@ use serde::Deserialize;
 use sha2::Sha256;
 
 use crate::cache::{CatalogCache, RefreshOptions};
+use crate::chain::PROVIDER_CATALOG_CACHE_FILE;
 use crate::fetch::CatalogFetcher;
+use crate::schema::{parse_model_catalog, InvalidEntries};
 use crate::transports;
 
 pub const PRIME_INFERENCE_BASE_URL: &str = "https://api.pinference.ai/api/v1";
@@ -400,6 +404,155 @@ pub fn parse_prime_inference_model_catalog(
     Ok(entries)
 }
 
+/// The specs a live row can adopt from the provider catalog: the shape of
+/// one non-prime-inference model in the chain's provider catalog cache.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CrossSpecs {
+    context_window: u64,
+    max_tokens: u64,
+    input: Vec<ModelInput>,
+    reasoning: bool,
+    thinking_level_map: Option<ThinkingLevelMap>,
+}
+
+/// The provider-catalog cross index: a live row the endpoint ships with
+/// null specs and no compiled template adopts the real specs of the
+/// provider catalog's model for the same id, instead of the conservative
+/// defaults. Every non-prime-inference model is indexed under two
+/// lowercase keys: `provider/id` (a Prime Inference row id is
+/// `provider/model`) and its full id.
+#[derive(Debug, Default)]
+pub struct CrossSpecIndex {
+    by_provider_id: HashMap<String, CrossSpecs>,
+    by_id: HashMap<String, CrossSpecs>,
+}
+
+impl CrossSpecIndex {
+    /// Index every non-prime-inference model (Prime Inference itself is
+    /// fetched live with credentials). The first entry wins a shared key:
+    /// the schema rejects duplicate `(provider, id)` pairs, but different
+    /// providers can list the same id.
+    #[must_use]
+    pub fn from_provider_models(models: impl IntoIterator<Item = Model>) -> Self {
+        let mut index = CrossSpecIndex::default();
+        for model in models {
+            if model.provider == "prime-inference" {
+                continue;
+            }
+            let specs = CrossSpecs {
+                context_window: model.context_window,
+                max_tokens: model.max_tokens,
+                input: model.input,
+                reasoning: model.reasoning,
+                thinking_level_map: model.thinking_level_map,
+            };
+            index
+                .by_provider_id
+                .entry(format!("{}/{}", model.provider, model.id).to_ascii_lowercase())
+                .or_insert_with(|| specs.clone());
+            index
+                .by_id
+                .entry(model.id.to_ascii_lowercase())
+                .or_insert(specs);
+        }
+        index
+    }
+
+    /// Resolve a live row id, in order: a catalog model matching
+    /// `(provider, id)` as `provider/id`, then a catalog model whose full
+    /// id matches.
+    fn resolve(&self, id: &str) -> Option<&CrossSpecs> {
+        let id = id.to_ascii_lowercase();
+        self.by_provider_id.get(&id).or_else(|| self.by_id.get(&id))
+    }
+}
+
+/// The disk form of the provider catalog cache: `{url, scope, fetchedAt,
+/// etag?, payload}`, where the payload is the provider catalog response
+/// the chain validated when it stored the snapshot.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProviderSnapshotFile {
+    payload: serde_json::Value,
+}
+
+/// Load the cross index from the chain's provider catalog cache file. A
+/// missing file, an unreadable snapshot, or a payload this build cannot
+/// parse means an empty index: live rows then keep the conservative
+/// defaults.
+fn load_cross_spec_index(path: Option<&Path>) -> CrossSpecIndex {
+    let models = path
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice::<ProviderSnapshotFile>(&bytes).ok())
+        .and_then(|snapshot| {
+            parse_model_catalog(&snapshot.payload, InvalidEntries::SkipInvalid).ok()
+        })
+        .map(|catalog| catalog.models);
+    models.map_or_else(
+        CrossSpecIndex::default,
+        CrossSpecIndex::from_provider_models,
+    )
+}
+
+#[derive(Debug, Default)]
+struct CrossSpecCache {
+    stamp: Option<(SystemTime, u64)>,
+    generation: u64,
+    index: Arc<CrossSpecIndex>,
+}
+
+/// The cross index for one catalog instance, loaded from the provider
+/// cache file and reloaded when that snapshot appears, changes, or is
+/// removed (keyed by mtime and byte length). Unchanged snapshots keep
+/// the cached parse; every reload increments `generation` so cached
+/// Prime Inference snapshots reparse against the updated catalog.
+#[derive(Debug, Default)]
+struct LazyCrossSpecIndex {
+    path: Option<PathBuf>,
+    cache: std::sync::Mutex<CrossSpecCache>,
+}
+
+impl LazyCrossSpecIndex {
+    fn new(provider_catalog_path: Option<PathBuf>) -> Self {
+        Self {
+            path: provider_catalog_path,
+            cache: std::sync::Mutex::new(CrossSpecCache::default()),
+        }
+    }
+
+    fn current(&self) -> (u64, Arc<CrossSpecIndex>) {
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stamp = self.path.as_deref().and_then(|path| {
+            let metadata = std::fs::metadata(path).ok()?;
+            let modified = metadata.modified().ok()?;
+            Some((modified, metadata.len()))
+        });
+        if cache.stamp == stamp {
+            return (cache.generation, Arc::clone(&cache.index));
+        }
+        let index = match stamp {
+            Some(_) => Arc::new(load_cross_spec_index(self.path.as_deref())),
+            None => Arc::new(CrossSpecIndex::default()),
+        };
+        cache.stamp = stamp;
+        cache.generation += 1;
+        cache.index = Arc::clone(&index);
+        (cache.generation, index)
+    }
+
+    fn current_generation(&self) -> u64 {
+        self.current().0
+    }
+
+    #[cfg(test)]
+    fn get(&self) -> Arc<CrossSpecIndex> {
+        self.current().1
+    }
+}
+
 /// The compiled-template default compat for live entries: routes that do
 /// not describe their reasoning controls get no unconfirmed
 /// `reasoning_effort` parameter (live `supported_parameters` drive the
@@ -418,7 +571,9 @@ fn default_compat() -> ModelCompat {
 }
 
 /// Build the live model list from fetched entries against the compiled
-/// templates. `None` means the coverage gate rejected the result.
+/// templates. `None` means the coverage gate rejected the result. Rows
+/// with null specs and no compiled template adopt the provider catalog's
+/// specs from `cross_specs` before the conservative defaults.
 ///
 /// # Panics
 ///
@@ -430,6 +585,7 @@ pub fn build_prime_inference_models(
     entries: &[PrimeInferenceEntry],
     include_private: bool,
     minimum_models: Option<usize>,
+    cross_specs: &CrossSpecIndex,
 ) -> Option<Vec<Model>> {
     let templates: std::collections::HashMap<String, &Model> = bundled
         .iter()
@@ -444,15 +600,24 @@ pub fn build_prime_inference_models(
         // A served row is never dropped for missing metadata. When the
         // endpoint ships a gateway row with null specs and no compiled
         // template exists yet (a model newer than this build), the row
-        // builds with conservative defaults: a 128K window keeps the
-        // route usable without risking oversized requests.
+        // first adopts the provider catalog's specs for the same model
+        // id; a row with no match anywhere builds with conservative
+        // defaults: a 128K window keeps the route usable without risking
+        // oversized requests.
+        let cross = if template.is_none() && entry.context_window.is_none() {
+            cross_specs.resolve(&entry.id)
+        } else {
+            None
+        };
         let context_window = entry
             .context_window
             .or_else(|| template.map(|t| t.context_window))
+            .or_else(|| cross.map(|specs| specs.context_window))
             .unwrap_or(FALLBACK_CONTEXT_WINDOW);
         let max_tokens = entry
             .max_tokens
             .or_else(|| template.map(|t| t.max_tokens))
+            .or_else(|| cross.map(|specs| specs.max_tokens))
             .unwrap_or(FALLBACK_MAX_TOKENS)
             .min(context_window);
         let anthropic = entry.id.to_ascii_lowercase().starts_with("anthropic/");
@@ -486,10 +651,13 @@ pub fn build_prime_inference_models(
             }
         }
         // Live declarations rebuild the thinking levels; routes without
-        // declarations keep the stale template map.
+        // declarations keep the stale template map, then the provider
+        // catalog's map.
         let thinking_level_map = match &controls {
             Some(controls) => controls.thinking_level_map.clone(),
-            None => template.and_then(|t| t.thinking_level_map.clone()),
+            None => template
+                .and_then(|t| t.thinking_level_map.clone())
+                .or_else(|| cross.and_then(|specs| specs.thinking_level_map.clone())),
         };
         let cache_read = entry.cache_read.or_else(|| {
             template.map(|t| t.cost.cache_read.as_f64()).or({
@@ -514,6 +682,14 @@ pub fn build_prime_inference_models(
             .or_else(|| {
                 template.map(|t| t.input.iter().any(|mode| matches!(mode, ModelInput::Image)))
             })
+            .or_else(|| {
+                cross.map(|specs| {
+                    specs
+                        .input
+                        .iter()
+                        .any(|mode| matches!(mode, ModelInput::Image))
+                })
+            })
             .unwrap_or(false);
         models.push(Model {
             id: entry.id.clone(),
@@ -528,6 +704,7 @@ pub fn build_prime_inference_models(
             reasoning: entry
                 .reasoning
                 .or_else(|| template.map(|t| t.reasoning))
+                .or_else(|| cross.map(|specs| specs.reasoning))
                 .unwrap_or_default(),
             thinking_level_map,
             input: if vision {
@@ -600,13 +777,21 @@ pub fn merge_prime_inference_models(bundled: &[Model], live: Option<&[Model]>) -
     }
 }
 
+#[derive(Clone)]
+struct ParsedSnapshot {
+    cross_spec_generation: u64,
+    models: Arc<Vec<Model>>,
+}
+
 /// The scope-keyed Prime Inference catalog: one last-good snapshot per
 /// credential+team scope, fetched live with credentials. The snapshot keeps
 /// the scope's private routes, so it is the private-model authorization. The
 /// coverage gate counts only public templates: an empty or thin response
 /// keeps the last-good snapshot instead of wiping the public routes.
 pub struct PrimeInferenceCatalog {
-    cache: CatalogCache<Vec<Model>>,
+    cache: CatalogCache<ParsedSnapshot>,
+    cross_specs: Arc<LazyCrossSpecIndex>,
+    reparse_lock: std::sync::Mutex<()>,
 }
 
 impl PrimeInferenceCatalog {
@@ -614,25 +799,7 @@ impl PrimeInferenceCatalog {
     /// as templates.
     #[must_use]
     pub fn new(models_dir: Option<PathBuf>) -> Self {
-        let templates = Arc::new(transports::prime_inference_offline_entries());
-        let cache_path = models_dir.map(|dir| dir.join(CACHE_FILE));
-        let parse_templates = Arc::clone(&templates);
-        let parse: crate::cache::CatalogParse<Vec<Model>> = Arc::new(move |payload, _scope| {
-            let entries = parse_prime_inference_model_catalog(payload, false)?;
-            build_prime_inference_models(&parse_templates, &entries, true, None)
-                .ok_or_else(|| "Prime Inference catalog coverage gate failed".to_string())
-        });
-        Self {
-            cache: CatalogCache::new(
-                &format!("{PRIME_INFERENCE_BASE_URL}/models"),
-                cache_path,
-                Arc::new(CatalogFetcher::with_limits(
-                    crate::fetch::FETCH_TIMEOUT,
-                    MAX_RESPONSE_BYTES,
-                )),
-                parse,
-            ),
-        }
+        Self::with_base_url(models_dir, PRIME_INFERENCE_BASE_URL)
     }
 
     /// [`PrimeInferenceCatalog::new`] with an explicit API base URL (test
@@ -640,12 +807,22 @@ impl PrimeInferenceCatalog {
     #[must_use]
     pub fn with_base_url(models_dir: Option<PathBuf>, base_url: &str) -> Self {
         let templates = Arc::new(transports::prime_inference_offline_entries());
-        let cache_path = models_dir.map(|dir| dir.join(CACHE_FILE));
+        let cache_path = models_dir.as_ref().map(|dir| dir.join(CACHE_FILE));
+        let cross_specs = Arc::new(LazyCrossSpecIndex::new(
+            models_dir.map(|dir| dir.join(PROVIDER_CATALOG_CACHE_FILE)),
+        ));
         let parse_templates = Arc::clone(&templates);
-        let parse: crate::cache::CatalogParse<Vec<Model>> = Arc::new(move |payload, _scope| {
+        let parse_cross_specs = Arc::clone(&cross_specs);
+        let parse: crate::cache::CatalogParse<ParsedSnapshot> = Arc::new(move |payload, _scope| {
             let entries = parse_prime_inference_model_catalog(payload, false)?;
-            build_prime_inference_models(&parse_templates, &entries, true, None)
-                .ok_or_else(|| "Prime Inference catalog coverage gate failed".to_string())
+            let (cross_spec_generation, cross) = parse_cross_specs.current();
+            let models =
+                build_prime_inference_models(&parse_templates, &entries, true, None, &cross)
+                    .ok_or_else(|| "Prime Inference catalog coverage gate failed".to_string())?;
+            Ok(ParsedSnapshot {
+                cross_spec_generation,
+                models: Arc::new(models),
+            })
         });
         Self {
             cache: CatalogCache::new(
@@ -657,6 +834,8 @@ impl PrimeInferenceCatalog {
                 )),
                 parse,
             ),
+            cross_specs,
+            reparse_lock: std::sync::Mutex::new(()),
         }
     }
 
@@ -674,10 +853,37 @@ impl PrimeInferenceCatalog {
         self.cache.stored_scope()
     }
 
+    /// Reparse the cached snapshot when the provider-catalog cross index has
+    /// advanced past the generation that built `snapshot`.
+    fn ensure_current_cross_specs(
+        &self,
+        scope: &str,
+        snapshot: &ParsedSnapshot,
+    ) -> Option<Vec<Model>> {
+        if snapshot.cross_spec_generation == self.cross_specs.current_generation() {
+            return Some(snapshot.models.as_ref().clone());
+        }
+        let _guard = self
+            .reparse_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let generation = self.cross_specs.current_generation();
+        let current = self.cache.get(scope)?;
+        if current.cross_spec_generation == generation {
+            return Some(current.models.as_ref().clone());
+        }
+        self.cache.reparse();
+        self.cache
+            .get(scope)
+            .map(|updated| updated.models.as_ref().clone())
+    }
+
     /// The last-good snapshot for a scope, or None (callers fall back to the
     /// compiled offline entries).
     pub fn get(&self, credentials: &PrimeInferenceCredentials) -> Option<Vec<Model>> {
-        self.cache.get(&self.scope_for(credentials))
+        let scope = self.scope_for(credentials);
+        let snapshot = self.cache.get(&scope)?;
+        self.ensure_current_cross_specs(&scope, &snapshot)
     }
 
     /// Clear one scope's cache (revocation, logout).
@@ -699,16 +905,19 @@ impl PrimeInferenceCatalog {
         if let Some(team_id) = &credentials.team_id {
             headers.push(("X-Prime-Team-ID".to_string(), team_id.clone()));
         }
-        self.cache
+        let scope = self.scope_for(credentials);
+        let snapshot = self
+            .cache
             .refresh(
-                &self.scope_for(credentials),
+                &scope,
                 RefreshOptions {
                     force,
                     headers,
                     is_current: None,
                 },
             )
-            .await
+            .await?;
+        self.ensure_current_cross_specs(&scope, &snapshot)
     }
 }
 
@@ -812,7 +1021,9 @@ mod tests {
         let unlabeled = wire_entry("openai/gpt-5.6", 1.0, 2.0);
         let value = json!({"data": [hosted, gateway, unknown, unlabeled]});
         let entries = parse_prime_inference_model_catalog(&value, false).expect("entries");
-        let built = build_prime_inference_models(&[], &entries, false, Some(0)).expect("built");
+        let built =
+            build_prime_inference_models(&[], &entries, false, Some(0), &CrossSpecIndex::default())
+                .expect("built");
         let serving: Vec<Option<ModelServing>> = built.iter().map(|model| model.serving).collect();
         assert_eq!(
             serving,
@@ -830,8 +1041,14 @@ mod tests {
         let compiled = transports::prime_inference_offline_entries();
         let ids: Vec<&str> = compiled.iter().map(|m| m.id.as_str()).take(60).collect();
         let entries = parse_prime_inference_model_catalog(&payload(&ids), false).expect("entries");
-        let built = build_prime_inference_models(&compiled, &entries, false, None)
-            .expect("coverage met (60 >= 55)");
+        let built = build_prime_inference_models(
+            &compiled,
+            &entries,
+            false,
+            None,
+            &CrossSpecIndex::default(),
+        )
+        .expect("coverage met (60 >= 55)");
         assert_eq!(built.len(), 60);
         assert!(built.iter().all(|m| m.provider == "prime-inference"));
 
@@ -843,11 +1060,25 @@ mod tests {
         let thin: Vec<&str> = compiled.iter().map(|m| m.id.as_str()).take(5).collect();
         let entries = parse_prime_inference_model_catalog(&payload(&thin), false).expect("entries");
         assert!(
-            build_prime_inference_models(&compiled, &entries, false, None).is_none(),
+            build_prime_inference_models(
+                &compiled,
+                &entries,
+                false,
+                None,
+                &CrossSpecIndex::default()
+            )
+            .is_none(),
             "a thin catalog without an explicit minimum is rejected"
         );
         assert!(
-            build_prime_inference_models(&compiled, &entries, false, Some(5)).is_some(),
+            build_prime_inference_models(
+                &compiled,
+                &entries,
+                false,
+                Some(5),
+                &CrossSpecIndex::default()
+            )
+            .is_some(),
             "a thin catalog with an explicit minimum builds"
         );
 
@@ -859,7 +1090,14 @@ mod tests {
         }]});
         let entries = parse_prime_inference_model_catalog(&unknown, false).expect("entries");
         assert!(
-            build_prime_inference_models(&compiled, &entries, false, None).is_none(),
+            build_prime_inference_models(
+                &compiled,
+                &entries,
+                false,
+                None,
+                &CrossSpecIndex::default()
+            )
+            .is_none(),
             "coverage gate rejects a fetch with no comparable models"
         );
 
@@ -868,8 +1106,14 @@ mod tests {
             "pricing": {"input_usd_per_mtok": 1.0, "output_usd_per_mtok": 1.0},
         }]});
         let entries = parse_prime_inference_model_catalog(&unknown, false).expect("entries");
-        let built =
-            build_prime_inference_models(&compiled, &entries, false, Some(0)).expect("built");
+        let built = build_prime_inference_models(
+            &compiled,
+            &entries,
+            false,
+            Some(0),
+            &CrossSpecIndex::default(),
+        )
+        .expect("built");
         assert_eq!(
             built.len(),
             1,
@@ -912,8 +1156,14 @@ mod tests {
         // The null-specs rows parse (the old parser dropped them wholesale,
         // which starved the coverage gate and rejected the whole catalog).
         assert_eq!(entries.len(), 61);
-        let built = build_prime_inference_models(&compiled, &entries, false, None)
-            .expect("the gate passes (60 covered of 60 comparable)");
+        let built = build_prime_inference_models(
+            &compiled,
+            &entries,
+            false,
+            None,
+            &CrossSpecIndex::default(),
+        )
+        .expect("the gate passes (60 covered of 60 comparable)");
         assert_eq!(built.len(), 61);
         // The gateway-only row builds with conservative defaults.
         let gateway = built
@@ -936,6 +1186,212 @@ mod tests {
     }
 
     #[test]
+    fn null_specs_rows_without_a_template_adopt_provider_catalog_specs() {
+        // A gateway row with null specs, no compiled template, and a
+        // provider catalog entry for the same model id adopts the
+        // provider's real specs, not the conservative defaults.
+        let value = json!({"data": [
+            {"id": "openai/test-cross-model", "display_name": "Test Cross Model",
+             "pricing": {"input_usd_per_mtok": 1.0, "output_usd_per_mtok": 2.0}, "specs": null},
+            {"id": "openrouter/full-id-model", "display_name": "Full Id Model",
+             "pricing": {"input_usd_per_mtok": 1.0, "output_usd_per_mtok": 2.0}, "specs": null},
+            {"id": "vendor/no-match-anywhere", "display_name": "No Match Anywhere",
+             "pricing": {"input_usd_per_mtok": 1.0, "output_usd_per_mtok": 2.0}, "specs": null},
+        ]});
+        let entries = parse_prime_inference_model_catalog(&value, false).expect("entries");
+        // The provider catalog models the rows resolve against: one under
+        // (provider, id) split matching, one whose own id already carries
+        // the provider prefix (full-id matching).
+        let mut split_match = template_model("test-cross-model");
+        split_match.provider = "openai".into();
+        split_match.context_window = 500_000;
+        split_match.max_tokens = 64_000;
+        let mut full_id_match = template_model("openrouter/full-id-model");
+        full_id_match.provider = "openrouter".into();
+        full_id_match.context_window = 400_000;
+        full_id_match.max_tokens = 50_000;
+        let cross = CrossSpecIndex::from_provider_models(vec![split_match, full_id_match]);
+        let built =
+            build_prime_inference_models(&[], &entries, false, Some(0), &cross).expect("built");
+
+        let split = built
+            .iter()
+            .find(|m| m.id == "openai/test-cross-model")
+            .expect("the split-matched row builds");
+        assert_eq!(split.context_window, 500_000);
+        assert_eq!(split.max_tokens, 64_000);
+        assert!(split.reasoning, "the provider's reasoning flag is adopted");
+        assert_eq!(
+            split.thinking_level_map,
+            template_model("test-cross-model").thinking_level_map,
+            "the provider's thinking level map is adopted"
+        );
+        // The PI row keeps its own provider, api, base URL, and pricing.
+        assert_eq!(split.provider, "prime-inference");
+        assert_eq!(split.api, "openai-completions");
+        assert_eq!(split.base_url, PRIME_INFERENCE_BASE_URL);
+        assert!((split.cost.input.as_f64() - 1.0).abs() < 1e-9);
+
+        let full_id = built
+            .iter()
+            .find(|m| m.id == "openrouter/full-id-model")
+            .expect("the full-id-matched row builds");
+        assert_eq!(full_id.context_window, 400_000);
+        assert_eq!(full_id.max_tokens, 50_000);
+
+        // A row with no match anywhere still gets the conservative
+        // defaults.
+        let unmatched = built
+            .iter()
+            .find(|m| m.id == "vendor/no-match-anywhere")
+            .expect("the unmatched row still builds");
+        assert_eq!(unmatched.context_window, FALLBACK_CONTEXT_WINDOW);
+        assert_eq!(unmatched.max_tokens, FALLBACK_MAX_TOKENS);
+        assert!(!unmatched.reasoning);
+        assert_eq!(unmatched.thinking_level_map, None);
+    }
+
+    #[test]
+    fn cross_index_prefers_native_provider_id_over_aggregator_full_id() {
+        let mut aggregator = template_model("openai/gpt-6.2-astra");
+        aggregator.provider = "openrouter".into();
+        aggregator.context_window = 128_000;
+        aggregator.max_tokens = 16_384;
+        aggregator.reasoning = false;
+
+        let mut native = template_model("gpt-6.2-astra");
+        native.provider = "openai".into();
+        native.context_window = 1_050_000;
+        native.max_tokens = 128_000;
+
+        let mut full_id_only = template_model("vendor/only-full-id");
+        full_id_only.provider = "openrouter".into();
+        full_id_only.context_window = 256_000;
+        full_id_only.max_tokens = 32_768;
+
+        let expected_native = CrossSpecs {
+            context_window: native.context_window,
+            max_tokens: native.max_tokens,
+            input: native.input.clone(),
+            reasoning: native.reasoning,
+            thinking_level_map: native.thinking_level_map.clone(),
+        };
+        let expected_full_id = CrossSpecs {
+            context_window: full_id_only.context_window,
+            max_tokens: full_id_only.max_tokens,
+            input: full_id_only.input.clone(),
+            reasoning: full_id_only.reasoning,
+            thinking_level_map: full_id_only.thinking_level_map.clone(),
+        };
+
+        // Add the aggregator before the native entry so iteration order alone
+        // cannot pick the native specs.
+        let index = CrossSpecIndex::from_provider_models(vec![aggregator, native, full_id_only]);
+
+        assert_eq!(
+            index.resolve("openai/gpt-6.2-astra"),
+            Some(&expected_native)
+        );
+        assert_eq!(
+            index.resolve("vendor/only-full-id"),
+            Some(&expected_full_id)
+        );
+    }
+
+    #[test]
+    fn the_cross_index_reloads_when_the_provider_cache_file_changes() {
+        // Pin that a replaced provider-cache snapshot is visible to the
+        // next `get()` call so later Prime Inference parses see refreshed
+        // catalog entries.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PROVIDER_CATALOG_CACHE_FILE);
+        let snapshot = |id: &str| {
+            json!({
+                "url": "https://example.com/catalog",
+                "scope": "public",
+                "fetchedAt": 1,
+                "payload": {"schemaVersion": 1, "models": [{
+                    "id": id, "name": id, "api": "openai-completions",
+                    "provider": "openai", "baseUrl": "https://api.openai.com/v1",
+                    "reasoning": true, "input": ["text"],
+                    "cost": {"input": 1, "output": 2, "cacheRead": 0, "cacheWrite": 0},
+                    "contextWindow": 400_000, "maxTokens": 50_000,
+                }]}
+            })
+        };
+        std::fs::write(&path, snapshot("first-model").to_string()).unwrap();
+        let lazy = LazyCrossSpecIndex::new(Some(path.clone()));
+        let first = lazy.get();
+        assert!(
+            first.resolve("openai/first-model").is_some(),
+            "the first snapshot is indexed"
+        );
+        assert!(
+            first.resolve("openai/second-model").is_none(),
+            "the second model is not in the first snapshot"
+        );
+        // The provider refresh replaces the file (a different mtime, or
+        // the same mtime with a different length on coarse-mtime
+        // filesystems).
+        std::fs::write(
+            &path,
+            snapshot("first-model-second-model-longer").to_string(),
+        )
+        .unwrap();
+        let second = lazy.get();
+        assert!(
+            second
+                .resolve("openai/first-model-second-model-longer")
+                .is_some(),
+            "the replaced snapshot is indexed"
+        );
+    }
+
+    #[test]
+    fn the_cross_index_loads_from_the_provider_cache_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // The snapshot the chain's provider cache writes beside
+        // models.json: url, scope, fetchedAt, and the validated payload.
+        std::fs::write(
+            dir.path().join(PROVIDER_CATALOG_CACHE_FILE),
+            json!({
+                "url": "https://example.com/catalog",
+                "scope": "public",
+                "fetchedAt": 1,
+                "payload": {"schemaVersion": 1, "models": [{
+                    "id": "test-file-model", "name": "Test File Model",
+                    "api": "openai-completions", "provider": "openai",
+                    "baseUrl": "https://api.openai.com/v1",
+                    "reasoning": true,
+                    "input": ["text", "image"],
+                    "cost": {"input": 1, "output": 2, "cacheRead": 0, "cacheWrite": 0},
+                    "contextWindow": 300_000, "maxTokens": 40_000,
+                }]}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let lazy = LazyCrossSpecIndex::new(Some(dir.path().join(PROVIDER_CATALOG_CACHE_FILE)));
+        let index = lazy.get();
+        let specs = index
+            .resolve("openai/test-file-model")
+            .expect("the snapshot payload indexes by provider/id");
+        assert_eq!(specs.context_window, 300_000);
+        assert_eq!(specs.max_tokens, 40_000);
+        assert!(specs.input.contains(&ModelInput::Image));
+        // The load happens once: a second read sees the same index.
+        assert!(std::ptr::eq(
+            specs,
+            lazy.get()
+                .resolve("OPENAI/Test-File-Model")
+                .expect("same index")
+        ));
+        // A missing file means an empty index.
+        let empty = LazyCrossSpecIndex::new(Some(dir.path().join("nowhere")));
+        assert!(empty.get().resolve("openai/test-file-model").is_none());
+    }
+
+    #[test]
     fn anthropic_entries_get_cache_economics() {
         let compiled = transports::prime_inference_offline_entries();
         let mut value = payload(
@@ -954,7 +1410,14 @@ mod tests {
             .unwrap()
             .push(wire_entry("anthropic/live-only-model", 2.0, 4.0));
         let entries = parse_prime_inference_model_catalog(&value, false).expect("entries");
-        let built = build_prime_inference_models(&compiled, &entries, false, None).expect("built");
+        let built = build_prime_inference_models(
+            &compiled,
+            &entries,
+            false,
+            None,
+            &CrossSpecIndex::default(),
+        )
+        .expect("built");
         let anthropic = built
             .iter()
             .find(|m| m.id == "anthropic/live-only-model")
@@ -1218,6 +1681,7 @@ mod tests {
             &[effort_entry("z-ai/glm-5.3")],
             false,
             Some(0),
+            &CrossSpecIndex::default(),
         )
         .expect("built");
         let live = &built[0];
@@ -1241,6 +1705,7 @@ mod tests {
             &[toggle_entry("z-ai/glm-4.7")],
             false,
             Some(0),
+            &CrossSpecIndex::default(),
         )
         .expect("built");
         let live = &built[0];
@@ -1266,6 +1731,7 @@ mod tests {
             &[route_entry("z-ai/glm-5.3")],
             false,
             Some(0),
+            &CrossSpecIndex::default(),
         )
         .expect("built");
         let live = &built[0];
@@ -1286,6 +1752,7 @@ mod tests {
             &[reasoning_free],
             false,
             Some(0),
+            &CrossSpecIndex::default(),
         )
         .expect("built");
         let live = &built[0];
@@ -1300,6 +1767,7 @@ mod tests {
             &[effort_entry("vendor/new"), route_entry("vendor/plain")],
             false,
             Some(0),
+            &CrossSpecIndex::default(),
         )
         .expect("built");
         let declared: Vec<Option<bool>> = built
