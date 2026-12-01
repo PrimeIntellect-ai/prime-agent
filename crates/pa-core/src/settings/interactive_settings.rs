@@ -154,13 +154,14 @@ impl SettingsManager {
         self.save_global_scope(&["images.autoResize"])
     }
 
+    /// `images.blockImages` (default off): on in the global OR the project scope. A project can
+    /// turn the privacy block on but never off, so a checked-out repo's settings file cannot
+    /// unblock images the machine owner blocked.
     #[must_use]
     pub fn get_block_images(&self) -> bool {
-        self.settings()
-            .images
-            .as_ref()
-            .and_then(|images| images.block_images)
-            .unwrap_or(false)
+        [self.global_settings(), self.project_settings()]
+            .into_iter()
+            .any(|scope| scope.images.as_ref().and_then(|images| images.block_images) == Some(true))
     }
 
     /// # Errors
@@ -453,6 +454,30 @@ impl SettingsManager {
             .unwrap_or(crate::settings::types::DEFAULT_BOTS_MAX_BOTS as u64)
     }
 
+    /// `bots.maxCpu` (default 16): the largest vCPU count a bot sandbox
+    /// may request. Unset, malformed, and non-positive values read as
+    /// the default.
+    #[must_use]
+    pub fn get_bots_max_cpu(&self) -> u32 {
+        self.global_raw()
+            .and_then(|document| document.get("bots")?.get("maxCpu")?.as_u64())
+            .and_then(|max| u32::try_from(max).ok())
+            .filter(|max| *max >= 1)
+            .unwrap_or(crate::settings::types::DEFAULT_BOTS_MAX_CPU)
+    }
+
+    /// `bots.maxMemoryGb` (default 32): the largest memory in GB a bot
+    /// sandbox may request. Unset, malformed, and non-positive values
+    /// read as the default.
+    #[must_use]
+    pub fn get_bots_max_memory_gb(&self) -> u32 {
+        self.global_raw()
+            .and_then(|document| document.get("bots")?.get("maxMemoryGb")?.as_u64())
+            .and_then(|max| u32::try_from(max).ok())
+            .filter(|max| *max >= 1)
+            .unwrap_or(crate::settings::types::DEFAULT_BOTS_MAX_MEMORY_GB)
+    }
+
     /// `bots.gitIdentity`: the git author the bots commit as, when the
     /// global settings name both a name and an email.
     #[must_use]
@@ -559,8 +584,11 @@ impl SettingsManager {
 
     /// `bots.relay.url`: the always-on relay that pauses a bot's sandbox
     /// on the guest's request; unset turns the guest-side self-pause off.
-    /// The value is trimmed, and only `http(s)://` origins with a host
-    /// are accepted.
+    /// The value is trimmed. `https` is required — the owner's daemon sends
+    /// its relay token and every bot's pause token to this URL, so a plain
+    /// `http` URL would send them in clear text — except for a loopback
+    /// host (a local relay). Userinfo, a query, or a fragment is refused,
+    /// and so is a URL without a host.
     #[must_use]
     pub fn get_bots_relay_url(&self) -> Option<String> {
         let url = self
@@ -572,9 +600,23 @@ impl SettingsManager {
             .trim()
             .to_string();
         let parsed = url::Url::parse(&url).ok()?;
-        let accepted = matches!(parsed.scheme(), "http" | "https")
+        let loopback = matches!(
+            parsed.host(),
+            Some(url::Host::Ipv4(address)) if address.is_loopback()
+        ) || matches!(
+            parsed.host(),
+            Some(url::Host::Ipv6(address)) if address.is_loopback()
+        ) || matches!(
+            parsed.host(),
+            Some(url::Host::Domain(host)) if host.eq_ignore_ascii_case("localhost")
+        );
+        let accepted = parsed.scheme() == "https" || (parsed.scheme() == "http" && loopback);
+        let clean = parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.query().is_none()
+            && parsed.fragment().is_none()
             && !parsed.host_str().unwrap_or_default().is_empty();
-        accepted.then_some(url)
+        (accepted && clean).then_some(url)
     }
 
     /// `bots.relay.token`: the relay-issued credential the daemon presents
@@ -615,20 +657,5 @@ impl SettingsManager {
             ));
         }
         Ok(())
-    }
-
-    /// `enabledModels` (TS `getEnabledModels`/`setEnabledModels`): the
-    /// persisted model-scope patterns (`None` is no filter).
-    #[must_use]
-    pub fn get_enabled_models(&self) -> Option<Vec<String>> {
-        self.settings().enabled_models.clone()
-    }
-
-    /// # Errors
-    ///
-    /// Returns an error when the global settings scope cannot be saved.
-    pub fn set_enabled_models(&mut self, models: Option<Vec<String>>) -> Result<()> {
-        self.global_mut().enabled_models = models;
-        self.save_global_scope(&["enabledModels"])
     }
 }

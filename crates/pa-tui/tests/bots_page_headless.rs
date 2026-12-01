@@ -7,6 +7,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 
+use anyhow::Result;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use pa_tui::interactive::{
     run_interactive, BotAttach, HeadlessPlan, HeadlessStep, InteractiveOptions, InteractiveOutcome,
@@ -145,9 +147,173 @@ fn bot(bot_id: &str, name: &str, status: &str, last_turn: Option<i64>) -> Value 
     })
 }
 
+/// A minimal settings seam for the harness: the bots gate reads and
+/// writes through a recording cell (the opt-in default is disabled),
+/// and every other getter returns its TS default with no-op writes.
+#[derive(Default)]
+struct RecordingSettings {
+    bots_enabled: std::sync::Mutex<bool>,
+}
+
+impl pa_tui::client_settings::ClientSettings for RecordingSettings {
+    fn compaction_threshold_percent(&self) -> f64 {
+        95.0
+    }
+    fn set_compaction_threshold_percent(&self, _percent: f64) -> Result<()> {
+        Ok(())
+    }
+
+    fn theme(&self) -> Option<String> {
+        None
+    }
+    fn set_theme(&self, _theme: &str) -> Result<()> {
+        Ok(())
+    }
+    fn show_images(&self) -> bool {
+        true
+    }
+    fn set_show_images(&self, _enabled: bool) -> Result<()> {
+        Ok(())
+    }
+    fn clear_on_shrink(&self) -> bool {
+        false
+    }
+    fn set_clear_on_shrink(&self, _enabled: bool) -> Result<()> {
+        Ok(())
+    }
+    fn show_terminal_progress(&self) -> bool {
+        false
+    }
+    fn set_show_terminal_progress(&self, _enabled: bool) -> Result<()> {
+        Ok(())
+    }
+    fn image_auto_resize(&self) -> bool {
+        true
+    }
+    fn set_image_auto_resize(&self, _enabled: bool) -> Result<()> {
+        Ok(())
+    }
+    fn block_images(&self) -> bool {
+        false
+    }
+    fn set_block_images(&self, _blocked: bool) -> Result<()> {
+        Ok(())
+    }
+    fn image_model(&self) -> Option<String> {
+        None
+    }
+    fn enable_skill_commands(&self) -> bool {
+        true
+    }
+    fn set_enable_skill_commands(&self, _enabled: bool) -> Result<()> {
+        Ok(())
+    }
+    fn enable_builtin_skills(&self) -> bool {
+        true
+    }
+    fn set_enable_builtin_skills(&self, _enabled: bool) -> Result<()> {
+        Ok(())
+    }
+    fn show_hardware_cursor(&self) -> bool {
+        false
+    }
+    fn set_show_hardware_cursor(&self, _enabled: bool) -> Result<()> {
+        Ok(())
+    }
+    fn editor_padding_x(&self) -> u64 {
+        0
+    }
+    fn set_editor_padding_x(&self, _padding: u64) -> Result<()> {
+        Ok(())
+    }
+    fn autocomplete_max_visible(&self) -> u64 {
+        5
+    }
+    fn set_autocomplete_max_visible(&self, _max: u64) -> Result<()> {
+        Ok(())
+    }
+    fn quiet_startup(&self) -> bool {
+        false
+    }
+    fn set_quiet_startup(&self, _quiet: bool) -> Result<()> {
+        Ok(())
+    }
+    fn idle_eviction_minutes(&self) -> String {
+        "90".to_string()
+    }
+    fn set_idle_eviction_minutes(&self, _value: &str) -> Result<()> {
+        Ok(())
+    }
+    fn mermaid_rendering_mode(&self) -> String {
+        "streaming".to_string()
+    }
+    fn set_mermaid_rendering_mode(&self, _mode: &str) -> Result<()> {
+        Ok(())
+    }
+    fn tree_filter_mode(&self) -> String {
+        "user-only".to_string()
+    }
+    fn set_tree_filter_mode(&self, _mode: &str) -> Result<()> {
+        Ok(())
+    }
+    fn default_service_tier(&self) -> String {
+        "default".to_string()
+    }
+    fn set_default_service_tier(&self, _tier: &str) -> Result<()> {
+        Ok(())
+    }
+    fn chat_detail(&self) -> String {
+        "details".to_string()
+    }
+    fn set_chat_detail(&self, _detail: &str) -> Result<()> {
+        Ok(())
+    }
+    fn factory_enabled(&self) -> bool {
+        false
+    }
+    fn set_factory_enabled(&self, _enabled: bool) -> Result<()> {
+        Ok(())
+    }
+    fn bots_enabled(&self) -> bool {
+        *self.bots_enabled.lock().expect("bots gate lock")
+    }
+    fn set_bots_enabled(&self, enabled: bool) -> Result<()> {
+        *self.bots_enabled.lock().expect("bots gate lock") = enabled;
+        Ok(())
+    }
+    fn telemetry_status(&self) -> String {
+        "telemetry enabled".to_string()
+    }
+    fn set_telemetry_enabled(&self, _enabled: bool) -> Result<String> {
+        Ok("telemetry enabled".to_string())
+    }
+    fn warnings_anthropic_extra_usage(&self) -> bool {
+        true
+    }
+    fn set_warnings_anthropic_extra_usage(&self, _enabled: bool) -> Result<()> {
+        Ok(())
+    }
+    fn update_channel(&self) -> Option<String> {
+        None
+    }
+    fn set_update_channel(&self, _channel: &str) -> Result<()> {
+        Ok(())
+    }
+    fn effective_update_channel(&self, _version: &str) -> String {
+        "stable".to_string()
+    }
+}
+
 fn options(socket: PathBuf, session: SessionSelection) -> InteractiveOptions {
+    options_with_bots(socket, session, false)
+}
+
+fn options_with_bots(
+    socket: PathBuf,
+    session: SessionSelection,
+    bots_enabled: bool,
+) -> InteractiveOptions {
     InteractiveOptions {
-        models: None,
         socket_path: socket,
         cwd: PathBuf::from("/work"),
         session_dir: None,
@@ -179,7 +345,9 @@ fn options(socket: PathBuf, session: SessionSelection) -> InteractiveOptions {
         prompt_stash: std::sync::Arc::default(),
         session_has_children: false,
         restore_dock_focus: false,
-        client_settings: None,
+        client_settings: Some(std::sync::Arc::new(RecordingSettings {
+            bots_enabled: std::sync::Mutex::new(bots_enabled),
+        })),
     }
 }
 
@@ -189,6 +357,18 @@ fn run(
     session: SessionSelection,
     mock: Mock,
     steps: Vec<HeadlessStep>,
+) -> InteractiveOutcome {
+    run_with_bots(socket, session, mock, steps, false)
+}
+
+/// The same run with the `bots.enabled` gate's starting state chosen
+/// (the dock-group tests start enabled).
+fn run_with_bots(
+    socket: &Path,
+    session: SessionSelection,
+    mock: Mock,
+    steps: Vec<HeadlessStep>,
+    bots_enabled: bool,
 ) -> InteractiveOutcome {
     std::env::remove_var("TMUX");
     let listener = UnixListener::bind(socket).expect("bind mock socket");
@@ -204,7 +384,7 @@ fn run(
     };
     let outcome = runtime
         .block_on(run_interactive(
-            options(socket.to_path_buf(), session),
+            options_with_bots(socket.to_path_buf(), session, bots_enabled),
             UiMode::Headless(plan),
         ))
         .expect("interactive run");
@@ -329,7 +509,7 @@ fn the_status_bar_counts_the_running_bots_and_opens_the_page() {
         bot("b1", "nightly-digest", "paused", None),
         bot("b2", "triage", "running", None),
     ]});
-    let outcome = run(
+    let outcome = run_with_bots(
         &dir.path().join("d.sock"),
         SessionSelection::New,
         local_mock(list, Err("unused")),
@@ -344,6 +524,7 @@ fn the_status_bar_counts_the_running_bots_and_opens_the_page() {
             HeadlessStep::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
             wait("sandboxes this Mac owns"),
         ],
+        true,
     );
     let dock = last_frame_with(&outcome, "\u{25c8} 1 bot");
     assert!(
@@ -356,7 +537,7 @@ fn the_status_bar_counts_the_running_bots_and_opens_the_page() {
 #[test]
 fn esc_from_the_bots_command_lands_on_the_dock_bots_group() {
     let dir = tempfile::tempdir().unwrap();
-    let outcome = run(
+    let outcome = run_with_bots(
         &dir.path().join("d.sock"),
         SessionSelection::New,
         local_mock(json!({"bots": []}), Err("unused")),
@@ -372,6 +553,7 @@ fn esc_from_the_bots_command_lands_on_the_dock_bots_group() {
             HeadlessStep::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
             wait("sandboxes this Mac owns"),
         ],
+        true,
     );
     assert!(!outcome.return_to_agents_view);
     assert!(outcome

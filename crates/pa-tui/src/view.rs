@@ -63,8 +63,15 @@ pub(crate) enum Overlay {
     Mcp(crate::mcp_view::McpView),
     /// The `/secrets` view.
     Secrets(crate::secrets_view::SecretsView),
-    /// The factory page: the activity dock's factory group's destination.
-    Factory(crate::factory_view::FactoryView),
+    /// The machines page: every library machine, with the runs nested under it — the activity
+    /// dock's factory group's destination.
+    Library(crate::factory_view::LibraryView),
+    /// A run page, over the machines page it was opened from: its close returns to that page (a
+    /// rebind drops the page underneath).
+    Factory {
+        run: crate::factory_view::FactoryView,
+        page: Option<Box<crate::factory_view::LibraryView>>,
+    },
     /// The `/bots` page.
     Bots(crate::bots_view::BotsView),
     /// The `/heartbeats` inline management view (TS `HeartbeatManagerComponent`).
@@ -172,6 +179,8 @@ pub struct AgentView {
     /// Entries whose card a click flipped away from the level's
     /// tool-output expansion (see `view/expansion.rs`).
     toggled_cards: std::collections::BTreeSet<usize>,
+    /// Entries whose edit diff rows a click flipped away from the level's edit-diff expansion.
+    toggled_diffs: std::collections::BTreeSet<usize>,
     /// The inbox-notice run head of each chat entry, filled lazily from the
     /// front (see `view/inbox_run.rs`); a mutation at an index truncates it there.
     inbox_run_heads: std::cell::RefCell<Vec<usize>>,
@@ -278,7 +287,8 @@ impl AgentView {
             // The input-less frame owners never leave a paste to the editor behind.
             Some(
                 Overlay::Onboarding(_)
-                | Overlay::Factory(_)
+                | Overlay::Library(_)
+                | Overlay::Factory { .. }
                 | Overlay::Bots(_)
                 | Overlay::Secrets(_)
                 | Overlay::Heartbeats(_)
@@ -290,6 +300,43 @@ impl AgentView {
                 | Overlay::ShareLoader(_)
                 | Overlay::Reload(_),
             ) => true,
+        }
+    }
+
+    /// The open run page, over the machines page or alone.
+    pub(crate) fn run_page(&self) -> Option<&crate::factory_view::FactoryView> {
+        match &self.overlay {
+            Some(Overlay::Factory { run, .. }) => Some(run),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn run_page_mut(&mut self) -> Option<&mut crate::factory_view::FactoryView> {
+        match &mut self.overlay {
+            Some(Overlay::Factory { run, .. }) => Some(run),
+            _ => None,
+        }
+    }
+
+    /// The machines page: open, or under the run page opened from it (its folds keep landing
+    /// there, so the close returns to current rows).
+    pub(crate) fn machines_page(&self) -> Option<&crate::factory_view::LibraryView> {
+        match &self.overlay {
+            Some(Overlay::Library(page)) => Some(page),
+            Some(Overlay::Factory {
+                page: Some(page), ..
+            }) => Some(page),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn machines_page_mut(&mut self) -> Option<&mut crate::factory_view::LibraryView> {
+        match &mut self.overlay {
+            Some(Overlay::Library(page)) => Some(page),
+            Some(Overlay::Factory {
+                page: Some(page), ..
+            }) => Some(page),
+            _ => None,
         }
     }
 
@@ -343,6 +390,7 @@ impl AgentView {
             sparse_enabled: true,
             sparse_entries: std::collections::BTreeSet::new(),
             toggled_cards: std::collections::BTreeSet::new(),
+            toggled_diffs: std::collections::BTreeSet::new(),
             inbox_run_heads: std::cell::RefCell::new(Vec::new()),
             md_caches: std::cell::RefCell::new(std::collections::HashMap::new()),
             layout_width: 0,
@@ -393,6 +441,7 @@ impl AgentView {
         self.md_caches.borrow_mut().remove(&index);
         self.sparse_entries.remove(&index);
         self.toggled_cards.remove(&index);
+        self.toggled_diffs.remove(&index);
         self.inbox_run_heads.get_mut().truncate(index);
         self.entry_heights.pop();
         self.entry_layout.pop();
@@ -589,6 +638,11 @@ impl AgentView {
         if orphaned_runs {
             self.toggled_cards.insert(range.start + inserted);
         }
+        self.toggled_diffs = self
+            .toggled_diffs
+            .iter()
+            .filter_map(|i| shift(*i))
+            .collect();
         self.entry_layout.splice(
             range.clone(),
             std::iter::repeat_n([None, None, None], inserted),
@@ -619,6 +673,7 @@ impl AgentView {
         self.sparse_enabled = true;
         self.sparse_entries.clear();
         self.toggled_cards.clear();
+        self.toggled_diffs.clear();
         self.inbox_run_heads.get_mut().clear();
         self.sparse_window = None;
         self.chat.clear();

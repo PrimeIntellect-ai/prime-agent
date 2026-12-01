@@ -20,8 +20,8 @@ use std::time::Duration;
 use anyhow::{bail, Result};
 use base64::Engine as _;
 use pa_core::auth::{
-    AuthCredential, AuthStorage, AuthStorageData, ANTHROPIC_PROVIDER_ID,
-    GITHUB_COPILOT_PROVIDER_ID, OPENAI_CODEX_PROVIDER_ID, XAI_PROVIDER_ID,
+    AuthCredential, AuthStorage, ANTHROPIC_PROVIDER_ID, GITHUB_COPILOT_PROVIDER_ID,
+    OPENAI_CODEX_PROVIDER_ID, XAI_PROVIDER_ID,
 };
 use pa_sandbox::HeaderRule;
 use serde_json::Value;
@@ -53,6 +53,26 @@ pub fn expired_message(provider: &str) -> String {
     format!("the owner's {provider} login expired; log in again on the Mac")
 }
 
+/// The rule hosts a subscription login rides: a nested child's provider
+/// check requires one of them in the inherited rules, so a login the owner
+/// revoked (its rule left the sandbox policy) refuses the child even
+/// though the guest's stale auth record remains. Copilot enterprise URLs
+/// differ; the standard host still proves the standard login.
+#[must_use]
+pub fn login_rule_hosts(provider: &str) -> &'static [&'static str] {
+    match provider {
+        ANTHROPIC_PROVIDER_ID => &["api.anthropic.com"],
+        OPENAI_CODEX_PROVIDER_ID => &["chatgpt.com"],
+        GITHUB_COPILOT_PROVIDER_ID => &[
+            "api.individual.githubcopilot.com",
+            "api.business.githubcopilot.com",
+            "api.githubcopilot.com",
+        ],
+        XAI_PROVIDER_ID => &["api.x.ai"],
+        _ => &[],
+    }
+}
+
 /// One login's secrets (name, value), header rules, and guest record.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoginInjection {
@@ -62,11 +82,19 @@ pub struct LoginInjection {
     pub guest: AuthCredential,
 }
 
-/// The access-token secret of `provider` for the Prime account `owner`.
-/// The name never changes: a refresh updates the value.
-#[must_use]
-pub fn secret_name(provider: &str, owner: &str) -> String {
-    let id: String = provider
+/// One login this Mac holds: its provider id, whether bots get it, and
+/// its stored endpoint when it is an MCP server login.
+#[derive(Debug, Clone)]
+struct StoredLogin {
+    provider: String,
+    inject: bool,
+    endpoint: Option<String>,
+}
+
+/// A provider id as a platform secret name part: uppercase letters and
+/// digits, everything else an underscore.
+fn name_part(provider: &str) -> String {
+    provider
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() {
@@ -75,19 +103,64 @@ pub fn secret_name(provider: &str, owner: &str) -> String {
                 '_'
             }
         })
-        .collect();
-    if provider.starts_with(MCP_PREFIX) {
-        // Server names that differ only in punctuation or case must not
-        // share a secret: a short hash of the exact id keeps them apart.
-        let hash = super::sha256_hex(provider.as_bytes())[..8].to_ascii_uppercase();
-        return format!("PRIME_AGENT_LOGIN_{id}_{hash}_{owner}");
-    }
-    format!("PRIME_AGENT_LOGIN_{id}_{owner}")
+        .collect()
 }
 
-/// The Codex account-id secret beside the access-token secret `name`.
-fn account_secret_name(name: &str) -> String {
-    format!("{name}_ACCOUNT")
+/// The access-token secret of `provider` for the Prime account `owner`.
+/// The name never changes: a refresh updates the value.
+#[must_use]
+pub fn secret_name(provider: &str, owner: &str) -> String {
+    format!("PRIME_AGENT_LOGIN_{}_{owner}", name_part(provider))
+}
+
+/// The two secrets of a Codex login, scoped to its account: the names
+/// carry the account id's fingerprint, so a changed account id writes a
+/// new pair instead of half-updating the old one. A failed upload then
+/// leaves the previous pair — bearer and account id together — in use
+/// until the bot's rules move to the new names.
+#[must_use]
+pub fn codex_secret_names(provider: &str, owner: &str, account: &str) -> [String; 2] {
+    let account_part = super::sha256_hex(account.as_bytes())[..8].to_ascii_uppercase();
+    let token = format!("{}_{account_part}", secret_name(provider, owner));
+    let account_secret = format!("{token}_ACCOUNT");
+    [token, account_secret]
+}
+
+/// The access-token secret of an MCP server login. The name carries the
+/// id and the endpoint: server names that differ only in punctuation or
+/// case stay apart, and reconnecting a server to a different endpoint
+/// writes a new secret instead of overwriting the old one's token — a
+/// bot's create-time rule for the old endpoint keeps sending the old
+/// endpoint's token.
+#[must_use]
+pub fn mcp_secret_name(provider: &str, endpoint: &str, owner: &str) -> String {
+    let id = mcp_name_part(provider);
+    let id_hash = super::sha256_hex(provider.as_bytes())[..8].to_ascii_uppercase();
+    let endpoint_hash = super::sha256_hex(endpoint.as_bytes())[..8].to_ascii_uppercase();
+    format!("PRIME_AGENT_LOGIN_{id}_{id_hash}_{endpoint_hash}_{owner}")
+}
+
+/// The MCP login secret name without its endpoint qualifier. Rules a
+/// sandbox created before the endpoint-qualified name still read it, so
+/// the fresh token is written under both names until every rule moved.
+fn mcp_secret_name_without_endpoint(provider: &str, owner: &str) -> String {
+    let id = mcp_name_part(provider);
+    let id_hash = super::sha256_hex(provider.as_bytes())[..8].to_ascii_uppercase();
+    format!("PRIME_AGENT_LOGIN_{id}_{id_hash}_{owner}")
+}
+
+/// The id part of an MCP secret name, truncated so the whole name fits
+/// the platform's 255-character limit even with the hashes and the
+/// owner fingerprint. Longer ids collide only in their truncation,
+/// which the id hash keeps apart.
+fn mcp_name_part(provider: &str) -> String {
+    const ID_BUDGET: usize = 200;
+    let id = name_part(provider);
+    if id.len() > ID_BUDGET {
+        id[..ID_BUDGET].to_string()
+    } else {
+        id
+    }
 }
 
 fn secret_ref(name: &str) -> String {
@@ -146,7 +219,12 @@ fn url_host(url: &str) -> Option<String> {
 
 /// What `provider`'s login puts on the platform and in the guest. `None`
 /// for a credential that is not a login, a Codex login without an account
-/// id, or a token past the platform's secret size.
+/// id, or a token past the platform's secret size. The names stay the
+/// same when the token rotates; a Codex pair is account-scoped
+/// ([`codex_secret_names`]), so a changed account id moves the pair —
+/// and the legacy un-scoped pair keeps the fresh token too, so a bot
+/// provisioned before the scoped names keeps working until its next
+/// rules push moves it onto them.
 #[must_use]
 pub fn injection(
     provider: &str,
@@ -170,7 +248,7 @@ pub fn injection(
     }
     let name = secret_name(provider, owner);
     let bearer = format!("Bearer {}", secret_ref(&name));
-    let mut secrets = vec![(name.clone(), access.clone())];
+    let mut secrets = vec![(name, access.clone())];
     let (rules, guest) = match provider {
         ANTHROPIC_PROVIDER_ID => (
             rule("api.anthropic.com", &[("Authorization", bearer)]),
@@ -179,15 +257,25 @@ pub fn injection(
         ),
         OPENAI_CODEX_PROVIDER_ID => {
             let account = account_id.clone().filter(|account| !account.is_empty())?;
-            let account_secret = account_secret_name(&name);
+            let [token, account_secret] = codex_secret_names(provider, owner, &account);
             let rules = rule(
                 "chatgpt.com",
                 &[
-                    ("Authorization", bearer),
+                    ("Authorization", format!("Bearer {}", secret_ref(&token))),
                     ("chatgpt-account-id", secret_ref(&account_secret)),
                 ],
             );
-            secrets.push((account_secret, account));
+            // A bot provisioned before the account-scoped names still runs
+            // rules that reference the legacy pair: the fresh token reaches
+            // them too, until the bot's next rules push moves it onto the
+            // scoped names.
+            let legacy = secret_name(provider, owner);
+            secrets = vec![
+                (token, access.clone()),
+                (account_secret, account.clone()),
+                (legacy.clone(), access.clone()),
+                (format!("{legacy}_ACCOUNT"), account),
+            ];
             let mut guest = guest_record(placeholder_codex_token());
             if let AuthCredential::Oauth { account_id, .. } = &mut guest {
                 *account_id = Some(GUEST_API_KEY_PLACEHOLDER.to_string());
@@ -294,14 +382,18 @@ fn mcp_injection(
         return None;
     }
     let host = mcp_host(endpoint)?;
-    let name = secret_name(provider, owner);
+    let name = mcp_secret_name(provider, endpoint, owner);
+    // Rules that predate the endpoint-qualified name keep reading the
+    // unqualified secret, so the fresh token is written under both
+    // names until every rule moved.
+    let unqualified = mcp_secret_name_without_endpoint(provider, owner);
     Some(LoginInjection {
         provider: provider.to_string(),
         rules: rule(
             &host,
             &[("Authorization", format!("Bearer {}", secret_ref(&name)))],
         ),
-        secrets: vec![(name, token.clone())],
+        secrets: vec![(name, token.clone()), (unqualified, token.clone())],
         guest,
     })
 }
@@ -348,7 +440,10 @@ pub fn read_login(
     // Due from here on: the refresh runs when the token expires before then.
     let due_at = now + REFRESH_MARGIN_MS.max((expires - obtained) / 4);
     match auth.refresh_oauth_ahead(provider, due_at) {
-        Some(refreshed @ AuthCredential::Oauth { expires, .. }) if expires > due_at => {
+        // A token valid now is fresh, even when it expires before the
+        // next due date: the refresh ran, and reading it as stale would
+        // keep publishing the older token it just replaced.
+        Some(refreshed @ AuthCredential::Oauth { expires, .. }) if expires > now => {
             Login::Fresh(refreshed)
         }
         _ if now < expires => Login::Stale(credential),
@@ -392,6 +487,16 @@ pub struct Logins {
     pub(super) refresher: Mutex<bool>,
 }
 
+/// One MCP server login a sandbox may still take: the login's provider
+/// id and the rule host its endpoint would ride. The caller decides the
+/// host fit before the login is refreshed, so a login that does not fit
+/// never has its token uploaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpCandidate {
+    pub provider: String,
+    pub host: String,
+}
+
 /// What [`Logins::prepare`] gives a new sandbox.
 #[derive(Debug, Default)]
 pub struct Prepared {
@@ -399,14 +504,19 @@ pub struct Prepared {
     pub providers: Vec<String>,
     pub rules: BTreeMap<String, HeaderRule>,
     pub guest: BTreeMap<String, AuthCredential>,
-    /// The MCP server logins. They come last: past the platform's host
-    /// limit they are the first left out.
+    /// The MCP server logins the plan requires (a bot's own provider),
+    /// refreshed here. The rest wait as [`Prepared::mcp_candidates`].
     pub mcp: Vec<LoginInjection>,
+    /// The MCP server logins the sandbox may still take, unrefreshed.
+    /// They come last: past the platform's host limit they are the first
+    /// left out, and a login left out is never refreshed or uploaded.
+    pub mcp_candidates: Vec<McpCandidate>,
     /// The guest `mcpServers` entries of the user-declared MCP servers
-    /// among them.
+    /// among the required ones.
     pub mcp_servers: BTreeMap<String, Value>,
     /// The connection records (no tokens) of the catalog connections among
-    /// them, aliases such as `linear-2` included, so the guest resolves them.
+    /// the required ones, aliases such as `linear-2` included, so the
+    /// guest resolves them.
     pub mcp_connections: BTreeMap<String, Value>,
 }
 
@@ -431,73 +541,59 @@ fn user_mcp_servers(agent_dir: &Path) -> HashMap<String, pa_core::mcp::McpServer
         .collect()
 }
 
-/// The logins bots can get, in plan order: the stored subscription
-/// logins, then the MCP server logins with an endpoint, less the
-/// user-declared servers set to `enabled: false`. `bots.inject.<login>`
-/// applies on top. Blocking: it reads the settings.
-#[must_use]
-pub fn bot_logins(stored: &AuthStorageData, agent_dir: &Path) -> Vec<String> {
-    let subscriptions = LOGIN_PROVIDERS.into_iter().filter(|provider| {
-        matches!(
-            stored.credential(provider),
-            Some(AuthCredential::Oauth { .. })
-        )
-    });
-    let mcp: Vec<String> = stored
-        .0
-        .keys()
-        .filter(|provider| {
-            provider.starts_with(MCP_PREFIX)
-                && matches!(
-                    stored.credential(provider),
-                    Some(
-                        AuthCredential::Oauth {
-                            endpoint: Some(_),
-                            ..
-                        } | AuthCredential::McpStaticToken {
-                            endpoint: Some(_),
-                            ..
-                        }
-                    )
-                )
+/// The user-declared MCP servers and the connection records: the inputs
+/// of the shared `mcp:<id>` on/off rule
+/// (`pa_core::mcp::mcp_login_enabled`) and the guest entries.
+pub(super) fn mcp_rule_inputs(
+    agent_dir: &Path,
+) -> (
+    HashMap<String, pa_core::mcp::McpServerConfig>,
+    serde_json::Map<String, Value>,
+) {
+    (
+        user_mcp_servers(agent_dir),
+        mcp_connection_records(agent_dir),
+    )
+}
+
+/// A connection id to its service id, from the connection records.
+pub(super) fn connection_services(
+    records: &serde_json::Map<String, Value>,
+) -> HashMap<String, String> {
+    records
+        .iter()
+        .filter_map(|(id, record)| {
+            Some((id.clone(), record.get("serviceId")?.as_str()?.to_string()))
         })
-        .cloned()
-        .collect();
-    let user_servers = if mcp.is_empty() {
-        HashMap::new()
-    } else {
-        user_mcp_servers(agent_dir)
-    };
-    let enabled = |login: &String| {
-        !login
-            .strip_prefix(MCP_PREFIX)
-            .and_then(|server| user_servers.get(server))
-            .is_some_and(|config| {
-                matches!(
-                    config,
-                    pa_core::mcp::McpServerConfig::Http {
-                        enabled: Some(false),
-                        ..
-                    }
-                )
-            })
-    };
-    subscriptions
-        .map(str::to_string)
-        .chain(mcp.into_iter().filter(enabled))
         .collect()
 }
 
 /// The guest's entry for a user-declared HTTP server, bound to the login's
 /// endpoint. It carries no headers, token variables, or client secret.
+/// The owner's tool restrictions ride along: a tool the owner turned off
+/// stays off inside the bot, even though the header rule still carries
+/// the owner's token for the server.
 fn guest_mcp_server(config: &pa_core::mcp::McpServerConfig, endpoint: &str) -> Option<Value> {
-    let pa_core::mcp::McpServerConfig::Http { url, oauth, .. } = config else {
+    let pa_core::mcp::McpServerConfig::Http {
+        url,
+        oauth,
+        enabled_tools,
+        disabled_tools,
+        ..
+    } = config
+    else {
         return None;
     };
     (url == endpoint).then(|| {
         let mut entry = serde_json::json!({ "type": "http", "url": url });
         if *oauth == Some(true) {
             entry["oauth"] = Value::Bool(true);
+        }
+        if let Some(tools) = enabled_tools {
+            entry["enabledTools"] = serde_json::json!(tools);
+        }
+        if let Some(tools) = disabled_tools {
+            entry["disabledTools"] = serde_json::json!(tools);
         }
         entry
     })
@@ -542,17 +638,52 @@ impl Logins {
         }
     }
 
-    /// The logins bots can get ([`bot_logins`]), each with whether
-    /// `bots.inject.<provider>` is on (the default).
-    async fn stored(&self) -> Vec<(String, bool)> {
+    /// The logins this Mac holds, each with whether bots get it
+    /// (`bots.inject.<provider>`, on by default) and, for an MCP server
+    /// login, its stored endpoint: the subscription logins, then the MCP
+    /// server logins with an endpoint.
+    async fn stored(&self) -> Vec<StoredLogin> {
         let (auth, agent_dir) = (Arc::clone(&self.auth), self.agent_dir.clone());
         tokio::task::spawn_blocking(move || {
+            let stored = auth("").get_all();
             let settings = pa_core::settings::SettingsManager::create(&agent_dir, &agent_dir);
-            bot_logins(&auth("").get_all(), &agent_dir)
-                .into_iter()
-                .map(|login| {
-                    let inject = settings.get_bots_inject(&login);
-                    (login, inject)
+            let subscriptions = LOGIN_PROVIDERS.into_iter().filter(|provider| {
+                matches!(
+                    stored.credential(provider),
+                    Some(AuthCredential::Oauth { .. })
+                )
+            });
+            let mcp = stored.0.keys().filter(|provider| {
+                provider.starts_with(MCP_PREFIX)
+                    && matches!(
+                        stored.credential(provider),
+                        Some(
+                            AuthCredential::Oauth {
+                                endpoint: Some(_),
+                                ..
+                            } | AuthCredential::McpStaticToken {
+                                endpoint: Some(_),
+                                ..
+                            }
+                        )
+                    )
+            });
+            subscriptions
+                .chain(mcp.map(String::as_str))
+                .map(|provider| {
+                    let endpoint =
+                        stored
+                            .credential(provider)
+                            .and_then(|credential| match credential {
+                                AuthCredential::Oauth { endpoint, .. }
+                                | AuthCredential::McpStaticToken { endpoint, .. } => endpoint,
+                                AuthCredential::ApiKey { .. } => None,
+                            });
+                    StoredLogin {
+                        inject: settings.get_bots_inject(provider),
+                        provider: provider.to_string(),
+                        endpoint,
+                    }
                 })
                 .collect()
         })
@@ -560,10 +691,14 @@ impl Logins {
         .unwrap_or_default()
     }
 
-    /// The logins for a new sandbox: each one refreshed when due, its
-    /// secrets on the platform. A bot whose model runs on a login
-    /// (`provider`) fails when that login cannot be injected; other logins
-    /// are left out with a warning.
+    /// The logins for a new sandbox: each subscription login refreshed
+    /// when due, its secrets on the platform. The MCP server logins the
+    /// plan does not require wait as candidates
+    /// ([`Prepared::mcp_candidates`]): the caller decides the host fit
+    /// and refreshes only the ones that fit ([`Logins::prepare_mcp`]).
+    /// A bot whose model runs on a login (`provider`) fails when that
+    /// login cannot be injected; other logins are left out with a
+    /// warning.
     ///
     /// # Errors
     /// Returns an error when `provider`'s login is off, expired, or its
@@ -571,25 +706,28 @@ impl Logins {
     pub async fn prepare(&self, provider: &str) -> Result<Prepared> {
         let mut prepared = Prepared::default();
         let stored = self.stored().await;
-        let user_servers = if stored
+        let (user_servers, records) = if stored
             .iter()
-            .any(|(login, _)| login.starts_with(MCP_PREFIX))
+            .any(|login| login.provider.starts_with(MCP_PREFIX))
         {
             let agent_dir = self.agent_dir.clone();
-            tokio::task::spawn_blocking(move || {
-                (
-                    user_mcp_servers(&agent_dir),
-                    mcp_connection_records(&agent_dir),
-                )
-            })
-            .await?
+            tokio::task::spawn_blocking(move || mcp_rule_inputs(&agent_dir)).await?
         } else {
             (HashMap::new(), serde_json::Map::new())
         };
-        let (user_servers, connections) = user_servers;
-        for (login, inject) in stored {
-            let required = login == provider;
-            if !inject {
+        let services = connection_services(&records);
+        for login in stored {
+            let required = login.provider == provider;
+            // The shared on/off rule: a user-declared server's `enabled`
+            // flag, and a disabled built-in service's whole connection
+            // set, aliases included.
+            let enabled = login
+                .provider
+                .strip_prefix(MCP_PREFIX)
+                .is_none_or(|server| {
+                    pa_core::mcp::mcp_login_enabled(server, &user_servers, &services)
+                });
+            if !login.inject || !enabled {
                 if required {
                     bail!(
                         "a bot on {provider} needs the owner's {provider} login, \
@@ -598,9 +736,25 @@ impl Logins {
                 }
                 continue;
             }
-            match self.refresh(&login).await {
+            // An MCP login the plan does not require waits as a
+            // candidate: the caller decides the host fit before its
+            // token is uploaded.
+            if let (Some(_), Some(endpoint), false) = (
+                login.provider.strip_prefix(MCP_PREFIX),
+                login.endpoint.as_deref(),
+                required,
+            ) {
+                if let Some(host) = mcp_host(endpoint) {
+                    prepared.mcp_candidates.push(McpCandidate {
+                        provider: login.provider.clone(),
+                        host,
+                    });
+                    continue;
+                }
+            }
+            match self.refresh(&login.provider).await {
                 Ok(Some(injection)) => {
-                    if let Some(server) = login.strip_prefix(MCP_PREFIX) {
+                    if let Some(server) = login.provider.strip_prefix(MCP_PREFIX) {
                         let endpoint = match &injection.guest {
                             AuthCredential::Oauth { endpoint, .. }
                             | AuthCredential::McpStaticToken { endpoint, .. } => endpoint.clone(),
@@ -612,7 +766,7 @@ impl Logins {
                             {
                                 prepared.mcp_servers.insert(server.to_string(), entry);
                             }
-                        } else if let Some(record) = connections.get(server) {
+                        } else if let Some(record) = records.get(server) {
                             prepared
                                 .mcp_connections
                                 .insert(server.to_string(), record.clone());
@@ -621,20 +775,105 @@ impl Logins {
                         continue;
                     }
                     prepared.rules.extend(injection.rules);
-                    prepared.guest.insert(login.clone(), injection.guest);
-                    prepared.providers.push(login);
+                    prepared
+                        .guest
+                        .insert(login.provider.clone(), injection.guest);
+                    prepared.providers.push(login.provider);
                 }
-                Ok(None) if required => bail!(expired_message(&login)),
+                Ok(None) if required => bail!(expired_message(&login.provider)),
                 Ok(None) => {}
                 Err(error) if required => {
-                    return Err(error.context(format!("the {login} login is not injected")))
+                    return Err(
+                        error.context(format!("the {} login is not injected", login.provider))
+                    )
                 }
                 Err(error) => {
-                    eprintln!("bot credentials: the {login} login is not injected: {error:#}");
+                    eprintln!(
+                        "bot credentials: the {} login is not injected: {error:#}",
+                        login.provider
+                    );
                 }
             }
         }
         Ok(prepared)
+    }
+
+    /// Refresh the MCP candidates the caller picked and put their
+    /// secrets on the platform. A candidate the fit left home is never
+    /// refreshed, so its token never reaches the platform. Returns the
+    /// injections with the guest `mcpServers` entries and connection
+    /// records they carry, and the picked candidates that did not
+    /// inject — each already reported with its own reason (an endpoint
+    /// move, a failed refresh, an expired login) — so the caller frees
+    /// their host slots for the next candidate without re-reporting
+    /// them as cap exclusions.
+    ///
+    /// # Errors
+    /// Returns an error when the settings the entries are built from
+    /// cannot be read.
+    pub async fn prepare_mcp(
+        &self,
+        picked: &[McpCandidate],
+    ) -> Result<(
+        Vec<LoginInjection>,
+        BTreeMap<String, Value>,
+        BTreeMap<String, Value>,
+        Vec<McpCandidate>,
+    )> {
+        let (user_servers, records) = {
+            let agent_dir = self.agent_dir.clone();
+            tokio::task::spawn_blocking(move || mcp_rule_inputs(&agent_dir)).await?
+        };
+        let mut injections = Vec::new();
+        let mut mcp_servers = BTreeMap::new();
+        let mut mcp_connections = BTreeMap::new();
+        let mut not_injected = Vec::new();
+        for candidate in picked {
+            match self.refresh(&candidate.provider).await {
+                Ok(Some(injection)) => {
+                    // The refresh can land on a different endpoint than
+                    // the one the fit reserved: that host was never
+                    // checked against the rules, so the login stays home
+                    // instead of landing on it.
+                    if injection.rules.keys().any(|host| host != &candidate.host) {
+                        eprintln!(
+                            "bot credentials: the {} login moved endpoints; \
+                             it is not injected this pass",
+                            candidate.provider
+                        );
+                        not_injected.push(candidate.clone());
+                        continue;
+                    }
+                    let Some(server) = candidate.provider.strip_prefix(MCP_PREFIX) else {
+                        continue;
+                    };
+                    let endpoint = match &injection.guest {
+                        AuthCredential::Oauth { endpoint, .. }
+                        | AuthCredential::McpStaticToken { endpoint, .. } => endpoint.clone(),
+                        AuthCredential::ApiKey { .. } => None,
+                    };
+                    if let Some(config) = user_servers.get(server) {
+                        if let Some(entry) =
+                            endpoint.and_then(|endpoint| guest_mcp_server(config, &endpoint))
+                        {
+                            mcp_servers.insert(server.to_string(), entry);
+                        }
+                    } else if let Some(record) = records.get(server) {
+                        mcp_connections.insert(server.to_string(), record.clone());
+                    }
+                    injections.push(injection);
+                }
+                Ok(None) => not_injected.push(candidate.clone()),
+                Err(error) => {
+                    eprintln!(
+                        "bot credentials: the {} login is not injected: {error:#}",
+                        candidate.provider
+                    );
+                    not_injected.push(candidate.clone());
+                }
+            }
+        }
+        Ok((injections, mcp_servers, mcp_connections, not_injected))
     }
 
     /// Refresh each of `providers` when due and update the secrets that
@@ -675,23 +914,11 @@ impl Logins {
                 credential
             }
             Login::Expired => {
-                {
-                    let mut state = lock(&self.state);
-                    state.stale.insert(provider.to_string());
-                    state.expired.insert(provider.to_string());
-                }
+                let mut state = lock(&self.state);
+                state.stale.insert(provider.to_string());
+                state.expired.insert(provider.to_string());
+                drop(state);
                 self.warn_once(provider, "it expired; log in again on the Mac");
-                // A logged-out token (an MCP static token never expires)
-                // must not stay on the platform for the rules that name it.
-                let name = secret_name(provider, self.platform.owner());
-                let mut names = vec![name.clone()];
-                if provider == OPENAI_CODEX_PROVIDER_ID {
-                    names.push(account_secret_name(&name));
-                }
-                for name in names {
-                    self.platform.delete_secret(&name).await?;
-                    lock(&self.state).pushed.remove(&name);
-                }
                 return Ok(None);
             }
         };
@@ -719,9 +946,14 @@ impl Logins {
             if lock(&self.state).pushed.get(name) == Some(&fingerprint) {
                 continue;
             }
-            self.platform
-                .put_secret(name, value, "Prime Agent bot login")
-                .await?;
+            // Retried like every other platform write: one blip must not
+            // fail a subscription-login bot's spawn or defer its token
+            // update to the next tick.
+            super::manager::retry(|| {
+                self.platform
+                    .put_secret(name, value, "Prime Agent bot login")
+            })
+            .await?;
             lock(&self.state).pushed.insert(name.clone(), fingerprint);
         }
         // Warn again only after a full recovery: a fresh login whose upload
@@ -880,6 +1112,98 @@ mod tests {
         assert_eq!(state.secrets[&name], "a-3");
     }
 
+    /// A refresh that handed back a token valid now is fresh, even when
+    /// it expires before the next due date: reading it as stale would
+    /// keep publishing the older token the refresh just replaced.
+    #[test]
+    fn a_refreshed_token_valid_now_is_fresh_even_before_the_next_due_date() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = now_ms();
+        write_auth(
+            dir.path(),
+            "anthropic",
+            &login("a-1", "r-1", now + 10 * MINUTE),
+        );
+        // The refreshed token outlives `now` but not the next due date.
+        let refresh = Arc::new(ScriptedRefresh::default());
+        *refresh.0.lock().unwrap() = Some(login("a-2", "r-2", now + 30 * MINUTE));
+        let mut auth = AuthStorage::create_with_oauth(dir.path(), Arc::clone(&refresh) as Arc<_>);
+        let read = read_login(&mut auth, "anthropic", Some(now - 470 * MINUTE), now);
+        assert!(
+            matches!(read, Login::Fresh(_)),
+            "a token valid now is fresh: {read:?}"
+        );
+    }
+
+    /// A Codex login's two secrets are named for its account, so a
+    /// changed account id writes a new pair: a failed upload leaves the
+    /// previous pair — bearer and account id together — in use.
+    #[test]
+    fn a_codex_login_pair_is_named_for_its_account() {
+        let mut credential = login("codex-1", "r-1", now_ms() + MINUTE);
+        let AuthCredential::Oauth { account_id, .. } = &mut credential else {
+            panic!("the login is OAuth");
+        };
+        *account_id = Some("acct-1".to_string());
+        let [token, account_secret] =
+            codex_secret_names(OPENAI_CODEX_PROVIDER_ID, "OWNER", "acct-1");
+        assert_eq!(account_secret, format!("{token}_ACCOUNT"));
+        // A changed account id moves the whole pair, never half of it.
+        let [moved, moved_account] =
+            codex_secret_names(OPENAI_CODEX_PROVIDER_ID, "OWNER", "acct-2");
+        assert_ne!(moved, token);
+        assert_ne!(moved_account, account_secret);
+        // The plan references exactly that pair, and keeps the legacy
+        // un-scoped pair written with the same values: a bot provisioned
+        // before the scoped names still reads them.
+        let injected = injection(OPENAI_CODEX_PROVIDER_ID, "OWNER", &credential).unwrap();
+        assert_eq!(injected.secrets[0].0, token);
+        assert_eq!(injected.secrets[1].0, account_secret);
+        let legacy = secret_name(OPENAI_CODEX_PROVIDER_ID, "OWNER");
+        assert_eq!(injected.secrets[2].0, legacy);
+        assert_eq!(injected.secrets[3].0, format!("{legacy}_ACCOUNT"));
+        assert_eq!(
+            injected.secrets[2].1, injected.secrets[0].1,
+            "the fresh token"
+        );
+        assert_eq!(
+            injected.secrets[3].1, injected.secrets[1].1,
+            "the account id"
+        );
+        assert_eq!(
+            injected.rules["chatgpt.com"].headers["Authorization"],
+            format!("Bearer ${{prime.secrets.{token}}}")
+        );
+        assert_eq!(
+            injected.rules["chatgpt.com"].headers["chatgpt-account-id"],
+            format!("${{prime.secrets.{account_secret}}}")
+        );
+    }
+
+    /// A transient failure of a login secret write is retried like every
+    /// other platform write, so one blip does not defer the token update
+    /// to the next tick.
+    #[tokio::test]
+    async fn a_login_secret_write_retries_a_transient_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let platform = Arc::new(FakePlatform::default());
+        let refresh = Arc::new(ScriptedRefresh::default());
+        write_auth(
+            dir.path(),
+            "anthropic",
+            &login("a-1", "r-1", now_ms() + 5 * MINUTE),
+        );
+        *refresh.0.lock().unwrap() = Some(login("a-2", "r-2", now_ms() + 480 * MINUTE));
+        let logins = logins(dir.path(), &platform, &refresh);
+        platform.state().fail_next_secret_put = true;
+
+        logins.prepare("anthropic").await.unwrap();
+
+        let state = platform.state();
+        assert_eq!(state.secret_puts, 2, "the failed put was retried");
+        assert_eq!(state.secrets[&secret_name("anthropic", "OWNER")], "a-2");
+    }
+
     #[test]
     fn the_guest_gets_a_placeholder_login_without_a_refresh_token() {
         let copilot = AuthCredential::Oauth {
@@ -942,7 +1266,8 @@ mod tests {
             codex
         })
         .unwrap();
-        let account = format!("{}_ACCOUNT", secret_name("openai-codex", "OWNER"));
+        let [token, account] = codex_secret_names("openai-codex", "OWNER", "acct-1");
+        assert_eq!(codex.secrets[0].0, token);
         assert_eq!(codex.secrets[1], (account.clone(), "acct-1".to_string()));
         assert_eq!(
             codex.rules["chatgpt.com"].headers["chatgpt-account-id"],
@@ -980,36 +1305,6 @@ mod tests {
             "the owner's anthropic login expired; log in again on the Mac"
         );
         assert_eq!(platform.state().secret_puts, 1);
-    }
-
-    #[tokio::test]
-    async fn a_logout_deletes_the_login_secret() {
-        let dir = tempfile::tempdir().unwrap();
-        let platform = Arc::new(FakePlatform::default());
-        let refresh = Arc::new(ScriptedRefresh::default());
-        write_auth(
-            dir.path(),
-            "anthropic",
-            &login("a-1", "r-1", now_ms() + 480 * MINUTE),
-        );
-        let logins = logins(dir.path(), &platform, &refresh);
-        let providers = BTreeSet::from(["anthropic".to_string()]);
-        logins.tick(&providers).await;
-        let name = secret_name("anthropic", "OWNER");
-        assert_eq!(platform.state().secrets[&name], "a-1");
-
-        std::fs::write(dir.path().join("auth.json"), "{}").unwrap();
-        logins.tick(&providers).await;
-        assert!(!platform.state().secrets.contains_key(&name));
-
-        // A new login puts the secret back.
-        write_auth(
-            dir.path(),
-            "anthropic",
-            &login("a-1", "r-1", now_ms() + 480 * MINUTE),
-        );
-        logins.tick(&providers).await;
-        assert_eq!(platform.state().secrets[&name], "a-1");
     }
 
     #[tokio::test]
@@ -1119,6 +1414,8 @@ mod tests {
         let settings = json!({ "mcpServers": { "alpha": {
             "type": "http", "url": "https://alpha.example.org/mcp", "oauth": true,
             "clientSecret": "client-secret",
+            "enabledTools": ["issue.create", "issue.list"],
+            "disabledTools": ["issue.delete"],
         }, "gamma": {
             "type": "http", "url": "https://gamma.example.org/mcp", "enabled": false,
         } } });
@@ -1153,21 +1450,240 @@ mod tests {
         );
         assert!(guest.get("mcp:beta").is_none());
         // A server with `enabled: false` is never read for the bot.
-        assert!(!state
-            .secrets
-            .contains_key(&secret_name("mcp:gamma", "OWNER")));
-        // Names that differ only in punctuation get distinct secrets.
-        assert_ne!(
-            secret_name("mcp:foo-bar", "OWNER"),
-            secret_name("mcp:foo_bar", "OWNER")
+        assert!(!state.secrets.contains_key(&mcp_secret_name(
+            "mcp:gamma",
+            "https://gamma.example.org/mcp",
+            "OWNER"
+        )));
+        // The fit is decided before the refresh: the login that stayed
+        // home never had its token uploaded.
+        assert!(!state.secrets.contains_key(&mcp_secret_name(
+            "mcp:beta",
+            "https://beta.example.org/mcp",
+            "OWNER"
+        )));
+        assert_eq!(
+            state.secrets.keys().cloned().collect::<Vec<_>>(),
+            [
+                secret_name("anthropic", "OWNER"),
+                mcp_secret_name("mcp:alpha", "https://alpha.example.org/mcp", "OWNER"),
+                mcp_secret_name_without_endpoint("mcp:alpha", "OWNER"),
+            ]
         );
-        // The user-declared server is declared in the guest, without its client secret.
+        // The unqualified secret holds the same fresh token, so a
+        // sandbox whose rules predate the endpoint-qualified name keeps
+        // working.
+        assert_eq!(
+            state.secrets[&mcp_secret_name_without_endpoint("mcp:alpha", "OWNER")],
+            state.secrets[&mcp_secret_name("mcp:alpha", "https://alpha.example.org/mcp", "OWNER")]
+        );
+        // The user-declared server is declared in the guest, without its
+        // client secret, and the owner's tool restrictions ride along.
         let servers: Value = serde_json::from_str(&env["BOT_MCP_SERVERS"]).unwrap();
         assert_eq!(
             servers,
-            json!({ "alpha": { "type": "http", "url": "https://alpha.example.org/mcp", "oauth": true } })
+            json!({ "alpha": {
+                "type": "http", "url": "https://alpha.example.org/mcp", "oauth": true,
+                "enabledTools": ["issue.create", "issue.list"],
+                "disabledTools": ["issue.delete"],
+            } })
         );
         // Beta's connection record goes only with its login, which stayed home.
         assert!(!env.contains_key("BOT_MCP_CONNECTIONS"));
+    }
+
+    /// A disabled built-in service turns its alias connections off in a
+    /// bot: the shared on/off rule covers both a user-declared server's
+    /// own flag and a reserved shadow, so `linear-2` follows `linear`.
+    #[tokio::test]
+    async fn a_disabled_builtin_service_turns_its_alias_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let platform = Arc::new(FakePlatform::default());
+        let refresh = Arc::new(ScriptedRefresh::default());
+        let auth = json!({
+            "mcp:linear-2": mcp_login("https://mcp.linear.app/mcp", "linear-token"),
+        });
+        std::fs::write(dir.path().join("auth.json"), auth.to_string()).unwrap();
+        let connections = json!({ "version": 1, "connections": {
+            "linear-2": { "connectionId": "linear-2", "serviceId": "linear", "endpoint": "https://mcp.linear.app/mcp" },
+        } });
+        std::fs::write(
+            dir.path().join("mcp-connections.json"),
+            connections.to_string(),
+        )
+        .unwrap();
+        let settings = json!({ "mcpServers": { "linear": {
+            "type": "http", "url": "https://mcp.linear.app/mcp", "enabled": false,
+        } } });
+        std::fs::write(dir.path().join("settings.json"), settings.to_string()).unwrap();
+        let manager = BotManager::with_logins(
+            dir.path(),
+            Arc::clone(&platform) as Arc<dyn BotPlatform>,
+            logins(dir.path(), &platform, &refresh),
+        )
+        .unwrap();
+        let record = manager.spawn(&spec("bot-alias")).await.unwrap();
+        assert!(record.logins.is_empty());
+        assert!(platform.state().secrets.is_empty());
+    }
+
+    /// The MCP secret name carries the endpoint: reconnecting a server
+    /// to a different host writes a new secret, and the old one keeps
+    /// the old host's token for the bots whose rules still name it.
+    #[test]
+    fn mcp_secret_names_carry_the_endpoint() {
+        let endpoint = "https://alpha.example.org/mcp";
+        // Names that differ only in punctuation get distinct secrets.
+        assert_ne!(
+            mcp_secret_name("mcp:foo-bar", endpoint, "OWNER"),
+            mcp_secret_name("mcp:foo_bar", endpoint, "OWNER")
+        );
+        // The same id on two endpoints gets two secrets.
+        assert_ne!(
+            mcp_secret_name("mcp:foo", endpoint, "OWNER"),
+            mcp_secret_name("mcp:foo", "https://other.example.org/mcp", "OWNER")
+        );
+        // A long server name still fits the platform's 255-character
+        // limit, and the truncation cannot collide: the id hash keeps
+        // long ids apart.
+        let long = format!("mcp:{}", "s".repeat(400));
+        let long_name = mcp_secret_name(&long, endpoint, "OWNER");
+        assert!(long_name.len() <= 255, "{}", long_name.len());
+        assert!(long_name.starts_with("PRIME_AGENT_LOGIN_MCP_S"));
+        assert!(long_name.ends_with("_OWNER"));
+        // The same id and endpoint share one name across owners' refreshes.
+        assert_eq!(
+            mcp_secret_name("mcp:foo", endpoint, "OWNER"),
+            mcp_secret_name("mcp:foo", endpoint, "OWNER")
+        );
+        // The injection's secret follows its endpoint, and the
+        // unqualified name rides along with the same token.
+        let credential =
+            serde_json::from_value::<AuthCredential>(mcp_login(endpoint, "token")).unwrap();
+        let injection = super::mcp_injection("mcp:foo", "OWNER", &credential).unwrap();
+        assert_eq!(
+            injection.secrets[0].0,
+            mcp_secret_name("mcp:foo", endpoint, "OWNER")
+        );
+        assert_eq!(
+            injection.secrets[1],
+            (
+                mcp_secret_name_without_endpoint("mcp:foo", "OWNER"),
+                "token".to_string()
+            )
+        );
+        assert_ne!(injection.secrets[0].0, injection.secrets[1].0);
+        let moved = serde_json::from_value::<AuthCredential>(mcp_login(
+            "https://other.example.org/mcp",
+            "token",
+        ))
+        .unwrap();
+        let moved = super::mcp_injection("mcp:foo", "OWNER", &moved).unwrap();
+        assert_ne!(moved.secrets[0].0, injection.secrets[0].0);
+        assert_eq!(
+            moved.rules.keys().collect::<Vec<_>>(),
+            ["other.example.org"]
+        );
+    }
+
+    /// A candidate whose refresh fails frees its host slot in the same
+    /// pass: the next login that fits takes it, so a broken login never
+    /// wastes the platform's host limit on a sandbox that cannot use it.
+    #[tokio::test]
+    async fn a_failed_mcp_candidate_frees_its_host_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let platform = Arc::new(FakePlatform::default());
+        platform.state().key_hosts = 30;
+        let refresh = Arc::new(ScriptedRefresh::default());
+        // Alpha is expired: the refresh cannot hand out a token.
+        let mut alpha = mcp_login("https://alpha.example.org/mcp", "alpha-token");
+        alpha["expires"] = json!(now_ms() - MINUTE);
+        let mut document = serde_json::Map::new();
+        document.insert(
+            "anthropic".to_string(),
+            serde_json::to_value(login("a-1", "r-1", now_ms() + 480 * MINUTE)).unwrap(),
+        );
+        document.insert("mcp:alpha".to_string(), alpha);
+        document.insert(
+            "mcp:beta".to_string(),
+            mcp_login("https://beta.example.org/mcp", "beta-token"),
+        );
+        std::fs::write(
+            dir.path().join("auth.json"),
+            Value::Object(document).to_string(),
+        )
+        .unwrap();
+        let manager = BotManager::with_logins(
+            dir.path(),
+            Arc::clone(&platform) as Arc<dyn BotPlatform>,
+            logins(dir.path(), &platform, &refresh),
+        )
+        .unwrap();
+        let mut bot = spec("bot-slot");
+        bot.model = Some("anthropic/claude-sonnet-4-5".into());
+        let record = manager.spawn(&bot).await.unwrap();
+
+        // Alpha expired and freed its slot; beta took it in the same pass.
+        assert_eq!(record.logins, ["anthropic", "mcp:beta"]);
+        let state = platform.state();
+        let rules = &state.creates[0].network_rules;
+        assert_eq!(rules.len(), 32);
+        assert!(rules.contains_key("beta.example.org"));
+        assert!(!rules.contains_key("alpha.example.org"));
+        assert!(state.secrets.contains_key(&mcp_secret_name(
+            "mcp:beta",
+            "https://beta.example.org/mcp",
+            "OWNER"
+        )));
+        assert!(!state.secrets.contains_key(&mcp_secret_name(
+            "mcp:alpha",
+            "https://alpha.example.org/mcp",
+            "OWNER"
+        )));
+    }
+
+    /// A login whose refresh lands on a different endpoint than the one
+    /// the host fit reserved stays home: its new host was never checked
+    /// against the rules.
+    #[tokio::test]
+    async fn a_login_that_moves_endpoints_stays_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let platform = Arc::new(FakePlatform::default());
+        let refresh = Arc::new(ScriptedRefresh::default());
+        // The stored login is due and points at alpha; the scripted
+        // refresh hands out a credential for the other host.
+        let mut due = mcp_login("https://alpha.example.org/mcp", "alpha-token");
+        due["expires"] = json!(now_ms() + 3 * MINUTE);
+        due["refresh"] = json!("alpha-refresh");
+        *refresh.0.lock().unwrap() = Some(
+            serde_json::from_value(mcp_login("https://other.example.org/mcp", "alpha-token-2"))
+                .unwrap(),
+        );
+        let mut document = serde_json::Map::new();
+        document.insert("mcp:alpha".to_string(), due);
+        document.insert(
+            "anthropic".to_string(),
+            serde_json::to_value(login("a-1", "r-1", now_ms() + 480 * MINUTE)).unwrap(),
+        );
+        std::fs::write(
+            dir.path().join("auth.json"),
+            Value::Object(document).to_string(),
+        )
+        .unwrap();
+        let manager = BotManager::with_logins(
+            dir.path(),
+            Arc::clone(&platform) as Arc<dyn BotPlatform>,
+            logins(dir.path(), &platform, &refresh),
+        )
+        .unwrap();
+        let mut bot = spec("bot-move");
+        bot.model = Some("anthropic/claude-sonnet-4-5".into());
+        let record = manager.spawn(&bot).await.unwrap();
+
+        assert_eq!(record.logins, ["anthropic"]);
+        let state = platform.state();
+        let rules = &state.creates[0].network_rules;
+        assert!(!rules.contains_key("alpha.example.org"));
+        assert!(!rules.contains_key("other.example.org"));
     }
 }

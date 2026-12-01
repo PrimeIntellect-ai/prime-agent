@@ -239,13 +239,13 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
     CommandSpec::new(&["config"], "config", "Configure package resources"),
     CommandSpec::new(
         &["factory"],
-        "factory <list|import|export>",
+        "factory <list|validate|compile|convert|import|export>",
         "Share and run factory machines from the machine library",
     )
     .description(
-        "Machines are MACHINE.md templates (frontmatter plus a fenced machine-spec block) \
-resolved from the bundled library shipped inside the runtime, then from the personal \
-library under the agent dir. Run one with `await rlm.factory.run(\"<name>\")` from a session.",
+        "Machine directories use machine.toml, Markdown prompts, and Python states; \
+MACHINE.md templates remain supported. Use validate and compile to check a directory \
+before converting or running a machine.",
     ),
     CommandSpec::new(
         &["factory", "list"],
@@ -257,6 +257,12 @@ library under the agent dir. Run one with `await rlm.factory.run(\"<name>\")` fr
 files that fail the parser skip with a warning.",
     )
     .options(&["--json  Print JSON"]),
+    CommandSpec::new(&["factory", "validate"], "factory validate <dir> [--json]", "Check a machine directory")
+        .description("Loads machine.toml and every file it names, then checks types, ports, routes, joins, reachability, and prompt placeholders.")
+        .options(&["--json  Print JSON"]),
+    CommandSpec::new(&["factory", "compile"], "factory compile <dir> [--param name=value]...", "Print the canonical spec for a machine directory")
+        .options(&["--param <name=value>  A start parameter; repeat for each"]),
+    CommandSpec::new(&["factory", "convert"], "factory convert <MACHINE.md|name> --out <dir> [--json]", "Convert a MACHINE.md machine into a directory"),
     CommandSpec::new(
         &["factory", "import"],
         "factory import <path> [--json]",
@@ -327,9 +333,17 @@ the bots.github setting, and the git author.",
     .options(&["--json  Print the refresh rows as JSON (bots refresh only)"]),
 ];
 
-/// Command names that once existed and now print removal guidance.
-pub const REMOVED_COMMAND_NAMES: &[&str] =
-    &["app", "daemon", "install", "manage", "remove", "uninstall"];
+/// Command names that print guidance to the replacement command instead of
+/// starting a session.
+pub const REMOVED_COMMAND_NAMES: &[&str] = &[
+    "app",
+    "daemon",
+    "install",
+    "machine",
+    "manage",
+    "remove",
+    "uninstall",
+];
 
 pub fn public_command_names() -> Vec<&'static str> {
     COMMAND_SPECS
@@ -350,13 +364,30 @@ const TOP_LEVEL_OPTION_GROUPS: &[OptionGroup] = &[
         options: &[
             ("-p, --print", "Print a response and exit"),
             (
-                "--mode <text|json|rpc|acp|daemon>",
+                "--mode <text|json|rpc|acp|a2a|daemon>",
                 "Select the output mode (default: text)",
             ),
             ("--cwd <dir>", "Use a specific working directory"),
             ("--offline", "Disable startup network operations"),
             ("--verbose", "Force verbose startup"),
             ("--daemon-socket <path>", "Use a specific daemon socket"),
+            (
+                "--a2a-host <host>",
+                "Bind address for --mode a2a (default: 127.0.0.1)",
+            ),
+            ("--a2a-port <port>", "Port for --mode a2a (default: 7800)"),
+            (
+                "--a2a-max-contexts <n>",
+                "Most live --mode a2a conversations (default: 64)",
+            ),
+            (
+                "--a2a-public-url <url>",
+                "Public URL of a TLS front for --mode a2a",
+            ),
+            (
+                "--a2a-clients <file>",
+                "JSON file of --mode a2a client names to tokens",
+            ),
         ],
     },
     OptionGroup {
@@ -365,10 +396,6 @@ const TOP_LEVEL_OPTION_GROUPS: &[OptionGroup] = &[
             ("--provider <name>", "Select a model provider"),
             ("--model <id>", "Select a model"),
             ("--api-key <key>", "Use an API key for this run"),
-            (
-                "--models <patterns>",
-                "Set comma-separated models for cycling",
-            ),
             (
                 "--thinking <level>",
                 "Set reasoning: off, minimal, low, medium, high, xhigh, max",

@@ -245,6 +245,22 @@ pub(crate) fn is_always_on_adaptive_thinking_model(model_id: &str) -> bool {
         || model_id.contains("opus-5.5")
 }
 
+/// The `thinking` payload a model needs when thinking is OFF.
+///
+/// `None` for a model that thinks every turn: it takes no field, and an
+/// explicit `disabled` is a 400. Sonnet 5.5 rejects `disabled` too but does
+/// accept `between_tools`, which is how it turns thinking off between tool
+/// calls - the value Anthropic's own error names.
+pub(crate) fn thinking_disabled_payload(model_id: &str) -> Option<serde_json::Value> {
+    if is_always_on_adaptive_thinking_model(model_id) {
+        return None;
+    }
+    if model_id.contains("sonnet-5-5") || model_id.contains("sonnet-5.5") {
+        return Some(json!({ "type": "between_tools" }));
+    }
+    Some(json!({ "type": "disabled" }))
+}
+
 /// Check if a model supports adaptive thinking (Opus 4.6+, Sonnet 4.6+, Haiku 5+). Haiku 5.x
 /// rejects `thinking: {type: "enabled", budget_tokens}` with a 400, like the other 5.x families.
 pub(crate) fn supports_adaptive_thinking(model_id: &str) -> bool {
@@ -573,20 +589,20 @@ impl Provider for AnthropicMessagesProvider {
 mod always_on_adaptive_thinking_tests {
     use super::is_always_on_adaptive_thinking_model;
 
+    /// Which ids take always-on adaptive thinking: those reject `thinking: disabled` and sampling
+    /// params, the rest still accept them.
     #[test]
-    fn always_on_models_reject_thinking_disabled_and_sampling_params() {
-        assert!(is_always_on_adaptive_thinking_model("claude-fable-5"));
-        assert!(is_always_on_adaptive_thinking_model("claude-mythos-5"));
-        assert!(is_always_on_adaptive_thinking_model("claude-opus-5-5"));
-        assert!(is_always_on_adaptive_thinking_model(
-            "anthropic/claude-opus-5.5"
-        ));
-    }
-
-    #[test]
-    fn optional_thinking_models_still_accept_disabled() {
-        assert!(!is_always_on_adaptive_thinking_model("claude-opus-5"));
-        assert!(!is_always_on_adaptive_thinking_model("claude-sonnet-5"));
+    fn always_on_adaptive_thinking_follows_the_model_id() {
+        for (id, always_on) in [
+            ("claude-fable-5", true),
+            ("claude-mythos-5", true),
+            ("claude-opus-5-5", true),
+            ("anthropic/claude-opus-5.5", true),
+            ("claude-opus-5", false),
+            ("claude-sonnet-5", false),
+        ] {
+            assert_eq!(is_always_on_adaptive_thinking_model(id), always_on, "{id}");
+        }
     }
 }
 

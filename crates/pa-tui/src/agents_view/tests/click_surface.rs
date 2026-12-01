@@ -246,6 +246,8 @@ fn a_click_clears_the_exit_hint_and_the_armed_delete_confirm() {
 fn long_session_names_clip_to_the_name_column() {
     let (mode, index) = mode_with_row(&"a".repeat(100), "mock-1");
     let layout = build_layout(&mode.rows, 120);
+    // The widened name column (the machine and bot rows' chip-prefixed
+    // names cut off at 28 cells): 40 cells.
     assert_eq!(layout.name_width, 40);
     assert_eq!(layout.model_width, 12);
     let line = mode.render_row(&mode.rows[index], &layout, 120, false);

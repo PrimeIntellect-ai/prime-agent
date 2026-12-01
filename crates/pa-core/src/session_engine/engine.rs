@@ -2,7 +2,7 @@
 //! The session subscribes persistence listeners on the caller's reactor, so
 //! `create_session` is async.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use pa_agent::agent::{Agent, AgentInitialState, AgentOptions};
@@ -45,7 +45,7 @@ pub struct SessionEngineConfig {
     pub additional_prompt_paths: Vec<String>,
     pub extra_builtin_skill_overrides: Vec<String>,
     pub rlm_subagent_host: Option<Arc<dyn super::rlm_host::RlmSubagentHost>>,
-    pub rlm_usage_store: Option<Arc<dyn super::rlm_usage::RlmChildUsageStore>>,
+    pub usage_store: Option<Arc<dyn super::usage_store::UsageStore>>,
     /// The daemon-owned agent inbox whose `rlm.inbox.read`/`rlm.inbox.count`
     /// host requests register when supplied; daemonless embeddings pass
     /// `None` and keep their direct notice-row steering.
@@ -59,6 +59,13 @@ pub struct SessionEngineConfig {
     /// Whether this session is a factory state's child (its spawn carried a
     /// factory run tag); selects the child prompt's factory line.
     pub factory_child: bool,
+    /// A factory child's output contract (its spawn's `factoryContract`):
+    /// registers the child's `factory.emit` and `factory.inputs`, and
+    /// selects the child prompt's emit line when it declares outputs.
+    pub factory_contract: Option<serde_json::Value>,
+    /// Whether this session is a refinement child: its final message is the
+    /// proposal its parent applies, and its kernel refuses harness writes.
+    pub refine_child: bool,
     /// Whether the session runs without a daemon: nothing outside the
     /// session itself (no scheduler, no bash-completion wake) starts a
     /// turn. Set explicitly by the embedding; print sessions are
@@ -92,6 +99,15 @@ pub struct SessionEngineConfig {
     /// Fires when the kernel's last live background `bash()` handle
     /// settles; `None` installs nothing.
     pub on_background_work_settled: Option<crate::kernel::shared::BackgroundWorkSettledCallback>,
+    /// The session's shared cell wake: the embedding fires it to end a
+    /// running cell's wait early when a user message or inbox arrival must
+    /// reach the session. `None` creates a private, never-fired one (cells
+    /// still auto-background at their wait budget).
+    pub cell_wake: Option<Arc<crate::kernel::cell_wake::CellWake>>,
+    /// Receives the late completion of an auto-backgrounded cell; the
+    /// embedding lands it as a notice. `None` drops the outcome (the cell
+    /// still runs on).
+    pub on_background_cell: Option<crate::kernel::shared::BackgroundCellCallback>,
     /// The daemonless kernel-notice wake (TS `resumeIfIdle`): with it
     /// the engine registers the `bash.completed`/`bash.consumed`/
     /// `factory.progress` handlers whose in-process sinks steer the notice
@@ -124,7 +140,7 @@ pub struct SessionEngine {
     pub skill_diagnostics: Vec<crate::skills::ResourceDiagnostic>,
     pub prompt_templates: Vec<PromptTemplate>,
     pub agents_files: Vec<crate::resources::ContextFile>,
-    pub system_prompt: String,
+    system_prompt_inputs: SystemPromptInputs,
     /// The same instance the kernel `goal.*` host handlers reach, so `/goal`
     /// and `goal.complete()` observe one state machine.
     pub goal_driver: std::sync::Arc<tokio::sync::Mutex<super::goal_driver::GoalDriver>>,
@@ -137,9 +153,8 @@ pub struct SessionEngine {
     pub turn_boundary: std::sync::Arc<super::turn_boundary::TurnBoundaryRequests>,
     /// `None` when telemetry is disabled or the session is not depth 0.
     pub telemetry: Option<std::sync::Arc<super::telemetry::SessionTelemetry>>,
-    /// The kernel `rlm.spawn` handler registers spawn targets into it; the
-    /// embedding wires the child-observation sink onto it after the build.
-    pub rlm_usage: std::sync::Arc<super::rlm_usage::RlmChildUsageAttributions>,
+    /// The session's durable usage store.
+    pub usage_store: std::sync::Arc<dyn super::usage_store::UsageStore>,
     /// The factory host bridge (`/factory` view lane): the daemon/TUI
     /// request surface over the kernel's factory runs, built from the
     /// session facts captured in `create_session` (the #3184 capture
@@ -156,6 +171,57 @@ pub struct SessionEngine {
     /// loops the graph and keeps a dropped session's kernel process alive
     /// until the process exits.
     pub(crate) provisioner: std::sync::Arc<crate::kernel::provisioner::IpythonKernelProvisioner>,
+}
+
+/// Everything the session's system prompt is built from except the
+/// model, captured at creation: the creation and every model switch build
+/// through [`SystemPromptInputs::build`], so only the model-dependent parts
+/// (the image-input line, the per-model prompt extras) change.
+struct SystemPromptInputs {
+    settings: crate::settings::SettingsManager,
+    /// Only the prompt fields: the replacement prompt, the appended
+    /// prompt, and the AGENTS.md context files.
+    resources: crate::resources::LoadedResources,
+    skills: Vec<crate::skills::Skill>,
+    selected_tools: Vec<String>,
+    cwd: String,
+    messages_path: Option<String>,
+    generic_mcp_servers: Vec<String>,
+    rlm_depth: u32,
+    factory_child: Option<crate::prompts::FactoryChild>,
+    refine_child: bool,
+    daemonless: bool,
+    can_spawn: bool,
+    agent_dir: PathBuf,
+}
+
+impl SystemPromptInputs {
+    /// The prompt for `model`, plus the model-prompt map's errors.
+    fn build(&self, model: &super::turn_boundary::ModelInfo) -> (String, Vec<String>) {
+        let model_prompts = crate::prompts::model_prompts::load_model_prompts(
+            Some(&format!("{}/{}", model.provider, model.id)),
+            &self.agent_dir,
+        );
+        let system_prompt = crate::prompts::system_prompt::build_system_prompt(
+            &crate::prompts::system_prompt::BuildSystemPromptOptions {
+                settings: &self.settings,
+                resources: &self.resources,
+                skills: &self.skills,
+                selected_tools: self.selected_tools.iter().map(String::as_str).collect(),
+                model_prompt_extras: model_prompts.extras.as_deref(),
+                model_input: &model.input,
+                cwd: self.cwd.clone(),
+                messages_path: self.messages_path.clone(),
+                generic_mcp_servers: self.generic_mcp_servers.clone(),
+                rlm_depth: self.rlm_depth,
+                factory_child: self.factory_child,
+                refine_child: self.refine_child,
+                daemonless: self.daemonless,
+                can_spawn: self.can_spawn,
+            },
+        );
+        (system_prompt, model_prompts.errors)
+    }
 }
 
 /// Skill overrides for built-in integrations the user is not logged into,
@@ -232,19 +298,39 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     if let Some(traces) = traces {
         session_manager.on_persist(Box::new(move |path| traces.persisted(path)));
     }
-    let wiring = super::runtime_wiring::wire_session_runtime(
+    // A factory child's accepted outputs live beside its session file,
+    // where the parent's executor reads them. A daemon worker's engine
+    // session is not persisted (the worker owns the durable file), so the
+    // conversation-log path gives the directory there. A `--no-session`
+    // print child has neither; its in-memory manager is pinned to the
+    // child's own directory, the spawn handle's `session_dir`.
+    let factory_outputs_dir = session_manager
+        .get_session_file()
+        .or(config.conversation_log_path.as_deref())
+        .and_then(Path::parent)
+        .unwrap_or_else(|| session_manager.get_session_dir())
+        .to_path_buf();
+    let mut wiring = super::runtime_wiring::wire_session_runtime(
         session_manager,
         &config.agent_dir,
         super::runtime_wiring::RlmWiring {
             model_registry: None,
             subagent_host: config.rlm_subagent_host.clone(),
-            usage_store: config.rlm_usage_store.clone(),
+            usage_store: config.usage_store.clone(),
             progress_note_emit: config.progress_note_emit.clone(),
             inbox: config.inbox.clone(),
         },
         config.queued_goal_context_purge.clone(),
         config.cron_store.clone(),
     );
+    if let Some(contract) = config.factory_contract.clone() {
+        super::factory_host::register_factory_emit_host_handlers(
+            contract,
+            factory_outputs_dir,
+            config.cwd.clone(),
+            &mut wiring.handlers,
+        );
+    }
 
     // A handle that outlives the move into the resource loader: the
     // refinement gate and the system prompt read it.
@@ -482,11 +568,15 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         .await
         .map_err(|join| anyhow::anyhow!("websearch key resolve join failed: {join}"))?
     };
-    // The cell time limit: daemon-backed sessions arm the settings default
-    // (60s, `0` disables); daemonless sessions keep `await bash()`
-    // unbounded by design (#3523), so their cells are never interrupted.
+    // The cell wait budget: daemon-backed sessions arm the settings default
+    // (60s, `0` disables); a cell that outlives it auto-backgrounds (it keeps
+    // running; its completion lands in the inbox). Daemonless sessions keep
+    // `await bash()` unbounded by design (#3523), so no budget arms there.
     let cell_timeout_ms =
         super::runtime_wiring::arm_cell_timeout_ms(config.daemonless, python_cell_timeout_ms);
+    // The session's cell wake: an embedding-supplied one (the daemon worker
+    // fires it on user/inbox arrivals), else a private never-fired one.
+    let cell_wake = config.cell_wake.clone().unwrap_or_default();
     let provisioner = super::runtime_wiring::kernel_provisioner(
         session_id.clone(),
         handlers,
@@ -498,11 +588,15 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         websearch_env,
         session_artifact_dir,
         cell_timeout_ms,
+        cell_wake,
+        config.on_background_cell.clone(),
         on_restore,
         config.on_background_work_settled.clone(),
         on_unavailable_skills,
         on_bootstrap_result,
         config.kernel_ready_gate.clone(),
+        config.daemonless,
+        config.refine_child,
     );
     let mut tools = config.tools.clone();
     if !tools.iter().any(|tool| tool.name() == PYTHON_TOOL_NAME) {
@@ -552,37 +646,47 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         });
     }
 
-    let model_prompts = crate::prompts::model_prompts::load_model_prompts(
-        Some(&format!("{}/{}", model_info.provider, model_info.id)),
-        &config.agent_dir,
-    );
-    if !model_prompts.errors.is_empty() {
+    let system_prompt_inputs = SystemPromptInputs {
+        settings: refinement_settings.reopen(),
+        resources: crate::resources::LoadedResources {
+            agents_files: resources.agents_files.clone(),
+            system_prompt: resources.system_prompt.clone(),
+            append_system_prompt: resources.append_system_prompt.clone(),
+            ..Default::default()
+        },
+        skills: model_visible_skills.clone(),
+        selected_tools: active_tool_names.clone(),
+        cwd: cwd.display().to_string(),
+        messages_path: conversation_log.clone(),
+        generic_mcp_servers,
+        // A spawned child's prompt must read "depth: N (not root)" with
+        // the child-agent reply doctrine, never the root identity.
+        rlm_depth: config.rlm_depth.unwrap_or(0),
+        // An empty contract (a state with no outputs) has nothing to emit.
+        factory_child: config.factory_child.then_some(
+            if config.factory_contract.as_ref().is_some_and(|contract| {
+                pa_factory::Contract::from_json(contract)
+                    .is_ok_and(|contract| !contract.outputs.is_empty())
+            }) {
+                crate::prompts::FactoryChild::Emit
+            } else {
+                crate::prompts::FactoryChild::FinalMessage
+            },
+        ),
+        refine_child: config.refine_child,
+        daemonless: config.daemonless,
+        can_spawn: config.rlm_subagent_host.is_some(),
+        agent_dir: config.agent_dir.clone(),
+    };
+    let (system_prompt, model_prompt_errors) = system_prompt_inputs.build(&model_info);
+    if !model_prompt_errors.is_empty() {
         boot_notice_rows
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(crate::prompts::model_prompts::model_prompt_error_message(
-                &model_prompts.errors,
+                &model_prompt_errors,
             ));
     }
-    let system_prompt = crate::prompts::system_prompt::build_system_prompt(
-        &crate::prompts::system_prompt::BuildSystemPromptOptions {
-            settings: &refinement_settings,
-            resources: &resources,
-            skills: &model_visible_skills,
-            selected_tools: active_tool_names.iter().map(String::as_str).collect(),
-            model_prompt_extras: model_prompts.extras.as_deref(),
-            model_input: &model_info.input,
-            cwd: cwd.display().to_string(),
-            messages_path: conversation_log.clone(),
-            generic_mcp_servers,
-            // A spawned child's prompt must read "depth: N (not root)" with
-            // the child-agent reply doctrine, never the root identity.
-            rlm_depth: config.rlm_depth.unwrap_or(0),
-            factory_child: config.factory_child,
-            daemonless: config.daemonless,
-            can_spawn: config.rlm_subagent_host.is_some(),
-        },
-    );
 
     // Captured before the digest context moves the local harness dir and
     // the loop wiring moves the session model: the factory host bridge's
@@ -690,7 +794,12 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         std::sync::Arc::clone(&request_timing_wiring),
         stream_fn,
     );
-    let side_question_stream_fn = std::sync::Arc::clone(&timing_stream_fn);
+    // The side question's agent converts with the loop default, not the
+    // session's `convert_to_llm`, so the image gate rides its stream fn.
+    let side_question_stream_fn = super::image_gate::gate_stream_fn(
+        refinement_settings.reopen(),
+        std::sync::Arc::clone(&timing_stream_fn),
+    );
     let semantic_recorder = config.semantic_edges.take().map(|identity| {
         std::sync::Arc::new(super::semantic_edges::SemanticEdgeRecorder::open(identity))
     });
@@ -706,7 +815,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         // (TS `sdk.ts` passes `sessionManager.getSessionId()`).
         session_id: Some(session_id),
         initial_state: AgentInitialState {
-            system_prompt: Some(system_prompt.clone()),
+            system_prompt: Some(system_prompt),
             model: Some(model),
             thinking_level: Some(thinking_level),
             tools: Some(tools),
@@ -790,7 +899,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     )));
     session.set_auto_refine(auto_refine_allowed, auto_refine_gates);
     session.set_agent_dir(config.agent_dir.clone());
-    session.set_usage_store(wiring.rlm_usage.store());
+    session.set_usage_store(std::sync::Arc::clone(&wiring.usage_store));
     // Keep the context descriptor even while disabled, so re-enabling can load it.
     session.harness_digest = Some(digest_context);
     session.refinement_settings = Some(refinement_settings);
@@ -907,9 +1016,6 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // whether this session reports at all).
     if let Some(telemetry) = telemetry.as_ref() {
         session.set_skill_telemetry(telemetry.clone());
-        // Same lifetime for the `rlm_child_*` session counters: the
-        // producer's flush counts through this handle.
-        wiring.rlm_usage.set_telemetry(telemetry.clone());
     }
     let goal_driver = wiring.runtime.goal_driver().clone();
     // Each row the session's durable store appends that bills a model call
@@ -917,8 +1023,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     let charge_goal = goal_driver.lock().await.billed_row_recorder();
     let charge_run = telemetry.clone();
     wiring
-        .rlm_usage
-        .store()
+        .usage_store
         .observe_billed_rows(std::sync::Arc::new(
             move |row: &crate::session::billed_row::BilledRow| {
                 charge_goal(&row.usage);
@@ -948,13 +1053,13 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         skill_diagnostics: resources.skill_diagnostics,
         prompt_templates: resources.prompts,
         agents_files: resources.agents_files,
-        system_prompt,
+        system_prompt_inputs,
         goal_driver,
         queued_goal_context_purge: config.queued_goal_context_purge.clone(),
         mcp_manager,
         turn_boundary,
         telemetry,
-        rlm_usage: wiring.rlm_usage,
+        usage_store: wiring.usage_store,
         factory_host,
         rlm_progress_notes: Arc::clone(&wiring.rlm.notes),
         provisioner,
@@ -962,18 +1067,29 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
 }
 
 impl SessionEngine {
-    /// After a model switch, the `model.info` handler and the usage
-    /// estimate's context window follow the model the session now runs.
-    pub fn update_model_facts(&self, model: &pa_types::ai::Model) {
+    /// After a model switch, the `model.info` handler, the usage
+    /// estimate's context window, and the system prompt follow the model
+    /// the session now runs. The agent loop reads the prompt when a run
+    /// starts, so a run in flight keeps its prompt and the next run reads
+    /// the new one. Model-prompt map errors were reported at creation.
+    pub async fn update_model_facts(&self, model: &pa_types::ai::Model) {
+        let model_info = super::turn_boundary::ModelInfo {
+            id: model.id.clone(),
+            provider: model.provider.clone(),
+            input: model.input.clone(),
+        };
+        let (system_prompt, _) = self.system_prompt_inputs.build(&model_info);
+        self.session.agent().set_system_prompt(system_prompt).await;
         super::turn_boundary::TurnBoundaryRequests::rebind_model_facts(
             &self.turn_boundary,
-            super::turn_boundary::ModelInfo {
-                id: model.id.clone(),
-                provider: model.provider.clone(),
-                input: model.input.clone(),
-            },
+            model_info,
             (model.context_window > 0).then_some(model.context_window),
         );
+    }
+
+    /// The system prompt the session's next run sends.
+    pub async fn system_prompt(&self) -> String {
+        self.session.agent().system_prompt().await
     }
 
     /// A weak reference for lock-free kernel liveness probes without
@@ -1082,11 +1198,12 @@ impl SessionEngine {
     }
 
     /// One factory activity over this session's live kernel: the `/factory`
-    /// view's bridge lane (graph/status/watch/run/stop/resume). A `run`
-    /// prefights the spec's declared models first (allowlist pin, request
-    /// auth) so a doomed run fails before any child spawns; then the
-    /// out-of-band frame carries the request into the kernel's executor,
-    /// which owns the run registry.
+    /// view's bridge lane (graph/status/watch/run/stop/resume, plus the
+    /// machine library's list/graph reads, and the arming-free `peek`
+    /// the all-session overview polls through). A `run` prefights the spec's
+    /// declared models first (allowlist pin, request auth) so a doomed run
+    /// fails before any child spawns; then the out-of-band frame carries
+    /// the request into the kernel's executor, which owns the run registry.
     ///
     /// # Errors
     ///
@@ -1099,9 +1216,11 @@ impl SessionEngine {
         run_id: Option<&str>,
         spec_id: Option<&str>,
         timeout_ms: Option<u64>,
+        entry: Option<&serde_json::Value>,
+        instance: Option<&serde_json::Value>,
     ) -> anyhow::Result<serde_json::Value> {
         let request = super::factory_host::FactoryActivityRequest::parse(
-            action, run_id, spec_id, timeout_ms,
+            action, run_id, spec_id, timeout_ms, entry, instance,
         )?;
         if request.action == "run" {
             let spec_id = request
@@ -1120,16 +1239,24 @@ impl SessionEngine {
                 .map_err(|join| anyhow::anyhow!("factory run preflight join failed: {join}"))?;
             preflight?;
         }
-        let manager = self
-            .provisioner
-            .manager()
-            .ok_or_else(|| anyhow::anyhow!("Kernel is not running"))?;
+        // The machines page's drill-in (`library` with a machine name) is an
+        // explicit open: it starts the kernel that builds the machine's
+        // graph. Every other action (the dock's run polling among them)
+        // never builds one.
+        let manager = if request.action == "library" {
+            self.provisioner.ensure(None, None).await?
+        } else {
+            self.provisioner
+                .manager()
+                .ok_or_else(|| anyhow::anyhow!("Kernel is not running"))?
+        };
         manager
             .factory_activity(
                 request.action,
                 request.run_id.as_deref(),
                 request.spec_id.as_deref(),
                 request.timeout_ms,
+                request.selector,
             )
             .await
     }

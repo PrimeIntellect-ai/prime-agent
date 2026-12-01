@@ -284,12 +284,6 @@ impl LinkAgentMessageController {
                 return queue_for_remote_parent(input, name);
             }
         }
-        // A delivery to one of this session's own children starts a follow-up turn there:
-        // re-arm that child's usage observation BEFORE the delivery (a fast child can
-        // settle before the await returns; a late-armed observation never bills).
-        if let Some(children) = &self.children {
-            children.observe_child_usage(&input.target).await;
-        }
         let receipt = match self.deliver_direct(&input, cancelled).await {
             DirectDelivery::Delivered(receipt) => receipt,
             DirectDelivery::Cancelled => {

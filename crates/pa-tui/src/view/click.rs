@@ -12,6 +12,9 @@ pub(crate) enum ClickAction {
     /// Toggle the card at this chat-entry index (an expandable
     /// transcript row).
     ToggleCardExpansion(usize),
+    /// Toggle the edit diff rows of the python card at this chat-entry
+    /// index (its diff summary and diff rows).
+    ToggleEditDiffs(usize),
     /// Place the caret at the clicked cell: `row` indexes the editor's
     /// visible content rows, `col` is relative to the row's text start.
     PlaceCaret {
@@ -36,6 +39,8 @@ pub(crate) enum ClickAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct WindowSection {
     pub(super) entry: usize,
+    /// The entry's own row shown at window row `from`.
+    pub(super) first: usize,
     pub(super) from: usize,
     pub(super) to: usize,
 }
@@ -134,8 +139,19 @@ impl ClickSurface {
         }
     }
 
-    pub(super) fn record_window_section(&mut self, entry: usize, from: usize, to: usize) {
-        self.window_sections.push(WindowSection { entry, from, to });
+    pub(super) fn record_window_section(
+        &mut self,
+        entry: usize,
+        first: usize,
+        from: usize,
+        to: usize,
+    ) {
+        self.window_sections.push(WindowSection {
+            entry,
+            first,
+            from,
+            to,
+        });
     }
 
     pub(super) fn note_frame(
@@ -160,7 +176,8 @@ impl ClickSurface {
 
 impl AgentView {
     /// The click target covering one screen cell of the last composed frame: `None` when not
-    /// clickable; no transcript geometry is resolved here.
+    /// clickable; no transcript geometry is resolved here (a python card row counts only that
+    /// card's own rows, to find its edit diff rows).
     pub(crate) fn click_target_at(
         &self,
         screen_row: usize,
@@ -251,6 +268,7 @@ impl AgentView {
             target,
             Some(
                 ClickAction::ToggleCardExpansion(_)
+                    | ClickAction::ToggleEditDiffs(_)
                     | ClickAction::OpenDockGroup(_)
                     | ClickAction::OpenAgentsView
             )
@@ -271,8 +289,9 @@ impl AgentView {
     /// visible tool card, bash card, or TS `Clickable` custom row
     /// (agent message, shell completion, compaction summary,
     /// refinement outcome, skill invocation, injected prompt) toggles
-    /// that row's own expansion; an inbox-notice row toggles its whole
-    /// run's. Other rows (user, assistant, status, slash, panels) are not
+    /// that row's own expansion; a python card's edit summary and diff
+    /// rows toggle only its diff rows; an inbox-notice row toggles its
+    /// whole run's. Other rows (user, assistant, status, slash, panels) are not
     /// clickable.
     fn transcript_click_target(&self, window_row: usize) -> Option<ClickAction> {
         let section = self
@@ -285,6 +304,12 @@ impl AgentView {
             return Some(ClickAction::ToggleCardExpansion(
                 self.inbox_run_head(section.entry),
             ));
+        }
+        if let ChatEntry::Tool(card) = entry {
+            let row = section.first + window_row - section.from;
+            if self.edit_diff_rows(section.entry, card).contains(&row) {
+                return Some(ClickAction::ToggleEditDiffs(section.entry));
+            }
         }
         (matches!(
             entry,

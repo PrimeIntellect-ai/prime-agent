@@ -167,6 +167,7 @@ pub enum EngineEvent {
     },
     RefineFailed {
         error: String,
+        source: pa_core::session_engine::refine::RefinementSource,
     },
 }
 
@@ -278,6 +279,13 @@ pub struct RlmSessionIdentity {
     /// The create's runtime metadata carries a factory run tag: the
     /// session runs one factory state.
     pub factory_child: bool,
+    /// The factory state's output contract from the create's runtime
+    /// metadata (`factoryContract`): the child's `factory.emit` checks
+    /// against it.
+    pub factory_contract: Option<serde_json::Value>,
+    /// The create's runtime metadata kind is `refine`: the session is a
+    /// refinement child.
+    pub refine_child: bool,
 }
 
 /// A created session's semantic-edge provenance (TS

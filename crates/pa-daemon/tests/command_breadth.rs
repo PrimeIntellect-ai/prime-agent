@@ -239,10 +239,6 @@ const WIRE_FIXTURES: &[(&str, &str)] = &[
         r#"{"type": "cycle_model", "activeSessionId": "sess"}"#,
     ),
     (
-        "set_scoped_models",
-        r#"{"type": "set_scoped_models", "activeSessionId": "sess", "scopedModels": [ ]}"#,
-    ),
-    (
         "set_thinking_level",
         r#"{"type": "set_thinking_level", "activeSessionId": "sess", "level": "high"}"#,
     ),
@@ -387,6 +383,10 @@ const WIRE_FIXTURES: &[(&str, &str)] = &[
         r#"{"type": "worker_roster_delta", "workerToken": "token", "summary": { }}"#,
     ),
     (
+        "worker_usage",
+        r#"{"type": "worker_usage", "workerToken": "token", "sessionId": "s", "entryId": "e", "usage": {"input": 1, "output": 1, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 2, "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}}}"#,
+    ),
+    (
         "get_worker_peer_transport",
         r#"{"type": "get_worker_peer_transport", "workerToken": "token", "targetActiveSessionId": "target"}"#,
     ),
@@ -433,6 +433,10 @@ const WIRE_FIXTURES: &[(&str, &str)] = &[
     (
         "spawn_bot",
         r#"{"type": "spawn_bot", "name": "b", "ownerSessionId": "o", "prompt": "p", "rlmMaxDepth": 1, "bots": true}"#,
+    ),
+    (
+        "spawn_bot",
+        r#"{"type": "spawn_bot", "name": "b", "ownerSessionId": "o", "prompt": "p", "rlmMaxDepth": 1, "cpu": 8, "memoryGb": 16}"#,
     ),
     (
         "allow_bot_spawns",

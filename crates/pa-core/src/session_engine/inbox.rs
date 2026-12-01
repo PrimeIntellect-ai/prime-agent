@@ -18,7 +18,6 @@ use serde_json::{json, Value};
 use crate::kernel::shared::{host_handler, HostRequestHandlers};
 
 use super::bash_notices::KernelNotice;
-use super::messages::{ASYNC_BASH_COMPLETION_CUSTOM_TYPE, FACTORY_PROGRESS_NOTICE_CUSTOM_TYPE};
 use pa_types::ai::UserContent;
 use pa_types::session::CustomMessage;
 
@@ -36,8 +35,9 @@ pub const INBOX_PERSISTENCE_ERROR_CLAUSE: &str =
     "(inbox persistence failed; messages are memory-only)";
 
 use pa_types::inbox_notice::{
-    INBOX_CLASS_BASH_DONE, INBOX_CLASS_CHILD_EXITED, INBOX_CLASS_CHILD_FAILED,
-    INBOX_CLASS_FACTORY_PROGRESS, INBOX_CLASS_HEARTBEAT,
+    inbox_class_for_custom_type, INBOX_CLASS_BASH_DONE, INBOX_CLASS_CELL_DONE,
+    INBOX_CLASS_CHILD_EXITED, INBOX_CLASS_CHILD_FAILED, INBOX_CLASS_FACTORY_PROGRESS,
+    INBOX_CLASS_HEARTBEAT,
 };
 
 /// The coalescing batch state the daemon's notice sink owns: the
@@ -130,16 +130,6 @@ impl InboxReadFilter {
     }
 }
 
-/// Which inbox class a kernel notice's custom type routes to, if any.
-#[must_use]
-pub fn inbox_class_for_custom_type(custom_type: &str) -> Option<&'static str> {
-    match custom_type {
-        ASYNC_BASH_COMPLETION_CUSTOM_TYPE => Some(INBOX_CLASS_BASH_DONE),
-        FACTORY_PROGRESS_NOTICE_CUSTOM_TYPE => Some(INBOX_CLASS_FACTORY_PROGRESS),
-        _ => None,
-    }
-}
-
 /// The inbox fields of one `bash.completed` or `factory.progress` notice.
 #[must_use]
 pub fn inbox_notice_fields(notice: &KernelNotice) -> Option<InboxNotice> {
@@ -166,6 +156,7 @@ pub fn inbox_notice_fields(notice: &KernelNotice) -> Option<InboxNotice> {
     let sender = match class {
         INBOX_CLASS_BASH_DONE => meta.get("command").and_then(Value::as_str),
         INBOX_CLASS_FACTORY_PROGRESS => meta.get("runId").and_then(Value::as_str),
+        INBOX_CLASS_CELL_DONE => meta.get("cellId").and_then(Value::as_str),
         _ => None,
     };
     Some(InboxNotice {
@@ -184,11 +175,11 @@ pub fn inbox_notice_fields(notice: &KernelNotice) -> Option<InboxNotice> {
 /// carries no text content.
 #[must_use]
 pub fn child_status_notice_fields(custom: &Value) -> Option<InboxNotice> {
-    let class = match custom.get("customType").and_then(Value::as_str)? {
-        super::rlm_notices::RLM_CHILD_TERMINAL_NOTICE_CUSTOM_TYPE => INBOX_CLASS_CHILD_EXITED,
-        super::rlm_notices::RLM_CHILD_FAILURE_CUSTOM_TYPE => INBOX_CLASS_CHILD_FAILED,
-        _ => return None,
-    };
+    let class = custom
+        .get("customType")
+        .and_then(Value::as_str)
+        .and_then(inbox_class_for_custom_type)
+        .filter(|class| matches!(*class, INBOX_CLASS_CHILD_EXITED | INBOX_CLASS_CHILD_FAILED))?;
     let text = match custom.get("content") {
         Some(Value::String(text)) => text.clone(),
         _ => return None,
@@ -874,8 +865,25 @@ use pa_types::inbox_notice::{INBOX_NOTICE_CUSTOM_TYPE, INBOX_NOTICE_SENDER};
 /// and the notice class for the transcript's own row class. `count` is
 /// the number the text announces (the arrival batch size, or the
 /// reminder's waiting count) for the transcript header.
+///
+/// `wakes_cell` is the arrival's wake eligibility — whether the covered
+/// batch contained anything besides bare cell completions — and
+/// `covers_cell_done` is whether the batch contained a bare cell
+/// completion: both stored once at the row render. A later cell's wake
+/// predicate reads `wakes_cell` (a restored row without the bit is
+/// conservatively wakeable), and the quiescence observation reads
+/// `covers_cell_done` so a pending cell-done delivery is never reported
+/// as zero outstanding work (a restored row without the bit counts
+/// conservatively).
 #[must_use]
-pub fn create_inbox_notice_row(text: &str, class: &str, count: usize, timestamp: u64) -> Value {
+pub fn create_inbox_notice_row(
+    text: &str,
+    class: &str,
+    count: usize,
+    wakes_cell: bool,
+    covers_cell_done: bool,
+    timestamp: u64,
+) -> Value {
     json!({
         "role": "custom",
         "customType": INBOX_NOTICE_CUSTOM_TYPE,
@@ -885,6 +893,8 @@ pub fn create_inbox_notice_row(text: &str, class: &str, count: usize, timestamp:
             "sender": INBOX_NOTICE_SENDER,
             "class": class,
             "count": count,
+            "wakesCell": wakes_cell,
+            "coversCellDone": covers_cell_done,
         },
         "timestamp": timestamp,
     })
@@ -1833,11 +1843,18 @@ mod tests {
             "[inbox 14:03 UTC] 1 new message (bash-done); total waiting: 3. Read them with msgs = await rlm.inbox.read(). {INBOX_PERSISTENCE_ERROR_CLAUSE}"
         );
         let reminder = format!("{} {INBOX_PERSISTENCE_ERROR_CLAUSE}", reminder_notice(3));
-        for (class, count, text) in [
-            (INBOX_NOTICE_CLASS_ARRIVAL, 1, arrival),
-            (INBOX_NOTICE_CLASS_REMINDER, 3, reminder),
+        for (class, count, text, covers_cell_done) in [
+            (INBOX_NOTICE_CLASS_ARRIVAL, 1, arrival, true),
+            (INBOX_NOTICE_CLASS_REMINDER, 3, reminder, false),
         ] {
-            let row = create_inbox_notice_row(&text, class, count, 1_730_000_000_000);
+            let row = create_inbox_notice_row(
+                &text,
+                class,
+                count,
+                true,
+                covers_cell_done,
+                1_730_000_000_000,
+            );
             // Whole-object equality: the exact wire shape, no extra keys,
             // every field present at once.
             let expected = json!({
@@ -1845,7 +1862,13 @@ mod tests {
                 "customType": INBOX_NOTICE_CUSTOM_TYPE,
                 "content": text.clone(),
                 "display": true,
-                "details": { "sender": INBOX_NOTICE_SENDER, "class": class, "count": count },
+                "details": {
+                    "sender": INBOX_NOTICE_SENDER,
+                    "class": class,
+                    "count": count,
+                    "wakesCell": true,
+                    "coversCellDone": covers_cell_done,
+                },
                 "timestamp": 1_730_000_000_000u64,
             });
             assert_eq!(row, expected, "the {class} notice row");

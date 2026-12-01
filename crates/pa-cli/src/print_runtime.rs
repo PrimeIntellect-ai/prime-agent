@@ -67,6 +67,13 @@ impl crate::mode::Runtime for PrintRuntime {
                     Ok(1)
                 }
             },
+            AppMode::A2a => match run_a2a_mode(options) {
+                Ok(code) => Ok(code),
+                Err(error) => {
+                    eprintln!("Error: {error:#}");
+                    Ok(1)
+                }
+            },
             AppMode::Rpc => match run_rpc_mode(options) {
                 Ok(code) => Ok(code),
                 Err(error) => {
@@ -105,7 +112,7 @@ async fn acp_mode_main(options: &RunOptions) -> Result<i32, String> {
     crate::interactive_mode::ensure_daemon_running(&socket_path, &options.config.cwd)
         .await
         .map_err(|error| format!("{error:#}"))?;
-    let (actual_cwd, create) = daemon_acp_create(options)?;
+    let (actual_cwd, create) = headless_daemon_create(options)?;
     pa_daemon::acp::daemon::run_daemon_attached_acp_mode(pa_daemon::acp::daemon::DaemonAcpOptions {
         socket_path,
         actual_cwd,
@@ -116,24 +123,109 @@ async fn acp_mode_main(options: &RunOptions) -> Result<i32, String> {
     .map_err(|error| format!("{error:#}"))
 }
 
-/// The ACP daemon session's create (TS main.ts `defaultSessionConfig` +
-/// the startup create): the session the flags select, client-owned only
-/// for `--no-session`, plus the session's cwd. The worker opens and
-/// leases the selected file itself.
-fn daemon_acp_create(
+/// The `--mode a2a` server: resolve the bearer token, ensure a supervisor
+/// is listening, and serve until a signal or the daemon goes away.
+fn run_a2a_mode(options: &RunOptions) -> Result<i32, String> {
+    if options.session.fork.is_some()
+        || options.session.resume.is_some()
+        || options.session.resume_bare
+        || options.session.continue_recent
+    {
+        return Err(
+            "--mode a2a gives every conversation its own session; --fork, --resume, and --continue do not apply"
+                .to_string(),
+        );
+    }
+    // The token leaves the environment before the runtime starts threads:
+    // the supervisor spawn and every worker's launch env read it.
+    let configured = std::env::var(crate::config::ENV_A2A_TOKEN)
+        .ok()
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty());
+    std::env::remove_var(crate::config::ENV_A2A_TOKEN);
+    // A single token is one implicit client.
+    let single = |token: String| std::collections::BTreeMap::from([("default".to_string(), token)]);
+    let (clients, minted_token_dir) = match (&options.a2a.clients_file, configured) {
+        (Some(_), Some(_)) => {
+            return Err(format!(
+                "--a2a-clients and {} both name the A2A clients; set one",
+                crate::config::ENV_A2A_TOKEN
+            ))
+        }
+        (Some(path), None) => {
+            let text = std::fs::read_to_string(path)
+                .map_err(|error| format!("reading --a2a-clients {path}: {error}"))?;
+            let clients = serde_json::from_str(&text).map_err(|error| {
+                format!(
+                    "--a2a-clients {path} must be a JSON object of client name to token: {error}"
+                )
+            })?;
+            (clients, None)
+        }
+        (None, Some(token)) => (single(token), None),
+        (None, None) => (
+            single(format!(
+                "{}{}",
+                uuid::Uuid::new_v4().simple(),
+                uuid::Uuid::new_v4().simple()
+            )),
+            Some(options.config.agent_dir.clone()),
+        ),
+    };
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    rt.block_on(async {
+        crate::telemetry_notice::print_if_due(&options.config);
+        let socket_path =
+            crate::config::resolve_daemon_socket_path(options.daemon_socket.as_deref());
+        crate::interactive_mode::ensure_daemon_running(&socket_path, &options.config.cwd)
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+        let (_, create) = headless_daemon_create(options)?;
+        pa_daemon::a2a::run_daemon_attached_a2a_mode(pa_daemon::a2a::A2aOptions {
+            socket_path,
+            bind_host: options
+                .a2a
+                .host
+                .clone()
+                .unwrap_or_else(|| "127.0.0.1".to_string()),
+            bind_port: options.a2a.port.unwrap_or(7800),
+            clients,
+            minted_token_dir,
+            max_contexts: options.a2a.max_contexts.unwrap_or(64),
+            public_url: options.a2a.public_url.clone(),
+            product_version: crate::config::version().to_string(),
+            create,
+        })
+        .await
+        .map_err(|error| format!("{error:#}"))
+    })
+}
+
+/// The headless daemon session's create for ACP and print (TS main.ts
+/// `defaultSessionConfig` and the startup create): the session the flags
+/// select, plus the session's cwd. The worker opens and leases the selected file
+/// itself. TS `isClientOwnedDaemonSession`: an ACP session is client-owned
+/// only for `--no-session`; a print session always is, so it ends with
+/// the run.
+pub(crate) fn headless_daemon_create(
     options: &RunOptions,
 ) -> Result<(std::path::PathBuf, pa_types::daemon::DaemonCommand), String> {
     use pa_types::daemon::DaemonSessionLifecycle;
     let config = &options.config;
     let session_dir = replacement_session_dir(options);
-    let (cwd, session_path, lifecycle) = if options.session.no_session {
-        (
-            config.cwd.clone(),
-            None,
-            DaemonSessionLifecycle::ClientOwned,
-        )
+    let resident = matches!(options.app_mode, AppMode::Acp | AppMode::A2a);
+    let lifecycle = if resident && !options.session.no_session {
+        DaemonSessionLifecycle::Resident
     } else {
-        let (cwd, session_path) = match select_headless_session(options)? {
+        DaemonSessionLifecycle::ClientOwned
+    };
+    let (cwd, session_path) = if options.session.no_session {
+        (config.cwd.clone(), None)
+    } else {
+        match select_headless_session(options)? {
             HeadlessSession::Fork(source) => {
                 let fork = pa_core::session::manager::SessionManager::fork_from(
                     &source,
@@ -150,22 +242,29 @@ fn daemon_acp_create(
                 Some(path),
             ),
             HeadlessSession::Fresh => (config.cwd.clone(), None),
-        };
-        (cwd, session_path, DaemonSessionLifecycle::Resident)
+        }
     };
     // The CLI session flags, under the TS `runtimeConfigFromArgs`
-    // names. `--api-key` stays off: the create config is persisted.
+    // names.
     let mut create_config = serde_json::json!({
         "cwd": cwd.display().to_string(),
         "sessionDir": session_dir.display().to_string(),
         // The telemetry execution mode (TS main.ts `executionMode: appMode`).
-        "executionMode": "acp",
+        "executionMode": options.app_mode.as_str(),
     });
     if let Some(provider) = &config.provider {
         create_config["provider"] = serde_json::json!(provider);
     }
     if let Some(model) = &config.model {
         create_config["model"] = serde_json::json!(model);
+    }
+    // ACP and A2A keep `--api-key` off their resident creates, whose config
+    // is persisted; the run-scoped print session carries it like the
+    // interactive create.
+    if !resident {
+        if let Some(api_key) = &config.api_key {
+            create_config["apiKey"] = serde_json::json!(api_key);
+        }
     }
     if let Some(thinking) = config.thinking {
         create_config["thinking"] = serde_json::json!(thinking.wire_name());
@@ -381,6 +480,19 @@ impl From<HeadlessEngine> for pa_daemon::rpc::session::RpcEngineHandle {
 }
 
 fn run_print_mode(options: &RunOptions) -> Result<i32, String> {
+    // TS main.ts `useDaemonClient`: with a daemon running, print drives a
+    // daemon session, so the daemon holds the session lease and family
+    // peers list and message it; without one, print stays daemonless. Two
+    // inputs the daemon create cannot carry keep the run daemonless:
+    // `--goal`, and the inline faux script of the in-process verification
+    // seam (the daemon seam takes a script file).
+    if options.config.initial_goal.is_none()
+        && std::env::var_os("PRIME_AGENT_FAUX_SCRIPT").is_none()
+    {
+        if let Some(exit_code) = crate::print_daemon::run_print_mode_via_daemon(options)? {
+            return Ok(exit_code);
+        }
+    }
     with_print_runtime(options, |options, lease| {
         Box::pin(print_mode_main(options, lease))
     })
@@ -520,6 +632,9 @@ pub(crate) struct ChildEngineOverrides {
     pub spawned_by_request_id: Option<String>,
     /// The spawn carried a factory run tag.
     pub factory_child: bool,
+    /// The factory state's output contract from the spawn's run tag: the
+    /// child's `rlm.factory.emit` checks against it.
+    pub factory_contract: Option<serde_json::Value>,
 }
 
 /// A child's model source: a real-provider child carries its resolved
@@ -541,6 +656,7 @@ pub(crate) struct HeadlessEmbeddingFields {
     pub(crate) extra_host_handlers: Option<pa_core::kernel::shared::HostRequestHandlers>,
     pub(crate) rlm_depth: Option<u32>,
     pub(crate) factory_child: bool,
+    pub(crate) factory_contract: Option<serde_json::Value>,
     pub(crate) bash_wake: pa_core::session_engine::bash_notices::BashNoticeWake,
     /// The RPC mode's wake handle, carried onto the engine handle so the
     /// queue-pump listener parks on it; `None` outside the RPC embedding.
@@ -597,6 +713,10 @@ pub(crate) fn headless_embedding_fields(embedding: &HeadlessEmbedding) -> Headle
             embedding,
             HeadlessEmbedding::Child(overrides) if overrides.factory_child
         ),
+        factory_contract: match embedding {
+            HeadlessEmbedding::Child(overrides) => overrides.factory_contract.clone(),
+            HeadlessEmbedding::Root { .. } | HeadlessEmbedding::Rpc { .. } => None,
+        },
         bash_wake,
         rpc_bash_wake,
         on_late_sent_agent_message,
@@ -792,6 +912,7 @@ pub(crate) async fn build_headless_engine_with(
         extra_host_handlers,
         rlm_depth,
         factory_child,
+        factory_contract,
         bash_wake,
         rpc_bash_wake,
         on_late_sent_agent_message,
@@ -830,6 +951,8 @@ pub(crate) async fn build_headless_engine_with(
     };
     let engine = pa_core::session_engine::engine::create_session(
         pa_core::session_engine::engine::SessionEngineConfig {
+            cell_wake: None,
+            on_background_cell: None,
             on_late_sent_agent_message,
             cron_store: None,
             semantic_edges,
@@ -860,12 +983,14 @@ pub(crate) async fn build_headless_engine_with(
                 .collect(),
             extra_builtin_skill_overrides: vec![],
             rlm_subagent_host,
-            rlm_usage_store: None,
+            usage_store: None,
 
             inbox: None,
             progress_note_emit: None,
             rlm_depth,
             factory_child,
+            factory_contract,
+            refine_child: false,
             daemonless: true,
             model_info: Some(model.clone()),
             // The kernel boots in the background at creation; a spawned
@@ -1206,9 +1331,15 @@ async fn select_model(
             flag_provider.is_none_or(|provider| model.provider.eq_ignore_ascii_case(provider))
         })
         .collect();
-    pa_core::models::find_preferred_default_model(&candidates)
-        .or_else(|| candidates.first())
-        .cloned()
+    let live_models: Vec<Model> = registry
+        .live_prime_inference_models()
+        .into_iter()
+        .filter(|model| {
+            flag_provider.is_none_or(|provider| model.provider.eq_ignore_ascii_case(provider))
+        })
+        .collect();
+    pa_core::models::find_preferred_default_model(&candidates, &live_models)
+        .or_else(|| candidates.first().cloned())
         .ok_or_else(|| match flag_provider {
             Some(provider) => format!("No available models for provider \"{provider}\". Check models.json and provider authentication."),
             None => "No authenticated models available. Configure a provider or select a model explicitly.".to_string(),
@@ -1403,39 +1534,10 @@ fn session_open_guard(
             })
             .map_err(|error| format!("Could not check active sessions: {error:#}"))?;
         if list.success {
-            let target = pa_daemon::lease::canonical_session_path(session_path);
-            for row in list
-                .data
-                .and_then(|data| data.get("sessions").cloned())
-                .and_then(|sessions| sessions.as_array().cloned())
-                .unwrap_or_default()
+            if let Some(refusal) =
+                crate::print_daemon::live_session_refusal(list.data.as_ref(), session_path)
             {
-                let Some(file) = row.get("sessionFile").and_then(serde_json::Value::as_str) else {
-                    continue;
-                };
-                if pa_daemon::lease::canonical_session_path(std::path::Path::new(file)) != target {
-                    continue;
-                }
-                let active_session_id = row
-                    .get("activeSessionId")
-                    .or_else(|| row.get("id"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default();
-                // The descriptive refusal (operator-directed): attach to the live session instead
-                // of reopening its file.
-                let message = match pa_tui::session_open_error::holder_from_roster(
-                    std::slice::from_ref(&row),
-                    &target,
-                ) {
-                    Some(holder) => {
-                        pa_tui::session_open_error::already_active_error(&holder, &target)
-                    }
-                    None => format!(
-                        "Session is already active in {active_session_id}: {}",
-                        target.display()
-                    ),
-                };
-                return Err(message);
+                return Err(refusal);
             }
         }
     }
@@ -1771,40 +1873,19 @@ async fn run_prompts(
     if let Some(subscription) = unsubscribe {
         subscription.unsubscribe().await;
     }
-    let state = engine.session.agent().state().await;
-    let messages: Vec<pa_types::session::AgentMessage> =
-        state.messages.iter().filter_map(json_round_trip).collect();
-    let result = pa_core::session_engine::headless::select_headless_terminal_result(&messages);
     // The print-mode exit contract: json mode never derives the exit code from the
-    // terminal selection — only the autonomous gates exit non-zero; text mode prints
-    // the primary message (error to stderr with exit 1, settled answer to stdout).
+    // terminal selection — only the autonomous gates exit non-zero.
     let mut exit_code = 0;
     if !json_mode {
-        let goal = engine.goal_state().await;
-        let cap_reason = pa_core::session_engine::goal_driver::CONTINUATION_NO_PROGRESS_CAP_REASON;
-        if goal.status == pa_types::goal::GoalStatus::Error
-            && goal.last_error.as_deref() == Some(cap_reason)
-            && goal.updated_at != goal_updated_at_start
-        {
-            eprintln!("{cap_reason}");
-            exit_code = 1;
-        }
-        if let Some(primary) = result.primary {
-            if let Some(stderr) = primary.stderr_text(&mut exit_code) {
-                eprintln!("{stderr}");
-            }
-            if exit_code == 0 {
-                if let Some(text) = primary.stdout_text() {
-                    println!("{text}");
-                }
-            }
-        }
-        for outcome in result.compaction_outcomes {
-            eprintln!("{}", outcome.content);
-            if outcome.outcome == "failed" {
-                exit_code = 1;
-            }
-        }
+        emit_goal_cap_result(
+            &engine.goal_state().await,
+            goal_updated_at_start,
+            &mut exit_code,
+        );
+        let state = engine.session.agent().state().await;
+        let messages: Vec<pa_types::session::AgentMessage> =
+            state.messages.iter().filter_map(json_round_trip).collect();
+        emit_text_terminal_result(&messages, &mut exit_code);
     }
     // The autonomous contract applies to both output modes.
     if let Some(stderr) = autonomous.exit_stderr().await {
@@ -1812,6 +1893,57 @@ async fn run_prompts(
         exit_code = 1;
     }
     Ok(exit_code)
+}
+
+/// The text-mode goal outcome: a goal this run drove into the no-progress
+/// cap prints the cap reason to stderr and exits 1. A cap an earlier run
+/// left (`updated_at` unchanged since the run started) stays silent. Both
+/// print paths apply it before the terminal result.
+pub(crate) fn emit_goal_cap_result(
+    goal: &pa_types::goal::GoalState,
+    goal_updated_at_start: Option<u64>,
+    exit_code: &mut i32,
+) {
+    let cap_reason = pa_core::session_engine::goal_driver::CONTINUATION_NO_PROGRESS_CAP_REASON;
+    if goal.status == pa_types::goal::GoalStatus::Error
+        && goal.last_error.as_deref() == Some(cap_reason)
+        && goal.updated_at != goal_updated_at_start
+    {
+        eprintln!("{cap_reason}");
+        *exit_code = 1;
+    }
+}
+
+/// The text-mode report of a failed refinement; json mode streams the
+/// `refine_failed` event instead. Both print paths print it.
+pub(crate) fn emit_refinement_failure(error: &str) {
+    eprintln!("pa-cli: refinement failed: {error}");
+}
+
+/// The text-mode terminal output: the selected primary message (an error to
+/// stderr with exit 1, the settled answer to stdout) and the compaction
+/// outcomes after it. Both print paths read the session's messages into it.
+pub(crate) fn emit_text_terminal_result(
+    messages: &[pa_types::session::AgentMessage],
+    exit_code: &mut i32,
+) {
+    let result = pa_core::session_engine::headless::select_headless_terminal_result(messages);
+    if let Some(primary) = result.primary {
+        if let Some(stderr) = primary.stderr_text(exit_code) {
+            eprintln!("{stderr}");
+        }
+        if *exit_code == 0 {
+            if let Some(text) = primary.stdout_text() {
+                println!("{text}");
+            }
+        }
+    }
+    for outcome in result.compaction_outcomes {
+        eprintln!("{}", outcome.content);
+        if outcome.outcome == "failed" {
+            *exit_code = 1;
+        }
+    }
 }
 
 #[cfg(test)]

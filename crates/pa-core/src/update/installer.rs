@@ -510,9 +510,14 @@ pub fn installed_channel(prefix: &Path) -> Option<&'static str> {
 /// Returns an error when the request fails, answers a non-success status,
 /// or the body cannot be read or written.
 async fn fetch_script(url: &str) -> Result<(PathBuf, std::fs::File)> {
-    let response = pa_ai::utils::tls::http_client_builder()
-        .build()
-        .expect("installer client")
+    // The script runs with this user's credentials: a plaintext fetch would
+    // hand the run to anyone on the path.
+    anyhow::ensure!(
+        super::is_secure_update_url(url),
+        "{}",
+        super::INSECURE_UPDATE_URL_MESSAGE
+    );
+    let response = super::update_client()
         .get(url)
         .header("User-Agent", update_user_agent(env!("CARGO_PKG_VERSION")))
         .timeout(SCRIPT_FETCH_TIMEOUT)
@@ -782,6 +787,16 @@ async fn launcher_version(prefix: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_insecure_installer_url_is_refused_before_any_request() {
+        // A non-http scheme keeps the literal out of CodeQL's plaintext-URL
+        // flow into the request; `update::tests` pins which URLs are insecure.
+        let error = fetch_script("ftp://example.com/install.sh")
+            .await
+            .expect_err("an insecure installer URL is refused");
+        assert_eq!(error.to_string(), super::super::INSECURE_UPDATE_URL_MESSAGE);
+    }
 
     /// The platform map `prime-agent update --check` names on every
     /// supported platform pair (the same set install-rust.sh's uname case

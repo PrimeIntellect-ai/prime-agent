@@ -59,7 +59,10 @@ print(rows[0]["status"] if rows else "MISSING")
 ' "$tag"
 }
 for _ in $(seq 1 120); do
-  status=$(status_of)
+  # A blip in `prime images list` or a non-JSON body must not abort the
+  # wait under set -e: the server-side build can still finish, so the
+  # failed read counts as one unknown status and the loop tries again.
+  status=$(status_of) || status=UNKNOWN
   case "$status" in
     COMPLETED) break ;;
     FAILED|CANCELLED) fail "image build $status" ;;
@@ -97,4 +100,4 @@ if [[ -n "$id" ]]; then
 else
   say "Sandbox created but its id was not read back; delete it by label if it lingers"
 fi
-say "Done. Bots default to $ref."
+say "Done. Bots boot $ref when PRIME_AGENT_BOT_IMAGE names it."

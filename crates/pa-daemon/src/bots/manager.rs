@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
+use futures::stream::{self, StreamExt};
 use pa_core::auth::PRIME_INFERENCE_PROVIDER_ID;
 use pa_core::cron::parse_iso_millis;
 use serde_json::{json, Value};
@@ -24,12 +25,13 @@ use super::platform::{
 use super::registry::{BotRecord, BotRegistry, BotStatus};
 use super::version::{self, Install, ReleaseSource};
 use super::{
-    bot_label, login_label, owner_label, sha256_hex, BotSpec, BOT_IMAGE_ENV, BOT_LABEL,
-    DEFAULT_BOT_IMAGE, GITHUB_LABEL, LOGIN_LABEL_PREFIX,
+    bot_label, login_label, owner_label, resolve_bot_image, sha256_hex, BotSpec, BOT_IMAGE_ENV,
+    BOT_LABEL, GITHUB_LABEL, LOGIN_LABEL_PREFIX,
 };
 
-/// The budget for one wake, create, or pause.
-const OPERATION_BUDGET: Duration = Duration::from_mins(15);
+/// The budget for one wake, create, pause, or in-place refresh. The
+/// CLI's whole-pass timeout is sized from it.
+pub const OPERATION_BUDGET: Duration = Duration::from_mins(15);
 /// Delete-cascade sweeps: a child the guest creates mid-delete is caught
 /// by the next listing; the delete ends once a sweep finds nothing left.
 const DESCENDANT_SWEEPS: usize = 3;
@@ -38,6 +40,9 @@ const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(15);
 /// Attempts for one platform call that answers 409, 429, 5xx, or a network
 /// error: about 30 s of backoff, so a busy account's rate limit passes.
 const RETRY_ATTEMPTS: u32 = 10;
+/// How many bots the boot reconcile settles at once: the per-bot platform
+/// calls run with small bounded concurrency instead of one at a time.
+const BOOT_RECONCILE_BOTS_AT_ONCE: usize = 4;
 
 /// The guest settings merge, run by the bootstrap script through the
 /// `BOT_SETTINGS_PY` environment variable. It writes the owner's
@@ -94,7 +99,14 @@ def settings_update(settings):
         settings = {}
     settings.setdefault("factory", {})["enabled"] = os.environ["BOT_FACTORY_ENABLED"] == "true"
     if os.environ.get("BOT_MCP_SERVERS"):
-        settings.setdefault("mcpServers", {}).update(json.loads(os.environ["BOT_MCP_SERVERS"]))
+        # A null (or non-object) mcpServers is normalized, not trusted:
+        # setdefault would keep it and the update below would raise,
+        # exiting the bootstrap before the daemon starts.
+        mcp = settings.get("mcpServers")
+        if not isinstance(mcp, dict):
+            mcp = {}
+            settings["mcpServers"] = mcp
+        mcp.update(json.loads(os.environ["BOT_MCP_SERVERS"]))
     if os.environ.get("BOT_NESTED_JSON"):
         # This bot may spawn bots: the guest spawn gate opens. An explicit
         # non-object "bots" value is normalized, not trusted.
@@ -110,11 +122,14 @@ locked_update(os.path.join(os.environ["HOME"], ".prime/agent/settings.json"), se
 
 if os.environ.get("BOT_NESTED_JSON"):
     # The nested-spawn context lands next to the guest registry, where the
-    # daemon reads it fresh at every spawn.
+    # daemon reads it fresh at every spawn. A temp file plus an atomic
+    # replace keeps a crash from leaving a torn context behind.
     nested = os.path.join(os.environ["HOME"], ".prime/agent/bots/nested.json")
     os.makedirs(os.path.dirname(nested), exist_ok=True)
-    with open(nested, "w") as file:
+    temp = nested + ".tmp" + str(os.getpid())
+    with open(temp, "w") as file:
         file.write(os.environ["BOT_NESTED_JSON"])
+    os.replace(temp, nested)
 
 
 def connections_update(store):
@@ -309,11 +324,14 @@ home = os.environ["HOME"]
 locked_update(os.path.join(home, ".prime/agent/settings.json"), settings_update)
 locked_update(os.path.join(home, ".prime/agent/auth.json"), auth_update)
 # The nested context lands next to the guest registry, where the daemon
-# reads it fresh at every spawn.
+# reads it fresh at every spawn. A temp file plus an atomic replace keeps
+# a crash from leaving a torn context behind.
 nested = os.path.join(home, ".prime/agent/bots/nested.json")
 os.makedirs(os.path.dirname(nested), exist_ok=True)
-with open(nested, "w") as file:
+temp = nested + ".tmp" + str(os.getpid())
+with open(temp, "w") as file:
     file.write(os.environ["BOT_NESTED_JSON"])
+os.replace(temp, nested)
 PY
 "#;
 
@@ -342,10 +360,22 @@ impl Drop for AttachGuard {
 pub enum BotRefresh {
     /// The bot runs this binary's version now; the upgraded record.
     Refreshed(BotRecord),
-    /// The bot no longer ran when its turn came, so nothing was done; the
-    /// record as it was left (a paused bot installs on its next wake).
-    Skipped(BotRecord),
+    /// The bot was left exactly as it was: a guest that no longer ran
+    /// (or that paused while this refresh waited for its lock), or one
+    /// that runs a turn or background work. The record is its state, and
+    /// `report` is what the pass says in its row: the live status the
+    /// probe observed, `busy` for a guest mid-work, or `unknown` when
+    /// the probe could not resolve the bot's sandbox. A skipped bot
+    /// installs the version on its next wake.
+    Skipped(BotRecord, &'static str),
 }
+
+/// The install's own busy re-check refused the daemon stop: the guest
+/// started work while the install ran, so it was left exactly as it was
+/// and upgrades on its next wake.
+#[derive(Debug, thiserror::Error)]
+#[error("the bot guest started work while the install ran; it upgrades on its next wake")]
+struct InstallBusy;
 
 /// The bot lifecycle for one Prime account. Lives in the supervisor process.
 pub struct BotManager {
@@ -357,7 +387,10 @@ pub struct BotManager {
     attached: Arc<Mutex<HashMap<String, usize>>>,
     image: String,
     /// The owner's agent dir: its `factory.enabled` carries into the bot.
-    agent_dir: PathBuf,
+    pub(super) agent_dir: PathBuf,
+    /// One client for the relay's registration and delete endpoints,
+    /// built once (a per-call client buys nothing).
+    relay_client: Option<reqwest::Client>,
 }
 
 impl BotManager {
@@ -385,11 +418,19 @@ impl BotManager {
             logins: Arc::new(logins),
             locks: Mutex::new(HashMap::new()),
             attached: Arc::new(Mutex::new(HashMap::new())),
-            image: std::env::var(BOT_IMAGE_ENV)
-                .ok()
-                .filter(|image| !image.is_empty())
-                .unwrap_or_else(|| DEFAULT_BOT_IMAGE.to_string()),
+            image: resolve_bot_image(std::env::var(BOT_IMAGE_ENV).ok().as_deref()),
             agent_dir: agent_dir.to_path_buf(),
+            // The relay calls are best effort, so a client that cannot be
+            // built only skips them (as a per-call build failure did).
+            relay_client: pa_ai::utils::tls::http_client_builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(REGISTRATION_TIMEOUT)
+                .build()
+                .map_err(|error| {
+                    eprintln!("pa-daemon: bots: the relay client could not be built: {error}");
+                    error
+                })
+                .ok(),
         })
     }
 
@@ -455,6 +496,12 @@ impl BotManager {
         if record.logins.is_empty() {
             return;
         }
+        // Inside a bot the guest's auth holds placeholders, never
+        // refreshable tokens: the owner's Mac refreshes the login secrets
+        // the child's rules reference.
+        if super::nested::NestedContext::read(&self.agent_dir).is_some() {
+            return;
+        }
         self.logins
             .tick(&record.logins.iter().cloned().collect())
             .await;
@@ -504,9 +551,15 @@ impl BotManager {
         for bot in self.list() {
             let bot_lock = self.lock_for(&bot.bot_id);
             let _held = bot_lock.lock().await;
-            let Ok(record) = self.record(&bot.bot_id) else {
+            let Ok(mut record) = self.record(&bot.bot_id) else {
                 continue;
             };
+            // A mirrored child row belongs to its parent bot's daemon,
+            // which provisions its rules. Its sandbox id is a guest
+            // claim: this account's policy never reaches it from here.
+            if !self.manages(&record) {
+                continue;
+            }
             let Some(sandbox_id) = record
                 .sandbox_id
                 .clone()
@@ -530,18 +583,16 @@ impl BotManager {
             let mut credentials_rules = None;
             match outcome {
                 Ok((rules, logins, relay_host)) => {
+                    // The refresher follows the logins the new rules carry,
+                    // and the relay host they now carry.
+                    record.logins = logins;
+                    record.pause_rule_host = relay_host;
                     let running = record.status == BotStatus::Running;
-                    let watch = running && !logins.is_empty();
+                    let watch = running && !record.logins.is_empty();
                     if record.bots {
                         credentials_rules = Some(rules);
                     }
-                    // The refresher follows the logins the new rules carry,
-                    // and the relay host they now carry.
-                    let updated = self.update(&record.bot_id, |record| {
-                        record.logins = logins;
-                        record.pause_rule_host = relay_host;
-                    });
-                    if let Err(error) = updated {
+                    if let Err(error) = self.commit(&record) {
                         failures.push(format!("{}: {error:#}", record.name));
                     } else if watch {
                         self.watch_logins();
@@ -564,6 +615,23 @@ impl BotManager {
         failures
     }
 
+    /// The owner's nested-spawn limits from this daemon's settings:
+    /// `bots.maxBots`, `bots.maxCpu`, and `bots.maxMemoryGb`, the values
+    /// a bots-capable bot's context carries into its guest.
+    async fn nested_limits(&self) -> Result<(usize, u32, u32)> {
+        let agent_dir = self.agent_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            let settings = pa_core::settings::SettingsManager::create(&agent_dir, &agent_dir);
+            (
+                settings.get_bots_max_bots() as usize,
+                settings.get_bots_max_cpu(),
+                settings.get_bots_max_memory_gb(),
+            )
+        })
+        .await
+        .context("the bots limits read failed")
+    }
+
     /// Rewrite a running bot's guest nested context from `rules`: the same
     /// write `allow_spawns` performs, so the children see the current
     /// credentials, not the bootstrap-time snapshot.
@@ -573,18 +641,13 @@ impl BotManager {
         sandbox_id: &str,
         rules: BTreeMap<String, pa_sandbox::HeaderRule>,
     ) -> Result<()> {
-        let agent_dir = self.agent_dir.clone();
-        let max_bots = tokio::task::spawn_blocking(move || {
-            pa_core::settings::SettingsManager::create(&agent_dir, &agent_dir).get_bots_max_bots()
-                as usize
-        })
-        .await
-        .context("the bots.maxBots read failed")?;
+        let (max_bots, max_cpu, max_memory_gb) = self.nested_limits().await?;
         let context = super::nested::NestedContext {
             bot_id: record.bot_id.clone(),
             owner_session_id: record.owner_session_id.clone(),
-            depth: 1,
             max_bots,
+            max_cpu,
+            max_memory_gb,
             network_rules: rules,
         };
         let team = self.sandbox_key_and_team().await?.1;
@@ -635,7 +698,8 @@ impl BotManager {
     /// Adopt the guest session's live model and thinking into the record
     /// (from its `get_state` summary): the /bots row shows them, and the
     /// next create provisions the model's provider key. A summary without
-    /// a model, or an unknown bot, leaves the registry alone.
+    /// a model leaves the record alone. Lifecycle steps never write the
+    /// model, so a concurrent lifecycle step keeps the adopted one.
     ///
     /// # Errors
     /// Returns an error when the registry cannot be written.
@@ -643,16 +707,70 @@ impl BotManager {
         let Some((model, thinking)) = guest_model_choice(state) else {
             return Ok(());
         };
-        if self.get(bot_id).is_none() {
+        let mut registry = lock(&self.registry);
+        let Some(record) = registry.get(bot_id) else {
+            return Ok(());
+        };
+        // A `"default"` (unset) level keeps the record's thinking: the
+        // summary cannot tell a deliberate clear from never-set, and the
+        // record's seeds a new session.
+        let thinking = thinking.or_else(|| record.thinking.clone());
+        if record.model == model && record.thinking == thinking {
             return Ok(());
         }
-        self.update(bot_id, |record| {
-            // A `"default"` (unset) level keeps the record's thinking: the
-            // summary cannot tell a deliberate clear from never-set, and the
-            // record's seeds a new session.
-            record.thinking = thinking.or_else(|| record.thinking.take());
+        registry.update(bot_id, None, |record| {
             record.model = model;
+            record.thinking = thinking;
         })?;
+        Ok(())
+    }
+
+    /// Refuse a sandbox size above the owner's caps (`bots.maxCpu`,
+    /// `bots.maxMemoryGb`), naming the cap, before any create runs. An
+    /// omitted size reads as the small platform default, so a cap below
+    /// the default refuses the default too. Inside a bot, the owner's
+    /// caps ride the nested context: the guest's own settings never
+    /// widen them.
+    ///
+    /// # Errors
+    /// Returns an error when the effective size is above its cap, or the
+    /// caps cannot be read.
+    async fn assert_within_size_caps(
+        &self,
+        cpu: Option<u32>,
+        memory_gb: Option<u32>,
+    ) -> Result<()> {
+        let cpu = cpu.unwrap_or_else(super::platform::default_cpu_cores);
+        let memory_gb = memory_gb.unwrap_or_else(super::platform::default_memory_gb);
+        let agent_dir = self.agent_dir.clone();
+        let nested = super::nested::NestedContext::read(&self.agent_dir);
+        let (max_cpu, max_memory_gb) = tokio::task::spawn_blocking(move || {
+            nested.map_or_else(
+                || {
+                    let settings =
+                        pa_core::settings::SettingsManager::create(&agent_dir, &agent_dir);
+                    (
+                        settings.get_bots_max_cpu(),
+                        settings.get_bots_max_memory_gb(),
+                    )
+                },
+                |context| (context.max_cpu, context.max_memory_gb),
+            )
+        })
+        .await
+        .context("the bots size-cap settings read failed")?;
+        if cpu > max_cpu {
+            bail!(
+                "the bot's cpu={cpu} exceeds bots.maxCpu {max_cpu}: pass a smaller cpu or raise \
+                 bots.maxCpu in the daemon settings.json"
+            );
+        }
+        if memory_gb > max_memory_gb {
+            bail!(
+                "the bot's memory_gb={memory_gb} exceeds bots.maxMemoryGb {max_memory_gb}: \
+                 pass a smaller memory_gb or raise bots.maxMemoryGb in the daemon settings.json"
+            );
+        }
         Ok(())
     }
 
@@ -668,6 +786,8 @@ impl BotManager {
         if self.get(&spec.bot_id).is_some() {
             return self.ensure_running_locked(&spec.bot_id).await;
         }
+        self.assert_within_size_caps(spec.cpu, spec.memory_gb)
+            .await?;
         let label = bot_label(&spec.bot_id);
         let existing = retry(|| self.platform.list(&label)).await?;
         if existing.iter().any(|sandbox| !sandbox.status.is_terminal()) {
@@ -676,7 +796,8 @@ impl BotManager {
                 spec.bot_id
             );
         }
-        self.insert(BotRecord {
+        let now = now_ms();
+        lock(&self.registry).put(BotRecord {
             bot_id: spec.bot_id.clone(),
             name: spec.name.clone(),
             owner_session_id: spec.owner_session_id.clone(),
@@ -688,7 +809,7 @@ impl BotManager {
             version: version::local_version().to_string(),
             model: spec.model.clone(),
             thinking: spec.thinking.clone(),
-            created_at: now_ms(),
+            created_at: now,
             last_turn_at: None,
             guest_session_id: String::new(),
             guest_session_file: None,
@@ -696,14 +817,19 @@ impl BotManager {
             github: spec.github,
             git_identity: spec.git_identity.clone(),
             logins: Vec::new(),
-            pause_token: Some(uuid::Uuid::new_v4().simple().to_string()),
+            status_since: Some(now),
+            running_ms: 0,
+            // The pause token is minted (and its secret written) in
+            // `ensure_running_locked`, once, only when a relay is set.
+            pause_token: None,
             pause_rule_host: None,
             bots: spec.bots,
             parent_bot_id: super::nested::NestedContext::read(&self.agent_dir)
                 .map(|context| context.bot_id),
             pause_at: None,
-            status_since: None,
-            running_ms: 0,
+            pause_held: false,
+            cpu: spec.cpu,
+            memory_gb: spec.memory_gb,
             pending_guest: None,
         })?;
         if spec.bots {
@@ -745,6 +871,13 @@ impl BotManager {
     /// under the bot's lock, so a pause that completes first is never
     /// undone.
     ///
+    /// The refresh never wakes or recreates: the install runs against the
+    /// sandbox the probe found running, and a bot that stopped being the
+    /// platform's `Running` between the probe and the install is skipped,
+    /// not resumed. A guest that runs a turn or background work is
+    /// skipped as busy for the same reason — the install stops its
+    /// daemon — and installs the version on its next wake.
+    ///
     /// # Errors
     /// Returns an error for an unknown bot, a bot another bot's daemon
     /// owns, or a failed upgrade.
@@ -754,24 +887,129 @@ impl BotManager {
         let record = self.record(bot_id)?;
         if !self.manages(&record) {
             bail!(
-                "the bot {} belongs to another bot; its parent bot refreshes it",
+                "the bot {} belongs to another bot; it upgrades on its next wake",
                 record.name
             );
         }
         if record.status != BotStatus::Running {
-            return Ok(BotRefresh::Skipped(record));
+            let status = record.status.as_str();
+            return Ok(BotRefresh::Skipped(record, status));
         }
-        // The probe never touches the registry: its mutations land on the
-        // clone, and the refresh only reads what the platform says runs.
+        // The probe resolves like every other path: it can delete an
+        // Error sandbox, drop duplicates, and record what it observed
+        // about a stale Running row, so the skip row is re-read after it.
         let mut probe = record.clone();
         let live = self.resolve_existing(&mut probe).await?;
-        if live.as_ref().map(|sandbox| sandbox.status) != Some(BotStatus::Running) {
-            let mut skipped = record;
-            skipped.status = live.map_or(BotStatus::Stopped, |sandbox| sandbox.status);
-            return Ok(BotRefresh::Skipped(skipped));
+        let Some(sandbox) = live.filter(|sandbox| sandbox.status == BotStatus::Running) else {
+            let (skipped, report) = self.skipped_after_probe(bot_id, &probe);
+            return Ok(BotRefresh::Skipped(skipped, report));
+        };
+        let mut record = self.record(bot_id)?;
+        record.sandbox_id = Some(sandbox.id.clone());
+        // A guest mid-turn loses its answer to the install's daemon stop,
+        // so a busy guest is skipped, not upgraded.
+        if self.guest_busy(&record).await {
+            return Ok(BotRefresh::Skipped(record, "busy"));
         }
-        let record = self.ensure_running_locked(bot_id).await?;
+        // The pause the probe could still have missed: re-check what the
+        // platform says before the install runs against the sandbox.
+        let rechecked = retry(|| self.platform.get(&sandbox.id)).await?;
+        if rechecked.status != BotStatus::Running {
+            record.status = rechecked.status;
+            // The observed status lands in the registry, so the /bots
+            // listing and the running-time accounting do not keep a
+            // stale Running row.
+            self.commit_observed(&record).await?;
+            return Ok(BotRefresh::Skipped(record, rechecked.status.as_str()));
+        }
+        let deadline = Instant::now() + OPERATION_BUDGET;
+        if let Err(error) = self.install_and_bootstrap(&mut record, deadline).await {
+            // The install's busy refusal leaves the guest running: the
+            // pass reports it skipped, not failed.
+            if error.downcast_ref::<InstallBusy>().is_some() {
+                return Ok(BotRefresh::Skipped(record, "busy"));
+            }
+            return Err(error);
+        }
+        let record = self.commit(&record)?;
         Ok(BotRefresh::Refreshed(record))
+    }
+
+    /// The skip row after a probe that found no live sandbox: the record
+    /// the probe left (its observations are committed), and what the row
+    /// reports. A probe that observed the sandbox paused or ended reports
+    /// that state; one that only found nothing reports `unknown`, because
+    /// a platform answer that showed no sandbox does not prove the bot
+    /// stopped, and an operator must not read a live bot as down.
+    fn skipped_after_probe(&self, bot_id: &str, probe: &BotRecord) -> (BotRecord, &'static str) {
+        let record = self.record(bot_id).unwrap_or_else(|_| probe.clone());
+        let report = if record.status == BotStatus::Running {
+            "unknown"
+        } else {
+            record.status.as_str()
+        };
+        (record, report)
+    }
+
+    /// Whether the bot's guest runs work the refresh must not kill: the
+    /// same predicate the idle pause reads, asked over the guest daemon's
+    /// own socket. Only a valid idle report allows the install: a probe
+    /// that times out, fails, or answers garbage reads as busy, so an
+    /// unreadable guest is left to upgrade on its next wake instead of
+    /// being killed mid-answer.
+    async fn guest_busy(&self, record: &BotRecord) -> bool {
+        let Some(sandbox_id) = record.sandbox_id.as_deref() else {
+            return false;
+        };
+        let env = BTreeMap::from([
+            (
+                "BOT_DAEMON_SOCKET".to_string(),
+                super::GUEST_DAEMON_SOCKET.to_string(),
+            ),
+            ("BOT_SESSION".to_string(), record.guest_session_id.clone()),
+            // The command envelope's protocol is this build's own: the
+            // guest runs the same version, so the probe speaks it.
+            (
+                "BOT_PROTOCOL_NAME".to_string(),
+                pa_types::daemon::DAEMON_PROTOCOL_NAME.to_string(),
+            ),
+            (
+                "BOT_PROTOCOL_VERSION".to_string(),
+                pa_types::daemon::DAEMON_PROTOCOL_VERSION.to_string(),
+            ),
+        ]);
+        // Short of the operation budget: a guest whose daemon hung must
+        // not stretch the refresh. The script's own socket timeout bounds
+        // it, and the whole await is wrapped: the platform exec's own
+        // wait is minutes, and the probe must not hold the bot's lock
+        // past its deadline waiting on a silent guest.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let probe = tokio::time::timeout(
+            Duration::from_secs(60),
+            self.exec_ready(
+                sandbox_id,
+                version::GUEST_STATE_SCRIPT,
+                &env,
+                None,
+                deadline,
+            ),
+        )
+        .await;
+        // Every failure reads as busy: only a valid report that answers
+        // idle lets the install run.
+        let Ok(output) = probe else {
+            return true;
+        };
+        let Ok(output) = output else {
+            return true;
+        };
+        if output.exit_code != 0 {
+            return true;
+        }
+        let Ok(state) = serde_json::from_str::<serde_json::Value>(output.stdout.trim()) else {
+            return true;
+        };
+        super::replies::guest_pause_busy_flags(&state)
     }
 
     /// Pause a bot. Records the pause checkpoint. When the platform refuses
@@ -792,14 +1030,13 @@ impl BotManager {
         if let Some(found) = sandbox.take_if(|found| found.status == BotStatus::Creating) {
             sandbox = self.poll_until_running(&found.id, deadline).await?;
             if sandbox.is_none() {
-                record = self.update(bot_id, lose_sandbox)?;
+                lose_sandbox(&mut record);
             }
         }
         let Some(sandbox) = sandbox else {
-            return self.update(bot_id, |record| {
-                record.sandbox_id = None;
-                record.status = BotStatus::Stopped;
-            });
+            record.sandbox_id = None;
+            record.status = BotStatus::Stopped;
+            return self.commit(&record);
         };
         if sandbox.status == BotStatus::Running {
             match retry(|| self.platform.pause(&sandbox.id)).await {
@@ -817,12 +1054,14 @@ impl BotManager {
                     self.platform.wait_checkpoint(&checkpoint).await?;
                     self.prune_checkpoints(&mut record).await?;
                     retry(|| self.platform.delete(&sandbox.id)).await?;
-                    return self.update(bot_id, lose_sandbox);
+                    lose_sandbox(&mut record);
+                    return self.commit(&record);
                 }
                 Err(error) => return Err(error).context("pause bot sandbox"),
             }
         }
-        self.update(bot_id, |record| record.status = BotStatus::Paused)
+        record.status = BotStatus::Paused;
+        self.commit(&record)
     }
 
     /// Delete every sandbox the bot's label names and its checkpoints, then
@@ -857,6 +1096,12 @@ impl BotManager {
                 .collect();
             let parent = super::parent_label(bot_id);
             for sandbox in retry(|| self.platform.list(&parent)).await? {
+                // Terminated sandboxes stay listed but are already gone:
+                // sweeping them again would keep every pass non-empty and
+                // redo deletes the earlier passes did.
+                if sandbox.status == BotStatus::Stopped {
+                    continue;
+                }
                 if let Some(child) = label_value(&sandbox.labels, &format!("{BOT_LABEL}:")) {
                     children.push(child);
                 }
@@ -932,7 +1177,9 @@ impl BotManager {
     /// Merge a bot's children (its daemon's `list_bots` rows) into this
     /// registry: each row upserts, a child that vanished from the rows is
     /// deleted (the bot deleted it itself). A row without a sandbox or
-    /// checkpoint never provisioned and is skipped.
+    /// checkpoint never provisioned and is skipped. A parent without the
+    /// spawns grant merges nothing: only a bot that may spawn bots has
+    /// children, so a plain bot's guest cannot inject rows.
     ///
     /// # Errors
     /// Returns an error when a vanished child cannot be deleted or the
@@ -943,7 +1190,13 @@ impl BotManager {
         // guest snapshot must not resurrect children the cascade removed.
         let parent_lock = self.lock_for(parent_bot_id);
         let _held = parent_lock.lock().await;
-        if self.get(parent_bot_id).is_none() {
+        let Some(parent) = self.get(parent_bot_id) else {
+            return Ok(());
+        };
+        // Only a bot allowed to spawn bots has children. A guest without
+        // that grant cannot make this daemon adopt rows at all, so its
+        // answer is never trusted enough to merge or delete through.
+        if !parent.bots {
             return Ok(());
         }
         let mut seen = BTreeSet::new();
@@ -1036,11 +1289,6 @@ impl BotManager {
             );
         }
         record.bots = true;
-        // The platform labels are fixed at create, so the durable marker
-        // next to the registry carries the flag for a rebuild.
-        let mut spawns = read_spawns_marker(&self.agent_dir);
-        spawns.insert(bot_id.to_string());
-        write_spawns_marker(&self.agent_dir, &spawns)?;
         // The merged policy: the current plan's rules plus the sandbox API
         // rule (the plan is what every /secrets refresh would set).
         let (credentials, logins, _) = self.guest_credentials(&record, record.github).await?;
@@ -1056,46 +1304,33 @@ impl BotManager {
             self.refresh_logins(&record).await;
             self.watch_logins();
         }
-        let agent_dir = self.agent_dir.clone();
-        let max_bots = tokio::task::spawn_blocking(move || {
-            pa_core::settings::SettingsManager::create(&agent_dir, &agent_dir).get_bots_max_bots()
-                as usize
-        })
-        .await
-        .context("the bots.maxBots read failed")?;
-        let context = super::nested::NestedContext {
-            bot_id: record.bot_id.clone(),
-            owner_session_id: record.owner_session_id.clone(),
-            depth: 1,
-            max_bots,
-            network_rules: credentials.network_rules.clone(),
-        };
-        let team = self.sandbox_key_and_team().await?.1;
-        let prime = serde_json::to_value(pa_core::auth::AuthCredential::ApiKey {
-            key: super::credentials::GUEST_API_KEY_PLACEHOLDER.to_string(),
-            prime_team: team,
-        })?;
-        let env = BTreeMap::from([
-            (
-                "BOT_NESTED_JSON".to_string(),
-                serde_json::to_string(&context)?,
-            ),
-            ("BOT_PRIME_RECORD".to_string(), prime.to_string()),
-        ]);
-        let output = self
-            .exec_ready(
-                &sandbox_id,
-                ALLOW_SPAWNS_SCRIPT,
-                &env,
-                None,
-                Instant::now() + OPERATION_BUDGET,
-            )
+        // A bot granted spawns installs its children from the guest's
+        // local-tarball copy, and children can spawn as soon as the
+        // nested context lands. A plain bot's wakes never checked the
+        // copy, so ensure it first: a checkpoint restore may have lost
+        // it, and a failed restore refuses the grant before the guest
+        // gains the spawn gate.
+        let source = ReleaseSource::resolve();
+        let local = version::local_version();
+        self.ensure_guest_tarball(
+            &sandbox_id,
+            &source,
+            local,
+            Instant::now() + OPERATION_BUDGET,
+        )
+        .await?;
+        // The same guest write `refresh_network_rules` performs for a
+        // spawning bot: the settings, the auth record, and the nested
+        // context built from the rules this call just set.
+        self.rewrite_nested_context(&record, &sandbox_id, credentials.network_rules)
             .await?;
-        check_exit("write the bot's spawn settings", &output)?;
-        self.update(bot_id, |current| {
-            current.bots = true;
-            current.logins = record.logins;
-        })
+        // The platform labels are fixed at create, so the durable marker
+        // next to the registry carries the flag for a rebuild — written
+        // only now that the grant succeeded.
+        let mut spawns = read_spawns_marker(&self.agent_dir);
+        spawns.insert(bot_id.to_string());
+        write_spawns_marker(&self.agent_dir, &spawns)?;
+        self.commit(&record)
     }
 
     /// Rebuild the cache from labels: newest live sandbox per bot wins, the
@@ -1108,10 +1343,6 @@ impl BotManager {
     /// # Errors
     /// Returns an error when listing or a duplicate delete fails.
     pub async fn reconcile_on_boot(&self) -> Result<()> {
-        let agent_dir = self.agent_dir.clone();
-        let owned_sessions = tokio::task::spawn_blocking(move || agent_dir_sessions(&agent_dir))
-            .await
-            .context("read this agent dir's sessions")?;
         let mut bot_ids = BTreeSet::new();
         // Inside a bot, the listing scope is this bot's children only: the
         // owner's own bots belong to another daemon's registry.
@@ -1120,6 +1351,10 @@ impl BotManager {
             || BOT_LABEL.to_string(),
             |context| super::parent_label(&context.bot_id),
         );
+        // The owned-session proof is read once, and only when the listing
+        // shows a bot this registry never had: the session walk and the
+        // spawn ledger are wasted work when every listed bot is known.
+        let mut owned_sessions: Option<BTreeSet<String>> = None;
         for sandbox in retry(|| self.platform.list(&scope)).await? {
             if sandbox.status.is_terminal() {
                 continue;
@@ -1133,77 +1368,109 @@ impl BotManager {
             // entirely alone: never adopted, paused, or deleted. Inside a
             // bot, the nested context names the owner its children's labels
             // carry: that match is trusted without a provable session.
-            if self.get(&bot_id).is_none()
-                && !label_value(&sandbox.labels, &format!("{BOT_LABEL}-owner:")).is_some_and(
-                    |owner| {
-                        nested
-                            .as_ref()
-                            .is_some_and(|context| context.owner_session_id == owner)
-                            || owned_sessions.contains(&owner)
-                    },
-                )
-            {
-                continue;
+            if self.get(&bot_id).is_none() {
+                let owner = label_value(&sandbox.labels, &format!("{BOT_LABEL}-owner:"));
+                let proved = match owner {
+                    Some(owner) => {
+                        owned_session(
+                            &owner,
+                            nested.as_ref(),
+                            &self.agent_dir,
+                            &mut owned_sessions,
+                        )
+                        .await?
+                    }
+                    None => false,
+                };
+                if !proved {
+                    continue;
+                }
             }
             bot_ids.insert(bot_id);
         }
         // Wakes and deletes may run meanwhile: each bot is settled under its
-        // lock, against a fresh listing and a fresh read of its record.
+        // lock, against a fresh listing and a fresh read of its record. The
+        // per-bot steps run with small bounded concurrency, so a wide
+        // registry does not settle one platform call at a time.
+        let outcomes = stream::iter(bot_ids)
+            .map(|bot_id| async move {
+                let bot_lock = self.lock_for(&bot_id);
+                let _held = bot_lock.lock().await;
+                let label = bot_label(&bot_id);
+                let mut sandboxes: Vec<BotSandbox> = retry(|| self.platform.list(&label))
+                    .await?
+                    .into_iter()
+                    .filter(|sandbox| {
+                        !sandbox.status.is_terminal() && sandbox.labels.contains(&label)
+                    })
+                    .collect();
+                sort_newest_first(&mut sandboxes);
+                let Some(chosen) = sandboxes.first() else {
+                    return Ok(None);
+                };
+                for extra in &sandboxes[1..] {
+                    eprintln!(
+                        "pa-daemon: bot {bot_id}: deleting duplicate sandbox {}",
+                        extra.id
+                    );
+                    retry(|| self.platform.delete(&extra.id)).await?;
+                }
+                if let Some(mut record) = self.get(&bot_id) {
+                    if record.parent_bot_id.is_none()
+                        && read_spawns_marker(&self.agent_dir).contains(&bot_id)
+                    {
+                        record.bots = true;
+                    }
+                    record.sandbox_id = Some(chosen.id.clone());
+                    record.status = chosen.status;
+                    self.commit_observed(&record).await?;
+                } else {
+                    let mut record = rebuilt_record(&bot_id, chosen);
+                    // The label carries the flag; the marker covers a later grant.
+                    record.bots |= record.parent_bot_id.is_none()
+                        && read_spawns_marker(&self.agent_dir).contains(&bot_id);
+                    lock(&self.registry).put(record)?;
+                }
+                Ok(Some(bot_id))
+            })
+            .buffer_unordered(BOOT_RECONCILE_BOTS_AT_ONCE)
+            .collect::<Vec<Result<Option<String>, anyhow::Error>>>()
+            .await;
         let mut settled = BTreeSet::new();
-        for bot_id in bot_ids {
-            let bot_lock = self.lock_for(&bot_id);
-            let _held = bot_lock.lock().await;
-            let label = bot_label(&bot_id);
-            let mut sandboxes: Vec<BotSandbox> = retry(|| self.platform.list(&label))
-                .await?
-                .into_iter()
-                .filter(|sandbox| !sandbox.status.is_terminal() && sandbox.labels.contains(&label))
-                .collect();
-            sort_newest_first(&mut sandboxes);
-            let Some(chosen) = sandboxes.first() else {
-                continue;
-            };
-            for extra in &sandboxes[1..] {
-                eprintln!(
-                    "pa-daemon: bot {bot_id}: deleting duplicate sandbox {}",
-                    extra.id
-                );
-                retry(|| self.platform.delete(&extra.id)).await?;
+        for outcome in outcomes {
+            if let Some(bot_id) = outcome? {
+                settled.insert(bot_id);
             }
-            if self.get(&bot_id).is_none() {
-                self.insert(rebuilt_record(&bot_id, chosen))?;
-            }
-            let spawns = read_spawns_marker(&self.agent_dir).contains(&bot_id);
-            self.update_observed(&bot_id, |record| {
-                if record.parent_bot_id.is_none() && spawns {
-                    record.bots = true;
-                }
-                record.sandbox_id = Some(chosen.id.clone());
-                record.status = chosen.status;
-            })?;
-            settled.insert(bot_id);
         }
-        for listed in self.list() {
-            if settled.contains(&listed.bot_id) {
-                continue;
-            }
-            let bot_lock = self.lock_for(&listed.bot_id);
-            let _held = bot_lock.lock().await;
-            let Some(sandbox_id) = self
-                .get(&listed.bot_id)
-                .and_then(|record| record.sandbox_id)
-            else {
-                continue;
-            };
-            match self.platform.get(&sandbox_id).await {
-                Ok(sandbox) if !sandbox.status.is_terminal() => {
-                    self.update_observed(&listed.bot_id, |record| record.status = sandbox.status)?;
+        let remaining: Vec<String> = self
+            .list()
+            .into_iter()
+            .map(|listed| listed.bot_id)
+            .filter(|bot_id| !settled.contains(bot_id))
+            .collect();
+        let outcomes = stream::iter(remaining)
+            .map(|bot_id| async move {
+                let bot_lock = self.lock_for(&bot_id);
+                let _held = bot_lock.lock().await;
+                let Some(mut record) = self.get(&bot_id) else {
+                    return Ok(());
+                };
+                let Some(sandbox_id) = record.sandbox_id.clone() else {
+                    return Ok(());
+                };
+                match self.platform.get(&sandbox_id).await {
+                    Ok(sandbox) if !sandbox.status.is_terminal() => record.status = sandbox.status,
+                    Ok(_) | Err(PlatformError::NotFound(_)) => lose_sandbox(&mut record),
+                    Err(error) => return Err(error.into()),
                 }
-                Ok(_) | Err(PlatformError::NotFound(_)) => {
-                    self.update_observed(&listed.bot_id, lose_sandbox)?;
-                }
-                Err(error) => return Err(error.into()),
-            }
+                self.commit_observed(&record).await?;
+                Ok(())
+            })
+            .buffer_unordered(BOOT_RECONCILE_BOTS_AT_ONCE)
+            .collect::<Vec<Result<(), anyhow::Error>>>()
+            .await;
+        for outcome in outcomes {
+            outcome?;
         }
         let orphans = lock(&self.registry).orphans();
         self.delete_orphans(orphans).await
@@ -1218,79 +1485,119 @@ impl BotManager {
             .ok_or_else(|| anyhow!("unknown bot {bot_id}"))
     }
 
-    /// Add a new bot's record; its status counts from now.
-    fn insert(&self, mut record: BotRecord) -> Result<()> {
-        record.status_since = Some(now_ms());
-        lock(&self.registry).put(record)
-    }
-
-    /// Change `bot_id`'s record with `change` under the registry lock, and
-    /// return the stored record. Each step changes only the fields it owns,
-    /// so a concurrent [`Self::record_turn`] or model adoption is never
-    /// overwritten. A status change stamps `status_since`, and a running
-    /// interval that ends adds to `running_ms`. Fails for an unknown bot.
-    fn update(&self, bot_id: &str, change: impl FnOnce(&mut BotRecord)) -> Result<BotRecord> {
-        self.update_closing(bot_id, false, change)
-    }
-
-    /// [`Self::update`] with a status this daemon observed on the platform,
-    /// not one it set. A running interval that ended off-process (a
-    /// self-pause while this daemon was down, a lost sandbox) ends at the
-    /// idle grace after the bot's last known activity, not now.
-    fn update_observed(
+    /// Change one record under the registry lock and persist it; returns
+    /// the stored record. A status change stamps `status_since` and closes
+    /// a running interval ([`BotRegistry::update`]).
+    pub(super) fn update(
         &self,
         bot_id: &str,
         change: impl FnOnce(&mut BotRecord),
     ) -> Result<BotRecord> {
-        self.update_closing(bot_id, true, change)
+        lock(&self.registry).update(bot_id, None, change)
     }
 
-    fn update_closing(
-        &self,
-        bot_id: &str,
-        observed: bool,
-        change: impl FnOnce(&mut BotRecord),
-    ) -> Result<BotRecord> {
-        let mut registry = lock(&self.registry);
-        let current = registry
-            .get(bot_id)
-            .cloned()
-            .ok_or_else(|| anyhow!("unknown bot {bot_id}"))?;
-        let mut record = current.clone();
-        change(&mut record);
-        if record.status != current.status {
-            let now = now_ms();
-            let end = if observed && current.status == BotStatus::Running {
-                let grace =
-                    i64::try_from(super::replies::PAUSE_GRACE.as_millis()).unwrap_or(i64::MAX);
-                current
-                    .status_since
-                    .max(current.last_turn_at)
-                    .map_or(now, |active| active.saturating_add(grace).min(now))
-            } else {
-                now
-            };
-            record.status_since = Some(end);
-            record.running_ms = current.running_ms_at(end);
-        }
-        if record != current {
-            registry.put(record.clone())?;
-        }
-        Ok(record)
+    /// Store the lifecycle fields a lifecycle step changed on its working
+    /// copy, and return the stored record. Fields written outside the
+    /// bot's lock (the settled-turn time, the adopted model) and the status
+    /// accounting stay as stored.
+    pub(super) fn commit(&self, record: &BotRecord) -> Result<BotRecord> {
+        self.update(&record.bot_id, |stored| copy_lifecycle(record, stored))
+    }
+
+    /// Like [`Self::commit`], for a status this daemon observed on the
+    /// platform, not one it set: a running interval that ended off-process
+    /// (a self-pause while this daemon was down, a lost sandbox) ends at
+    /// the platform's newest checkpoint time after it started, which a
+    /// pause takes, else now.
+    ///
+    /// # Errors
+    /// Returns an error for an unknown bot or a registry write failure.
+    async fn commit_observed(&self, record: &BotRecord) -> Result<BotRecord> {
+        let since = self
+            .get(&record.bot_id)
+            .filter(|stored| {
+                stored.status == BotStatus::Running && record.status != BotStatus::Running
+            })
+            .and_then(|stored| stored.status_since);
+        let label = bot_label(&record.bot_id);
+        let ended = match since {
+            // A failed listing ends the interval now: the estimate stays an upper bound.
+            Some(since) => retry(|| self.platform.list_checkpoints(&label))
+                .await
+                .ok()
+                .and_then(|checkpoints| {
+                    checkpoints
+                        .iter()
+                        .filter_map(|checkpoint| {
+                            crate::util::iso_to_unix_ms(&checkpoint.created_at)
+                        })
+                        .filter_map(|at| i64::try_from(at).ok())
+                        .filter(|at| *at > since)
+                        .max()
+                }),
+            None => None,
+        };
+        lock(&self.registry).update(&record.bot_id, ended, |stored| {
+            copy_lifecycle(record, stored);
+        })
     }
 
     async fn ensure_running_locked(&self, bot_id: &str) -> Result<BotRecord> {
         let deadline = Instant::now() + OPERATION_BUDGET;
         let mut record = self.record(bot_id)?;
-        // A relay-configured wake gives a bot without a pause token one
-        // (a record rebuilt from labels). A relay whose host the sandbox's
-        // rules do not carry — configured after the spawn, changed, or a
-        // record rebuilt from labels — gets its rule pushed below.
+        // A relay-configured wake makes sure the bot's pause token is
+        // minted and its platform secret written, once: a fresh mint, or
+        // an existing token whose secret the platform does not hold (a
+        // relay configured only after the token's record). The record
+        // keeps a token only once the write succeeded, and persists just
+        // that field at once, so a spawn that fails below leaves the
+        // registry a token its cleanup can find. A write that fails
+        // against a PROVEN absence drops the token — no rule is armed
+        // for a secret the platform does not hold — while a token the
+        // listing could not rule out stays: the failure may be transient,
+        // and the next wake retries. A relay whose host the sandbox's
+        // rules do not carry gets its rule pushed below.
         let relay_host = self.relay_settings().await.rule_host();
-        if relay_host.is_some() && record.pause_token.is_none() {
-            record = self.update(bot_id, |record| {
-                record.pause_token = Some(uuid::Uuid::new_v4().simple().to_string());
-            })?;
+        if relay_host.is_some() {
+            let name = pause_secret_name(&record.bot_id);
+            let token = record
+                .pause_token
+                .clone()
+                .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+            // `None` means the listing itself failed: the secret's
+            // presence stays unknown, so the write below decides.
+            let listed = if record.pause_token.is_some() {
+                self.platform.secret_present(&name).await
+            } else {
+                None
+            };
+            if listed != Some(true) {
+                match retry(|| {
+                    self.platform
+                        .put_secret(&name, &token, "Prime Agent bot relay pause token")
+                })
+                .await
+                {
+                    Ok(()) => {
+                        record.pause_token = Some(token);
+                        // Only the token: the stored record may hold
+                        // updates (a turn time, an adopted model) this
+                        // working copy predates.
+                        self.update(&record.bot_id, |stored| {
+                            stored.pause_token.clone_from(&record.pause_token);
+                        })?;
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "pa-daemon: bots: {}: the relay pause token could not be stored: {error}",
+                            record.name
+                        );
+                        if listed == Some(false) {
+                            record.pause_token = None;
+                        }
+                    }
+                }
+            }
         }
         // A resumed bot must find fresh tokens: refresh before the wake.
         self.refresh_logins(&record).await;
@@ -1298,7 +1605,7 @@ impl BotManager {
             Some(sandbox) => {
                 let woken = self.wake(sandbox, deadline).await?;
                 if woken.is_none() {
-                    record = self.update(bot_id, lose_sandbox)?;
+                    lose_sandbox(&mut record);
                 }
                 woken
             }
@@ -1309,10 +1616,9 @@ impl BotManager {
             Some(sandbox) => sandbox,
             None => self.acquire_new(&mut record, deadline).await?,
         };
-        record = self.update(bot_id, |record| {
-            record.sandbox_id = Some(sandbox.id.clone());
-            record.status = BotStatus::Running;
-        })?;
+        record.sandbox_id = Some(sandbox.id.clone());
+        record.status = BotStatus::Running;
+        record = self.commit(&record)?;
         // A reused sandbox whose rules predate the relay gets fresh ones
         // before the bootstrap arms the guest's self-pause; without them
         // every pause request would authenticate with the placeholder
@@ -1335,7 +1641,7 @@ impl BotManager {
             self.watch_logins();
         }
         self.install_and_bootstrap(&mut record, deadline).await?;
-        Ok(record)
+        self.commit(&record)
     }
 
     /// Push `record`'s fresh credentials — the relay pause rule included —
@@ -1350,10 +1656,8 @@ impl BotManager {
                 .set_network_rules(&sandbox.id, &credentials.network_rules)
         })
         .await?;
-        *record = self.update(&record.bot_id, |current| {
-            current.logins = logins;
-            current.pause_rule_host = relay_host;
-        })?;
+        record.logins = logins;
+        record.pause_rule_host = relay_host;
         Ok(())
     }
 
@@ -1365,17 +1669,20 @@ impl BotManager {
             match self.platform.get(&sandbox_id).await {
                 Ok(sandbox) if !sandbox.status.is_terminal() => {
                     if record.status == BotStatus::Running && sandbox.status != BotStatus::Running {
-                        *record = self.update_observed(&record.bot_id, |current| {
-                            current.status = sandbox.status;
-                        })?;
+                        record.status = sandbox.status;
+                        *record = self.commit_observed(record).await?;
                     }
                     return Ok(Some(sandbox));
                 }
                 Ok(sandbox) if sandbox.status == BotStatus::Error => {
                     retry(|| self.platform.delete(&sandbox_id)).await?;
+                    lose_sandbox(record);
                     lost = true;
                 }
-                Ok(_) | Err(PlatformError::NotFound(_)) => lost = true,
+                Ok(_) | Err(PlatformError::NotFound(_)) => {
+                    lose_sandbox(record);
+                    lost = true;
+                }
                 Err(error) => return Err(error.into()),
             }
         }
@@ -1396,21 +1703,17 @@ impl BotManager {
         let found = live.into_iter().next();
         match &found {
             Some(sandbox) => {
-                *record = self.update_observed(&record.bot_id, |current| {
-                    // A lost cached sandbox needs a new create idempotency
-                    // key, as in `lose_sandbox`; the found one runs the bot.
-                    if lost {
-                        current.generation += 1;
-                    }
-                    current.sandbox_id = Some(sandbox.id.clone());
-                    if current.status == BotStatus::Running && sandbox.status != BotStatus::Running
-                    {
-                        current.status = sandbox.status;
-                    }
-                })?;
+                record.sandbox_id = Some(sandbox.id.clone());
+                let was_running = self
+                    .get(&record.bot_id)
+                    .is_some_and(|current| current.status == BotStatus::Running);
+                if was_running && sandbox.status != BotStatus::Running {
+                    record.status = sandbox.status;
+                    *record = self.commit_observed(record).await?;
+                }
             }
             // No sandbox runs the bot: a running interval ended off-process.
-            None if lost => *record = self.update_observed(&record.bot_id, lose_sandbox)?,
+            None if lost => *record = self.commit_observed(record).await?,
             None => {}
         }
         Ok(found)
@@ -1586,7 +1889,12 @@ impl BotManager {
                 record
                     .older_checkpoint_ids
                     .insert(position, newest.id.clone());
-                self.record_checkpoints(record);
+                if let Err(error) = self.commit(record) {
+                    eprintln!(
+                        "pa-daemon: bot {}: could not record the newest platform checkpoint: {error:#}",
+                        record.bot_id
+                    );
+                }
             }
             return;
         }
@@ -1599,19 +1907,7 @@ impl BotManager {
         if let Some(old) = record.checkpoint_id.replace(newest.id.clone()) {
             record.older_checkpoint_ids.push(old);
         }
-        self.record_checkpoints(record);
-    }
-
-    /// Store `record`'s checkpoint list. A failure is logged: the wake
-    /// still restores from the list in hand.
-    fn record_checkpoints(&self, record: &BotRecord) {
-        let stored = self.update(&record.bot_id, |current| {
-            current.checkpoint_id.clone_from(&record.checkpoint_id);
-            current
-                .older_checkpoint_ids
-                .clone_from(&record.older_checkpoint_ids);
-        });
-        if let Err(error) = stored {
+        if let Err(error) = self.commit(record) {
             eprintln!(
                 "pa-daemon: bot {}: could not record the newest platform checkpoint: {error:#}",
                 record.bot_id
@@ -1633,10 +1929,12 @@ impl BotManager {
             .cloned()
             .collect();
         for checkpoint in candidates {
-            if !self.platform.checkpoint_durable(&checkpoint).await? {
+            // The checkpoint's own metadata sets the restore mode: one a
+            // pause froze holds memory and restores only with it.
+            let Some(meta) = self.platform.durable_checkpoint(&checkpoint).await? else {
                 continue;
-            }
-            match self.create(record, Some(&checkpoint), deadline).await {
+            };
+            match self.create(record, Some(&meta), deadline).await {
                 Ok(sandbox) => {
                     // The restore succeeded: everything older than it is
                     // superseded. A promotion defers its prune to here,
@@ -1664,21 +1962,44 @@ impl BotManager {
                 }
             }
         }
+        // A bot that already had a session never cold-boots from the
+        // image behind this point: a fresh sandbox would open a new,
+        // empty session, and the owner would keep talking to a blank bot
+        // that lost its transcript and its work. The initial spawn (no
+        // session yet) still cold-boots here.
+        if record.guest_session_file.is_some() || !record.guest_session_id.is_empty() {
+            bail!(
+                "bot {} lost its sandbox and no checkpoint could be restored; delete and \
+                 respawn it to start fresh",
+                record.name
+            );
+        }
         self.create(record, None, deadline).await
     }
 
     async fn create(
         &self,
         record: &mut BotRecord,
-        checkpoint_id: Option<&str>,
+        checkpoint: Option<&BotCheckpoint>,
         deadline: Instant,
     ) -> Result<BotSandbox> {
-        let source = match checkpoint_id {
-            Some(checkpoint) => format!("ckpt:disk:{checkpoint}"),
+        let source = match checkpoint {
+            // A memory restore is its own source, so it gets its own
+            // idempotency key: after the disk form of the same checkpoint
+            // was refused, the platform must not replay that refusal.
+            Some(checkpoint) if checkpoint.has_memory => {
+                format!("ckpt:mem:{}", checkpoint.id)
+            }
+            Some(checkpoint) => format!("ckpt:disk:{}", checkpoint.id),
             None => format!("img:{}", self.image),
         };
         let (credentials, logins, relay_host) =
             self.guest_credentials(record, record.github).await?;
+        record.logins = logins;
+        // The created sandbox's rules are the fresh credentials'; mark
+        // the relay host they carry, so a later wake pushes only when
+        // the relay changes.
+        record.pause_rule_host = relay_host;
         // Inside a bot, the labels name the Mac owner (so its bot list and
         // bots.maxBots count the children) and the spawning bot (so the
         // tree and the delete cascade find them).
@@ -1700,26 +2021,56 @@ impl BotManager {
         if record.github {
             labels.push(GITHUB_LABEL.to_string());
         }
-        labels.extend(logins.iter().map(|provider| login_label(provider)));
+        // The size rides a label too, so a registry rebuilt from labels
+        // recovers a sized spawn's size.
+        if let Some(cpu) = record.cpu {
+            labels.push(super::cpu_label(cpu));
+        }
+        if let Some(memory_gb) = record.memory_gb {
+            labels.push(super::memory_label(memory_gb));
+        }
+        labels.extend(record.logins.iter().map(|provider| login_label(provider)));
         let request = BotCreate {
             name: record.name.clone(),
             image: self.image.clone(),
             labels,
             idempotency_key: idempotency_key(&record.bot_id, record.generation, &source),
-            checkpoint_id: checkpoint_id.map(str::to_string),
+            checkpoint_id: checkpoint.map(|checkpoint| checkpoint.id.clone()),
+            // A checkpoint with memory continues from the paused state; a
+            // disk one cold-boots. The create's fresh rules and labels
+            // reach the restored sandbox either way (verified against the
+            // platform), so no egress-policy push follows.
+            restore_memory: checkpoint
+                .filter(|checkpoint| checkpoint.has_memory)
+                .map(|_| true),
             network_rules: credentials.network_rules.clone(),
+            cpu: record.cpu,
+            memory_gb: record.memory_gb,
         };
-        let created = retry(|| self.platform.create(&request)).await?;
-        *record = self.update(&record.bot_id, |current| {
-            current.logins = logins;
-            // The created sandbox's rules are the fresh credentials'; mark
-            // the relay host they carry, so a later wake pushes only when
-            // the relay changes.
-            current.pause_rule_host = relay_host;
-            current.pending_guest = Some(credentials);
-            current.sandbox_id = Some(created.id.clone());
-            current.status = created.status;
-        })?;
+        let created = match retry_create(|| self.platform.create(&request)).await {
+            Ok(created) => created,
+            // The checkpoint held memory after all (its metadata said it
+            // did not): restore it with its memory under the memory key.
+            // The refusal is permanent and surfaces from any attempt, so
+            // this runs whether the disk create failed at once or after
+            // a transient fault.
+            Err(error) if request.restore_memory.is_none() && refuses_disk_restore(&error) => {
+                let Some(checkpoint) = checkpoint else {
+                    return Err(error.into());
+                };
+                let memory_source = format!("ckpt:mem:{}", checkpoint.id);
+                let mut memory = request.clone();
+                memory.restore_memory = Some(true);
+                memory.idempotency_key =
+                    idempotency_key(&record.bot_id, record.generation, &memory_source);
+                retry_create(|| self.platform.create(&memory)).await?
+            }
+            Err(error) => return Err(error.into()),
+        };
+        record.pending_guest = Some(credentials);
+        record.sandbox_id = Some(created.id.clone());
+        record.status = created.status;
+        *record = self.commit(record)?;
         if created.status == BotStatus::Running {
             return Ok(created);
         }
@@ -1727,7 +2078,8 @@ impl BotManager {
             return Ok(running);
         }
         retry(|| self.platform.delete(&created.id)).await?;
-        *record = self.update(&record.bot_id, lose_sandbox)?;
+        lose_sandbox(record);
+        *record = self.commit(record)?;
         bail!("bot sandbox {} ended before it ran", created.id)
     }
 
@@ -1757,21 +2109,36 @@ impl BotManager {
                 "PRIME_AGENT_DAEMON_SOCKET".to_string(),
                 super::GUEST_DAEMON_SOCKET.to_string(),
             );
-            // One multipart request carries a local tarball. The exec stream
-            // stays as the fallback: a guest whose gateway has no transfer
+            // The install's own busy re-check (it runs right before the
+            // daemon stop, after this side's upload or its download): a
+            // turn that started in that window must not be killed.
+            env.insert(
+                "BOT_DAEMON_SOCKET".to_string(),
+                super::GUEST_DAEMON_SOCKET.to_string(),
+            );
+            env.insert("BOT_SESSION".to_string(), record.guest_session_id.clone());
+            env.insert(
+                "BOT_PROTOCOL_NAME".to_string(),
+                pa_types::daemon::DAEMON_PROTOCOL_NAME.to_string(),
+            );
+            env.insert(
+                "BOT_PROTOCOL_VERSION".to_string(),
+                pa_types::daemon::DAEMON_PROTOCOL_VERSION.to_string(),
+            );
+            // One multipart request carries a local tarball, straight to
+            // the guest's durable tarball path, where it stays for a
+            // retried attempt and for nested spawns. The exec stream stays
+            // as the fallback: a guest whose gateway has no transfer
             // endpoint must still get the build.
             let mut stdin = None;
             if let Some(bytes) = install.tarball.as_deref() {
+                let guest_path = version::guest_tarball_path(local);
                 match self
-                    .platform
-                    .upload(&sandbox_id, Install::UPLOAD_PATH, bytes)
+                    .upload_tarball(&sandbox_id, local, bytes, deadline)
                     .await
                 {
                     Ok(()) => {
-                        env.insert(
-                            "PA_TARBALL_PATH".to_string(),
-                            Install::UPLOAD_PATH.to_string(),
-                        );
+                        env.insert("PA_TARBALL_PATH".to_string(), guest_path);
                     }
                     Err(error) => {
                         eprintln!(
@@ -1785,6 +2152,11 @@ impl BotManager {
             let output = self
                 .exec_ready(&sandbox_id, version::INSTALL_SCRIPT, &env, stdin, deadline)
                 .await?;
+            // The install's own busy re-check refused the daemon stop:
+            // a typed error, so the refresh can skip instead of fail.
+            if output.exit_code == version::INSTALL_BUSY_EXIT_CODE {
+                return Err(InstallBusy.into());
+            }
             if let Some(message) = version::install_failure(output.exit_code, local) {
                 bail!(message);
             }
@@ -1798,7 +2170,7 @@ impl BotManager {
         // so a cold boot still commits as the owner. The relay self-pause
         // settings and the bot-list cap ride the same blocking read.
         let missing_identity = record.git_identity.is_none();
-        let (factory_enabled, identity, self_pause, max_bots) =
+        let (factory_enabled, identity, self_pause, max_bots, max_cpu, max_memory_gb) =
             tokio::task::spawn_blocking(move || {
                 let settings = pa_core::settings::SettingsManager::create(&agent_dir, &agent_dir);
                 let identity = missing_identity
@@ -1809,6 +2181,8 @@ impl BotManager {
                     identity,
                     SelfPauseSettings::read(&agent_dir),
                     settings.get_bots_max_bots() as usize,
+                    settings.get_bots_max_cpu(),
+                    settings.get_bots_max_memory_gb(),
                 )
             })
             .await
@@ -1845,8 +2219,9 @@ impl BotManager {
                 let context = super::nested::NestedContext {
                     bot_id: record.bot_id.clone(),
                     owner_session_id: record.owner_session_id.clone(),
-                    depth: 1,
                     max_bots,
+                    max_cpu,
+                    max_memory_gb,
                     network_rules: guest.network_rules.clone(),
                 };
                 env.insert(
@@ -1859,68 +2234,156 @@ impl BotManager {
         // that spawns bots installs the same build into its children. A
         // wake that skipped the install (the guest already runs this
         // version) still verifies the copy exists: a sandbox restored
-        // from an older checkpoint may have lost it.
-        if let ReleaseSource::LocalTarball(path) = &source {
-            let installed = guest_already_local;
-            let guest_path = version::guest_tarball_path(local);
-            if installed {
-                let check_env =
-                    BTreeMap::from([("PA_GUEST_TARBALL".to_string(), guest_path.clone())]);
-                let check = self
-                    .exec_ready(
-                        &sandbox_id,
-                        version::TARBALL_CHECK_SCRIPT,
-                        &check_env,
-                        None,
-                        deadline,
-                    )
-                    .await;
-                if !matches!(&check, Ok(output) if output.exit_code == 0) {
-                    let bytes = std::fs::read(path)?;
-                    let restore_env = BTreeMap::from([
-                        ("PA_GUEST_TARBALL".to_string(), guest_path.clone()),
-                        ("PA_TARBALL_BYTES".to_string(), bytes.len().to_string()),
-                    ]);
-                    let output = self
-                        .exec_ready(
-                            &sandbox_id,
-                            version::TARBALL_RESTORE_SCRIPT,
-                            &restore_env,
-                            Some(&bytes),
-                            deadline,
-                        )
-                        .await?;
-                    check_exit("restore the bot tarball in the guest", &output)?;
-                }
+        // from an older checkpoint may have lost it. A bot without the
+        // spawns grant never installs children, so it keeps no copy and
+        // runs no check; `allow_spawns` checks the copy at grant time.
+        if matches!(source, ReleaseSource::LocalTarball(_)) {
+            if record.bots && guest_already_local {
+                self.ensure_guest_tarball(&sandbox_id, &source, local, deadline)
+                    .await?;
             }
             env.insert(
                 version::TARBALL_OVERRIDE_ENV.to_string(),
                 version::guest_tarball_path(local),
             );
         }
+        // The owner's global harness rides into the bot before its daemon
+        // boots, and the bot's own refinements merge back. Best effort: a
+        // failed sync never blocks the spawn or wake; the next one retries.
+        if let Err(error) = self.sync_global_harness(record, deadline).await {
+            eprintln!(
+                "pa-daemon: bots: {}: the harness sync failed: {error:#}",
+                record.name
+            );
+        }
         let output = self
             .exec_ready(&sandbox_id, BOOTSTRAP_SCRIPT, &env, None, deadline)
             .await?;
         check_exit("start the bot daemon", &output)?;
+        record.pending_guest = None;
         let ids: Value = output
             .stdout
             .lines()
             .last()
             .and_then(|line| serde_json::from_str(line).ok())
             .context("the bot bootstrap printed no session ids")?;
-        let session_id = ids["activeSessionId"]
+        record.guest_session_id = ids["activeSessionId"]
             .as_str()
             .context("the bot bootstrap returned no session id")?
             .to_string();
         let session_file = ids["sessionFile"].as_str().map(str::to_string);
-        *record = self.update(&record.bot_id, |current| {
-            current.version.clone_from(&record.version);
-            current.git_identity.clone_from(&record.git_identity);
-            current.pending_guest = None;
-            current.guest_session_id = session_id;
-            current.guest_session_file = session_file;
-        })?;
+        // A recorded session file that the guest no longer has means the
+        // bootstrap opened a new, empty session: the bot's transcript and
+        // work were lost with the sandbox that held them. That replacement
+        // is never silent.
+        if record.guest_session_file.is_some() && record.guest_session_file != session_file {
+            eprintln!(
+                "pa-daemon: bots: {}: the recorded session file {} is gone; the bootstrap \
+                 opened {} instead",
+                record.name,
+                record.guest_session_file.as_deref().unwrap_or_default(),
+                session_file.as_deref().unwrap_or("a new session"),
+            );
+        }
+        record.guest_session_file = session_file;
         Ok(())
+    }
+
+    /// Ensure the guest still holds the local-tarball copy a bot that
+    /// spawns bots installs its children from: a sandbox restored from
+    /// an older checkpoint may have lost it, and the check's digest
+    /// catches one it truncated. The check is one guest command; a bad
+    /// copy is uploaded again over the gateway transfer endpoint, and
+    /// only when that fails does the install script's stdin path
+    /// re-stream the tarball (it writes and verifies the durable copy
+    /// and skips the install, because the guest already runs this
+    /// version).
+    async fn ensure_guest_tarball(
+        &self,
+        sandbox_id: &str,
+        source: &ReleaseSource,
+        local: &str,
+        deadline: Instant,
+    ) -> Result<()> {
+        let ReleaseSource::LocalTarball(path) = source else {
+            return Ok(());
+        };
+        let guest_path = version::guest_tarball_path(local);
+        let bytes = std::fs::read(path)?;
+        let sha = super::sha256_hex(&bytes);
+        let check_env = BTreeMap::from([
+            ("PA_GUEST_TARBALL".to_string(), guest_path.clone()),
+            ("PA_TARBALL_SHA256".to_string(), sha.clone()),
+        ]);
+        let check = self
+            .exec_ready(
+                sandbox_id,
+                version::TARBALL_CHECK_SCRIPT,
+                &check_env,
+                None,
+                deadline,
+            )
+            .await;
+        if matches!(&check, Ok(output) if output.exit_code == 0) {
+            return Ok(());
+        }
+        if self
+            .upload_tarball(sandbox_id, local, &bytes, deadline)
+            .await
+            .is_ok()
+        {
+            return Ok(());
+        }
+        // The exec-stream fallback COPIES the tarball only: the guest may
+        // be an older, running bot whose archive this repairs — the
+        // install itself (its daemon stop above all) is not this path's
+        // to run.
+        let env = BTreeMap::from([
+            ("PA_GUEST_TARBALL".to_string(), guest_path),
+            ("PA_TARBALL_BYTES".to_string(), bytes.len().to_string()),
+            ("PA_TARBALL_SHA256".to_string(), sha),
+        ]);
+        let output = self
+            .exec_ready(
+                sandbox_id,
+                version::TARBALL_RESTORE_SCRIPT,
+                &env,
+                Some(&bytes),
+                deadline,
+            )
+            .await?;
+        check_exit("restore the bot tarball in the guest", &output)
+    }
+
+    /// Upload the local tarball to the guest's durable tarball path. The
+    /// directory is made first: the gateway writes files, not
+    /// directories.
+    async fn upload_tarball(
+        &self,
+        sandbox_id: &str,
+        local: &str,
+        bytes: &[u8],
+        deadline: Instant,
+    ) -> Result<()> {
+        let dir_env = BTreeMap::from([(
+            "PA_TARBALL_DIR".to_string(),
+            version::GUEST_TARBALL_DIR.to_string(),
+        )]);
+        let output = self
+            .exec_ready(
+                sandbox_id,
+                version::TARBALL_DIR_SCRIPT,
+                &dir_env,
+                None,
+                deadline,
+            )
+            .await?;
+        check_exit("make the guest tarball directory", &output)?;
+        let guest_path = version::guest_tarball_path(local);
+        self.platform
+            .upload(sandbox_id, &guest_path, bytes)
+            .await
+            .map_err(anyhow::Error::new)
     }
 
     /// The relay self-pause settings, off the runtime thread.
@@ -1938,10 +2401,11 @@ impl BotManager {
     /// the guest will name. Best effort: a failure is retried at the next
     /// wake and never blocks the spawn.
     async fn register_pause_token(&self, settings: &SelfPauseSettings, record: &BotRecord) {
-        let (Some(endpoint), Some(token), Some(sandbox_id)) = (
+        let (Some(endpoint), Some(token), Some(sandbox_id), Some(client)) = (
             settings.register_endpoint(&record.bot_id),
             record.pause_token.as_deref(),
             record.sandbox_id.as_deref(),
+            self.relay_client.as_ref(),
         ) else {
             return;
         };
@@ -1953,20 +2417,6 @@ impl BotManager {
             Err(error) => {
                 eprintln!(
                     "pa-daemon: bots: {}: the relay registration body failed: {error}",
-                    record.name
-                );
-                return;
-            }
-        };
-        let client = match pa_ai::utils::tls::http_client_builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(REGISTRATION_TIMEOUT)
-            .build()
-        {
-            Ok(client) => client,
-            Err(error) => {
-                eprintln!(
-                    "pa-daemon: bots: {}: the relay registration client failed: {error}",
                     record.name
                 );
                 return;
@@ -1998,19 +2448,10 @@ impl BotManager {
     /// delete, and the relay also drops schedules when a wake answers 404.
     async fn delete_relay_bot(&self, bot_id: &str) {
         let settings = self.relay_settings().await;
-        let Some(endpoint) = settings.delete_endpoint(bot_id) else {
+        let (Some(endpoint), Some(client)) =
+            (settings.delete_endpoint(bot_id), self.relay_client.as_ref())
+        else {
             return;
-        };
-        let client = match pa_ai::utils::tls::http_client_builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(REGISTRATION_TIMEOUT)
-            .build()
-        {
-            Ok(client) => client,
-            Err(error) => {
-                eprintln!("pa-daemon: bots: {bot_id}: the relay delete client failed: {error}");
-                return;
-            }
         };
         let mut request = client.delete(&endpoint);
         if let Some(token) = settings.token.as_deref() {
@@ -2041,11 +2482,8 @@ impl BotManager {
         github: bool,
     ) -> Result<(GuestCredentials, Vec<String>, Option<String>)> {
         if let Some(context) = super::nested::NestedContext::read(&self.agent_dir) {
-            return Ok((
-                self.nested_credentials(&context, record, github)?,
-                Vec::new(),
-                None,
-            ));
+            let (credentials, logins) = self.nested_credentials(&context, record, github)?;
+            return Ok((credentials, logins, None));
         }
         self.credentials_for(record, Some(guest_provider(record)), github)
             .await
@@ -2061,75 +2499,107 @@ impl BotManager {
         provider: Option<&str>,
         github: bool,
     ) -> Result<(GuestCredentials, Vec<String>, Option<String>)> {
-        let logins = self.logins.prepare(provider.unwrap_or_default()).await?;
+        let mut logins = self.logins.prepare(provider.unwrap_or_default()).await?;
         let key_provider =
             provider.filter(|provider| !logins.providers.iter().any(|login| login == provider));
+        // The relay pause rule is inserted below, so its host counts
+        // against the platform's rule-host limit from the start: a full
+        // plan must not send one host past the limit on create, on a wake
+        // push, or on a `/secrets` refresh.
+        let relay = self.relay_settings().await;
+        let relay_rule_sized = relay.rule_host().is_some() && record.pause_token.is_some();
         let mut credentials = retry(|| {
-            self.platform
-                .credentials(key_provider, github, logins.rules.len())
+            self.platform.credentials(
+                key_provider,
+                github,
+                logins.rules.len() + usize::from(relay_rule_sized),
+            )
         })
         .await?;
         credentials.network_rules.extend(logins.rules);
         let mut relay_rule_host = None;
         // The relay pause rule: the relay's host only, carrying the bot's
-        // per-bot token. The Prime API key never gets a rule; the relay
-        // holds it, not the bot.
-        let relay = self.relay_settings().await;
-        if let (Some(host), Some(token)) = (relay.rule_host(), record.pause_token.as_deref()) {
-            let name = pause_secret_name(&record.bot_id);
-            match retry(|| {
-                self.platform
-                    .put_secret(&name, token, "Prime Agent bot relay pause token")
-            })
-            .await
-            {
-                Ok(()) => {
-                    // Another rule on the relay's host would win the pause
-                    // request's Authorization header, so the guest's pause
-                    // would authenticate as that rule's secret and fail.
-                    // Refuse the misconfiguration instead of arming a bot
-                    // whose self-pause cannot work.
-                    if credentials.network_rules.contains_key(&host) {
-                        bail!(
-                            "the relay host {host} already carries another bot rule \
-                             (a key, a login, or a custom secret); give the relay its own host"
-                        );
-                    }
-                    credentials.network_rules.insert(
-                        host.clone(),
-                        pa_sandbox::HeaderRule {
-                            headers: BTreeMap::from([(
-                                "Authorization".to_string(),
-                                format!("Bearer ${{prime.secrets.{name}}}"),
-                            )]),
-                        },
-                    );
-                    relay_rule_host = Some(host);
-                }
-                Err(error) => eprintln!(
-                    "pa-daemon: bots: {}: the relay pause token could not be stored: {error}",
-                    record.name
-                ),
+        // per-bot token, whose platform secret was written once at the
+        // mint. The Prime API key never gets a rule; the relay holds it,
+        // not the bot.
+        if let (Some(host), Some(_)) = (relay.rule_host(), record.pause_token.as_deref()) {
+            // Another rule on the relay's host would win the pause
+            // request's Authorization header, so the guest's pause
+            // would authenticate as that rule's secret and fail.
+            // Refuse the misconfiguration instead of arming a bot
+            // whose self-pause cannot work.
+            if credentials.network_rules.contains_key(&host) {
+                bail!(
+                    "the relay host {host} already carries another bot rule \
+                     (a key, a login, or a custom secret); give the relay its own host"
+                );
             }
+            let name = pause_secret_name(&record.bot_id);
+            credentials.network_rules.insert(
+                host.clone(),
+                pa_sandbox::HeaderRule {
+                    headers: BTreeMap::from([(
+                        "Authorization".to_string(),
+                        format!("Bearer ${{prime.secrets.{name}}}"),
+                    )]),
+                },
+            );
+            relay_rule_host = Some(host);
         }
         let mut providers = logins.providers;
         let mut guest = logins.guest;
-        // MCP hosts come last; past the platform's host limit they stay home.
+        // MCP hosts come last; past the platform's host limit they stay
+        // home. The fit is decided BEFORE the refresh: an MCP login that
+        // does not fit is never refreshed, so its token is never
+        // uploaded for a sandbox that cannot use it.
+        let mut taken: std::collections::BTreeSet<String> =
+            credentials.network_rules.keys().cloned().collect();
         let mut left_out = Vec::new();
-        for injection in logins.mcp {
-            let fits = credentials.network_rules.len() + injection.rules.len()
-                <= super::secrets::MAX_RULE_HOSTS
-                && injection
-                    .rules
-                    .keys()
-                    .all(|host| !credentials.network_rules.contains_key(host));
-            if !fits {
+        let mut injections = Vec::new();
+        for injection in std::mem::take(&mut logins.mcp) {
+            let fits = taken.len() + injection.rules.len() <= super::secrets::MAX_RULE_HOSTS
+                && injection.rules.keys().all(|host| !taken.contains(host));
+            if fits {
+                taken.extend(injection.rules.keys().cloned());
+                injections.push(injection);
+            } else {
                 left_out.push(injection.provider);
-                continue;
             }
-            credentials.network_rules.extend(injection.rules);
-            guest.insert(injection.provider.clone(), injection.guest);
-            providers.push(injection.provider);
+        }
+        // A candidate whose refresh fails or moves endpoints frees its
+        // host slot for the next one, in the same pass: the fit never
+        // stays wasted on a login the sandbox cannot use.
+        let mut remaining = std::mem::take(&mut logins.mcp_candidates);
+        while !remaining.is_empty() {
+            let mut picked = Vec::new();
+            let mut rest = Vec::new();
+            for candidate in remaining {
+                if taken.len() < super::secrets::MAX_RULE_HOSTS && !taken.contains(&candidate.host)
+                {
+                    taken.insert(candidate.host.clone());
+                    picked.push(candidate);
+                } else {
+                    rest.push(candidate);
+                }
+            }
+            if picked.is_empty() {
+                left_out.extend(rest.iter().map(|candidate| candidate.provider.clone()));
+                break;
+            }
+            remaining = rest;
+            let (mut injected, mcp_servers, mcp_connections, not_injected) =
+                self.logins.prepare_mcp(&picked).await?;
+            injections.append(&mut injected);
+            logins.mcp_servers.extend(mcp_servers);
+            logins.mcp_connections.extend(mcp_connections);
+            for candidate in not_injected {
+                // The skip's reason was already reported where it
+                // happened (an endpoint move, a failed refresh, an
+                // expired login): only free the slot here, so the
+                // host-limit summary below names the logins the cap
+                // alone kept out.
+                taken.remove(&candidate.host);
+            }
         }
         if !left_out.is_empty() {
             eprintln!(
@@ -2138,6 +2608,11 @@ impl BotManager {
                 super::secrets::MAX_RULE_HOSTS,
                 left_out.join(", ")
             );
+        }
+        for injection in injections {
+            credentials.network_rules.extend(injection.rules);
+            guest.insert(injection.provider.clone(), injection.guest);
+            providers.push(injection.provider);
         }
         let injected = |entries: BTreeMap<String, Value>| -> Option<Value> {
             let entries: serde_json::Map<String, Value> = entries
@@ -2190,8 +2665,23 @@ impl BotManager {
         context: &super::nested::NestedContext,
         record: &BotRecord,
         github: bool,
-    ) -> Result<GuestCredentials> {
+    ) -> Result<(GuestCredentials, Vec<String>)> {
         let auth_json = read_guest_json(&self.agent_dir, "auth.json");
+        // The login dependencies the children carry: the guest auth's
+        // non-API-key records are the injected logins, so the owner-side
+        // refresher keeps their secrets fresh for the children too.
+        let logins: Vec<String> = auth_json
+            .as_ref()
+            .and_then(Value::as_object)
+            .map(|auth| {
+                auth.iter()
+                    .filter(|(_, record)| {
+                        record.get("type").and_then(Value::as_str) != Some("api_key")
+                    })
+                    .map(|(provider, _)| provider.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
         let provider = guest_provider(record);
         let mut network_rules = context.child_rules();
         if !github {
@@ -2212,7 +2702,16 @@ impl BotManager {
             .and_then(Value::as_object)
             .map(|auth| auth.keys().map(String::as_str).collect())
             .unwrap_or_default();
-        let hosts = super::credentials::provider_rule_hosts(provider);
+        let mut hosts = super::credentials::provider_rule_hosts(provider);
+        if hosts.is_empty() {
+            // A subscription login has no API-key host; its login rule host
+            // is the proof, so a revoked login (its rule dropped from the
+            // inherited set) refuses the child.
+            hosts = super::logins::login_rule_hosts(provider)
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+        }
         let credible = injected.contains(&provider)
             && (hosts.is_empty() || hosts.iter().any(|host| network_rules.contains_key(host)));
         if !credible {
@@ -2226,15 +2725,18 @@ impl BotManager {
                  credentials; the injected providers are: {known}"
             );
         }
-        Ok(GuestCredentials {
-            network_rules,
-            mcp_servers: read_guest_json(&self.agent_dir, "settings.json")
-                .as_ref()
-                .and_then(|settings| settings.get("mcpServers").cloned())
-                .filter(|servers| !servers.as_object().is_some_and(serde_json::Map::is_empty)),
-            mcp_connections: read_guest_json(&self.agent_dir, "mcp-connections.json"),
-            auth_json,
-        })
+        Ok((
+            GuestCredentials {
+                network_rules,
+                mcp_servers: read_guest_json(&self.agent_dir, "settings.json")
+                    .as_ref()
+                    .and_then(|settings| settings.get("mcpServers").cloned())
+                    .filter(|servers| !servers.as_object().is_some_and(serde_json::Map::is_empty)),
+                mcp_connections: read_guest_json(&self.agent_dir, "mcp-connections.json"),
+                auth_json,
+            },
+            logins,
+        ))
     }
 
     /// The owner's sandbox API key and its team, read off the runtime.
@@ -2260,7 +2762,7 @@ impl BotManager {
 
     /// Run a guest command once the sandbox gateway answers: retries
     /// transport errors, and stops when the sandbox ends.
-    async fn exec_ready(
+    pub(super) async fn exec_ready(
         &self,
         sandbox_id: &str,
         script: &str,
@@ -2297,11 +2799,10 @@ impl BotManager {
         if record.checkpoint_id.as_ref() == Some(&checkpoint) {
             return Ok(());
         }
-        *record = self.update(&record.bot_id, |current| {
-            if let Some(old) = current.checkpoint_id.replace(checkpoint) {
-                current.older_checkpoint_ids.push(old);
-            }
-        })?;
+        if let Some(old) = record.checkpoint_id.replace(checkpoint) {
+            record.older_checkpoint_ids.push(old);
+        }
+        *record = self.commit(record)?;
         self.prune_checkpoints(record).await
     }
 
@@ -2319,7 +2820,7 @@ impl BotManager {
             return Ok(());
         };
         let mut stale = self.unrecorded_before(record, restored).await;
-        stale.extend_from_slice(&record.older_checkpoint_ids[..index]);
+        stale.extend(record.older_checkpoint_ids.drain(..index));
         self.prune(record, stale).await
     }
 
@@ -2329,7 +2830,12 @@ impl BotManager {
         oldest_first.extend(record.checkpoint_id.clone());
         let mut newest_durable = None;
         for (index, checkpoint) in oldest_first.iter().enumerate().rev() {
-            if self.platform.checkpoint_durable(checkpoint).await? {
+            if self
+                .platform
+                .durable_checkpoint(checkpoint)
+                .await?
+                .is_some()
+            {
                 newest_durable = Some(index);
                 break;
             }
@@ -2338,7 +2844,7 @@ impl BotManager {
             return Ok(());
         };
         let mut stale = self.unrecorded_before(record, &oldest_first[index]).await;
-        stale.extend_from_slice(&record.older_checkpoint_ids[..index]);
+        stale.extend(record.older_checkpoint_ids.drain(..index));
         self.prune(record, stale).await
     }
 
@@ -2384,11 +2890,7 @@ impl BotManager {
             return Ok(());
         }
         lock(&self.registry).add_orphans(&stale)?;
-        *record = self.update(&record.bot_id, |current| {
-            current
-                .older_checkpoint_ids
-                .retain(|id| !stale.contains(id));
-        })?;
+        *record = self.commit(record)?;
         self.delete_orphans(stale).await
     }
 
@@ -2409,17 +2911,64 @@ impl BotManager {
         // Stop future relay wakes before the sandboxes and checkpoints go.
         self.delete_relay_bot(bot_id).await;
         let record = self.get(bot_id);
+        // The bot's pause-token platform secret goes with the bot, or every
+        // deleted bot leaves a bearer-token secret on the owner's account
+        // for good. Best effort, like the relay delete: a missing secret
+        // is success, and a failure never blocks the local delete. The
+        // name is the bot's alone, so the delete also runs while a relay
+        // is configured without a recorded token: a mint whose record
+        // never committed must not outlive its bot either.
+        if record
+            .as_ref()
+            .is_some_and(|record| record.pause_token.is_some())
+            || self.relay_settings().await.rule_host().is_some()
+        {
+            let name = pause_secret_name(bot_id);
+            if let Err(error) = retry(|| self.platform.delete_secret(&name)).await {
+                eprintln!(
+                    "pa-daemon: bots: {bot_id}: the pause-token secret could not be deleted: {error}"
+                );
+            }
+        }
         let label = bot_label(bot_id);
-        // An errored sandbox still exists on the account, so it is deleted too.
-        let mut sandbox_ids: Vec<String> = retry(|| self.platform.list(&label))
-            .await?
-            .into_iter()
-            .filter(|sandbox| sandbox.status != BotStatus::Stopped)
-            .map(|sandbox| sandbox.id)
-            .collect();
-        if let Some(cached) = record.as_ref().and_then(|record| record.sandbox_id.clone()) {
-            if !sandbox_ids.contains(&cached) {
-                sandbox_ids.push(cached);
+        // A mirrored child row (a bot's child this daemon never spawned)
+        // carries ids its parent bot's guest reported, so they are claims,
+        // not facts. Only what the platform's labels confirm is deleted:
+        // the parent label must name the sandbox, this child's label must
+        // name it with it, and the child label's checkpoint list must own
+        // each checkpoint. A forged row therefore cannot delete another
+        // bot's sandbox or checkpoint, and the cached ids are never
+        // deleted as-is.
+        let mirror_parent = record
+            .as_ref()
+            .filter(|record| !self.manages(record))
+            .and_then(|record| record.parent_bot_id.clone());
+        let mut sandbox_ids: Vec<String> = match mirror_parent.as_deref() {
+            Some(parent) => {
+                let scoped = super::parent_label(parent);
+                retry(|| self.platform.list(&scoped))
+                    .await?
+                    .into_iter()
+                    .filter(|sandbox| {
+                        sandbox.status != BotStatus::Stopped && sandbox.labels.contains(&label)
+                    })
+                    .map(|sandbox| sandbox.id)
+                    .collect()
+            }
+            // An errored sandbox still exists on the account, so it is
+            // deleted too.
+            None => retry(|| self.platform.list(&label))
+                .await?
+                .into_iter()
+                .filter(|sandbox| sandbox.status != BotStatus::Stopped)
+                .map(|sandbox| sandbox.id)
+                .collect(),
+        };
+        if mirror_parent.is_none() {
+            if let Some(cached) = record.as_ref().and_then(|record| record.sandbox_id.clone()) {
+                if !sandbox_ids.contains(&cached) {
+                    sandbox_ids.push(cached);
+                }
             }
         }
         for sandbox_id in &sandbox_ids {
@@ -2430,18 +2979,27 @@ impl BotManager {
         };
         let mut checkpoints = record.older_checkpoint_ids;
         checkpoints.extend(record.checkpoint_id);
-        // Outside pauses freeze checkpoints the record never holds.
-        match retry(|| self.platform.list_checkpoints(&label)).await {
-            Ok(listed) => {
-                for checkpoint in listed {
-                    if !checkpoints.contains(&checkpoint.id) {
-                        checkpoints.push(checkpoint.id);
+        if mirror_parent.is_some() {
+            let owned: BTreeSet<String> = retry(|| self.platform.list_checkpoints(&label))
+                .await?
+                .into_iter()
+                .map(|checkpoint| checkpoint.id)
+                .collect();
+            checkpoints.retain(|id| owned.contains(id));
+        } else {
+            // Outside pauses freeze checkpoints the record never holds.
+            match retry(|| self.platform.list_checkpoints(&label)).await {
+                Ok(listed) => {
+                    for checkpoint in listed {
+                        if !checkpoints.contains(&checkpoint.id) {
+                            checkpoints.push(checkpoint.id);
+                        }
                     }
                 }
+                Err(error) => eprintln!(
+                    "pa-daemon: bot {bot_id}: checkpoint list failed ({error}); deleting the recorded ones"
+                ),
             }
-            Err(error) => eprintln!(
-                "pa-daemon: bot {bot_id}: checkpoint list failed ({error}); deleting the recorded ones"
-            ),
         }
         {
             let mut registry = lock(&self.registry);
@@ -2452,6 +3010,7 @@ impl BotManager {
         if spawns.remove(bot_id) {
             let _ = write_spawns_marker(&self.agent_dir, &spawns);
         }
+        super::harness_sync::remove_base(&self.agent_dir, bot_id);
         super::ledger::BotLedger::new(&self.agent_dir, bot_id).delete();
         self.delete_orphans(checkpoints).await
     }
@@ -2469,7 +3028,7 @@ fn spawns_marker_path(agent_dir: &Path) -> PathBuf {
     agent_dir.join("bots").join("spawns.json")
 }
 
-fn read_spawns_marker(agent_dir: &Path) -> BTreeSet<String> {
+pub(super) fn read_spawns_marker(agent_dir: &Path) -> BTreeSet<String> {
     std::fs::read_to_string(spawns_marker_path(agent_dir))
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
@@ -2489,6 +3048,13 @@ fn is_transient(error: &anyhow::Error) -> bool {
         error.downcast_ref::<PlatformError>(),
         Some(PlatformError::Transient(_) | PlatformError::Conflict(_))
     )
+}
+
+/// True when a create's conflict refusal says the checkpoint restores only
+/// with its memory: the platform's 409 detail names `restore_memory`, so a
+/// disk-only create of that checkpoint can never succeed.
+fn refuses_disk_restore(error: &PlatformError) -> bool {
+    matches!(error, PlatformError::Conflict(reason) if reason.contains("restore_memory"))
 }
 
 /// sha256 of `bot_id:generation:source`, first 32 hex chars (orbs
@@ -2654,7 +3220,7 @@ fn bootstrap_env(record: &BotRecord, self_pause: &SelfPauseSettings) -> BTreeMap
     env
 }
 
-fn check_exit(action: &str, output: &ExecOutput) -> Result<()> {
+pub(super) fn check_exit(action: &str, output: &ExecOutput) -> Result<()> {
     if output.exit_code == 0 {
         return Ok(());
     }
@@ -2668,6 +3234,25 @@ fn check_exit(action: &str, output: &ExecOutput) -> Result<()> {
         output.exit_code,
         detail.trim()
     )
+}
+
+/// Copy the fields a lifecycle step owns from its working copy.
+fn copy_lifecycle(from: &BotRecord, to: &mut BotRecord) {
+    to.sandbox_id.clone_from(&from.sandbox_id);
+    to.status = from.status;
+    to.checkpoint_id.clone_from(&from.checkpoint_id);
+    to.older_checkpoint_ids
+        .clone_from(&from.older_checkpoint_ids);
+    to.version.clone_from(&from.version);
+    to.guest_session_id.clone_from(&from.guest_session_id);
+    to.guest_session_file.clone_from(&from.guest_session_file);
+    to.generation = from.generation;
+    to.git_identity.clone_from(&from.git_identity);
+    to.logins.clone_from(&from.logins);
+    to.pause_token.clone_from(&from.pause_token);
+    to.pause_rule_host.clone_from(&from.pause_rule_host);
+    to.bots = from.bots;
+    to.pending_guest.clone_from(&from.pending_guest);
 }
 
 /// The sandbox is gone: the next create must use a new idempotency key.
@@ -2698,8 +3283,8 @@ fn checkpoint_millis(checkpoint: &BotCheckpoint) -> u64 {
 
 /// One `list_bots` row of a bot's daemon, as this daemon's record for the
 /// child: the row's facts over an existing record's, the fields the row
-/// does not carry kept from it. `None` for a row without identity or status
-/// stamps, or one whose bot never provisioned (no sandbox and no checkpoint).
+/// does not carry kept from it. `None` for a row without identity, or one
+/// whose bot never provisioned (no sandbox and no checkpoint).
 fn child_record(
     row: &Value,
     parent_bot_id: &str,
@@ -2715,6 +3300,8 @@ fn child_record(
     let existing = existing.unwrap_or_default();
     let field = |key: &str| row.get(key).cloned().unwrap_or(Value::Null);
     let status = serde_json::from_value(field("status")).unwrap_or(BotStatus::Stopped);
+    // A bot runs this daemon's version, so its rows carry the status stamp
+    // and the closed running time.
     let status_since = field("statusSince").as_i64()?;
     let running_ms = field("closedRunningMs").as_i64()?;
     Some(BotRecord {
@@ -2744,16 +3331,29 @@ fn child_record(
         bots: false,
         parent_bot_id: Some(parent_bot_id.to_string()),
         pause_at: field("pauseAt").as_i64(),
+        // The child's own follower verdict, as its daemon reported it.
+        pause_held: row.get("pauseHeld").and_then(Value::as_bool) == Some(true),
         status_since: Some(status_since),
         // The record adds the open interval from `status_since` itself.
         running_ms,
         pause_token: existing.pause_token,
+        // The guest row carries the child's size; an older guest's row
+        // keeps what the registry already holds.
+        cpu: field("cpu")
+            .as_u64()
+            .and_then(|cpu| u32::try_from(cpu).ok())
+            .or(existing.cpu),
+        memory_gb: field("memoryGb")
+            .as_u64()
+            .and_then(|memory_gb| u32::try_from(memory_gb).ok())
+            .or(existing.memory_gb),
         pending_guest: None,
     })
 }
 
 /// A registry record rebuilt from a live sandbox's labels.
 fn rebuilt_record(bot_id: &str, sandbox: &BotSandbox) -> BotRecord {
+    let now = now_ms();
     BotRecord {
         bot_id: bot_id.to_string(),
         name: sandbox.name.clone(),
@@ -2767,7 +3367,7 @@ fn rebuilt_record(bot_id: &str, sandbox: &BotSandbox) -> BotRecord {
         version: String::new(),
         model: None,
         thinking: None,
-        created_at: now_ms(),
+        created_at: now,
         last_turn_at: None,
         guest_session_id: String::new(),
         guest_session_file: None,
@@ -2792,16 +3392,49 @@ fn rebuilt_record(bot_id: &str, sandbox: &BotSandbox) -> BotRecord {
         pause_rule_host: None,
         parent_bot_id: label_value(&sandbox.labels, &format!("{BOT_LABEL}-parent:")),
         pause_at: None,
-        status_since: None,
+        pause_held: false,
+        status_since: Some(now),
         running_ms: 0,
+        // The size labels a sized create wrote survive the lost registry.
+        cpu: label_value(&sandbox.labels, super::CPU_LABEL_PREFIX).and_then(|cpu| cpu.parse().ok()),
+        memory_gb: label_value(&sandbox.labels, super::MEMORY_LABEL_PREFIX)
+            .and_then(|memory_gb| memory_gb.parse().ok()),
         pending_guest: None,
     }
 }
 
+/// Whether `owner` names a session this agent dir can prove: the nested
+/// context's owner (inside a bot, trusted without a provable session), or
+/// a session of this agent dir. The proof set in `owned_sessions` is built
+/// on first use and reused: the session walk and the spawn ledger cost
+/// real work, so they run only when the platform listing shows a bot this
+/// registry never had.
+async fn owned_session(
+    owner: &str,
+    nested: Option<&super::nested::NestedContext>,
+    agent_dir: &Path,
+    owned_sessions: &mut Option<BTreeSet<String>>,
+) -> Result<bool> {
+    if nested.is_some_and(|context| context.owner_session_id == owner) {
+        return Ok(true);
+    }
+    if owned_sessions.is_none() {
+        let agent_dir = agent_dir.to_path_buf();
+        let sessions = tokio::task::spawn_blocking(move || agent_dir_sessions(&agent_dir))
+            .await
+            .context("read this agent dir's sessions")?;
+        *owned_sessions = Some(sessions);
+    }
+    Ok(owned_sessions
+        .as_ref()
+        .is_some_and(|sessions| sessions.contains(owner)))
+}
+
 /// The durable session ids this agent dir can prove: every saved session
 /// file (live and archived) plus every live RLM child edge in the spawn
-/// ledger. A bot whose owner label names none of these belongs to another
-/// agent dir on the same team account.
+/// ledger, by the durable id of the edge's session file. A bot whose owner
+/// label names none of these belongs to another agent dir on the same team
+/// account.
 fn agent_dir_sessions(agent_dir: &Path) -> BTreeSet<String> {
     let mut sessions = BTreeSet::new();
     let Ok(sessions_dir) = crate::paths::sessions_dir(agent_dir) else {
@@ -2817,7 +3450,13 @@ fn agent_dir_sessions(agent_dir: &Path) -> BTreeSet<String> {
     }
     let ledger = crate::rlm_ledger::RlmSpawnLedger::new(agent_dir, &sessions_dir, |_| {});
     match ledger.edges(false) {
-        Ok(edges) => sessions.extend(edges.into_iter().map(|edge| edge.child_id)),
+        // The durable session id from the edge's session file, never the
+        // rlm child id (`sub-…`): the owner label holds the durable id a
+        // child worker seeds from its own session file, so an edge that
+        // contributed its child id could never prove an owner.
+        Ok(edges) => sessions.extend(edges.into_iter().filter_map(|edge| {
+            crate::session_store::read_session_info(Path::new(&edge.child)).map(|info| info.id)
+        })),
         Err(error) => eprintln!(
             "pa-daemon: bots: spawn ledger unreadable, no ledger child proves a bot owner: {error:#}"
         ),
@@ -2826,7 +3465,7 @@ fn agent_dir_sessions(agent_dir: &Path) -> BTreeSet<String> {
 }
 
 /// Retry 409, 5xx, and network failures with backoff (orbs `_request_resume_with_retry`).
-async fn retry<T, F, Fut>(mut call: F) -> PlatformResult<T>
+pub(super) async fn retry<T, F, Fut>(mut call: F) -> PlatformResult<T>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = PlatformResult<T>>,
@@ -2835,6 +3474,32 @@ where
     let mut attempt = 1;
     loop {
         match call().await {
+            Err(PlatformError::Conflict(_) | PlatformError::Transient(_))
+                if attempt < RETRY_ATTEMPTS =>
+            {
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(5));
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Retry a create's transient failures like [`retry`], but surface a
+/// restore-memory refusal at once: it is permanent, so the retry budget
+/// must not burn on it and the caller can restore with the memory
+/// instead.
+async fn retry_create<T, F, Fut>(mut call: F) -> PlatformResult<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = PlatformResult<T>>,
+{
+    let mut delay = Duration::from_millis(250);
+    let mut attempt = 1;
+    loop {
+        match call().await {
+            Err(error) if refuses_disk_restore(&error) => return Err(error),
             Err(PlatformError::Conflict(_) | PlatformError::Transient(_))
                 if attempt < RETRY_ATTEMPTS =>
             {

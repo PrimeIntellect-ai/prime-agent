@@ -42,7 +42,7 @@ impl Worker {
             "prompt_and_wait" => self.handle_prompt(payload, true).await,
             "steer" => self.handle_queue(payload, Lane::Steering),
             "follow_up" => self.handle_queue(payload, Lane::FollowUp),
-            "abort" => self.handle_abort(),
+            "abort" => self.handle_abort(payload),
             "abort_and_send_queued" => self.handle_abort_and_send_queued(),
             "start_side_question" => {
                 if let Err(response) = self.require_created("start_side_question") {
@@ -66,7 +66,7 @@ impl Worker {
             "wait_for_headless_completion" => {
                 self.handle_wait_for_headless_completion(payload).await
             }
-            "get_state" => self.handle_get_state(),
+            "get_state" => self.handle_get_state(payload),
             "get_messages" => self.handle_get_messages(payload),
             "get_session_messages" => self.handle_get_session_messages(payload).await,
             "get_session_header" => self.handle_get_session_header(),
@@ -102,7 +102,6 @@ impl Worker {
             "set_model" => self.handle_set_model(payload).await,
             "set_thinking_level" => self.handle_set_thinking_level(payload).await,
             "cycle_model" => self.handle_cycle_model(payload).await,
-            "set_scoped_models" => self.handle_set_scoped_models(payload),
             "cycle_thinking_level" => self.handle_cycle_thinking_level().await,
             "set_service_tier" => self.handle_set_service_tier(payload).await,
             "set_transport" => self.handle_set_transport(payload),
@@ -110,6 +109,7 @@ impl Worker {
             "set_follow_up_mode" => self.handle_set_queue_mode("set_follow_up_mode", payload),
             "set_auto_retry" => self.handle_set_auto_retry(payload),
             "abort_retry" => self.handle_abort_retry(),
+            "retire_continuations" => self.handle_retire_continuations().await,
             "get_session_tree" => self.tree_navigation.get_session_tree(),
             "get_user_messages_for_forking" => self.tree_navigation.get_user_messages_for_forking(),
             "set_session_entry_label" => self.tree_navigation.set_session_entry_label(payload),
@@ -371,9 +371,35 @@ impl Worker {
         self.push_roster_delta();
     }
 
-    fn handle_abort(&self) -> DaemonResponse {
-        self.request_abort();
-        response_success(None, "abort", None)
+    fn handle_abort(&self, payload: &Value) -> DaemonResponse {
+        // The scoped arm runs before any queue mutation: `background_cell`
+        // targets ONLY the session's detached (backgrounded) kernel cell and
+        // never touches the queues, the running turn, or the suspension —
+        // the idle cancel contract. An unknown scope is rejected without any
+        // abort, and the scoped arm never falls back to the full funnel.
+        match payload.get("scope").and_then(Value::as_str) {
+            None => {
+                self.request_abort();
+                response_success(None, "abort", None)
+            }
+            Some("background_cell") => {
+                let stopped = self.engine.abort_background_cell();
+                // The report: the idle cancel says whether it stopped a
+                // parked cell, so the frontend can note the outcome
+                // instead of answering success either way.
+                response_success(
+                    None,
+                    "abort",
+                    Some(json!({ "stoppedBackgroundCell": stopped })),
+                )
+            }
+            Some(unknown) => response_failure(
+                None,
+                "abort",
+                &format!("unknown abort scope: {unknown}"),
+                None,
+            ),
+        }
     }
 
     fn handle_abort_and_send_queued(&self) -> DaemonResponse {
@@ -383,17 +409,33 @@ impl Worker {
         response_success(None, "abort_and_send_queued", None)
     }
 
-    fn handle_get_state(&self) -> DaemonResponse {
+    fn handle_get_state(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("get_state") {
             return response;
         }
         let (core, inputs) = self.summary_inputs();
         let summary = self.summary_locked(&core, inputs);
-        response_success(
-            None,
-            "get_state",
-            Some(serde_json::to_value(&summary).unwrap_or(Value::Null)),
-        )
+        // Read the bash lane while the same core guard is held: a notice
+        // dequeued into a new turn between the summary and the count would
+        // otherwise report an idle turn with no outstanding work.
+        let outstanding = (payload.get("taskObservation").and_then(Value::as_str)
+            == Some("factory"))
+        .then(|| self.outstanding_background_jobs_locked(&core));
+        drop(core);
+        let mut data = serde_json::to_value(&summary).unwrap_or(Value::Null);
+        // The owed background completions ride every state read: a child
+        // with a detached cell (or a queued completion) is not idle, and the
+        // parent's busy check reads the count.
+        if let Some(object) = data.as_object_mut() {
+            object.insert(
+                "pendingBackgroundCompletions".to_string(),
+                json!(self.pending_background_completions()),
+            );
+            if let Some(outstanding) = outstanding {
+                object.insert("outstandingBackgroundJobs".to_string(), json!(outstanding));
+            }
+        }
+        response_success(None, "get_state", Some(data))
     }
 
     /// `get_session_header`: the persisted session header line (TS wraps it
@@ -704,6 +746,28 @@ impl Worker {
         // And the same eager agent abort.
         self.engine.abort_in_flight_turn();
         response_success(None, "abort_and_clear_queue", cleared.data)
+    }
+
+    /// The A2A cancel sends it so a stopped task's loop does not resume on
+    /// the context's next task.
+    async fn handle_retire_continuations(&self) -> DaemonResponse {
+        if let Err(response) = self.require_created("retire_continuations") {
+            return response;
+        }
+        let goal = match &self.agent_engine {
+            Some(engine) => engine.retire_continuations().await,
+            None => Ok(None),
+        };
+        let goal = match goal {
+            Ok(goal) => goal,
+            Err(error) => {
+                return response_failure(None, "retire_continuations", &format!("{error:#}"), None)
+            }
+        };
+        if let Some(goal) = goal {
+            super::persist_and_emit_goal_update(&self.core, &self.events, &goal);
+        }
+        response_success(None, "retire_continuations", None)
     }
 
     fn handle_get_last_assistant_text(&self) -> DaemonResponse {

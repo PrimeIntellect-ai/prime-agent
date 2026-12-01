@@ -130,7 +130,7 @@ impl BotManager {
 async fn handshake<R, W>(
     read: R,
     write: W,
-    ended: tokio::sync::oneshot::Receiver<String>,
+    ended: tokio::sync::oneshot::Receiver<super::exec_stream::ExecEnd>,
 ) -> anyhow::Result<Box<dyn TransportStream>>
 where
     R: AsyncRead + Unpin + Send + Sync + 'static,
@@ -146,9 +146,10 @@ where
         anyhow::bail!("the bot's daemon hello is longer than {MAX_HELLO_BYTES} bytes");
     }
     if read == 0 {
-        let relay = ended
-            .await
-            .unwrap_or_else(|_| "its end is unknown".to_string());
+        let relay = ended.await.map_or_else(
+            |_| "its end is unknown".to_string(),
+            |end| end.explanation(),
+        );
         anyhow::bail!("the bot closed the link before its daemon said hello (relay: {relay})");
     }
     let hello: Value = serde_json::from_str(&line)
@@ -212,12 +213,19 @@ mod tests {
     async fn a_relay_that_ends_before_the_hello_names_its_end() {
         let (_dir, platform, manager) = setup();
         let bot = manager.spawn(&spec("bot-a")).await.unwrap();
-        let end = r#"exit code 1, stderr: "Error: unknown command""#;
-        platform.state().relay_end = Some(end.to_string());
+        let end = super::super::exec_stream::ExecEnd {
+            exit_code: Some(1),
+            stderr_tail: "Error: unknown command".to_string(),
+            ..super::super::exec_stream::ExecEnd::default()
+        };
+        platform.state().relay_end = Some(end.clone());
         let error = manager.open_link(&bot).await.err().expect("refused");
         assert_eq!(
             error.to_string(),
-            format!("the bot closed the link before its daemon said hello (relay: {end})")
+            format!(
+                "the bot closed the link before its daemon said hello (relay: {})",
+                end.explanation()
+            )
         );
     }
 

@@ -413,6 +413,18 @@ impl SessionUi {
                             self.error_row(&format!("{error:#}"), view);
                             return Ok(());
                         }
+                        // The dock's gate follows the write live: the
+                        // cached flag flips, the summary repaint mounts
+                        // (with a fresh roster fetch) or unmounts the
+                        // group on this very frame — no client restart.
+                        // A focused selection on the now-hidden group
+                        // heals inside the same repaint (the goal
+                        // group's own unmount rule).
+                        self.bots_enabled = enabled;
+                        if enabled {
+                            self.spawn_bots_dock_refresh();
+                        }
+                        self.update_subagent_summary(view);
                         let note = if enabled {
                             "Bots are enabled: new sandbox spawns are admitted. Existing bots keep their lifecycle (collect, delete) either way."
                         } else {
@@ -448,7 +460,7 @@ impl SessionUi {
                             return Ok(());
                         }
                         self.note(
-                            "The factory is enabled. Restart the client to surface the factory group (the factory page and the agent-side factory API follow the same gate).",
+                            "The factory is enabled. Restart the client to surface the machines group (the machines page and the agent-side factory API follow the same gate).",
                             view,
                         );
                     }
@@ -489,7 +501,7 @@ impl SessionUi {
                                 let them = if live == 1 { "it" } else { "them" };
                                 self.error_row(
                                     &format!(
-                                        "Cannot disable the factory while {live} {runs} still live — stop {them} first (the factory page's stop action or rlm.factory.stop), then /factory off."
+                                        "Cannot disable the factory while {live} {runs} still live — stop {them} first (the run page's stop action or rlm.factory.stop), then /factory off."
                                     ),
                                     view,
                                 );
@@ -513,9 +525,14 @@ impl SessionUi {
                             return Ok(());
                         }
                         self.note(
-                            "The factory is disabled. The factory group and page disappear on the next client start.",
+                            "The factory is disabled. The machines group and page disappear on the next client start.",
                             view,
                         );
+                    }
+                    // Bare `/factory` opens the machines page wherever the
+                    // daemon advertises the lane; without it, the status.
+                    "" if self.factory_activity_supported() => {
+                        self.open_factory_page(view, /*user_initiated*/ true);
                     }
                     "" | "status" => {
                         let Some(settings) = &self.client_settings else {

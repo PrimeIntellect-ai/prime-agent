@@ -12,6 +12,7 @@ pub enum AppMode {
     Json,
     Rpc,
     Acp,
+    A2a,
     Daemon,
 }
 
@@ -24,6 +25,7 @@ impl AppMode {
             Some(Mode::Daemon) => AppMode::Daemon,
             Some(Mode::Rpc) => AppMode::Rpc,
             Some(Mode::Acp) => AppMode::Acp,
+            Some(Mode::A2a) => AppMode::A2a,
             Some(Mode::Json) => AppMode::Json,
             _ => {
                 if parsed.print || !stdin_is_tty {
@@ -43,6 +45,7 @@ impl AppMode {
             AppMode::Json => "json",
             AppMode::Rpc => "rpc",
             AppMode::Acp => "acp",
+            AppMode::A2a => "a2a",
             AppMode::Daemon => "daemon",
         }
     }
@@ -76,7 +79,6 @@ pub struct RuntimeConfig {
     pub system_prompt: Option<String>,
     pub append_system_prompt: Vec<String>,
     pub thinking: Option<pa_types::ai::ModelThinkingLevel>,
-    pub models: Option<Vec<String>>,
     pub skills: Vec<PathBuf>,
     pub no_skills: bool,
     pub prompt_templates: Vec<PathBuf>,
@@ -116,6 +118,7 @@ pub struct RunOptions {
     pub messages: Vec<String>,
     pub file_args: Vec<String>,
     pub daemon_socket: Option<String>,
+    pub a2a: crate::args::A2aArgs,
     pub list_models: Option<Option<String>>,
     /// The combined first prompt (stdin + @file text + first message).
     pub initial_message: Option<String>,
@@ -259,7 +262,6 @@ pub fn runtime_config_from_args(
         system_prompt: parsed.system_prompt.clone(),
         append_system_prompt: parsed.append_system_prompt.clone(),
         thinking: parsed.thinking,
-        models: parsed.models.clone(),
         skills,
         no_skills: parsed.no_skills,
         prompt_templates,

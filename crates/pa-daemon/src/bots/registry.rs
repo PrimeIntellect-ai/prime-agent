@@ -119,12 +119,24 @@ pub struct BotRecord {
     /// (a merged child row); `None` for this daemon's own bots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause_at: Option<i64>,
+    /// The bot's own daemon last reported background work holding its
+    /// idle pause (a merged child row); this daemon's own bots read the
+    /// follower map instead, and their cached flag stays false.
+    #[serde(default)]
+    pub pause_held: bool,
     /// Unix milliseconds of the last status change.
     #[serde(default)]
     pub status_since: Option<i64>,
     /// Milliseconds the bot ran before its current status.
     #[serde(default)]
     pub running_ms: i64,
+    /// The sandbox's vCPU count; `None` is the small default. Every new
+    /// sandbox of the bot, a checkpoint restore included, gets it.
+    #[serde(default)]
+    pub cpu: Option<u32>,
+    /// The sandbox's memory in GB; `None` is the small default.
+    #[serde(default)]
+    pub memory_gb: Option<u32>,
     /// The guest auth, MCP entries, and rules of a sandbox created with
     /// them, until its bootstrap writes them. Holds no secret value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -199,6 +211,37 @@ impl BotRegistry {
     pub fn put(&mut self, record: BotRecord) -> Result<()> {
         self.file.bots.insert(record.bot_id.clone(), record);
         self.save()
+    }
+
+    /// Change one record and persist it; returns the stored record. A
+    /// status change stamps `status_since` and adds a running interval that
+    /// ends to `running_ms`. The interval ends at `ended` (capped at now),
+    /// or now.
+    ///
+    /// # Errors
+    /// Returns an error for an unknown bot or when the file cannot be written.
+    pub fn update(
+        &mut self,
+        bot_id: &str,
+        ended: Option<i64>,
+        change: impl FnOnce(&mut BotRecord),
+    ) -> Result<BotRecord> {
+        let record = self
+            .file
+            .bots
+            .get_mut(bot_id)
+            .with_context(|| format!("unknown bot {bot_id}"))?;
+        let before = record.clone();
+        change(record);
+        if record.status != before.status {
+            let now = super::manager::now_ms();
+            let end = ended.map_or(now, |ended| ended.min(now));
+            record.running_ms = before.running_ms_at(end);
+            record.status_since = Some(end);
+        }
+        let stored = record.clone();
+        self.save()?;
+        Ok(stored)
     }
 
     /// Remove one record and persist.

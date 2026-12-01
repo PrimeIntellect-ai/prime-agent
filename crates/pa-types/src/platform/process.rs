@@ -378,6 +378,49 @@ pub fn is_process_alive(_pid: u32) -> anyhow::Result<bool> {
     anyhow::bail!("process liveness is not implemented on this platform")
 }
 
+/// Whether a recorded pid still names the process that recorded it, from the
+/// pid's liveness and its start id ([`process_start_id`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordedProcess {
+    /// Dead, or alive under a different start id: the recorded process is gone.
+    Gone,
+    /// Alive with the recorded start id, or alive with none recorded (liveness alone).
+    Live,
+    /// The liveness probe failed, or the pid is alive but its start id cannot be read:
+    /// neither a signal nor a cleanup is safe.
+    Unknown,
+}
+
+impl RecordedProcess {
+    /// Probe `pid` against the start id recorded for it. The start id is read first, so
+    /// a process that exits between the two probes reads as gone, not unknown.
+    #[must_use]
+    pub fn probe(pid: u32, expected_start_id: Option<&str>) -> Self {
+        let current_start_id = process_start_id(pid);
+        Self::from_probes(
+            is_process_alive(pid).ok(),
+            expected_start_id,
+            current_start_id.as_deref(),
+        )
+    }
+
+    /// The decision behind [`Self::probe`]: only death or a start id that was read and
+    /// differs proves the recorded process gone.
+    #[must_use]
+    pub fn from_probes(
+        alive: Option<bool>,
+        expected_start_id: Option<&str>,
+        current_start_id: Option<&str>,
+    ) -> Self {
+        match (alive, expected_start_id, current_start_id) {
+            (Some(false), _, _) => Self::Gone,
+            (Some(true), Some(expected), Some(current)) if expected != current => Self::Gone,
+            (Some(true), None, _) | (Some(true), Some(_), Some(_)) => Self::Live,
+            (Some(true), Some(_), None) | (None, _, _) => Self::Unknown,
+        }
+    }
+}
+
 /// XNU's process record (`struct kinfo_proc`, <sys/sysctl.h>), which the
 /// libc crate does not bind: the leading `kp_proc` (`struct extern_proc`,
 /// <sys/proc.h>) fields the probes read, padded to the full record. 648
@@ -571,20 +614,12 @@ mod liveness_tests {
 
     /// This very process reads alive wherever the probe lands: /proc's
     /// state line on Linux, kill(0) + the process record where /proc is
-    /// not mounted.
+    /// not mounted. A pid beyond the `pid_t` range must not wrap into
+    /// kill's negative "every process" argument.
     #[test]
-    fn a_live_process_reads_alive() {
+    fn only_a_live_process_reads_alive() {
         assert!(is_process_alive(std::process::id()).expect("liveness probe"));
-    }
-
-    /// Must not wrap into kill's negative "every process" argument.
-    #[test]
-    fn a_pid_beyond_the_pidt_range_is_dead() {
         assert!(!is_process_alive(u32::MAX).expect("liveness probe"));
-    }
-
-    #[test]
-    fn a_nonexistent_pid_reads_dead_through_the_fallback() {
         assert!(!is_process_alive(100_000_000).expect("liveness probe"));
     }
 
@@ -795,5 +830,31 @@ mod executable_path_tests {
             "the own pid must resolve to the running executable ({resolved:?} vs {current:?})"
         );
         assert_eq!(process_executable_path(0), None);
+    }
+}
+
+#[cfg(test)]
+mod recorded_process_tests {
+    use super::RecordedProcess::{self, Gone, Live, Unknown};
+
+    #[test]
+    fn only_death_or_a_read_mismatch_proves_the_recorded_process_gone() {
+        for (alive, expected, current, verdict) in [
+            (Some(false), None, None, Gone),
+            (Some(false), Some("old"), Some("old"), Gone),
+            (Some(true), Some("old"), Some("new"), Gone),
+            (Some(true), Some("same"), Some("same"), Live),
+            (Some(true), None, Some("current"), Live),
+            (Some(true), None, None, Live),
+            (Some(true), Some("expected"), None, Unknown),
+            (None, Some("old"), Some("new"), Unknown),
+            (None, None, None, Unknown),
+        ] {
+            assert_eq!(
+                RecordedProcess::from_probes(alive, expected, current),
+                verdict,
+                "liveness={alive:?}, expected={expected:?}, current={current:?}"
+            );
+        }
     }
 }

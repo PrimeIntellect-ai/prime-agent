@@ -117,7 +117,7 @@ pub(crate) fn fake_supervisor(
 /// compaction), once each, and nothing about a plain message.
 #[tokio::test]
 async fn the_worker_store_reports_each_billed_row_once() {
-    use pa_core::session_engine::rlm_usage::RlmChildUsageStore;
+    use pa_core::session_engine::usage_store::UsageStore;
     let dir = tempfile::tempdir().unwrap();
     let session_dir = dir.path().join("sessions");
     std::fs::create_dir_all(&session_dir).unwrap();
@@ -142,7 +142,10 @@ async fn the_worker_store_reports_each_billed_row_once() {
         )
         .await;
     assert!(created.success, "create failed: {created:?}");
-    let store = CoreUsageStore(Arc::clone(&worker.core));
+    let store = CoreUsageStore {
+        core: Arc::clone(&worker.core),
+        usage_reports: crate::usage_report::UsageReports::disabled(),
+    };
     let session_id = {
         let core = worker.core.lock().unwrap();
         core.store.as_ref().unwrap().session_id().to_string()
@@ -200,6 +203,7 @@ mod navigation_pause_tests;
 mod queue_tests;
 mod sidecar_exit_tests;
 mod summary_tests;
+mod wake_starvation_tests;
 mod warning_marker_tests;
 mod windowed_attach_tests;
 #[tokio::test]
@@ -251,7 +255,7 @@ async fn background_refinement_event_is_fenced_to_its_review_session() {
 /// to: once `core.store` holds the replacement, the store refuses it.
 #[tokio::test]
 async fn a_bill_made_before_a_session_replace_never_lands_in_the_replacement() {
-    use pa_core::session_engine::rlm_usage::RlmChildUsageStore as _;
+    use pa_core::session_engine::usage_store::UsageStore as _;
     let dir = std::env::temp_dir().join(format!("pa-bill-fence-{}", uuid::Uuid::new_v4()));
     let worker = Worker::new(
         WorkerConfig {
@@ -295,7 +299,10 @@ async fn a_bill_made_before_a_session_replace_never_lands_in_the_replacement() {
         file.set_path(dir.join(name));
         file
     };
-    let store = CoreUsageStore(Arc::clone(&worker.core));
+    let store = CoreUsageStore {
+        core: Arc::clone(&worker.core),
+        usage_reports: crate::usage_report::UsageReports::disabled(),
+    };
     let original = session_at("original.jsonl");
     let original_id = original.session_id().to_string();
     worker.core.lock().unwrap().store = Some(original);
@@ -381,4 +388,54 @@ async fn wait_for_idle_bounds_one_busy_slice_without_stopping_work() {
         immediate.data, None,
         "an idle observation keeps the old response shape"
     );
+}
+
+/// The parent's child wait (`waitForRlmQuiescence`) holds while a
+/// background completion is still owed and answers once it delivers. A held
+/// input pause keeps the owed `[bash-done]` row queued while the session
+/// itself reads idle.
+#[tokio::test(start_paused = true)]
+async fn child_wait_holds_while_a_background_completion_is_owed() {
+    let worker = created_dispatch_worker().await;
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    let pause = worker.hold_queued_work_pause("owed-completion");
+    admit_kernel_notice(
+        &worker.recovery,
+        &worker.core,
+        &worker.work_notify,
+        crate::engine::KernelNotice::bash_completion(4321, "fixture command", 0),
+        || false,
+    );
+    let waiting_worker = std::sync::Arc::clone(&worker);
+    let waiting = tokio::spawn(async move {
+        waiting_worker
+            .dispatch(
+                "wait_for_idle",
+                &json!({"timeoutMs": 60_000, "waitForRlmQuiescence": true}),
+            )
+            .await
+    });
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(
+        !waiting.is_finished(),
+        "the child wait must hold while a completion is owed"
+    );
+
+    // The owed row delivers: its turn end notifies idle.
+    {
+        let mut core = worker.core.lock().unwrap();
+        core.steering.clear();
+        core.follow_up.clear();
+    }
+    worker.idle_notify.notify_waiters();
+    let response = waiting.await.expect("child wait task");
+    assert!(response.success);
+    assert_eq!(
+        response.data, None,
+        "the wait answered on delivery, not timeout"
+    );
+    drop(pause);
 }

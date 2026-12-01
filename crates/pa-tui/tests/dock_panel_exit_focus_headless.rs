@@ -260,8 +260,8 @@ fn goal_exit_plan(exit: KeyCode) -> Vec<HeadlessStep> {
         HeadlessStep::WaitMs(150),
         key(KeyCode::Down),
         HeadlessStep::WaitMs(150),
-        key(KeyCode::Down),
-        HeadlessStep::WaitMs(150),
+        // The third Down steps onto the goal row (the bots group stays
+        // off the dock while `bots.enabled` is off).
         key(KeyCode::Enter),
         wait_render("land the dock exit focus"),
         key(exit),
@@ -296,8 +296,6 @@ fn heartbeats_command_path_esc_returns_to_the_dock_item() {
         // The dock's selection walks to the goal section before the command opens the panel.
         wait_render("Pursuing goal (0s)"),
         alt_a(),
-        HeadlessStep::WaitMs(150),
-        key(KeyCode::Down),
         HeadlessStep::WaitMs(150),
         key(KeyCode::Down),
         HeadlessStep::WaitMs(150),
@@ -435,7 +433,10 @@ fn agents_view_factory_panel_opens_on_the_run_list_and_returns() {
     });
     let outcome = run_plan_with(
         vec![wait_render("solo-spec"), key(KeyCode::Esc)],
-        Some(SessionPanel::FactoryRuns { row: None }),
+        Some(SessionPanel::FactoryRuns {
+            row: None,
+            node: None,
+        }),
         Some(graph),
     );
     assert!(
@@ -443,7 +444,7 @@ fn agents_view_factory_panel_opens_on_the_run_list_and_returns() {
             .frames
             .iter()
             .any(|frame| frame.contains("solo-spec") && frame.contains("open \u{b7}")),
-        "the factory page mounted on its run list"
+        "the machines page mounted on its run list"
     );
     assert!(
         outcome.return_to_agents_view,

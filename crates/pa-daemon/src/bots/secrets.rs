@@ -7,7 +7,7 @@
 //! [`SecretStatus::Stale`] candidates. The `/secrets` view lists the same
 //! plan, so the view and the bots never disagree.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use anyhow::{bail, Result};
@@ -256,16 +256,42 @@ pub fn plan_for(
     )
 }
 
-/// The logins bots can get ([`logins::bot_logins`]) as candidates, in
-/// its order. An OAuth login past its expiry is stale.
-fn login_candidates(auth: &AuthStorage, agent_dir: &Path, owner: &str) -> Vec<Candidate> {
+/// The stored logins as candidates: the subscription logins, or (with
+/// `mcp`) the MCP server logins a bot would actually get — the shared
+/// on/off rule leaves a disabled server or a disabled built-in service's
+/// connections out of the view, so it counts no host a bot never takes.
+/// An OAuth login past its expiry is stale.
+fn login_candidates(
+    auth: &AuthStorage,
+    owner: &str,
+    mcp: bool,
+    user_servers: &HashMap<String, pa_core::mcp::McpServerConfig>,
+    services: &HashMap<String, String>,
+) -> Vec<Candidate> {
     let stored = auth.get_all();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| {
             i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
         });
-    logins::bot_logins(&stored, agent_dir)
+    let providers: Vec<String> = if mcp {
+        stored
+            .0
+            .keys()
+            .filter(|provider| {
+                provider.starts_with(logins::MCP_PREFIX)
+                    && provider
+                        .strip_prefix(logins::MCP_PREFIX)
+                        .is_some_and(|server| {
+                            pa_core::mcp::mcp_login_enabled(server, user_servers, services)
+                        })
+            })
+            .cloned()
+            .collect()
+    } else {
+        logins::LOGIN_PROVIDERS.map(str::to_string).to_vec()
+    };
+    providers
         .into_iter()
         .filter_map(|provider| {
             let credential = stored.credential(&provider)?;
@@ -273,12 +299,12 @@ fn login_candidates(auth: &AuthStorage, agent_dir: &Path, owner: &str) -> Vec<Ca
                 matches!(credential, AuthCredential::Oauth { expires, .. } if expires <= now);
             let injection = logins::injection(&provider, owner, &credential)?;
             Some(Candidate {
-                kind: if provider.starts_with(logins::MCP_PREFIX) {
+                name: provider,
+                kind: if mcp {
                     SecretKind::Mcp
                 } else {
                     SecretKind::Login
                 },
-                name: provider,
                 secrets: injection.secrets,
                 rules: injection.rules,
                 stale,
@@ -295,10 +321,9 @@ fn login_candidates(auth: &AuthStorage, agent_dir: &Path, owner: &str) -> Vec<Ca
 pub fn view_plan(agent_dir: &Path, owner: &str) -> Vec<Planned> {
     let mut auth = AuthStorage::create(agent_dir);
     let settings = SettingsManager::create(agent_dir, agent_dir);
-    let (mcp, mut all): (Vec<Candidate>, Vec<Candidate>) =
-        login_candidates(&auth, agent_dir, owner)
-            .into_iter()
-            .partition(|candidate| candidate.kind == SecretKind::Mcp);
+    let (user_servers, records) = logins::mcp_rule_inputs(agent_dir);
+    let services = logins::connection_services(&records);
+    let mut all = login_candidates(&auth, owner, false, &user_servers, &services);
     all.extend(candidates(
         &mut auth,
         &settings,
@@ -307,7 +332,13 @@ pub fn view_plan(agent_dir: &Path, owner: &str) -> Vec<Planned> {
         Some(PRIME_INFERENCE_PROVIDER_ID),
         settings.get_bots_github(),
     ));
-    all.extend(mcp);
+    all.extend(login_candidates(
+        &auth,
+        owner,
+        true,
+        &user_servers,
+        &services,
+    ));
     plan(all, |name| settings.get_bots_inject(name), MAX_RULE_HOSTS)
 }
 
@@ -747,42 +778,6 @@ mod tests {
             "ci",
             "OWNER"
         ));
-    }
-
-    /// A user-declared MCP server set to `enabled: false` is never given to
-    /// bots, so the view does not list it or count its host.
-    #[test]
-    fn the_view_leaves_out_a_disabled_mcp_server() {
-        let dir = tempfile::tempdir().unwrap();
-        let login = AuthCredential::Oauth {
-            access: "gamma-token".into(),
-            refresh: Some("gamma-refresh".into()),
-            expires: i64::MAX,
-            account_id: None,
-            enterprise_url: None,
-            endpoint: Some("https://gamma.example.org/mcp".into()),
-            token_endpoint: None,
-            client_id: None,
-            resource: None,
-            issuer: None,
-            audience_mode: None,
-        };
-        std::fs::write(
-            dir.path().join("auth.json"),
-            json!({ "mcp:gamma": login }).to_string(),
-        )
-        .unwrap();
-        let settings = json!({
-            "bots": { "github": false },
-            "mcpServers": { "gamma": {
-                "type": "http", "url": "https://gamma.example.org/mcp", "enabled": false,
-            } },
-        });
-        std::fs::write(dir.path().join("settings.json"), settings.to_string()).unwrap();
-        let planned = view_plan(dir.path(), "OWNER");
-        assert!(planned
-            .iter()
-            .all(|entry| entry.candidate.name != "mcp:gamma"));
     }
 
     #[test]

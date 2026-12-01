@@ -26,7 +26,7 @@ from pathlib import Path
 from uuid import uuid4
 from typing import Any, Literal
 
-from .factory import require_factory_enabled, validate_factory_spec
+from .factory import check_factory_spec, require_factory_enabled
 
 if sys.platform == "darwin":
     import fcntl
@@ -142,6 +142,16 @@ def _require_refinements_enabled() -> None:
     value = document.get("harnessRefinements") if isinstance(document, dict) else None
     if value is False:
         raise RuntimeError("Harness refinements are disabled in /settings")
+
+
+def _require_harness_writable() -> None:
+    # A refinement child proposes harness edits in its final message; only its
+    # parent commits them, so every store refuses writes in the child's kernel.
+    if os.environ.get("RLM_HARNESS_READ_ONLY") == "1":
+        raise RuntimeError(
+            "Harness writes are refused in a refinement child: put the edits in your "
+            "final JSON proposal; your parent applies them."
+        )
 
 
 def _resolve_global_flag(global_: bool = False, extra: dict[str, Any] | None = None) -> bool:
@@ -315,7 +325,7 @@ def _validate_factory_arguments(entry_name: str, arguments: dict[str, Any]) -> N
         raise ValueError(
             f"factory entry {entry_name!r} rejected: factory entries require a dag or machine object in arguments"
         )
-    errors = validate_factory_spec(spec)
+    errors = check_factory_spec(spec)
     if errors:
         raise ValueError(f"factory entry {entry_name!r} rejected: {'; '.join(errors)}")
 
@@ -425,9 +435,10 @@ class HarnessState:
         self.entries: dict[HarnessKind, dict[str, HarnessEntry]] = {kind: {} for kind in _KINDS}
         self.refinements: list[RefinementEvent] = []
         self._global_target_state_dir: Path | None = None
-        # mtime of the file as of the last load/save, used to detect out-of-process
-        # writes (e.g. the host `/refine` command) and avoid clobbering them.
-        self._loaded_mtime: int | None = None
+        # (mtime, size) of the file as of the last load/save, used to detect
+        # out-of-process writes (e.g. the host `/refine` command) and avoid
+        # clobbering them.
+        self._loaded_signature: tuple[int, int] | None = None
         self._held_lock: tuple[Path, str] | None = None
         # The proxy's empty fallback must remain constructible for kernel API
         # introspection while disabled; every actual read/write still checks the gate.
@@ -436,16 +447,23 @@ class HarnessState:
 
     def _ensure_local_writable(self) -> None:
         _require_refinements_enabled()
+        _require_harness_writable()
         if self._local_write_error is not None:
             raise RuntimeError(self._local_write_error)
 
-    def _disk_mtime(self) -> int | None:
+    def _disk_signature(self) -> tuple[int, int] | None:
+        """Cheap on-disk change marker: (mtime_ns, size) of the state file.
+
+        Size joins the mtime so a same-tick rewrite on a coarse-resolution
+        filesystem is still noticed when its length differs.
+        """
         if self.file_path is None:
             return None
         try:
-            return self.file_path.stat().st_mtime_ns
+            info = self.file_path.stat()
         except OSError:
             return None
+        return (info.st_mtime_ns, info.st_size)
 
     def _sync_from_disk(self) -> None:
         """Reload if another process rewrote the state file since we last touched it.
@@ -453,11 +471,11 @@ class HarnessState:
         The kernel keeps a long-lived ``HarnessState`` in memory while the host
         ``/refine`` command rewrites the same file from a separate process. Without
         this guard the next in-kernel ``save()`` would overwrite host edits with a
-        stale snapshot. We re-read whenever the on-disk mtime no longer matches the
-        value recorded at our last load/save.
+        stale snapshot. We re-read whenever the on-disk signature (mtime and size)
+        no longer matches the one recorded at our last load/save.
         """
         _require_refinements_enabled()
-        if self._disk_mtime() != self._loaded_mtime:
+        if self._disk_signature() != self._loaded_signature:
             self.load()
 
     @staticmethod
@@ -540,9 +558,9 @@ class HarnessState:
     def load(self) -> "HarnessState":
         _require_refinements_enabled()
         if self.file_path is None or not self.file_path.exists():
-            self._loaded_mtime = None
+            self._loaded_signature = None
             return self
-        mtime = self._disk_mtime()
+        signature = self._disk_signature()
         try:
             with self.file_path.open("r", encoding="utf-8") as f:
                 data = json.load(f)
@@ -613,7 +631,7 @@ class HarnessState:
                     elif not isinstance(changes, list):
                         continue
                     self.refinements.append(RefinementEvent(**event_data))
-        self._loaded_mtime = mtime
+        self._loaded_signature = signature
         return self
 
     def _global_target(self, global_: bool, extra: dict[str, Any] | None = None) -> "HarnessState | None":
@@ -672,7 +690,7 @@ class HarnessState:
                     os.close(directory_fd)
         finally:
             temp_path.unlink(missing_ok=True)
-        self._loaded_mtime = self._disk_mtime()
+        self._loaded_signature = self._disk_signature()
         return self
 
     def upsert(
@@ -1098,7 +1116,7 @@ class HarnessState:
         # dict after creation must not change the live entry (a later update
         # that omits both forms would preserve the mutated, unvalidated spec).
         spec, key = _factory_spec_argument(dag, machine)
-        errors = validate_factory_spec(spec)
+        errors = check_factory_spec(spec)
         if errors:
             raise ValueError("; ".join(errors))
         return self.create(
@@ -1135,7 +1153,7 @@ class HarnessState:
         # update to re-send the full spec, exactly like update_skill treats reference.
         if dag is not None or machine is not None:
             spec, key = _factory_spec_argument(dag, machine)
-            errors = validate_factory_spec(spec)
+            errors = check_factory_spec(spec)
             if errors:
                 raise ValueError("; ".join(errors))
             arguments = {key: copy.deepcopy(spec)}
@@ -1368,6 +1386,10 @@ def get_harness_state(
             if file_path != env_file:
                 state._global_target_state_dir = Path(state_dir).expanduser().resolve()
         _state_cache[cache_key] = state
+    # Reacquiring a cached store must observe another process's write to the same
+    # file (e.g. the host `/refine` command). The returned object keeps its identity;
+    # only its loaded contents refresh, and only when the file actually changed.
+    state._sync_from_disk()
     return state
 
 

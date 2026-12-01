@@ -7,6 +7,7 @@ fn the_dock_segments_cover_each_groups_own_cells() {
         heartbeats: 3,
         heartbeats_paused: 1,
         shells: items(1),
+        bots_group: true,
         factory_group: true,
         ..ActivityDock::default()
     };
@@ -17,7 +18,7 @@ fn the_dock_segments_cover_each_groups_own_cells() {
         .collect::<String>();
     assert_eq!(
         text,
-        " ◆ 2 subagents  ·  ◷ 3 heartbeats · ◐ 1 paused  ·  ▸ 1 shell  ·  ◈ 0 bots  ·  ⚙ 0 factory"
+        " ◆ 2 subagents  ·  ◷ 3 heartbeats · ◐ 1 paused  ·  ▸ 1 shell  ·  ◈ 0 bots  ·  ⚙ 0 machines"
     );
     let ordered: Vec<ActivityGroup> = segments.iter().map(|segment| segment.group).collect();
     assert_eq!(
@@ -125,6 +126,7 @@ fn activity_dock_frames_one_row_with_running_paused_and_goal_counts() {
         heartbeats: 3,
         heartbeats_paused: 1,
         shells: items(1),
+        bots_group: true,
         factory_group: true,
         goal_label: Some("Pursuing goal (0s)".to_string()),
         ..ActivityDock::default()
@@ -145,7 +147,7 @@ fn activity_dock_frames_one_row_with_running_paused_and_goal_counts() {
         .collect::<String>();
     assert_eq!(
         text,
-        " ◆ 2 subagents  ·  ◷ 3 heartbeats · ◐ 1 paused  ·  ▸ 1 shell  ·  ◈ 0 bots  ·  ⚙ 0 factory  ·  Pursuing goal (0s)"
+        " ◆ 2 subagents  ·  ◷ 3 heartbeats · ◐ 1 paused  ·  ▸ 1 shell  ·  ◈ 0 bots  ·  ⚙ 0 machines  ·  Pursuing goal (0s)"
     );
     // The operator's 2026-09-24 color-coding directive.
     let success = theme.fg_style(ThemeColor::Success).fg;
@@ -162,6 +164,7 @@ fn activity_dock_frames_one_row_with_running_paused_and_goal_counts() {
     // the warning color — every live goal state keeps a surface.
     let dock = ActivityDock {
         goal_label: Some("Goal paused (0s)".to_string()),
+        bots_group: true,
         factory_group: true,
         ..ActivityDock::default()
     };
@@ -185,6 +188,7 @@ fn activity_dock_frames_one_row_with_running_paused_and_goal_counts() {
     // as quiet, not as uniformly busy.
     let dock = ActivityDock {
         heartbeats: 1,
+        bots_group: true,
         factory_group: true,
         ..ActivityDock::default()
     };
@@ -195,13 +199,14 @@ fn activity_dock_frames_one_row_with_running_paused_and_goal_counts() {
         .collect::<String>();
     assert_eq!(
         text,
-        " ◆ 0 subagents  ·  ◷ 1 heartbeat  ·  ▸ 0 shells  ·  ◈ 0 bots  ·  ⚙ 0 factory"
+        " ◆ 0 subagents  ·  ◷ 1 heartbeat  ·  ▸ 0 shells  ·  ◈ 0 bots  ·  ⚙ 0 machines"
     );
     // The all-zero dock renders its own empty state — the zero
     // readout — and the zero segments stay neutral, never green. The
     // factory lane is advertised here (the unadvertised lane's row is
     // the pin of its own).
     let advertised = ActivityDock {
+        bots_group: true,
         factory_group: true,
         ..ActivityDock::default()
     };
@@ -212,7 +217,7 @@ fn activity_dock_frames_one_row_with_running_paused_and_goal_counts() {
         .collect::<String>();
     assert_eq!(
         text,
-        " \u{25c6} 0 subagents  \u{b7}  \u{25f7} 0 heartbeats  \u{b7}  \u{25b8} 0 shells  \u{b7}  \u{25c8} 0 bots  \u{b7}  \u{2699} 0 factory"
+        " \u{25c6} 0 subagents  \u{b7}  \u{25f7} 0 heartbeats  \u{b7}  \u{25b8} 0 shells  \u{b7}  \u{25c8} 0 bots  \u{b7}  \u{2699} 0 machines"
     );
     assert!(frame[1]
         .iter()
@@ -259,10 +264,11 @@ fn activity_dock_frames_one_row_with_running_paused_and_goal_counts() {
     assert!(text.contains("Pursuing goal (12m 05s)"));
 }
 
-/// A paused factory run never reads as running: the collapsed count holds only the running
-/// run (green), and the paused one sits in its own amber cluster, like a paused heartbeat.
+/// The machines item shows ONE number — the running count, pluralized —
+/// and never a paused count (the operator's dock-count directive): a paused run stays a state-colored
+/// row inside the machines page, never a cluster on the bar.
 #[test]
-fn the_collapsed_dock_counts_paused_factory_runs_apart_from_running_ones() {
+fn the_dock_counts_running_machines_only_never_the_paused_ones() {
     let theme = Theme::builtin("prime", ColorMode::TrueColor);
     let colored = |dock: &ActivityDock| {
         render_activity_dock(dock, &theme, 120)[1]
@@ -273,40 +279,86 @@ fn the_collapsed_dock_counts_paused_factory_runs_apart_from_running_ones() {
     };
     let paused_only = ActivityDock {
         factory_runs: vec!["nightly paused".to_string()],
-        factory_counts: crate::factory_view::FactoryRunCounts {
-            running: 0,
-            paused: 1,
-        },
+        factory_running: 0,
         factory_group: true,
         ..ActivityDock::default()
     };
     let muted = theme.fg_style(ThemeColor::Muted).fg;
     let success = theme.fg_style(ThemeColor::Success).fg;
-    let warning = theme.fg_style(ThemeColor::Warning).fg;
-    let dim = theme.fg_style(ThemeColor::Dim).fg;
     assert_eq!(
         colored(&paused_only),
-        vec![
-            ("⚙ 0 factory".to_string(), muted),
-            (" · ".to_string(), dim),
-            ("◐ 1 paused".to_string(), warning),
-        ]
+        vec![("⚙ 0 machines".to_string(), muted)],
+        "a paused-only group numbers zero machines, never a paused count"
     );
     let mixed = ActivityDock {
         factory_runs: vec!["nightly paused".to_string(), "lint running".to_string()],
-        factory_counts: crate::factory_view::FactoryRunCounts {
-            running: 1,
-            paused: 1,
-        },
-        ..paused_only
+        factory_running: 1,
+        ..paused_only.clone()
     };
     assert_eq!(
         colored(&mixed),
-        vec![
-            ("⚙ 1 factory".to_string(), success),
-            (" · ".to_string(), dim),
-            ("◐ 1 paused".to_string(), warning),
-        ]
+        vec![("⚙ 1 machine".to_string(), success)],
+        "one running run reads the singular, and the paused run never clusters"
+    );
+    let two_running = ActivityDock {
+        factory_runs: vec![
+            "nightly paused".to_string(),
+            "lint running".to_string(),
+            "docs running".to_string(),
+        ],
+        factory_running: 2,
+        ..paused_only
+    };
+    assert_eq!(
+        colored(&two_running),
+        vec![("⚙ 2 machines".to_string(), success)],
+        "two running runs read the plural"
+    );
+    // The expanded breakdown follows the same rule: the count item
+    // alone, then the state-labeled run items — no paused
+    // segment, no spec number.
+    let expanded = render_activity_dock(
+        &ActivityDock {
+            focused: true,
+            ..mixed
+        },
+        &theme,
+        120,
+    );
+    let machines_row = expanded
+        .iter()
+        .map(|line| {
+            line.iter()
+                .map(|span| span.content.clone())
+                .collect::<String>()
+        })
+        .find(|row| row.starts_with(" ⚙ machines"))
+        .expect("the machines row");
+    assert_eq!(
+        machines_row.trim_end(),
+        " ⚙ machines    1 machine  ·  nightly paused  ·  lint running",
+        "the breakdown item is the running count alone, pluralized"
+    );
+    // The same breakdown at TWO running runs: the plural branch of
+    // the count item, on the expanded row (the collapsed plural is
+    // pinned above; a singular-only expanded item would pass every
+    // other assert in this battery).
+    let expanded_two = render_activity_dock(
+        &ActivityDock {
+            focused: true,
+            ..two_running
+        },
+        &theme,
+        120,
+    );
+    let machines_row = line_texts(&expanded_two)
+        .into_iter()
+        .find(|row| row.starts_with(" ⚙ machines"))
+        .expect("the machines row");
+    assert_eq!(
+        machines_row.trim_end(),
+        " ⚙ machines    2 machines  ·  nightly paused  ·  lint running  ·  docs running",
+        "the expanded breakdown reads the plural at two, like the collapsed bar"
     );
 }
 
@@ -318,6 +370,7 @@ fn prompt_bar_subagent_segment_is_the_running_count_only() {
     let dock = ActivityDock {
         subagents_running_direct: 2,
         subagents_running_nested: 0,
+        bots_group: true,
         factory_group: true,
         ..ActivityDock::default()
     };
@@ -328,7 +381,7 @@ fn prompt_bar_subagent_segment_is_the_running_count_only() {
         .collect::<String>();
     assert_eq!(
         text,
-        " ◆ 2 subagents  ·  ◷ 0 heartbeats  ·  ▸ 0 shells  ·  ◈ 0 bots  ·  ⚙ 0 factory"
+        " ◆ 2 subagents  ·  ◷ 0 heartbeats  ·  ▸ 0 shells  ·  ◈ 0 bots  ·  ⚙ 0 machines"
     );
     // Two running children plus seven running descendants: ONE
     // number — the summed total, never the pair, never the
@@ -336,6 +389,7 @@ fn prompt_bar_subagent_segment_is_the_running_count_only() {
     let dock = ActivityDock {
         subagents_running_direct: 2,
         subagents_running_nested: 7,
+        bots_group: true,
         factory_group: true,
         ..ActivityDock::default()
     };
@@ -346,7 +400,7 @@ fn prompt_bar_subagent_segment_is_the_running_count_only() {
         .collect::<String>();
     assert_eq!(
         text,
-        " ◆ 9 subagents  ·  ◷ 0 heartbeats  ·  ▸ 0 shells  ·  ◈ 0 bots  ·  ⚙ 0 factory"
+        " ◆ 9 subagents  ·  ◷ 0 heartbeats  ·  ▸ 0 shells  ·  ◈ 0 bots  ·  ⚙ 0 machines"
     );
     assert!(!text.contains("2,"), "no direct/nested pair: {text}");
     assert!(!text.contains("idle"), "no category breakdown: {text}");
@@ -357,6 +411,7 @@ fn prompt_bar_subagent_segment_is_the_running_count_only() {
     let dock = ActivityDock {
         subagents_running_direct: 0,
         subagents_running_nested: 1,
+        bots_group: true,
         factory_group: true,
         ..ActivityDock::default()
     };
@@ -367,7 +422,7 @@ fn prompt_bar_subagent_segment_is_the_running_count_only() {
         .collect::<String>();
     assert_eq!(
         text,
-        " ◆ 1 subagent  ·  ◷ 0 heartbeats  ·  ▸ 0 shells  ·  ◈ 0 bots  ·  ⚙ 0 factory"
+        " ◆ 1 subagent  ·  ◷ 0 heartbeats  ·  ▸ 0 shells  ·  ◈ 0 bots  ·  ⚙ 0 machines"
     );
 }
 
@@ -397,12 +452,10 @@ fn the_focused_dock_expands_into_one_row_per_group() {
         bots_running: 0,
         bots_alive: 0,
         bots_items: Vec::new(),
+        bots_group: true,
         factory_specs: 2,
         factory_runs: vec!["nightly paused".to_string()],
-        factory_counts: crate::factory_view::FactoryRunCounts {
-            running: 0,
-            paused: 1,
-        },
+        factory_running: 0,
         factory_group: true,
         goal_label: Some("Pursuing goal (0s)".to_string()),
         selected: ActivityGroup::Subagents,
@@ -419,7 +472,7 @@ fn the_focused_dock_expands_into_one_row_per_group() {
             " ◷ heartbeats  5m lane canary",
             " ▸ shells      1 running · 0 persistent  ·  cargo test · 12.0s",
             " ◈ bots",
-            " ⚙ factory     2 factories · 0 running · 1 paused  ·  nightly paused",
+            " ⚙ machines    nightly paused",
             " Pursuing goal (0s)",
         ]
     );
@@ -435,10 +488,13 @@ fn the_focused_dock_expands_into_one_row_per_group() {
         focused: false,
         ..dock
     };
-    let texts = line_texts(&render_activity_dock(&collapsed, &theme, 140));
+    let texts = line_texts(&render_activity_dock(&collapsed, &theme, 120));
+    // The machines item carries one number (the operator's dock-count
+    // directive): the paused run never clusters on the bar, so the
+    // goal label keeps its full width here — no truncation ellipsis.
     assert_eq!(
         texts[1..],
-        [" ◆ 3 subagents  ·  ◷ 2 heartbeats · ◐ 1 paused  ·  ▸ 1 shell  ·  ◈ 0 bots  ·  ⚙ 0 factory · ◐ 1 paused  ·  Pursuing goal (0s)"]
+        [" ◆ 3 subagents  ·  ◷ 2 heartbeats · ◐ 1 paused  ·  ▸ 1 shell  ·  ◈ 0 bots  ·  ⚙ 0 machines  ·  Pursuing goal (0s)"]
     );
 }
 
@@ -501,31 +557,6 @@ fn an_overflowing_expanded_row_counts_the_rest() {
     );
 }
 
-/// Stored factory specs without a live run still fill the expanded factory row with its counts,
-/// while the collapsed segment keeps counting live runs only.
-#[test]
-fn the_expanded_factory_row_counts_stored_specs_without_runs() {
-    let theme = Theme::builtin("prime", ColorMode::TrueColor);
-    let dock = ActivityDock {
-        factory_specs: 2,
-        factory_group: true,
-        selected: ActivityGroup::Subagents,
-        focused: true,
-        ..ActivityDock::default()
-    };
-    let texts = line_texts(&render_activity_dock(&dock, &theme, 80));
-    assert_eq!(
-        texts[5].trim_end(),
-        " ⚙ factory     2 factories · 0 running"
-    );
-    let collapsed = ActivityDock {
-        focused: false,
-        ..dock
-    };
-    let texts = line_texts(&render_activity_dock(&collapsed, &theme, 80));
-    assert!(texts[1].ends_with("⚙ 0 factory"), "{texts:?}");
-}
-
 /// A large activity list fits by terminal cells, including a multi-digit omitted count.
 #[test]
 fn a_large_expanded_row_fits_wide_items_and_counts_the_omitted_items() {
@@ -564,10 +595,11 @@ fn an_oversized_first_item_keeps_the_overflow_marker() {
 /// One press steps to the neighboring rendered group and wraps; N groups take exactly N presses.
 #[test]
 fn dock_arrows_visit_every_group_even_when_empty() {
-    // The all-zero dock with the factory lane advertised: the
-    // heartbeats, shells, and factory groups are empty and stay in
-    // the cycle.
+    // The all-zero dock with the bots gate on and the factory lane
+    // advertised: the heartbeats, shells, bots, and factory groups
+    // are empty and stay in the cycle.
     let dock = ActivityDock {
+        bots_group: true,
         factory_group: true,
         ..ActivityDock::default()
     };
@@ -650,6 +682,7 @@ fn dock_arrows_visit_the_same_groups_with_items() {
         heartbeats: 2,
         heartbeats_paused: 1,
         shells: items(1),
+        bots_group: true,
         factory_group: true,
         goal_label: Some("Pursuing goal (0s)".to_string()),
         ..ActivityDock::default()
@@ -730,8 +763,12 @@ fn dock_goal_group_unmounts_with_its_row() {
 #[test]
 fn an_unadvertised_factory_lane_mounts_no_factory_group() {
     let theme = Theme::builtin("prime", ColorMode::TrueColor);
-    // The default dock is the unadvertised lane (the opt-in default).
-    let dock = ActivityDock::default();
+    // The dock with the bots gate on and the lane unadvertised (the
+    // factory's opt-in default).
+    let dock = ActivityDock {
+        bots_group: true,
+        ..ActivityDock::default()
+    };
     assert!(
         !dock.groups().contains(&ActivityGroup::Factory),
         "the unadvertised lane stays out of the traversal cycle"
@@ -765,6 +802,108 @@ fn an_unadvertised_factory_lane_mounts_no_factory_group() {
     );
 }
 
+/// The bots group is the `bots.enabled` opt-in surface: a disabled
+/// gate mounts no bots group anywhere — no row segment, no traversal,
+/// no click region (the operator's directive: the hosted-sandbox lane
+/// stays invisible until `/bots on` turns it on; the factory group's
+/// default-off gate, one lane over).
+#[test]
+fn a_disabled_bots_gate_mounts_no_bots_group() {
+    let theme = Theme::builtin("prime", ColorMode::TrueColor);
+    // The default dock is the disabled gate (the opt-in default).
+    let dock = ActivityDock::default();
+    assert!(
+        !dock.groups().contains(&ActivityGroup::Bots),
+        "the disabled gate stays out of the traversal cycle"
+    );
+    let (frame, segments) = render_activity_dock_segments(&dock, &theme, 120);
+    let text = frame[1]
+        .iter()
+        .map(|span| span.content.as_str())
+        .collect::<String>();
+    assert_eq!(
+        text, " ◆ 0 subagents  ·  ◷ 0 heartbeats  ·  ▸ 0 shells",
+        "no bots segment renders: {text}"
+    );
+    assert!(
+        segments
+            .iter()
+            .all(|segment| segment.group != ActivityGroup::Bots),
+        "no bots click region records"
+    );
+    // The focused dock keeps no hidden row either: the expansion lists
+    // exactly the rendered groups.
+    let focused = ActivityDock {
+        focused: true,
+        ..dock.clone()
+    };
+    let (frame, _) = render_activity_dock_segments(&focused, &theme, 120);
+    let texts = line_texts(&frame);
+    assert_eq!(
+        texts.len(),
+        4,
+        "the rule plus the three always-on rows only: {:?}",
+        &texts[1..]
+    );
+    // The arrows wrap the remaining groups exactly: a stale Bots
+    // selection steps to the row's real ends, never a hidden group.
+    assert_eq!(
+        dock.step(ActivityGroup::Bash, ActivityDirection::Next),
+        ActivityGroup::Subagents,
+        "the cycle wraps past the shells group"
+    );
+    assert_eq!(
+        dock.step(ActivityGroup::Subagents, ActivityDirection::Prev),
+        ActivityGroup::Bash,
+        "the reverse cycle wraps past the subagents group"
+    );
+    assert_eq!(
+        dock.step(ActivityGroup::Bots, ActivityDirection::Prev),
+        ActivityGroup::Bash,
+        "a stale bots selection lands on the row's last group"
+    );
+    assert_eq!(
+        dock.step(ActivityGroup::Bots, ActivityDirection::Next),
+        ActivityGroup::Heartbeats,
+        "a stale bots selection steps from the row's first group"
+    );
+}
+
+/// The enabled gate mounts the group exactly as before: the collapsed
+/// count, the expanded breakdown, and the traversal slot between the
+/// shells and factory groups.
+#[test]
+fn an_enabled_bots_gate_mounts_the_group_as_before() {
+    let theme = Theme::builtin("prime", ColorMode::TrueColor);
+    let dock = ActivityDock {
+        bots_running: 2,
+        bots_alive: 1,
+        bots_items: vec!["triage running".to_string()],
+        bots_group: true,
+        factory_group: true,
+        ..ActivityDock::default()
+    };
+    assert_eq!(
+        dock.groups(),
+        vec![
+            ActivityGroup::Subagents,
+            ActivityGroup::Heartbeats,
+            ActivityGroup::Bash,
+            ActivityGroup::Bots,
+            ActivityGroup::Factory,
+        ]
+    );
+    let frame = render_activity_dock(&dock, &theme, 120);
+    let text = frame[1]
+        .iter()
+        .map(|span| span.content.as_str())
+        .collect::<String>();
+    assert_eq!(
+        text,
+        " ◆ 0 subagents  ·  ◷ 0 heartbeats  ·  ▸ 0 shells  ·  ◈ 2 bots  ·  ⚙ 0 machines"
+    );
+}
+
 /// An empty group keeps its expanded row: its glyph and name render dimmed with no details,
 /// and the row stays selectable.
 #[test]
@@ -774,6 +913,7 @@ fn an_empty_group_renders_a_dimmed_row_and_stays_selectable() {
         heartbeats_paused: 2,
         selected: ActivityGroup::Heartbeats,
         focused: true,
+        bots_group: true,
         factory_group: true,
         ..ActivityDock::default()
     };
@@ -785,7 +925,7 @@ fn an_empty_group_renders_a_dimmed_row_and_stays_selectable() {
         "◷ heartbeats",
         "▸ shells",
         "◈ bots",
-        "⚙ factory",
+        "⚙ machines",
     ]) {
         let text: String = row.iter().map(|span| span.content.as_str()).collect();
         assert_eq!(text.trim_end(), format!(" {title}"), "no details: {text:?}");

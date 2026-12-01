@@ -31,6 +31,10 @@ pub(crate) struct SessionCore {
     /// gate's aborted-row exception stays closed while it settles its turn.
     pub(crate) suppress_aborted_row: bool,
     pub(crate) shutdown_requested: bool,
+    /// Set by the supervisor-lost monitor when it stops a backgrounded
+    /// cell: no client watches the worker, so a kernel notice waits in the
+    /// durable inbox instead of waking a turn.
+    pub(crate) supervisor_lost: bool,
     /// True while a compaction run is in flight (TS `isCompacting`).
     pub(crate) compacting: bool,
     /// The turn's tool calls in flight, keyed by tool-call id: the
@@ -85,9 +89,6 @@ pub(crate) struct SessionCore {
     /// armed items co-deliver as ONE batched turn at the next boundary, even
     /// under "one-at-a-time". Disarms when no armed item remains queued.
     pub(crate) forced_all_steering: bool,
-    /// The scoped model list (TS `_scopedModels`): wire entries
-    /// `{ model, thinkingLevel? }` the model cycler cycles within.
-    pub(crate) scoped_models: Vec<Value>,
     /// A retry in flight was aborted (`abort_retry`); the turn's abort
     /// probe reads it and the next turn start clears it.
     pub(crate) retry_abort_requested: bool,
@@ -176,6 +177,7 @@ impl SessionCore {
             turn_completed: false,
             suppress_aborted_row: false,
             shutdown_requested: false,
+            supervisor_lost: false,
             last_activity_ms: 0,
             compacting: false,
             running_tool_calls: std::collections::HashSet::new(),
@@ -195,7 +197,6 @@ impl SessionCore {
             steering_mode: "all".to_string(),
             follow_up_mode: "one-at-a-time".to_string(),
             forced_all_steering: false,
-            scoped_models: Vec::new(),
             retry_abort_requested: false,
             queued_input_suspended: false,
             pending_next_turn: Vec::new(),

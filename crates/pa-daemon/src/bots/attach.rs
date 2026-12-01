@@ -37,13 +37,15 @@ pub async fn attach_bot(
     on_end: impl FnOnce() + Send + 'static,
 ) -> Result<BotAttach> {
     // The guard comes first: the pause policy must not pause the bot between its resume and
-    // the link.
-    let guard = manager.attach_guard(bot_id);
-    let record = manager.ensure_running(bot_id).await?;
+    // the link. The end is built before the resume for the same reason: `ensure_running` can
+    // fail after it already resumed the sandbox, and that path must release the guard and
+    // start the follower too, or the bot keeps running with nothing to pause it (the send
+    // and pull paths follow after a failed wake the same way).
     let end = AttachEnd {
-        guard: Some(guard),
+        guard: Some(manager.attach_guard(bot_id)),
         on_end: Some(on_end),
     };
+    let record = manager.ensure_running(bot_id).await?;
     let stream = manager.open_link(&record).await?;
     let endpoint = serve_link(stream, &endpoint_dir(agent_dir)?, end).await?;
     Ok(BotAttach {
@@ -134,6 +136,41 @@ mod tests {
         assert!(!manager.attached(&bot.bot_id));
         // The attach may have resumed the bot, so its end still re-arms the pause.
         end.try_recv().unwrap();
+    }
+
+    /// `ensure_running` can fail after it already resumed the sandbox (here: a failed
+    /// install). That path must end the attach too: the guard goes and `on_end` starts the
+    /// follower, or the bot keeps running with nothing to pause it.
+    #[tokio::test]
+    async fn an_attach_that_fails_after_the_resume_still_ends() {
+        let (dir, platform, manager) = setup();
+        // A runtime id, never a literal: the pause secret name derives
+        // from it through an HMAC, and a literal would read as a
+        // hard-coded key to the scanner.
+        let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+        let bot = manager.spawn(&spec(&bot_id)).await.unwrap();
+        let sandbox_id = bot.sandbox_id.clone().unwrap();
+        manager.pause(&bot.bot_id).await.unwrap();
+
+        platform
+            .state()
+            .guest_versions
+            .insert(sandbox_id.clone(), "0.0.1".into());
+        platform.state().install_exit_code = crate::bots::version::UNPUBLISHED_EXIT_CODE;
+        let (ended, end) = std::sync::mpsc::channel();
+        let error = attach_bot(&manager, dir.path(), &bot.bot_id, move || {
+            ended.send(()).unwrap();
+        })
+        .await
+        .unwrap_err();
+        assert!(!error.to_string().is_empty(), "{error:#}");
+        assert!(!manager.attached(&bot.bot_id), "the guard is released");
+        end.try_recv().unwrap();
+        assert_eq!(
+            platform.state().sandboxes[&sandbox_id].status,
+            BotStatus::Running,
+            "the resume landed; only a follower pauses the bot again"
+        );
     }
 
     #[tokio::test]

@@ -135,8 +135,9 @@ fn saved_aliases(saved: &Value) -> Vec<String> {
     aliases
 }
 
-/// The SESSION column's width cap: the widest the name column ever renders, wide enough for a bot
-/// row's `◈ bot ☁ remote` chips and its name.
+/// The SESSION column's width cap (TS `Math.min(28, ...)` originally; widened for the agents
+/// view's machine and bot rows, whose chip-prefixed names — `⚙` machine children, `◈ bot ☁
+/// remote` — cut off at 28 cells): the widest the name column ever renders.
 const SESSION_NAME_COLUMN_MAX_CELLS: usize = 40;
 
 /// The widest title the SESSION column renders: the column cap minus the two cells every agent
@@ -1071,6 +1072,7 @@ mod tests {
                 "sessionId": "s1",
                 "lifecycle": "live",
                 "usage": { "cost": 1.5 },
+                "totalUsage": { "cost": 1.5 },
             }),
         )];
         let records = reconcile_unified_sessions(&roster, &[], None);

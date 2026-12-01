@@ -128,6 +128,7 @@ impl Origin {
                     pa_core::autonomous::create_autonomous_runtime_state(None, None);
                 let mut params = pa_core::session_engine::session_commands::SessionCommandParams {
                     model: planner_model,
+                    compaction_abort: None,
                     api_key: None,
                     autonomous: &mut autonomous,
                 };
@@ -431,6 +432,7 @@ async fn a_failed_print_run_still_drains_an_in_flight_refine() {
         messages: vec!["/refine".to_string(), "next".to_string()],
         file_args: Vec::new(),
         daemon_socket: None,
+        a2a: crate::args::A2aArgs::default(),
         list_models: None,
         initial_message: None,
         initial_images: Vec::new(),

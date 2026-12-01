@@ -12,6 +12,7 @@ pub(crate) struct ActivityUpdates {
     pub heartbeats: mpsc::UnboundedSender<HeartbeatsUpdate>,
     pub bash: mpsc::UnboundedSender<BashActivityUpdate>,
     pub factory: mpsc::UnboundedSender<FactoryUpdate>,
+    pub library: mpsc::UnboundedSender<crate::session_ui::LibraryUpdate>,
     pub commands: mpsc::UnboundedSender<CommandCatalogUpdate>,
     pub bots: mpsc::UnboundedSender<BotsUpdate>,
 }
@@ -120,10 +121,10 @@ impl SessionUi {
         // finished runs stay in the bash view.
         let shell_rows = crate::bash_view::parse_bash_activities(&self.bash_activities);
         let shells = crate::bash_view::dock_shell_items(&shell_rows);
-        // The dock's factory group lists live runs only — the view's one liveness rule
+        // The dock's machines group lists live runs only — the view's one liveness rule
         // (`FactoryRunSnapshot::is_live`: a live state, or children still in flight — a `done`
         // run whose resident children still run keeps its entry like its panel and its stop
-        // control). Fully terminal runs stay as panels inside the factory page, never in the
+        // control). Fully terminal runs stay as panels inside the run page, never in the
         // dock — the shells group's running-only scoping, one lane over.
         let runs = crate::factory_view::parse_factory_runs(&self.factory_graph);
         let factory_runs = crate::factory_view::dock_factory_items(&runs);
@@ -169,9 +170,13 @@ impl SessionUi {
                     format!("{} {state}", bot.name)
                 })
                 .collect(),
+            // The group renders exactly while the gate is on: a disabled
+            // `bots.enabled` mounts no bots row anywhere (the factory
+            // lane's opt-in pattern).
+            bots_group: self.bots_enabled,
             factory_specs: crate::factory_view::stored_spec_count(&self.factory_graph),
             factory_runs,
-            factory_counts: crate::factory_view::FactoryRunCounts::of(&runs),
+            factory_running: crate::factory_view::FactoryRunCounts::of(&runs).running,
             // The group renders exactly while the daemon advertises the
             // lane: the factory's opt-in gate (a daemon without the
             // factory lane never mounts the group).
@@ -292,13 +297,19 @@ impl SessionUi {
                     bash_view.select(&id);
                 }
             }
-            crate::interactive::SessionPanel::FactoryRuns { row } => {
-                self.open_factory_page(view);
-                if let (Some(row), Some(Overlay::Factory(factory_view))) =
-                    (row, view.overlay.as_mut())
-                {
-                    factory_view.select(row);
-                    self.sync_factory_selection(view);
+            // The machines page; a return from a state's child session
+            // reopens the run page on its row, over the machines page —
+            // the agents-view line opens the page alone, and only that
+            // open counts as a new adoption.
+            crate::interactive::SessionPanel::FactoryRuns { row, node } => {
+                self.open_factory_page(view, /*user_initiated*/ row.is_none());
+                if row.is_some() {
+                    self.open_factory_runs(view, row);
+                }
+                // A return from a node's child session remounts the node
+                // view it jumped from, on the instance it had selected.
+                if let Some(node) = node {
+                    self.open_factory_node(view, &node.run_id, &node.state_id, node.instance);
                 }
             }
             crate::interactive::SessionPanel::Bots { error } => {
@@ -311,7 +322,12 @@ impl SessionUi {
         self.panel_returns_to_agents_view = closes_to_agents_view
             && matches!(
                 view.overlay,
-                Some(Overlay::Bash(_) | Overlay::Factory(_) | Overlay::Bots(_))
+                Some(
+                    Overlay::Bash(_)
+                        | Overlay::Library(_)
+                        | Overlay::Factory { .. }
+                        | Overlay::Bots(_),
+                )
             );
     }
 
@@ -362,7 +378,7 @@ impl SessionUi {
             }
             crate::chrome::ActivityGroup::Factory => {
                 self.emit_activity_opened("factory");
-                self.open_factory_page(view);
+                self.open_factory_page(view, /*user_initiated*/ true);
             }
             crate::chrome::ActivityGroup::Goal => {
                 self.emit_activity_opened("goal");
@@ -443,11 +459,15 @@ impl SessionUi {
         Ok(())
     }
 
-    /// The expanded dock's heartbeat countdowns ride the run loop's 2s bash-activity poll (the
-    /// collapsed line carries no time label, so it skips the recount).
-    pub(crate) fn refresh_expanded_dock(&mut self, view: &mut AgentView) {
+    /// The heartbeat countdowns ride the run loop's 2s bash-activity poll: the expanded dock
+    /// recounts, and the open `/heartbeats` view repaints its next-run column (the collapsed line
+    /// carries no time label, so it skips both).
+    pub(crate) fn refresh_heartbeat_countdowns(&mut self, view: &mut AgentView) {
         if self.subagents_focused {
             self.sync_activity_dock(view);
+        }
+        if matches!(view.overlay, Some(Overlay::Heartbeats(_))) {
+            self.dirty = true;
         }
     }
 

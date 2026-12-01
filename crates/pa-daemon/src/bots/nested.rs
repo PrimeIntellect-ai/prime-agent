@@ -13,8 +13,6 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::MAX_BOT_DEPTH;
-
 /// One bot's nested-spawn context.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,14 +22,31 @@ pub struct NestedContext {
     /// The owner's durable session id: the bot's children carry its owner
     /// label, so the owner's bot list and `bots.maxBots` count them.
     pub owner_session_id: String,
-    /// This bot's nesting level: the owner is 0, its bots 1.
-    pub depth: u32,
     /// `bots.maxBots` from the owner's settings.
     pub max_bots: usize,
+    /// `bots.maxCpu` from the owner's settings: the guest enforces it on
+    /// its own spawns, so an owner's cap bounds the whole bot tree.
+    #[serde(default = "default_max_cpu")]
+    pub max_cpu: u32,
+    /// `bots.maxMemoryGb` from the owner's settings, carried for the same
+    /// reason as `max_cpu`.
+    #[serde(default = "default_max_memory_gb")]
+    pub max_memory_gb: u32,
     /// The sandbox's header rules, which the bot's children inherit minus
     /// the sandbox API rule.
     #[serde(default)]
     pub network_rules: BTreeMap<String, pa_sandbox::HeaderRule>,
+}
+
+/// The `max_cpu` an older context file carries: the setting's default.
+fn default_max_cpu() -> u32 {
+    pa_core::settings::DEFAULT_BOTS_MAX_CPU
+}
+
+/// The `max_memory_gb` an older context file carries: the setting's
+/// default.
+fn default_max_memory_gb() -> u32 {
+    pa_core::settings::DEFAULT_BOTS_MAX_MEMORY_GB
 }
 
 impl NestedContext {
@@ -70,13 +85,6 @@ impl NestedContext {
         }
     }
 
-    /// Whether this bot may spawn another one: bots nest at most
-    /// [`MAX_BOT_DEPTH`] levels deep.
-    #[must_use]
-    pub fn may_spawn(&self) -> bool {
-        self.depth < MAX_BOT_DEPTH
-    }
-
     /// The rules the bot's children get: its own rules minus the sandbox
     /// API rule (so a child cannot call the platform as the owner) and
     /// minus the parent's own relay pause rule (the pause secret is the
@@ -107,12 +115,13 @@ mod tests {
         }
     }
 
-    fn context(depth: u32) -> NestedContext {
+    fn context() -> NestedContext {
         NestedContext {
             bot_id: "bot-a".into(),
             owner_session_id: "owner-1".into(),
-            depth,
             max_bots: 10,
+            max_cpu: 16,
+            max_memory_gb: 32,
             network_rules: BTreeMap::from([
                 (
                     super::super::credentials::sandbox_api_host(),
@@ -125,15 +134,9 @@ mod tests {
 
     #[test]
     fn a_child_inherits_the_rules_but_not_the_sandbox_api_one() {
-        let rules = context(1).child_rules();
+        let rules = context().child_rules();
         assert!(rules.contains_key("api.example.com"));
         assert!(!rules.contains_key(&super::super::credentials::sandbox_api_host()));
-    }
-
-    #[test]
-    fn a_bot_at_the_depth_cap_may_not_spawn() {
-        assert!(!context(MAX_BOT_DEPTH).may_spawn());
-        assert!(context(MAX_BOT_DEPTH - 1).may_spawn());
     }
 
     #[test]
@@ -142,8 +145,20 @@ mod tests {
         assert!(NestedContext::read(dir.path()).is_none());
         let path = NestedContext::path_in(dir.path());
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, serde_json::to_string(&context(1)).unwrap()).unwrap();
-        assert_eq!(NestedContext::read(dir.path()), Some(context(1)));
+        std::fs::write(&path, serde_json::to_string(&context()).unwrap()).unwrap();
+        assert_eq!(NestedContext::read(dir.path()), Some(context()));
+    }
+
+    #[test]
+    fn an_older_context_file_with_a_depth_field_still_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = NestedContext::path_in(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let older = serde_json::to_string(&context())
+            .unwrap()
+            .replace("{\"botId\"", "{\"depth\":1,\"botId\"");
+        std::fs::write(&path, older).unwrap();
+        assert_eq!(NestedContext::read(dir.path()), Some(context()));
     }
 
     #[test]

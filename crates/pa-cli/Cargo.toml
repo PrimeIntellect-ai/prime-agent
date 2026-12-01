@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 description = "The prime-agent binary."
 
+[lib]
+doctest = false
+
 [dependencies]
 pa-types = { path = "../pa-types" }
 pa-core = { path = "../pa-core" }
@@ -18,6 +21,7 @@ tokio = { workspace = true }
 anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+pa-factory = { path = "../pa-factory" }
 # `bots github set` reads the token without echo.
 crossterm = "0.28"
 
@@ -46,6 +50,9 @@ url = "2"
 # `test-util` (tokio time pause) is test-only: the goal backoff-wake tests
 # drive the 10s/20s windows through the paused clock.
 tokio = { workspace = true, features = ["test-util"] }
+# The login-completion test installs a hermetic process-shared catalog
+# (`ModelCatalog::with_urls`) against a loopback server.
+pa-models = { path = "../pa-models" }
 
 [lints.clippy]
 # pa-cli keeps its OWN lints table (not `workspace = true`): the

@@ -45,12 +45,21 @@ use super::wire_events::{self, WireMappingState};
 /// Response timeout for session-scoped commands.
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-enum LinkFrame {
-    Event(Value),
+/// One frame the link's reader classified, in wire order.
+enum ReadFrame {
     Response(DaemonResponse),
+    Frame(LinkFrame),
+}
+
+/// A frame for the link's consumer (responses go to their waiters).
+pub(crate) enum LinkFrame {
+    Event(Value),
     /// The daemon-global heartbeat-catalog broadcast the supervisor
     /// re-broadcasts to every client (`heartbeats_changed`).
     HeartbeatsChanged,
+    /// A worker re-host moved an attached session to a new active id
+    /// (`session_binding`).
+    SessionBinding(Value),
 }
 
 /// A client connection to the supervisor socket: JSONL command envelopes
@@ -62,13 +71,18 @@ pub(crate) struct DaemonLink {
     /// frame the reader read is delivered): every new request fails
     /// fast instead of waiting for a response no one will send.
     closed: Arc<std::sync::atomic::AtomicBool>,
-    frames: Mutex<mpsc::UnboundedReceiver<LinkFrame>>,
+    frames: Mutex<mpsc::UnboundedReceiver<ReadFrame>>,
     protocol_version: u64,
+    /// The daemon hello's advertised server capabilities: the gate for
+    /// capability-scoped worker commands.
+    server_capabilities: Vec<String>,
     next_request_id: std::sync::atomic::AtomicU64,
+    /// The mode name that prefixes request and client ids (`acp`, `a2a`).
+    label: &'static str,
 }
 
 impl DaemonLink {
-    async fn connect(socket_path: &Path) -> anyhow::Result<Self> {
+    pub(crate) async fn connect(socket_path: &Path, label: &'static str) -> anyhow::Result<Self> {
         let stream = tokio::time::timeout(
             std::time::Duration::from_secs(3),
             pa_types::platform::transport::connect_transport(socket_path),
@@ -77,7 +91,7 @@ impl DaemonLink {
         .map_err(|_| anyhow::anyhow!("timed out connecting to the daemon socket"))??;
         let (reader_half, writer_half) = stream.split();
         let (line_tx, mut line_rx) = mpsc::unbounded_channel::<String>();
-        let (frame_tx, frame_rx) = mpsc::unbounded_channel::<LinkFrame>();
+        let (frame_tx, frame_rx) = mpsc::unbounded_channel::<ReadFrame>();
         let (hello_tx, hello_rx) = oneshot::channel::<Value>();
         let pending: Arc<std::sync::Mutex<HashMap<String, oneshot::Sender<DaemonResponse>>>> =
             Arc::new(std::sync::Mutex::new(HashMap::new()));
@@ -126,13 +140,16 @@ impl DaemonLink {
                         else {
                             continue;
                         };
-                        let _ = frame_tx.send(LinkFrame::Response(response));
+                        let _ = frame_tx.send(ReadFrame::Response(response));
                     }
                     "session_event" => {
-                        let _ = frame_tx.send(LinkFrame::Event(value));
+                        let _ = frame_tx.send(ReadFrame::Frame(LinkFrame::Event(value)));
                     }
                     "heartbeats_changed" => {
-                        let _ = frame_tx.send(LinkFrame::HeartbeatsChanged);
+                        let _ = frame_tx.send(ReadFrame::Frame(LinkFrame::HeartbeatsChanged));
+                    }
+                    "session_binding" => {
+                        let _ = frame_tx.send(ReadFrame::Frame(LinkFrame::SessionBinding(value)));
                     }
                     _ => {}
                 }
@@ -152,20 +169,68 @@ impl DaemonLink {
                 version: DAEMON_PROTOCOL_VERSION,
             });
         let version = protocol.version.min(DAEMON_PROTOCOL_VERSION);
+        let server_capabilities = hello
+            .get("serverCapabilities")
+            .and_then(Value::as_array)
+            .map(|capabilities| {
+                capabilities
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect::<Vec<String>>()
+            })
+            .unwrap_or_default();
         Ok(DaemonLink {
             writer: line_tx,
             pending,
             closed,
             frames: Mutex::new(frame_rx),
             protocol_version: version,
+            server_capabilities,
             next_request_id: std::sync::atomic::AtomicU64::new(0),
+            label,
         })
+    }
+
+    /// The next event or broadcast frame, in wire order. Responses are
+    /// handed to their waiters on the way, so every event the daemon sent
+    /// before a response is returned before that response resolves. `None`
+    /// once the socket closed: the pending requests fail and later requests
+    /// fail fast. One consumer task calls this.
+    pub(crate) async fn next_frame(&self) -> Option<LinkFrame> {
+        let mut frames = self.frames.lock().await;
+        loop {
+            match frames.recv().await {
+                Some(ReadFrame::Response(response)) => {
+                    let id = response.id.clone().unwrap_or_default();
+                    if let Some(tx) = self.pending.lock().unwrap().remove(&id) {
+                        let _ = tx.send(response);
+                    }
+                }
+                Some(ReadFrame::Frame(frame)) => return Some(frame),
+                None => {
+                    // The flag goes up before the clear; `dispatch` covers
+                    // the race.
+                    self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+                    self.pending.lock().unwrap().clear();
+                    return None;
+                }
+            }
+        }
     }
 
     /// Send one command envelope and wait for the matching response
     /// under the session-scoped response timeout.
     pub(crate) async fn request(&self, command: DaemonCommand) -> anyhow::Result<DaemonResponse> {
         self.exchange(command, Some(REQUEST_TIMEOUT)).await
+    }
+
+    /// Whether the linked daemon advertised `capability` in its hello: the
+    /// gate for capability-scoped worker commands.
+    pub(crate) fn supports_server_capability(&self, capability: &str) -> bool {
+        self.server_capabilities
+            .iter()
+            .any(|entry| entry == capability)
     }
 
     pub(crate) async fn request_ok(&self, command: DaemonCommand) -> anyhow::Result<()> {
@@ -186,16 +251,35 @@ impl DaemonLink {
         self.exchange(command, None).await
     }
 
-    /// One exchange: register the response slot, send the envelope, and
-    /// wait for the answer.
+    /// One exchange: send the envelope, then wait for the answer.
     async fn exchange(
         &self,
         command: DaemonCommand,
         timeout: Option<std::time::Duration>,
     ) -> anyhow::Result<DaemonResponse> {
+        let (id, rx) = self.dispatch(command)?;
+        match timeout {
+            Some(timeout) => tokio::time::timeout(timeout, rx).await.map_err(|_| {
+                self.pending.lock().unwrap().remove(&id);
+                anyhow::anyhow!("timed out waiting for the daemon response")
+            })?,
+            None => rx.await,
+        }
+        .map_err(|_| anyhow::anyhow!("the daemon connection closed mid-request"))
+    }
+
+    /// Register the response slot and queue the envelope on the writer,
+    /// synchronously: commands dispatched one after another reach the
+    /// socket in that order. The receiver answers once the response
+    /// arrives; it fails when the link closes first.
+    pub(crate) fn dispatch(
+        &self,
+        command: DaemonCommand,
+    ) -> anyhow::Result<(String, oneshot::Receiver<DaemonResponse>)> {
         use std::sync::atomic::Ordering;
         let id = format!(
-            "acp-{}",
+            "{}-{}",
+            self.label,
             self.next_request_id.fetch_add(1, Ordering::SeqCst) + 1
         );
         let envelope = DaemonCommandEnvelope {
@@ -205,7 +289,7 @@ impl DaemonLink {
                 name: DAEMON_PROTOCOL_NAME.to_string(),
                 version: self.protocol_version,
             },
-            client_id: Some(format!("acp:{}", std::process::id())),
+            client_id: Some(format!("{}:{}", self.label, std::process::id())),
             command,
         };
         let line = serde_json::to_string(&envelope)?;
@@ -226,14 +310,7 @@ impl DaemonLink {
             self.pending.lock().unwrap().remove(&id);
             anyhow::bail!("the daemon connection is closed");
         }
-        match timeout {
-            Some(timeout) => tokio::time::timeout(timeout, rx).await.map_err(|_| {
-                self.pending.lock().unwrap().remove(&id);
-                anyhow::anyhow!("timed out waiting for the daemon response")
-            })?,
-            None => rx.await,
-        }
-        .map_err(|_| anyhow::anyhow!("the daemon connection closed mid-request"))
+        Ok((id, rx))
     }
 }
 
@@ -344,15 +421,14 @@ pub async fn run_daemon_attached_acp_mode(options: DaemonAcpOptions) -> anyhow::
         }
     });
 
-    let link = Arc::new(DaemonLink::connect(&options.socket_path).await?);
+    let link = Arc::new(DaemonLink::connect(&options.socket_path, "acp").await?);
     let state = Arc::new(Mutex::new(DaemonAcpState::default()));
 
     {
         let link = Arc::clone(&link);
         let state = Arc::clone(&state);
         tokio::spawn(async move {
-            let mut frames = link.frames.lock().await;
-            while let Some(frame) = frames.recv().await {
+            while let Some(frame) = link.next_frame().await {
                 match frame {
                     LinkFrame::Event(frame) => {
                         let event = frame.get("event").cloned().unwrap_or(Value::Null);
@@ -413,12 +489,8 @@ pub async fn run_daemon_attached_acp_mode(options: DaemonAcpOptions) -> anyhow::
                             });
                         }
                     }
-                    LinkFrame::Response(response) => {
-                        let id = response.id.clone().unwrap_or_default();
-                        if let Some(tx) = link.pending.lock().unwrap().remove(&id) {
-                            let _ = tx.send(response);
-                        }
-                    }
+                    // The ACP mode keeps its startup binding.
+                    LinkFrame::SessionBinding(_) => {}
                     // Heartbeats are connection-scoped, not session events,
                     // so the consumer maps the broadcast directly instead of
                     // `wire_updates`: TS publishes the change at origin turn 0
@@ -444,13 +516,6 @@ pub async fn run_daemon_attached_acp_mode(options: DaemonAcpOptions) -> anyhow::
                     }
                 }
             }
-            // The reader hit the socket close and every frame it read
-            // has been delivered: fail the still-pending requests
-            // (dropping a sender answers with the mid-request error)
-            // and fail every later request fast. The flag goes up
-            // before the clear; `request` covers the race.
-            link.closed.store(true, std::sync::atomic::Ordering::SeqCst);
-            link.pending.lock().unwrap().clear();
         });
     }
     bind_daemon_session(&link, &state, &options).await?;
@@ -548,6 +613,10 @@ pub async fn run_daemon_attached_acp_mode(options: DaemonAcpOptions) -> anyhow::
                             CancelOrder::WaitForClose { session_id } => {
                                 wait_for_session_close(&state).await;
                                 cancel_order(&json!({ "sessionId": session_id }), &state).await
+                            }
+                            CancelOrder::IdleBackgroundCell { daemon_session_id } => {
+                                run_background_cell_abort(daemon_session_id, &link).await;
+                                return;
                             }
                         };
                     }
@@ -661,7 +730,14 @@ enum FrameOrder {
 enum CancelOrder {
     None,
     Armed(CancelStop),
-    WaitForClose { session_id: String },
+    WaitForClose {
+        session_id: String,
+    },
+    /// A local prompt and a stop failure are both absent: the session reads
+    /// idle, but a parked backgrounded cell can still hold the kernel.
+    IdleBackgroundCell {
+        daemon_session_id: String,
+    },
 }
 
 struct CancelStop {
@@ -816,7 +892,14 @@ fn arm_cancel_locked(session_id: &str, guard: &mut DaemonAcpState) -> CancelOrde
             turn.cancelled = true;
             Some(turn.admission_id.clone())
         }
-        None if hosted.stop_failure.is_none() => return CancelOrder::None,
+        // The otherwise-idle cancel still reaches a parked backgrounded
+        // cell: the scoped abort stops it without the queue mutation a bare
+        // abort would perform.
+        None if hosted.stop_failure.is_none() => {
+            return CancelOrder::IdleBackgroundCell {
+                daemon_session_id: hosted.daemon_active_session_id.clone(),
+            }
+        }
         None => None,
     };
     let (done_tx, done_rx) = tokio::sync::watch::channel(false);
@@ -828,6 +911,27 @@ fn arm_cancel_locked(session_id: &str, guard: &mut DaemonAcpState) -> CancelOrde
         admission_id,
         done: done_tx,
     })
+}
+
+/// The otherwise-idle cancel's scoped abort: it reaches a parked
+/// backgrounded cell without mutating the queues. A peer without the
+/// capability keeps the old no-op. The supervisor's own hello is a
+/// first-line filter only: its routing boundary refuses the scoped abort
+/// for a serving worker that did not advertise the capability in its own
+/// `worker_auth` (a mixed-version daemon may have adopted an older worker
+/// that reads every abort as the full queue-suspending abort), and the
+/// scoped request never falls back to a plain abort.
+async fn run_background_cell_abort(daemon_session_id: String, link: &Arc<DaemonLink>) {
+    if link.supports_server_capability("background_cell_abort") {
+        let _ = link
+            .request_ok(DaemonCommand::Abort {
+                id: None,
+                active_session_id: daemon_session_id,
+                scope: Some("background_cell".to_string()),
+                rest: Map::default(),
+            })
+            .await;
+    }
 }
 
 async fn wait_for_session_close(state: &Arc<Mutex<DaemonAcpState>>) {
@@ -894,7 +998,7 @@ async fn run_cancel_stop(
 /// TS `stopSessionWork`: abort the worker's running and queued work, stop
 /// the owned admission (a prompt sent before the stop but committed after
 /// the abort), wait the idle, then cancel the RLM children.
-async fn stop_session_work(
+pub(crate) async fn stop_session_work(
     link: &Arc<DaemonLink>,
     daemon_session_id: &str,
     admission_id: Option<&str>,
@@ -995,26 +1099,7 @@ async fn acquire_stop_input_pause(
         hosted.input_pause_key = Some(lease_key.clone());
         (hosted.daemon_active_session_id.clone(), lease_key)
     };
-    let response = link
-        .request(DaemonCommand::AcquireSessionInputPause {
-            id: None,
-            active_session_id: daemon_session_id.clone(),
-            lease_key: lease_key.clone(),
-            rest: Map::default(),
-        })
-        .await?;
-    if !response.success {
-        anyhow::bail!(response
-            .error
-            .unwrap_or_else(|| "unknown error".to_string()));
-    }
-    let pause_id = response
-        .data
-        .unwrap_or(Value::Null)
-        .get("pauseId")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .ok_or_else(|| anyhow::anyhow!("the daemon returned no session input pause id"))?;
+    let pause_id = acquire_session_input_pause(link, &daemon_session_id, &lease_key).await?;
     {
         let mut guard = state.lock().await;
         if let Some(hosted) = guard
@@ -1031,7 +1116,36 @@ async fn acquire_stop_input_pause(
     })
 }
 
-async fn release_session_input_pause(
+/// Take a session input pause (queued input does not start turns while it
+/// is held) and answer its pause id.
+pub(crate) async fn acquire_session_input_pause(
+    link: &Arc<DaemonLink>,
+    daemon_session_id: &str,
+    lease_key: &str,
+) -> anyhow::Result<String> {
+    let response = link
+        .request(DaemonCommand::AcquireSessionInputPause {
+            id: None,
+            active_session_id: daemon_session_id.to_string(),
+            lease_key: lease_key.to_string(),
+            rest: Map::default(),
+        })
+        .await?;
+    if !response.success {
+        anyhow::bail!(response
+            .error
+            .unwrap_or_else(|| "unknown error".to_string()));
+    }
+    response
+        .data
+        .unwrap_or(Value::Null)
+        .get("pauseId")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("the daemon returned no session input pause id"))
+}
+
+pub(crate) async fn release_session_input_pause(
     link: &Arc<DaemonLink>,
     daemon_session_id: &str,
     pause_id: &str,
@@ -1751,11 +1865,18 @@ async fn prompt_turn(
                     .map(|image| json!({ "type": "image", "data": image.data, "mimeType": image.mime_type }))
                     .collect::<Vec<_>>())
             }),
-            // TS sends `followUp` + `queueIfBusy: true` on every ACP
-            // prompt (acp-mode.ts): a prompt carrying a streaming
-            // behavior is the worker's resume site for the post-abort
-            // queued-input suspension, so a prompt after a Stop runs.
-            streaming_behavior: Some(pa_types::daemon::StreamingBehavior::FollowUp),
+            // The async contract (the dev port of 48ad250c9) promises a
+            // user message ends a running cell's wait early, and every wake
+            // mechanism reads the steering lane alone (the cell wake, its
+            // pending probe, and the run-stop probe) — a follow-up row is
+            // invisible to all three, so an ordinary user prompt arriving
+            // over a sleeping cell starved until the cell settled. The
+            // adapter therefore steers (the TUI's Enter path already
+            // sends `steer`); the worker still honors an explicit
+            // follow-up lane for machine work. The prompt keeps its
+            // streaming behavior, so it stays the worker's resume site
+            // for the post-abort queued-input suspension.
+            streaming_behavior: Some(pa_types::daemon::StreamingBehavior::Steer),
             queue_if_busy: Some(true),
             expand_prompt_templates: None,
             source: None,
@@ -2372,7 +2493,9 @@ mod tests {
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             frames: Mutex::new(frames),
             protocol_version: DAEMON_PROTOCOL_VERSION,
+            server_capabilities: Vec::new(),
             next_request_id: std::sync::atomic::AtomicU64::new(0),
+            label: "acp",
         });
         let worker = tokio::spawn(async move {
             let mut replacements = Vec::new();
@@ -2519,7 +2642,9 @@ mod tests {
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             frames: Mutex::new(frames),
             protocol_version: DAEMON_PROTOCOL_VERSION,
+            server_capabilities: Vec::new(),
             next_request_id: std::sync::atomic::AtomicU64::new(0),
+            label: "acp",
         });
         let worker = tokio::spawn(async move {
             let mut steers = Vec::new();
@@ -2617,11 +2742,19 @@ mod tests {
         assert!(running.session.as_ref().unwrap().cancel_task.is_some());
 
         let mut idle = state(Some(hosted_session()));
-        assert!(matches!(
-            arm_cancel_locked("acp-1", &mut idle),
-            CancelOrder::None
-        ));
+        // The otherwise-idle cancel orders the scoped background-cell stop:
+        // the parked cell is the only work an idle cancel can own, and the
+        // queue-mutating arm stays closed.
+        match arm_cancel_locked("acp-1", &mut idle) {
+            CancelOrder::IdleBackgroundCell { daemon_session_id } => {
+                assert_eq!(daemon_session_id, "daemon-1");
+            }
+            CancelOrder::None | CancelOrder::Armed(_) | CancelOrder::WaitForClose { .. } => {
+                panic!("an idle cancel orders the scoped stop")
+            }
+        }
         assert!(idle.session.as_ref().unwrap().turn.is_none());
+        assert!(!idle.session.as_ref().unwrap().cancelling);
 
         let mut failed = state(Some(hosted_session()));
         failed.session.as_mut().unwrap().stop_failure = Some("boom".to_string());
@@ -2646,6 +2779,156 @@ mod tests {
             arm_cancel_locked("acp-1", &mut stopping),
             CancelOrder::None
         ));
+    }
+
+    /// BUG 2 (auto-background wake starvation): the ACP adapter steers
+    /// ordinary user prompts — every wake mechanism reads the steering
+    /// lane alone, so a `followUp` prompt starved behind a sleeping cell
+    /// until the cell settled. The prompt keeps a streaming behavior, so
+    /// it remains the worker's resume site for the post-abort suspension.
+    #[tokio::test]
+    async fn an_acp_user_prompt_admits_on_the_steering_lane() {
+        let (writer, mut commands) = mpsc::unbounded_channel::<String>();
+        let (_frames_tx, frames) = mpsc::unbounded_channel();
+        let link = Arc::new(DaemonLink {
+            writer,
+            pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            frames: Mutex::new(frames),
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            server_capabilities: Vec::new(),
+            next_request_id: std::sync::atomic::AtomicU64::new(0),
+            label: "acp",
+        });
+        // The admission owns the turn slot (prompt_turn treats a missing or
+        // mismatched slot as cancelled and never reaches the link).
+        let mut with_turn = state(Some(hosted_session()));
+        with_turn.session.as_mut().unwrap().turn = Some(ActiveTurn {
+            admission_id: "prompt-admission:1".to_string(),
+            cancelled: false,
+        });
+        let state = Arc::new(Mutex::new(with_turn));
+        let handler = tokio::spawn({
+            let link = Arc::clone(&link);
+            async move {
+                prompt_turn(
+                    json!(1),
+                    json!({
+                        "sessionId": "acp-1",
+                        "prompt": [{ "type": "text", "text": "steer over the sleeping cell" }],
+                    }),
+                    "prompt-admission:1",
+                    &link,
+                    &state,
+                )
+                .await
+            }
+        });
+        let sent = commands
+            .recv()
+            .await
+            .expect("the prompt reaches the worker");
+        let envelope: DaemonCommandEnvelope = serde_json::from_str(&sent).unwrap();
+        let DaemonCommand::PromptAndWait { input, .. } = envelope.command else {
+            panic!("the prompt reached the worker: {sent}");
+        };
+        assert_eq!(
+            input.streaming_behavior,
+            Some(pa_types::daemon::StreamingBehavior::Steer),
+            "an ordinary ACP user prompt steers: {sent}"
+        );
+        handler.abort();
+    }
+
+    /// An otherwise-idle cancel orders the scoped background-cell abort,
+    /// and with the daemon's capability the abort is the only command:
+    /// no queue mutation, no armed stop.
+    #[tokio::test]
+    async fn an_idle_cancel_sends_the_scoped_abort_with_the_capability() {
+        let state = Arc::new(Mutex::new(state(Some(hosted_session()))));
+        let order = cancel_order(&json!({ "sessionId": "acp-1" }), &state).await;
+        let CancelOrder::IdleBackgroundCell { daemon_session_id } = order else {
+            panic!("an idle cancel orders the scoped stop");
+        };
+        let (writer, mut commands) = mpsc::unbounded_channel::<String>();
+        let (_frames_tx, frames) = mpsc::unbounded_channel();
+        let pending = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let link = Arc::new(DaemonLink {
+            writer,
+            pending: Arc::clone(&pending),
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            frames: Mutex::new(frames),
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            server_capabilities: vec!["background_cell_abort".to_string()],
+            next_request_id: std::sync::atomic::AtomicU64::new(0),
+            label: "acp",
+        });
+        let abort = tokio::spawn({
+            let link = Arc::clone(&link);
+            async move { run_background_cell_abort(daemon_session_id, &link).await }
+        });
+        let sent = commands.recv().await.expect("the scoped abort goes out");
+        let envelope: DaemonCommandEnvelope = serde_json::from_str(&sent).unwrap();
+        let DaemonCommand::Abort {
+            active_session_id,
+            scope,
+            ..
+        } = envelope.command
+        else {
+            panic!("the idle cancel sends an abort: {sent}")
+        };
+        assert_eq!(active_session_id, "daemon-1");
+        assert_eq!(
+            scope.as_deref(),
+            Some("background_cell"),
+            "the idle cancel is the scoped one"
+        );
+        let reply = pending.lock().unwrap().remove(&envelope.id).unwrap();
+        reply
+            .send(DaemonResponse {
+                id: Some(envelope.id),
+                command: "abort".to_string(),
+                success: true,
+                data: None,
+                error: None,
+                error_info: None,
+            })
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), abort)
+            .await
+            .expect("the scoped abort settles")
+            .unwrap();
+        assert!(
+            commands.try_recv().is_err(),
+            "the scoped abort is the only command"
+        );
+        assert!(
+            !state.lock().await.session.as_ref().unwrap().cancelling,
+            "no stop was armed"
+        );
+    }
+
+    /// A peer without the capability keeps the old idle no-op: the cancel
+    /// sends nothing (a bare abort would mutate the queues).
+    #[tokio::test]
+    async fn an_idle_cancel_without_the_capability_sends_nothing() {
+        let (writer, mut commands) = mpsc::unbounded_channel::<String>();
+        let (_frames_tx, frames) = mpsc::unbounded_channel();
+        let link = Arc::new(DaemonLink {
+            writer,
+            pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            frames: Mutex::new(frames),
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            server_capabilities: Vec::new(),
+            next_request_id: std::sync::atomic::AtomicU64::new(0),
+            label: "acp",
+        });
+        run_background_cell_abort("daemon-1".to_string(), &link).await;
+        assert!(
+            commands.try_recv().is_err(),
+            "a peer without the capability receives no request"
+        );
     }
 
     #[tokio::test]

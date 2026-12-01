@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
-use tokio::sync::{oneshot, Notify};
+use tokio::sync::oneshot;
 
 use pa_core::cron::scheduler::{AgentCronScheduler, AgentCronSchedulerHooks};
 use pa_core::cron::store::{
@@ -49,7 +49,7 @@ struct InboxSeam {
 /// The scheduler hooks: how a claimed job reaches this session.
 pub(crate) struct QueueHooks {
     core: Arc<Mutex<SessionCore>>,
-    work_notify: Arc<Notify>,
+    work_notify: Arc<crate::worker::WorkNotify>,
     user_bash: Arc<crate::user_bash::UserBash>,
     store: Arc<AgentCronJobStore>,
     /// The worker recovery journal (the fire checkpoint's busy evidence).
@@ -209,8 +209,16 @@ enum RoutedFire {
     Skipped,
 }
 
-impl QueueHooks {
-    async fn run_job_inner(&self, job: &AgentCronJob) -> anyhow::Result<Option<&'static str>> {
+impl AgentCronSchedulerHooks for QueueHooks {
+    async fn run_job(&self, job: &AgentCronJob) -> anyhow::Result<Option<&'static str>> {
+        // A heartbeat fire advances next_run_at before the turn runs: mirror
+        // the new set at the fire, so a later pause (or a crash mid-turn)
+        // cannot leave the relay stale. The settle writes (the dispatch
+        // result, a deferred next run) land after this returns and notify
+        // through the store's own change listener.
+        if is_heartbeat_cron_job(job) {
+            crate::bots::wakeup_sync::notify();
+        }
         // A persisted job whose target is no longer live (killed — `archived` — or deleted)
         // cancels the session's jobs and skips: a fire can never revive a stopped session.
         if Self::persisted_target_gone(job) {
@@ -344,23 +352,6 @@ impl QueueHooks {
     }
 }
 
-impl AgentCronSchedulerHooks for QueueHooks {
-    async fn run_job(&self, job: &AgentCronJob) -> anyhow::Result<Option<&'static str>> {
-        // A heartbeat fire advances next_run_at before the turn runs: mirror
-        // the new set at the fire and after it settles, so a later pause (or
-        // a crash mid-turn) cannot leave the relay stale.
-        let heartbeat = is_heartbeat_cron_job(job);
-        if heartbeat {
-            crate::bots::wakeup_sync::notify();
-        }
-        let result = self.run_job_inner(job).await;
-        if heartbeat {
-            crate::bots::wakeup_sync::notify();
-        }
-        result
-    }
-}
-
 /// The worker's schedule catalog: the shared artifact store plus the scheduler (started when the
 /// first session binds).
 pub(crate) struct ScheduledJobs {
@@ -372,7 +363,7 @@ pub(crate) struct ScheduledJobs {
 impl ScheduledJobs {
     pub(crate) fn new(
         core: Arc<Mutex<SessionCore>>,
-        work_notify: Arc<Notify>,
+        work_notify: Arc<crate::worker::WorkNotify>,
         user_bash: Arc<crate::user_bash::UserBash>,
         events: Arc<crate::worker::EventPump>,
         recovery: Arc<Mutex<Option<crate::journal::WorkerRecoveryJournal>>>,

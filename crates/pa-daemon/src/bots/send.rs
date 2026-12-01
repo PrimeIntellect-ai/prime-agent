@@ -80,6 +80,10 @@ pub async fn send_message(
     send_once(client, &command).await
 }
 
+/// The label every spawned child's task prompt carries, bot or local:
+/// the spawn confirmation looks for it in the guest transcript.
+pub const TASK_PROMPT_PREFIX: &str = "[task from parent]";
+
 /// Prompt the bot session `guest_session_id` with its task, like
 /// [`send_message`]. The task is the session's user prompt, so the model
 /// reads it without an inbox read, like a local child's task.
@@ -95,7 +99,7 @@ pub async fn send_task(
     let command = DaemonCommand::Prompt {
         id: None,
         active_session_id: guest_session_id.to_string(),
-        message: format!("[task from parent]\n\n{task}"),
+        message: format!("{TASK_PROMPT_PREFIX}\n\n{task}"),
         input: PromptInput {
             content: None,
             images: None,

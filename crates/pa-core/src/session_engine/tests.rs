@@ -934,6 +934,49 @@ async fn a_busy_streaming_image_delivery_never_touches_the_router() {
     let _ = held.await;
 }
 
+#[tokio::test]
+async fn blocked_images_refuse_primary_and_batched_image_prompts_at_admission() {
+    let mut session = scripted_session().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut settings = crate::settings::SettingsManager::create(tmp.path(), tmp.path());
+    settings.set_block_images(true).unwrap();
+    session.refinement_settings = Some(settings);
+    let image = pa_agent::types::ImageContent {
+        data: "aGk=".to_string(),
+        mime_type: "image/png".to_string(),
+    };
+    let primary = session
+        .prompt_with_images(
+            "describe this",
+            vec![image.clone()],
+            PromptOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        primary.to_string(),
+        super::image_gate::IMAGES_BLOCKED_MESSAGE
+    );
+    let batched = session
+        .prompt(
+            "text only",
+            PromptOptions {
+                batch: vec![PromptBatchRow {
+                    text: "and this".to_string(),
+                    images: vec![image],
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        batched.to_string(),
+        super::image_gate::IMAGES_BLOCKED_MESSAGE
+    );
+    assert!(session.agent().state().await.messages.is_empty());
+}
+
 /// The comparison covers the whole request - system prompt, tools, and
 /// every message row - with only the per-run timestamps normalized.
 #[tokio::test]
@@ -1727,33 +1770,17 @@ async fn a_resolved_model_bill_survives_its_callers_cancellation() {
     use tokio::sync::Notify;
 
     struct GatedStore {
-        inner: Arc<dyn rlm_usage::RlmChildUsageStore>,
+        inner: Arc<dyn usage_store::UsageStore>,
         entered: Notify,
         release: Notify,
         completed: Notify,
     }
-    impl rlm_usage::RlmChildUsageStore for GatedStore {
-        fn last_assistant(
-            &self,
-        ) -> rlm_usage::RlmChildUsageFuture<'_, Option<(String, pa_types::ai::Usage)>> {
-            self.inner.last_assistant()
-        }
-        fn append_attribution(
-            &self,
-            row_id: &str,
-            target_id: &str,
-            child_usage: pa_types::ai::Usage,
-            origin: Option<pa_types::session::ChildUsageOrigin>,
-        ) -> rlm_usage::RlmChildUsageFuture<'_, std::io::Result<rlm_usage::ChildUsageAppendResult>>
-        {
-            self.inner
-                .append_attribution(row_id, target_id, child_usage, origin)
-        }
+    impl usage_store::UsageStore for GatedStore {
         fn append_model_usage(
             &self,
             session_id: String,
             usage: model_usage::ModelUsage,
-        ) -> rlm_usage::RlmChildUsageFuture<'_, std::io::Result<()>> {
+        ) -> usage_store::UsageStoreFuture<'_, std::io::Result<()>> {
             Box::pin(async move {
                 self.entered.notify_one();
                 self.release.notified().await;
@@ -1765,7 +1792,7 @@ async fn a_resolved_model_bill_survives_its_callers_cancellation() {
         fn observe_billed_rows(
             &self,
             sink: crate::session::billed_row::BilledRowSink,
-        ) -> rlm_usage::RlmChildUsageFuture<'_, ()> {
+        ) -> usage_store::UsageStoreFuture<'_, ()> {
             self.inner.observe_billed_rows(sink)
         }
     }

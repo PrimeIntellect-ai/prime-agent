@@ -182,13 +182,6 @@ fn resource_save_preserves_a_document_corrupted_after_load() {
 }
 
 #[test]
-fn clearing_a_setting_removes_only_that_key() {
-    let (storage, mut manager) = fixture(r#"{"enabledModels":["old"],"theme":"light"}"#);
-    manager.set_enabled_models(None).unwrap();
-    assert_eq!(document(storage.as_ref()), json!({"theme":"light"}));
-}
-
-#[test]
 fn resource_save_survives_an_unrelated_later_save() {
     let (storage, mut manager) = fixture("{}");
     manager.set_packages(vec![json!("first")]);
@@ -250,6 +243,30 @@ fn harness_refinements_ignore_project_overrides_and_resolve_global_wrong_types()
     )
     .unwrap();
     assert!(manager.reopen().get_harness_refinements());
+}
+
+#[test]
+fn block_images_is_on_when_either_scope_turns_it_on() {
+    let scope = |blocked: Option<bool>| match blocked {
+        Some(blocked) => json!({ "images": { "blockImages": blocked } }).to_string(),
+        None => "{}".to_string(),
+    };
+    for (global, project, blocked) in [
+        (Some(true), None, true),
+        (None, Some(true), true),
+        (Some(true), Some(false), true),
+        (Some(false), Some(false), false),
+    ] {
+        let (storage, _) = fixture(&scope(global));
+        storage
+            .with_lock(SettingsScope::Project, &mut |_| Some(scope(project)))
+            .unwrap();
+        assert_eq!(
+            SettingsManager::from_storage(storage).get_block_images(),
+            blocked,
+            "global {global:?}, project {project:?}"
+        );
+    }
 }
 
 #[test]

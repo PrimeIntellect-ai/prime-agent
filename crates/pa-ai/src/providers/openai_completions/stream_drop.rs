@@ -1,6 +1,6 @@
 //! The stream-drop pins: the SSE fixtures whose response body ends without
-//! the protocol's terminal marker, and the healthy shapes that must never
-//! classify as drops.
+//! the protocol's terminal marker, the in-stream error chunk, and the
+//! healthy shapes that must never classify as drops.
 //!
 //! The silent lane-death class: the provider (the internal glm-5.3 route)
 //! ends the response stream mid-block — no stop signal (`finish_reason`),
@@ -131,21 +131,14 @@ async fn a_stream_dropped_mid_thinking_classifies_as_stream_drop() {
         Some("Let me work through this step by step. First I"),
         "the partial thinking block rides the failure"
     );
-}
 
-/// A stream dropped mid-text classifies the same way.
-#[tokio::test]
-async fn a_stream_dropped_mid_text_classifies_as_stream_drop() {
+    // A stream dropped mid-text classifies the same way.
     let (_, terminal) = stream_events(TEXT_DELTA.to_string()).await;
     let AssistantMessageEvent::Error { error, .. } = terminal else {
         panic!("a dropped stream must terminate with an error event");
     };
-    assert_eq!(error.stop_reason, StopReason::Error);
-    assert!(error
-        .error_message
-        .as_deref()
-        .unwrap_or_default()
-        .contains("text block"));
+    let error_message = error.error_message.as_deref().unwrap_or_default();
+    assert!(error_message.contains("text block"), "{error_message}");
     assert_eq!(failure_kind(&error).as_deref(), Some("stream_drop"));
 }
 
@@ -166,49 +159,54 @@ async fn an_empty_body_is_a_stream_drop_not_an_empty_turn() {
     assert_eq!(failure_kind(&error).as_deref(), Some("stream_drop"));
 }
 
-/// The healthy stream is unchanged: the stop signal (`finish_reason`) plus
-/// the `[DONE]` marker complete the turn with no error and no
-/// retryable classification.
+/// The stop signal alone, the `[DONE]` marker alone, or both complete the
+/// turn: gateways that omit either are completed streams, not drops.
 #[tokio::test]
-async fn a_healthy_stream_completes_without_a_drop() {
-    let body = format!("{THINKING_DELTA}{FINISH}{DONE}");
-    let (event_types, terminal) = stream_events(body).await;
-    let AssistantMessageEvent::Done { message, .. } = terminal else {
-        panic!("a healthy stream must complete: {event_types:?}");
-    };
-    assert_eq!(message.stop_reason, StopReason::Stop);
-    assert_eq!(message.error_message, None);
-    assert!(message.diagnostics.is_none());
-    assert_eq!(
-        thinking_text(&message).as_deref(),
-        Some("Let me work through this step by step. First I")
-    );
+async fn a_finish_reason_or_done_marker_completes() {
+    for body in [
+        format!("{TEXT_DELTA}{FINISH}"),
+        format!("{TEXT_DELTA}{DONE}"),
+        format!("{THINKING_DELTA}{FINISH}{DONE}"),
+    ] {
+        let (_, terminal) = stream_events(body.clone()).await;
+        let AssistantMessageEvent::Done { message, .. } = terminal else {
+            panic!("the stream must complete: {body}");
+        };
+        assert_eq!(message.stop_reason, StopReason::Stop);
+        assert_eq!(message.error_message, None);
+    }
 }
 
-/// The stop signal alone completes the turn: gateways that close without
-/// the `[DONE]` marker are completed streams, not drops.
-#[tokio::test]
-async fn a_finish_reason_without_done_marker_completes() {
-    let body = format!("{TEXT_DELTA}{FINISH}");
-    let (_, terminal) = stream_events(body).await;
-    let AssistantMessageEvent::Done { message, .. } = terminal else {
-        panic!("a finish_reason alone must complete the stream");
-    };
-    assert_eq!(message.stop_reason, StopReason::Stop);
-    assert_eq!(message.error_message, None);
-}
+/// The Prime Inference rate-limit shape: HTTP 200, then a chunk with no choices and an `error`
+/// object. It fails the request as the 429 it stands for (the retryable `rate_limit` kind), also
+/// after content streamed, instead of completing an empty turn at the `[DONE]` marker.
+const RATE_LIMIT_CHUNK: &str = "data: {\"id\":\"gen-1\",\"object\":\"chat.completion.chunk\",\"model\":\"openai/gpt-6.2-sol\",\"choices\":[],\"error\":{\"code\":429,\"message\":\"Rate limit reached. Please retry shortly.\",\"metadata\":{\"error_type\":\"rate_limit_exceeded\"}}}\n\n";
 
-/// The `[DONE]` marker alone completes the turn: gateways that omit the
-/// final `finish_reason` chunk are completed streams, not drops.
 #[tokio::test]
-async fn a_done_marker_without_finish_reason_completes() {
-    let body = format!("{TEXT_DELTA}{DONE}");
-    let (_, terminal) = stream_events(body).await;
-    let AssistantMessageEvent::Done { message, .. } = terminal else {
-        panic!("a [DONE] alone must complete the stream");
-    };
-    assert_eq!(message.stop_reason, StopReason::Stop);
-    assert_eq!(message.error_message, None);
+async fn an_in_stream_error_chunk_fails_the_request_with_its_code() {
+    for (body, partial_text) in [
+        (format!("{RATE_LIMIT_CHUNK}{DONE}"), None),
+        (
+            format!("{TEXT_DELTA}{RATE_LIMIT_CHUNK}{DONE}"),
+            Some("Here is the first half of"),
+        ),
+    ] {
+        let (_, terminal) = stream_events(body.clone()).await;
+        let AssistantMessageEvent::Error { error, .. } = terminal else {
+            panic!("an error chunk must terminate with an error event: {body}");
+        };
+        assert_eq!(error.stop_reason, StopReason::Error);
+        assert_eq!(
+            error.error_message.as_deref(),
+            Some("429 Rate limit reached. Please retry shortly.")
+        );
+        assert_eq!(failure_kind(&error).as_deref(), Some("rate_limit"));
+        let text = error.content.iter().find_map(|block| match block {
+            AssistantContent::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        });
+        assert_eq!(text, partial_text);
+    }
 }
 
 /// Serve the SSE body and hold the connection open: no `Content-Length`,

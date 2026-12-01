@@ -151,8 +151,13 @@ impl Worker {
         // no edge.
         let (rlm_child_id, parent_active_session_id, parent_session_id, semantic_spawn) =
             match payload.get("runtimeMetadata") {
+                // A refine child keeps its subagent identity: the same
+                // parent edge routes its proposal reply to the parent.
                 Some(metadata)
-                    if metadata.get("kind").and_then(Value::as_str) == Some("subagent") =>
+                    if matches!(
+                        metadata.get("kind").and_then(Value::as_str),
+                        Some("subagent" | "refine")
+                    ) =>
                 {
                     let parent_session_id = metadata
                         .get("parentSessionId")
@@ -182,6 +187,12 @@ impl Worker {
         let factory_child = payload
             .get("runtimeMetadata")
             .is_some_and(|metadata| metadata.get("factory").is_some());
+        let factory_contract = create_payload_factory_contract(payload);
+        let refine_child = payload
+            .get("runtimeMetadata")
+            .and_then(|metadata| metadata.get("kind"))
+            .and_then(Value::as_str)
+            == Some("refine");
         let thinking = payload
             .get("thinking")
             .and_then(Value::as_str)
@@ -200,8 +211,8 @@ impl Worker {
         // `is_continuing` reads this arm fact, never an existence check.
         let mut opened_existing_session = false;
         let mut restored_tier: Option<Option<pa_types::ai::ServiceTier>> = None;
-        // The fresh arms defer their creation prefix to after the startup scope
-        // registers, so a fresh `--models` session persists the scoped startup pick.
+        // The fresh arms defer their creation prefix until the create's model
+        // selection settles, so the prefix persists the settled startup pick.
         let mut fresh_prefix = FreshPrefixPlan::None;
         let (settings, trace_consent) = pa_core::agent_traces::ContinuousTraceUpload::load_settings(
             std::path::Path::new(&cwd),
@@ -393,41 +404,9 @@ impl Worker {
             self.engine.set_session_file(store.path.clone());
         }
 
-        // The `models` patterns (else settings `enabledModels`) resolve once into
-        // the scoped list, AFTER the store open (the saved-model restore's wait
-        // already covered the catalog fetch): resolving earlier stores an empty scope.
-        let model_patterns = match payload.get("models").and_then(Value::as_array) {
-            Some(patterns) => patterns
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect::<Vec<String>>(),
-            None => settings.get_enabled_models().unwrap_or_default(),
-        };
-        let is_continuing = opened_existing_session;
-        let scoped_models = if model_patterns.is_empty() {
-            Vec::new()
-        } else {
-            let mut registry = crate::state_getters::worker_model_registry(&self.config.agent_dir);
-            pa_core::models::resolve_model_scope_from_models_with_readiness(
-                &mut registry,
-                &model_patterns,
-                settings
-                    .get_default_provider()
-                    .zip(settings.get_default_model()),
-                is_continuing,
-                pa_core::models::SESSION_MODEL_RESTORE_READINESS_TIMEOUT_MS,
-            )
-            .await
-        };
-        self.engine.configure_startup_scope(
-            scoped_models.clone(),
-            model_patterns.clone(),
-            is_continuing,
-        );
-        // The fresh arms' deferred creation prefix runs here, against the
-        // registered scope; the continuing arm wrote its own prefix above, so
-        // the scope never changes a continuing file's pinned model and thinking.
+        self.engine.configure_startup(opened_existing_session);
+        // The fresh arms' deferred creation prefix runs here, once the create's
+        // model selection settled; the continuing arm wrote its own prefix above.
         match fresh_prefix {
             FreshPrefixPlan::None => {}
             FreshPrefixPlan::InMemory => {
@@ -459,21 +438,6 @@ impl Worker {
                 }
             }
         }
-        // The wire shape `set_scoped_models` stores (the connection state
-        // surface and the cycler's input): `{ model, thinkingLevel? }`.
-        let scoped_entries: Vec<Value> = scoped_models
-            .iter()
-            .map(|scoped| {
-                let mut entry = json!({ "model": scoped.model });
-                // The pattern's `:thinking` suffix; the wire name is the level the
-                // cycler and the state readers parse back.
-                if let Some(level) = scoped.thinking_level {
-                    entry["thinkingLevel"] = json!(level);
-                }
-                entry
-            })
-            .collect();
-
         if !name_persisted_by_fresh_arm {
             if let Some(name) = name.filter(|n| !n.trim().is_empty()) {
                 if let Err(error) =
@@ -573,7 +537,6 @@ impl Worker {
             // gate rides the lane, so a restored forced batch keeps its
             // one-turn semantics.
             core.forced_all_steering = core.steering.iter().any(|item| item.forced_batch);
-            core.scoped_models.clone_from(&scoped_entries);
             core.retry_abort_requested = false;
             // The session's depth falls back to the opened file's header: a resumed
             // subagent file carries its persisted depth, so the roster never re-nests
@@ -609,6 +572,8 @@ impl Worker {
             child_script: child_script.clone(),
             semantic_spawn,
             factory_child,
+            factory_contract,
+            refine_child,
         }) {
             return response_failure(None, "create", &error.to_string(), None);
         }
@@ -681,7 +646,8 @@ impl Worker {
                 let core = std::sync::Arc::clone(&self.core);
                 let events = self.events.clone();
                 children.set_child_update_sink(std::sync::Arc::new(move |mut child| {
-                    if let Some(parent_id) = core.lock().unwrap().rlm_child_id.clone() {
+                    let parent_id = core.lock().unwrap().rlm_child_id.clone();
+                    if let Some(parent_id) = parent_id {
                         child["parentId"] = json!(parent_id);
                     }
                     crate::user_bash::emit_session_event_frame(
@@ -786,7 +752,26 @@ pub(super) fn active_session_id_of(payload: &[u8]) -> String {
 pub(super) fn worker_server_capabilities(agent_dir: &std::path::Path) -> Vec<String> {
     // The factory lane advertises only while its opt-in gate reads
     // enabled (`factory.enabled`, default off).
-    crate::factory_activity::advertised_server_capabilities(agent_dir)
+    let mut capabilities = crate::factory_activity::advertised_server_capabilities(agent_dir);
+    // The session-plane capability this worker's command set supports:
+    // the idle cancel's scoped abort. A client consults the SERVING
+    // worker's own advertisement, never the supervisor's — a
+    // mixed-version daemon must not route a scoped abort to a worker
+    // that would read it as the full abort.
+    capabilities.push("background_cell_abort".to_string());
+    capabilities
+}
+
+/// A factory child's output contract from its create's runtime metadata
+/// (`factoryContract`, set by the spawn that carried it). The durable
+/// create of a respawned child replays it, so the contract survives a
+/// restart.
+fn create_payload_factory_contract(payload: &Value) -> Option<Value> {
+    payload
+        .get("runtimeMetadata")
+        .and_then(|metadata| metadata.get("factoryContract"))
+        .filter(|contract| contract.is_object())
+        .cloned()
 }
 
 /// RLM depth fields of a create payload: `(depth, max_depth)`. Values must
@@ -809,10 +794,9 @@ fn create_payload_rlm_depth(payload: &Value) -> Result<(Option<u32>, Option<u32>
 
 /// Creation prefix for a daemon-hosted session file: fresh files record all three changes;
 /// a reopened session records them only when no earlier entry did. Which fresh create
-/// arm still owes its creation prefix (the prefix runs after the startup scope registers).
+/// arm still owes its creation prefix (the prefix runs once the model selection settles).
 enum FreshPrefixPlan {
-    /// Nothing pending: the continuing arm wrote its own prefix before
-    /// the scope.
+    /// Nothing pending: the continuing arm wrote its own prefix.
     None,
     /// The in-memory `noSession` create: the prefix stays in memory, no
     /// rewrite.

@@ -124,6 +124,10 @@ pub struct RlmChildResult {
     /// `queued` | `running` | `done` | `error` | `cancelled`.
     pub status: &'static str,
     pub settled: bool,
+    /// Optional factory task-background observation: true means busy, false
+    /// confirms idle, and absent means unobserved (or an ordinary child).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub factory_task_busy: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answer_preview: Option<String>,
     /// The full final-answer text (the settle-binding lane; the roster
@@ -152,6 +156,10 @@ pub enum RlmSpawnKind {
     /// `decisionModel` serves it, and its intake answers every message
     /// with one decision.
     Decision,
+    /// The refinement child: the daemon's refine command spawns it to
+    /// run one planning pass instead of the agent engine. The kernel
+    /// surface never selects it.
+    Refine,
 }
 
 /// Validated `rlm.spawn` request handed to the child-session host.
@@ -165,9 +173,7 @@ pub struct RlmSpawnRequest {
     /// Validated thinking level; the host checks model support.
     pub thinking: Option<String>,
     /// The child kind the spawn selects: the default subagent or a
-    /// dedicated child engine. One enum field, not a bool per kind —
-    /// the `kind` kwarg parses into it, and a future kind (#3831's
-    /// `refine`) extends the enum instead of growing another flag.
+    /// dedicated child engine. One enum field, not a bool per kind.
     pub kind: RlmSpawnKind,
     /// Working directory; the host resolves relative paths against the session cwd.
     pub cwd: Option<String>,
@@ -188,6 +194,12 @@ pub struct RlmSpawnRequest {
     /// bots. `None` and `false` are the same: a bot spawns bots only when
     /// asked to.
     pub bots: bool,
+    /// The `cpu` kwarg (sandbox targets only): the bot sandbox's vCPU
+    /// count. `None` keeps the small default.
+    pub cpu: Option<u32>,
+    /// The `memory_gb` kwarg (sandbox targets only): the bot sandbox's
+    /// memory in GB. `None` keeps the small default.
+    pub memory_gb: Option<u32>,
 }
 
 /// The factory executor's run tag on a spawned child (`rlm.spawn`'s
@@ -198,6 +210,12 @@ pub struct RlmFactoryTag {
     pub run_id: String,
     pub spec_id: String,
     pub state_id: String,
+    /// The state's output contract (a `pa_factory::Contract` plus the
+    /// bound `inputs`), handed to the child's `factory.emit` through its
+    /// create's runtime metadata. It is never part of the ledger's spawn
+    /// edge.
+    #[serde(skip)]
+    pub contract: Option<Value>,
 }
 
 /// Validated `rlm.create_session` request handed to the host.
@@ -548,9 +566,6 @@ pub struct RlmHostBridge {
     /// Fires on every accepted note; `None` keeps the store the only surface.
     note_emit: Option<RlmProgressNoteEmit>,
     host: Arc<dyn RlmSubagentHost>,
-    /// The child-usage attribution producer `rlm.spawn` registers into
-    /// and the daemon's child observation drives.
-    pub usage: Arc<super::rlm_usage::RlmChildUsageAttributions>,
     /// The spawn anchor [`register_run`] reads the in-flight turn from
     /// (`None` until the engine built the session's agent).
     pub(crate) semantic_spawn: std::sync::OnceLock<SemanticSpawnAnchor>,
@@ -563,7 +578,6 @@ impl RlmHostBridge {
     pub fn new(
         registry: Arc<ModelRegistry>,
         host: Arc<dyn RlmSubagentHost>,
-        usage: Arc<super::rlm_usage::RlmChildUsageAttributions>,
         note_emit: Option<RlmProgressNoteEmit>,
     ) -> Self {
         Self {
@@ -571,7 +585,6 @@ impl RlmHostBridge {
             notes: Arc::new(RlmProgressNotes::default()),
             note_emit,
             host,
-            usage,
             semantic_spawn: std::sync::OnceLock::new(),
         }
     }
@@ -704,11 +717,6 @@ fn register_run(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmHostBridge>)
                     None => None,
                 };
                 let handle = bridge.host.spawn(request).await?;
-                // TS `_findLastAssistantMessage` at spawn: the spawning
-                // assistant row (persisted at `message_end` before tool
-                // execution) is the target every child-usage attribution
-                // folds into.
-                bridge.usage.register_spawn(&handle.rlm_child_id).await;
                 serde_json::to_value(&handle).map_err(anyhow::Error::new)
             })
         }),
@@ -724,7 +732,18 @@ fn spawn_request_from_payload(prompt: &str, data: &Value) -> anyhow::Result<RlmS
         &kwargs,
         OPERATION,
         &[
-            "name", "model", "thinking", "cwd", "factory", "kind", "target", "github", "bots",
+            "name",
+            "model",
+            "thinking",
+            "cwd",
+            "factory",
+            "factoryContract",
+            "kind",
+            "target",
+            "github",
+            "bots",
+            "cpu",
+            "memoryGb",
         ],
     )?;
     let kind = match optional_string_kwarg(&kwargs, "kind", OPERATION)? {
@@ -760,6 +779,8 @@ fn spawn_request_from_payload(prompt: &str, data: &Value) -> anyhow::Result<RlmS
     if bots && target != RlmSpawnTarget::Sandbox {
         anyhow::bail!("{OPERATION} bots applies only to target=\"sandbox\" (a bot).");
     }
+    let cpu = spawn_size_kwarg(&kwargs, "cpu", target, OPERATION)?;
+    let memory_gb = spawn_size_kwarg(&kwargs, "memoryGb", target, OPERATION)?;
     let name = optional_string_kwarg(&kwargs, "name", OPERATION)?;
     let name = normalize_requested_rlm_subagent_session_name(name, OPERATION)?;
     if let Some(name) = &name {
@@ -780,7 +801,7 @@ fn spawn_request_from_payload(prompt: &str, data: &Value) -> anyhow::Result<RlmS
     let thinking =
         normalize_requested_rlm_subagent_thinking_level(thinking, OPERATION)?.map(String::from);
     let cwd = cwd_kwarg(&kwargs, OPERATION)?;
-    let factory = match kwargs.get("factory") {
+    let mut factory: Option<RlmFactoryTag> = match kwargs.get("factory") {
         None | Some(Value::Null) => None,
         Some(tag) => Some(serde_json::from_value(tag.clone()).map_err(|_| {
             anyhow::anyhow!(
@@ -788,7 +809,17 @@ fn spawn_request_from_payload(prompt: &str, data: &Value) -> anyhow::Result<RlmS
             )
         })?),
     };
+    match (kwargs.get("factoryContract"), factory.as_mut()) {
+        (None | Some(Value::Null), _) => {}
+        (Some(contract @ Value::Object(_)), Some(tag)) => tag.contract = Some(contract.clone()),
+        (Some(Value::Object(_)), None) => {
+            anyhow::bail!("{OPERATION} factoryContract needs the factory run tag")
+        }
+        (Some(_), _) => anyhow::bail!("{OPERATION} factoryContract must be an object"),
+    }
     Ok(RlmSpawnRequest {
+        cpu,
+        memory_gb,
         prompt: prompt.to_string(),
         name,
         model,
@@ -801,6 +832,36 @@ fn spawn_request_from_payload(prompt: &str, data: &Value) -> anyhow::Result<RlmS
         factory,
         target,
     })
+}
+
+/// One sandbox-size kwarg (`cpu` / `memoryGb`): a positive whole number
+/// that applies only to a sandbox target. `None` and JSON `null` read
+/// as the default size.
+fn spawn_size_kwarg(
+    kwargs: &Map<String, Value>,
+    key: &str,
+    target: RlmSpawnTarget,
+    operation: &str,
+) -> anyhow::Result<Option<u32>> {
+    let Some(value) = kwargs.get(key) else {
+        return Ok(None);
+    };
+    if value == &Value::Null {
+        return Ok(None);
+    }
+    // Zero, negative, fractional, and non-number shapes all fail here:
+    // the sandbox API sizes are whole units.
+    let Some(size) = value
+        .as_u64()
+        .and_then(|size| u32::try_from(size).ok())
+        .filter(|size| *size > 0)
+    else {
+        anyhow::bail!("{operation} {key} must be a positive whole number");
+    };
+    if target != RlmSpawnTarget::Sandbox {
+        anyhow::bail!("{operation} {key} applies only to target=\"sandbox\" (a bot).");
+    }
+    Ok(Some(size))
 }
 
 fn register_create_session(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmHostBridge>) {
@@ -1192,6 +1253,7 @@ mod tests {
                     session_dir: Some("/tmp/sub-1".into()),
                     status: "done",
                     settled: true,
+                    factory_task_busy: None,
                     answer_preview: Some("all done".into()),
                     answer_text: Some("all done".into()),
                     error: None,
@@ -1501,6 +1563,7 @@ mod tests {
                 "kwargs": {
                     "name": "worker", "model": "p/m", "thinking": "High", "cwd": "lanes/a",
                     "factory": { "runId": "r1", "specId": "sw", "stateId": "build" },
+                    "factoryContract": { "outputs": [{ "name": "verdict", "type": "text" }], "records": {}, "inputs": {} },
                 }
             }),
         )
@@ -1529,6 +1592,9 @@ mod tests {
                 run_id: "r1".to_string(),
                 spec_id: "sw".to_string(),
                 state_id: "build".to_string(),
+                contract: Some(
+                    json!({ "outputs": [{ "name": "verdict", "type": "text" }], "records": {}, "inputs": {} })
+                ),
             })
         );
         drop(requests);
@@ -1724,6 +1790,79 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(error.to_string(), "rlm.spawn bots must be a bool");
+    }
+
+    #[tokio::test]
+    async fn spawn_size_kwargs_parse() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let host = RecordingHost::new();
+        let spawn_requests = Arc::clone(&host.spawn_requests);
+        let wiring = wired(dir.path(), Some(host));
+
+        // The sizes parse onto a sandbox target.
+        let admitted = call(
+            &wiring,
+            "rlm.run",
+            json!({ "type": "rlm.run", "prompt": "p",
+                    "kwargs": { "name": "w1", "target": "sandbox", "cpu": 8, "memoryGb": 16 } }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(admitted["rlm_child_id"], "sub-1");
+        assert_eq!(spawn_requests.lock().await[0].cpu, Some(8));
+        assert_eq!(spawn_requests.lock().await[0].memory_gb, Some(16));
+
+        // Omitted sizes stay None.
+        call(
+            &wiring,
+            "rlm.run",
+            json!({ "type": "rlm.run", "prompt": "p",
+                    "kwargs": { "name": "w2", "target": "sandbox" } }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(spawn_requests.lock().await[1].cpu, None);
+        assert_eq!(spawn_requests.lock().await[1].memory_gb, None);
+
+        // The sizes apply only to a sandbox target.
+        let error = call(
+            &wiring,
+            "rlm.run",
+            json!({ "type": "rlm.run", "prompt": "p", "kwargs": { "name": "w3", "cpu": 8 } }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "rlm.spawn cpu applies only to target=\"sandbox\" (a bot)."
+        );
+        let error = call(
+            &wiring,
+            "rlm.run",
+            json!({ "type": "rlm.run", "prompt": "p", "kwargs": { "name": "w4", "memoryGb": 16 } }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "rlm.spawn memoryGb applies only to target=\"sandbox\" (a bot)."
+        );
+
+        // Zero, negative, fractional, and non-numbers are refused.
+        for bad in [json!(0), json!(-1), json!(2.5), json!("eight"), json!(true)] {
+            let error = call(
+                &wiring,
+                "rlm.run",
+                json!({ "type": "rlm.run", "prompt": "p",
+                        "kwargs": { "name": "w5", "target": "sandbox", "cpu": bad } }),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "rlm.spawn cpu must be a positive whole number"
+            );
+        }
     }
 
     #[tokio::test]

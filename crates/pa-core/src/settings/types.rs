@@ -81,6 +81,19 @@ pub enum TransportSetting {
     WebSocketCached,
 }
 
+impl TransportSetting {
+    /// The provider transport this setting asks for.
+    #[must_use]
+    pub fn provider_transport(self) -> pa_agent::types::Transport {
+        match self {
+            Self::Auto => pa_agent::types::Transport::Auto,
+            Self::Sse => pa_agent::types::Transport::Sse,
+            Self::WebSocket => pa_agent::types::Transport::Websocket,
+            Self::WebSocketCached => pa_agent::types::Transport::WebsocketCached,
+        }
+    }
+}
+
 fn deserialize_threshold_percent<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<f64>, D::Error> {
@@ -359,6 +372,14 @@ pub const DEFAULT_PYTHON_CELL_TIMEOUT_MS: u64 = 60_000;
 /// The default `bots.maxBots`: the owner's bot list size cap.
 pub const DEFAULT_BOTS_MAX_BOTS: usize = 10;
 
+/// The default `bots.maxCpu`: the largest vCPU count a bot sandbox may
+/// request (the platform's own ceiling is 16).
+pub const DEFAULT_BOTS_MAX_CPU: u32 = 16;
+
+/// The default `bots.maxMemoryGb`: the largest memory in GB a bot
+/// sandbox may request.
+pub const DEFAULT_BOTS_MAX_MEMORY_GB: u32 = 32;
+
 /// The default inbox reminder repeat interval: 10 minutes.
 pub const DEFAULT_AGENT_INBOX_REMINDER_INTERVAL_MS: u64 = 600_000;
 
@@ -409,10 +430,12 @@ pub struct Settings {
     /// id), resolved through the model registry exactly like `imageModel`.
     /// Unset (or unresolvable): the Decision API stays off.
     pub decision_model: Option<String>,
-    /// Default time limit for user `python_repl` cells, in milliseconds
+    /// Default wait budget for user `python_repl` cells, in milliseconds
     /// (default [`DEFAULT_PYTHON_CELL_TIMEOUT_MS`]; `0` disables). A cell
-    /// running longer is interrupted; the model can pass a per-call
-    /// `timeout` instead. Daemonless sessions never arm it.
+    /// outliving it auto-backgrounds: the call returns early, the cell
+    /// keeps running, and its completion lands in the inbox (a full
+    /// session row when it carries rich output). The model can pass a
+    /// per-call `timeout` instead. Daemonless sessions never arm it.
     pub python_cell_timeout_ms: Option<u64>,
     pub autonomous: Option<AutonomousSettings>,
     /// Custom shell that runs every kernel `bash()` and user-bash command as
@@ -440,7 +463,6 @@ pub struct Settings {
     pub enable_builtin_skills: Option<bool>,
     pub terminal: Option<TerminalSettings>,
     pub images: Option<ImageSettings>,
-    pub enabled_models: Option<Vec<String>>,
     /// Rust-only daemon-level model allowlist: a model outside fails loudly instead
     /// of resolving, with no fallback. `None` is unrestricted.
     pub allowed_models: Option<Vec<String>>,

@@ -12,6 +12,7 @@ pub mod exec_stream;
 pub mod files;
 pub mod github;
 pub mod guest;
+pub mod harness_sync;
 pub mod ledger;
 pub mod link;
 pub mod logins;
@@ -42,15 +43,17 @@ use pa_core::settings::BotGitIdentity;
 use pa_sandbox::{ClientOptions, PrimeSandboxClient, DEFAULT_BASE_URL};
 use sha2::{Digest, Sha256};
 
-pub use manager::{AttachGuard, BotManager, BotRefresh};
+pub use manager::{AttachGuard, BotManager, BotRefresh, OPERATION_BUDGET};
 pub use registry::{BotRecord, BotStatus};
 
-/// The image a new bot boots: the team bot image, which already carries the
-/// pinned guest tools, uv, the kernel venv and a prime-agent release. A bot
-/// whose version matches that release skips the install. Rebuild it with
-/// `make bot-image` (packaging/bot-image/README.md).
-pub const DEFAULT_BOT_IMAGE: &str = "prime/primeintellect/prime-agent-bot:latest";
-/// Overrides [`DEFAULT_BOT_IMAGE`].
+/// The image a new bot boots: the public Python base every Prime account
+/// can pull. The daemon installs its own exact release and the guest
+/// tools into it at create, so no private image is needed.
+pub const DEFAULT_BOT_IMAGE: &str = "python:3.12-bookworm";
+/// Overrides [`DEFAULT_BOT_IMAGE`] with the prebuilt bot image
+/// (`make bot-image`, packaging/bot-image/README.md), which already
+/// carries the guest tools, uv, the kernel venv and a prime-agent
+/// release, so a bot on that release skips the install.
 pub const BOT_IMAGE_ENV: &str = "PRIME_AGENT_BOT_IMAGE";
 /// The label every bot sandbox carries.
 pub const BOT_LABEL: &str = "prime-agent-bot";
@@ -63,11 +66,28 @@ pub const BOTS_LABEL: &str = "prime-agent-bot-spawns";
 pub const PAUSE_SECRET_MARK: &str = "PRIME_AGENT_BOT_PAUSE_";
 /// The label prefix that names each owner login a bot carries.
 pub const LOGIN_LABEL_PREFIX: &str = "prime-agent-bot-login:";
+/// The label prefix that names a bot sandbox's vCPU count, so a registry
+/// rebuilt from labels recovers a sized spawn's size.
+pub const CPU_LABEL_PREFIX: &str = "prime-agent-bot-cpu:";
+/// The label prefix that names a bot sandbox's memory in GB.
+pub const MEMORY_LABEL_PREFIX: &str = "prime-agent-bot-mem:";
 /// The guest daemon's socket.
 pub const GUEST_DAEMON_SOCKET: &str = "/root/.prime/agent/bot-daemon.sock";
 /// The guest daemon's self-pause configuration file, rewritten by the
 /// bootstrap at every wake.
 pub const GUEST_SELF_PAUSE_FILE: &str = "/root/.prime/agent/bot-self-pause.json";
+
+/// The image a new bot sandbox boots: [`BOT_IMAGE_ENV`]'s value when it
+/// names one, else [`DEFAULT_BOT_IMAGE`]. The public default keeps bot
+/// spawns working for accounts outside the team that publishes the
+/// prebuilt image.
+#[must_use]
+pub fn resolve_bot_image(override_image: Option<&str>) -> String {
+    override_image
+        .filter(|image| !image.is_empty())
+        .unwrap_or(DEFAULT_BOT_IMAGE)
+        .to_string()
+}
 
 /// The label that names one bot.
 #[must_use]
@@ -87,14 +107,22 @@ pub fn parent_label(bot_id: &str) -> String {
     format!("{BOT_LABEL}-parent:{bot_id}")
 }
 
-/// How deep bots nest: owner -> bot -> bot. A bot at the maximum depth
-/// cannot spawn another one.
-pub const MAX_BOT_DEPTH: u32 = 2;
-
 /// The label that names one owner login a bot carries.
 #[must_use]
 pub fn login_label(provider: &str) -> String {
     format!("{LOGIN_LABEL_PREFIX}{provider}")
+}
+
+/// The label that names a bot sandbox's vCPU count.
+#[must_use]
+pub fn cpu_label(cpu: u32) -> String {
+    format!("{CPU_LABEL_PREFIX}{cpu}")
+}
+
+/// The label that names a bot sandbox's memory in GB.
+#[must_use]
+pub fn memory_label(memory_gb: u32) -> String {
+    format!("{MEMORY_LABEL_PREFIX}{memory_gb}")
 }
 
 /// What a new bot needs.
@@ -116,6 +144,10 @@ pub struct BotSpec {
     pub git_identity: Option<BotGitIdentity>,
     /// The bot may spawn its own bots (`rlm.spawn(..., bots=True)`).
     pub bots: bool,
+    /// The bot sandbox's vCPU count; `None` keeps the small default.
+    pub cpu: Option<u32>,
+    /// The bot sandbox's memory in GB; `None` keeps the small default.
+    pub memory_gb: Option<u32>,
 }
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {

@@ -157,6 +157,7 @@ pub const KEYBINDING_NAME_MIGRATIONS: &[(&str, &str)] = &[
     ("agentsNew", "app.agents.new"),
     ("agentsDelete", "app.agents.delete"),
     ("agentsProgram", "app.agents.program"),
+    ("agentsFactory", "app.agents.factory"),
     ("agentsRename", "app.agents.rename"),
     ("treeFoldOrUp", "app.tree.foldOrUp"),
     ("treeUnfoldOrDown", "app.tree.unfoldOrDown"),
@@ -492,27 +493,6 @@ impl KeybindingsManager {
         self.resolved.get(keybinding).cloned().unwrap_or_default()
     }
 
-    /// Whether `data` is the macOS option-composed form of one of the id's bound keys (TS
-    /// `matches(keyData, id, { optionComposed: true })`: Option+S types `ß` on layouts without
-    /// option-as-meta, and the composed character must toggle like Alt+S; only an alt-only binding
-    /// composes).
-    #[must_use]
-    pub fn matches_option_composed(&self, data: &str, keybinding: &str) -> bool {
-        self.resolved.get(keybinding).is_some_and(|keys| {
-            keys.iter().any(|key| {
-                let composed = parse_key_id(key).and_then(|parsed| {
-                    (parsed.alt
-                        && !parsed.ctrl
-                        && !parsed.shift
-                        && !parsed.super_key
-                        && parsed.key == "s")
-                        .then_some("\u{df}")
-                });
-                composed.is_some_and(|composed| composed == data)
-            })
-        })
-    }
-
     #[must_use]
     pub fn first_key(&self, keybinding: &str) -> Option<String> {
         self.get_keys(keybinding).into_iter().next()
@@ -634,6 +614,20 @@ fn format_key_text_on(key: &str, platform: LabelPlatform) -> String {
         })
         .collect::<Vec<_>>()
         .join("/")
+}
+
+/// The host platform's `alt` label in hint text (macOS: `Option`, elsewhere:
+/// `Alt`) — the exact per-platform contract `format_key_text` renders, so unit
+/// tests assert the true host expectation on every platform (the
+/// `hint_rows_carry_the_platform_alt_label` precedent).
+#[cfg(test)]
+#[must_use]
+pub(crate) fn host_alt_label() -> &'static str {
+    if std::env::consts::OS == "macos" {
+        "Option"
+    } else {
+        "Alt"
+    }
 }
 
 #[cfg(test)]

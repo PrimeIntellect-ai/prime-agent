@@ -20,6 +20,7 @@ use pa_tui::interactive::{
 
 mod daemon;
 
+pub(crate) use daemon::is_current_daemon;
 pub use daemon::{ensure_daemon_running, ensure_daemon_running_with};
 
 mod onboarding;
@@ -505,9 +506,6 @@ fn build_tui_options(
             // The worker clamps `--thinking` to the model's levels.
             thinking: config.thinking,
         },
-        // The raw `--models` patterns ride the create config (the daemon
-        // owns the resolution).
-        models: config.models.clone(),
         no_session: options.session.no_session,
         session,
         initial_message: options.initial_message.clone(),

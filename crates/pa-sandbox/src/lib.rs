@@ -40,8 +40,7 @@ pub use command_session::{
 };
 pub use error::{SandboxError, SandboxErrorCode, MAX_RESPONSE_PREVIEW_CHARS};
 pub use gateway::{
-    GatewayAuth, GatewayOptions, UploadRequest, UploadResult, MAX_ERROR_BODY_BYTES,
-    MAX_TRANSFER_BYTES,
+    GatewayAuth, GatewayOptions, UploadRequest, MAX_ERROR_BODY_BYTES, MAX_TRANSFER_BYTES,
 };
 pub use secrets::PlatformSecret;
 pub use transport::{

@@ -1,6 +1,6 @@
 # Sandboxes & Tunnels
 
-Prime Sandboxes are disposable VM environments for running AI-generated or untrusted code in the cloud: isolated, fast to create, billed only while running (a paused sandbox pays for its disk only). Current rates: the Pricing section of `sandboxes/overview.md` in the live docs below.
+Prime Sandboxes are disposable VM environments for running AI-generated or untrusted code in the cloud: isolated, fast to create, billed only while running (CPU $0.02/vCPU/hr, memory $0.0125/GiB/hr, disk $0.0002/GiB/hr).
 
 ## Agents: spawn a bot
 

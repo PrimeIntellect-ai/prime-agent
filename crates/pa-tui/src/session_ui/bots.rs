@@ -142,10 +142,11 @@ impl SessionUi {
         page.set_catalog_request(self.spawn_bots_fetch());
     }
 
-    /// The dock's `list_bots` poll: one request at a time, and none in a bot view (the client
-    /// talks to the bot's guest daemon there).
+    /// The dock's `list_bots` poll: one request at a time, none in a bot view (the client
+    /// talks to the bot's guest daemon there), and none while the gate is off (a hidden
+    /// group needs no roster; `/bots on` refetches on the spot).
     pub(crate) fn spawn_bots_dock_refresh(&mut self) {
-        if self.bot.is_none() && self.bots_dock_request.is_none() {
+        if self.bots_enabled && self.bot.is_none() && self.bots_dock_request.is_none() {
             self.bots_dock_request = Some(self.spawn_bots_fetch());
         }
     }
@@ -362,7 +363,7 @@ impl SessionUi {
         };
         if !matches!(
             event,
-            ConnectionEvent::UpdateNotice { .. }
+            ConnectionEvent::UpdateNotice
                 | ConnectionEvent::ShutdownNotice
                 | ConnectionEvent::ConnectionLost
                 | ConnectionEvent::SupervisorDied { .. }

@@ -210,6 +210,7 @@ impl AgentView {
                     self.pulse_frame,
                     detail,
                     self.detail,
+                    self.entry_edit_diffs(index),
                     &self.theme,
                     width,
                     self.show_images,
@@ -261,6 +262,7 @@ impl AgentView {
                     detail,
                     &self.theme,
                     width,
+                    true,
                 )
             }
             ChatEntry::ShellCompletion(row) => {

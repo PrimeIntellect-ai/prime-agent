@@ -1,0 +1,10 @@
+- Bots: new bots boot the public `python:3.12-bookworm` base again, so any Prime account can spawn one; set `PRIME_AGENT_BOT_IMAGE` to boot the prebuilt team image instead.
+- Bots: `bots refresh` skips a guest that runs a turn or background work, so an upgrade never kills a running answer; a busy bot installs the version on its next wake.
+- Bots: `bots refresh` reports a bot the platform answer did not resolve as `unknown`, not `stopped`.
+- Bots: a long bot answer is cut after four parts with a note to pull the rest, and the outbox sync stops at a line that does not advance.
+- Bots: a Codex login's two secrets are named per account, so a failed update never mixes a new bearer with an old account id; login secret writes now retry like the other platform writes.
+- Bots: `bots github clear` deletes only the GitHub secrets this machine wrote, not every teammate's.
+- Bots: the refresh's guest-state probe speaks the supervisor's command envelope (a bare command line is refused) and fails an unsuccessful response, so a guest mid-turn is never read as idle and killed by the install; the probe's whole wait is bounded to its deadline, so a silent guest cannot hold the bot's lock.
+- Bots: a Codex login keeps the legacy un-scoped secret pair written with the fresh token, so bots provisioned before the account-scoped names keep working until their next rules push.
+- Bots: `bots github clear` records the owner before it uploads GitHub secrets and leaves GitHub out of the bot when the record fails; an unreadable owner record fails the clear, and a machine with no owner history that the registry proves provisioned GitHub fails the clear naming the secrets it cannot prove are another machine's.
+- Bots: an outbox line past the byte cap is taken alone instead of stalling the cursor forever, and a backlog past the read caps runs another bounded sync before any pause, so queued owner messages never wait for an unrelated wake.

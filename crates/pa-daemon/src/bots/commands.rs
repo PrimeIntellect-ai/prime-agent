@@ -2,6 +2,7 @@
 //! `refresh_bots`. Workers send them over their supervisor link; the bot
 //! manager lives only in the supervisor process.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -46,22 +47,15 @@ pub async fn admit_bot_spawn(agent_dir: &Path, bots: bool) -> Result<()> {
 /// # Errors
 ///
 /// Returns [`BOT_MAY_NOT_SPAWN_MESSAGE`] for a bot without the context,
-/// and the depth-cap refusals past it.
+/// and the refusal for a spawn that tries to pass `bots=True` on.
 pub async fn admit_nested_spawn(agent_dir: &Path, bots: bool) -> Result<()> {
     let agent_dir = agent_dir.to_path_buf();
     let nested =
         tokio::task::spawn_blocking(move || super::nested::NestedContext::read(&agent_dir))
             .await
             .context("the nested-spawn gate read failed")?;
-    let Some(context) = nested else {
+    if nested.is_none() {
         bail!(BOT_MAY_NOT_SPAWN_MESSAGE);
-    };
-    if !context.may_spawn() {
-        bail!(
-            "bots nest at most two levels deep (owner -> bot -> bot); this bot is at \
-             level {} and cannot spawn another one",
-            context.depth
-        );
     }
     if bots {
         bail!(
@@ -89,6 +83,14 @@ async fn admit_owner_bot_spawn(agent_dir: &Path) -> Result<()> {
 /// The supervisor's own deadline for a bot spawn, send, or delete, inside the
 /// worker's wait, so work the worker gave up on never keeps running.
 pub const BOT_DEADLINE: std::time::Duration = std::time::Duration::from_mins(13);
+
+/// How long a spawn waits for its task row to show in the bot session's
+/// transcript, and how often it re-reads.
+const TASK_CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+const TASK_CONFIRM_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+/// How many transcript rows the spawn confirmation reads: the task row
+/// is the session's first user row, so a tail page always holds it.
+const TASK_CONFIRM_ROWS: u64 = 100;
 
 /// Owner and name pairs with a spawn in flight: two concurrent spawns
 /// of one name for one owner never both provision.
@@ -119,37 +121,74 @@ impl Drop for NameReservation {
     }
 }
 
-/// Owner ids with a spawn in flight. Held with [`SPAWNING`] under one
-/// lock, so the `bots.maxBots` cap counts existing bots plus creates that
-/// have not landed in the registry yet: two concurrent spawns under
-/// different names cannot both pass the cap.
-static SPAWNING_OWNERS: std::sync::Mutex<std::collections::BTreeSet<String>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
+/// Each owner's in-flight create bot ids. Held with [`SPAWNING`] under
+/// one lock, so the `bots.maxBots` cap counts existing bots plus creates
+/// that have not landed in the registry yet: concurrent spawns of one
+/// owner all reserve instead of refusing each other, and only the cap
+/// turns the extra ones away.
+static SPAWNING_OWNERS: std::sync::Mutex<
+    std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-/// Reserve one in-flight create for `owner_session_id`.
+/// Reserve one in-flight create (`bot_id`) for `owner_session_id`, then
+/// check the owner's `bots.maxBots` cap against the union of `owned`
+/// live bot ids and every in-flight create, this one included. A landed
+/// bot that still holds its reservation counts once. Concurrent spawns
+/// of one owner are all allowed; only the cap refuses.
 ///
 /// # Errors
 ///
-/// Returns an error when the owner already holds a reservation.
-fn reserve_owner_slot(owner_session_id: &str) -> Result<OwnerSlot> {
+/// Returns an error when the owner is at the cap. The failed reservation
+/// is freed again, so it never counts.
+fn reserve_owner_slot(
+    owner_session_id: &str,
+    bot_id: &str,
+    owned: &BTreeSet<String>,
+    max_bots: usize,
+) -> Result<OwnerSlot> {
     let mut owners = SPAWNING_OWNERS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !owners.insert(owner_session_id.to_string()) {
-        bail!("this session already has a bot starting; wait for it to finish");
+    let in_flight = owners.entry(owner_session_id.to_string()).or_default();
+    in_flight.insert(bot_id.to_string());
+    // A landed bot can still hold its reservation: its spawn stays in
+    // the hand-off while its registry row already counts as live. The
+    // union of the two sets is the cap's count, so a sibling spawn
+    // never counts such a bot twice.
+    let mut counted = owned.clone();
+    counted.extend(in_flight.iter().cloned());
+    if counted.len() > max_bots {
+        in_flight.remove(bot_id);
+        drop(owners);
+        bail!(
+            "the owner's bot list is full: {} live and {} starting, of \
+             bots.maxBots {max_bots} (children a bot spawned count too). Delete a \
+             bot or raise bots.maxBots in the daemon settings.json.",
+            owned.len(),
+            counted.len() - owned.len() - 1
+        );
     }
-    Ok(OwnerSlot(owner_session_id.to_string()))
+    Ok(OwnerSlot((
+        owner_session_id.to_string(),
+        bot_id.to_string(),
+    )))
 }
 
 /// One reserved in-flight create; dropping it frees the slot.
-struct OwnerSlot(String);
+#[derive(Debug)]
+struct OwnerSlot((String, String));
 
 impl Drop for OwnerSlot {
     fn drop(&mut self) {
-        SPAWNING_OWNERS
+        let mut owners = SPAWNING_OWNERS
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.0);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let empty = owners
+            .get_mut(&self.0 .0)
+            .is_some_and(|ids| ids.remove(&self.0 .1) && ids.is_empty());
+        if empty {
+            owners.remove(&self.0 .0);
+        }
     }
 }
 
@@ -184,11 +223,20 @@ pub fn bot_row(
         "statusSince": record.status_since,
         // A merged child row carries its own daemon's pause time.
         "pauseAt": super::replies::pause_at(&record.bot_id).or(record.pause_at),
+        // The follower's last verdict held the idle pause on background
+        // work: the page says so instead of a countdown that resets. A
+        // merged child's verdict is its own daemon's, cached in the row.
+        "pauseHeld": super::replies::pause_held(&record.bot_id) || record.pause_held,
         "runningMs": running_ms,
         // The closed running intervals: a parent daemon adds the open one itself.
         "closedRunningMs": record.running_ms,
         // An estimate from the bot's size and Prime's published rates.
-        "costUsd": running_ms as f64 / 3_600_000.0 * super::platform::BOT_HOURLY_USD_ESTIMATE,
+        "costUsd": running_ms as f64 / 3_600_000.0
+            * super::platform::bot_hourly_usd_estimate(record.cpu, record.memory_gb),
+        // The bot's size, so a parent daemon merges a nested child's
+        // record with the size it runs at.
+        "cpu": record.cpu,
+        "memoryGb": record.memory_gb,
     })
 }
 
@@ -254,10 +302,11 @@ pub async fn resume_bot(manager: &BotManager, bot_id: &str) -> Result<BotRecord>
 /// selected, and a bot that pauses while the refresh waits for its lock
 /// is skipped, never woken: it installs the version on its next wake.
 /// Mirrored children another bot's daemon owns are not selected either:
-/// their parent bot refreshes them. The bots refresh concurrently, each
-/// under [`BOT_DEADLINE`], so one slow sandbox cannot stretch the pass by
-/// every bot's budget. Each row reports one bot: refreshed to a version,
-/// skipped with its status, or failed with the error.
+/// they upgrade on their next wake. The bots refresh concurrently, each
+/// inside the manager's own operation budget, so one slow sandbox cannot
+/// stretch the pass by more than one budget. Each row reports one bot:
+/// refreshed to a version, skipped with its status, or failed with the
+/// error.
 pub async fn refresh_bots(manager: &BotManager) -> Vec<Value> {
     let running: Vec<BotRecord> = manager
         .list()
@@ -266,35 +315,119 @@ pub async fn refresh_bots(manager: &BotManager) -> Vec<Value> {
         .collect();
     futures::future::join_all(running.into_iter().map(|record| async move {
         let (bot_id, name) = (record.bot_id.clone(), record.name.clone());
-        match tokio::time::timeout(BOT_DEADLINE, manager.refresh_running(&bot_id)).await {
-            Ok(Ok(BotRefresh::Refreshed(record))) => json!({
+        match manager.refresh_running(&bot_id).await {
+            Ok(BotRefresh::Refreshed(record)) => json!({
                 "botId": record.bot_id,
                 "name": record.name,
                 "outcome": "refreshed",
                 "status": record.status.as_str(),
                 "version": record.version,
             }),
-            Ok(Ok(BotRefresh::Skipped(record))) => json!({
+            Ok(BotRefresh::Skipped(record, status)) => json!({
                 "botId": record.bot_id,
                 "name": record.name,
                 "outcome": "skipped",
-                "status": record.status.as_str(),
+                "status": status,
             }),
-            Ok(Err(error)) => json!({
+            Err(error) => json!({
                 "botId": bot_id,
                 "name": name,
                 "outcome": "failed",
                 "error": format!("{error:#}"),
             }),
-            Err(_) => json!({
-                "botId": bot_id,
-                "name": name,
-                "outcome": "failed",
-                "error": format!("the bot did not refresh within {BOT_DEADLINE:?}"),
-            }),
         }
     }))
     .await
+}
+
+/// Hand a freshly spawned bot its task: open the link, set the
+/// owner's depth limit, deliver the initial prompt, and confirm the
+/// prompt reached the guest session's transcript. The send's receipt
+/// only proves the guest daemon admitted the command; the
+/// confirmation proves the session kept the task. A spawn whose task
+/// row never lands fails, so no bot starts as a silent empty session.
+///
+/// # Errors
+///
+/// Returns an error when the link, the depth limit, the send, or the
+/// confirmation fails; the caller deletes the bot.
+pub(crate) async fn hand_off_task(
+    manager: &BotManager,
+    record: &BotRecord,
+    prompt: &str,
+    rlm_max_depth: u64,
+) -> Result<()> {
+    let mut client = super::guest::GuestClient::connect(manager, record)
+        .await
+        .context("the bot did not get its task")?;
+    // The owner's depth limit holds inside the bot's own daemon.
+    client
+        .command(&DaemonCommand::SetRlmMaxDepth {
+            id: None,
+            active_session_id: record.guest_session_id.clone(),
+            max_depth: rlm_max_depth,
+            global: None,
+            rest: serde_json::Map::default(),
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("the bot did not take its depth limit: {error}"))?;
+    super::send::send_task(&mut client, &record.guest_session_id, prompt)
+        .await
+        .map_err(|error| anyhow::anyhow!("the bot did not get its task: {error}"))?;
+    confirm_task_row(manager, &mut client, record).await
+}
+
+/// Confirm the spawn's task row reached the bot session's transcript.
+/// The session id is re-read every poll, so a session swapped under
+/// the spawn (a wake that replaced the sandbox and opened a new
+/// session) cannot hide a lost task: the row must sit in the session
+/// the record names now.
+///
+/// # Errors
+///
+/// Returns an error when the row does not appear within
+/// [`TASK_CONFIRM_TIMEOUT`].
+async fn confirm_task_row(
+    manager: &BotManager,
+    client: &mut super::guest::GuestClient,
+    record: &BotRecord,
+) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + TASK_CONFIRM_TIMEOUT;
+    loop {
+        let session = manager.get(&record.bot_id).map_or_else(
+            || record.guest_session_id.clone(),
+            |current| current.guest_session_id,
+        );
+        let read = client
+            .command(&DaemonCommand::GetSessionMessages {
+                id: None,
+                active_session_id: session,
+                start: -i64::try_from(TASK_CONFIRM_ROWS)?,
+                limit: TASK_CONFIRM_ROWS,
+                roles: vec!["user".to_string()],
+                session_file: None,
+                rest: serde_json::Map::default(),
+            })
+            .await;
+        if let Ok(page) = read {
+            let landed = page["messages"].as_array().is_some_and(|rows| {
+                rows.iter().any(|row| {
+                    crate::types::message_text(&row["message"])
+                        .starts_with(super::send::TASK_PROMPT_PREFIX)
+                })
+            });
+            if landed {
+                return Ok(());
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!(
+                "the bot session never showed its task row within {TASK_CONFIRM_TIMEOUT:?}; \
+                 the spawn is refused"
+            );
+        }
+        tokio::time::sleep(TASK_CONFIRM_POLL).await;
+    }
 }
 
 impl Supervisor {
@@ -315,6 +448,8 @@ impl Supervisor {
             rlm_max_depth,
             github,
             bots,
+            cpu,
+            memory_gb,
             ..
         } = command
         else {
@@ -330,6 +465,8 @@ impl Supervisor {
             github: false,
             git_identity: None,
             bots: *bots,
+            cpu: *cpu,
+            memory_gb: *memory_gb,
         };
         match self.spawn_bot(spec, *github, *rlm_max_depth).await {
             Ok(record) => response_success(
@@ -406,39 +543,27 @@ impl Supervisor {
             .context("the bots.maxBots read failed")?;
             (owner, max)
         };
+        // The cap counts this owner's live bots plus its in-flight
+        // creates, this one included, so concurrent spawns under
+        // different names cannot both pass it — and no longer refuse
+        // each other.
         let owned = manager.owner_bot_ids(&count_owner).await?;
-        if owned.len() >= max_bots {
-            bail!(
-                "the owner's bot list is full: {} of bots.maxBots {} (children a bot spawned \
-                 count too). Delete a bot or raise bots.maxBots in the daemon settings.json.",
-                owned.len(),
-                max_bots
-            );
-        }
-        // The cap also counts this owner's in-flight creates, so concurrent
-        // spawns under different names cannot both pass it.
-        let _owner_slot = reserve_owner_slot(&count_owner)?;
+        let _owner_slot = reserve_owner_slot(&count_owner, &spec.bot_id, &owned, max_bots)?;
         let started = tokio::time::timeout(BOT_DEADLINE, async {
             let record = manager.spawn(spec).await?;
-            let mut client = super::guest::GuestClient::connect(&manager, &record)
-                .await
-                .context("the bot did not get its task")?;
-            // The owner's depth limit holds inside the bot's own daemon.
-            client
-                .command(&DaemonCommand::SetRlmMaxDepth {
-                    id: None,
-                    active_session_id: record.guest_session_id.clone(),
-                    max_depth: rlm_max_depth,
-                    global: None,
-                    rest: serde_json::Map::default(),
-                })
-                .await
-                .map_err(|error| {
-                    anyhow::anyhow!("the bot did not take its depth limit: {error}")
-                })?;
-            super::send::send_task(&mut client, &record.guest_session_id, &spec.prompt)
-                .await
-                .map_err(|error| anyhow::anyhow!("the bot did not get its task: {error}"))?;
+            // A create another daemon started for the same owner can land
+            // between the cap read and ours. The platform list is the
+            // truth, so an owner the race pushed past the cap loses this
+            // new bot rather than keeping one too many.
+            let owned_now = manager.owner_bot_ids(&count_owner).await?;
+            if owned_now.len() > max_bots {
+                bail!(
+                    "the owner's bot list filled while this bot started: {} of \
+                     bots.maxBots {max_bots}",
+                    owned_now.len()
+                );
+            }
+            hand_off_task(&manager, &record, &spec.prompt, rlm_max_depth).await?;
             anyhow::Ok(record)
         })
         .await
@@ -888,9 +1013,63 @@ async fn blocking<T: Send + 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{setup, spec};
+    use super::super::tests::{guest_auth, setup, spec};
     use super::super::version;
     use super::*;
+
+    /// Concurrent spawns of one owner reserve instead of refusing each
+    /// other; only the `bots.maxBots` cap turns extra ones away, counting
+    /// live bots plus in-flight creates. A dropped or refused reservation
+    /// frees its count.
+    #[test]
+    fn concurrent_spawns_of_one_owner_run_up_to_the_cap() {
+        let owner = "owner-concurrent";
+        let none = std::collections::BTreeSet::new();
+        // Three concurrent spawns fit a cap of three.
+        let _first = super::reserve_owner_slot(owner, "bot-1", &none, 3).unwrap();
+        let second = super::reserve_owner_slot(owner, "bot-2", &none, 3).unwrap();
+        let third = super::reserve_owner_slot(owner, "bot-3", &none, 3).unwrap();
+        let refused = super::reserve_owner_slot(owner, "bot-4", &none, 3)
+            .expect_err("the fourth spawn is past the cap");
+        assert!(
+            refused.to_string().contains("bot list is full"),
+            "{refused}"
+        );
+        // A dropped reservation frees its count.
+        drop(second);
+        super::reserve_owner_slot(owner, "bot-5", &none, 3).unwrap();
+        // The live count adds in: an owner at the cap has no room left.
+        let full = ["bot-x", "bot-y", "bot-z"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<std::collections::BTreeSet<_>>();
+        let refused = super::reserve_owner_slot(owner, "bot-6", &full, 3)
+            .expect_err("the live bots fill the cap");
+        assert!(
+            refused.to_string().contains("bot list is full"),
+            "{refused}"
+        );
+        // A refused reservation never counts: a freed slot still fits.
+        drop(third);
+        super::reserve_owner_slot(owner, "bot-7", &none, 3).unwrap();
+    }
+
+    /// A landed bot that still holds its reservation (its spawn is in
+    /// the hand-off) counts once, not twice: the cap counts the union of
+    /// live and in-flight ids, so a sibling spawn is not refused under
+    /// the cap.
+    #[test]
+    fn a_landed_bot_still_holding_its_slot_counts_once() {
+        let owner = "owner-concurrent-landed";
+        let none = std::collections::BTreeSet::new();
+        let _landed = super::reserve_owner_slot(owner, "bot-landed", &none, 2).unwrap();
+        let live = ["bot-landed"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<std::collections::BTreeSet<_>>();
+        super::reserve_owner_slot(owner, "bot-next", &live, 2)
+            .expect("the landed bot counts once, so the second spawn fits");
+    }
 
     #[tokio::test(start_paused = true)]
     async fn pause_refuses_an_attached_bot_and_resume_runs_it_again() {
@@ -945,21 +1124,60 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_pause_off_process_ends_the_running_time_at_the_idle_grace() {
+    async fn the_row_prices_the_requested_size() {
+        let (_dir, _platform, manager) = setup();
+        // Prime's published rates recomputed here as the oracle.
+        let sized_hourly = 4.0 * 0.02 + 8.0 * 0.0125 + 20.0 * 0.0002;
+        let default_hourly = 2.0 * 0.02 + 4.0 * 0.0125 + 20.0 * 0.0002;
+        let mut sized = spec("bot-a");
+        sized.cpu = Some(4);
+        sized.memory_gb = Some(8);
+        manager.spawn(&sized).await.unwrap();
+        // `running_ms` reads the wall clock, so seed a measurable
+        // interval: a pause in the spawn's own millisecond would price
+        // the bot at a valid zero.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        pause_bot(&manager, "bot-a").await.unwrap();
+        let record = manager.get("bot-a").unwrap();
+        let row = bot_row(&record, false, &[], false);
+        let cost = row["costUsd"].as_f64().unwrap();
+        let expected = record.running_ms as f64 / 3_600_000.0 * sized_hourly;
+        assert!(cost > 0.0 && (cost - expected).abs() < 1e-12, "{cost}");
+
+        // An omitted size prices at the default estimate.
+        manager.spawn(&spec("bot-b")).await.unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        pause_bot(&manager, "bot-b").await.unwrap();
+        let record = manager.get("bot-b").unwrap();
+        let row = bot_row(&record, false, &[], false);
+        let cost = row["costUsd"].as_f64().unwrap();
+        let expected = record.running_ms as f64 / 3_600_000.0 * default_hourly;
+        assert!(cost > 0.0 && (cost - expected).abs() < 1e-12, "{cost}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pause_off_process_ends_the_running_time_at_its_checkpoint() {
         let (dir, platform, manager) = setup();
         let mut bot = manager.spawn(&spec("bot-a")).await.unwrap();
-        // The bot paused itself an hour ago, while this daemon was down.
+        // The bot ran from an hour ago and paused itself ten minutes in,
+        // while this daemon was down; the pause took a checkpoint then.
+        let since = bot.status_since.unwrap() - 3_600_000;
+        bot.status_since = Some(since);
+        let mut registry = super::super::registry::BotRegistry::load(dir.path()).unwrap();
+        registry.put(bot.clone()).unwrap();
         let sandbox = bot.sandbox_id.clone().unwrap();
         platform.state().sandboxes.get_mut(&sandbox).unwrap().status = BotStatus::Paused;
-        bot.status_since = bot.status_since.map(|since| since - 3_600_000);
-        let mut registry = super::super::registry::BotRegistry::load(dir.path()).unwrap();
-        registry.put(bot).unwrap();
+        let paused_at = since + 600_000;
+        let stamp = crate::util::iso_from_unix_ms(u64::try_from(paused_at).unwrap());
+        platform.external_checkpoint_at(&sandbox, true, &stamp);
         let platform: std::sync::Arc<dyn super::super::platform::BotPlatform> = platform;
         let manager = BotManager::new(dir.path(), platform).unwrap();
 
         let resumed = manager.ensure_running("bot-a").await.unwrap();
-        let grace = i64::try_from(super::super::replies::PAUSE_GRACE.as_millis()).unwrap();
-        assert_eq!(resumed.running_ms, grace, "only the idle grace counts");
+        assert_eq!(
+            resumed.running_ms, 600_000,
+            "only the time up to the pause counts"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -980,6 +1198,12 @@ mod tests {
                 .guest_versions
                 .insert(sandbox.clone(), "0.0.1".into());
         }
+        // The running bot's guest daemon answers an idle session: only
+        // that report lets the in-place refresh run.
+        platform.state().guest_states.insert(
+            sandboxes[0].clone(),
+            serde_json::json!({ "isStreaming": false, "sessionActions": { "queuedCount": 0 } }),
+        );
         let installs = platform.state().installs;
 
         let rows = refresh_bots(&manager).await;
@@ -999,9 +1223,11 @@ mod tests {
         // A bot that no longer runs is skipped, never woken: it installs
         // the version on its next wake.
         pause_bot(&manager, "bot-a").await.unwrap();
-        let BotRefresh::Skipped(skipped) = manager.refresh_running("bot-a").await.unwrap() else {
+        let BotRefresh::Skipped(skipped, status) = manager.refresh_running("bot-a").await.unwrap()
+        else {
             panic!("a bot that paused meanwhile is skipped");
         };
+        assert_eq!(status, "paused");
         assert_eq!(skipped.status, BotStatus::Paused);
         assert_eq!(platform.state().installs, installs + 1, "no upgrade ran");
 
@@ -1009,25 +1235,124 @@ mod tests {
         assert!(manager.refresh_running("bot-x").await.is_err());
     }
 
+    /// A guest that runs a turn or background work is skipped as busy:
+    /// the install stops its daemon, so a running answer must not be
+    /// killed mid-flight. The bot installs the version on its next wake.
+    #[tokio::test(start_paused = true)]
+    async fn refresh_skips_a_busy_guest_instead_of_killing_its_turn() {
+        let (_dir, platform, manager) = setup();
+        // A runtime id, never a literal: the pause secret name derives
+        // from it through an HMAC, and a literal would read as a
+        // hard-coded key to the scanner.
+        let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+        manager.spawn(&spec(&bot_id)).await.unwrap();
+        let sandbox = manager.get(&bot_id).unwrap().sandbox_id.unwrap();
+        platform
+            .state()
+            .guest_versions
+            .insert(sandbox.clone(), "0.0.1".into());
+        // The guest's own daemon says the session streams a turn.
+        platform.state().guest_states.insert(
+            sandbox,
+            serde_json::json!({ "isStreaming": true, "sessionActions": { "queuedCount": 0 } }),
+        );
+        let installs = platform.state().installs;
+
+        let BotRefresh::Skipped(record, status) = manager.refresh_running(&bot_id).await.unwrap()
+        else {
+            panic!("a busy bot is skipped");
+        };
+        assert_eq!(status, "busy");
+        assert_eq!(record.status, BotStatus::Running, "the bot keeps running");
+        assert_eq!(platform.state().installs, installs, "no upgrade ran");
+        assert_eq!(
+            platform.state().guest_versions[&record.sandbox_id.clone().unwrap()],
+            "0.0.1"
+        );
+
+        // Once the turn settles, the same refresh upgrades it in place.
+        platform.state().guest_states.insert(
+            record.sandbox_id.clone().unwrap(),
+            serde_json::json!({ "isStreaming": false, "sessionActions": { "queuedCount": 0 } }),
+        );
+        let BotRefresh::Refreshed(record) = manager.refresh_running(&bot_id).await.unwrap() else {
+            panic!("the idle bot upgrades");
+        };
+        assert_eq!(record.version, version::local_version());
+        assert_eq!(platform.state().installs, installs + 1);
+    }
+
+    /// A refresh of a bot the platform answer did not resolve reports
+    /// `unknown`, never `stopped`: an empty listing does not prove the
+    /// bot is down, and an operator must not read a live bot as one.
+    #[tokio::test(start_paused = true)]
+    async fn refresh_reports_an_unresolved_bot_as_unknown() {
+        let (dir, platform, manager) = setup();
+        // A runtime id, never a literal: the pause secret name derives
+        // from it through an HMAC, and a literal would read as a
+        // hard-coded key to the scanner.
+        let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+        manager.spawn(&spec(&bot_id)).await.unwrap();
+        let sandbox = manager.get(&bot_id).unwrap().sandbox_id.unwrap();
+        let creates = platform.state().creates.len();
+        let installs = platform.state().installs;
+        drop(manager);
+        // The registry loses the cached sandbox id while the row still
+        // says Running, and the platform's listing shows nothing either:
+        // a partial answer, not an observed end.
+        let path = super::super::registry::BotRegistry::path_in(dir.path());
+        let mut file: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        file["bots"][bot_id.as_str()]["sandboxId"] = serde_json::Value::Null;
+        std::fs::write(&path, serde_json::to_string(&file).unwrap()).unwrap();
+        platform.state().sandboxes.remove(&sandbox);
+        let manager = BotManager::new(
+            dir.path(),
+            std::sync::Arc::clone(&platform)
+                as std::sync::Arc<dyn super::super::platform::BotPlatform>,
+        )
+        .unwrap();
+
+        let BotRefresh::Skipped(record, status) = manager.refresh_running(&bot_id).await.unwrap()
+        else {
+            panic!("an unresolved bot is skipped");
+        };
+        assert_eq!(status, "unknown");
+        assert_eq!(record.status, BotStatus::Running);
+        assert_eq!(platform.state().creates.len(), creates, "nothing recreated");
+        assert_eq!(platform.state().installs, installs, "nothing installed");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn refresh_bots_leaves_mirrored_children_to_their_parent() {
-        let (_dir, platform, manager) = setup();
-        manager.spawn(&spec("bot-a")).await.unwrap();
+        let (dir, platform, manager) = setup();
+        guest_auth(dir.path());
+        let mut parent = spec("bot-a");
+        parent.bots = true;
+        manager.spawn(&parent).await.unwrap();
         // A mirrored child of a bot's own daemon: running in this
         // registry, but this daemon does not own its lifecycle.
         let row = serde_json::json!({
             "botId": "bot-c", "name": "helper", "ownerSessionId": "guest-session",
             "sandboxId": "sbx-9", "status": "running", "createdAt": 1_i64,
-            "guestSessionId": "guest-sbx-9", "statusSince": 1_i64,
-            "closedRunningMs": 1000_i64, "github": false,
+            "guestSessionId": "guest-sbx-9", "statusSince": 1_i64, "closedRunningMs": 1000_i64,
+            "github": false, "pauseHeld": true,
         });
         manager.merge_children("bot-a", &[row]).await.unwrap();
+        // The child's own follower verdict is cached in its row.
+        assert!(manager.get("bot-c").unwrap().pause_held);
         // The Mac upgraded while the daemon's own bot ran.
         let sandbox = manager.get("bot-a").unwrap().sandbox_id.unwrap();
         platform
             .state()
             .guest_versions
-            .insert(sandbox, "0.0.1".into());
+            .insert(sandbox.clone(), "0.0.1".into());
+        // The guest daemon answers an idle session: only that report
+        // lets the in-place refresh run.
+        platform.state().guest_states.insert(
+            sandbox,
+            serde_json::json!({ "isStreaming": false, "sessionActions": { "queuedCount": 0 } }),
+        );
         let installs = platform.state().installs;
 
         let rows = refresh_bots(&manager).await;
@@ -1083,5 +1408,138 @@ mod tests {
             BotStatus::Paused
         );
         assert!(!platform.state().sandboxes.contains_key(&b));
+    }
+
+    /// Serve the guest daemon on every link the platform opens: answer
+    /// the depth limit and the task prompt with receipts, and answer
+    /// `get_session_messages` with the rows recorded for that session.
+    /// A session with no entry answers an empty transcript: the receipt
+    /// came back while the row never landed, the exact silent drop the
+    /// spawn confirmation exists to catch.
+    fn serve_guest(
+        platform: Arc<super::super::tests::FakePlatform>,
+        transcripts: std::collections::HashMap<String, Value>,
+    ) {
+        tokio::spawn(async move {
+            loop {
+                let pair = platform.state().links.pop();
+                let Some((mut stdout, mut stdin)) = pair else {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    continue;
+                };
+                let transcripts = transcripts.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+                    let mut lines = BufReader::new(&mut stdin).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let envelope: Value = serde_json::from_str(&line).unwrap();
+                        let kind = envelope["command"]["type"].as_str().unwrap_or_default();
+                        let data = match kind {
+                            "set_rlm_max_depth" | "prompt" => json!({}),
+                            "get_session_messages" => {
+                                let session = envelope["command"]["activeSessionId"]
+                                    .as_str()
+                                    .unwrap_or_default();
+                                let rows = transcripts
+                                    .get(session)
+                                    .cloned()
+                                    .unwrap_or_else(|| json!([]));
+                                json!({ "messages": rows })
+                            }
+                            other => {
+                                panic!("unexpected guest command: {other}");
+                            }
+                        };
+                        let response = json!({
+                            "type": "response",
+                            "id": envelope["id"],
+                            "command": kind,
+                            "success": true,
+                            "data": data,
+                        });
+                        if stdout
+                            .write_all(format!("{response}\n").as_bytes())
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    fn task_row() -> Value {
+        json!({
+            "id": "r1",
+            "message": {
+                "role": "user",
+                "content": "[task from parent]\n\nship the lane",
+                "timestamp": 1_u64,
+            },
+        })
+    }
+
+    /// A spawn whose task row never reaches the guest session's
+    /// transcript fails the hand-off, even though the guest answered the
+    /// prompt with a receipt: the receipt alone is not delivery.
+    #[tokio::test(start_paused = true)]
+    async fn a_spawn_whose_task_row_never_lands_fails_loudly() {
+        let (_dir, platform, manager) = setup();
+        let record = manager.spawn(&spec("bot-task-lost")).await.unwrap();
+        serve_guest(platform, std::collections::HashMap::new());
+
+        let error = super::hand_off_task(&manager, &record, "ship the lane", 3)
+            .await
+            .expect_err("the empty transcript refuses the hand-off");
+        assert!(
+            error.to_string().contains("never showed its task row"),
+            "{error:#}"
+        );
+    }
+
+    /// The hand-off passes once the task row sits in the session the
+    /// record names.
+    #[tokio::test(start_paused = true)]
+    async fn a_spawn_confirms_its_task_row_in_the_guest_transcript() {
+        let (_dir, platform, manager) = setup();
+        let record = manager.spawn(&spec("bot-task-ok")).await.unwrap();
+        let session = record.guest_session_id.clone();
+        let transcripts = std::collections::HashMap::from([(session, json!([task_row()]))]);
+        serve_guest(platform, transcripts);
+
+        super::hand_off_task(&manager, &record, "ship the lane", 3)
+            .await
+            .expect("the task row confirmed the hand-off");
+    }
+
+    /// A session swapped under the spawn (a wake that replaced the
+    /// sandbox and opened a new session) cannot hide a lost task: the
+    /// confirmation reads the session the record names now, not the one
+    /// the prompt was sent to.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_swapped_under_the_spawn_still_refuses() {
+        let (_dir, platform, manager) = setup();
+        let record = manager.spawn(&spec("bot-task-swapped")).await.unwrap();
+        // The prompt lands in the session the spawn record names, but a
+        // concurrent re-bootstrap already moved the record to a fresh,
+        // empty session.
+        let landed = record.guest_session_id.clone();
+        manager
+            .update(&record.bot_id, |current| {
+                current.guest_session_id = "guest-swapped".to_string();
+            })
+            .unwrap();
+        let transcripts = std::collections::HashMap::from([(landed, json!([task_row()]))]);
+        serve_guest(platform, transcripts);
+
+        let error = super::hand_off_task(&manager, &record, "ship the lane", 3)
+            .await
+            .expect_err("the swapped session refuses the hand-off");
+        assert!(
+            error.to_string().contains("never showed its task row"),
+            "{error:#}"
+        );
     }
 }

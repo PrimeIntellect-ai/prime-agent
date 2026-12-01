@@ -1301,6 +1301,56 @@ mod tests {
         assert_eq!(manager.get_bots_max_bots(), 25);
     }
 
+    /// `bots.maxCpu` and `bots.maxMemoryGb` read the global scope: a
+    /// positive number caps the bot sandbox size; unset, malformed, and
+    /// non-positive values read as the defaults (16 and 32).
+    #[test]
+    fn bots_size_caps_read_the_global_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let manager = SettingsManager::create(&cwd, dir.path());
+        assert_eq!(
+            manager.get_bots_max_cpu(),
+            crate::settings::types::DEFAULT_BOTS_MAX_CPU
+        );
+        assert_eq!(
+            manager.get_bots_max_memory_gb(),
+            crate::settings::types::DEFAULT_BOTS_MAX_MEMORY_GB
+        );
+
+        for document in [
+            r#"{"bots": {"maxCpu": "4", "maxMemoryGb": "8"}}"#,
+            r#"{"bots": {"maxCpu": 0, "maxMemoryGb": 0}}"#,
+            r#"{"bots": {"maxCpu": -2, "maxMemoryGb": -2}}"#,
+            r#"{"bots": [4]}"#,
+            "{ not json",
+        ] {
+            std::fs::write(dir.path().join("settings.json"), document).unwrap();
+            let manager = SettingsManager::create(&cwd, dir.path());
+            assert_eq!(
+                manager.get_bots_max_cpu(),
+                crate::settings::types::DEFAULT_BOTS_MAX_CPU,
+                "{document}"
+            );
+            assert_eq!(
+                manager.get_bots_max_memory_gb(),
+                crate::settings::types::DEFAULT_BOTS_MAX_MEMORY_GB,
+                "{document}"
+            );
+        }
+
+        std::fs::write(
+            dir.path().join("settings.json"),
+            r#"{"bots": {"maxCpu": 6, "maxMemoryGb": 12}}"#,
+        )
+        .unwrap();
+        let manager = SettingsManager::create(&cwd, dir.path());
+        assert_eq!(manager.get_bots_max_cpu(), 6);
+        assert_eq!(manager.get_bots_max_memory_gb(), 12);
+    }
+
     /// `bots.enabled` reads the GLOBAL scope only and only the JSON
     /// boolean `true` enables it: every malformed, wrong-typed, or
     /// absent shape stays disabled (the daemon's sandbox-admission
@@ -1380,9 +1430,11 @@ mod tests {
     }
 
     /// The bots relay settings read the GLOBAL scope strictly: the URL
-    /// must be an `http(s)://` origin with a host (anything else reads
-    /// as unset, so the guest-side self-pause stays off), and the token
-    /// and the idle minutes tolerate every malformed shape.
+    /// must be an `https` origin with a host (plain `http` is loopback
+    /// only; anything else reads as unset, so the guest-side self-pause
+    /// stays off and no token rides a clear-text URL), userinfo, a query,
+    /// or a fragment refuses it too, and the token and the idle minutes
+    /// tolerate every malformed shape.
     #[test]
     fn bots_relay_settings_read_the_global_scope_strictly() {
         let dir = tempfile::tempdir().unwrap();
@@ -1427,10 +1479,18 @@ mod tests {
                 Some(3)
             )
         );
-        // A plain http origin is allowed (a local test relay).
+        // A plain http origin is allowed only on loopback (a local relay).
         assert_eq!(
             read(r#"{"bots": {"relay": {"url": "http://127.0.0.1:8080"}}}"#),
             (Some("http://127.0.0.1:8080".to_string()), None, None)
+        );
+        assert_eq!(
+            read(r#"{"bots": {"relay": {"url": "http://localhost:9000"}}}"#),
+            (Some("http://localhost:9000".to_string()), None, None)
+        );
+        assert_eq!(
+            read(r#"{"bots": {"relay": {"url": "http://[::1]:8080"}}}"#),
+            (Some("http://[::1]:8080".to_string()), None, None)
         );
         // Wrong shapes stay unset.
         for document in [
@@ -1440,6 +1500,14 @@ mod tests {
             r#"{"bots": {"relay": {"url": "not a url"}}}"#,
             r#"{"bots": {"relay": {"url": ["https://relay.example"]}}}"#,
             r#"{"bots": [true]}"#,
+            // Plain http off loopback would send the relay and pause
+            // tokens in clear text.
+            r#"{"bots": {"relay": {"url": "http://relay.example"}}}"#,
+            r#"{"bots": {"relay": {"url": "http://192.168.1.5:8080"}}}"#,
+            // Userinfo, a query, or a fragment has no place in an origin.
+            r#"{"bots": {"relay": {"url": "https://user:pass@relay.example"}}}"#,
+            r#"{"bots": {"relay": {"url": "https://relay.example/?token=x"}}}"#,
+            r#"{"bots": {"relay": {"url": "https://relay.example/#fragment"}}}"#,
         ] {
             let (url, _, _) = read(document);
             assert_eq!(url, None, "{document} reads as unset");

@@ -19,6 +19,7 @@ use pa_sandbox::{
 use super::credentials;
 use super::exec_stream::{spawn_exec_halves, ExecStreamHalves, SandboxAuthSource};
 use super::BotStatus;
+use tokio::io::AsyncReadExt;
 
 /// The parts of a sandbox the manager reads.
 #[derive(Debug, Clone, PartialEq)]
@@ -39,6 +40,10 @@ pub struct BotCheckpoint {
     /// True once the checkpoint outlives its source sandbox and can be
     /// restored; a pending or failed one cannot.
     pub durable: bool,
+    /// True when the checkpoint holds the sandbox's memory (a pause froze
+    /// it): it restores only with `restore_memory`, never as a cold disk
+    /// boot.
+    pub has_memory: bool,
     /// RFC 3339; newest wins among the durable ones.
     pub created_at: String,
 }
@@ -52,8 +57,16 @@ pub struct BotCreate {
     pub idempotency_key: String,
     /// Restore the disk from this checkpoint instead of booting the image.
     pub checkpoint_id: Option<String>,
+    /// Restore the checkpoint's memory too (it holds memory: a pause
+    /// froze it), continuing from the paused state instead of cold-booting
+    /// its disk, which the platform refuses for such a checkpoint.
+    pub restore_memory: Option<bool>,
     /// Header rules that put the provider keys on the guest's API requests.
     pub network_rules: BTreeMap<String, HeaderRule>,
+    /// The sandbox's vCPU count; `None` keeps the small default.
+    pub cpu: Option<u32>,
+    /// The sandbox's memory in GB; `None` keeps the small default.
+    pub memory_gb: Option<u32>,
 }
 
 /// What a guest needs to call its model provider without holding a key.
@@ -122,11 +135,12 @@ pub trait BotPlatform: Send + Sync {
     fn checkpoint<'a>(&'a self, sandbox_id: &'a str) -> BoxFuture<'a, PlatformResult<String>>;
     /// Wait until the checkpoint is durable.
     fn wait_checkpoint<'a>(&'a self, checkpoint_id: &'a str) -> BoxFuture<'a, PlatformResult<()>>;
-    /// True when the checkpoint exists and is durable.
-    fn checkpoint_durable<'a>(
+    /// The durable checkpoint's metadata; `None` when it is missing or not
+    /// durable yet.
+    fn durable_checkpoint<'a>(
         &'a self,
         checkpoint_id: &'a str,
-    ) -> BoxFuture<'a, PlatformResult<bool>>;
+    ) -> BoxFuture<'a, PlatformResult<Option<BotCheckpoint>>>;
     /// A missing checkpoint is success.
     fn delete_checkpoint<'a>(&'a self, checkpoint_id: &'a str)
         -> BoxFuture<'a, PlatformResult<()>>;
@@ -147,6 +161,13 @@ pub trait BotPlatform: Send + Sync {
         path: &'a str,
         bytes: &'a [u8],
     ) -> BoxFuture<'a, PlatformResult<()>>;
+    /// Read `path` in the guest and return its bytes, at most
+    /// [`MAX_DOWNLOAD_BYTES`]. A missing file is [`PlatformError::NotFound`].
+    fn download<'a>(
+        &'a self,
+        sandbox_id: &'a str,
+        path: &'a str,
+    ) -> BoxFuture<'a, PlatformResult<Vec<u8>>>;
     /// Start `command` in the guest with its stdio as a byte stream; dropping
     /// the write half ends the process.
     fn open_stream<'a>(
@@ -173,8 +194,12 @@ pub trait BotPlatform: Send + Sync {
         value: &'a str,
         description: &'a str,
     ) -> BoxFuture<'a, PlatformResult<()>>;
-    /// Delete the platform secret `name`; a missing one is success.
+    /// Delete the platform secret `name`; a missing secret is success.
     fn delete_secret<'a>(&'a self, name: &'a str) -> BoxFuture<'a, PlatformResult<()>>;
+    /// Whether the platform holds the secret `name`: `Some` from a
+    /// successful listing, `None` when the listing itself failed (the
+    /// secret's presence stays unknown).
+    fn secret_present<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<bool>>;
     /// Replace a running or paused sandbox's header rules (a paused one
     /// gets them on resume).
     fn set_network_rules<'a>(
@@ -204,10 +229,31 @@ const BOT_DISK_GB: f64 = 20.0;
 const USD_PER_CPU_HOUR: f64 = 0.02;
 const USD_PER_MEMORY_GIB_HOUR: f64 = 0.0125;
 const USD_PER_DISK_GIB_HOUR: f64 = 0.0002;
-/// The estimated price of one running bot sandbox, in USD per hour.
+/// The estimated price of one running bot sandbox of the default size,
+/// in USD per hour.
 pub const BOT_HOURLY_USD_ESTIMATE: f64 = BOT_CPU_CORES * USD_PER_CPU_HOUR
     + BOT_MEMORY_GB * USD_PER_MEMORY_GIB_HOUR
     + BOT_DISK_GB * USD_PER_DISK_GIB_HOUR;
+/// The estimated price of one running bot sandbox of the requested size
+/// (`cpu` vCPU, `memory_gb` GB), in USD per hour. `None` sizes read as
+/// the defaults.
+#[must_use]
+pub fn bot_hourly_usd_estimate(cpu: Option<u32>, memory_gb: Option<u32>) -> f64 {
+    cpu.map_or(BOT_CPU_CORES, f64::from) * USD_PER_CPU_HOUR
+        + memory_gb.map_or(BOT_MEMORY_GB, f64::from) * USD_PER_MEMORY_GIB_HOUR
+        + BOT_DISK_GB * USD_PER_DISK_GIB_HOUR
+}
+/// The vCPU count a spawn without `cpu` gets: the size the caps compare
+/// an omitted request against.
+#[must_use]
+pub(crate) fn default_cpu_cores() -> u32 {
+    BOT_CPU_CORES as u32
+}
+/// The memory in GB a spawn without `memory_gb` gets.
+#[must_use]
+pub(crate) fn default_memory_gb() -> u32 {
+    BOT_MEMORY_GB as u32
+}
 const CHECKPOINT_WAIT: Duration = Duration::from_mins(10);
 const CHECKPOINT_POLL: Duration = Duration::from_secs(2);
 /// How long a streamed guest process may take to start.
@@ -224,6 +270,8 @@ const EXEC_WAIT: Duration = Duration::from_millis(EXEC_DEADLINE_MS + 60_000);
 const UPLOAD_TIMEOUT: Duration = Duration::from_mins(10);
 /// The daemon keeps this much of each guest output channel; the rest is dropped.
 const MAX_EXEC_OUTPUT_BYTES: usize = 1024 * 1024;
+/// The largest guest file one `download` returns.
+pub const MAX_DOWNLOAD_BYTES: usize = 32 * 1024 * 1024;
 
 /// [`BotPlatform`] over the Prime Sandboxes REST client and the VM command session.
 pub struct PrimePlatform {
@@ -414,8 +462,8 @@ impl BotPlatform for PrimePlatform {
                 } else {
                     request.image.clone()
                 },
-                cpu_cores: BOT_CPU_CORES,
-                memory_gb: BOT_MEMORY_GB,
+                cpu_cores: request.cpu.map_or(BOT_CPU_CORES, f64::from),
+                memory_gb: request.memory_gb.map_or(BOT_MEMORY_GB, f64::from),
                 disk_size_gb: if restoring { 0.0 } else { BOT_DISK_GB },
                 gpu_count: 0,
                 gpu_type: None,
@@ -432,6 +480,7 @@ impl BotPlatform for PrimePlatform {
                 labels: request.labels.clone(),
                 idempotency_key: Some(request.idempotency_key.clone()),
                 checkpoint_id: request.checkpoint_id.clone(),
+                restore_memory: request.restore_memory,
             };
             self.client
                 .create_vm_sandbox(&create)
@@ -518,6 +567,7 @@ impl BotPlatform for PrimePlatform {
                             BotCheckpoint {
                                 id: checkpoint.id,
                                 durable,
+                                has_memory: checkpoint.has_memory,
                                 created_at: checkpoint.created_at,
                             }
                         })
@@ -550,18 +600,27 @@ impl BotPlatform for PrimePlatform {
         .boxed()
     }
 
-    fn checkpoint_durable<'a>(
+    fn durable_checkpoint<'a>(
         &'a self,
         checkpoint_id: &'a str,
-    ) -> BoxFuture<'a, PlatformResult<bool>> {
+    ) -> BoxFuture<'a, PlatformResult<Option<BotCheckpoint>>> {
         async move {
-            match self.client.get_checkpoint(checkpoint_id).await {
-                Ok(checkpoint) => Ok(checkpoint.is_durable()),
+            let checkpoint = match self.client.get_checkpoint(checkpoint_id).await {
+                Ok(checkpoint) => checkpoint,
                 Err(error) => match map_error(&error) {
-                    PlatformError::NotFound(_) => Ok(false),
-                    other => Err(other),
+                    PlatformError::NotFound(_) => return Ok(None),
+                    other => return Err(other),
                 },
+            };
+            if !checkpoint.is_durable() {
+                return Ok(None);
             }
+            Ok(Some(BotCheckpoint {
+                id: checkpoint.id,
+                durable: true,
+                has_memory: checkpoint.has_memory,
+                created_at: checkpoint.created_at,
+            }))
         }
         .boxed()
     }
@@ -613,7 +672,7 @@ impl BotPlatform for PrimePlatform {
             let request = UploadRequest {
                 path: path.to_string(),
                 filename: "bot-tarball.tar.gz".to_string(),
-                content: bytes.to_vec(),
+                content: bytes,
             };
             self.client
                 .upload_file(
@@ -624,8 +683,55 @@ impl BotPlatform for PrimePlatform {
                     },
                 )
                 .await
-                .map(|_upload| ())
                 .map_err(|error| map_error(&error))
+        }
+        .boxed()
+    }
+
+    fn download<'a>(
+        &'a self,
+        sandbox_id: &'a str,
+        path: &'a str,
+    ) -> BoxFuture<'a, PlatformResult<Vec<u8>>> {
+        async move {
+            // `cat` over the exec stream: the buffered exec path caps its
+            // output at one mebibyte, too small for a harness state.
+            let command = CommandSpec {
+                cmd: "cat".into(),
+                args: vec!["--".into(), path.to_string()],
+                envs: BTreeMap::new(),
+                cwd: None,
+            };
+            let mut halves = self.open_stream(sandbox_id, &command).await?;
+            let mut bytes = Vec::new();
+            let mut buffer = vec![0u8; 64 * 1024];
+            loop {
+                let read = halves
+                    .read
+                    .read(&mut buffer)
+                    .await
+                    .map_err(|error| PlatformError::Other(error.to_string()))?;
+                if read == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&buffer[..read]);
+                if bytes.len() > MAX_DOWNLOAD_BYTES {
+                    return Err(PlatformError::Other(format!(
+                        "the guest file {path} is larger than the download limit"
+                    )));
+                }
+            }
+            let end = halves.ended.await.unwrap_or_default();
+            if end.is_success() {
+                return Ok(bytes);
+            }
+            if end.stderr_tail.contains("No such file") {
+                return Err(PlatformError::NotFound(format!("no {path} in the bot")));
+            }
+            Err(PlatformError::Other(format!(
+                "cat {path} in the bot failed: {}",
+                end.explanation()
+            )))
         }
         .boxed()
     }
@@ -740,20 +846,37 @@ impl BotPlatform for PrimePlatform {
         .boxed()
     }
 
+    fn secret_present<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<bool>> {
+        async move {
+            self.client
+                .list_secrets()
+                .await
+                .ok()
+                .map(|secrets| secrets.iter().any(|secret| secret.name == name))
+        }
+        .boxed()
+    }
+
     fn delete_secret<'a>(&'a self, name: &'a str) -> BoxFuture<'a, PlatformResult<()>> {
         async move {
-            let secrets = self
+            // List by name, delete by id (the API deletes by id only): a
+            // name the platform no longer holds is already gone.
+            let id = self
                 .client
                 .list_secrets()
                 .await
-                .map_err(|error| map_error(&error))?;
-            for secret in secrets.iter().filter(|secret| secret.name == name) {
-                self.client
-                    .delete_secret(&secret.id)
+                .map_err(|error| map_error(&error))?
+                .into_iter()
+                .find(|secret| secret.name == name)
+                .map(|secret| secret.id);
+            match id {
+                Some(id) => self
+                    .client
+                    .delete_secret(&id)
                     .await
-                    .map_err(|error| map_error(&error))?;
+                    .map_err(|error| map_error(&error)),
+                None => Ok(()),
             }
-            Ok(())
         }
         .boxed()
     }

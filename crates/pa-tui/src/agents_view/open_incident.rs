@@ -27,7 +27,13 @@ impl AgentsViewMode {
                 self.open_activity_line(&row, SessionPanel::Shells { shell_id: None });
             }
             RowKind::FactoryRuns => {
-                self.open_activity_line(&row, SessionPanel::FactoryRuns { row: None });
+                self.open_activity_line(
+                    &row,
+                    SessionPanel::FactoryRuns {
+                        row: None,
+                        node: None,
+                    },
+                );
             }
         }
     }
@@ -132,6 +138,40 @@ impl AgentsViewMode {
         self.open_row(row, ancestors);
         if let Some(opened) = self.opened.as_mut() {
             opened.panel = Some(panel);
+        }
+    }
+
+    /// `app.agents.factory`: open the machines page through the selected
+    /// row's top-level session (a nested row's root agent); the page closes
+    /// back to the agents view like an activity line's panel.
+    pub(super) fn open_factory_for_selected(&mut self) {
+        if !self.factory_supported {
+            self.set_status("The machines page needs the factory lane: run /factory on in a session, then restart");
+            return;
+        }
+        let Some(row) = self.rows.get(self.selected).cloned() else {
+            return;
+        };
+        let agent = match row.kind {
+            RowKind::Agent => Some(row),
+            RowKind::SubagentSummary
+            | RowKind::Subagent
+            | RowKind::Shells
+            | RowKind::FactoryRuns => self.find_subagent_root_row(&row).cloned(),
+            // A bot row is not a Mac session: the machines page never
+            // opens through it (Enter on a bot row attaches the bot).
+            RowKind::Code | RowKind::PersistentShell | RowKind::Bot => None,
+        };
+        let Some(agent) = agent else {
+            self.set_status("Select a session to open the machines page through");
+            return;
+        };
+        self.open_row(&agent, Vec::new());
+        if let Some(opened) = self.opened.as_mut() {
+            opened.panel = Some(SessionPanel::FactoryRuns {
+                row: None,
+                node: None,
+            });
         }
     }
 

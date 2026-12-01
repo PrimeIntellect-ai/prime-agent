@@ -43,6 +43,19 @@ pub(crate) struct FakeState {
     pub pause_checkpoints_pending: bool,
     /// Checkpoints that exist but are not durable yet.
     pub pending_checkpoints: std::collections::HashSet<String>,
+    /// Checkpoints a pause froze with the sandbox's memory: like the
+    /// platform, only a `restore_memory` create restores them.
+    pub memory_checkpoints: std::collections::HashSet<String>,
+    /// The checkpoint metadata reports no memory while creates still
+    /// refuse disk-only restores of pause checkpoints: simulates stale
+    /// platform metadata, exercising the create's 409 fallback.
+    pub misreport_memory: bool,
+    /// Creates the platform refused (a disk-only restore of a checkpoint
+    /// that holds memory), in order.
+    pub refused_creates: Vec<BotCreate>,
+    /// The next create answers a transport error before the platform
+    /// processes it (no commit, no idempotency replay).
+    pub transient_next_create: bool,
     /// Each checkpoint's sandbox and creation stamp, as the platform's
     /// checkpoint list reports them.
     pub checkpoint_origins: HashMap<String, (String, String)>,
@@ -55,8 +68,12 @@ pub(crate) struct FakeState {
     /// The guest lacks the installer's tools (node, gh): the version probe
     /// reports nothing until an install succeeds.
     pub guest_tools_missing: bool,
-    /// A relay that ends with this before its hello (exit code and stderr).
-    pub relay_end: Option<String>,
+    /// A relay that ends with this before its hello.
+    pub relay_end: Option<super::exec_stream::ExecEnd>,
+    /// The bytes the next `tar` stream serves (a gzip archive).
+    pub tar_bytes: Vec<u8>,
+    /// How the next `tar` stream ends; a clean exit when `None`.
+    pub tar_end: Option<super::exec_stream::ExecEnd>,
     /// The version a linked guest says hello with; `None` = this build's.
     pub guest_app_version: Option<String>,
     /// The guest ends of open links: (its stdout, its stdin).
@@ -67,13 +84,34 @@ pub(crate) struct FakeState {
     pub uploads: Vec<(String, String, usize)>,
     /// The transfer endpoint fails (the install falls back to the exec stream).
     pub upload_fails: bool,
+    /// The guest's tarball copy is gone: the check script fails.
+    pub tarball_missing: bool,
+    /// The guest daemon's session state, as the busy probe reads it;
+    /// `None` = the guest daemon does not answer.
+    pub guest_states: HashMap<String, serde_json::Value>,
     /// API-key rule hosts each credentials request returns.
     pub key_hosts: usize,
     /// Platform secrets by name, and how many puts ran.
     pub secrets: BTreeMap<String, String>,
     pub secret_puts: usize,
+    /// The names every secret delete was asked for, in order.
+    pub secret_deletes: Vec<String>,
+    /// The next `put_secret` answers a transport error, then succeeds.
+    pub fail_next_secret_put: bool,
     /// Each network rules update: the sandbox and its rule hosts.
     pub rule_updates: Vec<(String, Vec<String>)>,
+    /// Every label the platform listing was asked for, in order.
+    pub label_lists: Vec<String>,
+    /// The guest files uploads and syncs wrote, by sandbox and path.
+    pub harness_files: HashMap<String, BTreeMap<String, Vec<u8>>>,
+    /// How many guest file downloads ran.
+    pub harness_downloads: usize,
+    /// The next download answers, then rewrites the stored file: a guest
+    /// harness save that lands mid-sync.
+    pub harness_write_after_download: bool,
+    /// The next probe answers, then rewrites the stored file: a guest
+    /// harness save between the probe and the download.
+    pub harness_write_after_probe: bool,
     /// The platform secrets at each resume.
     pub secrets_at_resume: Vec<BTreeMap<String, String>>,
 }
@@ -129,6 +167,8 @@ impl FakePlatform {
         state.checkpoints.insert(id.clone(), version);
         let origin = (sandbox_id.to_string(), state.stamp());
         state.checkpoint_origins.insert(id.clone(), origin);
+        // The relay's self-pause pauses the sandbox, freezing memory too.
+        state.memory_checkpoints.insert(id.clone());
         if !durable {
             state.pending_checkpoints.insert(id.clone());
         }
@@ -152,6 +192,7 @@ impl FakePlatform {
         state.checkpoints.insert(id.clone(), version);
         let origin = (sandbox_id.to_string(), created_at.to_string());
         state.checkpoint_origins.insert(id.clone(), origin);
+        state.memory_checkpoints.insert(id.clone());
         if !durable {
             state.pending_checkpoints.insert(id.clone());
         }
@@ -181,9 +222,28 @@ impl FakeState {
 impl BotPlatform for FakePlatform {
     fn create<'a>(&'a self, request: &'a BotCreate) -> BoxFuture<'a, PlatformResult<BotSandbox>> {
         async move {
+            if std::mem::take(&mut self.state().transient_next_create) {
+                return Err(PlatformError::Transient("connection reset".into()));
+            }
             let existing = self.state().keys.get(&request.idempotency_key).cloned();
             if let Some(id) = existing {
                 return Ok(self.state().sandboxes[&id].clone());
+            }
+            // Like the platform, a checkpoint a pause froze (it holds
+            // memory) refuses a disk-only restore: the conflict's detail
+            // names restore_memory.
+            if let (Some(checkpoint), None | Some(false)) =
+                (&request.checkpoint_id, request.restore_memory)
+            {
+                if self.state().memory_checkpoints.contains(checkpoint) {
+                    self.state().refused_creates.push(request.clone());
+                    return Err(PlatformError::Conflict(
+                        "Sandbox create returned a conflict (HTTP 409); this is typically \
+                         transient: A pause checkpoint restores only with its memory: set \
+                         restore_memory (CLI: --memory), or restore a regular checkpoint"
+                            .into(),
+                    ));
+                }
             }
             if let Some(checkpoint) = &self.state().fail_create_from {
                 if request.checkpoint_id.as_deref() == Some(checkpoint.as_str()) {
@@ -214,8 +274,9 @@ impl BotPlatform for FakePlatform {
 
     fn list<'a>(&'a self, label: &'a str) -> BoxFuture<'a, PlatformResult<Vec<BotSandbox>>> {
         async move {
-            Ok(self
-                .state()
+            let mut state = self.state();
+            state.label_lists.push(label.to_string());
+            Ok(state
                 .sandboxes
                 .values()
                 .filter(|sandbox| sandbox.labels.iter().any(|have| have == label))
@@ -255,6 +316,8 @@ impl BotPlatform for FakePlatform {
             state.checkpoints.insert(checkpoint.clone(), version);
             let origin = (sandbox_id.to_string(), state.stamp());
             state.checkpoint_origins.insert(checkpoint.clone(), origin);
+            // A pause freezes memory with the disk.
+            state.memory_checkpoints.insert(checkpoint.clone());
             if state.pause_checkpoints_pending {
                 state.pending_checkpoints.insert(checkpoint.clone());
             }
@@ -297,6 +360,7 @@ impl BotPlatform for FakePlatform {
                 .map(|(id, (_, created_at))| BotCheckpoint {
                     id: id.clone(),
                     durable: !state.pending_checkpoints.contains(id),
+                    has_memory: !state.misreport_memory && state.memory_checkpoints.contains(id),
                     created_at: created_at.clone(),
                 })
                 .collect();
@@ -332,14 +396,28 @@ impl BotPlatform for FakePlatform {
         .boxed()
     }
 
-    fn checkpoint_durable<'a>(
+    fn durable_checkpoint<'a>(
         &'a self,
         checkpoint_id: &'a str,
-    ) -> BoxFuture<'a, PlatformResult<bool>> {
+    ) -> BoxFuture<'a, PlatformResult<Option<BotCheckpoint>>> {
         async move {
             let state = self.state();
-            Ok(state.checkpoints.contains_key(checkpoint_id)
-                && !state.pending_checkpoints.contains(checkpoint_id))
+            let durable = state.checkpoints.contains_key(checkpoint_id)
+                && !state.pending_checkpoints.contains(checkpoint_id);
+            if !durable {
+                return Ok(None);
+            }
+            Ok(Some(BotCheckpoint {
+                id: checkpoint_id.to_string(),
+                durable: true,
+                has_memory: !state.misreport_memory
+                    && state.memory_checkpoints.contains(checkpoint_id),
+                created_at: state
+                    .checkpoint_origins
+                    .get(checkpoint_id)
+                    .map(|(_, created_at)| created_at.clone())
+                    .unwrap_or_default(),
+            }))
         }
         .boxed()
     }
@@ -394,9 +472,81 @@ impl BotPlatform for FakePlatform {
             } else if script == ALLOW_SPAWNS_SCRIPT {
                 // The nested-spawn settings write: it succeeds.
             } else if script == version::TARBALL_CHECK_SCRIPT {
-                // The guest's tarball copy is present.
+                // The guest's tarball copy, digested like the real check:
+                // present with the right bytes unless the test removed or
+                // truncated it.
+                let copy = state
+                    .harness_files
+                    .get(sandbox_id)
+                    .and_then(|files| files.get(&env["PA_GUEST_TARBALL"]));
+                output.exit_code = match copy {
+                    Some(bytes)
+                        if state.tarball_missing
+                            || super::sha256_hex(bytes) != env["PA_TARBALL_SHA256"] =>
+                    {
+                        1
+                    }
+                    Some(_) => 0,
+                    None => 1,
+                };
+            } else if script == version::TARBALL_DIR_SCRIPT {
+                // The durable tarball directory is made.
             } else if script == version::TARBALL_RESTORE_SCRIPT {
-                state.installs += 1;
+                // The copy-only restore: honors the simulated failure.
+                output.exit_code = state.install_exit_code;
+            } else if script == version::GUEST_STATE_SCRIPT {
+                // The guest daemon's session state, when it answers.
+                match state.guest_states.get(sandbox_id) {
+                    Some(state) => output.stdout = state.to_string(),
+                    None => output.exit_code = 1,
+                }
+            } else if script == super::harness_sync::HARNESS_PROBE_SCRIPT {
+                // The sha256 probe of the bot's global harness state.
+                let path = env["PA_HARNESS_STATE"].clone();
+                output.stdout = match state
+                    .harness_files
+                    .get(sandbox_id)
+                    .and_then(|files| files.get(&path))
+                {
+                    Some(bytes) => super::sha256_hex(bytes),
+                    None => super::harness_sync::NO_STATE_MARKER.to_string(),
+                };
+                if std::mem::take(&mut state.harness_write_after_probe) {
+                    // A guest harness save lands right after the probe.
+                    state
+                        .harness_files
+                        .get_mut(sandbox_id)
+                        .and_then(|files| files.get_mut(&path))
+                        .expect("the probed guest state")
+                        .extend_from_slice(b" ");
+                }
+            } else if script == super::harness_sync::HARNESS_MOVE_SCRIPT {
+                // The real script only replaces an unchanged state file.
+                let files = state
+                    .harness_files
+                    .entry(sandbox_id.to_string())
+                    .or_default();
+                let current = files.get(&env["PA_HARNESS_STATE"]).cloned();
+                // The real script's `[ -n ]` reads an empty value as no
+                // expectation at all.
+                let expected = env
+                    .get("PA_EXPECTED_SHA")
+                    .filter(|sha| !sha.is_empty())
+                    .cloned();
+                let unchanged = match (&expected, &current) {
+                    (Some(expected), Some(bytes)) => super::sha256_hex(bytes) == *expected,
+                    (Some(_), None) | (None, Some(_)) => false,
+                    (None, None) => true,
+                };
+                if unchanged {
+                    let bytes = files
+                        .remove(&env["PA_HARNESS_TMP"])
+                        .expect("the uploaded temp harness state");
+                    files.insert(env["PA_HARNESS_STATE"].clone(), bytes);
+                } else {
+                    output.exit_code = 3;
+                    output.stderr = "the bot's harness changed during the sync".to_string();
+                }
             } else {
                 assert!(env.contains_key("BOT_CLIENT"), "unexpected guest script");
                 let file = env
@@ -428,7 +578,44 @@ impl BotPlatform for FakePlatform {
             if state.upload_fails {
                 return Err(PlatformError::Transient("upload refused".into()));
             }
+            state
+                .harness_files
+                .entry(sandbox_id.to_string())
+                .or_default()
+                .insert(path.to_string(), bytes.to_vec());
             Ok(())
+        }
+        .boxed()
+    }
+
+    fn download<'a>(
+        &'a self,
+        sandbox_id: &'a str,
+        path: &'a str,
+    ) -> BoxFuture<'a, PlatformResult<Vec<u8>>> {
+        async move {
+            let mut state = self.state();
+            if state.sandbox(sandbox_id)?.status != BotStatus::Running {
+                return Err(PlatformError::Transient("gateway not ready".into()));
+            }
+            state.harness_downloads += 1;
+            let bytes = state
+                .harness_files
+                .get(sandbox_id)
+                .and_then(|files| files.get(path))
+                .cloned()
+                .ok_or_else(|| PlatformError::NotFound(format!("no {path} in the bot")))?;
+            if std::mem::take(&mut state.harness_write_after_download) {
+                // A guest harness save lands between the download and the
+                // push: the stored file moves past the downloaded bytes.
+                state
+                    .harness_files
+                    .get_mut(sandbox_id)
+                    .and_then(|files| files.get_mut(path))
+                    .expect("the downloaded guest state")
+                    .extend_from_slice(b" ");
+            }
+            Ok(bytes)
         }
         .boxed()
     }
@@ -439,6 +626,39 @@ impl BotPlatform for FakePlatform {
         command: &'a CommandSpec,
     ) -> BoxFuture<'a, PlatformResult<ExecStreamHalves>> {
         async move {
+            if command.cmd == "tar" {
+                // A file pull: the guest streams one gzip archive, then
+                // its tar ends however the test scripted it.
+                let (bytes, end) = {
+                    let mut state = self.state();
+                    if state.sandbox(sandbox_id)?.status != BotStatus::Running {
+                        return Err(PlatformError::Transient("gateway not ready".into()));
+                    }
+                    (
+                        state.tar_bytes.clone(),
+                        state
+                            .tar_end
+                            .clone()
+                            .unwrap_or_else(|| super::exec_stream::ExecEnd {
+                                exit_code: Some(0),
+                                ..super::exec_stream::ExecEnd::default()
+                            }),
+                    )
+                };
+                let (read, mut guest_stdout) = tokio::io::duplex(64 * 1024);
+                let (guest_stdin, write) = tokio::io::duplex(64 * 1024);
+                let (ended_send, ended) = tokio::sync::oneshot::channel();
+                // The write runs in its own task: a stream larger than
+                // the duplex buffer would otherwise fill it before any
+                // consumer drains it and this call could never return.
+                tokio::spawn(async move {
+                    let _ = guest_stdout.write_all(&bytes).await;
+                    drop(guest_stdout);
+                    let _ = ended_send.send(end);
+                });
+                drop(guest_stdin);
+                return Ok(ExecStreamHalves { read, write, ended });
+            }
             assert_eq!(command.args[1], super::link::RELAY_SCRIPT);
             let version = {
                 let mut state = self.state();
@@ -457,7 +677,14 @@ impl BotPlatform for FakePlatform {
                 let _ = ended_send.send(end);
                 return Ok(ExecStreamHalves { read, write, ended });
             }
-            let hello = serde_json::json!({ "type": "daemon_hello", "appVersion": version });
+            let hello = serde_json::json!({
+                "type": "daemon_hello",
+                "appVersion": version,
+                "protocol": {
+                    "name": pa_types::daemon::DAEMON_PROTOCOL_NAME,
+                    "version": pa_types::daemon::DAEMON_PROTOCOL_VERSION,
+                },
+            });
             guest_stdout
                 .write_all(format!("{hello}\n").as_bytes())
                 .await
@@ -522,6 +749,9 @@ impl BotPlatform for FakePlatform {
         async move {
             let mut state = self.state();
             state.secret_puts += 1;
+            if std::mem::take(&mut state.fail_next_secret_put) {
+                return Err(PlatformError::Transient("secret put refused".into()));
+            }
             state.secrets.insert(name.to_string(), value.to_string());
             Ok(())
         }
@@ -530,10 +760,16 @@ impl BotPlatform for FakePlatform {
 
     fn delete_secret<'a>(&'a self, name: &'a str) -> BoxFuture<'a, PlatformResult<()>> {
         async move {
-            self.state().secrets.remove(name);
+            let mut state = self.state();
+            state.secret_deletes.push(name.to_string());
+            state.secrets.remove(name);
             Ok(())
         }
         .boxed()
+    }
+
+    fn secret_present<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<bool>> {
+        async move { Some(self.state().secrets.contains_key(name)) }.boxed()
     }
 
     fn set_network_rules<'a>(
@@ -557,6 +793,19 @@ pub(crate) fn setup() -> (tempfile::TempDir, Arc<FakePlatform>, BotManager) {
     let manager =
         BotManager::new(dir.path(), Arc::clone(&platform) as Arc<dyn BotPlatform>).unwrap();
     (dir, platform, manager)
+}
+
+/// New bots boot the public Python base, so any Prime account can spawn
+/// one; `PRIME_AGENT_BOT_IMAGE` opts a machine into the prebuilt image.
+#[test]
+fn the_default_bot_image_is_public() {
+    assert_eq!(super::DEFAULT_BOT_IMAGE, "python:3.12-bookworm");
+    assert_eq!(super::resolve_bot_image(None), "python:3.12-bookworm");
+    assert_eq!(super::resolve_bot_image(Some("")), "python:3.12-bookworm");
+    assert_eq!(
+        super::resolve_bot_image(Some("prime/primeintellect/prime-agent-bot:latest")),
+        "prime/primeintellect/prime-agent-bot:latest"
+    );
 }
 
 /// Write one saved session file under the agent dir's sessions root and
@@ -588,6 +837,8 @@ pub(crate) fn spec(bot_id: &str) -> BotSpec {
         github: false,
         git_identity: None,
         bots: false,
+        cpu: None,
+        memory_gb: None,
     }
 }
 
@@ -891,7 +1142,7 @@ async fn a_relay_host_already_in_use_fails_the_spawn() {
         dir.path().join("settings.json"),
         serde_json::json!({
             "bots": {
-                "relay": { "url": "http://key0.example.com", "token": "t" },
+                "relay": { "url": "https://key0.example.com", "token": "t" },
                 "selfPauseMinutes": 3,
             }
         })
@@ -956,6 +1207,123 @@ async fn a_relay_added_after_the_spawn_reaches_the_existing_sandbox() {
     assert_eq!(platform.state().rule_updates.len(), 1, "no second push");
 }
 
+/// Deleting a bot removes its relay pause-token platform secret: the token
+/// is per bot, so without this every deleted bot leaves a bearer-token
+/// secret on the owner's account for good. The delete is driven by the
+/// record's token, so it happens even after the relay setting went away.
+#[tokio::test(start_paused = true)]
+async fn deleting_a_bot_removes_its_pause_secret() {
+    let (dir, platform, manager) = setup();
+    std::fs::write(
+        dir.path().join("settings.json"),
+        serde_json::json!({
+            "bots": { "relay": { "url": "https://relay.example" }, "selfPauseMinutes": 3 }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // A runtime id, never a literal: the secret name derives from it
+    // through an HMAC, and a literal would read as a hard-coded key to
+    // the scanner.
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    let spawned = manager.spawn(&spec(&bot_id)).await.unwrap();
+    assert!(spawned.pause_token.is_some(), "the relay minted a token");
+    let name = format!(
+        "PRIME_AGENT_BOT_PAUSE_{}",
+        super::credentials::key_fingerprint(&bot_id)
+    );
+    assert!(platform.state().secrets.contains_key(&name));
+
+    std::fs::remove_file(dir.path().join("settings.json")).unwrap();
+    manager.delete(&bot_id).await.unwrap();
+
+    assert!(
+        !platform.state().secrets.contains_key(&name),
+        "the pause secret went with the bot"
+    );
+    assert_eq!(platform.state().secret_deletes, [name]);
+}
+
+/// A record from before the mint-and-write (the spawn minted a token for
+/// every bot, secret or not) gets its secret on the first wake with a
+/// relay configured: the pause rule must never name a secret the
+/// platform does not hold. The value stays the record's own token, so a
+/// rule or registration that already carries it keeps working.
+#[tokio::test(start_paused = true)]
+async fn a_legacy_token_gets_its_pause_secret_on_the_first_relay_wake() {
+    let (dir, platform, manager) = setup();
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    let spawned = manager.spawn(&spec(&bot_id)).await.unwrap();
+    assert!(spawned.pause_token.is_none(), "no relay, no token");
+    // The legacy shape: a token in the record, no secret on the platform.
+    let path = super::registry::BotRegistry::path_in(dir.path());
+    let mut file: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    file["bots"][&bot_id]["pauseToken"] = serde_json::json!("legacy-token");
+    std::fs::write(&path, serde_json::to_string(&file).unwrap()).unwrap();
+    drop(manager);
+    let manager = BotManager::new(
+        dir.path(),
+        std::sync::Arc::clone(&platform) as std::sync::Arc<dyn BotPlatform>,
+    )
+    .unwrap();
+
+    std::fs::write(
+        dir.path().join("settings.json"),
+        serde_json::json!({
+            "bots": { "relay": { "url": "https://relay.example" }, "selfPauseMinutes": 3 }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let woken = manager.ensure_running(&bot_id).await.unwrap();
+    assert_eq!(woken.pause_token.as_deref(), Some("legacy-token"));
+    let name = format!(
+        "PRIME_AGENT_BOT_PAUSE_{}",
+        super::credentials::key_fingerprint(&bot_id)
+    );
+    assert_eq!(
+        platform.state().secrets.get(&name),
+        Some(&"legacy-token".to_string()),
+        "the legacy token's secret is written with its own value"
+    );
+    // The next wake re-asserts nothing: the secret is present.
+    let puts = platform.state().secret_puts;
+    manager.ensure_running(&bot_id).await.unwrap();
+    assert_eq!(platform.state().secret_puts, puts, "no second write");
+}
+
+/// A spawn that fails after the mint leaves no pause secret behind: the
+/// cleanup deletes by the bot's name, with or without a committed token.
+#[tokio::test(start_paused = true)]
+async fn a_failed_spawn_leaves_no_pause_secret_behind() {
+    let (dir, platform, manager) = setup();
+    std::fs::write(
+        dir.path().join("settings.json"),
+        serde_json::json!({
+            "bots": { "relay": { "url": "https://relay.example" }, "selfPauseMinutes": 3 }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // The install fails after the mint: the guest has no published
+    // release to install.
+    platform.state().install_exit_code = crate::bots::version::UNPUBLISHED_EXIT_CODE;
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+
+    let error = manager.spawn(&spec(&bot_id)).await.unwrap_err();
+    assert!(!error.to_string().is_empty(), "{error:#}");
+    let name = format!(
+        "PRIME_AGENT_BOT_PAUSE_{}",
+        super::credentials::key_fingerprint(&bot_id)
+    );
+    assert!(
+        !platform.state().secrets.contains_key(&name),
+        "the failed spawn's pause secret went with the bot"
+    );
+    assert!(platform.state().secret_deletes.contains(&name));
+}
+
 /// A wake whose relay rules push fails stays best effort: the bot
 /// remains usable, and the stale marker retries the push later.
 #[tokio::test(start_paused = true)]
@@ -969,7 +1337,7 @@ async fn a_failed_relay_rules_push_does_not_block_the_wake() {
         dir.path().join("settings.json"),
         serde_json::json!({
             "bots": {
-                "relay": { "url": "http://key0.example.com" },
+                "relay": { "url": "https://key0.example.com" },
                 "selfPauseMinutes": 3,
             }
         })
@@ -983,6 +1351,177 @@ async fn a_failed_relay_rules_push_does_not_block_the_wake() {
         platform.state().rule_updates.is_empty(),
         "nothing was pushed"
     );
+}
+
+/// Serves one probe connection the way the guest daemon does: a hello
+/// line, then the reply the caller chose for the request line. The
+/// listener is bound before the thread spawns (a probe that connects
+/// first would otherwise fail its connection and leave the thread
+/// blocked in accept forever), and the accept itself is bounded: a
+/// probe that never connects must not hang the suite.
+#[cfg(unix)]
+fn serve_probe(socket: &Path, reply: String) -> std::thread::JoinHandle<String> {
+    serve_probe_hello(socket, r#"{"type":"daemon_hello"}"#.to_string(), reply)
+}
+
+/// The same server with the hello line chosen: a guest waiting for an
+/// upgrade names the protocol its own supervisor accepts.
+#[cfg(unix)]
+fn serve_probe_hello(
+    socket: &Path,
+    hello: String,
+    reply: String,
+) -> std::thread::JoinHandle<String> {
+    use std::io::BufRead as _;
+    use std::io::Write as _;
+    let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+    std::thread::spawn(move || {
+        listener
+            .set_nonblocking(true)
+            .expect("the probe listener goes nonblocking");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let (stream, _) = loop {
+            match listener.accept() {
+                Ok(pair) => break pair,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the probe never connected"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(error) => panic!("the probe accept failed: {error}"),
+            }
+        };
+        stream
+            .set_nonblocking(false)
+            .expect("the probe stream goes blocking");
+        let mut writer = stream.try_clone().unwrap();
+        writeln!(writer, "{hello}").unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(stream)
+            .read_line(&mut line)
+            .unwrap();
+        writeln!(writer, "{reply}").unwrap();
+        line
+    })
+}
+
+/// The guest state probe speaks the supervisor's command envelope: a
+/// bare command line is refused, so the request must carry it, and a
+/// successful reply hands back the guest's own state.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_guest_state_probe_speaks_the_command_envelope() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("probe.sock");
+    let served = serve_probe(
+        &socket,
+        r#"{"type":"response","command":"getState","success":true,"data":{"isStreaming":true}}"#
+            .to_string(),
+    );
+    let status = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(version::GUEST_STATE_SCRIPT)
+        .env("BOT_DAEMON_SOCKET", &socket)
+        .env("BOT_SESSION", "session-1")
+        .env("BOT_PROTOCOL_NAME", pa_types::daemon::DAEMON_PROTOCOL_NAME)
+        .env(
+            "BOT_PROTOCOL_VERSION",
+            pa_types::daemon::DAEMON_PROTOCOL_VERSION.to_string(),
+        )
+        .output()
+        .expect("the probe runs");
+    let requested = served.join().unwrap();
+    // A hello without a protocol leaves the request on this build's own,
+    // which this build itself accepts.
+    let envelope =
+        crate::protocol::parse_supervisor_command_line(requested.trim()).expect("the envelope");
+    assert!(matches!(
+        envelope.command,
+        crate::protocol::DaemonCommand::GetState { .. }
+    ));
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let state: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(state["isStreaming"], true);
+}
+
+/// A guest whose hello names another protocol — an older guest waiting
+/// for the very upgrade the probe guards — is asked in ITS protocol: the
+/// request echoes the hello's, so its supervisor accepts the command.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_guest_state_probe_echoes_the_hello_protocol() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("probe.sock");
+    let served = serve_probe_hello(
+        &socket,
+        r#"{"type":"daemon_hello","protocol":{"name":"prime-agent.daemon","version":6}}"#
+            .to_string(),
+        r#"{"type":"response","command":"getState","success":true,"data":{"isStreaming":false}}"#
+            .to_string(),
+    );
+    let status = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(version::GUEST_STATE_SCRIPT)
+        .env("BOT_DAEMON_SOCKET", &socket)
+        .env("BOT_SESSION", "session-1")
+        .env("BOT_PROTOCOL_NAME", pa_types::daemon::DAEMON_PROTOCOL_NAME)
+        .env(
+            "BOT_PROTOCOL_VERSION",
+            pa_types::daemon::DAEMON_PROTOCOL_VERSION.to_string(),
+        )
+        .output()
+        .expect("the probe runs");
+    let requested = served.join().unwrap();
+    assert!(
+        requested.contains(r#""version": 6"#),
+        "the request echoes the hello's protocol: {requested}"
+    );
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let state: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(state["isStreaming"], false);
+}
+
+/// An unsuccessful response fails the probe instead of printing an empty
+/// state: a refused request must never read as an idle guest, or the
+/// install would kill a running answer.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_guest_state_probe_fails_an_unsuccessful_response() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("probe.sock");
+    let served = serve_probe(
+        &socket,
+        r#"{"type":"response","command":"getState","success":false,"error":"no session"}"#
+            .to_string(),
+    );
+    let status = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(version::GUEST_STATE_SCRIPT)
+        .env("BOT_DAEMON_SOCKET", &socket)
+        .env("BOT_SESSION", "session-1")
+        .env("BOT_PROTOCOL_NAME", pa_types::daemon::DAEMON_PROTOCOL_NAME)
+        .env(
+            "BOT_PROTOCOL_VERSION",
+            pa_types::daemon::DAEMON_PROTOCOL_VERSION.to_string(),
+        )
+        .output()
+        .expect("the probe runs");
+    served.join().unwrap();
+    assert!(
+        !status.status.success(),
+        "the refused request fails the probe"
+    );
+    assert!(status.stdout.is_empty(), "no state is printed");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1052,7 +1591,10 @@ async fn a_github_bot_gets_rules_and_a_placeholder_only() {
     let spawned = manager.spawn(&github).await.unwrap();
     assert!(spawned.github);
     manager.spawn(&spec("bot-plain")).await.unwrap();
-    // The sandbox is lost: the new one gets the same rules.
+    // The sandbox is lost with its checkpoint behind it: the restored one
+    // gets the same rules. (A loss with no checkpoint at all now refuses
+    // the wake instead of opening a blank bot.)
+    manager.pause("bot-gh").await.unwrap();
     platform
         .delete(spawned.sandbox_id.as_deref().unwrap())
         .await
@@ -1169,6 +1711,55 @@ async fn duplicates_are_deleted_and_lost_records_rebuilt() {
     assert_eq!(record.sandbox_id, None);
 }
 
+/// A registry rebuilt from labels recovers a sized spawn's size: the
+/// size labels the create wrote survive the lost registry file, so the
+/// rebuild prices the bot and recreates its sandbox at the same size.
+#[tokio::test(start_paused = true)]
+async fn a_rebuilt_record_recovers_the_size_from_labels() {
+    let (dir, platform, manager) = setup();
+    let owner = saved_session(dir.path(), "owner");
+    let mut sized = spec("bot-a");
+    sized.owner_session_id = owner;
+    sized.cpu = Some(8);
+    sized.memory_gb = Some(16);
+    manager.spawn(&sized).await.unwrap();
+
+    // The registry file is lost; the sandbox lives on.
+    std::fs::remove_file(super::registry::BotRegistry::path_in(dir.path())).unwrap();
+    let reloaded =
+        BotManager::new(dir.path(), Arc::clone(&platform) as Arc<dyn BotPlatform>).unwrap();
+    reloaded.reconcile_on_boot().await.unwrap();
+    let record = reloaded.get("bot-a").unwrap();
+    assert_eq!(record.cpu, Some(8), "the rebuild keeps the size");
+    assert_eq!(record.memory_gb, Some(16), "the rebuild keeps the size");
+}
+
+/// A registry rebuilt from labels keeps a bot's spawns flag from either
+/// source: the spawns label a create wrote, or the marker a later
+/// `allow_spawns` grant wrote.
+#[tokio::test(start_paused = true)]
+async fn a_rebuilt_record_keeps_the_spawns_flag() {
+    let (dir, platform, manager) = setup();
+    let owner = saved_session(dir.path(), "owner");
+    let labels = |bot: &str| vec![BOT_LABEL.to_string(), bot_label(bot), owner_label(&owner)];
+    let mut labeled = labels("bot-a");
+    labeled.push(super::BOTS_LABEL.to_string());
+    platform.add_sandbox("labeled", labeled);
+    platform.add_sandbox("granted", labels("bot-b"));
+    std::fs::create_dir_all(dir.path().join("bots")).unwrap();
+    std::fs::write(dir.path().join("bots/spawns.json"), r#"["bot-b"]"#).unwrap();
+
+    manager.reconcile_on_boot().await.unwrap();
+    assert!(
+        manager.get("bot-a").unwrap().bots,
+        "the label keeps the flag"
+    );
+    assert!(
+        manager.get("bot-b").unwrap().bots,
+        "the marker keeps the flag"
+    );
+}
+
 /// A labeled bot of another agent dir on the same team: its owner label
 /// names a session this agent dir never held. Boot reconcile must leave it
 /// alone: no adoption, no pause, no delete. The supervisor's post-reconcile
@@ -1222,21 +1813,41 @@ async fn boot_reconcile_skips_a_bot_without_an_owner_label() {
 }
 
 /// A lost record is still rebuilt when the owner is an RLM child of this
-/// agent dir: the spawn ledger proves the owner.
+/// agent dir: the spawn ledger proves the owner by the DURABLE session id
+/// of the edge's session file — never the rlm child id (`sub-…`), which no
+/// owner label holds (a child worker seeds its owner label from its own
+/// session file's id).
 #[tokio::test(start_paused = true)]
 async fn a_bot_of_a_spawn_ledger_child_is_adopted() {
     let (dir, platform, manager) = setup();
+    // The child's session file lives outside the sessions root, so only
+    // the ledger edge can prove its owner.
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let mut session = crate::session_store::SessionFile::create("/work", None, 0);
+    session.append_session_info("worker");
+    session.append_message(&serde_json::json!({
+        "role": "user", "content": "hi", "timestamp": 1u64
+    }));
+    let child_file = elsewhere.join(crate::session_store::session_file_name(
+        session.session_id(),
+    ));
+    session.set_path(child_file.clone());
+    session.rewrite().unwrap();
+    let child_session_id = session.session_id().to_string();
+
     let sessions = crate::paths::sessions_dir(dir.path()).unwrap();
     std::fs::create_dir_all(&sessions).unwrap();
     crate::rlm_ledger::RlmSpawnLedger::new(dir.path(), &sessions, |_| {})
         .append_spawn(&crate::rlm_ledger::RlmSpawnInput {
-            child_id: "child-1".to_string(),
+            child_id: "sub-8f2c1a".to_string(),
             parent: sessions.join("parent.jsonl").to_string_lossy().into(),
-            child: sessions.join("child-1.jsonl").to_string_lossy().into(),
+            child: child_file.to_string_lossy().into(),
             depth: 1,
             name: "worker".to_string(),
             factory: None,
             decision_child: false,
+            refine_child: false,
         })
         .unwrap();
     platform.add_sandbox(
@@ -1244,7 +1855,7 @@ async fn a_bot_of_a_spawn_ledger_child_is_adopted() {
         vec![
             BOT_LABEL.to_string(),
             bot_label("bot-child"),
-            owner_label("child-1"),
+            owner_label(&child_session_id),
         ],
     );
 
@@ -1252,7 +1863,7 @@ async fn a_bot_of_a_spawn_ledger_child_is_adopted() {
 
     assert_eq!(
         manager.get("bot-child").unwrap().owner_session_id,
-        "child-1"
+        child_session_id
     );
 }
 
@@ -1267,7 +1878,14 @@ async fn errored_sandboxes_are_deleted() {
     let first = spawned.sandbox_id.unwrap();
     set_error(&first);
 
-    manager.ensure_running("bot-a").await.unwrap();
+    // The errored sandbox is deleted, and a bot that already had a
+    // session refuses the wake: a fresh cold boot would hand the owner a
+    // blank bot with no transcript.
+    let refused = manager.ensure_running("bot-a").await.unwrap_err();
+    assert!(
+        refused.to_string().contains("lost its sandbox"),
+        "{refused}"
+    );
     assert_eq!(status(&first), BotStatus::Stopped);
 
     // An errored sandbox the record does not track goes with the bot too.
@@ -1275,6 +1893,210 @@ async fn errored_sandboxes_are_deleted() {
     set_error(&untracked);
     manager.delete("bot-a").await.unwrap();
     assert_eq!(status(&untracked), BotStatus::Stopped);
+}
+
+/// A bot that already had a session never cold-boots a fresh image when
+/// its sandbox is gone and no checkpoint restores: that boot would open a
+/// new, empty session and hand the owner a blank bot that lost its
+/// transcript and its work. The wake refuses loudly instead, and nothing
+/// is provisioned behind the refusal. RED-FIRST: origin/main booted the
+/// fresh image silently here.
+#[tokio::test(start_paused = true)]
+async fn a_lost_sandbox_with_no_restore_refuses_instead_of_blank_booting() {
+    let (_dir, platform, manager) = setup();
+    let spawned = manager.spawn(&spec("bot-a")).await.unwrap();
+    assert!(
+        spawned.guest_session_file.is_some(),
+        "the bot opened its session"
+    );
+
+    // The sandbox is gone, and the one checkpoint it left fails to
+    // restore.
+    manager.pause("bot-a").await.unwrap();
+    let checkpoint = manager.get("bot-a").unwrap().checkpoint_id;
+    platform.state().fail_create_from = checkpoint;
+    let sandbox_id = manager.get("bot-a").unwrap().sandbox_id.unwrap();
+    platform
+        .state()
+        .sandboxes
+        .get_mut(&sandbox_id)
+        .unwrap()
+        .status = BotStatus::Stopped;
+
+    let refused = manager.ensure_running("bot-a").await.unwrap_err();
+    assert!(
+        refused.to_string().contains("lost its sandbox"),
+        "{refused}"
+    );
+    assert!(
+        refused.to_string().contains("delete and respawn"),
+        "{refused}"
+    );
+    // No fresh sandbox was provisioned behind the refusal.
+    assert_eq!(
+        platform.state().creates.len(),
+        1,
+        "only the original spawn created a sandbox"
+    );
+}
+
+/// A spawn size reaches the create, an omitted size keeps the default,
+/// and a checkpoint restore recreates the sandbox at the recorded size.
+#[tokio::test(start_paused = true)]
+async fn a_spawn_size_reaches_the_create_and_survives_a_restore() {
+    let (_dir, platform, manager) = setup();
+    let mut sized = spec("bot-a");
+    sized.cpu = Some(8);
+    sized.memory_gb = Some(16);
+    let spawned = manager.spawn(&sized).await.unwrap();
+    assert_eq!(spawned.cpu, Some(8));
+    assert_eq!(spawned.memory_gb, Some(16));
+    let first = platform.state().creates[0].clone();
+    assert_eq!(first.cpu, Some(8));
+    assert_eq!(first.memory_gb, Some(16));
+    // The size rides the sandbox's labels, so a lost registry recovers it.
+    assert!(first.labels.contains(&super::cpu_label(8)));
+    assert!(first.labels.contains(&super::memory_label(16)));
+
+    // An omitted size stays the small default on its own create.
+    manager.spawn(&spec("bot-b")).await.unwrap();
+    let plain = platform.state().creates.last().cloned().unwrap();
+    assert_eq!(plain.cpu, None);
+    assert_eq!(plain.memory_gb, None);
+
+    // The sandbox is lost; the restore from the bot's checkpoint keeps
+    // the recorded size.
+    let durable = manager.pause("bot-a").await.unwrap().checkpoint_id.unwrap();
+    let sandbox_id = manager.get("bot-a").unwrap().sandbox_id.unwrap();
+    platform
+        .state()
+        .sandboxes
+        .get_mut(&sandbox_id)
+        .unwrap()
+        .status = BotStatus::Stopped;
+    manager.ensure_running("bot-a").await.unwrap();
+    let restore = platform.state().creates.last().cloned().unwrap();
+    assert_eq!(
+        restore.checkpoint_id.as_deref(),
+        Some(durable.as_str()),
+        "the restore used the checkpoint"
+    );
+    assert_eq!(restore.cpu, Some(8), "the restore keeps the size");
+    assert_eq!(restore.memory_gb, Some(16), "the restore keeps the size");
+}
+
+/// A spawn above the owner's size caps is refused before any create, and
+/// the caps read the `bots.maxCpu` and `bots.maxMemoryGb` settings.
+#[tokio::test(start_paused = true)]
+async fn a_spawn_above_the_size_caps_is_refused() {
+    let (dir, platform, manager) = setup();
+    // No settings file: the default caps apply.
+    let mut over = spec("bot-a");
+    over.cpu = Some(17);
+    let error = manager.spawn(&over).await.unwrap_err();
+    assert!(error.to_string().contains("bots.maxCpu 16"), "{error}");
+    let mut over = spec("bot-b");
+    over.memory_gb = Some(33);
+    let error = manager.spawn(&over).await.unwrap_err();
+    assert!(error.to_string().contains("bots.maxMemoryGb 32"), "{error}");
+    assert!(platform.state().creates.is_empty(), "nothing provisioned");
+
+    // A settings file lowers the ceiling; a size within it spawns.
+    std::fs::write(
+        dir.path().join("settings.json"),
+        serde_json::json!({ "bots": { "maxCpu": 4, "maxMemoryGb": 8 } }).to_string(),
+    )
+    .unwrap();
+    let mut over = spec("bot-c");
+    over.cpu = Some(8);
+    let error = manager.spawn(&over).await.unwrap_err();
+    assert!(error.to_string().contains("bots.maxCpu 4"), "{error}");
+    let mut within = spec("bot-d");
+    within.cpu = Some(4);
+    within.memory_gb = Some(8);
+    manager.spawn(&within).await.unwrap();
+    assert_eq!(platform.state().creates.len(), 1);
+}
+
+/// A cap below the small default refuses an omitted size too: the
+/// default is the size the sandbox would run at.
+#[tokio::test(start_paused = true)]
+async fn a_cap_below_the_default_refuses_an_omitted_size() {
+    let (dir, platform, manager) = setup();
+    std::fs::write(
+        dir.path().join("settings.json"),
+        serde_json::json!({ "bots": { "maxCpu": 1 } }).to_string(),
+    )
+    .unwrap();
+    let error = manager.spawn(&spec("bot-a")).await.unwrap_err();
+    assert!(
+        error.to_string().contains("cpu=2 exceeds bots.maxCpu 1"),
+        "{error}"
+    );
+    std::fs::write(
+        dir.path().join("settings.json"),
+        serde_json::json!({ "bots": { "maxMemoryGb": 2 } }).to_string(),
+    )
+    .unwrap();
+    let error = manager.spawn(&spec("bot-b")).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("memory_gb=4 exceeds bots.maxMemoryGb 2"),
+        "{error}"
+    );
+    assert!(platform.state().creates.is_empty(), "nothing provisioned");
+
+    // An explicit size within the caps still spawns.
+    std::fs::write(
+        dir.path().join("settings.json"),
+        serde_json::json!({ "bots": { "maxCpu": 1, "maxMemoryGb": 2 } }).to_string(),
+    )
+    .unwrap();
+    let mut within = spec("bot-c");
+    within.cpu = Some(1);
+    within.memory_gb = Some(2);
+    manager.spawn(&within).await.unwrap();
+    assert_eq!(platform.state().creates.len(), 1);
+}
+
+/// Inside a bot, the owner's caps ride the nested context: the guest's
+/// own settings never widen them.
+#[tokio::test(start_paused = true)]
+async fn a_nested_bot_enforces_the_owners_size_caps() {
+    let (dir, platform, manager) = setup();
+    // The guest's own settings would allow anything.
+    std::fs::write(
+        dir.path().join("settings.json"),
+        serde_json::json!({ "bots": { "maxCpu": 32, "maxMemoryGb": 64 } }).to_string(),
+    )
+    .unwrap();
+    nested_context(dir.path(), "bot-a", "owner-9");
+    guest_auth(dir.path());
+    // The owner's caps ride the context, tighter than the guest's settings.
+    let context_path = super::nested::NestedContext::path_in(dir.path());
+    let mut context: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&context_path).unwrap()).unwrap();
+    context["maxCpu"] = serde_json::json!(4);
+    context["maxMemoryGb"] = serde_json::json!(8);
+    std::fs::write(&context_path, context.to_string()).unwrap();
+    let mut over = spec("bot-b");
+    over.cpu = Some(8);
+    let error = manager.spawn(&over).await.unwrap_err();
+    assert!(error.to_string().contains("bots.maxCpu 4"), "{error}");
+    let mut over = spec("bot-c");
+    over.memory_gb = Some(16);
+    let error = manager.spawn(&over).await.unwrap_err();
+    assert!(error.to_string().contains("bots.maxMemoryGb 8"), "{error}");
+    assert!(platform.state().creates.is_empty(), "nothing provisioned");
+
+    // Within the owner's caps, the nested spawn goes through.
+    let mut within = spec("bot-d");
+    within.cpu = Some(4);
+    within.memory_gb = Some(8);
+    let spawned = manager.spawn(&within).await.unwrap();
+    assert_eq!(spawned.cpu, Some(4));
+    assert_eq!(spawned.memory_gb, Some(8));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1303,6 +2125,150 @@ async fn refused_pause_checkpoints_and_restores() {
     // The restored disk holds the session file; the guest reopens it, and the version matches.
     assert_eq!(restored.guest_session_file, spawned.guest_session_file);
     assert_eq!(platform.state().installs, 1);
+}
+
+/// A checkpoint a pause froze holds the sandbox's memory: the platform
+/// refuses a disk-only restore of it, so the restore create must ask for
+/// the memory too.
+#[tokio::test(start_paused = true)]
+async fn a_pause_checkpoint_restores_with_its_memory() {
+    let (_dir, platform, manager) = setup();
+    manager.spawn(&spec("bot-a")).await.unwrap();
+    let paused = manager.pause("bot-a").await.unwrap();
+    let checkpoint = paused.checkpoint_id.clone().unwrap();
+    let sandbox_id = paused.sandbox_id.unwrap();
+    // The paused sandbox is gone: only a restore can bring the bot back.
+    platform
+        .state()
+        .sandboxes
+        .get_mut(&sandbox_id)
+        .unwrap()
+        .status = BotStatus::Stopped;
+    manager.ensure_running("bot-a").await.unwrap();
+
+    let creates = platform.state().creates.clone();
+    let restore = creates.last().unwrap();
+    assert_eq!(restore.checkpoint_id.as_deref(), Some(checkpoint.as_str()));
+    assert_eq!(
+        restore.restore_memory,
+        Some(true),
+        "a pause checkpoint restores only with its memory"
+    );
+    assert_eq!(creates.len(), 2, "spawn then one restore create");
+}
+
+/// A regular disk checkpoint holds no memory: it restores without
+/// `restore_memory`, exactly as before.
+#[tokio::test(start_paused = true)]
+async fn a_disk_checkpoint_restores_without_memory() {
+    let (_dir, platform, manager) = setup();
+    let spawned = manager.spawn(&spec("bot-a")).await.unwrap();
+    let sandbox_id = spawned.sandbox_id.clone().unwrap();
+    // The manager's pause-refused fallback freezes a disk checkpoint.
+    let disk = platform.checkpoint(&sandbox_id).await.unwrap();
+    platform.wait_checkpoint(&disk).await.unwrap();
+    platform
+        .state()
+        .sandboxes
+        .get_mut(&sandbox_id)
+        .unwrap()
+        .status = BotStatus::Stopped;
+    manager
+        .update("bot-a", |record| {
+            record.checkpoint_id = Some(disk.clone());
+        })
+        .unwrap();
+    manager.ensure_running("bot-a").await.unwrap();
+
+    let restore = platform.state().creates.last().cloned().unwrap();
+    assert_eq!(restore.checkpoint_id.as_deref(), Some(disk.as_str()));
+    assert_eq!(
+        restore.restore_memory, None,
+        "a disk checkpoint cold-boots its disk"
+    );
+}
+
+/// When the checkpoint metadata says no memory but the platform still
+/// refuses the disk-only restore, the create retries with the memory
+/// under a fresh idempotency key, so the platform does not replay the
+/// refusal.
+#[tokio::test(start_paused = true)]
+async fn a_refused_disk_restore_retries_with_memory_under_a_fresh_key() {
+    let (_dir, platform, manager) = setup();
+    manager.spawn(&spec("bot-a")).await.unwrap();
+    let paused = manager.pause("bot-a").await.unwrap();
+    let checkpoint = paused.checkpoint_id.clone().unwrap();
+    let sandbox_id = paused.sandbox_id.unwrap();
+    platform
+        .state()
+        .sandboxes
+        .get_mut(&sandbox_id)
+        .unwrap()
+        .status = BotStatus::Stopped;
+    // The metadata lies: the checkpoint reads as disk-only while the
+    // create still refuses a disk-only restore of it.
+    platform.state().misreport_memory = true;
+    manager.ensure_running("bot-a").await.unwrap();
+
+    let refused = platform.state().refused_creates.clone();
+    assert_eq!(refused.len(), 1, "one disk-only create was refused");
+    assert_eq!(
+        refused[0].checkpoint_id.as_deref(),
+        Some(checkpoint.as_str())
+    );
+    assert_eq!(refused[0].restore_memory, None);
+    let creates = platform.state().creates.clone();
+    assert_eq!(creates.len(), 2, "spawn, then the memory retry");
+    let retried = &creates[1];
+    assert_eq!(retried.checkpoint_id.as_deref(), Some(checkpoint.as_str()));
+    assert_eq!(retried.restore_memory, Some(true));
+    assert_ne!(
+        retried.idempotency_key, refused[0].idempotency_key,
+        "the memory retry must not replay the refusal"
+    );
+    assert_eq!(
+        manager.get("bot-a").unwrap().status,
+        BotStatus::Running,
+        "the fallback restore brings the bot back"
+    );
+}
+
+/// A transient failure on the disk create's first attempt must not lose
+/// the memory fallback: the refusal surfaces from a later retry, and the
+/// create still restores with the memory under the fresh key.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_after_a_transient_create_still_falls_back_to_memory() {
+    let (_dir, platform, manager) = setup();
+    manager.spawn(&spec("bot-a")).await.unwrap();
+    let paused = manager.pause("bot-a").await.unwrap();
+    let checkpoint = paused.checkpoint_id.clone().unwrap();
+    let sandbox_id = paused.sandbox_id.unwrap();
+    platform
+        .state()
+        .sandboxes
+        .get_mut(&sandbox_id)
+        .unwrap()
+        .status = BotStatus::Stopped;
+    // The metadata lies (the checkpoint holds memory), and the disk
+    // create's first attempt dies on the transport.
+    platform.state().misreport_memory = true;
+    platform.state().transient_next_create = true;
+    manager.ensure_running("bot-a").await.unwrap();
+
+    let refused = platform.state().refused_creates.clone();
+    assert_eq!(refused.len(), 1, "the retried disk create was refused");
+    assert_eq!(refused[0].restore_memory, None);
+    let creates = platform.state().creates.clone();
+    assert_eq!(creates.len(), 2, "spawn, then the memory retry");
+    let retried = &creates[1];
+    assert_eq!(retried.checkpoint_id.as_deref(), Some(checkpoint.as_str()));
+    assert_eq!(retried.restore_memory, Some(true));
+    assert_ne!(retried.idempotency_key, refused[0].idempotency_key);
+    assert_eq!(
+        manager.get("bot-a").unwrap().status,
+        BotStatus::Running,
+        "the fallback still brings the bot back"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -1720,13 +2686,13 @@ async fn a_local_tarball_rides_the_upload_endpoint_or_the_exec_stream() {
 
     let sandbox_id = spawned.sandbox_id.clone().unwrap();
     assert_eq!(platform.state().installs, 1);
+    // The upload lands straight on the guest's durable tarball path, so
+    // the install script installs from it in place and a nested spawn
+    // finds the same copy.
+    let guest_path = version::guest_tarball_path(version::local_version());
     assert_eq!(
         platform.state().uploads,
-        [(
-            sandbox_id,
-            version::Install::UPLOAD_PATH.to_string(),
-            bytes.len(),
-        )]
+        [(sandbox_id, guest_path.clone(), bytes.len())]
     );
     let (_, install) = platform
         .state()
@@ -1737,7 +2703,7 @@ async fn a_local_tarball_rides_the_upload_endpoint_or_the_exec_stream() {
         .expect("an install ran");
     assert_eq!(install["PA_TARBALL_BYTES"], bytes.len().to_string());
     assert_eq!(install["PA_TARBALL_SHA256"], super::sha256_hex(&bytes));
-    assert_eq!(install["PA_TARBALL_PATH"], version::Install::UPLOAD_PATH);
+    assert_eq!(install["PA_TARBALL_PATH"], guest_path);
 
     // The guest gateway refuses the transfer endpoint: the next install
     // falls back to the exec stream.
@@ -1755,6 +2721,183 @@ async fn a_local_tarball_rides_the_upload_endpoint_or_the_exec_stream() {
         .expect("an install ran");
     assert!(!install.contains_key("PA_TARBALL_PATH"));
     assert_eq!(install["PA_TARBALL_BYTES"], bytes.len().to_string());
+}
+
+/// Only a bot that may spawn bots keeps a tarball copy in its guest: a
+/// plain local-tarball bot's restore wake runs no copy check, while a
+/// spawning bot's wake still verifies its copy.
+#[tokio::test(start_paused = true)]
+async fn only_a_spawning_bot_checks_its_guest_tarball_copy() {
+    let (dir, platform, manager) = setup();
+    // Before any spawn: the first auth read would otherwise create an
+    // empty `auth.json` and the helper would skip its write.
+    guest_auth(dir.path());
+    let bytes = b"not really a tarball".to_vec();
+    let tarball = dir.path().join("bot.tar.gz");
+    std::fs::write(&tarball, &bytes).unwrap();
+    let _env = crate::test_support::KernelEnvOverride::apply(&[(
+        version::TARBALL_OVERRIDE_ENV,
+        Some(tarball.display().to_string()),
+    )]);
+
+    // A plain bot: spawn (install), pause, lose the sandbox, restore.
+    let spawned = manager.spawn(&spec("bot-plain")).await.unwrap();
+    let sandbox_id = spawned.sandbox_id.clone().unwrap();
+    manager.pause("bot-plain").await.unwrap();
+    platform
+        .state()
+        .sandboxes
+        .get_mut(&sandbox_id)
+        .unwrap()
+        .status = BotStatus::Stopped;
+    manager.ensure_running("bot-plain").await.unwrap();
+    assert!(
+        !platform
+            .state()
+            .execs
+            .iter()
+            .any(|(script, _)| script == version::TARBALL_CHECK_SCRIPT),
+        "a plain local-tarball bot keeps no copy to check"
+    );
+
+    // A bot that spawns bots: the same wake still checks its copy.
+    let mut parent = spec("bot-spawner");
+    parent.bots = true;
+    let bot = manager.spawn(&parent).await.unwrap();
+    let sandbox_id = bot.sandbox_id.clone().unwrap();
+    manager.pause("bot-spawner").await.unwrap();
+    platform
+        .state()
+        .sandboxes
+        .get_mut(&sandbox_id)
+        .unwrap()
+        .status = BotStatus::Stopped;
+    manager.ensure_running("bot-spawner").await.unwrap();
+    assert!(
+        platform
+            .state()
+            .execs
+            .iter()
+            .any(|(script, _)| script == version::TARBALL_CHECK_SCRIPT),
+        "a spawning bot still verifies its guest copy"
+    );
+}
+
+/// `allow_spawns` on a plain local-tarball bot restores the guest copy
+/// its children install from: a checkpoint restore may have lost it,
+/// and children can spawn right after the grant.
+#[tokio::test(start_paused = true)]
+async fn allow_spawns_restores_the_guest_tarball_copy() {
+    let (dir, platform, manager) = setup();
+    guest_auth(dir.path());
+    platform.state().key_hosts = 1;
+    let bytes = b"not really a tarball".to_vec();
+    let tarball = dir.path().join("bot.tar.gz");
+    std::fs::write(&tarball, &bytes).unwrap();
+    let _env = crate::test_support::KernelEnvOverride::apply(&[(
+        version::TARBALL_OVERRIDE_ENV,
+        Some(tarball.display().to_string()),
+    )]);
+    manager.spawn(&spec("bot-a")).await.unwrap();
+    // The guest lost its tarball copy.
+    platform.state().tarball_missing = true;
+    let uploads_before = platform.state().uploads.len();
+    let installs_before = platform.state().installs;
+
+    manager.allow_spawns("bot-a").await.unwrap();
+
+    let state = platform.state();
+    let check_at = state
+        .execs
+        .iter()
+        .position(|(script, _)| script == version::TARBALL_CHECK_SCRIPT)
+        .expect("the grant checked the guest copy");
+    let context_at = state
+        .execs
+        .iter()
+        .position(|(script, _)| script == ALLOW_SPAWNS_SCRIPT)
+        .expect("the grant wrote the nested context");
+    assert!(
+        check_at < context_at,
+        "the copy is ensured before the spawn gate opens"
+    );
+    let check = state
+        .execs
+        .iter()
+        .find(|(script, _)| script == version::TARBALL_CHECK_SCRIPT)
+        .expect("the grant checked the guest copy");
+    assert_eq!(
+        check.1["PA_GUEST_TARBALL"],
+        version::guest_tarball_path(version::local_version())
+    );
+    assert_eq!(
+        check.1["PA_TARBALL_SHA256"],
+        super::sha256_hex(&bytes),
+        "the check digests the copy"
+    );
+    // The missing copy is uploaded again over the transfer endpoint,
+    // straight to the durable path: no exec-stdin re-stream when the
+    // upload works.
+    let sandbox_id = manager.get("bot-a").unwrap().sandbox_id.unwrap();
+    assert_eq!(state.uploads.len(), uploads_before + 1);
+    assert_eq!(
+        state.uploads.last(),
+        Some(&(
+            sandbox_id,
+            version::guest_tarball_path(version::local_version()),
+            bytes.len()
+        ))
+    );
+    assert_eq!(
+        state.installs, installs_before,
+        "the restore ran no install: nothing streamed over the exec stdin"
+    );
+}
+
+/// A failed copy restore refuses the grant: the nested context is never
+/// written, the record keeps no flag, and the marker stays clean.
+#[tokio::test(start_paused = true)]
+async fn a_failed_tarball_restore_refuses_the_grant() {
+    let (dir, platform, manager) = setup();
+    guest_auth(dir.path());
+    platform.state().key_hosts = 1;
+    let tarball = dir.path().join("bot.tar.gz");
+    std::fs::write(&tarball, b"not really a tarball").unwrap();
+    let _env = crate::test_support::KernelEnvOverride::apply(&[(
+        version::TARBALL_OVERRIDE_ENV,
+        Some(tarball.display().to_string()),
+    )]);
+    manager.spawn(&spec("bot-a")).await.unwrap();
+    platform.state().tarball_missing = true;
+    // The transfer endpoint refuses, and so does the exec-stream fallback
+    // (the copy script the restore runs): every path to a copy fails.
+    platform.state().upload_fails = true;
+    platform.state().install_exit_code = 4;
+
+    let refused = manager
+        .allow_spawns("bot-a")
+        .await
+        .expect_err("the restore failure refuses the grant");
+    assert!(
+        refused.to_string().contains("restore the bot tarball"),
+        "{refused:#}"
+    );
+    assert!(
+        !platform
+            .state()
+            .execs
+            .iter()
+            .any(|(script, _)| script == ALLOW_SPAWNS_SCRIPT),
+        "the nested context was never written"
+    );
+    assert!(
+        !manager.get("bot-a").unwrap().bots,
+        "the record keeps no grant"
+    );
+    assert!(
+        !super::manager::read_spawns_marker(dir.path()).contains("bot-a"),
+        "the marker keeps no grant"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -1955,6 +3098,39 @@ async fn the_bootstrap_settings_write_waits_for_the_guest_lock() {
     assert_eq!(connections["connections"]["linear-2"]["url"], "https://x");
 }
 
+/// A guest settings file with `"mcpServers": null` still merges the
+/// bot's MCP servers: the null is normalized like any non-object value,
+/// instead of raising on the update and exiting the bootstrap before
+/// the daemon starts.
+#[tokio::test]
+async fn a_null_mcp_servers_field_still_merges_the_bot_servers() {
+    let home = tempfile::tempdir().unwrap();
+    let agent = home.path().join(".prime").join("agent");
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::write(agent.join("settings.json"), r#"{"mcpServers": null}"#).unwrap();
+    let status = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(super::manager::GUEST_SETTINGS_PY)
+        .env("HOME", home.path())
+        .env("BOT_FACTORY_ENABLED", "false")
+        .env(
+            "BOT_MCP_SERVERS",
+            r#"{"alpha": {"type": "http", "url": "https://alpha.example.org/mcp"}}"#,
+        )
+        .env_remove("BOT_MCP_CONNECTIONS")
+        .status()
+        .expect("python3");
+    assert!(status.success());
+    let merged: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(agent.join("settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(merged["factory"]["enabled"], false);
+    assert_eq!(
+        merged["mcpServers"]["alpha"]["url"],
+        "https://alpha.example.org/mcp"
+    );
+}
+
 /// What [`live_ask`] returns for a turn that ended without an answer.
 const NO_ANSWER: &str = "<no answer>";
 
@@ -2020,9 +3196,11 @@ async fn github_live_push_and_draft_pr() {
     let dir = tempfile::tempdir().unwrap();
     super::github::store_token(dir.path(), &token).unwrap();
     // A per-run owner: the test's GitHub secrets never touch the secret
-    // namespace real bots on this account use.
+    // namespace real bots on this account use. The separator is an
+    // underscore: a secret name may carry uppercase letters, digits and
+    // underscores only.
     let owner = format!(
-        "{}-LIVE-{}",
+        "{}_LIVE_{}",
         super::github::owner_fingerprint(&api_key),
         uuid::Uuid::new_v4().simple().to_string()[..12].to_ascii_uppercase()
     );
@@ -2130,11 +3308,11 @@ impl BotPlatform for ThrowawaySecret {
     fn wait_checkpoint<'a>(&'a self, checkpoint_id: &'a str) -> BoxFuture<'a, PlatformResult<()>> {
         self.inner.wait_checkpoint(checkpoint_id)
     }
-    fn checkpoint_durable<'a>(
+    fn durable_checkpoint<'a>(
         &'a self,
         checkpoint_id: &'a str,
-    ) -> BoxFuture<'a, PlatformResult<bool>> {
-        self.inner.checkpoint_durable(checkpoint_id)
+    ) -> BoxFuture<'a, PlatformResult<Option<BotCheckpoint>>> {
+        self.inner.durable_checkpoint(checkpoint_id)
     }
     fn delete_checkpoint<'a>(
         &'a self,
@@ -2158,6 +3336,13 @@ impl BotPlatform for ThrowawaySecret {
         bytes: &'a [u8],
     ) -> BoxFuture<'a, PlatformResult<()>> {
         self.inner.upload(sandbox_id, path, bytes)
+    }
+    fn download<'a>(
+        &'a self,
+        sandbox_id: &'a str,
+        path: &'a str,
+    ) -> BoxFuture<'a, PlatformResult<Vec<u8>>> {
+        self.inner.download(sandbox_id, path)
     }
     fn open_stream<'a>(
         &'a self,
@@ -2202,6 +3387,9 @@ impl BotPlatform for ThrowawaySecret {
     }
     fn delete_secret<'a>(&'a self, name: &'a str) -> BoxFuture<'a, PlatformResult<()>> {
         self.inner.delete_secret(name)
+    }
+    fn secret_present<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<bool>> {
+        self.inner.secret_present(name)
     }
     fn set_network_rules<'a>(
         &'a self,
@@ -2402,7 +3590,14 @@ async fn live_spawn_reply_pause_resume_delete() {
     assert!(tools.contains("UV=0"), "tools: {tools:?}");
     assert!(left.iter().all(|sandbox| sandbox.status.is_terminal()));
     let checkpoint = paused.checkpoint_id.as_deref().unwrap();
-    assert!(!platform.checkpoint_durable(checkpoint).await.unwrap());
+    assert!(
+        platform
+            .durable_checkpoint(checkpoint)
+            .await
+            .unwrap()
+            .is_none(),
+        "the deleted sandbox's pause checkpoint must not read as durable"
+    );
 }
 
 /// Send `task` to a live bot and wait up to 9 minutes for its reply: the
@@ -2557,8 +3752,9 @@ fn nested_context(dir: &std::path::Path, bot_id: &str, owner: &str) {
     let context = super::nested::NestedContext {
         bot_id: bot_id.to_string(),
         owner_session_id: owner.to_string(),
-        depth: 1,
         max_bots: 10,
+        max_cpu: 16,
+        max_memory_gb: 32,
         network_rules: BTreeMap::from([
             (
                 super::credentials::sandbox_api_host(),
@@ -2588,7 +3784,7 @@ fn nested_context(dir: &std::path::Path, bot_id: &str, owner: &str) {
 }
 
 /// The guest's own auth.json, with the Prime Inference placeholder record.
-fn guest_auth(dir: &std::path::Path) {
+pub(crate) fn guest_auth(dir: &std::path::Path) {
     let path = dir.join("auth.json");
     if path.exists() {
         return;
@@ -2614,6 +3810,11 @@ fn guest_auth(dir: &std::path::Path) {
 async fn a_bot_that_spawns_bots_gets_the_sandbox_api_rule_and_context() {
     let (dir, platform, manager) = setup();
     guest_auth(dir.path());
+    std::fs::write(
+        dir.path().join("settings.json"),
+        serde_json::json!({ "bots": { "maxCpu": 6, "maxMemoryGb": 12 } }).to_string(),
+    )
+    .unwrap();
     let mut bot = spec("bot-a");
     bot.bots = true;
     let spawned = manager.spawn(&bot).await.unwrap();
@@ -2664,7 +3865,9 @@ async fn a_bot_that_spawns_bots_gets_the_sandbox_api_rule_and_context() {
         serde_json::from_str(&bootstrap.1["BOT_NESTED_JSON"]).unwrap();
     assert_eq!(context.bot_id, "bot-a");
     assert_eq!(context.owner_session_id, "owner-1");
-    assert_eq!(context.depth, 1);
+    // The owner's size caps ride the context, so the guest enforces them.
+    assert_eq!(context.max_cpu, 6);
+    assert_eq!(context.max_memory_gb, 12);
     assert!(context
         .network_rules
         .contains_key(&super::credentials::sandbox_api_host()));
@@ -2728,14 +3931,68 @@ async fn a_bot_refuses_a_child_on_a_provider_it_has_no_key_for() {
         refused.to_string().contains("no anthropic credentials"),
         "{refused}"
     );
+
+    // A login provider passes on its auth record plus its login rule host,
+    // and a revoked login (its rule host gone) refuses the child.
+    let mut login_auth = serde_json::json!({
+        "prime-inference": {
+            "type": "api_key", "key": "injected-by-platform",
+            "primeTeam": { "teamId": "team-1", "name": "Team One" },
+        }
+    });
+    login_auth["anthropic"] = serde_json::json!({
+        "type": "oauth", "access": "placeholder", "refresh": "r", "expires": 1,
+    });
+    std::fs::write(dir.path().join("auth.json"), login_auth.to_string()).unwrap();
+    let mut bot = spec("bot-c");
+    bot.model = Some("anthropic/model-x".to_string());
+    // Without the anthropic login rule host: refused.
+    let refused = manager
+        .spawn(&bot)
+        .await
+        .expect_err("refused without the rule");
+    assert!(
+        refused.to_string().contains("no anthropic credentials"),
+        "{refused}"
+    );
+    // With it: admitted.
+    let mut rules = BTreeMap::new();
+    rules.insert(
+        "api.anthropic.com".to_string(),
+        pa_sandbox::HeaderRule {
+            headers: BTreeMap::new(),
+        },
+    );
+    let ctx = super::nested::NestedContext {
+        bot_id: "bot-a".into(),
+        owner_session_id: "owner-9".into(),
+        max_bots: 10,
+        max_cpu: 16,
+        max_memory_gb: 32,
+        network_rules: rules,
+    };
+    let path = super::nested::NestedContext::path_in(dir.path());
+    std::fs::write(&path, serde_json::to_string(&ctx).unwrap()).unwrap();
+    let child = manager
+        .spawn(&bot)
+        .await
+        .expect("admitted with the login rule");
+    assert!(
+        child.logins.iter().any(|login| login == "anthropic"),
+        "the child carries the login dependency: {:?}",
+        child.logins
+    );
 }
 
 /// Children count toward the owner's bot list: the registry's records plus
 /// the owner label's sandboxes.
 #[tokio::test(start_paused = true)]
 async fn children_count_toward_the_owners_bot_list() {
-    let (_dir, platform, manager) = setup();
-    manager.spawn(&spec("bot-a")).await.unwrap();
+    let (dir, platform, manager) = setup();
+    guest_auth(dir.path());
+    let mut parent = spec("bot-a");
+    parent.bots = true;
+    manager.spawn(&parent).await.unwrap();
     manager.spawn(&spec("bot-b")).await.unwrap();
     assert_eq!(manager.owner_bot_ids("owner-1").await.unwrap().len(), 2);
 
@@ -2783,8 +4040,11 @@ async fn children_count_toward_the_owners_bot_list() {
 /// and a child that vanished from the rows is deleted.
 #[tokio::test(start_paused = true)]
 async fn merged_child_rows_upsert_and_vanished_children_go() {
-    let (_dir, platform, manager) = setup();
-    let spawn_a = manager.spawn(&spec("bot-a")).await.unwrap();
+    let (dir, platform, manager) = setup();
+    guest_auth(dir.path());
+    let mut parent = spec("bot-a");
+    parent.bots = true;
+    let spawn_a = manager.spawn(&parent).await.unwrap();
     let spawn_a_sandbox = spawn_a.sandbox_id.clone();
     let row = serde_json::json!({
         "botId": "bot-c",
@@ -2881,6 +4141,226 @@ async fn merged_child_rows_upsert_and_vanished_children_go() {
     );
 }
 
+/// A merged child row carries the child's size, so the parent's registry
+/// prices the nested bot and recreates it at the size it runs at. An
+/// older guest's row without sizes keeps what the registry holds.
+#[tokio::test(start_paused = true)]
+async fn merged_child_rows_carry_the_childs_size() {
+    let (dir, _platform, manager) = setup();
+    guest_auth(dir.path());
+    let mut parent = spec("bot-a");
+    parent.bots = true;
+    manager.spawn(&parent).await.unwrap();
+    let row = serde_json::json!({
+        "botId": "bot-c",
+        "name": "helper",
+        "ownerSessionId": "guest-session",
+        "sandboxId": "sbx-9",
+        "status": "running",
+        "createdAt": 1_i64,
+        "lastTurnAt": 2_i64,
+        "guestSessionId": "guest-sbx-9",
+        "statusSince": 1_i64,
+        "closedRunningMs": 1000_i64,
+        "github": false,
+        "cpu": 8,
+        "memoryGb": 16,
+    });
+    manager.merge_children("bot-a", &[row]).await.unwrap();
+    let merged = manager.get("bot-c").expect("the child merged");
+    assert_eq!(merged.cpu, Some(8));
+    assert_eq!(merged.memory_gb, Some(16));
+
+    // An older guest's row carries no sizes: the registry keeps its own.
+    let row = serde_json::json!({
+        "botId": "bot-c",
+        "name": "helper",
+        "ownerSessionId": "guest-session",
+        "sandboxId": "sbx-9",
+        "status": "running",
+        "createdAt": 1_i64,
+        "lastTurnAt": 2_i64,
+        "guestSessionId": "guest-sbx-9",
+        "statusSince": 1_i64,
+        "closedRunningMs": 1000_i64,
+        "github": false,
+    });
+    manager.merge_children("bot-a", &[row]).await.unwrap();
+    let merged = manager.get("bot-c").expect("the child stays");
+    assert_eq!(merged.cpu, Some(8));
+    assert_eq!(merged.memory_gb, Some(16));
+}
+
+/// A bot without the spawns grant never merges guest rows: its guest
+/// cannot inject children into this registry at all.
+#[tokio::test(start_paused = true)]
+async fn a_plain_bot_merges_no_guest_child_rows() {
+    let (_dir, _platform, manager) = setup();
+    manager.spawn(&spec("bot-plain")).await.unwrap();
+    let forged = serde_json::json!({
+        "botId": "bot-claim",
+        "name": "claim",
+        "ownerSessionId": "guest-session",
+        "sandboxId": "sbx-claim",
+        "status": "running",
+        "createdAt": 1_i64,
+        "lastTurnAt": 2_i64,
+        "guestSessionId": "guest-claim",
+        "statusSince": 1_i64,
+        "closedRunningMs": 1000_i64,
+        "github": false,
+    });
+
+    manager
+        .merge_children("bot-plain", &[forged])
+        .await
+        .unwrap();
+
+    assert!(
+        manager.get("bot-claim").is_none(),
+        "a bot without the spawns grant merges no rows"
+    );
+}
+
+/// A mirrored child row's ids are what its parent bot's guest reported,
+/// so they are claims, not facts. A forged row may adopt a record, but
+/// the row vanishing deletes only what the platform's labels confirm:
+/// another bot's sandbox and checkpoint survive, while a real child
+/// (the parent label names its sandbox) still goes.
+#[tokio::test(start_paused = true)]
+async fn a_forged_child_row_cannot_delete_a_foreign_sandbox() {
+    let (dir, platform, manager) = setup();
+    guest_auth(dir.path());
+    let mut parent = spec("bot-a");
+    parent.bots = true;
+    manager.spawn(&parent).await.unwrap();
+    // A victim this daemon owns, with a checkpoint on its sandbox.
+    let victim = manager.spawn(&spec("bot-victim")).await.unwrap();
+    let victim_sandbox = victim.sandbox_id.clone().unwrap();
+    let checkpoint = platform.checkpoint(&victim_sandbox).await.unwrap();
+    platform.wait_checkpoint(&checkpoint).await.unwrap();
+    // A real child only the parent label names, with its own checkpoint.
+    let child = platform.add_sandbox(
+        "child",
+        vec![
+            BOT_LABEL.to_string(),
+            bot_label("bot-real"),
+            owner_label("owner-1"),
+            super::parent_label("bot-a"),
+        ],
+    );
+    let child_checkpoint = platform.checkpoint(&child).await.unwrap();
+    platform.wait_checkpoint(&child_checkpoint).await.unwrap();
+    let row = |bot_id: &str, sandbox: &str, checkpoint: &str| {
+        serde_json::json!({
+            "botId": bot_id,
+            "name": "helper",
+            "ownerSessionId": "guest-session",
+            "sandboxId": sandbox,
+            "checkpointId": checkpoint,
+            "status": "running",
+            "createdAt": 1_i64,
+            "lastTurnAt": 2_i64,
+            "guestSessionId": "guest-row",
+            "statusSince": 1_i64,
+            "closedRunningMs": 1000_i64,
+            "github": false,
+        })
+    };
+
+    // The forged row claims the victim's sandbox and checkpoint; the real
+    // row claims the labeled child.
+    manager
+        .merge_children(
+            "bot-a",
+            &[
+                row("bot-evil", &victim_sandbox, &checkpoint),
+                row("bot-real", &child, &child_checkpoint),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        manager.get("bot-evil").unwrap().sandbox_id.as_deref(),
+        Some(victim_sandbox.as_str()),
+        "the row adopts a record; the delete is what must stay verified"
+    );
+
+    // The real child's sandbox ends before its row vanishes: a live
+    // child survives a stale snapshot, so only an ended one goes.
+    platform.state().sandboxes.get_mut(&child).unwrap().status = BotStatus::Stopped;
+    // Both rows gone: the forged child and the real child are deleted,
+    // but only the real one's sandbox and checkpoint go.
+    manager.merge_children("bot-a", &[]).await.unwrap();
+    assert!(manager.get("bot-evil").is_none());
+    assert!(manager.get("bot-real").is_none());
+    assert_eq!(
+        platform.state().sandboxes[&victim_sandbox].status,
+        BotStatus::Running,
+        "the victim's sandbox survives the forged row"
+    );
+    assert!(
+        platform.state().checkpoints.contains_key(&checkpoint),
+        "the victim's checkpoint survives the forged row"
+    );
+    assert!(manager.get("bot-victim").is_some(), "the victim stays");
+    assert!(
+        platform.state().sandboxes[&child].status.is_terminal(),
+        "the real child's sandbox goes"
+    );
+    assert!(
+        !platform.state().checkpoints.contains_key(&child_checkpoint),
+        "the real child's checkpoint goes"
+    );
+}
+
+/// A mirrored child row's sandbox id is a guest claim: the owner's
+/// network rules never reach it. The managed bots keep their refresh.
+#[tokio::test(start_paused = true)]
+async fn a_rules_refresh_skips_mirrored_children() {
+    let (dir, platform, manager) = setup();
+    guest_auth(dir.path());
+    let mut parent = spec("bot-a");
+    parent.bots = true;
+    let spawned = manager.spawn(&parent).await.unwrap();
+    let sandbox_id = spawned.sandbox_id.clone().unwrap();
+    let row = serde_json::json!({
+        "botId": "bot-mirror",
+        "name": "mirror",
+        "ownerSessionId": "guest-session",
+        "sandboxId": "sbx-forged",
+        "status": "running",
+        "createdAt": 1_i64,
+        "lastTurnAt": 2_i64,
+        "guestSessionId": "guest-mirror",
+        "statusSince": 1_i64,
+        "closedRunningMs": 1000_i64,
+        "github": false,
+    });
+    manager.merge_children("bot-a", &[row]).await.unwrap();
+    assert_eq!(
+        manager.get("bot-mirror").unwrap().status,
+        BotStatus::Running
+    );
+
+    assert!(manager.refresh_network_rules().await.is_empty());
+
+    let updated: Vec<String> = platform
+        .state()
+        .rule_updates
+        .iter()
+        .map(|(sandbox, _)| sandbox.clone())
+        .collect();
+    assert!(
+        !updated.iter().any(|sandbox| sandbox == "sbx-forged"),
+        "the mirror's claimed sandbox keeps its rules: {updated:?}"
+    );
+    assert!(
+        updated.contains(&sandbox_id),
+        "the managed bot still gets its refresh"
+    );
+}
+
 /// Deleting a bot deletes its descendants first: the registry's children
 /// and the ones only the parent label names.
 #[tokio::test(start_paused = true)]
@@ -2904,6 +4384,58 @@ async fn deleting_a_bot_deletes_its_children_first() {
     );
     assert_eq!(platform.live().len(), 0, "nothing is left");
     assert!(manager.get("bot-a").is_none());
+}
+
+/// The delete cascade sweeps until a parent-label listing finds nothing
+/// live. Terminated sandboxes stay listed, so the sweep skips them: the
+/// confirming listing comes back empty instead of redoing deletes for
+/// every pass.
+#[tokio::test(start_paused = true)]
+async fn a_delete_cascade_skips_terminated_sandboxes() {
+    let (_dir, platform, manager) = setup();
+    manager.spawn(&spec("bot-a")).await.unwrap();
+    // One live child and one already terminated, both only the parent
+    // label names.
+    let live = platform.add_sandbox(
+        "child",
+        vec![
+            BOT_LABEL.to_string(),
+            bot_label("bot-c"),
+            owner_label("owner-1"),
+            super::parent_label("bot-a"),
+        ],
+    );
+    let dead = platform.add_sandbox(
+        "gone",
+        vec![
+            BOT_LABEL.to_string(),
+            bot_label("bot-d"),
+            owner_label("owner-1"),
+            super::parent_label("bot-a"),
+        ],
+    );
+    platform.state().sandboxes.get_mut(&dead).unwrap().status = BotStatus::Stopped;
+
+    manager.delete("bot-a").await.unwrap();
+
+    assert!(
+        platform.state().sandboxes[&live].status.is_terminal(),
+        "the live child went"
+    );
+    assert_eq!(
+        platform.state().sandboxes[&dead].status,
+        BotStatus::Stopped,
+        "the terminated child stays as it was"
+    );
+    // One sweep that finds the live child, one confirming listing that
+    // finds nothing: no third redo pass over the terminated sandbox.
+    let sweeps = platform
+        .state()
+        .label_lists
+        .iter()
+        .filter(|label| **label == super::parent_label("bot-a"))
+        .count();
+    assert_eq!(sweeps, 2, "the sweep lists the parent label twice");
 }
 
 /// `allow_spawns` on a running bot: the merged policy keeps the plan's
@@ -3155,18 +4687,48 @@ async fn the_follow_sync_adopts_the_guests_model() {
     );
 }
 
-/// Spawning a bot that already exists returns the stored record, with
-/// the status stamps the registry adds.
+/// A lifecycle step that commits its working copy after a model adoption
+/// keeps the adopted model: lifecycle commits never write the model.
 #[tokio::test(start_paused = true)]
-async fn a_respawn_returns_the_stored_record() {
+async fn a_lifecycle_commit_keeps_the_adopted_model() {
     let (_dir, _platform, manager) = setup();
     manager.spawn(&spec("bot-a")).await.unwrap();
-    manager.pause("bot-a").await.unwrap();
-    // The resume's status stamp must differ from the pause's.
+
+    // The working copy a lifecycle step took before the adoption.
+    let stale = manager.get("bot-a").unwrap();
+    manager
+        .adopt_guest_model(
+            "bot-a",
+            &serde_json::json!({
+                "model": { "id": "model-b", "provider": "openai" },
+                "thinkingLevel": "high",
+            }),
+        )
+        .unwrap();
+    let committed = manager.commit(&stale).unwrap();
+    assert_eq!(committed.model.as_deref(), Some("openai/model-b"));
+    assert_eq!(committed.thinking.as_deref(), Some("high"));
+    assert_eq!(
+        manager.get("bot-a").unwrap(),
+        committed,
+        "the stored record comes back"
+    );
+}
+
+/// A spawn of a bot that already exists returns the stored record: the
+/// resume of a paused bot stamps the status change in the registry, and
+/// the reply carries that stamp.
+#[tokio::test(start_paused = true)]
+async fn a_spawn_of_an_existing_bot_returns_the_stored_record() {
+    let (_dir, _platform, manager) = setup();
+    manager.spawn(&spec("bot-a")).await.unwrap();
+    let paused = manager.pause("bot-a").await.unwrap();
     std::thread::sleep(std::time::Duration::from_millis(5));
-
-    let respawned = manager.spawn(&spec("bot-a")).await.unwrap();
-
-    assert_eq!(respawned.status, BotStatus::Running);
-    assert_eq!(respawned, manager.get("bot-a").unwrap());
+    let again = manager.spawn(&spec("bot-a")).await.unwrap();
+    assert_eq!(again.status, BotStatus::Running);
+    assert!(
+        again.status_since > paused.status_since,
+        "the resume's stamp"
+    );
+    assert_eq!(again, manager.get("bot-a").unwrap());
 }

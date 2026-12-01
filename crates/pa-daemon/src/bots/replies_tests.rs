@@ -8,11 +8,12 @@ use pa_types::daemon::DaemonCommand;
 use serde_json::{json, Value};
 
 use super::{
-    follows, pause_verdict, sync_deliveries, Follow, GuestCommands, PauseVerdict, MAX_ANSWER_PARTS,
-    MAX_OUTBOX_PAGES, PAUSE_GRACE,
+    boot_follows, follows, pause_verdict, sync_deliveries, Follow, GuestCommands, PauseVerdict,
+    MAX_ANSWER_PARTS, MAX_OUTBOX_BYTES, MAX_OUTBOX_PAGES, PAUSE_GRACE,
 };
 use crate::bots::ledger::{BotLedger, DeliveryState};
 use crate::bots::remote_parent::READ_PAGE_LINES;
+use crate::bots::BotStatus;
 use pa_core::session_engine::agent_messaging::DEFAULT_AGENT_MESSAGE_MAX_CHARS;
 
 /// The guest's bot session: its transcript rows and its owner outbox.
@@ -23,7 +24,8 @@ struct FakeGuest {
     outbox: Vec<(String, u64)>,
     clock: u64,
     state: Value,
-    /// Answer every outbox read from the first line, ignoring `after_seq`.
+    /// Answer every outbox read from the first line, ignoring
+    /// `after_seq`: a guest that repeats its page.
     replay_outbox: bool,
     outbox_reads: usize,
 }
@@ -89,9 +91,18 @@ impl GuestCommands for FakeGuest {
 
 /// One sync against a ledger reopened from disk, as after a restart.
 async fn sync(agent_dir: &std::path::Path, guest: &mut FakeGuest) -> Vec<String> {
+    sync_with_backlog(agent_dir, guest).await.0
+}
+
+/// The same sync, answering whether outbox lines remain past the read
+/// caps, as the follower reads it before any pause.
+async fn sync_with_backlog(
+    agent_dir: &std::path::Path,
+    guest: &mut FakeGuest,
+) -> (Vec<String>, bool) {
     let ledger = BotLedger::new(agent_dir, "bot-1");
     let delivered = Arc::new(Mutex::new(Vec::new()));
-    sync_deliveries(
+    let (_settled, backlog) = sync_deliveries(
         guest,
         &ledger,
         "guest-session",
@@ -107,7 +118,41 @@ async fn sync(agent_dir: &std::path::Path, guest: &mut FakeGuest) -> Vec<String>
     .await
     .unwrap();
     let delivered = delivered.lock().unwrap().clone();
-    delivered
+    (delivered, backlog)
+}
+
+/// The boot follower catches up running bots this daemon manages. A
+/// mirrored child row is its parent bot's daemon's to follow: following
+/// it here would pause a bot its parent still runs and prune the
+/// checkpoint its parent still points at.
+#[tokio::test(start_paused = true)]
+async fn the_boot_follower_skips_mirrored_children() {
+    let (_dir, _platform, manager) = crate::bots::tests::setup();
+    let owned = manager
+        .spawn(&crate::bots::tests::spec("bot-owned"))
+        .await
+        .unwrap();
+    manager
+        .spawn(&crate::bots::tests::spec("bot-mirrored"))
+        .await
+        .unwrap();
+    manager
+        .update("bot-mirrored", |record| {
+            record.parent_bot_id = Some("bot-a".to_string());
+        })
+        .unwrap();
+    let mirrored = manager.get("bot-mirrored").unwrap();
+
+    assert_eq!(owned.status, BotStatus::Running);
+    assert_eq!(mirrored.status, BotStatus::Running);
+    assert!(
+        boot_follows(&manager, &owned),
+        "an owned running bot is followed"
+    );
+    assert!(
+        !boot_follows(&manager, &mirrored),
+        "a mirrored child row is left to its parent bot"
+    );
 }
 
 #[tokio::test]
@@ -187,7 +232,9 @@ async fn long_answers_and_outbox_backlogs_arrive_whole() {
     }
     assert_eq!(joined, answer);
 
-    // A longer answer is cut after the last part, with a note.
+    // A longer answer is cut after the last part, with a note that says
+    // where the rest lives: one answer cannot flood the owner with
+    // follow-up deliveries.
     let answer = answer.repeat(3);
     guest.turn("a2", &answer);
     let parts = sync(dir.path(), &mut guest).await;
@@ -214,7 +261,8 @@ async fn long_answers_and_outbox_backlogs_arrive_whole() {
 }
 
 /// A guest whose outbox reads never move past old lines delivers each
-/// line once and ends the sync.
+/// line once and ends the sync: a repeating page cannot loop the
+/// owner's daemon or grow its memory.
 #[tokio::test]
 async fn a_guest_that_repeats_its_outbox_page_ends_the_sync() {
     let dir = tempfile::tempdir().unwrap();
@@ -229,7 +277,36 @@ async fn a_guest_that_repeats_its_outbox_page_ends_the_sync() {
         .outbox
         .extend(lines.iter().map(|line| (line.clone(), 1)));
     assert_eq!(sync(dir.path(), &mut guest).await, lines);
-    assert!(sync(dir.path(), &mut guest).await.is_empty());
+    assert_eq!(sync(dir.path(), &mut guest).await, Vec::<String>::new());
+}
+
+/// One sync delivers at most [`MAX_OUTBOX_BYTES`] of outbox lines; the
+/// rest arrives on later syncs, resumed from the last delivered line,
+/// each line exactly once and in order.
+#[tokio::test]
+async fn one_sync_caps_the_outbox_bytes_it_delivers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut guest = FakeGuest::default();
+    // Lines big enough that the byte cap binds before the page cap.
+    let line: String = "x".repeat(64 * 1024);
+    let lines: Vec<String> = (0..300).map(|index| format!("{index:04} {line}")).collect();
+    guest
+        .outbox
+        .extend(lines.iter().map(|line| (line.clone(), 1)));
+
+    let first = sync(dir.path(), &mut guest).await;
+    let bytes: usize = first.iter().map(String::len).sum();
+    assert!(bytes <= MAX_OUTBOX_BYTES, "{bytes} > {MAX_OUTBOX_BYTES}");
+    assert!(!first.is_empty(), "the cap leaves room for whole lines");
+    let mut all = first;
+    for _ in 0..10 {
+        let more = sync(dir.path(), &mut guest).await;
+        if more.is_empty() {
+            break;
+        }
+        all.extend(more);
+    }
+    assert_eq!(all, lines);
 }
 
 #[tokio::test]
@@ -256,6 +333,81 @@ async fn a_settled_idle_bot_pauses_after_its_turn() {
     assert_eq!(busy, PauseVerdict::FollowAgain);
 }
 
+/// An outbox line past the byte cap never stalls the cursor: taken alone
+/// when nothing else was, the sync moves past it, and the rest of the
+/// backlog delivers on the next sync instead of forever.
+#[tokio::test(start_paused = true)]
+async fn an_oversized_outbox_line_is_taken_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut guest = FakeGuest::default();
+    guest.turn("a1", "done");
+    let huge = "x".repeat(MAX_OUTBOX_BYTES + 1024);
+    guest.outbox.push((huge.clone(), 1));
+    guest.outbox.push(("after".to_string(), 2));
+    // The huge line is taken alone, never left to stall the cursor; the
+    // capped read still delivers the settled turn's answer.
+    assert_eq!(sync(dir.path(), &mut guest).await, ["done", huge.as_str()]);
+    // The next sync takes the line after it.
+    assert_eq!(sync(dir.path(), &mut guest).await, ["after"]);
+    assert!(sync(dir.path(), &mut guest).await.is_empty());
+}
+
+/// A backlog past the read caps signals the caller: the follower syncs
+/// again before any pause instead of leaving the rest for an unrelated
+/// wake.
+#[tokio::test(start_paused = true)]
+async fn a_backlog_past_the_caps_signals_another_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut guest = FakeGuest::default();
+    guest.turn("a1", "done");
+    // More lines than one sync reads: the pages cap stops mid-history.
+    let lines: Vec<String> = (0..MAX_OUTBOX_PAGES * READ_PAGE_LINES + 3)
+        .map(|index| format!("line-{index}"))
+        .collect();
+    for line in &lines {
+        guest.outbox.push((line.clone(), 1));
+    }
+    let (first, backlog) = sync_with_backlog(dir.path(), &mut guest).await;
+    // The capped read still delivers the settled turn's answer.
+    assert_eq!(first.len(), MAX_OUTBOX_PAGES * READ_PAGE_LINES + 1);
+    assert!(backlog, "the caps stopped mid-history");
+    let (second, backlog) = sync_with_backlog(dir.path(), &mut guest).await;
+    assert_eq!(
+        second,
+        lines[MAX_OUTBOX_PAGES * READ_PAGE_LINES..],
+        "the rest arrives on the next sync"
+    );
+    assert!(!backlog);
+}
+
+/// The one busy predicate reads the queue in both shapes: a `get_state`
+/// carries it as `sessionActions.queuedCount`, while the guest's own roster
+/// summary (the slim shape, which strips `sessionActions`) carries it as
+/// `isSessionActive`. A bot with a queued message must never pause itself
+/// while the owner's verdict would keep it running.
+#[test]
+fn a_queued_message_holds_off_the_pause_in_both_shapes() {
+    let state = json!({
+        "isStreaming": false,
+        "isCompacting": false,
+        "sessionActions": { "queuedCount": 2 },
+    });
+    assert!(super::guest_pause_busy_flags(&state), "get_state shape");
+    let summary = json!({
+        "isStreaming": false,
+        "isCompacting": false,
+        "isSessionActive": true,
+    });
+    assert!(super::guest_pause_busy_flags(&summary), "roster shape");
+    let idle = json!({
+        "isStreaming": false,
+        "isCompacting": false,
+        "isSessionActive": false,
+        "sessionActions": { "queuedCount": 0 },
+    });
+    assert!(!super::guest_pause_busy_flags(&idle));
+}
+
 #[tokio::test]
 async fn a_settled_answer_delivers_while_background_work_holds_the_pause() {
     let dir = tempfile::tempdir().unwrap();
@@ -278,7 +430,13 @@ async fn a_settled_answer_delivers_while_background_work_holds_the_pause() {
         delivered.expect("the answer delivers while background work runs"),
         ["done"]
     );
-    // The idle pause still holds on the same state.
+    // The idle pause still holds on the same state, and says so.
+    let verdict = pause_verdict(&mut guest, "guest-session", || true)
+        .await
+        .unwrap();
+    assert_eq!(verdict, PauseVerdict::Held);
+    // Turn work on top of it follows the turn again, not a held pause.
+    guest.state["isStreaming"] = json!(true);
     let verdict = pause_verdict(&mut guest, "guest-session", || true)
         .await
         .unwrap();
@@ -300,6 +458,7 @@ fn a_send_during_a_boot_catch_up_waits_the_full_grace() {
             again: false,
             grace: std::time::Duration::ZERO,
             pause_at: None,
+            held: false,
         },
     );
     crate::supervisor::Supervisor::touch_bot("bot-boot");

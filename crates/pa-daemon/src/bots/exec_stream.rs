@@ -57,7 +57,39 @@ impl SandboxAuthSource {
 pub struct ExecStreamHalves {
     pub read: tokio::io::DuplexStream,
     pub write: tokio::io::DuplexStream,
-    pub ended: tokio::sync::oneshot::Receiver<String>,
+    pub ended: tokio::sync::oneshot::Receiver<ExecEnd>,
+}
+
+/// How a started process ended: its exit code when the platform named
+/// one, the platform error when it ended outside a normal exit, and the
+/// kept stderr tail. Success is an exit code of zero with no error;
+/// [`ExecEnd::explanation`] says anything else in one line.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExecEnd {
+    pub exit_code: Option<i32>,
+    pub error: Option<String>,
+    pub stderr_tail: String,
+}
+
+impl ExecEnd {
+    /// The process ran and exited zero: a caller that streams a
+    /// command's output treats this as the command's success.
+    #[must_use]
+    pub fn is_success(&self) -> bool {
+        self.exit_code == Some(0) && self.error.is_none()
+    }
+
+    /// One human line for a failure: the end and the stderr tail. Never
+    /// parsed; [`ExecEnd::is_success`] carries the verdict.
+    #[must_use]
+    pub fn explanation(&self) -> String {
+        let end = match (&self.exit_code, &self.error) {
+            (Some(code), None) => format!("exit code {code}"),
+            (_, Some(error)) => format!("ended with an error: {error}"),
+            (None, None) => "ended with no exit code".to_string(),
+        };
+        format!("{end}, stderr: {:?}", self.stderr_tail.trim())
+    }
 }
 
 /// The most stderr bytes kept to explain how a process ended.
@@ -88,12 +120,15 @@ pub async fn spawn_exec_halves(
     // tail and the end event explain the end.
     tokio::spawn(async move {
         let mut stderr = Vec::new();
-        let end = loop {
+        let mut end = loop {
             match stream.next_event().await {
                 Some(Ok(CommandSessionEvent::Data { channel, data })) => match channel {
                     OutputChannel::Stdout => {
                         if stdout_write.write_all(&data).await.is_err() {
-                            break "the link closed its read side".to_string();
+                            break ExecEnd {
+                                error: Some("the link closed its read side".to_string()),
+                                ..ExecEnd::default()
+                            };
                         }
                     }
                     OutputChannel::Stderr => {
@@ -105,18 +140,28 @@ pub async fn spawn_exec_halves(
                 },
                 Some(Ok(CommandSessionEvent::Start { .. } | CommandSessionEvent::Keepalive)) => {}
                 Some(Ok(CommandSessionEvent::End(end))) => {
-                    break match (end.exit_code, end.error) {
-                        (_, Some(error)) => format!("ended with an error: {error}"),
-                        (Some(code), None) => format!("exit code {code}"),
-                        (None, None) => "ended with no exit code".to_string(),
+                    break ExecEnd {
+                        exit_code: end.exit_code,
+                        error: end.error,
+                        stderr_tail: String::new(),
                     };
                 }
-                Some(Err(error)) => break format!("the exec stream failed: {error}"),
-                None => break "the exec stream ended with no end event".to_string(),
+                Some(Err(error)) => {
+                    break ExecEnd {
+                        error: Some(format!("the exec stream failed: {error}")),
+                        ..ExecEnd::default()
+                    }
+                }
+                None => {
+                    break ExecEnd {
+                        error: Some("the exec stream ended with no end event".to_string()),
+                        ..ExecEnd::default()
+                    }
+                }
             }
         };
-        let stderr = String::from_utf8_lossy(&stderr);
-        let _ = ended_send.send(format!("{end}, stderr: {:?}", stderr.trim()));
+        end.stderr_tail = String::from_utf8_lossy(&stderr).to_string();
+        let _ = ended_send.send(end);
     });
 
     // stdin: client writes flow to the process's stdin pipe (a second

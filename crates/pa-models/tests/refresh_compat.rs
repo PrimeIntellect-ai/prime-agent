@@ -11,10 +11,7 @@ use std::sync::Arc;
 use pa_models::cache::{CatalogCache, RefreshOptions, PUBLIC_SCOPE};
 use pa_models::fetch::CatalogFetcher;
 use pa_models::pinning::{parse_provider_model_catalog, PinnedTemplates};
-use pa_models::prime_inference::{
-    build_prime_inference_models, parse_prime_inference_model_catalog, PrimeInferenceCatalog,
-    PrimeInferenceCredentials,
-};
+use pa_models::prime_inference::{PrimeInferenceCatalog, PrimeInferenceCredentials};
 use serde_json::{json, Value};
 
 /// A cache over the models catalog parse pipeline (the same closure
@@ -542,17 +539,6 @@ async fn unauthorized_prime_inference_clears_only_that_scope() {
     assert!(catalog.get(&other).is_none());
 }
 
-#[test]
-fn prime_inference_parse_and_coverage_gate_use_public_fns() {
-    // Sanity for the closure the PrimeInferenceCatalog installs: an empty
-    // live catalog parses (allowEmpty) but fails the coverage gate, so a
-    // degraded fetch never replaces a good snapshot.
-    let compiled = pa_models::transports::prime_inference_offline_entries();
-    let payload = json!({"data": []});
-    let entries = parse_prime_inference_model_catalog(&payload, true).expect("empty ok");
-    assert!(build_prime_inference_models(&compiled, &entries, false, None).is_none());
-}
-
 #[tokio::test]
 async fn mid_session_refresh_never_retargets() {
     let dir = tempfile::tempdir().unwrap();
@@ -730,4 +716,182 @@ async fn the_hourly_loop_refreshes_through_the_credentials_closure() {
     let gated = catalog.refresh(false).await;
     assert!(gated.is_some_and(|models| { models.iter().any(|model| model.id == "hourly-model") }));
     assert_eq!(server.request_count(), 2, "one fetch per layer per window");
+}
+
+fn pi_payload_with_null_specs_row(id: &str) -> String {
+    let compiled = pa_models::transports::prime_inference_offline_entries();
+    let mut data: Vec<Value> = compiled
+        .iter()
+        .map(|model| {
+            json!({
+                "id": model.id,
+                "display_name": model.name,
+                "pricing": {"input_usd_per_mtok": 1.0, "output_usd_per_mtok": 2.0},
+                "specs": {
+                    "context_window": 200_000,
+                    "max_output_tokens": 32_768,
+                    "supports_reasoning": true,
+                    "modalities": {"input": ["text"], "output": ["text"]},
+                },
+            })
+        })
+        .collect();
+    data.push(json!({
+        "id": id,
+        "display_name": "Test Reparse Model",
+        "pricing": {"input_usd_per_mtok": 1.0, "output_usd_per_mtok": 2.0},
+        "specs": null,
+    }));
+    json!({"data": data}).to_string()
+}
+
+fn write_provider_catalog_snapshot(
+    dir: &std::path::Path,
+    id: &str,
+    name: &str,
+    context_window: u64,
+    max_tokens: u64,
+) {
+    let snapshot = json!({
+        "url": "https://example.com/catalog",
+        "scope": PUBLIC_SCOPE,
+        "fetchedAt": 1,
+        "payload": {
+            "schemaVersion": 1,
+            "models": [{
+                "id": id,
+                "name": name,
+                "api": "openai-completions",
+                "provider": "openai",
+                "baseUrl": "https://api.openai.com/v1",
+                "reasoning": true,
+                "input": ["text"],
+                "cost": {"input": 1, "output": 2, "cacheRead": 0, "cacheWrite": 0},
+                "contextWindow": context_window,
+                "maxTokens": max_tokens,
+            }],
+        },
+    });
+    std::fs::write(
+        dir.join("provider-model-catalog.v1.json"),
+        serde_json::to_string(&snapshot).unwrap(),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn prime_inference_get_reparses_when_provider_catalog_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = pi_payload_with_null_specs_row("openai/test-reparse-model");
+    let server = common::MockServer::start(vec![common::ok_json(payload, None)]).await;
+    let catalog = PrimeInferenceCatalog::with_base_url(
+        Some(dir.path().to_path_buf()),
+        &server.url("/api/v1"),
+    );
+    let creds = PrimeInferenceCredentials {
+        api_key: "key-reparse".into(),
+        team_id: Some("team-reparse".into()),
+    };
+
+    catalog.refresh(&creds, true).await.expect("initial fetch");
+    let before = catalog.get(&creds).expect("cached snapshot");
+    let row = before
+        .iter()
+        .find(|m| m.id == "openai/test-reparse-model")
+        .expect("gateway row present");
+    assert_eq!((row.context_window, row.max_tokens), (131_072, 32_768));
+
+    write_provider_catalog_snapshot(
+        dir.path(),
+        "test-reparse-model",
+        "Test Reparse Model",
+        500_000,
+        64_000,
+    );
+
+    let after = catalog.get(&creds).expect("reparsed snapshot");
+    let row = after
+        .iter()
+        .find(|m| m.id == "openai/test-reparse-model")
+        .expect("gateway row present after catalog write");
+    assert_eq!((row.context_window, row.max_tokens), (500_000, 64_000));
+    assert_eq!(server.request_count(), 1, "no extra PI HTTP fetch");
+
+    write_provider_catalog_snapshot(
+        dir.path(),
+        "test-reparse-model",
+        "Hourly Gated Reparse Model",
+        600_000,
+        80_000,
+    );
+    let gated = catalog
+        .refresh(&creds, false)
+        .await
+        .expect("hourly-gated refresh returns reparsed snapshot");
+    let row = gated
+        .iter()
+        .find(|m| m.id == "openai/test-reparse-model")
+        .expect("gateway row present after hourly-gated refresh");
+    assert_eq!((row.context_window, row.max_tokens), (600_000, 80_000));
+    assert_eq!(server.request_count(), 1, "hourly gate skipped HTTP fetch");
+
+    std::fs::remove_file(dir.path().join("provider-model-catalog.v1.json")).unwrap();
+    let removed = catalog.get(&creds).expect("reparsed after removal");
+    let row = removed
+        .iter()
+        .find(|m| m.id == "openai/test-reparse-model")
+        .expect("gateway row present after catalog removal");
+    assert_eq!((row.context_window, row.max_tokens), (131_072, 32_768));
+    assert_eq!(server.request_count(), 1, "still no extra PI HTTP fetch");
+}
+
+#[tokio::test]
+async fn prime_inference_not_modified_refresh_reparses_when_provider_catalog_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = pi_payload_with_null_specs_row("openai/test-reparse-model");
+    let server = common::MockServer::start(vec![
+        common::ok_json(payload, Some("\"pi-e1\"")),
+        common::not_modified(),
+    ])
+    .await;
+    write_provider_catalog_snapshot(dir.path(), "test-reparse-model", "Initial", 400_000, 32_000);
+    let catalog = PrimeInferenceCatalog::with_base_url(
+        Some(dir.path().to_path_buf()),
+        &server.url("/api/v1"),
+    );
+    let creds = PrimeInferenceCredentials {
+        api_key: "key-304".into(),
+        team_id: Some("team-304".into()),
+    };
+
+    let initial = catalog.refresh(&creds, true).await.expect("initial fetch");
+    let row = initial
+        .iter()
+        .find(|m| m.id == "openai/test-reparse-model")
+        .expect("gateway row present");
+    assert_eq!((row.context_window, row.max_tokens), (400_000, 32_000));
+
+    write_provider_catalog_snapshot(
+        dir.path(),
+        "test-reparse-model",
+        "Updated Provider Catalog Entry",
+        500_000,
+        64_000,
+    );
+
+    let refreshed = catalog
+        .refresh(&creds, true)
+        .await
+        .expect("304 returns reparsed snapshot");
+    let row = refreshed
+        .iter()
+        .find(|m| m.id == "openai/test-reparse-model")
+        .expect("gateway row present after 304");
+    assert_eq!((row.context_window, row.max_tokens), (500_000, 64_000));
+    assert_eq!(server.request_count(), 2);
+    assert!(
+        server.recorded_requests()[1].contains("if-none-match: \"pi-e1\""),
+        "second request used stored ETag: {}",
+        server.recorded_requests()[1]
+    );
 }

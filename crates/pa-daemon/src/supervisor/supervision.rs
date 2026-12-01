@@ -11,6 +11,7 @@ use super::{
 };
 use crate::lease::is_process_alive;
 use crate::registry::WorkerRelay;
+use pa_types::platform::process::RecordedProcess;
 
 /// The immutable cleanup identity of one worker process lifetime.
 #[derive(Clone, Debug)]
@@ -264,11 +265,9 @@ impl Supervisor {
                 // The give-up settles its own revival evidence: the journal's busy records
                 // are what a later boot reads as "interrupted live work" — the give-up
                 // verdict must outlive them.
-                if super::worker_lifecycle::recovery_journal_owner_is_gone(
-                    is_process_alive(owner_pid).ok(),
-                    owner_start_id.as_deref(),
-                    crate::lease::get_process_start_id(owner_pid).as_deref(),
-                ) {
+                if RecordedProcess::probe(owner_pid, owner_start_id.as_deref())
+                    == RecordedProcess::Gone
+                {
                     if let Err(error) = crate::journal::WorkerRecoveryJournal::settle_busy_records(
                         std::path::Path::new(&journal_path),
                         "worker_gave_up",
@@ -1037,6 +1036,23 @@ impl Supervisor {
         resident
             .peer_transport_capable
             .store(peer_transport_capable, Ordering::SeqCst);
+        // The scoped-abort gate rides the same advertisement: the worker
+        // reads `abort` with a `background_cell` scope, so a
+        // mixed-version daemon never routes the scoped request to a
+        // worker that would treat it as the full abort.
+        let background_cell_abort_capable = response
+            .data
+            .as_ref()
+            .and_then(|data| data.get("capabilities"))
+            .and_then(Value::as_array)
+            .is_some_and(|capabilities| {
+                capabilities
+                    .iter()
+                    .any(|capability| capability == "background_cell_abort")
+            });
+        resident
+            .background_cell_abort_capable
+            .store(background_cell_abort_capable, Ordering::SeqCst);
         pumps.installed = true;
         Ok(())
     }

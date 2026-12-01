@@ -8,7 +8,6 @@
 use std::io::{BufRead, IsTerminal};
 use std::path::Path;
 
-use pa_daemon::bots::commands::BOT_DEADLINE;
 use pa_daemon::bots::github;
 use pa_types::daemon::DaemonCommand;
 
@@ -130,11 +129,11 @@ fn clear(agent_dir: &Path) -> Result<(), String> {
 }
 
 fn delete_platform_secrets(agent_dir: &Path) -> anyhow::Result<usize> {
-    let (client, _) = pa_daemon::bots::prime_client(agent_dir)?;
+    let (client, owner) = pa_daemon::bots::prime_client(agent_dir)?;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(github::delete_secrets(&client))
+        .block_on(github::delete_secrets(&client, agent_dir, &owner))
 }
 
 /// Give one running bot the ability to spawn bots without a respawn: the
@@ -178,9 +177,9 @@ fn allow_spawns(bot: &str) -> Result<(), String> {
 }
 
 /// The whole `refresh_bots` pass's wait: the daemon upgrades every running
-/// bot concurrently, each under [`BOT_DEADLINE`], so one per-bot budget
-/// plus handshake slack bounds the whole pass.
-const REFRESH_TIMEOUT_MS: u64 = 120_000 + BOT_DEADLINE.as_millis() as u64;
+/// bot concurrently, each inside the manager's own operation budget, so
+/// one per-bot budget plus handshake slack bounds the whole pass.
+const REFRESH_TIMEOUT_MS: u64 = 120_000 + pa_daemon::bots::OPERATION_BUDGET.as_millis() as u64;
 /// The greeting wait, matching the daemon client's own handshake timeout.
 const REFRESH_HELLO_TIMEOUT_MS: u64 = 15_000;
 
