@@ -644,8 +644,8 @@ mod tests {
     }
 
     #[test]
-    fn gemini4_supports_xhigh_thinking_level_mapped_and_unmapped() {
-        // Explicit thinkingLevelMap targeting xhigh emits "XHIGH".
+    fn gemini4_xhigh_requires_explicit_thinking_level_map() {
+        // Explicit thinkingLevelMap targeting xhigh emits "XHIGH" (and max clamps to xhigh).
         let mut mapped = level_mapped_model("gemini-4-neon");
         mapped.thinking_level_map = Some(std::collections::BTreeMap::from([
             (ModelThinkingLevel::Off, None),
@@ -654,27 +654,44 @@ mod tests {
             (ModelThinkingLevel::Medium, Some("medium".to_string())),
             (ModelThinkingLevel::High, Some("high".to_string())),
             (ModelThinkingLevel::Xhigh, Some("xhigh".to_string())),
-            (ModelThinkingLevel::Max, Some("xhigh".to_string())),
+            (ModelThinkingLevel::Max, None),
         ]));
         assert_eq!(
             thinking_config(&mapped, ModelThinkingLevel::Xhigh),
             json!({ "includeThoughts": true, "thinkingLevel": "XHIGH" })
         );
-
-        // Unmapped Gemini 4 entry defaults xhigh/max to "XHIGH".
-        let unmapped = serde_json::from_value::<Model>(json!({
-            "id": "gemini-4-neon", "name": "Gemini 4 Neon",
-            "api": "google-generative-ai", "provider": "google",
-            "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
-            "reasoning": true, "input": ["text", "image"],
-            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
-            "contextWindow": 1_048_576, "maxTokens": 65_536
-        }))
-        .unwrap();
         assert_eq!(
-            get_thinking_level(ModelThinkingLevel::Xhigh, &unmapped),
-            crate::providers::google_shared::GoogleThinkingLevel::Xhigh
+            thinking_config(&mapped, ModelThinkingLevel::Max),
+            json!({ "includeThoughts": true, "thinkingLevel": "XHIGH" })
         );
+
+        // Unmapped Gemini 4 models never emit XHIGH on fallback (Argon and Carbon reject XHIGH).
+        for id in ["gemini-4-argon", "gemini-4-carbon", "gemini-4-neon"] {
+            let unmapped = serde_json::from_value::<Model>(json!({
+                "id": id, "name": id,
+                "api": "google-generative-ai", "provider": "google",
+                "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+                "reasoning": true, "input": ["text", "image"],
+                "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+                "contextWindow": 1_048_576, "maxTokens": 65_536
+            }))
+            .unwrap();
+            assert_eq!(
+                get_thinking_level(ModelThinkingLevel::Xhigh, &unmapped),
+                crate::providers::google_shared::GoogleThinkingLevel::High,
+                "{id} unmapped xhigh must fall back to HIGH"
+            );
+            assert_eq!(
+                get_thinking_level(ModelThinkingLevel::Max, &unmapped),
+                crate::providers::google_shared::GoogleThinkingLevel::High,
+                "{id} unmapped max must fall back to HIGH"
+            );
+            assert_eq!(
+                thinking_config(&unmapped, ModelThinkingLevel::Xhigh),
+                json!({ "includeThoughts": true, "thinkingLevel": "HIGH" }),
+                "{id} unmapped thinkingConfig must clamp xhigh to HIGH"
+            );
+        }
     }
 
     #[test]
@@ -731,12 +748,7 @@ mod tests {
 
     #[test]
     fn compiled_google_gemini4_models_are_registered() {
-        for id in [
-            "gemini-4-neon",
-            "gemini-4-hydrogen",
-            "gemini-4-carbon",
-            "gemini-4-argon",
-        ] {
+        for id in ["gemini-4-neon", "gemini-4-hydrogen"] {
             let model = crate::models_generated::get_model("google", id)
                 .unwrap_or_else(|| panic!("missing compiled google/{id}"));
             assert_eq!(model.api, API_GOOGLE_GENERATIVE_AI);
@@ -744,8 +756,61 @@ mod tests {
             assert_eq!(model.context_window, 1_048_576);
             assert_eq!(model.max_tokens, 65_536);
             assert_eq!(
+                pa_types::ai::get_supported_thinking_levels(model),
+                vec![
+                    ModelThinkingLevel::Low,
+                    ModelThinkingLevel::Medium,
+                    ModelThinkingLevel::High,
+                    ModelThinkingLevel::Xhigh,
+                ],
+                "{id}"
+            );
+            assert_eq!(
                 thinking_config(model, ModelThinkingLevel::Xhigh),
-                json!({ "includeThoughts": true, "thinkingLevel": "XHIGH" })
+                json!({ "includeThoughts": true, "thinkingLevel": "XHIGH" }),
+                "{id}"
+            );
+            assert_eq!(
+                thinking_config(model, ModelThinkingLevel::Max),
+                json!({ "includeThoughts": true, "thinkingLevel": "XHIGH" }),
+                "{id}"
+            );
+        }
+        for id in ["gemini-4-carbon", "gemini-4-argon"] {
+            let model = crate::models_generated::get_model("google", id)
+                .unwrap_or_else(|| panic!("missing compiled google/{id}"));
+            assert_eq!(model.api, API_GOOGLE_GENERATIVE_AI);
+            assert!(model.reasoning);
+            assert_eq!(model.context_window, 1_048_576);
+            assert_eq!(model.max_tokens, 65_536);
+            assert_eq!(
+                pa_types::ai::get_supported_thinking_levels(model),
+                vec![
+                    ModelThinkingLevel::Low,
+                    ModelThinkingLevel::Medium,
+                    ModelThinkingLevel::High,
+                ],
+                "{id}"
+            );
+            assert_eq!(
+                thinking_config(model, ModelThinkingLevel::Xhigh),
+                json!({ "includeThoughts": true, "thinkingLevel": "HIGH" }),
+                "{id}"
+            );
+            assert_eq!(
+                thinking_config(model, ModelThinkingLevel::Max),
+                json!({ "includeThoughts": true, "thinkingLevel": "HIGH" }),
+                "{id}"
+            );
+            assert_eq!(
+                get_thinking_level(ModelThinkingLevel::Xhigh, model),
+                crate::providers::google_shared::GoogleThinkingLevel::High,
+                "{id}"
+            );
+            assert_eq!(
+                get_thinking_level(ModelThinkingLevel::Max, model),
+                crate::providers::google_shared::GoogleThinkingLevel::High,
+                "{id}"
             );
         }
         assert_eq!(

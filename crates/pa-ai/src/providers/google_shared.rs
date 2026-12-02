@@ -576,15 +576,12 @@ pub fn get_thinking_level(
             _ => GoogleThinkingLevel::High,
         };
     }
-    let is_gemini4 = regex_is_match(model_id, r"gemini-4(?:\.\d+)?(?:-|$)");
     match effort {
         // Only Gemma 4 (above) takes MINIMAL without a map; LOW is accepted by every level-based
-        // Gemini.
+        // Gemini. XHIGH requires an explicit `thinkingLevelMap` entry because Argon and Carbon
+        // only accept LOW/MEDIUM/HIGH.
         ModelThinkingLevel::Minimal | ModelThinkingLevel::Low => GoogleThinkingLevel::Low,
         ModelThinkingLevel::Medium => GoogleThinkingLevel::Medium,
-        ModelThinkingLevel::Xhigh | ModelThinkingLevel::Max if is_gemini4 => {
-            GoogleThinkingLevel::Xhigh
-        }
         _ => GoogleThinkingLevel::High,
     }
 }
