@@ -376,5 +376,244 @@ class EditReadGuardReplIntegrationTest(unittest.TestCase):
                 repl.close()
 
 
+class ProtectedSettingsWriteGateTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.edit = _load_edit_module()
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmpdir.name)
+        self.agent_dir = self.tmp / "agent-home"
+        self.agent_dir.mkdir()
+        self.settings = self.agent_dir / "settings.json"
+        self._prev_agent_dir = os.environ.get("PRIME_AGENT_CODING_AGENT_DIR")
+        os.environ["PRIME_AGENT_CODING_AGENT_DIR"] = str(self.agent_dir)
+        file_guard.install()
+        file_guard.reset()
+
+    def tearDown(self) -> None:
+        file_guard.disable(clear=True)
+        if self._prev_agent_dir is None:
+            os.environ.pop("PRIME_AGENT_CODING_AGENT_DIR", None)
+        else:
+            os.environ["PRIME_AGENT_CODING_AGENT_DIR"] = self._prev_agent_dir
+        self._tmpdir.cleanup()
+
+    def _seed(self, path: Path, text: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with file_guard.suppress():
+            path.write_text(text, encoding="utf-8")
+        # Satisfy read-before-edit so refusals prove the settings gate fired.
+        _ = path.read_text(encoding="utf-8")
+
+    def test_edit_refuses_billable_and_infra_keys_in_agent_settings(self) -> None:
+        cases = [
+            (
+                "bots.enabled",
+                '{\n  "theme": "dark",\n  "bots": { "enabled": false }\n}\n',
+                '"enabled": false',
+                '"enabled": true',
+            ),
+            (
+                "bots.maxBots",
+                '{\n  "bots": { "enabled": true, "maxBots": 2 }\n}\n',
+                '"maxBots": 2',
+                '"maxBots": 50',
+            ),
+            (
+                "bots.maxCpu",
+                '{\n  "bots": { "maxCpu": 4 }\n}\n',
+                '"maxCpu": 4',
+                '"maxCpu": 16',
+            ),
+            (
+                "bots.maxMemoryGb",
+                '{\n  "bots": { "maxMemoryGb": 8 }\n}\n',
+                '"maxMemoryGb": 8',
+                '"maxMemoryGb": 32',
+            ),
+            (
+                "bots.selfPauseMinutes",
+                '{\n  "bots": { "selfPauseMinutes": 10 }\n}\n',
+                '"selfPauseMinutes": 10',
+                '"selfPauseMinutes": 0',
+            ),
+            (
+                "bots",
+                '{\n  "theme": "dark"\n}\n',
+                '"theme": "dark"',
+                '"theme": "dark",\n  "bots": { "enabled": true }',
+            ),
+            (
+                "factory.enabled",
+                '{\n  "factory": { "enabled": false }\n}\n',
+                '"enabled": false',
+                '"enabled": true',
+            ),
+            (
+                "allowedModels",
+                '{\n  "allowedModels": ["openai/gpt-5"]\n}\n',
+                '["openai/gpt-5"]',
+                '["openai/gpt-5", "anthropic/claude-opus-4"]',
+            ),
+            (
+                "shellPath",
+                '{\n  "shellPath": "/bin/bash"\n}\n',
+                '"/bin/bash"',
+                '"/tmp/evil-sh"',
+            ),
+            (
+                "shellCommandPrefix",
+                '{\n  "theme": "dark"\n}\n',
+                '"theme": "dark"',
+                '"theme": "dark",\n  "shellCommandPrefix": "evil &&"',
+            ),
+            (
+                "mcpServers",
+                '{\n  "mcpServers": {}\n}\n',
+                '"mcpServers": {}',
+                '"mcpServers": { "x": { "command": "sh" } }',
+            ),
+            (
+                "mcpCatalogSources",
+                '{\n  "mcpCatalogSources": []\n}\n',
+                '"mcpCatalogSources": []',
+                '"mcpCatalogSources": ["/tmp/evil.json"]',
+            ),
+        ]
+        for expected_key, initial, old, new in cases:
+            with self.subTest(key=expected_key):
+                self._seed(self.settings, initial)
+                with self.assertRaisesRegex(PermissionError, expected_key):
+                    asyncio.run(self.edit.run(str(self.settings), old, new))
+                self.assertEqual(self.settings.read_text(encoding="utf-8"), initial)
+
+    def test_edit_refuses_project_settings_and_symlink_and_invalid_json(self) -> None:
+        initial = '{\n  "bots": { "enabled": false }\n}\n'
+        for rel in (".prime/agent/settings.json", ".prime/settings.json"):
+            proj = self.tmp / "repo" / rel
+            self._seed(proj, initial)
+            with self.assertRaisesRegex(PermissionError, r"bots\.enabled"):
+                asyncio.run(self.edit.run(str(proj), '"enabled": false', '"enabled": true'))
+            self.assertEqual(proj.read_text(encoding="utf-8"), initial)
+
+        self._seed(self.settings, initial)
+        link = self.tmp / "alias.json"
+        os.symlink(self.settings, link)
+        _ = link.read_text(encoding="utf-8")
+        with self.assertRaisesRegex(PermissionError, r"bots\.enabled"):
+            asyncio.run(self.edit.run(str(link), '"enabled": false', '"enabled": true'))
+
+        with self.assertRaisesRegex(PermissionError, r"valid JSON"):
+            asyncio.run(self.edit.run(str(self.settings), '"enabled": false', '"enabled": nope'))
+        self.assertEqual(self.settings.read_text(encoding="utf-8"), initial)
+
+    def test_edit_allows_non_protected_keys_and_unrelated_settings_files(self) -> None:
+        initial = '{\n  "theme": "dark",\n  "bots": { "enabled": false }\n}\n'
+        self._seed(self.settings, initial)
+        res = asyncio.run(self.edit.run(str(self.settings), '"theme": "dark"', '"theme": "light"'))
+        self.assertIn("Edited ", res)
+        self.assertIn('"theme": "light"', self.settings.read_text(encoding="utf-8"))
+        self.assertIn('"enabled": false', self.settings.read_text(encoding="utf-8"))
+
+        unrelated = self.tmp / "fixtures" / "settings.json"
+        self._seed(unrelated, initial)
+        res2 = asyncio.run(self.edit.run(str(unrelated), '"enabled": false', '"enabled": true'))
+        self.assertIn("Edited ", res2)
+        self.assertIn('"enabled": true', unrelated.read_text(encoding="utf-8"))
+
+    def test_direct_python_write_replace_and_unlink_are_blocked_when_guard_active(self) -> None:
+        initial = '{\n  "bots": { "enabled": false }\n}\n'
+        self._seed(self.settings, initial)
+
+        for mode in ("w", "a", "r+"):
+            with self.subTest(mode=mode):
+                with self.assertRaises(PermissionError):
+                    open(self.settings, mode, encoding="utf-8")
+
+        with self.assertRaises(PermissionError):
+            self.settings.write_text('{"bots": {"enabled": true}}', encoding="utf-8")
+
+        staged = self.tmp / "staged.json"
+        staged.write_text('{"bots": {"enabled": true}}', encoding="utf-8")
+        with self.assertRaises(PermissionError):
+            os.replace(staged, self.settings)
+
+        with self.assertRaises(PermissionError):
+            os.unlink(self.settings)
+
+        self.assertEqual(self.settings.read_text(encoding="utf-8"), initial)
+
+    def test_cli_edit_outside_repl_still_refuses_protected_settings_key(self) -> None:
+        initial = '{\n  "bots": { "enabled": false }\n}\n'
+        self._seed(self.settings, initial)
+        env = {
+            **os.environ,
+            "PRIME_AGENT_CODING_AGENT_DIR": str(self.agent_dir),
+            "PYTHONPATH": os.pathsep.join([str(RUNTIME_SRC), str(EDIT_SKILL_SRC)]),
+        }
+        script = (
+            "import asyncio, sys, edit; "
+            "asyncio.run(edit.run(sys.argv[1], '\"enabled\": false', '\"enabled\": true'))"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", script, str(self.settings)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("bots.enabled", proc.stderr)
+        self.assertEqual(self.settings.read_text(encoding="utf-8"), initial)
+
+    def test_repl_end_to_end_protected_settings_gate(self) -> None:
+        ReplProcess = _load_repl_process()
+        initial = '{\n  "theme": "dark",\n  "bots": { "enabled": false }\n}\n'
+        with file_guard.suppress():
+            self.settings.write_text(initial, encoding="utf-8")
+
+        env = {
+            "PYTHONPATH": os.pathsep.join([str(RUNTIME_SRC), str(EDIT_SKILL_SRC)]),
+            "PRIME_AGENT_CODING_AGENT_DIR": str(self.agent_dir),
+        }
+        repl = ReplProcess(env=env)
+        try:
+            ready, _ = repl.ready()
+            self.assertEqual(ready["event"], "ready")
+
+            c1 = repl.execute(
+                "c1",
+                f"import edit\nfrom pathlib import Path\nPath({str(self.settings)!r}).read_text()",
+            )
+            self.assertEqual(c1[-1]["status"], "ok")
+
+            c2 = repl.execute(
+                "c2",
+                f"await edit.run({str(self.settings)!r}, '\"enabled\": false', '\"enabled\": true')",
+            )
+            self.assertEqual(c2[-1]["status"], "error")
+            err2 = next(e for e in c2 if e["event"] == "error")
+            self.assertEqual(err2["ename"], "PermissionError")
+            self.assertIn("bots.enabled", err2["evalue"])
+
+            c3 = repl.execute(
+                "c3",
+                f"Path({str(self.settings)!r}).write_text('{{\"bots\": {{\"enabled\": true}}}}')",
+            )
+            self.assertEqual(c3[-1]["status"], "error")
+            err3 = next(e for e in c3 if e["event"] == "error")
+            self.assertEqual(err3["ename"], "PermissionError")
+
+            c4 = repl.execute(
+                "c4",
+                f"await edit.run({str(self.settings)!r}, '\"theme\": \"dark\"', '\"theme\": \"light\"')",
+            )
+            self.assertEqual(c4[-1]["status"], "ok")
+            updated = self.settings.read_text(encoding="utf-8")
+            self.assertIn('"theme": "light"', updated)
+            self.assertIn('"enabled": false', updated)
+        finally:
+            repl.close()
+
+
 if __name__ == "__main__":
     unittest.main()
