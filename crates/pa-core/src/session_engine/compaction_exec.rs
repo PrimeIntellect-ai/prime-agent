@@ -222,20 +222,14 @@ pub async fn complete_summary_call(
         attempt,
     )
     .await?;
-    if assistant.stop_reason == pa_types::ai::StopReason::Error {
-        anyhow::bail!(
-            "{failure}: {}",
-            assistant
-                .error_message
-                .as_deref()
-                .unwrap_or("Unknown error")
-        ),
-        // A tool-call or aborted reply is not a usable summary: committing it
-        // as the compaction row would irreversibly replace the transcript
-        // with a fragment.
-        pa_types::ai::StopReason::ToolUse | pa_types::ai::StopReason::Aborted => {
-            anyhow::bail!("{failure}: the summary stopped with reason {stop_reason:?}");
+    match assistant.stop_reason {
+        pa_types::ai::StopReason::Error => {
+            anyhow::bail!("{failure}: {}", assistant.error_message.unwrap_or("Unknown error".to_string()));
         }
+        pa_types::ai::StopReason::ToolUse | pa_types::ai::StopReason::Aborted => {
+            anyhow::bail!("{failure}: the summary stopped with reason {:?}", assistant.stop_reason);
+        }
+        _ => {}
     };
     let summary = assistant
         .content
@@ -252,7 +246,7 @@ pub async fn complete_summary_call(
     Ok(SummarySlice {
         summary,
         usage: Some(assistant.usage),
-        truncated,
+        truncated: false,
     })
 }
 

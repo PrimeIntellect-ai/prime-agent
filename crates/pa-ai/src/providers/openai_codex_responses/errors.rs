@@ -9,6 +9,7 @@ use crate::utils::stream_failure::parse_retry_after_ms;
 use crate::utils_inner::diagnostics::now_ms;
 use crate::utils_inner::http::HttpResponse;
 use crate::utils_inner::stream_failure::ProviderError;
+use crate::providers::openai_codex_responses::API_OPENAI_CODEX_RESPONSES;
 
 /// Codex API error.
 #[derive(Debug, Clone)]
