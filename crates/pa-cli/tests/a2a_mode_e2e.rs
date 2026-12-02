@@ -1184,8 +1184,28 @@ print(f"CHOSEN={idx}")
         .clone();
     let second_id = second_submitted["id"].as_str().unwrap().to_string();
 
-    // Give server 2's task flow time to complete host_session + attach against the live worker.
-    std::thread::sleep(Duration::from_millis(600));
+    // Wait for server 2's task to transition to WORKING, which only happens
+    // after `host_session` (create + attach + restored-context reconcile) has
+    // finished and dispatched the prompt against the live worker.
+    let second_working = server2.wait_task(&second_id, |frame| {
+        frame_state(frame) == "TASK_STATE_WORKING"
+    });
+    assert_eq!(
+        state(&second_working),
+        "TASK_STATE_WORKING",
+        "server 2 should attach and enter WORKING without aborting server 1: {second_working}"
+    );
+    let sessions = server1.sessions();
+    assert_eq!(
+        sessions.len(),
+        1,
+        "peer server must attach to the existing live session: {sessions:?}"
+    );
+    assert_eq!(
+        sessions[0]["attachedClients"].as_u64(),
+        Some(2),
+        "both concurrent A2A servers should be attached to the live worker: {sessions:?}"
+    );
     let still_paused = server1.rpc("GetTask", &json!({ "id": first_id }))["result"].clone();
     assert_eq!(
         state(&still_paused),
@@ -1207,18 +1227,10 @@ print(f"CHOSEN={idx}")
     assert!(artifact_text(&answered).contains("First choice recorded."));
 
     // Server 2's queued prompt then completes cleanly without disruption.
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    let second_done = loop {
-        let task = server2.rpc("GetTask", &json!({ "id": second_id }))["result"].clone();
-        if state(&task) == "TASK_STATE_COMPLETED" {
-            break task;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "server 2 task did not complete: {task}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    };
+    let second_done = server2.wait_task(&second_id, |frame| {
+        frame_state(frame) == "TASK_STATE_COMPLETED"
+    });
+    assert_eq!(state(&second_done), "TASK_STATE_COMPLETED", "{second_done}");
     assert_eq!(artifact_text(&second_done), "Second turn reply.");
 }
 
