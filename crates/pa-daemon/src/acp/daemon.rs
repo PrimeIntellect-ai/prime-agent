@@ -2120,8 +2120,11 @@ async fn prompt_turn(
                 .and_then(|hosted| hosted.turn_usage.clone()),
         )
     };
+    if cancelled {
+        return cancelled_response(&id);
+    }
     let stop_reason =
-        meta::acp_stop_reason_for_status(cancelled, Some(&settled_status), assistant_stop_reason);
+        meta::acp_stop_reason_for_status(false, Some(&settled_status), assistant_stop_reason);
     jsonrpc::response(
         &id,
         &serde_json::to_value(types::AcpStopReasonResponse {
