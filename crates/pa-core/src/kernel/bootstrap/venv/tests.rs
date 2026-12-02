@@ -638,6 +638,38 @@ async fn custom_override_never_touches_the_disk_memo() {
     );
 }
 
+/// An override interpreter this user cannot execute says so instead of
+/// reporting a missing runtime.
+#[cfg(unix)]
+#[tokio::test]
+async fn override_that_cannot_be_executed_reports_the_spawn_error() {
+    let _guard = PRIME_AGENT_ENV_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let python = dir.path().join("python");
+    // No execute bit: execve fails with EACCES, even for root.
+    std::fs::write(&python, "#!/bin/sh\nexit 0\n").unwrap();
+    let previous_override = std::env::var("PRIME_AGENT_KERNEL_PYTHON").ok();
+    std::env::set_var("PRIME_AGENT_KERNEL_PYTHON", &python);
+    let resolved =
+        super::super::ensure_kernel_python(super::super::EnsureKernelPythonOptions::default())
+            .await;
+    match previous_override {
+        Some(value) => std::env::set_var("PRIME_AGENT_KERNEL_PYTHON", value),
+        None => std::env::remove_var("PRIME_AGENT_KERNEL_PYTHON"),
+    }
+    let message = resolved
+        .expect_err("a non-executable override fails")
+        .to_string();
+    assert_eq!(
+        message,
+        format!(
+            "PRIME_AGENT_KERNEL_PYTHON points to a Python that cannot be executed: {}: \
+             Permission denied (os error 13)",
+            python.display()
+        )
+    );
+}
+
 /// The Windows venv layout (`<venv>/Lib/site-packages/rlm`, no python-version layer) is a
 /// fingerprint input: mutations under it change the memo key.
 #[test]
@@ -1515,6 +1547,62 @@ async fn unwritable_stale_venv_names_the_venv_and_both_env_overrides() {
     assert!(
         !message.contains("candidate-"),
         "no raw lock-candidate path: {message}"
+    );
+}
+
+/// The verifiers harness bootstraps as root and runs sessions as an
+/// `agent_user`: the venv's interpreter must not live in the installer's
+/// private home. Needs root (to run the interpreter as another user) and uv.
+#[cfg(unix)]
+#[tokio::test]
+async fn venv_built_by_another_user_runs_its_python() {
+    use std::os::unix::process::CommandExt;
+
+    if unsafe { libc::geteuid() } != 0 {
+        eprintln!("skipped: run as root (the venv python runs as another user)");
+        return;
+    }
+    let _guard = PRIME_AGENT_ENV_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    set_mode(dir.path(), 0o755);
+    let Ok(uv) = ensure_uv(Some(dir.path())) else {
+        eprintln!("skipped: uv not found");
+        return;
+    };
+    let home = dir.path().join("installer-home");
+    std::fs::create_dir(&home).unwrap();
+    set_mode(&home, 0o700);
+    let venv = dir.path().join("shared/kernel-venv");
+    std::fs::create_dir_all(venv.parent().unwrap()).unwrap();
+    let previous_home = std::env::var_os("HOME");
+    let previous_data_home = std::env::var_os("XDG_DATA_HOME");
+    std::env::set_var("HOME", &home);
+    std::env::remove_var("XDG_DATA_HOME");
+    let created = create_venv(
+        &UvCommand {
+            executable: &uv,
+            project: Some(dir.path()),
+        },
+        &venv,
+    )
+    .await;
+    match previous_home {
+        Some(value) => std::env::set_var("HOME", value),
+        None => std::env::remove_var("HOME"),
+    }
+    if let Some(value) = previous_data_home {
+        std::env::set_var("XDG_DATA_HOME", value);
+    }
+    created.expect("the venv is created");
+
+    let status = std::process::Command::new(kernel_venv_python(&venv))
+        .args(["-c", "pass"])
+        .uid(65534)
+        .gid(65534)
+        .status();
+    assert!(
+        status.as_ref().is_ok_and(std::process::ExitStatus::success),
+        "another user runs the venv python: {status:?}"
     );
 }
 
