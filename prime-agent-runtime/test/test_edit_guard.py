@@ -1012,6 +1012,137 @@ class ProtectedSettingsWriteGateTest(unittest.TestCase):
         self.assertIn('"theme": "light"', self.settings.read_text(encoding="utf-8"))
         self.assertFalse(lock_dir.exists())
 
+    def test_write_checked_text_reads_baseline_as_utf8_and_rejects_non_utf8_write_codec(
+        self,
+    ) -> None:
+        initial = '{\n  "theme": "dark",\n  "note": "line1\\nline2",\n  "bots": { "enabled": true }\n}\n'
+        self._seed(self.settings, initial)
+
+        # Caller-controlled unicode_escape must not corrupt baseline JSON escapes into {}.
+        with self.assertRaisesRegex(PermissionError, r"bots"):
+            file_guard.write_checked_text(
+                self.settings,
+                '{\n  "theme": "light",\n  "note": "plain"\n}\n',
+                encoding="unicode_escape",
+            )
+        self.assertEqual(self.settings.read_text(encoding="utf-8"), initial)
+
+        # Non-UTF-8 write codecs must also fail closed without modifying protected settings.
+        with self.assertRaises(PermissionError):
+            file_guard.write_checked_text(
+                self.settings,
+                '{\n  "theme": "light",\n  "note": "plain",\n  "bots": { "enabled": true }\n}\n',
+                encoding="utf-16",
+            )
+        self.assertEqual(self.settings.read_text(encoding="utf-8"), initial)
+
+    def test_install_preserves_os_open_in_supports_dir_fd(self) -> None:
+        if file_guard._orig_os_open in os.supports_dir_fd:
+            self.assertIn(os.open, os.supports_dir_fd)
+            file_guard.disable(clear=False)
+            try:
+                self.assertIn(os.open, os.supports_dir_fd)
+            finally:
+                file_guard.install()
+
+    def test_trailing_whitespace_agent_dir_env_protects_exact_settings_path(self) -> None:
+        spaced_dir = self.tmp / "agent-dir "
+        spaced_dir.mkdir()
+        spaced_settings = spaced_dir / "settings.json"
+        initial = '{\n  "theme": "dark",\n  "bots": { "enabled": false }\n}\n'
+        file_guard.disable()
+        spaced_settings.write_text(initial, encoding="utf-8")
+        os.environ["PRIME_AGENT_CODING_AGENT_DIR"] = str(spaced_dir)
+        file_guard.install()
+
+        self.assertTrue(file_guard.is_protected_settings_path(spaced_settings))
+        with self.assertRaises(PermissionError):
+            spaced_settings.write_text('{"bots": {"enabled": true}}', encoding="utf-8")
+        with self.assertRaisesRegex(PermissionError, r"bots\.enabled"):
+            file_guard.write_checked_text(
+                spaced_settings,
+                '{\n  "theme": "dark",\n  "bots": { "enabled": true }\n}\n',
+            )
+        file_guard.write_checked_text(
+            spaced_settings,
+            '{\n  "theme": "light",\n  "bots": { "enabled": false }\n}\n',
+        )
+        self.assertIn('"theme": "light"', spaced_settings.read_text(encoding="utf-8"))
+
+    def test_dir_fd_os_open_unrelated_settings_json_allowed_from_protected_cwd(self) -> None:
+        if not hasattr(os, "O_RDONLY") or file_guard._orig_os_open not in os.supports_dir_fd:
+            self.skipTest("dir_fd os.open not supported on this platform")
+        initial = '{\n  "theme": "dark",\n  "bots": { "enabled": false }\n}\n'
+        self._seed(self.settings, initial)
+        unrelated_dir = self.tmp / "unrelated-settings-dir"
+        unrelated_dir.mkdir()
+        dfd = os.open(unrelated_dir, os.O_RDONLY)
+        prev_cwd = os.getcwd()
+        try:
+            os.chdir(self.agent_dir)
+            for rel_name in ("settings.json", Path("settings.json"), b"settings.json"):
+                fd = os.open(
+                    rel_name,
+                    os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                    0o644,
+                    dir_fd=dfd,
+                )
+                try:
+                    os.write(fd, b'{"unrelated": true}')
+                finally:
+                    os.close(fd)
+            self.assertEqual(
+                (unrelated_dir / "settings.json").read_text(encoding="utf-8"),
+                '{"unrelated": true}',
+            )
+            self.assertEqual(self.settings.read_text(encoding="utf-8"), initial)
+
+            # Read-only dir_fd open must record snapshot for unrelated target, not cwd/settings.json.
+            file_guard.reset()
+            rfd = os.open("settings.json", os.O_RDONLY, dir_fd=dfd)
+            os.close(rfd)
+            file_guard.check_before_edit(unrelated_dir / "settings.json")
+            with self.assertRaises(RuntimeError):
+                file_guard.check_before_edit(self.settings)
+        finally:
+            os.chdir(prev_cwd)
+            os.close(dfd)
+
+    def test_pinned_project_settings_symlink_parent_dir_cannot_be_renamed(self) -> None:
+        initial = '{\n  "theme": "dark",\n  "bots": { "enabled": false }\n}\n'
+        repo = self.tmp / "repo-pinned-dir"
+        external_parent = self.tmp / "external-pinned-parent"
+        external_parent.mkdir()
+        target = external_parent / "config.json"
+        target.write_text(initial, encoding="utf-8")
+        proj_link = repo / ".prime" / "settings.json"
+        proj_link.parent.mkdir(parents=True, exist_ok=True)
+        file_guard.disable(clear=False)
+        try:
+            os.symlink(target, proj_link)
+        finally:
+            file_guard.install()
+
+        # Reading the symlink pins both its logical path and canonical target.
+        _ = proj_link.read_text(encoding="utf-8")
+
+        moved_parent = self.tmp / "external-pinned-parent-moved"
+        with self.assertRaises(PermissionError):
+            os.rename(external_parent, moved_parent)
+        with self.assertRaises(PermissionError):
+            shutil.rmtree(external_parent)
+        self.assertTrue(external_parent.exists())
+        self.assertFalse(moved_parent.exists())
+
+        # Unrelated sibling directories remain mutable.
+        unrelated = self.tmp / "unrelated-sibling-dir"
+        unrelated.mkdir()
+        (unrelated / "note.txt").write_text("ok", encoding="utf-8")
+        unrelated_moved = self.tmp / "unrelated-sibling-dir-moved"
+        os.rename(unrelated, unrelated_moved)
+        shutil.rmtree(unrelated_moved)
+        self.assertFalse(unrelated_moved.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

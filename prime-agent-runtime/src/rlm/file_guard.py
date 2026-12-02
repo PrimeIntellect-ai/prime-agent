@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import json
+import operator
 import os
 import stat
 import sys
@@ -78,6 +79,12 @@ _suppress_depth: contextvars.ContextVar[int] = contextvars.ContextVar(
 _allowed_settings_writes: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar(
     "_rlm_file_guard_allowed_settings_writes",
     default=frozenset(),
+)
+_pending_dir_fd_open_path: contextvars.ContextVar[tuple[Any, Any] | None] = (
+    contextvars.ContextVar(
+        "_rlm_file_guard_pending_dir_fd_open_path",
+        default=None,
+    )
 )
 _ignored_prefixes: tuple[str, ...] | None = None
 
@@ -152,7 +159,7 @@ def _is_write_open(mode: Any, flags: Any) -> bool:
 
 def _global_settings_candidates_from_env() -> tuple[str, ...]:
     candidates: list[str] = []
-    env_dir = os.environ.get("PRIME_AGENT_CODING_AGENT_DIR", "").strip()
+    env_dir = os.environ.get("PRIME_AGENT_CODING_AGENT_DIR", "")
     if env_dir:
         candidates.append(os.path.join(os.path.expanduser(env_dir), "settings.json"))
     default_dir = os.path.join(os.path.expanduser("~"), ".prime", "agent", "settings.json")
@@ -284,11 +291,14 @@ def _is_protected_settings_dir_keys(logical: str, canonical: str) -> bool:
     for key in (logical, canonical):
         if key.endswith(_PROJECT_SETTINGS_DIR_SUFFIXES):
             return True
-    global_paths = _protected_global_settings_paths()
+    protected_paths = (
+        *_protected_global_settings_paths(),
+        *_protected_project_settings_paths(),
+    )
     for key in (logical, canonical):
         prefix = key if key.endswith(os.sep) else key + os.sep
-        for global_path in global_paths:
-            if global_path.startswith(prefix):
+        for protected_path in protected_paths:
+            if protected_path.startswith(prefix):
                 return True
     return False
 
@@ -492,10 +502,11 @@ def write_checked_text(
         with open(path_str, "w", encoding=encoding) as fh:
             fh.write(new_content)
         return
+    label = display_path if display_path is not None else raw_path
     with _settings_file_lock(path_str):
         try:
             with suppress():
-                with open(path_str, "r", encoding=encoding) as fh:
+                with open(path_str, "r", encoding="utf-8") as fh:
                     current_content = fh.read()
         except FileNotFoundError:
             current_content = "{}"
@@ -503,9 +514,22 @@ def write_checked_text(
             path_str,
             current_content,
             new_content,
-            display_path=display_path if display_path is not None else raw_path,
+            display_path=label,
         )
-        new_content.encode(encoding)
+        encoded = new_content.encode(encoding)
+        try:
+            written_utf8 = encoded.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise PermissionError(
+                f"Refused to edit {label}: protected settings file must be valid UTF-8 JSON ({exc})."
+            ) from None
+        if written_utf8 != new_content:
+            check_settings_edit(
+                path_str,
+                current_content,
+                written_utf8,
+                display_path=label,
+            )
         keys = _path_keys(path_str, expand_user=False)
         allowed_keys = frozenset(keys) if keys is not None else frozenset()
         current = _allowed_settings_writes.get()
@@ -656,6 +680,14 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
     path, mode, flags = args[0], args[1], args[2]
     if isinstance(path, int):
         return
+    pending = _pending_dir_fd_open_path.get()
+    if pending is not None and mode is None and pending[0] == path:
+        _pending_dir_fd_open_path.set(None)
+        if pending[1] is None:
+            if not _is_write_open(mode, flags):
+                return
+        else:
+            path = pending[1]
     if _is_write_open(mode, flags):
         _block_direct_settings_mutation(path)
     try:
@@ -690,26 +722,49 @@ def _guarded_os_open(
     *,
     dir_fd: int | None = None,
 ) -> int:
-    if _enabled and _has_dir_fd(dir_fd):
-        if _is_write_open(None, flags):
-            resolved = _resolve_audit_path(path, dir_fd, operation="os.open")
-            _block_direct_settings_mutation(resolved)
-        else:
+    orig = _orig_os_open
+    assert orig is not None
+    if not _enabled:
+        if dir_fd is None:
+            return orig(path, flags, mode)
+        return orig(path, flags, mode, dir_fd=dir_fd)
+    dir_fd_norm = dir_fd
+    if dir_fd_norm is not None and not isinstance(dir_fd_norm, bool):
+        dir_fd_norm = operator.index(dir_fd_norm)
+    if not _has_dir_fd(dir_fd_norm):
+        if dir_fd is None:
+            return orig(path, flags, mode)
+        return orig(path, flags, mode, dir_fd=dir_fd_norm)
+    if isinstance(path, os.PathLike):
+        path = os.fspath(path)
+    flags_int = operator.index(flags)
+    mode_int = operator.index(mode)
+    resolved: Any = None
+    if _is_write_open(None, flags_int):
+        resolved = _resolve_audit_path(path, dir_fd_norm, operation="os.open")
+        _block_direct_settings_mutation(resolved)
+    else:
+        if isinstance(path, (str, bytes)):
             try:
                 path_str = os.fsdecode(path)
             except (TypeError, ValueError):
                 path_str = ""
-            if path_str.lower().endswith("settings.json"):
-                base_dir = _resolve_dir_fd(dir_fd)
-                if base_dir is not None:
-                    keys = _path_keys(os.path.join(base_dir, path_str), expand_user=False)
+            if path_str:
+                if os.path.isabs(path_str):
+                    resolved = path_str
+                else:
+                    base_dir = _resolve_dir_fd(dir_fd_norm)
+                    if base_dir is not None:
+                        resolved = os.path.join(base_dir, path_str)
+                if isinstance(resolved, str) and path_str.lower().endswith("settings.json"):
+                    keys = _path_keys(resolved, expand_user=False)
                     if keys is not None and keys[0].endswith(_PROJECT_SETTINGS_SUFFIXES):
                         _pin_project_settings_path(*keys)
-    orig = _orig_os_open
-    assert orig is not None
-    if dir_fd is None:
-        return orig(path, flags, mode)
-    return orig(path, flags, mode, dir_fd=dir_fd)
+    token = _pending_dir_fd_open_path.set((path, resolved))
+    try:
+        return orig(path, flags_int, mode_int, dir_fd=dir_fd_norm)
+    finally:
+        _pending_dir_fd_open_path.reset(token)
 
 
 def _install_os_open_guard() -> None:
@@ -718,6 +773,8 @@ def _install_os_open_guard() -> None:
         _orig_os_open = os.open
         _guarded_os_open.__name__ = getattr(_orig_os_open, "__name__", "open")
         _guarded_os_open.__doc__ = getattr(_orig_os_open, "__doc__", None)
+    if _orig_os_open in os.supports_dir_fd:
+        os.supports_dir_fd.add(_guarded_os_open)
     if os.open is not _guarded_os_open:
         os.open = _guarded_os_open  # type: ignore[assignment]
     if os.name == "posix":
