@@ -1097,12 +1097,20 @@ fn threshold_crossing_inside_one_run_compacts_before_the_next_model_turn() {
 #[test]
 fn failed_mid_run_compaction_resumes_without_retrying_each_tool_round() {
     let tool_turn = json!({"content":[{"type":"text","text":"x".repeat(80_000)}, {"type":"toolCall","id":"synthetic-call","name":"synthetic_missing_tool","arguments":{}}]});
+    // Split-turn compaction runs history + turn-prefix summaries concurrently
+    // via `tokio::try_join!(history_call, turn_prefix_call)`. Put the `Ok`
+    // response first and the synthetic error second: `try_join!` always polls
+    // `history_call` first, so an `Ok` first call guarantees `turn_prefix_call`
+    // is always polled too and consumes its queued response deterministically
+    // under any scheduler order (an error-first script can short-circuit before
+    // `turn_prefix_call` pops its response, leaving it for the resumed turn).
     let (engine, _dir) = faux_engine_with_settings(
         &json!({
             "responses": [
                 {"text":"seed reply"}, tool_turn,
+                {"text":"history summary"},
                 {"text":"", "stopReason":"error", "errorMessage":"synthetic summary failure"},
-                {"text":"prefix summary"}, tool_turn,
+                tool_turn,
                 {"text":"task finished"}
             ]
         }),

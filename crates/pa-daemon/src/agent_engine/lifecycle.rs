@@ -143,6 +143,7 @@ impl AgentSessionEngine {
             goal_queue_purge: std::sync::Mutex::new(None),
             background_skip_wake_armed: std::sync::atomic::AtomicBool::new(false),
             stale_goal_terminal_pending: std::sync::Mutex::new(None),
+            turn_abort_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
             queue_modes,
             registered_jobs_probe: std::sync::Mutex::new(None),
             session_file,
