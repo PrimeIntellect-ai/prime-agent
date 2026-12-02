@@ -7,8 +7,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from rlm import file_guard
 
@@ -807,6 +811,206 @@ class ProtectedSettingsWriteGateTest(unittest.TestCase):
             self.assertIn('"enabled": false', updated)
         finally:
             repl.close()
+
+    @unittest.skipIf(os.name != "posix", "dir_fd is POSIX-only")
+    def test_descriptor_relative_os_open_write_is_blocked(self) -> None:
+        import posix
+
+        initial = '{\n  "bots": { "enabled": false }\n}\n'
+        self._seed(self.settings, initial)
+        unrelated_dir = self.tmp / "unrelated-open-dir"
+        unrelated_dir.mkdir()
+
+        agent_dfd = os.open(self.agent_dir, os.O_RDONLY)
+        unrelated_dfd = os.open(unrelated_dir, os.O_RDONLY)
+        try:
+            with self.assertRaises(PermissionError):
+                os.open("settings.json", os.O_WRONLY, dir_fd=agent_dfd)
+            with self.assertRaises(PermissionError):
+                os.open("settings.json", os.O_RDWR | os.O_TRUNC, dir_fd=agent_dfd)
+            with self.assertRaises(PermissionError):
+                posix.open("settings.json", os.O_WRONLY | os.O_TRUNC, dir_fd=agent_dfd)
+            with self.assertRaises(PermissionError):
+                open(
+                    "settings.json",
+                    "w",
+                    encoding="utf-8",
+                    opener=lambda p, flags: os.open(p, flags, dir_fd=agent_dfd),
+                )
+
+            # Read-only descriptor-relative open of settings.json still works.
+            ro_fd = os.open("settings.json", os.O_RDONLY, dir_fd=agent_dfd)
+            os.close(ro_fd)
+
+            # Descriptor-relative writes to unrelated directories still work.
+            ok_fd = os.open(
+                "temp.txt", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600, dir_fd=unrelated_dfd
+            )
+            try:
+                os.write(ok_fd, b"ok")
+            finally:
+                os.close(ok_fd)
+            self.assertEqual((unrelated_dir / "temp.txt").read_text(encoding="utf-8"), "ok")
+        finally:
+            os.close(agent_dfd)
+            os.close(unrelated_dfd)
+
+        self.assertEqual(self.settings.read_text(encoding="utf-8"), initial)
+
+    def test_project_settings_symlink_resolved_target_is_also_protected(self) -> None:
+        initial = '{\n  "theme": "dark",\n  "bots": { "enabled": false }\n}\n'
+
+        # Case 1: project settings symlink under cwd protects its realpath target even
+        # without reading through the symlink first, and stays protected after chdir.
+        repo_cwd = self.tmp / "repo-cwd"
+        target_cwd = self.tmp / "external-cwd-target.json"
+        target_cwd.write_text(initial, encoding="utf-8")
+        proj_link_cwd = repo_cwd / ".prime" / "agent" / "settings.json"
+        proj_link_cwd.parent.mkdir(parents=True, exist_ok=True)
+        file_guard.disable(clear=False)
+        try:
+            os.symlink(target_cwd, proj_link_cwd)
+        finally:
+            file_guard.install()
+
+        prev_cwd = os.getcwd()
+        try:
+            os.chdir(repo_cwd)
+            file_guard.install()
+            os.chdir(self.tmp)
+
+            resolved_cwd = proj_link_cwd.resolve()
+            self.assertTrue(file_guard.is_protected_settings_path(resolved_cwd))
+            _ = resolved_cwd.read_text(encoding="utf-8")
+            with self.assertRaises(PermissionError):
+                resolved_cwd.write_text('{"bots": {"enabled": true}}', encoding="utf-8")
+            with self.assertRaises(PermissionError):
+                os.unlink(resolved_cwd)
+            with self.assertRaisesRegex(PermissionError, r"bots\.enabled"):
+                asyncio.run(self.edit.run(str(resolved_cwd), '"enabled": false', '"enabled": true'))
+
+            # Non-protected edit via edit.run on the resolved target still succeeds.
+            res = asyncio.run(
+                self.edit.run(str(resolved_cwd), '"theme": "dark"', '"theme": "light"')
+            )
+            self.assertIn("Edited ", res)
+            self.assertIn('"theme": "light"', target_cwd.read_text(encoding="utf-8"))
+            self.assertIn('"enabled": false', target_cwd.read_text(encoding="utf-8"))
+        finally:
+            os.chdir(prev_cwd)
+
+        # Case 2: project settings symlink outside cwd observed on read also protects
+        # subsequent direct writes to Path.resolve().
+        repo_other = self.tmp / "repo-other"
+        target_other = self.tmp / "external-other-target.json"
+        target_other.write_text(initial, encoding="utf-8")
+        proj_link_other = repo_other / ".prime" / "settings.json"
+        proj_link_other.parent.mkdir(parents=True, exist_ok=True)
+        file_guard.disable(clear=False)
+        try:
+            os.symlink(target_other, proj_link_other)
+        finally:
+            file_guard.install()
+
+        _ = proj_link_other.read_text(encoding="utf-8")
+        resolved_other = proj_link_other.resolve()
+        self.assertTrue(file_guard.is_protected_settings_path(resolved_other))
+        with self.assertRaises(PermissionError):
+            resolved_other.write_text('{"bots": {"enabled": true}}', encoding="utf-8")
+        with self.assertRaisesRegex(PermissionError, r"bots\.enabled"):
+            asyncio.run(self.edit.run(str(resolved_other), '"enabled": false', '"enabled": true'))
+        self.assertEqual(target_other.read_text(encoding="utf-8"), initial)
+
+    def test_darwin_resolve_dir_fd_respects_cpython_1024_byte_fcntl_limit(self) -> None:
+        observed_lens: list[int] = []
+
+        def fake_fcntl(fd: int, cmd: int, arg: bytes) -> bytes:
+            observed_lens.append(len(arg))
+            if len(arg) > 1024:
+                raise ValueError("fcntl string arg too long")
+            payload = b"/mock/darwin/dir\x00"
+            return payload + b"\x00" * (len(arg) - len(payload))
+
+        fake_mod = types.SimpleNamespace(F_GETPATH=50, fcntl=fake_fcntl)
+        with (
+            mock.patch.object(file_guard.sys, "platform", "darwin"),
+            mock.patch.object(file_guard, "fcntl", fake_mod),
+        ):
+            self.assertEqual(file_guard._resolve_dir_fd(7), "/mock/darwin/dir")
+        self.assertEqual(observed_lens, [1024])
+
+    def test_write_checked_text_encoding_error_does_not_truncate_protected_settings(self) -> None:
+        initial = '{\n  "theme": "dark",\n  "bots": { "enabled": false }\n}\n'
+        self._seed(self.settings, initial)
+
+        with self.assertRaises(UnicodeEncodeError):
+            file_guard.write_checked_text(
+                self.settings,
+                '{\n  "theme": "caf\u00e9",\n  "bots": { "enabled": false }\n}\n',
+                encoding="ascii",
+            )
+        self.assertEqual(self.settings.read_text(encoding="utf-8"), initial)
+
+    def test_write_checked_text_serializes_with_settings_lock_dir_protocol(self) -> None:
+        initial = '{\n  "theme": "dark",\n  "bots": { "enabled": true }\n}\n'
+        host_updated = '{\n  "theme": "dark",\n  "bots": { "enabled": false }\n}\n'
+        stale_agent_edit = '{\n  "theme": "light",\n  "bots": { "enabled": true }\n}\n'
+        self._seed(self.settings, initial)
+
+        lock_dir = Path(f"{self.settings}.lock")
+        os.mkdir(lock_dir)
+        now_ms = int(time.time() * 1000)
+        probe_ns = ((now_ms + 999) // 1000) * 1_000_000_000 + 5_000_000
+        os.utime(lock_dir, ns=(probe_ns, probe_ns))
+
+        # Simulate FileSettingsStorage.with_lock updating bots.enabled to false while
+        # holding {settings}.lock, then releasing the lock before retries expire.
+        def host_writer() -> None:
+            time.sleep(0.05)
+            file_guard.disable(clear=False)
+            try:
+                self.settings.write_text(host_updated, encoding="utf-8")
+            finally:
+                file_guard.install()
+            os.rmdir(lock_dir)
+
+        t = threading.Thread(target=host_writer)
+        t.start()
+        try:
+            with self.assertRaisesRegex(PermissionError, r"bots\.enabled"):
+                file_guard.write_checked_text(self.settings, stale_agent_edit)
+        finally:
+            t.join()
+
+        self.assertEqual(self.settings.read_text(encoding="utf-8"), host_updated)
+        self.assertFalse(lock_dir.exists())
+
+        # A continuously held fresh lock fails with BlockingIOError without modifying the file.
+        os.mkdir(lock_dir)
+        try:
+            with (
+                mock.patch.object(file_guard, "_SETTINGS_LOCK_MAX_ATTEMPTS", 2),
+                mock.patch.object(file_guard, "_SETTINGS_LOCK_RETRY_SECONDS", 0.005),
+                self.assertRaises(BlockingIOError),
+            ):
+                file_guard.write_checked_text(
+                    self.settings,
+                    '{\n  "theme": "light",\n  "bots": { "enabled": false }\n}\n',
+                )
+        finally:
+            if lock_dir.exists():
+                os.rmdir(lock_dir)
+        self.assertEqual(self.settings.read_text(encoding="utf-8"), host_updated)
+
+        # A stale lock older than _SETTINGS_LOCK_STALE_SECONDS is reclaimed cleanly.
+        os.mkdir(lock_dir)
+        os.utime(lock_dir, (1, 1))
+        file_guard.write_checked_text(
+            self.settings,
+            '{\n  "theme": "light",\n  "bots": { "enabled": false }\n}\n',
+        )
+        self.assertIn('"theme": "light"', self.settings.read_text(encoding="utf-8"))
+        self.assertFalse(lock_dir.exists())
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ import stat
 import sys
 import sysconfig
 import threading
+import time
 from collections.abc import Iterator
 from typing import Any
 
@@ -56,6 +57,9 @@ _PROJECT_SETTINGS_DIR_SUFFIXES: tuple[str, ...] = (
     os.path.normcase(os.sep + ".prime"),
 )
 _MISSING = object()
+_SETTINGS_LOCK_STALE_SECONDS = 10.0
+_SETTINGS_LOCK_MAX_ATTEMPTS = 10
+_SETTINGS_LOCK_RETRY_SECONDS = 0.02
 
 _lock = threading.Lock()
 _hook_registered = False
@@ -63,6 +67,10 @@ _enabled = False
 _read_snapshots: dict[str, tuple[int, int]] = {}
 _pinned_global_settings_candidates: set[str] = set()
 _pinned_global_settings_paths: set[str] = set()
+_pinned_project_settings_candidates: set[str] = set()
+_pinned_project_settings_paths: set[str] = set()
+_settings_process_locks: dict[str, threading.Lock] = {}
+_orig_os_open: Any = None
 _suppress_depth: contextvars.ContextVar[int] = contextvars.ContextVar(
     "_rlm_file_guard_suppress_depth",
     default=0,
@@ -187,13 +195,89 @@ def _protected_global_settings_paths() -> tuple[str, ...]:
     return tuple(resolved)
 
 
+def _project_settings_candidates_from_cwd() -> tuple[str, ...]:
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        return ()
+    out: list[str] = []
+    seen_dirs: set[str] = set()
+    for start in (cwd, os.path.realpath(cwd)):
+        cur = os.path.abspath(start)
+        while True:
+            norm_dir = os.path.normcase(cur)
+            if norm_dir in seen_dirs:
+                break
+            seen_dirs.add(norm_dir)
+            prime_dir = os.path.join(cur, ".prime")
+            try:
+                has_prime = os.path.lexists(prime_dir)
+            except OSError:
+                has_prime = False
+            if has_prime:
+                for rel in (
+                    os.path.join(".prime", "agent", "settings.json"),
+                    os.path.join(".prime", "settings.json"),
+                ):
+                    candidate = os.path.join(cur, rel)
+                    try:
+                        logical = _logical_key(candidate)
+                    except (OSError, ValueError):
+                        continue
+                    if logical not in out:
+                        out.append(logical)
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+    return tuple(out)
+
+
+def _pin_project_settings_path(logical: str, canonical: str) -> None:
+    with _lock:
+        _pinned_project_settings_candidates.add(logical)
+        _pinned_project_settings_paths.add(logical)
+        _pinned_project_settings_paths.add(canonical)
+
+
+def _pin_current_project_settings_paths() -> None:
+    candidates = _project_settings_candidates_from_cwd()
+    resolved: set[str] = set()
+    for candidate in candidates:
+        resolved.add(candidate)
+        try:
+            resolved.add(_canonical_key(candidate))
+        except (OSError, ValueError):
+            pass
+    with _lock:
+        _pinned_project_settings_candidates.update(candidates)
+        _pinned_project_settings_paths.update(resolved)
+
+
+def _protected_project_settings_paths() -> tuple[str, ...]:
+    with _lock:
+        pinned_candidates = tuple(_pinned_project_settings_candidates)
+        resolved = set(_pinned_project_settings_paths)
+    for candidate in (*pinned_candidates, *_project_settings_candidates_from_cwd()):
+        resolved.add(candidate)
+        try:
+            resolved.add(_canonical_key(candidate))
+        except (OSError, ValueError):
+            pass
+    return tuple(resolved)
+
+
 def _is_protected_settings_keys(logical: str, canonical: str) -> bool:
     global_paths = _protected_global_settings_paths()
     if logical in global_paths or canonical in global_paths:
         return True
-    return logical.endswith(_PROJECT_SETTINGS_SUFFIXES) or canonical.endswith(
-        _PROJECT_SETTINGS_SUFFIXES
-    )
+    if logical.endswith(_PROJECT_SETTINGS_SUFFIXES):
+        _pin_project_settings_path(logical, canonical)
+        return True
+    if canonical.endswith(_PROJECT_SETTINGS_SUFFIXES):
+        return True
+    project_paths = _protected_project_settings_paths()
+    return logical in project_paths or canonical in project_paths
 
 
 def _is_protected_settings_dir_keys(logical: str, canonical: str) -> bool:
@@ -288,6 +372,103 @@ def check_settings_edit(
         )
 
 
+def _settings_lock_target(path_str: str) -> str:
+    keys = _path_keys(path_str, expand_user=False)
+    if keys is None:
+        return path_str
+    logical, canonical = keys
+    with _lock:
+        pinned_candidates = tuple(_pinned_global_settings_candidates)
+    for candidate in (*pinned_candidates, *_global_settings_candidates_from_env()):
+        if logical == candidate:
+            return candidate
+        try:
+            if _canonical_key(candidate) == canonical:
+                return candidate
+        except (OSError, ValueError):
+            pass
+    return os.path.realpath(path_str)
+
+
+def _settings_process_lock(lock_key: str) -> threading.Lock:
+    with _lock:
+        plock = _settings_process_locks.get(lock_key)
+        if plock is None:
+            plock = threading.Lock()
+            _settings_process_locks[lock_key] = plock
+        return plock
+
+
+def _create_lock_dir(lock_path: str) -> int:
+    os.mkdir(lock_path)
+    try:
+        now_ms = int(time.time() * 1000)
+        probe_sec = (now_ms + 999) // 1000
+        probe_ns = probe_sec * 1_000_000_000 + 5_000_000
+        os.utime(lock_path, ns=(probe_ns, probe_ns))
+        return os.lstat(lock_path).st_mtime_ns
+    except BaseException:
+        try:
+            os.rmdir(lock_path)
+        except OSError:
+            pass
+        raise
+
+
+def _try_reclaim_stale_lock_dir(lock_path: str) -> bool:
+    try:
+        st = os.lstat(lock_path)
+    except FileNotFoundError:
+        return True
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+    age = time.time() - (st.st_mtime_ns / 1_000_000_000)
+    if age <= _SETTINGS_LOCK_STALE_SECONDS:
+        return False
+    try:
+        if os.lstat(lock_path).st_mtime_ns != st.st_mtime_ns:
+            return False
+        os.rmdir(lock_path)
+        return True
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
+@contextlib.contextmanager
+def _settings_file_lock(path_str: str) -> Iterator[None]:
+    """Serialize settings read/validate/write with FileSettingsStorage's {file}.lock protocol."""
+    target = _settings_lock_target(path_str)
+    lock_path = f"{target}.lock"
+    plock = _settings_process_lock(os.path.normcase(os.path.realpath(target)) + ".lock")
+    with plock:
+        created_mtime_ns: int | None = None
+        for attempt in range(_SETTINGS_LOCK_MAX_ATTEMPTS):
+            try:
+                created_mtime_ns = _create_lock_dir(lock_path)
+                break
+            except FileExistsError:
+                if _try_reclaim_stale_lock_dir(lock_path):
+                    try:
+                        created_mtime_ns = _create_lock_dir(lock_path)
+                        break
+                    except FileExistsError:
+                        pass
+                if attempt + 1 < _SETTINGS_LOCK_MAX_ATTEMPTS:
+                    time.sleep(_SETTINGS_LOCK_RETRY_SECONDS)
+        if created_mtime_ns is None:
+            raise BlockingIOError(f"Failed to acquire settings lock: {lock_path}")
+        try:
+            yield
+        finally:
+            try:
+                if os.lstat(lock_path).st_mtime_ns == created_mtime_ns:
+                    os.rmdir(lock_path)
+            except OSError:
+                pass
+
+
 def write_checked_text(
     path: str | os.PathLike[str],
     new_content: str,
@@ -297,39 +478,43 @@ def write_checked_text(
 ) -> None:
     """Validate protected settings keys against disk and write ``new_content``.
 
-    Always reads the current on-disk contents before validating and scopes the
-    internal write allowance strictly to the single write call so callers can
-    never obtain an unrestricted settings-write exemption.
+    Always reads the current on-disk contents before validating, serializes
+    against ``FileSettingsStorage`` using the ``{file}.lock`` directory lock,
+    and scopes the internal write allowance strictly to the single write call so
+    callers can never obtain an unrestricted settings-write exemption.
     """
     if type(new_content) is not str:
         raise TypeError("new_content must be a str")
     raw_path = os.fspath(path)
     path_str = os.path.expanduser(raw_path)
     if not is_protected_settings_path(path_str):
+        new_content.encode(encoding)
         with open(path_str, "w", encoding=encoding) as fh:
             fh.write(new_content)
         return
-    try:
-        with suppress():
-            with open(path_str, "r", encoding=encoding) as fh:
-                current_content = fh.read()
-    except FileNotFoundError:
-        current_content = "{}"
-    check_settings_edit(
-        path_str,
-        current_content,
-        new_content,
-        display_path=display_path if display_path is not None else raw_path,
-    )
-    keys = _path_keys(path_str, expand_user=False)
-    allowed_keys = frozenset(keys) if keys is not None else frozenset()
-    current = _allowed_settings_writes.get()
-    token = _allowed_settings_writes.set(current | allowed_keys)
-    try:
-        with open(path_str, "w", encoding=encoding) as fh:
-            fh.write(new_content)
-    finally:
-        _allowed_settings_writes.reset(token)
+    with _settings_file_lock(path_str):
+        try:
+            with suppress():
+                with open(path_str, "r", encoding=encoding) as fh:
+                    current_content = fh.read()
+        except FileNotFoundError:
+            current_content = "{}"
+        check_settings_edit(
+            path_str,
+            current_content,
+            new_content,
+            display_path=display_path if display_path is not None else raw_path,
+        )
+        new_content.encode(encoding)
+        keys = _path_keys(path_str, expand_user=False)
+        allowed_keys = frozenset(keys) if keys is not None else frozenset()
+        current = _allowed_settings_writes.get()
+        token = _allowed_settings_writes.set(current | allowed_keys)
+        try:
+            with open(path_str, "w", encoding=encoding) as fh:
+                fh.write(new_content)
+        finally:
+            _allowed_settings_writes.reset(token)
 
 
 def _is_fast_ignored(path_str: str) -> bool:
@@ -375,9 +560,9 @@ def _resolve_dir_fd(dir_fd: int) -> str | None:
     if sys.platform == "darwin" and fcntl is not None:
         try:
             f_getpath = getattr(fcntl, "F_GETPATH", 50)
-            raw = fcntl.fcntl(dir_fd, f_getpath, b"\x00" * 4096)
+            raw = fcntl.fcntl(dir_fd, f_getpath, b"\x00" * 1024)
             return os.fsdecode(raw.split(b"\x00", 1)[0])
-        except OSError:
+        except (OSError, ValueError):
             return None
     return None
 
@@ -473,11 +658,15 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
         return
     if _is_write_open(mode, flags):
         _block_direct_settings_mutation(path)
-    if _suppress_depth.get() > 0 or not _is_read_open(mode, flags):
-        return
     try:
         path_str = os.fsdecode(path)
     except (TypeError, ValueError):
+        return
+    if path_str and path_str.lower().endswith("settings.json"):
+        keys = _path_keys(path_str, expand_user=False)
+        if keys is not None and keys[0].endswith(_PROJECT_SETTINGS_SUFFIXES):
+            _pin_project_settings_path(*keys)
+    if _suppress_depth.get() > 0 or not _is_read_open(mode, flags):
         return
     if not path_str or _is_fast_ignored(path_str):
         return
@@ -494,15 +683,60 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
         _read_snapshots[canonical] = snapshot
 
 
+def _guarded_os_open(
+    path: Any,
+    flags: int,
+    mode: int = 0o777,
+    *,
+    dir_fd: int | None = None,
+) -> int:
+    if _enabled and _has_dir_fd(dir_fd):
+        if _is_write_open(None, flags):
+            resolved = _resolve_audit_path(path, dir_fd, operation="os.open")
+            _block_direct_settings_mutation(resolved)
+        else:
+            try:
+                path_str = os.fsdecode(path)
+            except (TypeError, ValueError):
+                path_str = ""
+            if path_str.lower().endswith("settings.json"):
+                base_dir = _resolve_dir_fd(dir_fd)
+                if base_dir is not None:
+                    keys = _path_keys(os.path.join(base_dir, path_str), expand_user=False)
+                    if keys is not None and keys[0].endswith(_PROJECT_SETTINGS_SUFFIXES):
+                        _pin_project_settings_path(*keys)
+    orig = _orig_os_open
+    assert orig is not None
+    if dir_fd is None:
+        return orig(path, flags, mode)
+    return orig(path, flags, mode, dir_fd=dir_fd)
+
+
+def _install_os_open_guard() -> None:
+    global _orig_os_open
+    if _orig_os_open is None:
+        _orig_os_open = os.open
+        _guarded_os_open.__name__ = getattr(_orig_os_open, "__name__", "open")
+        _guarded_os_open.__doc__ = getattr(_orig_os_open, "__doc__", None)
+    if os.open is not _guarded_os_open:
+        os.open = _guarded_os_open  # type: ignore[assignment]
+    if os.name == "posix":
+        posix_mod = sys.modules.get("posix")
+        if posix_mod is not None and getattr(posix_mod, "open", None) is not _guarded_os_open:
+            posix_mod.open = _guarded_os_open  # type: ignore[assignment]
+
+
 def install() -> None:
     """Enable the read-before-edit tracker and register the audit hook once."""
     global _hook_registered, _enabled
     _get_ignored_prefixes()
     _pin_current_global_settings_paths()
+    _pin_current_project_settings_paths()
     with _lock:
         if not _hook_registered:
             sys.addaudithook(_audit_hook)
             _hook_registered = True
+        _install_os_open_guard()
         _enabled = True
 
 
@@ -515,6 +749,8 @@ def disable(*, clear: bool = True) -> None:
             _read_snapshots.clear()
             _pinned_global_settings_candidates.clear()
             _pinned_global_settings_paths.clear()
+            _pinned_project_settings_candidates.clear()
+            _pinned_project_settings_paths.clear()
 
 
 def reset() -> None:
@@ -587,3 +823,4 @@ def record_written(path: str | os.PathLike[str]) -> None:
 
 
 _pin_current_global_settings_paths()
+_pin_current_project_settings_paths()
