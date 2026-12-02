@@ -2096,5 +2096,167 @@ class CompletionNoticeGateTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls[0]["type"], "bash.completed")
 
 
+class StopProvenanceNoticeTest(unittest.IsolatedAsyncioTestCase):
+    """Explicit .kill() stop provenance in bash.completed notices (#4266)."""
+
+    async def _collect_notice(self, handle):
+        from rlm import repl
+
+        calls = []
+
+        async def host_request(payload):
+            calls.append(payload)
+            return {"status": "ok"}
+
+        cell_finished = asyncio.Event()
+        cell_finished.set()
+        activity = {"id": handle._activity_id, "pid": handle.pid, "active": True}
+        with mock.patch.object(repl, "is_active", return_value=True), mock.patch.object(
+            repl, "host_request", side_effect=host_request
+        ):
+            await handle._notify_background_completion(cell_finished, activity)
+        self.assertEqual(len(calls), 1)
+        return calls[0]
+
+    async def test_explicit_kill_sets_stopped_provenance_and_keeps_raw_exit_code(self):
+        handle = bash("sleep 30")
+        self.assertTrue(handle.running)
+        handle.kill(grace=0.25)
+        payload = await self._collect_notice(handle)
+        self.assertEqual(payload["type"], "bash.completed")
+        self.assertNotEqual(payload["exitCode"], 0)
+        self.assertTrue(payload.get("stopped"))
+
+    async def test_natural_nonzero_exit_does_not_set_stopped_provenance(self):
+        handle = bash("exit 1")
+        payload = await self._collect_notice(handle)
+        self.assertEqual(payload["exitCode"], 1)
+        self.assertNotIn("stopped", payload)
+
+    async def test_external_kill_does_not_set_stopped_provenance(self):
+        if not bash_module._IS_POSIX:
+            self.skipTest("POSIX external signal test")
+        handle = bash("sleep 30")
+        try:
+            os.kill(handle.pid, signal.SIGTERM)
+            payload = await self._collect_notice(handle)
+        finally:
+            handle.kill(signal.SIGKILL)
+        self.assertNotEqual(payload["exitCode"], 0)
+        self.assertNotIn("stopped", payload)
+
+    async def test_exit_zero_remains_unchanged_after_kill(self):
+        if not bash_module._IS_POSIX:
+            self.skipTest("POSIX trap test")
+        # Even when a command traps SIGTERM and exits 0 cleanly, exit 0 stays
+        # an ordinary success without stopped provenance.
+        handle = bash("trap 'exit 0' TERM; echo ready; sleep 30 & wait")
+        deadline = time.monotonic() + 5
+        while "ready" not in handle.output() and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        handle.kill(grace=0.5)
+        payload = await self._collect_notice(handle)
+        self.assertEqual(payload["exitCode"], 0)
+        self.assertNotIn("stopped", payload)
+
+    async def test_descendant_cleanup_kill_does_not_relabel_settled_foreground_result(self):
+        if not bash_module._IS_POSIX:
+            self.skipTest("POSIX foreground status channel test")
+        # Foreground finishes with exit 1 while a background sleeper keeps the
+        # process group alive; calling kill() to clean up the sleeper must not
+        # retroactively mark the already-settled foreground exit 1 as stopped.
+        handle = bash("sleep 30 >/dev/null 2>&1 & false")
+        try:
+            result = await asyncio.wait_for(handle._wait(), timeout=5)
+            self.assertEqual(result.exit_code, 1)
+            self.assertTrue(handle.running)
+            handle.kill(grace=0.25)
+            payload = await self._collect_notice(handle)
+        finally:
+            handle.kill(signal.SIGKILL)
+        self.assertEqual(payload["exitCode"], 1)
+        self.assertNotIn("stopped", payload)
+
+    async def test_late_kill_racing_natural_exit_does_not_set_stopped(self):
+        # Simulate a natural exit whose returncode is already observed before
+        # _finalize runs (for instance during _drain_grace): a late kill() must
+        # not relabel that natural exit as stopped.
+        gate = threading.Event()
+        entered = threading.Event()
+        real_drain = bash_module.BashHandle._drain_grace
+
+        def slow_drain(self_handle):
+            entered.set()
+            gate.wait(timeout=5)
+            return real_drain(self_handle)
+
+        with mock.patch.object(bash_module.BashHandle, "_drain_grace", slow_drain):
+            handle = bash("exit 1")
+            self.assertTrue(entered.wait(timeout=5))
+            handle.kill(grace=0.25)
+            gate.set()
+            payload = await self._collect_notice(handle)
+        self.assertEqual(payload["exitCode"], 1)
+        self.assertNotIn("stopped", payload)
+
+    async def test_windows_kill_distinguishes_exit_1_from_natural_exit_1(self):
+        # On Windows, TerminateJobObject(..., 1) yields raw exit code 1, the
+        # same numeric code as a natural exit 1. Stop provenance distinguishes
+        # the two while preserving raw exitCode == 1 on both.
+        procs = []
+
+        def terminate_with_exit_1(job):
+            for proc in procs:
+                if proc.spawn_job == job and proc.poll() is None:
+                    proc.terminate()
+            return True
+
+        with mock.patch.object(bash_module, "_IS_POSIX", False), mock.patch.object(
+            bash_module, "_shell", return_value="/bin/sh"
+        ), mock.patch.object(
+            bash_module._winjob, "spawn_in_job", _win_spawn(procs)
+        ), mock.patch.object(
+            bash_module._winjob, "create_job", side_effect=[101, 102, 103]
+        ), mock.patch.object(
+            bash_module._winjob, "terminate", side_effect=terminate_with_exit_1
+        ), mock.patch.object(
+            bash_module._winjob, "close"
+        ):
+            # 1. Explicit .kill() on a sleeping process, coerced to Windows exit code 1.
+            stopped = bash("trap 'exit 1' TERM; echo ready; sleep 30 & wait")
+            deadline = time.monotonic() + 5
+            while "ready" not in stopped.output() and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+            stopped.kill(grace=0.25)
+            stopped_payload = await self._collect_notice(stopped)
+            self.assertEqual(stopped_payload["exitCode"], 1)
+            self.assertTrue(stopped_payload.get("stopped"))
+
+            # 2. Natural exit 1 without .kill().
+            natural = bash("exit 1")
+            natural_payload = await self._collect_notice(natural)
+            self.assertEqual(natural_payload["exitCode"], 1)
+            self.assertNotIn("stopped", natural_payload)
+
+            # 3. Late .kill() after natural exit 1 already exited.
+            gate = threading.Event()
+            entered = threading.Event()
+            real_drain = bash_module.BashHandle._drain_grace
+
+            def slow_drain(self_handle):
+                entered.set()
+                gate.wait(timeout=5)
+                return real_drain(self_handle)
+
+            with mock.patch.object(bash_module.BashHandle, "_drain_grace", slow_drain):
+                raced = bash("exit 1")
+                self.assertTrue(entered.wait(timeout=5))
+                raced.kill(grace=0.25)
+                gate.set()
+                raced_payload = await self._collect_notice(raced)
+            self.assertEqual(raced_payload["exitCode"], 1)
+            self.assertNotIn("stopped", raced_payload)
+
+
 if __name__ == "__main__":
     unittest.main()

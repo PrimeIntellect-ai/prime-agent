@@ -36,11 +36,24 @@ impl KernelNotice {
     /// The `[bash-done]` notice for one finished detached command.
     #[must_use]
     pub fn bash_completion(pid: u32, command: &str, exit_code: i64) -> Self {
+        Self::bash_completion_with_provenance(pid, command, exit_code, false)
+    }
+
+    /// The `[bash-done]` notice for one finished detached command, carrying
+    /// explicit-stop provenance.
+    #[must_use]
+    pub fn bash_completion_with_provenance(
+        pid: u32,
+        command: &str,
+        exit_code: i64,
+        stopped: bool,
+    ) -> Self {
         Self {
-            row: messages::create_async_bash_completion_message(
+            row: messages::create_async_bash_completion_message_with_provenance(
                 pid,
                 command,
                 exit_code,
+                stopped,
                 crate::autonomous::now_millis(),
             ),
             preview_label: ASYNC_BASH_COMPLETION_PREVIEW_LABEL,
@@ -160,7 +173,8 @@ pub fn register_kernel_notice_host_handlers(
 }
 
 /// TS `createAsyncBashCompletionHostHandler` validation: a positive
-/// integer pid, a non-empty string command, an integer exit code. The
+/// integer pid, a non-empty string command, an integer exit code, and an
+/// optional boolean `stopped` flag from explicit `.kill()` provenance. The
 /// optional `outputTail` rides into the row's details, so an inbox wake
 /// row can show it.
 fn validate_completion(data: &Value) -> anyhow::Result<KernelNotice> {
@@ -169,7 +183,17 @@ fn validate_completion(data: &Value) -> anyhow::Result<KernelNotice> {
         .get("exitCode")
         .and_then(Value::as_i64)
         .ok_or_else(|| anyhow::anyhow!("bash.completed exitCode must be an integer"))?;
-    let mut notice = KernelNotice::bash_completion(consumed.pid, &consumed.command, exit_code);
+    let stopped = match data.get("stopped") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(stopped)) => *stopped,
+        Some(_) => anyhow::bail!("bash.completed stopped must be a boolean"),
+    };
+    let mut notice = KernelNotice::bash_completion_with_provenance(
+        consumed.pid,
+        &consumed.command,
+        exit_code,
+        stopped,
+    );
     if let (Some(details), Some(tail)) = (
         notice.row.details.as_mut(),
         data.get("outputTail").and_then(Value::as_str),
@@ -740,5 +764,56 @@ mod tests {
             "exitCode": "0",
         }))
         .is_err());
+        assert!(validate_completion(&serde_json::json!({
+            "type": "bash.completed",
+            "pid": 4321,
+            "command": "sleep 1",
+            "exitCode": 1,
+            "stopped": "yes",
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn completion_threads_explicit_stop_provenance_without_altering_exit_code() {
+        let stopped = validate_completion(&serde_json::json!({
+            "type": "bash.completed",
+            "pid": 4321,
+            "command": "sleep 30",
+            "exitCode": 1,
+            "stopped": true,
+        }))
+        .expect("stopped payload validates");
+        let details = stopped.row.details.as_ref().expect("details present");
+        assert_eq!(details["exitCode"], 1);
+        assert_eq!(details["stopped"], true);
+        assert!(matches!(
+            &stopped.row.content,
+            pa_types::ai::UserContent::Text(text)
+                if text.contains("[bash-done pid:4321 exit:1 stopped:true]")
+        ));
+
+        let natural_nonzero = validate_completion(&completed_payload(4321, "exit 1", 1))
+            .expect("natural nonzero validates");
+        let details = natural_nonzero
+            .row
+            .details
+            .as_ref()
+            .expect("details present");
+        assert_eq!(details["exitCode"], 1);
+        assert!(details.get("stopped").is_none());
+
+        // Exit 0 stays normal even if stopped is true on the wire.
+        let zero = validate_completion(&serde_json::json!({
+            "type": "bash.completed",
+            "pid": 4321,
+            "command": "true",
+            "exitCode": 0,
+            "stopped": true,
+        }))
+        .expect("exit 0 validates");
+        let details = zero.row.details.as_ref().expect("details present");
+        assert_eq!(details["exitCode"], 0);
+        assert!(details.get("stopped").is_none());
     }
 }

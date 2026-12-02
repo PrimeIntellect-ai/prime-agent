@@ -219,18 +219,41 @@ pub fn create_async_bash_completion_message(
     exit_code: i64,
     timestamp: u64,
 ) -> pa_types::session::CustomMessage {
+    create_async_bash_completion_message_with_provenance(pid, command, exit_code, false, timestamp)
+}
+
+/// Detached kernel bash completion notice with optional explicit-stop
+/// provenance: the `[bash-done pid:N exit:M]` (or
+/// `[bash-done pid:N exit:M stopped:true]`) header plus the JSON-encoded
+/// command. A later kernel read that reaches the model first withdraws it
+/// through its details (`bash.consumed`).
+#[must_use]
+pub fn create_async_bash_completion_message_with_provenance(
+    pid: u32,
+    command: &str,
+    exit_code: i64,
+    stopped: bool,
+    timestamp: u64,
+) -> pa_types::session::CustomMessage {
+    let stopped = stopped && exit_code != 0;
     // TS `JSON.stringify(details.command)`: the quoted, escaped command.
     let encoded_command = serde_json::to_string(command).unwrap_or_default();
-    let content = format!("[bash-done pid:{pid} exit:{exit_code}]\n\nCommand: {encoded_command}");
+    let stopped_token = if stopped { " stopped:true" } else { "" };
+    let content = format!(
+        "[bash-done pid:{pid} exit:{exit_code}{stopped_token}]\n\nCommand: {encoded_command}"
+    );
+    let mut details = serde_json::Map::new();
+    details.insert("pid".to_string(), serde_json::json!(pid));
+    details.insert("command".to_string(), serde_json::json!(command));
+    details.insert("exitCode".to_string(), serde_json::json!(exit_code));
+    if stopped {
+        details.insert("stopped".to_string(), serde_json::json!(true));
+    }
     pa_types::session::CustomMessage {
         custom_type: ASYNC_BASH_COMPLETION_CUSTOM_TYPE.to_string(),
         content: UserContent::Text(content),
         display: true,
-        details: Some(serde_json::json!({
-            "pid": pid,
-            "command": command,
-            "exitCode": exit_code,
-        })),
+        details: Some(serde_json::Value::Object(details)),
         timestamp,
         rest: serde_json::Map::default(),
     }
@@ -924,6 +947,30 @@ state
             if text.starts_with("[bash-done pid:11 exit:2]\n\nCommand: \"echo \\\"done\\\" && exit 2\"")));
         let details = message.details.unwrap();
         assert_eq!(details["exitCode"], 2);
+        assert!(details.get("stopped").is_none());
+
+        // Explicit-stop provenance preserves raw exitCode while annotating stopped.
+        let stopped_win =
+            create_async_bash_completion_message_with_provenance(42, "sleep 30", 1, true, 3_000);
+        assert_eq!(
+            stopped_win.content,
+            UserContent::Text(
+                "[bash-done pid:42 exit:1 stopped:true]\n\nCommand: \"sleep 30\"".to_string()
+            )
+        );
+        let details = stopped_win.details.unwrap();
+        assert_eq!(details["exitCode"], 1);
+        assert_eq!(details["stopped"], true);
+
+        // Exit 0 remains unchanged even when stopped is passed as true.
+        let zero = create_async_bash_completion_message_with_provenance(43, "true", 0, true, 4_000);
+        assert_eq!(
+            zero.content,
+            UserContent::Text("[bash-done pid:43 exit:0]\n\nCommand: \"true\"".to_string())
+        );
+        let details = zero.details.unwrap();
+        assert_eq!(details["exitCode"], 0);
+        assert!(details.get("stopped").is_none());
     }
 
     #[test]

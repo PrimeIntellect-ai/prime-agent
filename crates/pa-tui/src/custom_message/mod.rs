@@ -111,6 +111,17 @@ pub struct AgentMessageRow {
     pub message: String,
 }
 
+/// Visual outcome tier of a standalone background completion row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellCompletionOutcome {
+    /// Completed normally (`✓`, muted).
+    Finished,
+    /// Explicitly stopped (`○`, muted — distinct from both normal success and failure).
+    Stopped,
+    /// Failed with an error or unexpected nonzero exit (`✗`, error).
+    Failed,
+}
+
 /// One background completion row, standalone form (the TS live path attaches
 /// the completion to a tool card, which the Rust engine never emits): a
 /// background shell command's or an auto-backgrounded cell's. Collapsed it
@@ -119,7 +130,7 @@ pub struct AgentMessageRow {
 pub struct ShellCompletionRow {
     /// The summary after the mark (`Background shell command finished`).
     pub label: String,
-    pub failed: bool,
+    pub outcome: ShellCompletionOutcome,
     /// Raw content (`[bash-done pid:N exit:M] ...`, `[cell-done id:… status:…] ...`).
     pub content: String,
 }
@@ -429,6 +440,7 @@ fn shell_completion_row(message: &Value, details: &Value) -> ShellCompletionRow 
     let pid = details.get("pid").and_then(Value::as_i64);
     let command = details.get("command").and_then(Value::as_str);
     let exit_code = details.get("exitCode").and_then(Value::as_i64);
+    let stopped = details.get("stopped").and_then(Value::as_bool) == Some(true);
     let valid = details.is_object()
         && pid.is_some_and(|pid| pid > 0)
         && command.is_some()
@@ -436,7 +448,7 @@ fn shell_completion_row(message: &Value, details: &Value) -> ShellCompletionRow 
     if !valid {
         return ShellCompletionRow {
             label: "Background shell command finished".to_string(),
-            failed: false,
+            outcome: ShellCompletionOutcome::Finished,
             content: match message.get("content") {
                 Some(Value::String(_)) => custom_content_text(message),
                 Some(value) => serde_json::to_string(value).unwrap_or_default(),
@@ -444,13 +456,23 @@ fn shell_completion_row(message: &Value, details: &Value) -> ShellCompletionRow 
             },
         };
     }
-    let failed = exit_code != Some(0);
+    let (label, outcome) = match exit_code {
+        Some(0) | None => (
+            "Background shell command finished".to_string(),
+            ShellCompletionOutcome::Finished,
+        ),
+        Some(code) if stopped => (
+            format!("Background shell command stopped \u{b7} exit {code}"),
+            ShellCompletionOutcome::Stopped,
+        ),
+        Some(code) => (
+            format!("Background shell command failed \u{b7} exit {code}"),
+            ShellCompletionOutcome::Failed,
+        ),
+    };
     ShellCompletionRow {
-        label: match exit_code {
-            Some(code) if failed => format!("Background shell command failed \u{b7} exit {code}"),
-            _ => "Background shell command finished".to_string(),
-        },
-        failed,
+        label,
+        outcome,
         content: custom_content_text(message),
     }
 }
@@ -495,7 +517,11 @@ fn cell_completion_row(message: &Value, details: &Value) -> ShellCompletionRow {
     };
     ShellCompletionRow {
         label,
-        failed: status != "ok",
+        outcome: if status == "ok" {
+            ShellCompletionOutcome::Finished
+        } else {
+            ShellCompletionOutcome::Failed
+        },
         content,
     }
 }
@@ -514,7 +540,11 @@ fn factory_progress_row(message: &Value, details: &Value) -> ShellCompletionRow 
     }
     ShellCompletionRow {
         label,
-        failed: kind != "finished",
+        outcome: if kind == "finished" {
+            ShellCompletionOutcome::Finished
+        } else {
+            ShellCompletionOutcome::Failed
+        },
         content: custom_content_text(message),
     }
 }
@@ -762,12 +792,49 @@ mod tests {
         assert!(matches!(
             completion(json!({ "pid": 4371, "command": "ls", "exitCode": 0 })).as_slice(),
             [ChatEntry::ShellCompletion(row)]
-                if row.label == "Background shell command finished" && !row.failed
+                if row.label == "Background shell command finished"
+                    && row.outcome == ShellCompletionOutcome::Finished
         ));
         assert!(matches!(
             completion(json!({ "pid": 4371, "command": "ls", "exitCode": 2 })).as_slice(),
             [ChatEntry::ShellCompletion(row)]
-                if row.label == "Background shell command failed \u{b7} exit 2" && row.failed
+                if row.label == "Background shell command failed \u{b7} exit 2"
+                    && row.outcome == ShellCompletionOutcome::Failed
+        ));
+        // Explicit .kill() provenance distinguishes a stopped shell from a
+        // natural nonzero exit (including Windows raw exit code 1 and POSIX
+        // signal codes) while keeping the raw exit code visible.
+        assert!(matches!(
+            completion(json!({ "pid": 4371, "command": "sleep 30", "exitCode": 1, "stopped": true })).as_slice(),
+            [ChatEntry::ShellCompletion(row)]
+                if row.label == "Background shell command stopped \u{b7} exit 1"
+                    && row.outcome == ShellCompletionOutcome::Stopped
+        ));
+        assert!(matches!(
+            completion(json!({ "pid": 4371, "command": "sleep 30", "exitCode": -15, "stopped": true })).as_slice(),
+            [ChatEntry::ShellCompletion(row)]
+                if row.label == "Background shell command stopped \u{b7} exit -15"
+                    && row.outcome == ShellCompletionOutcome::Stopped
+        ));
+        // External kill or natural exit 1 without explicit stop provenance still renders as failure.
+        assert!(matches!(
+            completion(json!({ "pid": 4371, "command": "sleep 30", "exitCode": 1 })).as_slice(),
+            [ChatEntry::ShellCompletion(row)]
+                if row.label == "Background shell command failed \u{b7} exit 1"
+                    && row.outcome == ShellCompletionOutcome::Failed
+        ));
+        assert!(matches!(
+            completion(json!({ "pid": 4371, "command": "sleep 30", "exitCode": -15, "stopped": false })).as_slice(),
+            [ChatEntry::ShellCompletion(row)]
+                if row.label == "Background shell command failed \u{b7} exit -15"
+                    && row.outcome == ShellCompletionOutcome::Failed
+        ));
+        // Exit 0 remains unchanged even if stopped is present in details.
+        assert!(matches!(
+            completion(json!({ "pid": 4371, "command": "sleep 30", "exitCode": 0, "stopped": true })).as_slice(),
+            [ChatEntry::ShellCompletion(row)]
+                if row.label == "Background shell command finished"
+                    && row.outcome == ShellCompletionOutcome::Finished
         ));
         // An invalid details block keeps the default finished row and the JSON
         // content fallback.
@@ -782,7 +849,7 @@ mod tests {
             entries.as_slice(),
             [ChatEntry::ShellCompletion(row)]
                 if row.label == "Background shell command finished"
-                    && !row.failed
+                    && row.outcome == ShellCompletionOutcome::Finished
                     && row.content.starts_with("[{")
         ));
     }
@@ -806,7 +873,7 @@ mod tests {
             panic!("{entries:?}");
         };
         assert_eq!(row.label, "Background cell finished \u{b7} 339.9s");
-        assert!(!row.failed);
+        assert_eq!(row.outcome, ShellCompletionOutcome::Finished);
         assert_eq!(
             row.content,
             "[cell-done id:c1 status:ok duration:339.9s]\n\nplotted\n[image/png \u{b7} 64\u{d7}32]"
@@ -822,7 +889,7 @@ mod tests {
             entries.as_slice(),
             [ChatEntry::ShellCompletion(row)]
                 if row.label == "Background cell failed \u{b7} 1.2s"
-                    && row.failed
+                    && row.outcome == ShellCompletionOutcome::Failed
                     && row.content.ends_with("ValueError: boom")
         ));
     }
@@ -841,13 +908,14 @@ mod tests {
         assert!(matches!(
             progress("finished").as_slice(),
             [ChatEntry::ShellCompletion(row)]
-                if row.label == "Factory run finished \u{b7} run-1" && !row.failed
+                if row.label == "Factory run finished \u{b7} run-1"
+                    && row.outcome == ShellCompletionOutcome::Finished
         ));
         assert!(matches!(
             progress("budget_exceeded").as_slice(),
             [ChatEntry::ShellCompletion(row)]
                 if row.label == "Factory run budget exceeded \u{b7} run-1"
-                    && row.failed
+                    && row.outcome == ShellCompletionOutcome::Failed
                     && row.content == "[factory-progress run:run-1] budget_exceeded: all nodes settled"
         ));
     }
@@ -996,7 +1064,7 @@ mod tests {
         };
         let shell = ShellCompletionRow {
             label: "Background shell command finished".to_string(),
-            failed: false,
+            outcome: ShellCompletionOutcome::Finished,
             content: body.clone(),
         };
         let panel = CustomPanelRow {
