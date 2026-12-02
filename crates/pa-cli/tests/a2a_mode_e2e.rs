@@ -1084,6 +1084,37 @@ fn server_restart_revives_persisted_context_against_existing_session_file() {
 }
 
 #[test]
+fn server_restart_cancels_orphaned_pending_choice_before_new_prompt() {
+    let ask_choice = r#"idx = await rlm.ask_user_choice("Which database?", ["Postgres", "SQLite"])
+print(f"CHOSEN={idx}")
+"#;
+    let script = json!({ "engine": "faux", "responses": [
+        { "content": [
+            { "type": "text", "text": "Need your input." },
+            { "type": "toolCall", "name": "ipython", "arguments": { "code": ask_choice } },
+        ] },
+        "fresh reply after crash",
+    ] });
+    let env = [("PRIME_AGENT_A2A_TOKEN", "orphan-choice-secret")];
+    let server = A2a::start(&script, None, &env);
+
+    // Put the context into INPUT_REQUIRED with a live unanswered ask_user_choice on the worker.
+    let paused = server.send("configure db", Some("ctx-orphan-choice"), &json!({}))["result"]
+        ["task"]
+        .clone();
+    assert_eq!(state(&paused), "TASK_STATE_INPUT_REQUIRED", "{paused}");
+
+    // Abruptly kill only the A2A server process (surviving worker still holds the pending choice),
+    // then start a fresh A2A server against the same daemon + a2a-contexts.json.
+    let restarted = server.restart(&script, &env, &[]);
+    let resumed = restarted.send("fresh prompt", Some("ctx-orphan-choice"), &json!({}))["result"]
+        ["task"]
+        .clone();
+    assert_eq!(state(&resumed), "TASK_STATE_COMPLETED", "{resumed}");
+    assert_eq!(artifact_text(&resumed), "fresh reply after crash");
+}
+
+#[test]
 fn rlm_heartbeat_create_is_blocked_in_a2a_sessions() {
     let try_heartbeat = r#"from pathlib import Path
 import rlm

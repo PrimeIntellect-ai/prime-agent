@@ -105,6 +105,9 @@ struct Context {
     crediting: bool,
     /// Held by the context's task flow for its whole turn.
     turn: Arc<tokio::sync::Mutex<()>>,
+    /// True for contexts restored from `a2a-contexts.json` until their first
+    /// attach stops any orphaned work left by an abrupt prior server exit.
+    restored_needs_reconcile: bool,
 }
 
 #[derive(Default)]
@@ -388,6 +391,7 @@ impl Server {
                     running: None,
                     crediting: false,
                     turn: Arc::default(),
+                    restored_needs_reconcile: false,
                 });
             state.tasks.admit(&task_id, client, message);
             let (first, frames) = state
@@ -788,12 +792,13 @@ impl Server {
     /// it; later tasks re-open its file (the daemon reuses a live worker and
     /// revives a passivated one) and attach.
     async fn host_session(&self, key: &ContextKey) -> Result<String, String> {
-        let (mut active, raw_file) = {
+        let (mut active, raw_file, needs_reconcile) = {
             let state = self.state();
             let context = &state.contexts[key];
             (
                 context.active_session_id.clone(),
                 context.session_file.clone(),
+                context.restored_needs_reconcile,
             )
         };
         // If a persisted session file disappeared after startup (or this
@@ -834,6 +839,20 @@ impl Server {
         attach_daemon_session(&self.link, &active)
             .await
             .map_err(|error| format!("{error:#}"))?;
+        if needs_reconcile {
+            if file.is_some() {
+                // First attach to a context restored from `a2a-contexts.json`:
+                // stop any orphaned turn, pending `ask_user_choice`, queued
+                // work, or child subagents left behind by an abrupt prior exit
+                // before admitting a new turn.
+                stop_task_work(&self.link, &active, None)
+                    .await
+                    .map_err(|error| format!("{error:#}"))?;
+            }
+            if let Some(context) = self.state().contexts.get_mut(key) {
+                context.restored_needs_reconcile = false;
+            }
+        }
         Ok(active)
     }
 
@@ -914,13 +933,14 @@ impl Server {
                     })
                     .await;
             }
-            let (state, error) = match stop_task_work(&server.link, &session, &admission_id).await {
-                Ok(()) => (TaskState::Canceled, None),
-                Err(error) => (
-                    TaskState::Failed,
-                    Some(format!("the cancel did not complete: {error:#}")),
-                ),
-            };
+            let (state, error) =
+                match stop_task_work(&server.link, &session, Some(&admission_id)).await {
+                    Ok(()) => (TaskState::Canceled, None),
+                    Err(error) => (
+                        TaskState::Failed,
+                        Some(format!("the cancel did not complete: {error:#}")),
+                    ),
+                };
             server.state().tasks.settle(&task, state, error)
         });
         stop.await.ok().flatten().ok_or(A2aError::TaskNotCancelable)
@@ -943,7 +963,7 @@ impl Server {
 async fn stop_task_work(
     link: &Arc<DaemonLink>,
     session: &str,
-    admission_id: &str,
+    admission_id: Option<&str>,
 ) -> anyhow::Result<()> {
     // A failed retire still stops the work; its error is reported last.
     let retired = link
@@ -956,7 +976,7 @@ async fn stop_task_work(
     let lease_key = uuid::Uuid::new_v4().to_string();
     let pause_id = acquire_session_input_pause(link, session, &lease_key).await?;
     let stopped = async {
-        stop_session_work(link, session, Some(admission_id)).await?;
+        stop_session_work(link, session, admission_id).await?;
         link.request_ok(DaemonCommand::WaitForHeadlessCompletion {
             id: None,
             active_session_id: session.to_string(),
@@ -1467,6 +1487,7 @@ fn load_persisted_contexts(path: &std::path::Path) -> (HashMap<ContextKey, Conte
                     running: None,
                     crediting: false,
                     turn: Arc::default(),
+                    restored_needs_reconcile: true,
                 },
             );
         }
@@ -1818,6 +1839,7 @@ mod tests {
                 }),
                 crediting: false,
                 turn: Arc::default(),
+                restored_needs_reconcile: false,
             },
         );
 
@@ -1978,6 +2000,7 @@ mod tests {
                 }),
                 crediting: true,
                 turn: Arc::default(),
+                restored_needs_reconcile: false,
             },
         );
         let status_watch = state.tasks.status_watch(&task_id).unwrap();

@@ -1515,6 +1515,10 @@ impl SessionEngine for AgentSessionEngine {
         if let Some(agent) = agent {
             agent.abort();
         }
+        // Settle any pending `rlm.ask_user_choice` waiters immediately so a
+        // kernel cell blocked on an unanswered choice unblocks without waiting
+        // on the interrupt/retirement grace window.
+        self.user_choices.cancel_all();
         // The session's kernel stops its current user cell too (attached or
         // detached): the run's own signal cannot reach a cell the run left
         // behind (an auto-backgrounded one), so the abort path targets the
