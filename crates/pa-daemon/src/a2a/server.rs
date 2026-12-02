@@ -22,8 +22,9 @@ use tokio::sync::broadcast;
 use super::jsonrpc::{self, A2aError};
 use super::tasks::{ContextKey, SubscribeError, Tasks};
 use super::types::{
-    parse_choice_selection, prompt_text, ChoiceSelectionError, ListTasksParams, Part, PartsError,
-    Role, SendMessageConfiguration, SendMessageRequest, StreamResponse, Task, TaskQuery, TaskState,
+    parse_choice_selection, prompt_text, ChoiceSelectionError, ListTasksParams, Message,
+    PartsError, Role, SendMessageConfiguration, SendMessageRequest, StreamResponse, Task,
+    TaskQuery, TaskState,
 };
 use crate::acp::daemon::{
     acquire_session_input_pause, attach_daemon_session, create_daemon_session,
@@ -194,138 +195,8 @@ impl Server {
 
     /// Only runs that count toward the running task reach it.
     fn on_session_event(&self, frame: &Value) {
-        let session = frame
-            .get("activeSessionId")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let event = frame.get("event").unwrap_or(&Value::Null);
-        let message = event.get("message");
-        let assistant = message
-            .and_then(|message| message.get("role"))
-            .and_then(Value::as_str)
-            == Some("assistant");
         let mut state = self.state();
-        let state = &mut *state;
-        let Some(context) = state
-            .sessions
-            .get(session)
-            .and_then(|key| state.contexts.get_mut(key))
-        else {
-            return;
-        };
-        let Some(running) = context.running.as_mut() else {
-            return;
-        };
-        match event.get("type").and_then(Value::as_str) {
-            Some("agent_start") => {
-                let own = event.get("clientAdmissionId").and_then(Value::as_str)
-                    == Some(running.admission_id.as_str());
-                running.started |= own;
-                context.crediting = own
-                    || running.started
-                        && event.get("continuation").and_then(Value::as_bool) == Some(true);
-                if context.crediting {
-                    running.run_error = None;
-                }
-                return;
-            }
-            Some("agent_end") => {
-                context.crediting = false;
-                return;
-            }
-            // Settlement matches by pending choiceId, so it still transitions
-            // INPUT_REQUIRED -> WORKING even if an asking cell backgrounded
-            // after `agent_end` while `WaitForIdle` waits for quiescence.
-            Some("user_choice_settled") => {
-                let settled_id = event.get("choiceId").and_then(Value::as_str);
-                if running
-                    .pending_choice
-                    .as_ref()
-                    .is_some_and(|pending| Some(pending.choice_id.as_str()) == settled_id)
-                {
-                    running.pending_choice = None;
-                    let task_id = running.task_id.as_str();
-                    state.tasks.resume_working(task_id);
-                }
-                return;
-            }
-            _ if !context.crediting => return,
-            _ => {}
-        }
-        let task_id = running.task_id.as_str();
-        match event.get("type").and_then(Value::as_str) {
-            Some("user_choice_requested") if !running.cancel_requested => {
-                let choice_id = event.get("choiceId").and_then(Value::as_str);
-                let question = event.get("question").and_then(Value::as_str);
-                let options: Option<Vec<String>> = event
-                    .get("options")
-                    .and_then(Value::as_array)
-                    .map(|items| {
-                        items
-                            .iter()
-                            .filter_map(|item| item.as_str().map(str::to_string))
-                            .collect()
-                    })
-                    .filter(|items: &Vec<String>| !items.is_empty());
-                if let (Some(choice_id), Some(question), Some(options)) =
-                    (choice_id, question, options)
-                {
-                    if state
-                        .tasks
-                        .require_input(task_id, choice_id, question, &options)
-                    {
-                        running.pending_choice = Some(PendingChoice {
-                            choice_id: choice_id.to_string(),
-                            options,
-                        });
-                    }
-                }
-            }
-            Some("turn_end") => {
-                let failed = message
-                    .filter(|message| {
-                        message.get("stopReason").and_then(Value::as_str) == Some("error")
-                    })
-                    .map(|message| {
-                        message
-                            .get("errorMessage")
-                            .and_then(Value::as_str)
-                            .unwrap_or("the turn failed")
-                    });
-                if let Some(error) = event.get("error").and_then(Value::as_str).or(failed) {
-                    running.run_error = Some(error.to_string());
-                }
-            }
-            Some("message_start") if assistant => state.tasks.assistant_message_start(task_id),
-            Some("message_update") => {
-                let stream = event.get("assistantMessageEvent");
-                if stream
-                    .and_then(|stream| stream.get("type"))
-                    .and_then(Value::as_str)
-                    == Some("text_delta")
-                {
-                    if let Some(delta) = stream
-                        .and_then(|stream| stream.get("delta"))
-                        .and_then(Value::as_str)
-                        .filter(|delta| !delta.is_empty())
-                    {
-                        state.tasks.text_delta(task_id, delta);
-                    }
-                }
-            }
-            Some("message_end") if assistant => {
-                let text: String = message
-                    .and_then(|message| message.get("content"))
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
-                    .filter_map(|block| block.get("text").and_then(Value::as_str))
-                    .collect();
-                state.tasks.assistant_message_end(task_id, &text);
-            }
-            _ => {}
-        }
+        apply_session_event(&mut state, frame);
     }
 
     /// Answer one request from the authenticated `client`.
@@ -452,15 +323,7 @@ impl Server {
         message.context_id = message.context_id.filter(|context| !context.is_empty());
         if let Some(referenced) = message.task_id.as_deref().filter(|task| !task.is_empty()) {
             return self
-                .continue_task_message(
-                    id,
-                    client,
-                    referenced,
-                    message.context_id.as_deref(),
-                    &message.parts,
-                    &config,
-                    streaming,
-                )
+                .continue_task_message(id, client, referenced, &message, &config, streaming)
                 .await;
         }
         let text = match prompt_text(&message.parts) {
@@ -554,17 +417,17 @@ impl Server {
     /// `contextId` is rejected. When the task is in `TASK_STATE_INPUT_REQUIRED`,
     /// the message answers the pending `rlm.ask_user_choice`; otherwise
     /// continuing a task is refused.
-    #[allow(clippy::too_many_arguments)]
     async fn continue_task_message(
         &self,
         id: Value,
         client: &str,
         task_id: &str,
-        context_id: Option<&str>,
-        parts: &[Part],
+        message: &Message,
         config: &SendMessageConfiguration,
         streaming: bool,
     ) -> Reply {
+        let context_id = message.context_id.as_deref();
+        let parts = &message.parts;
         let prepared = {
             let state = self.state();
             let (Some(task_state), Some(task_context_key)) = (
@@ -777,22 +640,35 @@ impl Server {
             .count()
     }
 
-    /// Atomically snapshot persisted `(client, contextId) -> session_file`
-    /// mappings to `<agent_dir>/a2a-contexts.json`.
-    async fn persist_contexts(&self) {
+    /// Merge one updated `(client, contextId) -> session_file` mapping into
+    /// `<agent_dir>/a2a-contexts.json` under a cross-process file lock so
+    /// concurrent `--mode a2a` servers sharing an `agent_dir` do not clobber
+    /// each other's persisted contexts.
+    async fn persist_context(&self, key: &ContextKey, session_file: Option<String>) {
         if self.persist_blocked {
             return;
         }
         let _guard = self.persist_lock.lock().await;
-        let persisted = {
-            let state = self.state();
-            snapshot_persisted_contexts(&state.contexts)
-        };
-        if let Err(error) = write_persisted_contexts(&self.contexts_path, &persisted) {
-            eprintln!(
-                "a2a: warning: could not persist {}: {error:#}",
-                self.contexts_path.display()
-            );
+        let path = self.contexts_path.clone();
+        let key = key.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            merge_persisted_context(&path, &key, session_file.as_deref())
+        })
+        .await;
+        match outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                eprintln!(
+                    "a2a: warning: could not persist {}: {error:#}",
+                    self.contexts_path.display()
+                );
+            }
+            Err(error) => {
+                eprintln!(
+                    "a2a: warning: context persistence task failed for {}: {error}",
+                    self.contexts_path.display()
+                );
+            }
         }
     }
 
@@ -923,7 +799,7 @@ impl Server {
         // rather than failing to open the missing path.
         let file =
             raw_file.filter(|path| !active.is_empty() || std::path::Path::new(path).is_file());
-        let mut should_persist = false;
+        let mut persist_update: Option<Option<String>> = None;
         if active.is_empty() || file.is_some() {
             let mut create = self.create.clone();
             if let DaemonCommand::Create { session_path, .. } = &mut create {
@@ -942,14 +818,14 @@ impl Server {
                 let context = state.contexts.get_mut(key).expect("contexts stay");
                 context.active_session_id.clone_from(&created);
                 if context.session_file != next_file {
-                    context.session_file = next_file;
-                    should_persist = true;
+                    context.session_file.clone_from(&next_file);
+                    persist_update = Some(next_file);
                 }
             }
             active = created;
         }
-        if should_persist {
-            self.persist_contexts().await;
+        if let Some(session_file) = persist_update {
+            self.persist_context(key, session_file).await;
         }
         attach_daemon_session(&self.link, &active)
             .await
@@ -1260,6 +1136,201 @@ fn ensure_a2a_execution_mode(mut create: DaemonCommand) -> DaemonCommand {
     create
 }
 
+/// Route one daemon session event frame into `state`.
+fn apply_session_event(state: &mut State, frame: &Value) {
+    let session = frame
+        .get("activeSessionId")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let event = frame.get("event").unwrap_or(&Value::Null);
+    let message = event.get("message");
+    let assistant = message
+        .and_then(|message| message.get("role"))
+        .and_then(Value::as_str)
+        == Some("assistant");
+    let Some(context) = state
+        .sessions
+        .get(session)
+        .and_then(|key| state.contexts.get_mut(key))
+    else {
+        return;
+    };
+    let Some(running) = context.running.as_mut() else {
+        return;
+    };
+    match event.get("type").and_then(Value::as_str) {
+        Some("agent_start") => {
+            let own = event.get("clientAdmissionId").and_then(Value::as_str)
+                == Some(running.admission_id.as_str());
+            running.started |= own;
+            context.crediting = own
+                || running.started
+                    && event.get("continuation").and_then(Value::as_bool) == Some(true);
+            if context.crediting {
+                running.run_error = None;
+            }
+            return;
+        }
+        Some("agent_end") => {
+            context.crediting = false;
+            return;
+        }
+        // Choice requests can arrive from a background cell after `agent_end`
+        // cleared `crediting` while `WaitForIdle` still waits for quiescence.
+        // Gate on `running.started` so runs ahead of this task cannot hijack it.
+        Some("user_choice_requested") => {
+            if running.started && !running.cancel_requested {
+                let choice_id = event.get("choiceId").and_then(Value::as_str);
+                let question = event.get("question").and_then(Value::as_str);
+                let options: Option<Vec<String>> = event
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| item.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .filter(|items: &Vec<String>| !items.is_empty());
+                if let (Some(choice_id), Some(question), Some(options)) =
+                    (choice_id, question, options)
+                {
+                    let task_id = running.task_id.as_str();
+                    if state
+                        .tasks
+                        .require_input(task_id, choice_id, question, &options)
+                    {
+                        running.pending_choice = Some(PendingChoice {
+                            choice_id: choice_id.to_string(),
+                            options,
+                        });
+                    }
+                }
+            }
+            return;
+        }
+        // Settlement matches by pending choiceId, so it still transitions
+        // INPUT_REQUIRED -> WORKING even if an asking cell backgrounded
+        // after `agent_end` while `WaitForIdle` waits for quiescence.
+        Some("user_choice_settled") => {
+            let settled_id = event.get("choiceId").and_then(Value::as_str);
+            if running
+                .pending_choice
+                .as_ref()
+                .is_some_and(|pending| Some(pending.choice_id.as_str()) == settled_id)
+            {
+                running.pending_choice = None;
+                let task_id = running.task_id.as_str();
+                state.tasks.resume_working(task_id);
+            }
+            return;
+        }
+        _ if !context.crediting => return,
+        _ => {}
+    }
+    let task_id = running.task_id.as_str();
+    match event.get("type").and_then(Value::as_str) {
+        Some("turn_end") => {
+            let failed = message
+                .filter(|message| {
+                    message.get("stopReason").and_then(Value::as_str) == Some("error")
+                })
+                .map(|message| {
+                    message
+                        .get("errorMessage")
+                        .and_then(Value::as_str)
+                        .unwrap_or("the turn failed")
+                });
+            if let Some(error) = event.get("error").and_then(Value::as_str).or(failed) {
+                running.run_error = Some(error.to_string());
+            }
+        }
+        Some("message_start") if assistant => state.tasks.assistant_message_start(task_id),
+        Some("message_update") => {
+            let stream = event.get("assistantMessageEvent");
+            if stream
+                .and_then(|stream| stream.get("type"))
+                .and_then(Value::as_str)
+                == Some("text_delta")
+            {
+                if let Some(delta) = stream
+                    .and_then(|stream| stream.get("delta"))
+                    .and_then(Value::as_str)
+                    .filter(|delta| !delta.is_empty())
+                {
+                    state.tasks.text_delta(task_id, delta);
+                }
+            }
+        }
+        Some("message_end") if assistant => {
+            let text: String = message
+                .and_then(|message| message.get("content"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|block| block.get("text").and_then(Value::as_str))
+                .collect();
+            state.tasks.assistant_message_end(task_id, &text);
+        }
+        _ => {}
+    }
+}
+
+fn contexts_lock_path(path: &std::path::Path) -> PathBuf {
+    let mut lock_os = path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    PathBuf::from(lock_os)
+}
+
+/// Exclusive cross-process OS file lock guarding read-modify-write updates to
+/// `a2a-contexts.json`.
+struct ContextsFileLock(std::fs::File);
+
+impl ContextsFileLock {
+    fn acquire(path: &std::path::Path) -> anyhow::Result<Self> {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        pa_core::platform::perms::create_dir_all_private(parent)?;
+        let lock_path = contexts_lock_path(path);
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true);
+        pa_core::platform::perms::set_private_mode(&mut options);
+        let file = options.open(&lock_path)?;
+        pa_core::platform::perms::restrict_open_file(&file)?;
+        pa_core::platform::lock_exclusive(&file)?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for ContextsFileLock {
+    fn drop(&mut self) {
+        let _ = pa_core::platform::unlock_file(&self.0);
+    }
+}
+
+fn read_persisted_contexts_locked(
+    path: &std::path::Path,
+) -> Result<Option<PersistedContexts>, String> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("could not read {}: {error}", path.display())),
+    };
+    let parsed: PersistedContexts = serde_json::from_str(&raw)
+        .map_err(|error| format!("could not parse {}: {error}", path.display()))?;
+    if parsed.version != CONTEXTS_FILE_VERSION {
+        return Err(format!(
+            "unsupported {} version {}",
+            path.display(),
+            parsed.version
+        ));
+    }
+    Ok(Some(parsed))
+}
+
 fn snapshot_persisted_contexts(contexts: &HashMap<ContextKey, Context>) -> PersistedContexts {
     let mut out = PersistedContexts {
         version: CONTEXTS_FILE_VERSION,
@@ -1278,41 +1349,40 @@ fn snapshot_persisted_contexts(contexts: &HashMap<ContextKey, Context>) -> Persi
 
 /// Load persisted `(client, contextId) -> session_file` entries from disk.
 /// Missing file returns empty with persistence enabled. Stale/missing session
-/// files are pruned gracefully. Corrupt or unreadable files warn, start empty,
-/// and return `persist_blocked = true` so the existing file is never silently
-/// clobbered.
+/// files are pruned gracefully under the cross-process file lock. Corrupt or
+/// unreadable files warn, start empty, and return `persist_blocked = true` so
+/// the existing file is never silently clobbered.
 fn load_persisted_contexts(path: &std::path::Path) -> (HashMap<ContextKey, Context>, bool) {
-    let raw = match std::fs::read_to_string(path) {
-        Ok(raw) => raw,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return (HashMap::new(), false);
-        }
-        Err(error) => {
-            eprintln!(
-                "a2a: warning: could not read {}: {error}; starting with empty context map (file left untouched)",
-                path.display()
-            );
-            return (HashMap::new(), true);
-        }
-    };
-    let parsed: PersistedContexts = match serde_json::from_str(&raw) {
-        Ok(parsed) => parsed,
-        Err(error) => {
-            eprintln!(
-                "a2a: warning: could not parse {}: {error}; starting with empty context map (file left untouched)",
-                path.display()
-            );
-            return (HashMap::new(), true);
-        }
-    };
-    if parsed.version != CONTEXTS_FILE_VERSION {
-        eprintln!(
-            "a2a: warning: unsupported {} version {}; starting with empty context map (file left untouched)",
-            path.display(),
-            parsed.version
-        );
-        return (HashMap::new(), true);
+    let lock_path = contexts_lock_path(path);
+    if matches!(
+        std::fs::metadata(path),
+        Err(ref error) if error.kind() == std::io::ErrorKind::NotFound
+    ) && matches!(
+        std::fs::metadata(&lock_path),
+        Err(ref error) if error.kind() == std::io::ErrorKind::NotFound
+    ) {
+        return (HashMap::new(), false);
     }
+    let _lock = match ContextsFileLock::acquire(path) {
+        Ok(lock) => lock,
+        Err(error) => {
+            eprintln!(
+                "a2a: warning: could not lock {}: {error:#}; starting with empty context map (file left untouched)",
+                path.display()
+            );
+            return (HashMap::new(), true);
+        }
+    };
+    let parsed = match read_persisted_contexts_locked(path) {
+        Ok(Some(parsed)) => parsed,
+        Ok(None) => return (HashMap::new(), false),
+        Err(message) => {
+            eprintln!(
+                "a2a: warning: {message}; starting with empty context map (file left untouched)"
+            );
+            return (HashMap::new(), true);
+        }
+    };
     let mut contexts = HashMap::new();
     let mut pruned = false;
     for (client, entries) in parsed.contexts {
@@ -1349,6 +1419,38 @@ fn load_persisted_contexts(path: &std::path::Path) -> (HashMap<ContextKey, Conte
         }
     }
     (contexts, false)
+}
+
+/// Merge one `(client, contextId) -> session_file` update into `path` under
+/// the cross-process file lock so independent `--mode a2a` servers sharing an
+/// `agent_dir` preserve each other's persisted mappings.
+fn merge_persisted_context(
+    path: &std::path::Path,
+    key: &ContextKey,
+    session_file: Option<&str>,
+) -> anyhow::Result<()> {
+    let _lock = ContextsFileLock::acquire(path)?;
+    let mut persisted = match read_persisted_contexts_locked(path) {
+        Ok(Some(existing)) => existing,
+        Ok(None) => PersistedContexts {
+            version: CONTEXTS_FILE_VERSION,
+            contexts: BTreeMap::new(),
+        },
+        Err(message) => anyhow::bail!("{message} (file left untouched)"),
+    };
+    if let Some(session_file) = session_file.filter(|s| !s.is_empty()) {
+        persisted
+            .contexts
+            .entry(key.client.clone())
+            .or_default()
+            .insert(key.id.clone(), session_file.to_string());
+    } else if let Some(client_entries) = persisted.contexts.get_mut(&key.client) {
+        client_entries.remove(&key.id);
+        if client_entries.is_empty() {
+            persisted.contexts.remove(&key.client);
+        }
+    }
+    write_persisted_contexts(path, &persisted)
 }
 
 fn write_persisted_contexts(
@@ -1515,5 +1617,262 @@ mod tests {
             panic!("expected Create");
         };
         assert_eq!(config.unwrap()["executionMode"], "a2a");
+    }
+
+    #[test]
+    fn merge_persisted_context_preserves_peer_servers_and_serializes_concurrent_writers() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let contexts_path = dir.path().join(CONTEXTS_FILE_NAME);
+
+        // Simulate multiple concurrent `--mode a2a` servers sharing one
+        // `agent_dir` writing distinct context mappings at the same time.
+        let writer_count = 8usize;
+        let mut handles = Vec::new();
+        for idx in 0..writer_count {
+            let path = contexts_path.clone();
+            let session_file = dir.path().join(format!("session-{idx}.jsonl"));
+            std::fs::write(&session_file, "{}\n").unwrap();
+            let session_str = session_file.to_string_lossy().to_string();
+            handles.push(std::thread::spawn(move || {
+                let key = ContextKey {
+                    client: format!("client-{}", idx % 3),
+                    id: format!("ctx-{idx}"),
+                };
+                merge_persisted_context(&path, &key, Some(&session_str)).unwrap();
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let (loaded, persist_blocked) = load_persisted_contexts(&contexts_path);
+        assert!(!persist_blocked);
+        assert_eq!(loaded.len(), writer_count);
+        for idx in 0..writer_count {
+            let key = ContextKey {
+                client: format!("client-{}", idx % 3),
+                id: format!("ctx-{idx}"),
+            };
+            let expected = dir.path().join(format!("session-{idx}.jsonl"));
+            assert_eq!(
+                loaded[&key].session_file.as_deref(),
+                Some(expected.to_string_lossy().as_ref())
+            );
+        }
+
+        // Updating one key preserves every peer server's mapping.
+        let replacement = dir.path().join("session-0-replaced.jsonl");
+        std::fs::write(&replacement, "{}\n").unwrap();
+        merge_persisted_context(
+            &contexts_path,
+            &ContextKey {
+                client: "client-0".into(),
+                id: "ctx-0".into(),
+            },
+            Some(&replacement.to_string_lossy()),
+        )
+        .unwrap();
+        let (reloaded, persist_blocked) = load_persisted_contexts(&contexts_path);
+        assert!(!persist_blocked);
+        assert_eq!(reloaded.len(), writer_count);
+        assert_eq!(
+            reloaded[&ContextKey {
+                client: "client-0".into(),
+                id: "ctx-0".into(),
+            }]
+                .session_file
+                .as_deref(),
+            Some(replacement.to_string_lossy().as_ref())
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(contexts_lock_path(&contexts_path))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+
+        // A corrupt file introduced on disk later must not be clobbered.
+        std::fs::write(&contexts_path, "{ corrupt").unwrap();
+        let err = merge_persisted_context(
+            &contexts_path,
+            &ContextKey {
+                client: "client-0".into(),
+                id: "ctx-extra".into(),
+            },
+            Some(&replacement.to_string_lossy()),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("file left untouched"));
+        assert_eq!(
+            std::fs::read_to_string(&contexts_path).unwrap(),
+            "{ corrupt"
+        );
+    }
+
+    #[test]
+    fn user_choice_requested_after_agent_end_transitions_task_to_input_required() {
+        let key = ContextKey {
+            client: "alice".into(),
+            id: "ctx-1".into(),
+        };
+        let session_id = "sess-1".to_string();
+        let task_id = "task-1".to_string();
+        let admission_id = "a2a-admission:test".to_string();
+
+        let mut state = State::default();
+        state.tasks.admit(
+            &task_id,
+            "alice",
+            Message {
+                message_id: "msg-1".into(),
+                context_id: Some("ctx-1".into()),
+                task_id: Some(task_id.clone()),
+                role: Role::User,
+                parts: vec![super::super::types::Part::text("run background choice")],
+                metadata: None,
+            },
+        );
+        assert!(state.tasks.start(&task_id));
+        state.sessions.insert(session_id.clone(), key.clone());
+        state.contexts.insert(
+            key.clone(),
+            Context {
+                active_session_id: session_id.clone(),
+                session_file: None,
+                running: Some(Running {
+                    task_id: task_id.clone(),
+                    admission_id: admission_id.clone(),
+                    cancel_requested: false,
+                    run_error: None,
+                    started: false,
+                    pending_choice: None,
+                }),
+                crediting: false,
+                turn: Arc::default(),
+            },
+        );
+
+        // Before this task's `agent_start` (`started == false`), a stray
+        // `user_choice_requested` from a prior run must not hijack the task.
+        apply_session_event(
+            &mut state,
+            &json!({
+                "activeSessionId": session_id,
+                "event": {
+                    "type": "user_choice_requested",
+                    "choiceId": "stale-choice",
+                    "question": "Stale?",
+                    "options": ["A", "B"],
+                }
+            }),
+        );
+        assert_eq!(state.tasks.state(&task_id), Some(TaskState::Working));
+        assert!(state.contexts[&key]
+            .running
+            .as_ref()
+            .unwrap()
+            .pending_choice
+            .is_none());
+
+        // Task's own turn starts and ends, clearing `crediting` while
+        // `WaitForIdle` still waits for background cells to settle.
+        apply_session_event(
+            &mut state,
+            &json!({
+                "activeSessionId": session_id,
+                "event": {
+                    "type": "agent_start",
+                    "clientAdmissionId": admission_id,
+                }
+            }),
+        );
+        apply_session_event(
+            &mut state,
+            &json!({
+                "activeSessionId": session_id,
+                "event": { "type": "agent_end" }
+            }),
+        );
+        assert!(!state.contexts[&key].crediting);
+        assert!(state.contexts[&key].running.as_ref().unwrap().started);
+
+        // A background cell now calls `rlm.ask_user_choice` after `agent_end`.
+        apply_session_event(
+            &mut state,
+            &json!({
+                "activeSessionId": session_id,
+                "event": {
+                    "type": "user_choice_requested",
+                    "choiceId": "bg-choice-1",
+                    "question": "Continue background job?",
+                    "options": ["Yes", "No"],
+                }
+            }),
+        );
+        assert_eq!(state.tasks.state(&task_id), Some(TaskState::InputRequired));
+        let pending = state.contexts[&key]
+            .running
+            .as_ref()
+            .unwrap()
+            .pending_choice
+            .as_ref()
+            .expect("pending choice recorded after agent_end");
+        assert_eq!(pending.choice_id, "bg-choice-1");
+        assert_eq!(pending.options, vec!["Yes".to_string(), "No".to_string()]);
+
+        // Settling the choice resumes WORKING.
+        apply_session_event(
+            &mut state,
+            &json!({
+                "activeSessionId": session_id,
+                "event": {
+                    "type": "user_choice_settled",
+                    "choiceId": "bg-choice-1",
+                }
+            }),
+        );
+        assert_eq!(state.tasks.state(&task_id), Some(TaskState::Working));
+        assert!(state.contexts[&key]
+            .running
+            .as_ref()
+            .unwrap()
+            .pending_choice
+            .is_none());
+
+        // Once cancellation has been requested, late choice requests are ignored.
+        state
+            .contexts
+            .get_mut(&key)
+            .unwrap()
+            .running
+            .as_mut()
+            .unwrap()
+            .cancel_requested = true;
+        apply_session_event(
+            &mut state,
+            &json!({
+                "activeSessionId": session_id,
+                "event": {
+                    "type": "user_choice_requested",
+                    "choiceId": "bg-choice-2",
+                    "question": "Ignored after cancel?",
+                    "options": ["Yes", "No"],
+                }
+            }),
+        );
+        assert_eq!(state.tasks.state(&task_id), Some(TaskState::Working));
+        assert!(state.contexts[&key]
+            .running
+            .as_ref()
+            .unwrap()
+            .pending_choice
+            .is_none());
     }
 }
