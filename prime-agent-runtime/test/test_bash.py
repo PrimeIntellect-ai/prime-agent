@@ -2257,6 +2257,137 @@ class StopProvenanceNoticeTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(raced_payload["exitCode"], 1)
             self.assertNotIn("stopped", raced_payload)
 
+    async def test_non_terminating_signals_do_not_set_stopped_provenance(self):
+        if not bash_module._IS_POSIX:
+            self.skipTest("POSIX signal test")
+        # Delivering non-terminating job-control signals (e.g. SIGSTOP / SIGCONT)
+        # must not mark a subsequent natural nonzero exit as an explicit stop.
+        handle = bash("echo ready; sleep 0.25; exit 1")
+        deadline = time.monotonic() + 5
+        while "ready" not in handle.output() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        handle.kill(signal.SIGSTOP)
+        handle.kill(signal.SIGCONT)
+        payload = await self._collect_notice(handle)
+        self.assertEqual(payload["exitCode"], 1)
+        self.assertNotIn("stopped", payload)
+
+    async def test_windows_fallback_failed_kill_during_natural_exit_does_not_set_stopped(self):
+        # On Windows, if TerminateJobObject fails and the command exits naturally
+        # with exit 1 while taskkill.exe is running (and taskkill fails), neither
+        # _watch() nor the silent-no-op _proc.kill() may label the exit as stopped.
+        procs = []
+        entered_taskkill = threading.Event()
+        release_taskkill = threading.Event()
+
+        def failing_taskkill(_pid):
+            entered_taskkill.set()
+            # Wait for the child to exit naturally while taskkill is in flight.
+            deadline = time.monotonic() + 5
+            while procs and procs[-1].poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            release_taskkill.wait(timeout=5)
+            return False
+
+        with mock.patch.object(bash_module, "_IS_POSIX", False), mock.patch.object(
+            bash_module, "_shell", return_value="/bin/sh"
+        ), mock.patch.object(
+            bash_module._winjob, "spawn_in_job", _win_spawn(procs)
+        ), mock.patch.object(
+            bash_module._winjob, "create_job", return_value=201
+        ), mock.patch.object(
+            bash_module._winjob, "terminate", return_value=False
+        ), mock.patch.object(
+            bash_module._winjob, "close"
+        ), mock.patch.object(
+            bash_module, "_taskkill_tree", side_effect=failing_taskkill
+        ):
+            handle = bash("echo ready; sleep 0.15; exit 1")
+            deadline = time.monotonic() + 5
+            while "ready" not in handle.output() and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            kill_thread = threading.Thread(target=handle.kill)
+            kill_thread.start()
+            self.assertTrue(entered_taskkill.wait(timeout=5))
+            # Give _watch() time to observe the natural exit and reach _kill_lock
+            # before taskkill finishes failing.
+            await asyncio.sleep(0.25)
+            release_taskkill.set()
+            kill_thread.join(timeout=5)
+            payload = await self._collect_notice(handle)
+        self.assertEqual(payload["exitCode"], 1)
+        self.assertNotIn("stopped", payload)
+
+    async def test_windows_fallback_proc_kill_noop_false_does_not_set_stopped(self):
+        # Even if poll() still returned None before _proc.kill(), a JobProcess.kill()
+        # returning False (silent no-op because exit won the race) must not set stopped.
+        procs = []
+        base_spawn = _win_spawn(procs)
+
+        def spawn_with_noop_kill(job, argv, cwd, env):
+            proc = base_spawn(job, argv, cwd, env)
+            proc.kill = mock.Mock(return_value=False)
+            return proc
+
+        with mock.patch.object(bash_module, "_IS_POSIX", False), mock.patch.object(
+            bash_module, "_shell", return_value="/bin/sh"
+        ), mock.patch.object(
+            bash_module._winjob, "spawn_in_job", spawn_with_noop_kill
+        ), mock.patch.object(
+            bash_module._winjob, "create_job", return_value=203
+        ), mock.patch.object(
+            bash_module._winjob, "terminate", return_value=False
+        ), mock.patch.object(
+            bash_module._winjob, "close"
+        ), mock.patch.object(
+            bash_module, "_taskkill_tree", return_value=False
+        ):
+            handle = bash("echo ready; sleep 0.2; exit 1")
+            deadline = time.monotonic() + 5
+            while "ready" not in handle.output() and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            handle.kill()
+            payload = await self._collect_notice(handle)
+        self.assertEqual(payload["exitCode"], 1)
+        self.assertNotIn("stopped", payload)
+
+    async def test_windows_fallback_taskkill_success_sets_stopped_even_if_watch_races(self):
+        # When taskkill.exe kills the process and _watch() observes the exit before
+        # taskkill.exe returns True, _watch() must wait for kill() to record
+        # _stop_requested before freezing _stopped.
+        procs = []
+
+        def slow_succeeding_taskkill(_pid):
+            if procs:
+                procs[-1].terminate()
+                procs[-1].wait(timeout=5)
+            # Delay returning True so _watch() finishes _drain_grace() and blocks
+            # on _kill_lock before _stop_requested is set.
+            time.sleep(0.15)
+            return True
+
+        with mock.patch.object(bash_module, "_IS_POSIX", False), mock.patch.object(
+            bash_module, "_shell", return_value="/bin/sh"
+        ), mock.patch.object(
+            bash_module._winjob, "spawn_in_job", _win_spawn(procs)
+        ), mock.patch.object(
+            bash_module._winjob, "create_job", return_value=202
+        ), mock.patch.object(
+            bash_module._winjob, "terminate", return_value=False
+        ), mock.patch.object(
+            bash_module._winjob, "close"
+        ), mock.patch.object(
+            bash_module, "_taskkill_tree", side_effect=slow_succeeding_taskkill
+        ):
+            handle = bash("trap 'exit 1' TERM; echo ready; sleep 30 & wait")
+            deadline = time.monotonic() + 5
+            while "ready" not in handle.output() and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            handle.kill()
+            payload = await self._collect_notice(handle)
+        self.assertEqual(payload["exitCode"], 1)
+        self.assertTrue(payload.get("stopped"))
+
 
 if __name__ == "__main__":
     unittest.main()

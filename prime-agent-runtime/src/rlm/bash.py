@@ -53,6 +53,24 @@ _COMPLETION_NOTICE_TAIL_CAP = 400
 # Display MIME the host aggregates into a per-cell summary of the bash()
 # commands the cell ran (first capped command, count, line total).
 _BASH_COMMAND_MIME = "application/vnd.prime-agent.bash-command+json"
+# Signals whose POSIX default disposition does not terminate the target
+# (job-control and ignored informational signals); delivering them via kill()
+# must not mark a subsequent nonzero exit as an explicit stop.
+_NON_TERMINATING_SIGNALS = frozenset(
+    sig
+    for name in (
+        "SIGCONT",
+        "SIGSTOP",
+        "SIGTSTP",
+        "SIGTTIN",
+        "SIGTTOU",
+        "SIGCHLD",
+        "SIGURG",
+        "SIGWINCH",
+        "SIGINFO",
+    )
+    if (sig := getattr(signal, name, None)) is not None
+)
 _ASYNCIO_WRAPPER_CALLBACKS = {
     ("asyncio.tasks", "gather.<locals>._done_callback"),
     ("asyncio.tasks", "shield.<locals>._inner_done_callback"),
@@ -568,31 +586,35 @@ class BashHandle:
                         already_exited = self._proc.poll() is not None
                     except OSError:
                         already_exited = True
-                if self._job is not None:
-                    with self._callback_lock:
-                        terminated = _winjob.terminate(self._job)
-                        if terminated and not already_exited and not self._done.is_set():
-                            self._stop_requested = True
-                    if terminated:
-                        return
+                if self._job is not None and _winjob.terminate(self._job):
+                    if not already_exited:
+                        with self._callback_lock:
+                            if not self._done.is_set():
+                                self._stop_requested = True
+                    return
                 # TerminateJobObject failed or reap raced: taskkill fallback.
-                marked = False
-                if not already_exited:
-                    with self._callback_lock:
-                        if not self._done.is_set():
-                            self._stop_requested = True
-                            marked = True
+                # _watch() acquires _kill_lock before finalizing on Windows, so
+                # _stop_requested can wait until termination is confirmed.
                 killed = _taskkill_tree(self._pid)
                 if not killed:
-                    try:
-                        self._proc.kill()
-                        killed = True
-                    except OSError:
-                        pass
-                if marked and not killed:
+                    still_alive = not self._done.is_set()
+                    if still_alive:
+                        try:
+                            still_alive = self._proc.poll() is None
+                        except OSError:
+                            still_alive = False
+                    if still_alive:
+                        try:
+                            # JobProcess.kill() returns True only when
+                            # TerminateProcess terminated a live process;
+                            # Popen.kill() returns None.
+                            killed = self._proc.kill() is not False
+                        except OSError:
+                            pass
+                if killed and not already_exited:
                     with self._callback_lock:
                         if not self._done.is_set():
-                            self._stop_requested = False
+                            self._stop_requested = True
             return
         already_exited = self._proc is not None and self._proc.returncode is not None
         if isinstance(self, PersistentBashHandle) and not already_exited:
@@ -604,6 +626,7 @@ class BashHandle:
             if (
                 delivered
                 and sig != 0
+                and sig not in _NON_TERMINATING_SIGNALS
                 and not already_exited
                 and not self._done.is_set()
                 and self._status is None
@@ -731,7 +754,16 @@ class BashHandle:
         if delivered is None and not self._done.is_set():
             self._abandon_completion()
             self._drain_grace()
-            self._finalize(exit_code)
+            if not _IS_POSIX:
+                # Serialize finalization with any in-flight Windows kill() so
+                # _stop_requested reflects confirmed termination before _stopped
+                # freezes, without holding _kill_lock across done callbacks.
+                with self._kill_lock:
+                    callbacks = self._finalize_locked(exit_code)
+                for callback in callbacks:
+                    callback()
+            else:
+                self._finalize(exit_code)
         with self._kill_lock:
             delivered = self._reap_group()
             self._reaped = True
@@ -829,10 +861,12 @@ class BashHandle:
             return False
         return pending > 0
 
-    def _finalize(self, exit_code: int, output: str | None = None) -> None:
+    def _finalize_locked(
+        self, exit_code: int, output: str | None = None
+    ) -> list[Callable[[], None]]:
         with self._callback_lock:
             if self._done.is_set():
-                return
+                return []
             # Freeze explicit-stop provenance when the foreground result settles:
             # exit 0 always remains a normal finish, and later descendant cleanup
             # kills cannot retroactively relabel an already-settled result.
@@ -845,7 +879,10 @@ class BashHandle:
             self._done.set()
             callbacks = self._callbacks
             self._callbacks = []
-        for callback in callbacks:
+        return callbacks
+
+    def _finalize(self, exit_code: int, output: str | None = None) -> None:
+        for callback in self._finalize_locked(exit_code, output):
             callback()
 
     def _add_done_callback(self, callback: Callable[[], None]) -> None:
