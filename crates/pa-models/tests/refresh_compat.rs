@@ -316,6 +316,7 @@ async fn concurrent_refreshes_coalesce_into_one_fetch() {
 #[tokio::test]
 async fn not_modified_keeps_snapshot_and_updates_fetched_at() {
     let dir = tempfile::tempdir().unwrap();
+    let cache_path = dir.path().join("provider-model-catalog.v1.json");
     let server = common::MockServer::start(vec![
         common::ok_json(catalog_json(&["model-a"]), Some("\"e1\"")),
         common::not_modified(),
@@ -332,6 +333,12 @@ async fn not_modified_keeps_snapshot_and_updates_fetched_at() {
         )
         .await
         .expect("first refresh");
+
+    let mut before: Value = serde_json::from_slice(&std::fs::read(&cache_path).unwrap()).unwrap();
+    before["fetchedAt"] = json!(1);
+    std::fs::write(&cache_path, serde_json::to_vec(&before).unwrap()).unwrap();
+    let before_payload_bytes = serde_json::to_vec(&before["payload"]).unwrap();
+
     let models = cache
         .refresh(
             PUBLIC_SCOPE,
@@ -343,11 +350,71 @@ async fn not_modified_keeps_snapshot_and_updates_fetched_at() {
         .await
         .expect("304 keeps snapshot");
     assert!(models.iter().any(|m| m.id == "model-a"));
-    let stored: Value = serde_json::from_slice(
-        &std::fs::read(dir.path().join("provider-model-catalog.v1.json")).unwrap(),
-    )
-    .unwrap();
+    let stored: Value = serde_json::from_slice(&std::fs::read(&cache_path).unwrap()).unwrap();
     assert_eq!(stored["etag"], "\"e1\"", "etag reused after 304");
+    assert_eq!(
+        serde_json::to_vec(&stored["payload"]).unwrap(),
+        before_payload_bytes,
+        "304 keeps the stored payload byte-identical"
+    );
+    assert!(
+        stored["fetchedAt"].as_u64().unwrap() > 1,
+        "304 bumps fetchedAt"
+    );
+}
+
+#[tokio::test]
+async fn not_modified_preserves_external_disk_cache_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_path = dir.path().join("provider-model-catalog.v1.json");
+    let server = common::MockServer::start(vec![
+        common::ok_json(catalog_json(&["model-a"]), Some("\"e1\"")),
+        common::not_modified(),
+    ])
+    .await;
+    let cache = models_cache(dir.path(), server.url("/catalog"));
+    cache
+        .refresh(
+            PUBLIC_SCOPE,
+            RefreshOptions {
+                force: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("first refresh");
+
+    // External tooling merges an additional valid model into the on-disk cache
+    // while the daemon is already running with `model-a` in memory.
+    let merged_payload: Value =
+        serde_json::from_str(&catalog_json(&["model-a", "externally-merged-model"])).unwrap();
+    let mut on_disk: Value = serde_json::from_slice(&std::fs::read(&cache_path).unwrap()).unwrap();
+    on_disk["fetchedAt"] = json!(1);
+    on_disk["payload"] = merged_payload.clone();
+    std::fs::write(&cache_path, serde_json::to_vec(&on_disk).unwrap()).unwrap();
+    let expected_payload_bytes = serde_json::to_vec(&merged_payload).unwrap();
+
+    let refreshed = cache
+        .refresh(
+            PUBLIC_SCOPE,
+            RefreshOptions {
+                force: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("304 preserves external merge");
+    let ids: Vec<&str> = refreshed.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, ["model-a", "externally-merged-model"]);
+
+    let stored: Value = serde_json::from_slice(&std::fs::read(&cache_path).unwrap()).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&stored["payload"]).unwrap(),
+        expected_payload_bytes,
+        "external disk-cache merge survives 304 byte-for-byte"
+    );
+    assert_eq!(stored["etag"], "\"e1\"");
+    assert!(stored["fetchedAt"].as_u64().unwrap() > 1);
 }
 
 #[tokio::test]

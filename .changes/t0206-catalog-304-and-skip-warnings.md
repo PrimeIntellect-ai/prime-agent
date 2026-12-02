@@ -1,0 +1,1 @@
+- Model catalog parsing now emits an aggregate warn-level summary (with skipped/kept/total counts and sample IDs) whenever schema-invalid entries are skipped, and HTTP 304 Not Modified refreshes now reload and preserve external disk-cache merges instead of overwriting them with stale in-memory snapshots.
