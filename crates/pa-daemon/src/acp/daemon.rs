@@ -2242,6 +2242,7 @@ async fn prompt_turn(
             continuation_turn_error(&*state.lock().await, snapshot.last_turn_error.as_deref())
         {
             eprintln!("pa-daemon: acp subagent continuation turn failed: {failure}");
+            publish_error_boundary(&producer, turn_id).await;
             producer.finish_prompt(turn_id).await;
             return super::turn_failure_error(
                 &id,

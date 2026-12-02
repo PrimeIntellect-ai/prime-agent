@@ -754,6 +754,7 @@ fn wait_for_queued_prompt(client: &mut Client, session_id: &str) {
 }
 
 #[test]
+// End-to-end admission matrix verifies sequential prompt, steer, and cancel wire shapes against one live supervisor.
 #[allow(clippy::too_many_lines)]
 fn wave_b9_prompt_admission_wire_shapes() {
     let _serial = serial_lock();
