@@ -22,14 +22,16 @@ use tokio::sync::broadcast;
 use super::jsonrpc::{self, A2aError};
 use super::tasks::{ContextKey, SubscribeError, Tasks};
 use super::types::{
-    parse_choice_selection, prompt_text, ChoiceSelectionError, ListTasksParams, Message,
-    PartsError, Role, SendMessageConfiguration, SendMessageRequest, StreamResponse, Task,
-    TaskQuery, TaskState,
+    extract_assistant_usage, parse_choice_selection, prompt_text, ChoiceSelectionError,
+    ListTasksParams, Message, NegotiatedExtensions, PartsError, Role, SendMessageConfiguration,
+    SendMessageRequest, StreamEvent, Task, TaskQuery, TaskState,
 };
 use crate::acp::daemon::{
     acquire_session_input_pause, attach_daemon_session, create_daemon_session,
     release_session_input_pause, stop_session_work, summary_str, DaemonLink, LinkFrame,
 };
+use crate::acp::types::AcpSessionUpdate;
+use crate::acp::wire_events::{wire_updates, WireMappingState};
 
 const CONTEXTS_FILE_NAME: &str = "a2a-contexts.json";
 const CONTEXTS_FILE_VERSION: u32 = 1;
@@ -67,7 +69,7 @@ pub(crate) enum Reply {
     Json(Value),
     /// An SSE stream: the request id, the task snapshot that opens it, and
     /// the live frames until the task's terminal status.
-    Stream(Value, Box<Task>, broadcast::Receiver<StreamResponse>),
+    Stream(Value, Box<Task>, broadcast::Receiver<StreamEvent>),
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +93,11 @@ struct Running {
     /// Outstanding `rlm.ask_user_choice` requests in FIFO order; the front
     /// entry is the choice currently exposed as `TASK_STATE_INPUT_REQUIRED`.
     pending_choices: VecDeque<PendingChoice>,
+    /// Shared ACP wire-event mapper for opt-in `trace-v1` events.
+    wire_state: WireMappingState,
+    /// Cumulative USD cost across assistant messages in this task.
+    cumulative_cost_usd: f64,
+    has_cost: bool,
 }
 
 struct Context {
@@ -208,27 +215,42 @@ impl Server {
         self: &Arc<Self>,
         request: jsonrpc::Request,
         client: &str,
+        extensions: NegotiatedExtensions,
     ) -> Reply {
         let jsonrpc::Request { id, method, params } = request;
         match method.as_str() {
-            "SendMessage" => self.send_message(id, params, client, false).await,
-            "SendStreamingMessage" => self.send_message(id, params, client, true).await,
+            "SendMessage" => {
+                self.send_message(id, params, client, false, extensions)
+                    .await
+            }
+            "SendStreamingMessage" => {
+                self.send_message(id, params, client, true, extensions)
+                    .await
+            }
             "GetTask" => Reply::Json(match self.own_task(&id, params, client) {
-                Ok(query) => match self.state().tasks.snapshot(&query.id, query.history_length) {
+                Ok(query) => match self.state().tasks.snapshot(
+                    &query.id,
+                    query.history_length,
+                    extensions.trace_v1,
+                ) {
                     Some(task) => task_reply(&id, &task),
                     None => task_not_found(&id, &query.id),
                 },
                 Err(reply) => reply,
             }),
             "ListTasks" => Reply::Json(match parse::<ListTasksParams>(&id, params) {
-                Ok(params) => match self.state().tasks.list(client, &params) {
+                Ok(params) => match self
+                    .state()
+                    .tasks
+                    .list(client, &params, extensions.trace_v1)
+                {
                     Ok(page) => jsonrpc::response(&id, &to_json(&page)),
                     Err(field) => jsonrpc::invalid_params(&id, field, "invalid value"),
                 },
                 Err(reply) => reply,
             }),
             "CancelTask" => Reply::Json(match self.own_task(&id, params, client) {
-                Ok(query) => match self.cancel_task(&query.id).await {
+                Ok(query) => match self.cancel_task(&query.id, extensions.trace_v1).await {
                     Ok(task) => task_reply(&id, &task),
                     Err(error) => {
                         jsonrpc::a2a_error(&id, error, Some(json!({ "taskId": query.id })))
@@ -237,11 +259,11 @@ impl Server {
                 Err(reply) => reply,
             }),
             "SubscribeToTask" => match self.own_task(&id, params, client) {
-                Ok(query) => match self
-                    .state()
-                    .tasks
-                    .subscribe(&query.id, query.history_length)
-                {
+                Ok(query) => match self.state().tasks.subscribe(
+                    &query.id,
+                    query.history_length,
+                    extensions.trace_v1,
+                ) {
                     Ok((task, frames)) => Reply::Stream(id, Box::new(task), frames),
                     Err(SubscribeError::NotFound) => Reply::Json(task_not_found(&id, &query.id)),
                     Err(SubscribeError::Terminal) => Reply::Json(jsonrpc::a2a_error(
@@ -294,6 +316,7 @@ impl Server {
         params: Value,
         client: &str,
         streaming: bool,
+        extensions: NegotiatedExtensions,
     ) -> Reply {
         let request = match parse::<SendMessageRequest>(&id, params) {
             Ok(request) => request,
@@ -327,7 +350,9 @@ impl Server {
         message.context_id = message.context_id.filter(|context| !context.is_empty());
         if let Some(referenced) = message.task_id.as_deref().filter(|task| !task.is_empty()) {
             return self
-                .continue_task_message(id, client, referenced, &message, &config, streaming)
+                .continue_task_message(
+                    id, client, referenced, &message, &config, streaming, extensions,
+                )
                 .await;
         }
         let text = match prompt_text(&message.parts) {
@@ -396,7 +421,7 @@ impl Server {
             state.tasks.admit(&task_id, client, message);
             let (first, frames) = state
                 .tasks
-                .subscribe(&task_id, config.history_length)
+                .subscribe(&task_id, config.history_length, extensions.trace_v1)
                 .expect("an admitted task is live");
             let status_watch = state.tasks.status_watch(&task_id).expect("admitted");
             (first, frames, status_watch)
@@ -411,7 +436,10 @@ impl Server {
                 .wait_for(|(state, _)| state.is_terminal() || *state == TaskState::InputRequired)
                 .await;
         }
-        let snapshot = self.state().tasks.snapshot(&task_id, config.history_length);
+        let snapshot =
+            self.state()
+                .tasks
+                .snapshot(&task_id, config.history_length, extensions.trace_v1);
         Reply::Json(match snapshot {
             Some(task) => jsonrpc::response(&id, &json!({ "task": task })),
             None => task_not_found(&id, &task_id),
@@ -422,6 +450,7 @@ impl Server {
     /// `contextId` is rejected. When the task is in `TASK_STATE_INPUT_REQUIRED`,
     /// the message answers the pending `rlm.ask_user_choice`; otherwise
     /// continuing a task is refused.
+    #[allow(clippy::too_many_arguments)]
     async fn continue_task_message(
         &self,
         id: Value,
@@ -430,6 +459,7 @@ impl Server {
         message: &Message,
         config: &SendMessageConfiguration,
         streaming: bool,
+        extensions: NegotiatedExtensions,
     ) -> Reply {
         let context_id = message.context_id.as_deref();
         let parts = &message.parts;
@@ -503,7 +533,10 @@ impl Server {
             let status_watch = state.tasks.status_watch(task_id).expect("live task");
             let before_seq = status_watch.borrow().1;
             let stream = if streaming {
-                match state.tasks.subscribe(task_id, config.history_length) {
+                match state
+                    .tasks
+                    .subscribe(task_id, config.history_length, extensions.trace_v1)
+                {
                     Ok(pair) => Some(pair),
                     Err(SubscribeError::NotFound) => {
                         return Reply::Json(task_not_found(&id, task_id))
@@ -588,7 +621,10 @@ impl Server {
                 })
                 .await;
         }
-        let snapshot = self.state().tasks.snapshot(task_id, config.history_length);
+        let snapshot =
+            self.state()
+                .tasks
+                .snapshot(task_id, config.history_length, extensions.trace_v1);
         Reply::Json(match snapshot {
             Some(task) => jsonrpc::response(&id, &json!({ "task": task })),
             None => task_not_found(&id, task_id),
@@ -699,8 +735,14 @@ impl Server {
                         .and_then(|running| running.run_error.clone())
                         .map_or(Ok(()), Err)
                 }) {
-                    Ok(()) => state.tasks.settle(&task_id, TaskState::Completed, None),
-                    Err(error) => state.tasks.settle(&task_id, TaskState::Failed, Some(error)),
+                    Ok(()) => state
+                        .tasks
+                        .settle(&task_id, TaskState::Completed, None, None),
+                    Err(error) => {
+                        state
+                            .tasks
+                            .settle(&task_id, TaskState::Failed, Some(error), None)
+                    }
                 };
             }
         }
@@ -756,6 +798,9 @@ impl Server {
                 run_error: None,
                 started: false,
                 pending_choices: VecDeque::new(),
+                wire_state: WireMappingState::default(),
+                cumulative_cost_usd: 0.0,
+                has_cost: false,
             });
             // Queued under the lock: a cancel that sees the task running
             // sends its stop after this prompt.
@@ -865,7 +910,11 @@ impl Server {
     /// gets its session stopped and settles CANCELED, or FAILED when the
     /// stop failed. A repeated cancel while the stop runs waits for it and
     /// answers the same task.
-    async fn cancel_task(self: &Arc<Self>, task_id: &str) -> Result<Task, A2aError> {
+    async fn cancel_task(
+        self: &Arc<Self>,
+        task_id: &str,
+        include_trace: bool,
+    ) -> Result<Task, A2aError> {
         let stop = {
             let mut guard = self.state();
             let state = &mut *guard;
@@ -897,10 +946,14 @@ impl Server {
                     ))
                 }
                 None => {
+                    state
+                        .tasks
+                        .settle(task_id, TaskState::Canceled, None, None)
+                        .ok_or(A2aError::TaskNotCancelable)?;
                     return state
                         .tasks
-                        .settle(task_id, TaskState::Canceled, None)
-                        .ok_or(A2aError::TaskNotCancelable)
+                        .snapshot(task_id, None, include_trace)
+                        .ok_or(A2aError::TaskNotCancelable);
                 }
             }
         };
@@ -917,7 +970,7 @@ impl Server {
             return self
                 .state()
                 .tasks
-                .snapshot(task_id, None)
+                .snapshot(task_id, None, include_trace)
                 .ok_or(A2aError::TaskNotFound);
         };
         // Detached, so a client that drops the request cannot drop the verdict
@@ -946,7 +999,9 @@ impl Server {
                         Some(format!("the cancel did not complete: {error:#}")),
                     ),
                 };
-            server.state().tasks.settle(&task, state, error)
+            let mut guard = server.state();
+            guard.tasks.settle(&task, state, error, None)?;
+            guard.tasks.snapshot(&task, None, include_trace)
         });
         stop.await.ok().flatten().ok_or(A2aError::TaskNotCancelable)
     }
@@ -959,7 +1014,67 @@ impl Server {
             state.shutting_down = true;
             state.tasks.live_ids()
         };
-        futures::future::join_all(live.iter().map(|task_id| self.cancel_task(task_id))).await;
+        futures::future::join_all(live.iter().map(|task_id| self.cancel_task(task_id, false)))
+            .await;
+    }
+}
+
+fn tool_execution_update_payload(event: &Value) -> Option<Value> {
+    let tool_call_id = event
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let text = event
+        .get("partialResult")
+        .and_then(|res| res.get("content"))
+        .and_then(Value::as_array)
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|block| block.get("text").and_then(Value::as_str))
+                .filter(|chunk| !chunk.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .filter(|joined| !joined.is_empty())?;
+    Some(json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": tool_call_id,
+        "status": "in_progress",
+        "content": [{
+            "type": "content",
+            "content": { "type": "text", "text": text },
+        }],
+    }))
+}
+
+fn trace_update_kind(event_type: &str, update: &AcpSessionUpdate) -> Option<&'static str> {
+    match update {
+        AcpSessionUpdate::AgentMessageChunk { .. } => None,
+        AcpSessionUpdate::AgentThoughtChunk { .. } => Some("thinking_delta"),
+        AcpSessionUpdate::ToolCall { .. } => Some(if event_type == "bash_start" {
+            "bash_start"
+        } else {
+            "tool_execution_start"
+        }),
+        AcpSessionUpdate::ToolCallUpdate { .. } => Some(match event_type {
+            "bash_output" => "bash_output",
+            "bash_end" => "bash_end",
+            "tool_execution_update" => "tool_execution_update",
+            _ => "tool_execution_end",
+        }),
+        AcpSessionUpdate::SessionInfoUpdate { .. } => Some(match event_type {
+            "rlm_child_update" => "rlm_child_update",
+            "goal_update" => "goal_update",
+            "compaction_end" => "compaction_end",
+            "refine_complete" => "refine_complete",
+            "refine_failed" => "refine_failed",
+            _ => "session_info_update",
+        }),
+        AcpSessionUpdate::UserMessageChunk { .. } | AcpSessionUpdate::ConfigOptionUpdate { .. } => {
+            None
+        }
     }
 }
 
@@ -1312,10 +1427,43 @@ fn apply_session_event(state: &mut State, frame: &Value) {
             }
             return;
         }
+        // Child updates can arrive after `agent_end` while `WaitForIdle`
+        // waits for RLM quiescence.
+        Some("rlm_child_update") if running.started => {
+            let task_id = running.task_id.as_str();
+            for update in wire_updates(event, &mut running.wire_state) {
+                if let Some(kind) = trace_update_kind("rlm_child_update", &update) {
+                    state
+                        .tasks
+                        .trace_update(task_id, kind, update.to_bare_value());
+                }
+            }
+            return;
+        }
         _ if !context.crediting => return,
         _ => {}
     }
     let task_id = running.task_id.as_str();
+    let event_type = event
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let mapped = wire_updates(event, &mut running.wire_state);
+    if mapped.is_empty() && event_type == "tool_execution_update" {
+        if let Some(payload) = tool_execution_update_payload(event) {
+            state
+                .tasks
+                .trace_update(task_id, "tool_execution_update", payload);
+        }
+    } else {
+        for update in mapped {
+            if let Some(kind) = trace_update_kind(event_type, &update) {
+                state
+                    .tasks
+                    .trace_update(task_id, kind, update.to_bare_value());
+            }
+        }
+    }
     match event.get("type").and_then(Value::as_str) {
         Some("turn_end") => {
             let failed = message
@@ -1359,6 +1507,24 @@ fn apply_session_event(state: &mut State, frame: &Value) {
                 .filter_map(|block| block.get("text").and_then(Value::as_str))
                 .collect();
             state.tasks.assistant_message_end(task_id, &text);
+            if let Some((usage, cost_delta)) = extract_assistant_usage(event) {
+                if let Some(delta) = cost_delta {
+                    running.cumulative_cost_usd += delta;
+                    running.has_cost = true;
+                }
+                let cumulative_cost = running.has_cost.then_some(running.cumulative_cost_usd);
+                let mut payload = json!({
+                    "sessionUpdate": "usage_update",
+                    "used": usage.total_tokens,
+                    "inputTokens": usage.input_tokens,
+                    "outputTokens": usage.output_tokens,
+                });
+                if let Some(amount) = cumulative_cost {
+                    payload["cost"] = json!({ "amount": amount, "currency": "USD" });
+                }
+                state.tasks.trace_update(task_id, "usage", payload);
+                state.tasks.record_usage(task_id, usage, cumulative_cost);
+            }
         }
         _ => {}
     }
@@ -1841,6 +2007,9 @@ mod tests {
                     run_error: None,
                     started: false,
                     pending_choices: VecDeque::new(),
+                    wire_state: WireMappingState::default(),
+                    cumulative_cost_usd: 0.0,
+                    has_cost: false,
                 }),
                 crediting: false,
                 turn: Arc::default(),
@@ -2002,6 +2171,9 @@ mod tests {
                     run_error: None,
                     started: true,
                     pending_choices: VecDeque::new(),
+                    wire_state: WireMappingState::default(),
+                    cumulative_cost_usd: 0.0,
+                    has_cost: false,
                 }),
                 crediting: true,
                 turn: Arc::default(),
@@ -2033,7 +2205,7 @@ mod tests {
         // Only the first choice is exposed; c2 and c3 stay queued behind it.
         assert_eq!(state.tasks.state(&task_id), Some(TaskState::InputRequired));
         let seq_after_first = status_watch.borrow().1;
-        let snapshot = state.tasks.snapshot(&task_id, None).unwrap();
+        let snapshot = state.tasks.snapshot(&task_id, None, false).unwrap();
         let status_msg = snapshot.status.message.expect("status message");
         assert_eq!(status_msg.parts[0].text.as_deref(), Some("First?"));
         assert_eq!(
@@ -2076,7 +2248,7 @@ mod tests {
         );
         assert_eq!(state.tasks.state(&task_id), Some(TaskState::InputRequired));
         assert!(status_watch.borrow().1 > seq_after_first);
-        let snapshot = state.tasks.snapshot(&task_id, None).unwrap();
+        let snapshot = state.tasks.snapshot(&task_id, None, false).unwrap();
         let status_msg = snapshot.status.message.expect("status message for c3");
         assert_eq!(status_msg.parts[0].text.as_deref(), Some("Third?"));
         assert_eq!(
@@ -2168,5 +2340,202 @@ mod tests {
         let (contexts, persist_blocked) = load_initial_contexts(&durable_create, &contexts_path);
         assert!(!persist_blocked);
         assert_eq!(contexts.len(), 1);
+    }
+
+    #[test]
+    fn apply_session_event_routes_trace_v1_thinking_tools_bash_children_and_usage() {
+        let mut state = State::default();
+        let key = ContextKey {
+            client: "alice".to_string(),
+            id: "ctx-trace".to_string(),
+        };
+        let message = Message {
+            message_id: "m-1".to_string(),
+            context_id: Some("ctx-trace".to_string()),
+            task_id: Some("t-trace".to_string()),
+            role: Role::User,
+            parts: vec![crate::a2a::types::Part::text("inspect")],
+            metadata: None,
+        };
+        state.tasks.admit("t-trace", "alice", message);
+        assert!(state.tasks.start("t-trace"));
+        let (_, mut rx) = state.tasks.subscribe("t-trace", None, true).unwrap();
+        state.sessions.insert("sess-1".to_string(), key.clone());
+        state.contexts.insert(
+            key,
+            Context {
+                active_session_id: "sess-1".to_string(),
+                session_file: None,
+                running: Some(Running {
+                    task_id: "t-trace".to_string(),
+                    admission_id: "adm-1".to_string(),
+                    cancel_requested: false,
+                    run_error: None,
+                    started: false,
+                    pending_choices: VecDeque::new(),
+                    wire_state: WireMappingState::default(),
+                    cumulative_cost_usd: 0.0,
+                    has_cost: false,
+                }),
+                crediting: false,
+                turn: Arc::default(),
+                restored_needs_reconcile: false,
+            },
+        );
+
+        let send = |state: &mut State, event: Value| {
+            apply_session_event(
+                state,
+                &json!({ "activeSessionId": "sess-1", "event": event }),
+            );
+        };
+
+        send(
+            &mut state,
+            json!({ "type": "agent_start", "clientAdmissionId": "adm-1" }),
+        );
+        send(
+            &mut state,
+            json!({ "type": "message_start", "message": { "role": "assistant" } }),
+        );
+        send(
+            &mut state,
+            json!({
+                "type": "message_update",
+                "message": { "role": "assistant" },
+                "assistantMessageEvent": { "type": "thinking_delta", "delta": "thinking..." },
+            }),
+        );
+        send(
+            &mut state,
+            json!({
+                "type": "tool_execution_start",
+                "toolCallId": "call-1",
+                "toolName": "python_repl",
+                "args": { "code": "print(42)" },
+            }),
+        );
+        send(
+            &mut state,
+            json!({
+                "type": "tool_execution_update",
+                "toolCallId": "call-1",
+                "partialResult": { "content": [{ "type": "text", "text": "42\n" }] },
+            }),
+        );
+        send(
+            &mut state,
+            json!({
+                "type": "tool_execution_end",
+                "toolCallId": "call-1",
+                "isError": false,
+                "result": { "content": [{ "type": "text", "text": "42\n" }] },
+            }),
+        );
+        send(
+            &mut state,
+            json!({ "type": "bash_start", "runId": "b-1", "command": "echo hi" }),
+        );
+        send(
+            &mut state,
+            json!({ "type": "bash_output", "runId": "b-1", "chunk": "hi\n" }),
+        );
+        send(
+            &mut state,
+            json!({ "type": "bash_end", "runId": "b-1", "exitCode": 0, "cancelled": false }),
+        );
+        send(
+            &mut state,
+            json!({
+                "type": "message_update",
+                "message": { "role": "assistant" },
+                "assistantMessageEvent": { "type": "text_delta", "delta": "done" },
+            }),
+        );
+        send(
+            &mut state,
+            json!({
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "content": [{ "type": "text", "text": "done" }],
+                    "usage": {
+                        "input": 120,
+                        "output": 30,
+                        "cacheRead": 10,
+                        "totalTokens": 160,
+                        "cost": { "total": 0.0025 },
+                    },
+                },
+            }),
+        );
+        send(&mut state, json!({ "type": "agent_end" }));
+        send(
+            &mut state,
+            json!({
+                "type": "rlm_child_update",
+                "child": { "id": "child-1", "sessionName": "worker", "status": "completed" },
+            }),
+        );
+        state
+            .tasks
+            .settle("t-trace", TaskState::Completed, None, None);
+
+        let frames: Vec<StreamEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let kinds: Vec<String> = frames
+            .iter()
+            .filter(|ev| ev.extension == Some(crate::a2a::types::TRACE_V1_EXTENSION_URI))
+            .filter_map(|ev| match &ev.frame {
+                crate::a2a::types::StreamResponse::StatusUpdate(update) => update
+                    .status
+                    .message
+                    .as_ref()?
+                    .metadata
+                    .as_ref()?
+                    .get(crate::a2a::types::TRACE_V1_EXTENSION_URI)?
+                    .get("kind")?
+                    .as_str()
+                    .map(str::to_string),
+                crate::a2a::types::StreamResponse::ArtifactUpdate(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "thinking_delta",
+                "tool_execution_start",
+                "tool_execution_update",
+                "tool_execution_end",
+                "bash_start",
+                "bash_output",
+                "bash_end",
+                "usage",
+                "rlm_child_update",
+            ]
+        );
+
+        let trace_snap = state.tasks.snapshot("t-trace", None, true).unwrap();
+        let trace_artifact = trace_snap
+            .artifacts
+            .unwrap()
+            .into_iter()
+            .find(|artifact| artifact.name == "trace")
+            .expect("trace artifact present for trace-v1 client");
+        let data = trace_artifact.parts[0].data.as_ref().unwrap();
+        assert_eq!(data["usage"]["inputTokens"], 120);
+        assert_eq!(data["usage"]["outputTokens"], 30);
+        assert_eq!(data["usage"]["cachedReadTokens"], 10);
+        assert_eq!(data["usage"]["totalTokens"], 160);
+        assert_eq!(data["usage"]["costUsd"], 0.0025);
+
+        let default_snap = state.tasks.snapshot("t-trace", None, false).unwrap();
+        assert!(
+            default_snap
+                .artifacts
+                .unwrap()
+                .iter()
+                .all(|artifact| artifact.name == "response"),
+            "non-extension snapshot must omit trace artifact"
+        );
     }
 }

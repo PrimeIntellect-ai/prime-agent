@@ -10,6 +10,18 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Opt-in A2A 1.0 extension URI for structured Prime Agent execution traces.
+pub const TRACE_V1_EXTENSION_URI: &str = "https://primeintellect.ai/a2a/extensions/trace-v1";
+
+/// Semantic-edges metadata key carried in the `trace` artifact when available.
+pub const ACP_SEMANTIC_EDGES_METADATA_KEY: &str = "ai.prime.acp/semantic-edges-v1";
+
+/// Extensions negotiated via the `A2A-Extensions` HTTP request header.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NegotiatedExtensions {
+    pub trace_v1: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TaskState {
     #[serde(rename = "TASK_STATE_SUBMITTED")]
@@ -314,6 +326,8 @@ pub struct Artifact {
     pub artifact_id: String,
     pub name: String,
     pub parts: Vec<Part>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<BTreeMap<String, Value>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -353,6 +367,90 @@ pub struct TaskArtifactUpdateEvent {
 pub enum StreamResponse {
     StatusUpdate(TaskStatusUpdateEvent),
     ArtifactUpdate(TaskArtifactUpdateEvent),
+}
+
+/// One broadcast stream frame tagged with the optional extension that gates it.
+/// Frames with `extension: None` go to every subscriber; frames tagged with an
+/// extension URI are delivered only to streams that negotiated that extension.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StreamEvent {
+    pub frame: StreamResponse,
+    pub extension: Option<&'static str>,
+}
+
+impl StreamEvent {
+    #[must_use]
+    pub fn core(frame: StreamResponse) -> Self {
+        Self {
+            frame,
+            extension: None,
+        }
+    }
+
+    #[must_use]
+    pub fn trace(frame: StreamResponse) -> Self {
+        Self {
+            frame,
+            extension: Some(TRACE_V1_EXTENSION_URI),
+        }
+    }
+}
+
+/// Token usage from one settled assistant `message_end` event.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AssistantUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_read_tokens: Option<u64>,
+    pub cached_write_tokens: Option<u64>,
+    pub total_tokens: u64,
+}
+
+/// Extract token usage and optional cost delta from a valid assistant
+/// `message_end` event (skipping aborted/error stops via `pa_types::usage`).
+#[must_use]
+pub fn extract_assistant_usage(event: &Value) -> Option<(AssistantUsage, Option<f64>)> {
+    if event.get("type").and_then(Value::as_str) != Some("message_end") {
+        return None;
+    }
+    let message = event.get("message")?;
+    let usage = pa_types::usage::valid_assistant_usage(message)?;
+    let input_tokens = usage.get("input").and_then(Value::as_u64).unwrap_or(0);
+    let output_tokens = usage.get("output").and_then(Value::as_u64).unwrap_or(0);
+    let cached_read_tokens = usage.get("cacheRead").and_then(Value::as_u64);
+    let cached_write_tokens = usage.get("cacheWrite").and_then(Value::as_u64);
+    let total_tokens = pa_types::usage::calculate_context_tokens(&usage);
+    let cost_delta = usage
+        .get("cost")
+        .and_then(|cost| cost.get("total"))
+        .and_then(Value::as_f64)
+        .filter(|amount| amount.is_finite() && *amount >= 0.0);
+    Some((
+        AssistantUsage {
+            input_tokens,
+            output_tokens,
+            cached_read_tokens,
+            cached_write_tokens,
+            total_tokens,
+        },
+        cost_delta,
+    ))
+}
+
+/// Accumulated token usage and cost for one settled A2A task (exposed only when
+/// `trace-v1` is negotiated).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskTraceUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_read_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_write_tokens: Option<u64>,
+    pub total_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

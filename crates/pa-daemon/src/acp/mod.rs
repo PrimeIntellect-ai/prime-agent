@@ -4,13 +4,13 @@ mod config_options;
 pub mod daemon;
 mod jsonrpc;
 mod mcp;
-mod meta;
+pub(crate) mod meta;
 mod producer;
 mod sessions;
-mod types;
+pub(crate) mod types;
 mod user_choice;
 mod wire_config;
-mod wire_events;
+pub(crate) mod wire_events;
 
 use std::path::{Path, PathBuf};
 
