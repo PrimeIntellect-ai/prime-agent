@@ -13,9 +13,6 @@ use serde_json::Value;
 /// Opt-in A2A 1.0 extension URI for structured Prime Agent execution traces.
 pub const TRACE_V1_EXTENSION_URI: &str = "https://primeintellect.ai/a2a/extensions/trace-v1";
 
-/// Semantic-edges metadata key carried in the `trace` artifact when available.
-pub const ACP_SEMANTIC_EDGES_METADATA_KEY: &str = "ai.prime.acp/semantic-edges-v1";
-
 /// Extensions negotiated via the `A2A-Extensions` HTTP request header.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NegotiatedExtensions {
@@ -367,33 +364,6 @@ pub struct TaskArtifactUpdateEvent {
 pub enum StreamResponse {
     StatusUpdate(TaskStatusUpdateEvent),
     ArtifactUpdate(TaskArtifactUpdateEvent),
-}
-
-/// One broadcast stream frame tagged with the optional extension that gates it.
-/// Frames with `extension: None` go to every subscriber; frames tagged with an
-/// extension URI are delivered only to streams that negotiated that extension.
-#[derive(Debug, Clone, PartialEq)]
-pub struct StreamEvent {
-    pub frame: StreamResponse,
-    pub extension: Option<&'static str>,
-}
-
-impl StreamEvent {
-    #[must_use]
-    pub fn core(frame: StreamResponse) -> Self {
-        Self {
-            frame,
-            extension: None,
-        }
-    }
-
-    #[must_use]
-    pub fn trace(frame: StreamResponse) -> Self {
-        Self {
-            frame,
-            extension: Some(TRACE_V1_EXTENSION_URI),
-        }
-    }
 }
 
 /// Token usage from one settled assistant `message_end` event.

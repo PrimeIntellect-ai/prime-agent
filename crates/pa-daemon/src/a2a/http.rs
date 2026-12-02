@@ -15,9 +15,7 @@ use tokio::sync::broadcast;
 
 use super::jsonrpc::{self, A2aError};
 use super::server::{Reply, Server};
-use super::types::{
-    NegotiatedExtensions, StreamEvent, StreamResponse, Task, TRACE_V1_EXTENSION_URI,
-};
+use super::types::{NegotiatedExtensions, StreamResponse, Task, TRACE_V1_EXTENSION_URI};
 
 pub(crate) const INPUT_MODE: &str = "text/plain";
 pub(crate) const OUTPUT_MODE: &str = "text/markdown";
@@ -229,7 +227,7 @@ async fn handle(
         Reply::Stream(id, first, frames) => Response::builder()
             .header("content-type", "text/event-stream")
             .header("cache-control", "no-cache")
-            .body(sse_body(id, &first, frames, extensions))
+            .body(sse_body(id, &first, frames))
             .expect("static response"),
     };
     if extensions.trace_v1 {
@@ -254,44 +252,34 @@ fn parse_extensions(values: &[String]) -> NegotiatedExtensions {
 /// The SSE body: the first frame, then the live frames until the terminal
 /// status. A subscriber that fell too far behind gets one error frame
 /// instead of a clean end, so a cut stream never reads as finished.
-fn sse_body(
-    id: Value,
-    first: &Task,
-    frames: broadcast::Receiver<StreamEvent>,
-    extensions: NegotiatedExtensions,
-) -> Body {
+fn sse_body(id: Value, first: &Task, frames: broadcast::Receiver<StreamResponse>) -> Body {
     let first = sse_line(&jsonrpc::response(&id, &json!({ "task": first })));
     let live = futures::stream::unfold(Some(frames), move |frames| {
         let id = id.clone();
         async move {
             let mut frames = frames?;
-            loop {
-                match frames.recv().await {
-                    Ok(event) => {
-                        if event.extension == Some(TRACE_V1_EXTENSION_URI) && !extensions.trace_v1 {
-                            continue;
-                        }
-                        let terminal = matches!(
-                            &event.frame,
-                            StreamResponse::StatusUpdate(update) if update.status.state.is_terminal()
-                        );
-                        let envelope = jsonrpc::response(&id, &to_json(&event.frame));
-                        return Some((
-                            Ok(Frame::data(sse_line(&envelope))),
-                            (!terminal).then_some(frames),
-                        ));
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        let envelope = jsonrpc::error_response(
-                            &id,
-                            jsonrpc::INTERNAL_ERROR,
-                            "the stream fell behind and was closed; read the task with GetTask",
-                            None,
-                        );
-                        return Some((Ok(Frame::data(sse_line(&envelope))), None));
-                    }
-                    Err(broadcast::error::RecvError::Closed) => return None,
+            match frames.recv().await {
+                Ok(frame) => {
+                    let terminal = matches!(
+                        &frame,
+                        StreamResponse::StatusUpdate(update) if update.status.state.is_terminal()
+                    );
+                    let envelope = jsonrpc::response(&id, &to_json(&frame));
+                    Some((
+                        Ok(Frame::data(sse_line(&envelope))),
+                        (!terminal).then_some(frames),
+                    ))
                 }
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    let envelope = jsonrpc::error_response(
+                        &id,
+                        jsonrpc::INTERNAL_ERROR,
+                        "the stream fell behind and was closed; read the task with GetTask",
+                        None,
+                    );
+                    Some((Ok(Frame::data(sse_line(&envelope))), None))
+                }
+                Err(broadcast::error::RecvError::Closed) => None,
             }
         }
     });
@@ -351,7 +339,7 @@ fn agent_card(url: &str, product_version: &str) -> Value {
             "extensions": [
                 {
                     "uri": TRACE_V1_EXTENSION_URI,
-                    "description": "Opt-in structured execution trace stream (thinking deltas, tool execution, bash, subagent updates, token usage, and semantic edges).",
+                    "description": "Opt-in structured execution trace stream (thinking deltas, tool execution, bash, subagent updates, and token usage).",
                     "required": false,
                 }
             ],

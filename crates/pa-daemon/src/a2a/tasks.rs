@@ -9,9 +9,9 @@ use serde_json::{json, Value};
 use tokio::sync::{broadcast, watch};
 
 use super::types::{
-    Artifact, AssistantUsage, ListTasksParams, ListTasksResponse, Message, Part, Role, StreamEvent,
+    Artifact, AssistantUsage, ListTasksParams, ListTasksResponse, Message, Part, Role,
     StreamResponse, Task, TaskArtifactUpdateEvent, TaskState, TaskStatus, TaskStatusUpdateEvent,
-    TaskTraceUsage, ACP_SEMANTIC_EDGES_METADATA_KEY, TRACE_V1_EXTENSION_URI,
+    TaskTraceUsage, TRACE_V1_EXTENSION_URI,
 };
 
 /// Terminal tasks kept readable through `GetTask`/`ListTasks`; older ones
@@ -56,21 +56,33 @@ struct TaskEntry {
     trace_usage: Option<TaskTraceUsage>,
     /// Final `trace` artifact stored on settle (exposed only to `trace-v1` clients).
     trace_artifact: Option<Artifact>,
-    /// Dropped at the settle: the receivers drain the last frames and end.
-    stream: Option<broadcast::Sender<StreamEvent>>,
+    /// Core A2A 1.0 stream; dropped at settle so receivers drain and end.
+    stream: Option<broadcast::Sender<StreamResponse>>,
+    /// Dedicated `trace-v1` stream carrying core and trace frames in order so
+    /// trace bursts cannot overflow or lag default subscribers.
+    trace_stream: Option<broadcast::Sender<StreamResponse>>,
     status_watch: watch::Sender<(TaskState, u64)>,
 }
 
 impl TaskEntry {
     fn publish(&self, frame: StreamResponse) {
+        if let Some(trace_stream) = &self.trace_stream {
+            if trace_stream.receiver_count() > 0 {
+                let _ = trace_stream.send(frame.clone());
+            }
+        }
         if let Some(stream) = &self.stream {
-            let _ = stream.send(StreamEvent::core(frame));
+            if stream.receiver_count() > 0 {
+                let _ = stream.send(frame);
+            }
         }
     }
 
     fn publish_trace(&self, frame: StreamResponse) {
-        if let Some(stream) = &self.stream {
-            let _ = stream.send(StreamEvent::trace(frame));
+        if let Some(trace_stream) = &self.trace_stream {
+            if trace_stream.receiver_count() > 0 {
+                let _ = trace_stream.send(frame);
+            }
         }
     }
 
@@ -83,28 +95,13 @@ impl TaskEntry {
         }
     }
 
-    fn build_trace_artifact(
-        id: &str,
-        usage: Option<&TaskTraceUsage>,
-        semantic_edges: Option<Value>,
-    ) -> Option<Artifact> {
+    fn build_trace_artifact(id: &str, usage: Option<&TaskTraceUsage>) -> Option<Artifact> {
+        let usage = usage?;
         let mut payload = serde_json::Map::new();
-        if let Some(usage) = usage {
-            payload.insert(
-                "usage".to_string(),
-                serde_json::to_value(usage).expect("serializable TaskTraceUsage"),
-            );
-        }
-        if let Some(edges) = semantic_edges {
-            if let Some(wrapped) = edges.get(ACP_SEMANTIC_EDGES_METADATA_KEY) {
-                payload.insert(ACP_SEMANTIC_EDGES_METADATA_KEY.to_string(), wrapped.clone());
-            } else {
-                payload.insert(ACP_SEMANTIC_EDGES_METADATA_KEY.to_string(), edges);
-            }
-        }
-        if payload.is_empty() {
-            return None;
-        }
+        payload.insert(
+            "usage".to_string(),
+            serde_json::to_value(usage).expect("serializable TaskTraceUsage"),
+        );
         let mut metadata = BTreeMap::new();
         metadata.insert(TRACE_V1_EXTENSION_URI.to_string(), json!({ "version": 1 }));
         Some(Artifact {
@@ -240,6 +237,7 @@ impl Tasks {
                 trace_usage: None,
                 trace_artifact: None,
                 stream: Some(broadcast::channel(STREAM_CAPACITY).0),
+                trace_stream: Some(broadcast::channel(STREAM_CAPACITY).0),
                 status_watch: watch::channel((TaskState::Submitted, 0)).0,
             },
         );
@@ -370,6 +368,13 @@ impl Tasks {
         let Some(entry) = self.live(id) else {
             return;
         };
+        if entry
+            .trace_stream
+            .as_ref()
+            .is_none_or(|stream| stream.receiver_count() == 0)
+        {
+            return;
+        }
         let mut metadata = BTreeMap::new();
         metadata.insert(TRACE_V1_EXTENSION_URI.to_string(), json!({ "kind": kind }));
         let message = Message {
@@ -424,17 +429,11 @@ impl Tasks {
     }
 
     /// Settle a live task: the complete artifact (replacing the live
-    /// chunks), optional `trace-v1` artifact (usage + semantic edges), then
-    /// the terminal status, which ends every stream. A FAILED task carries
-    /// `error` as its status message. Returns the settled snapshot, or `None`
-    /// when the task already settled.
-    pub fn settle(
-        &mut self,
-        id: &str,
-        state: TaskState,
-        error: Option<String>,
-        semantic_edges: Option<Value>,
-    ) -> Option<Task> {
+    /// chunks), optional `trace-v1` artifact (usage), then the terminal
+    /// status, which ends every stream. A FAILED task carries `error` as its
+    /// status message. Returns the settled snapshot, or `None` when the task
+    /// already settled.
+    pub fn settle(&mut self, id: &str, state: TaskState, error: Option<String>) -> Option<Task> {
         let entry = self.live(id)?;
         if let Some(unfinished) = entry.open.take() {
             entry.push_reply(&unfinished);
@@ -449,7 +448,7 @@ impl Tasks {
             }));
         }
         if let Some(trace_artifact) =
-            TaskEntry::build_trace_artifact(id, entry.trace_usage.as_ref(), semantic_edges)
+            TaskEntry::build_trace_artifact(id, entry.trace_usage.as_ref())
         {
             entry.trace_artifact = Some(trace_artifact.clone());
             entry.publish_trace(StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
@@ -470,6 +469,7 @@ impl Tasks {
         });
         entry.publish_status(id, state);
         entry.stream = None;
+        entry.trace_stream = None;
         entry.streamed = String::new();
         let snapshot = entry.snapshot(id, None, true, false);
         self.terminal_order.push_back(id.to_string());
@@ -498,18 +498,19 @@ impl Tasks {
         id: &str,
         history_length: Option<u32>,
         include_trace: bool,
-    ) -> Result<(Task, broadcast::Receiver<StreamEvent>), SubscribeError> {
+    ) -> Result<(Task, broadcast::Receiver<StreamResponse>), SubscribeError> {
         let entry = self.entries.get(id).ok_or(SubscribeError::NotFound)?;
         if entry.state.is_terminal() {
             return Err(SubscribeError::Terminal);
         }
+        let sender = if include_trace {
+            &entry.trace_stream
+        } else {
+            &entry.stream
+        };
         Ok((
             entry.snapshot(id, history_length, true, include_trace),
-            entry
-                .stream
-                .as_ref()
-                .expect("a live task streams")
-                .subscribe(),
+            sender.as_ref().expect("a live task streams").subscribe(),
         ))
     }
 
@@ -618,14 +619,13 @@ mod tests {
         }
     }
 
-    fn drain(rx: &mut broadcast::Receiver<StreamEvent>) -> Vec<serde_json::Value> {
+    fn drain(rx: &mut broadcast::Receiver<StreamResponse>) -> Vec<serde_json::Value> {
         std::iter::from_fn(|| rx.try_recv().ok())
-            .filter(|event| event.extension.is_none())
-            .map(|event| serde_json::to_value(event.frame).unwrap())
+            .map(|frame| serde_json::to_value(frame).unwrap())
             .collect()
     }
 
-    fn drain_all(rx: &mut broadcast::Receiver<StreamEvent>) -> Vec<StreamEvent> {
+    fn drain_all(rx: &mut broadcast::Receiver<StreamResponse>) -> Vec<StreamResponse> {
         std::iter::from_fn(|| rx.try_recv().ok()).collect()
     }
 
@@ -649,7 +649,7 @@ mod tests {
         tasks.assistant_message_start("t");
         tasks.text_delta("t", "Done");
         tasks.assistant_message_end("t", "Done");
-        let settled = tasks.settle("t", TaskState::Completed, None, None).unwrap();
+        let settled = tasks.settle("t", TaskState::Completed, None).unwrap();
         let frames = drain(&mut rx);
         let chunks: Vec<_> = frames
             .iter()
@@ -688,7 +688,7 @@ mod tests {
             Some("Hello\n\nDone")
         );
         // The first verdict stands; late frames change nothing.
-        assert!(tasks.settle("t", TaskState::Canceled, None, None).is_none());
+        assert!(tasks.settle("t", TaskState::Canceled, None).is_none());
         tasks.text_delta("t", "late");
         assert!(drain(&mut rx).is_empty());
         assert_eq!(
@@ -704,7 +704,7 @@ mod tests {
         tasks.start("t");
         tasks.assistant_message_end("t", "partial");
         let failed = tasks
-            .settle("t", TaskState::Failed, Some("model error".into()), None)
+            .settle("t", TaskState::Failed, Some("model error".into()))
             .unwrap();
         let status = failed.status.message.unwrap();
         assert_eq!(status.parts[0].text.as_deref(), Some("model error"));
@@ -735,7 +735,7 @@ mod tests {
         tasks.assistant_message_start("t");
         tasks.assistant_message_end("t", "");
         let failed = tasks
-            .settle("t", TaskState::Failed, Some("boom".into()), None)
+            .settle("t", TaskState::Failed, Some("boom".into()))
             .unwrap();
         assert_eq!(
             failed.artifacts.unwrap()[0].parts[0].text.as_deref(),
@@ -748,7 +748,7 @@ mod tests {
         let mut tasks = Tasks::default();
         tasks.admit("t", "client", message("c"));
         let mut watch = tasks.status_watch("t").unwrap();
-        tasks.settle("t", TaskState::Canceled, None, None).unwrap();
+        tasks.settle("t", TaskState::Canceled, None).unwrap();
         assert!(watch.borrow_and_update().0.is_terminal());
         assert!(!tasks.start("t"));
     }
@@ -789,7 +789,7 @@ mod tests {
             .message
             .is_none());
         tasks.assistant_message_end("t", "picked Alpha");
-        tasks.settle("t", TaskState::Completed, None, None).unwrap();
+        tasks.settle("t", TaskState::Completed, None).unwrap();
         let states: Vec<_> = drain(&mut rx)
             .into_iter()
             .filter_map(|frame| {
@@ -876,7 +876,8 @@ mod tests {
     fn trace_updates_and_settled_trace_artifact_stay_scoped_to_trace_v1() {
         let mut tasks = Tasks::default();
         tasks.admit("t", "client", message("c"));
-        let (_, mut rx) = tasks.subscribe("t", None, true).unwrap();
+        let (_, mut default_rx) = tasks.subscribe("t", None, false).unwrap();
+        let (_, mut trace_rx) = tasks.subscribe("t", None, true).unwrap();
         assert!(tasks.start("t"));
         tasks.trace_update(
             "t",
@@ -897,32 +898,44 @@ mod tests {
             },
             Some(0.0042),
         );
-        let edges = json!({
-            ACP_SEMANTIC_EDGES_METADATA_KEY: {
-                "version": 1,
-                "edges": [{ "from": "a", "to": "b", "kind": "spawn" }],
-            }
-        });
-        tasks.settle("t", TaskState::Completed, None, Some(edges));
+        tasks.settle("t", TaskState::Completed, None);
 
-        let events = drain_all(&mut rx);
-        let trace_events: Vec<&StreamEvent> = events
+        let default_frames = drain_all(&mut default_rx);
+        assert!(
+            default_frames.iter().all(|frame| match frame {
+                StreamResponse::StatusUpdate(update) => update
+                    .status
+                    .message
+                    .as_ref()
+                    .and_then(|msg| msg.metadata.as_ref())
+                    .and_then(|meta| meta.get(TRACE_V1_EXTENSION_URI))
+                    .is_none(),
+                StreamResponse::ArtifactUpdate(update) => update.artifact.name != "trace",
+            }),
+            "default stream must receive no trace frames or trace artifacts"
+        );
+
+        let trace_frames = drain_all(&mut trace_rx);
+        let trace_events: Vec<&StreamResponse> = trace_frames
             .iter()
-            .filter(|ev| ev.extension == Some(TRACE_V1_EXTENSION_URI))
+            .filter(|frame| match frame {
+                StreamResponse::StatusUpdate(update) => update
+                    .status
+                    .message
+                    .as_ref()
+                    .and_then(|msg| msg.metadata.as_ref())
+                    .and_then(|meta| meta.get(TRACE_V1_EXTENSION_URI))
+                    .is_some(),
+                StreamResponse::ArtifactUpdate(update) => update.artifact.name == "trace",
+            })
             .collect();
         assert_eq!(
             trace_events.len(),
             2,
             "live trace status + settled trace artifact"
         );
-        assert!(matches!(
-            trace_events[0].frame,
-            StreamResponse::StatusUpdate(_)
-        ));
-        assert!(matches!(
-            trace_events[1].frame,
-            StreamResponse::ArtifactUpdate(_)
-        ));
+        assert!(matches!(trace_events[0], StreamResponse::StatusUpdate(_)));
+        assert!(matches!(trace_events[1], StreamResponse::ArtifactUpdate(_)));
 
         let default_snap = tasks.snapshot("t", None, false).unwrap();
         let default_artifacts = default_snap.artifacts.unwrap();
@@ -938,6 +951,58 @@ mod tests {
         assert_eq!(trace_data["usage"]["outputTokens"], 25);
         assert_eq!(trace_data["usage"]["cachedReadTokens"], 40);
         assert_eq!(trace_data["usage"]["totalTokens"], 165);
-        assert_eq!(trace_data[ACP_SEMANTIC_EDGES_METADATA_KEY]["version"], 1);
+    }
+
+    #[test]
+    fn trace_burst_does_not_lag_default_stream_subscribers() {
+        let mut tasks = Tasks::default();
+        tasks.admit("t", "client", message("c"));
+        let (_, mut default_rx) = tasks.subscribe("t", None, false).unwrap();
+        let (_, mut trace_rx) = tasks.subscribe("t", None, true).unwrap();
+        assert!(tasks.start("t"));
+        for idx in 0..(STREAM_CAPACITY + 64) {
+            tasks.trace_update(
+                "t",
+                "thinking_delta",
+                json!({ "sessionUpdate": "agent_thought_chunk", "idx": idx }),
+            );
+        }
+        tasks.assistant_message_start("t");
+        tasks.text_delta("t", "ok");
+        tasks.assistant_message_end("t", "ok");
+        tasks.settle("t", TaskState::Completed, None).unwrap();
+
+        // Confirm the burst genuinely overflowed the trace broadcast ring buffer.
+        assert!(matches!(
+            trace_rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Lagged(_))
+        ));
+
+        // The default non-extension subscriber must drain every core frame with zero lag.
+        let mut core_frames = Vec::new();
+        loop {
+            match default_rx.try_recv() {
+                Ok(frame) => core_frames.push(frame),
+                Err(broadcast::error::TryRecvError::Closed) => break,
+                Err(other) => panic!("unexpected default stream error: {other:?}"),
+            }
+        }
+        assert_eq!(core_frames.len(), 4);
+        assert!(matches!(
+            &core_frames[0],
+            StreamResponse::StatusUpdate(u) if u.status.state == TaskState::Working
+        ));
+        assert!(matches!(
+            &core_frames[1],
+            StreamResponse::ArtifactUpdate(u) if !u.last_chunk && u.artifact.parts[0].text.as_deref() == Some("ok")
+        ));
+        assert!(matches!(
+            &core_frames[2],
+            StreamResponse::ArtifactUpdate(u) if u.last_chunk && u.artifact.parts[0].text.as_deref() == Some("ok")
+        ));
+        assert!(matches!(
+            &core_frames[3],
+            StreamResponse::StatusUpdate(u) if u.status.state == TaskState::Completed
+        ));
     }
 }

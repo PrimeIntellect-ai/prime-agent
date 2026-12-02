@@ -24,7 +24,7 @@ use super::tasks::{ContextKey, SubscribeError, Tasks};
 use super::types::{
     extract_assistant_usage, parse_choice_selection, prompt_text, ChoiceSelectionError,
     ListTasksParams, Message, NegotiatedExtensions, PartsError, Role, SendMessageConfiguration,
-    SendMessageRequest, StreamEvent, Task, TaskQuery, TaskState,
+    SendMessageRequest, StreamResponse, Task, TaskQuery, TaskState,
 };
 use crate::acp::daemon::{
     acquire_session_input_pause, attach_daemon_session, create_daemon_session,
@@ -69,7 +69,13 @@ pub(crate) enum Reply {
     Json(Value),
     /// An SSE stream: the request id, the task snapshot that opens it, and
     /// the live frames until the task's terminal status.
-    Stream(Value, Box<Task>, broadcast::Receiver<StreamEvent>),
+    Stream(Value, Box<Task>, broadcast::Receiver<StreamResponse>),
+}
+
+#[derive(Clone, Copy)]
+struct SendDelivery {
+    streaming: bool,
+    extensions: NegotiatedExtensions,
 }
 
 #[derive(Debug, Clone)]
@@ -220,12 +226,28 @@ impl Server {
         let jsonrpc::Request { id, method, params } = request;
         match method.as_str() {
             "SendMessage" => {
-                self.send_message(id, params, client, false, extensions)
-                    .await
+                self.send_message(
+                    id,
+                    params,
+                    client,
+                    SendDelivery {
+                        streaming: false,
+                        extensions,
+                    },
+                )
+                .await
             }
             "SendStreamingMessage" => {
-                self.send_message(id, params, client, true, extensions)
-                    .await
+                self.send_message(
+                    id,
+                    params,
+                    client,
+                    SendDelivery {
+                        streaming: true,
+                        extensions,
+                    },
+                )
+                .await
             }
             "GetTask" => Reply::Json(match self.own_task(&id, params, client) {
                 Ok(query) => match self.state().tasks.snapshot(
@@ -315,8 +337,7 @@ impl Server {
         id: Value,
         params: Value,
         client: &str,
-        streaming: bool,
-        extensions: NegotiatedExtensions,
+        delivery: SendDelivery,
     ) -> Reply {
         let request = match parse::<SendMessageRequest>(&id, params) {
             Ok(request) => request,
@@ -350,9 +371,7 @@ impl Server {
         message.context_id = message.context_id.filter(|context| !context.is_empty());
         if let Some(referenced) = message.task_id.as_deref().filter(|task| !task.is_empty()) {
             return self
-                .continue_task_message(
-                    id, client, referenced, &message, &config, streaming, extensions,
-                )
+                .continue_task_message(id, client, referenced, &message, &config, delivery)
                 .await;
         }
         let text = match prompt_text(&message.parts) {
@@ -421,14 +440,18 @@ impl Server {
             state.tasks.admit(&task_id, client, message);
             let (first, frames) = state
                 .tasks
-                .subscribe(&task_id, config.history_length, extensions.trace_v1)
+                .subscribe(
+                    &task_id,
+                    config.history_length,
+                    delivery.extensions.trace_v1,
+                )
                 .expect("an admitted task is live");
             let status_watch = state.tasks.status_watch(&task_id).expect("admitted");
             (first, frames, status_watch)
         };
         drop(new_context_gate);
         tokio::spawn(Arc::clone(self).run_task(task_id.clone(), context, text));
-        if streaming {
+        if delivery.streaming {
             return Reply::Stream(id, Box::new(first), frames);
         }
         if !config.return_immediately {
@@ -436,10 +459,11 @@ impl Server {
                 .wait_for(|(state, _)| state.is_terminal() || *state == TaskState::InputRequired)
                 .await;
         }
-        let snapshot =
-            self.state()
-                .tasks
-                .snapshot(&task_id, config.history_length, extensions.trace_v1);
+        let snapshot = self.state().tasks.snapshot(
+            &task_id,
+            config.history_length,
+            delivery.extensions.trace_v1,
+        );
         Reply::Json(match snapshot {
             Some(task) => jsonrpc::response(&id, &json!({ "task": task })),
             None => task_not_found(&id, &task_id),
@@ -450,7 +474,6 @@ impl Server {
     /// `contextId` is rejected. When the task is in `TASK_STATE_INPUT_REQUIRED`,
     /// the message answers the pending `rlm.ask_user_choice`; otherwise
     /// continuing a task is refused.
-    #[allow(clippy::too_many_arguments)]
     async fn continue_task_message(
         &self,
         id: Value,
@@ -458,8 +481,7 @@ impl Server {
         task_id: &str,
         message: &Message,
         config: &SendMessageConfiguration,
-        streaming: bool,
-        extensions: NegotiatedExtensions,
+        delivery: SendDelivery,
     ) -> Reply {
         let context_id = message.context_id.as_deref();
         let parts = &message.parts;
@@ -532,11 +554,12 @@ impl Server {
             };
             let status_watch = state.tasks.status_watch(task_id).expect("live task");
             let before_seq = status_watch.borrow().1;
-            let stream = if streaming {
-                match state
-                    .tasks
-                    .subscribe(task_id, config.history_length, extensions.trace_v1)
-                {
+            let stream = if delivery.streaming {
+                match state.tasks.subscribe(
+                    task_id,
+                    config.history_length,
+                    delivery.extensions.trace_v1,
+                ) {
                     Ok(pair) => Some(pair),
                     Err(SubscribeError::NotFound) => {
                         return Reply::Json(task_not_found(&id, task_id))
@@ -621,10 +644,11 @@ impl Server {
                 })
                 .await;
         }
-        let snapshot =
-            self.state()
-                .tasks
-                .snapshot(task_id, config.history_length, extensions.trace_v1);
+        let snapshot = self.state().tasks.snapshot(
+            task_id,
+            config.history_length,
+            delivery.extensions.trace_v1,
+        );
         Reply::Json(match snapshot {
             Some(task) => jsonrpc::response(&id, &json!({ "task": task })),
             None => task_not_found(&id, task_id),
@@ -735,14 +759,8 @@ impl Server {
                         .and_then(|running| running.run_error.clone())
                         .map_or(Ok(()), Err)
                 }) {
-                    Ok(()) => state
-                        .tasks
-                        .settle(&task_id, TaskState::Completed, None, None),
-                    Err(error) => {
-                        state
-                            .tasks
-                            .settle(&task_id, TaskState::Failed, Some(error), None)
-                    }
+                    Ok(()) => state.tasks.settle(&task_id, TaskState::Completed, None),
+                    Err(error) => state.tasks.settle(&task_id, TaskState::Failed, Some(error)),
                 };
             }
         }
@@ -948,7 +966,7 @@ impl Server {
                 None => {
                     state
                         .tasks
-                        .settle(task_id, TaskState::Canceled, None, None)
+                        .settle(task_id, TaskState::Canceled, None)
                         .ok_or(A2aError::TaskNotCancelable)?;
                     return state
                         .tasks
@@ -1000,7 +1018,7 @@ impl Server {
                     ),
                 };
             let mut guard = server.state();
-            guard.tasks.settle(&task, state, error, None)?;
+            guard.tasks.settle(&task, state, error)?;
             guard.tasks.snapshot(&task, None, include_trace)
         });
         stop.await.ok().flatten().ok_or(A2aError::TaskNotCancelable)
@@ -2477,16 +2495,13 @@ mod tests {
                 "child": { "id": "child-1", "sessionName": "worker", "status": "completed" },
             }),
         );
-        state
-            .tasks
-            .settle("t-trace", TaskState::Completed, None, None);
+        state.tasks.settle("t-trace", TaskState::Completed, None);
 
-        let frames: Vec<StreamEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let frames: Vec<StreamResponse> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
         let kinds: Vec<String> = frames
             .iter()
-            .filter(|ev| ev.extension == Some(crate::a2a::types::TRACE_V1_EXTENSION_URI))
-            .filter_map(|ev| match &ev.frame {
-                crate::a2a::types::StreamResponse::StatusUpdate(update) => update
+            .filter_map(|frame| match frame {
+                StreamResponse::StatusUpdate(update) => update
                     .status
                     .message
                     .as_ref()?
@@ -2496,7 +2511,7 @@ mod tests {
                     .get("kind")?
                     .as_str()
                     .map(str::to_string),
-                crate::a2a::types::StreamResponse::ArtifactUpdate(_) => None,
+                StreamResponse::ArtifactUpdate(_) => None,
             })
             .collect();
         assert_eq!(
