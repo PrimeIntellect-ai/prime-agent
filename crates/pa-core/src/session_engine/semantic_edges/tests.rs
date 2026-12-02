@@ -620,7 +620,7 @@ async fn in_memory_recorder_tracks_continuation_edges_without_ledger_file() {
         s.result().await.expect("turn 2");
         bound_request_id(&cap2, "ephemeral-session-1")
     };
-    let edge_set = recorder.export_edges(&[]);
+    let edge_set = fold_semantic_edges(&[recorder.events()]);
     assert_eq!(
         edge_set.edges,
         vec![SemanticEdge {
@@ -787,4 +787,189 @@ fn fold_derives_compaction_subagent_and_retry_edges_with_verifiers_invariants() 
     assert!(is_valid_acp_id("abc-123_456:789.0"));
     assert!(!is_valid_acp_id(""));
     assert!(!is_valid_acp_id("bad/slash"));
+}
+
+#[test]
+fn fold_restores_claims_from_abandoned_turn_without_terminal_event() {
+    let parent_ledger = vec![
+        SemanticEdgeLedgerEvent::SessionRegistered {
+            session_id: "root".to_string(),
+            parent_session_id: None,
+            spawned_by_request_id: None,
+        },
+        SemanticEdgeLedgerEvent::RequestStarted {
+            request_id: "r1".to_string(),
+            session_id: "root".to_string(),
+            compaction_id: None,
+        },
+        SemanticEdgeLedgerEvent::RequestFinished {
+            request_id: "r1".to_string(),
+        },
+        SemanticEdgeLedgerEvent::CompactionBegun {
+            compaction_id: "c1".to_string(),
+            session_id: "root".to_string(),
+        },
+        SemanticEdgeLedgerEvent::RequestStarted {
+            request_id: "c1-ok".to_string(),
+            session_id: "root".to_string(),
+            compaction_id: Some("c1".to_string()),
+        },
+        SemanticEdgeLedgerEvent::RequestFinished {
+            request_id: "c1-ok".to_string(),
+        },
+        SemanticEdgeLedgerEvent::CompactionFinished {
+            compaction_id: "c1".to_string(),
+            status: CompactionStatus::Completed,
+        },
+        SemanticEdgeLedgerEvent::ChildReturned {
+            session_id: "root".to_string(),
+            child_session_id: "child-1".to_string(),
+            request_id: "ch1-r1".to_string(),
+        },
+        // Worker died abruptly after RequestStarted(r2-abandoned): no RequestFailed/RequestFinished.
+        SemanticEdgeLedgerEvent::RequestStarted {
+            request_id: "r2-abandoned".to_string(),
+            session_id: "root".to_string(),
+            compaction_id: None,
+        },
+        // Another child returned after recovery before the resumed turn starts.
+        SemanticEdgeLedgerEvent::ChildReturned {
+            session_id: "root".to_string(),
+            child_session_id: "child-2".to_string(),
+            request_id: "ch2-r1".to_string(),
+        },
+        // Resumed turn must reclaim r2-abandoned's compaction source and both child returns.
+        SemanticEdgeLedgerEvent::RequestStarted {
+            request_id: "r2-resumed".to_string(),
+            session_id: "root".to_string(),
+            compaction_id: None,
+        },
+        SemanticEdgeLedgerEvent::RequestFinished {
+            request_id: "r2-resumed".to_string(),
+        },
+    ];
+    let edge_set = fold_semantic_edges(&[parent_ledger]);
+    assert_eq!(
+        edge_set.edges,
+        vec![
+            SemanticEdge {
+                source_request_id: "r1".to_string(),
+                target_request_id: "c1-ok".to_string(),
+                edge_type: "compaction_attempt".to_string(),
+            },
+            SemanticEdge {
+                source_request_id: "c1-ok".to_string(),
+                target_request_id: "r2-resumed".to_string(),
+                edge_type: "compaction".to_string(),
+            },
+            SemanticEdge {
+                source_request_id: "ch1-r1".to_string(),
+                target_request_id: "r2-resumed".to_string(),
+                edge_type: "subagent_return".to_string(),
+            },
+            SemanticEdge {
+                source_request_id: "ch2-r1".to_string(),
+                target_request_id: "r2-resumed".to_string(),
+                edge_type: "subagent_return".to_string(),
+            },
+        ]
+    );
+}
+
+#[test]
+fn fold_prefers_newer_compaction_over_abandoned_turn_compaction_claim() {
+    let parent_ledger = vec![
+        SemanticEdgeLedgerEvent::SessionRegistered {
+            session_id: "root".to_string(),
+            parent_session_id: None,
+            spawned_by_request_id: None,
+        },
+        SemanticEdgeLedgerEvent::RequestStarted {
+            request_id: "r1".to_string(),
+            session_id: "root".to_string(),
+            compaction_id: None,
+        },
+        SemanticEdgeLedgerEvent::RequestFinished {
+            request_id: "r1".to_string(),
+        },
+        SemanticEdgeLedgerEvent::CompactionBegun {
+            compaction_id: "c1".to_string(),
+            session_id: "root".to_string(),
+        },
+        SemanticEdgeLedgerEvent::RequestStarted {
+            request_id: "c1-ok".to_string(),
+            session_id: "root".to_string(),
+            compaction_id: Some("c1".to_string()),
+        },
+        SemanticEdgeLedgerEvent::RequestFinished {
+            request_id: "c1-ok".to_string(),
+        },
+        SemanticEdgeLedgerEvent::CompactionFinished {
+            compaction_id: "c1".to_string(),
+            status: CompactionStatus::Completed,
+        },
+        SemanticEdgeLedgerEvent::ChildReturned {
+            session_id: "root".to_string(),
+            child_session_id: "child-1".to_string(),
+            request_id: "ch1-r1".to_string(),
+        },
+        // Abandoned turn claims c1-ok and ch1-r1.
+        SemanticEdgeLedgerEvent::RequestStarted {
+            request_id: "r2-abandoned".to_string(),
+            session_id: "root".to_string(),
+            compaction_id: None,
+        },
+        // Newer compaction completes before the resumed turn starts.
+        SemanticEdgeLedgerEvent::CompactionBegun {
+            compaction_id: "c2".to_string(),
+            session_id: "root".to_string(),
+        },
+        SemanticEdgeLedgerEvent::RequestStarted {
+            request_id: "c2-ok".to_string(),
+            session_id: "root".to_string(),
+            compaction_id: Some("c2".to_string()),
+        },
+        SemanticEdgeLedgerEvent::RequestFinished {
+            request_id: "c2-ok".to_string(),
+        },
+        SemanticEdgeLedgerEvent::CompactionFinished {
+            compaction_id: "c2".to_string(),
+            status: CompactionStatus::Completed,
+        },
+        SemanticEdgeLedgerEvent::RequestStarted {
+            request_id: "r2-resumed".to_string(),
+            session_id: "root".to_string(),
+            compaction_id: None,
+        },
+        SemanticEdgeLedgerEvent::RequestFinished {
+            request_id: "r2-resumed".to_string(),
+        },
+    ];
+    let edge_set = fold_semantic_edges(&[parent_ledger]);
+    assert!(
+        edge_set.edges.contains(&SemanticEdge {
+            source_request_id: "c2-ok".to_string(),
+            target_request_id: "r2-resumed".to_string(),
+            edge_type: "compaction".to_string(),
+        }),
+        "newer compaction must win over abandoned turn's older compaction claim: {:?}",
+        edge_set.edges
+    );
+    assert!(
+        edge_set.edges.contains(&SemanticEdge {
+            source_request_id: "ch1-r1".to_string(),
+            target_request_id: "r2-resumed".to_string(),
+            edge_type: "subagent_return".to_string(),
+        }),
+        "abandoned turn's child return must still be restored: {:?}",
+        edge_set.edges
+    );
+    assert!(
+        !edge_set
+            .edges
+            .iter()
+            .any(|edge| edge.edge_type == "continuation"),
+        "compaction boundary must not emit continuation: {:?}",
+        edge_set.edges
+    );
 }

@@ -62,8 +62,28 @@ struct SessionFold {
     spawned_by_request_id: Option<String>,
     first_committed_turn: Option<String>,
     last_committed_turn: Option<String>,
+    in_flight_turn: Option<String>,
     pending_compaction_source: Option<String>,
     pending_child_returns: Vec<String>,
+}
+
+fn restore_turn_claims(
+    session: &mut SessionFold,
+    claimed_compaction_source: Option<String>,
+    claimed_child_returns: Vec<String>,
+) {
+    if session.pending_compaction_source.is_none() {
+        session.pending_compaction_source = claimed_compaction_source;
+    }
+    if !claimed_child_returns.is_empty() {
+        let mut restored = claimed_child_returns;
+        for pending in std::mem::take(&mut session.pending_child_returns) {
+            if !restored.contains(&pending) {
+                restored.push(pending);
+            }
+        }
+        session.pending_child_returns = restored;
+    }
 }
 
 #[derive(Debug)]
@@ -173,6 +193,25 @@ pub fn fold_semantic_edges(ledgers: &[Vec<SemanticEdgeLedgerEvent>]) -> Semantic
                     session_id,
                     compaction_id: None,
                 } => {
+                    let abandoned_id = sessions
+                        .get_mut(session_id)
+                        .and_then(|session| session.in_flight_turn.take());
+                    if let Some(abandoned_id) = abandoned_id {
+                        if let Some(InFlightRequest::Turn {
+                            session_id: abandoned_session_id,
+                            claimed_compaction_source,
+                            claimed_child_returns,
+                            ..
+                        }) = in_flight.remove(&abandoned_id)
+                        {
+                            let session = sessions.entry(abandoned_session_id).or_default();
+                            restore_turn_claims(
+                                session,
+                                claimed_compaction_source,
+                                claimed_child_returns,
+                            );
+                        }
+                    }
                     let session = sessions.entry(session_id.clone()).or_default();
                     let claimed_compaction_source = session.pending_compaction_source.take();
                     let claimed_child_returns = std::mem::take(&mut session.pending_child_returns);
@@ -181,6 +220,7 @@ pub fn fold_semantic_edges(ledgers: &[Vec<SemanticEdgeLedgerEvent>]) -> Semantic
                     } else {
                         None
                     };
+                    session.in_flight_turn = Some(request_id.clone());
                     in_flight.insert(
                         request_id.clone(),
                         InFlightRequest::Turn {
@@ -200,18 +240,14 @@ pub fn fold_semantic_edges(ledgers: &[Vec<SemanticEdgeLedgerEvent>]) -> Semantic
                     }) = in_flight.remove(request_id)
                     {
                         let session = sessions.entry(session_id).or_default();
-                        if session.pending_compaction_source.is_none() {
-                            session.pending_compaction_source = claimed_compaction_source;
+                        if session.in_flight_turn.as_deref() == Some(request_id.as_str()) {
+                            session.in_flight_turn = None;
                         }
-                        if !claimed_child_returns.is_empty() {
-                            let mut restored = claimed_child_returns;
-                            for pending in std::mem::take(&mut session.pending_child_returns) {
-                                if !restored.contains(&pending) {
-                                    restored.push(pending);
-                                }
-                            }
-                            session.pending_child_returns = restored;
-                        }
+                        restore_turn_claims(
+                            session,
+                            claimed_compaction_source,
+                            claimed_child_returns,
+                        );
                     }
                 }
                 SemanticEdgeLedgerEvent::RequestFinished { request_id } => {
@@ -239,6 +275,9 @@ pub fn fold_semantic_edges(ledgers: &[Vec<SemanticEdgeLedgerEvent>]) -> Semantic
                             claimed_child_returns,
                         }) => {
                             let session = sessions.entry(session_id).or_default();
+                            if session.in_flight_turn.as_deref() == Some(request_id.as_str()) {
+                                session.in_flight_turn = None;
+                            }
                             if session.first_committed_turn.is_none() {
                                 session.first_committed_turn = Some(request_id.clone());
                             }

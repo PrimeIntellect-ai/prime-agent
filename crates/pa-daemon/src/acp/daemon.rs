@@ -2096,14 +2096,16 @@ async fn prompt_turn(
         }
         break status;
     };
+    let semantic_meta = fetch_semantic_edges_meta(link, &hosted_daemon_session_id).await;
     // The stop reason follows the TS mapping (acp-stop-reason.ts) plus the
-    // turn's final assistant stop reason (#3363): the abort flag read after
-    // the settlement, the settlement's status (`pending.status`), not the
-    // first observation's, and the newest assistant stop reason — the link's
-    // one frame consumer applies every message_end (the autonomous
-    // continuations' included, since they run inside the waits above) before
-    // the response that ended each wait resolved, so this read after the
-    // settlement sees the run's final one.
+    // turn's final assistant stop reason (#3363): read the abort flag AFTER
+    // `fetch_semantic_edges_meta` resolves so a `session/cancel` arriving
+    // during that await is never lost, alongside the settlement's status
+    // (`pending.status`), not the first observation's, and the newest
+    // assistant stop reason — the link's one frame consumer applies every
+    // message_end (the autonomous continuations' included, since they run
+    // inside the waits above) before the response that ended each wait
+    // resolved, so this read sees the run's final one.
     let (cancelled, assistant_stop_reason, turn_usage) = {
         let guard = state.lock().await;
         (
@@ -2118,7 +2120,6 @@ async fn prompt_turn(
                 .and_then(|hosted| hosted.turn_usage.clone()),
         )
     };
-    let semantic_meta = fetch_semantic_edges_meta(link, &hosted_daemon_session_id).await;
     let stop_reason =
         meta::acp_stop_reason_for_status(cancelled, Some(&settled_status), assistant_stop_reason);
     jsonrpc::response(
@@ -3109,5 +3110,110 @@ mod tests {
         );
         assert_eq!(empty, None);
         assert_eq!(errored, None);
+    }
+
+    #[tokio::test]
+    async fn cancel_during_semantic_edges_fetch_reports_cancelled_stop_reason() {
+        let (sink, _drain) = mpsc::unbounded_channel();
+        let mut hosted = hosted_session();
+        hosted.producer = UpdateProducer::new("acp-1", sink);
+        hosted.turn = Some(ActiveTurn {
+            admission_id: "prompt-admission:1".to_string(),
+            cancelled: false,
+        });
+        let state = Arc::new(Mutex::new(state(Some(hosted))));
+        let (writer, mut commands) = mpsc::unbounded_channel::<String>();
+        let (_frames_tx, frames) = mpsc::unbounded_channel();
+        let pending = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let link = Arc::new(DaemonLink {
+            writer,
+            pending: Arc::clone(&pending),
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            frames: Mutex::new(frames),
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            server_capabilities: Vec::new(),
+            next_request_id: std::sync::atomic::AtomicU64::new(0),
+            label: "acp",
+        });
+
+        let task = tokio::spawn({
+            let link = Arc::clone(&link);
+            let state = Arc::clone(&state);
+            async move {
+                prompt_turn(
+                    json!(42),
+                    json!({
+                        "sessionId": "acp-1",
+                        "prompt": [{ "type": "text", "text": "hello" }],
+                    }),
+                    "prompt-admission:1",
+                    &link,
+                    &state,
+                )
+                .await
+            }
+        });
+
+        let autonomous_status =
+            serde_json::to_value(pa_core::autonomous::disabled_autonomous_status()).unwrap();
+        let mut cancelled_during_edges = false;
+        while let Some(sent) = commands.recv().await {
+            let envelope: DaemonCommandEnvelope = serde_json::from_str(&sent).unwrap();
+            let reply = pending.lock().unwrap().remove(&envelope.id).unwrap();
+            let response = match envelope.command {
+                DaemonCommand::PromptAndWait { .. } => DaemonResponse {
+                    id: Some(envelope.id),
+                    command: "prompt_and_wait".to_string(),
+                    success: true,
+                    data: None,
+                    error: None,
+                    error_info: None,
+                },
+                DaemonCommand::WaitForHeadlessCompletion { .. } => DaemonResponse {
+                    id: Some(envelope.id),
+                    command: "wait_for_headless_completion".to_string(),
+                    success: true,
+                    data: Some(autonomous_status.clone()),
+                    error: None,
+                    error_info: None,
+                },
+                DaemonCommand::GetRlmChildren { .. } => DaemonResponse {
+                    id: Some(envelope.id),
+                    command: "get_rlm_children".to_string(),
+                    success: true,
+                    data: Some(json!({ "children": [] })),
+                    error: None,
+                    error_info: None,
+                },
+                DaemonCommand::GetSemanticEdges { .. } => {
+                    // Simulate a `session/cancel` arriving while `get_semantic_edges` is pending.
+                    let order = cancel_order(&json!({ "sessionId": "acp-1" }), &state).await;
+                    assert!(
+                        matches!(order, CancelOrder::Armed(_)),
+                        "cancel must arm while semantic-edges fetch is pending"
+                    );
+                    cancelled_during_edges = true;
+                    let response = DaemonResponse {
+                        id: Some(envelope.id),
+                        command: "get_semantic_edges".to_string(),
+                        success: true,
+                        data: Some(json!({ "edges": [] })),
+                        error: None,
+                        error_info: None,
+                    };
+                    reply.send(response).unwrap();
+                    break;
+                }
+                other => panic!("unexpected daemon command: {other:?}"),
+            };
+            reply.send(response).unwrap();
+        }
+        assert!(cancelled_during_edges);
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("prompt_turn settles")
+            .unwrap();
+        assert_eq!(frame["id"], json!(42));
+        assert_eq!(frame["result"]["stopReason"], json!("cancelled"));
     }
 }

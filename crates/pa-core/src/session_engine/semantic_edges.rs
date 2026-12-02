@@ -297,16 +297,6 @@ impl SemanticEdgeRecorder {
         self.state().events.clone()
     }
 
-    /// Fold this session's events together with any descendant child ledgers
-    /// into a Verifiers [`SemanticEdgeSet`].
-    #[must_use]
-    pub fn export_edges(&self, child_ledgers: &[Vec<SemanticEdgeLedgerEvent>]) -> SemanticEdgeSet {
-        let mut ledgers = Vec::with_capacity(1 + child_ledgers.len());
-        ledgers.push(self.events());
-        ledgers.extend(child_ledgers.iter().cloned());
-        fold_semantic_edges(&ledgers)
-    }
-
     /// Durable append first, in-memory state second (TS `_append`): a
     /// failed write must not leave commit state pointing at events that
     /// never reached the ledger. Requires the state lock; returns whether
