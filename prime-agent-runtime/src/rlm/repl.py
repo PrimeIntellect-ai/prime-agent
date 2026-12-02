@@ -148,17 +148,34 @@ def _send(event: dict[str, Any]) -> None:
     partial frame on the wire, and the next frame's bytes complete a corrupt
     line that the host answers by replacing the kernel. The interrupt path
     targets the main thread, so other threads need no mask; platforms without
-    `pthread_sigmask` cancel the task instead of raising into the write.
+    `pthread_sigmask` (Windows) park the Python SIGINT handler across the
+    write and re-deliver any deferred interrupt once the frame finishes.
     """
     data = (json.dumps(event, separators=(",", ":")) + "\n").encode()
-    mask_sigint = threading.current_thread() is threading.main_thread() and hasattr(
-        signal, "pthread_sigmask"
+    on_main = threading.current_thread() is threading.main_thread()
+    mask_sigint = on_main and hasattr(signal, "pthread_sigmask")
+    defer_sigint = (
+        on_main
+        and not mask_sigint
+        and hasattr(signal, "signal")
+        and hasattr(signal, "SIGINT")
     )
+    deferred = False
+    deferred_frame: types.FrameType | None = None
+    previous_handler: Any = None
     with _write_lock:
         view = memoryview(data)
         previous_mask = (
             signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT}) if mask_sigint else None
         )
+        if defer_sigint:
+
+            def _defer_sigint(signum: int, frame: types.FrameType | None) -> None:
+                nonlocal deferred, deferred_frame
+                deferred = True
+                deferred_frame = frame
+
+            previous_handler = signal.signal(signal.SIGINT, _defer_sigint)
         try:
             while view:
                 view = view[os.write(_protocol_fd, view) :]
@@ -170,6 +187,13 @@ def _send(event: dict[str, Any]) -> None:
         finally:
             if previous_mask is not None:
                 signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+            if defer_sigint and previous_handler is not None:
+                signal.signal(signal.SIGINT, previous_handler)
+    if deferred:
+        if callable(previous_handler):
+            previous_handler(signal.SIGINT, deferred_frame)
+        elif previous_handler is not getattr(signal, "SIG_IGN", None):
+            _thread.interrupt_main()
 
 
 def _check_payload(event: str, data: dict[str, Any]) -> None:

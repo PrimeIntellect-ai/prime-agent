@@ -3704,6 +3704,89 @@ class ProtocolFrameAtomicityTest(unittest.TestCase):
         events = repl.execute("after", "6 * 7")
         self.assertEqual(one(events, "result")["text"], "42")
 
+    def test_interrupt_without_pthread_sigmask_keeps_display_frame_whole(self):
+        # Windows seam: without pthread_kill or pthread_sigmask, _send parks
+        # the Python SIGINT handler across the write loop so _thread.interrupt_main
+        # cannot raise mid-frame and tear a JSON line.
+        repl = ReplProcess()
+        self.addCleanup(repl.close)
+        repl.ready()
+        cell = "\n".join(
+            [
+                "import signal",
+                "import rlm.repl as repl_module",
+                "if hasattr(signal, 'pthread_kill'):",
+                "    del signal.pthread_kill",
+                "if hasattr(signal, 'pthread_sigmask'):",
+                "    del signal.pthread_sigmask",
+                "real_write = repl_module.os.write",
+                "armed = []",
+                "def write(fd, data):",
+                "    if fd == repl_module._protocol_fd and len(data) > 4096 and not armed:",
+                "        armed.append(True)",
+                "        sent = real_write(fd, bytes(data[:4096]))",
+                "        repl_module._request_interrupt('tear-win')",
+                "        return sent",
+                "    return real_write(fd, data)",
+                "repl_module.os.write = write",
+                "try:",
+                "    repl_module.emit({'text/plain': 'x' * 200000})",
+                "finally:",
+                "    repl_module.os.write = real_write",
+            ]
+        )
+        repl.send({"type": "execute", "id": "tear-win", "code": cell})
+        events = repl.until_done("tear-win")
+        display = one(events, "display")
+        self.assertIsNotNone(display, f"events: {events}")
+        self.assertEqual(len(display["data"]["text/plain"]), 200000)
+        error = one(events, "error")
+        self.assertIsNotNone(error)
+        self.assertEqual(error["ename"], "KeyboardInterrupt")
+        events = repl.execute("after-win", "6 * 7")
+        self.assertEqual(one(events, "result")["text"], "42")
+
+    def test_interrupt_without_pthread_sigmask_keeps_tagged_stdout_frame_whole(self):
+        # Windows seam for _TaggedWriter.write(): interrupting mid-frame during
+        # a large print() must finish the in-flight stdout frame intact before
+        # delivering KeyboardInterrupt, leaving the protocol stream valid.
+        repl = ReplProcess()
+        self.addCleanup(repl.close)
+        repl.ready()
+        cell = "\n".join(
+            [
+                "import signal",
+                "import rlm.repl as repl_module",
+                "if hasattr(signal, 'pthread_kill'):",
+                "    del signal.pthread_kill",
+                "if hasattr(signal, 'pthread_sigmask'):",
+                "    del signal.pthread_sigmask",
+                "real_write = repl_module.os.write",
+                "armed = []",
+                "def write(fd, data):",
+                "    if fd == repl_module._protocol_fd and len(data) > 4096 and not armed:",
+                "        armed.append(True)",
+                "        sent = real_write(fd, bytes(data[:4096]))",
+                "        repl_module._request_interrupt('tear-stdout')",
+                "        return sent",
+                "    return real_write(fd, data)",
+                "repl_module.os.write = write",
+                "try:",
+                "    print('y' * 65536, end='', flush=True)",
+                "finally:",
+                "    repl_module.os.write = real_write",
+            ]
+        )
+        repl.send({"type": "execute", "id": "tear-stdout", "code": cell})
+        events = repl.until_done("tear-stdout")
+        stdout_text = "".join(ev["text"] for ev in events if ev.get("event") == "stdout")
+        self.assertEqual(stdout_text, "y" * 65536)
+        error = one(events, "error")
+        self.assertIsNotNone(error)
+        self.assertEqual(error["ename"], "KeyboardInterrupt")
+        events = repl.execute("after-stdout", "6 * 7")
+        self.assertEqual(one(events, "result")["text"], "42")
+
 
 if __name__ == "__main__":
     unittest.main()
