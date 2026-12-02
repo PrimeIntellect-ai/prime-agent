@@ -54,7 +54,9 @@ import os
 import re
 import signal
 import time
+import tomllib
 from dataclasses import dataclass, field
+from enum import StrEnum
 from pathlib import Path
 from typing import IO, Any, Callable
 from uuid import uuid4
@@ -535,11 +537,37 @@ snapshot never absorbed, so entries, pending siblings, and child_ids stay
 durable at O(small) per line; a persist failure degrades durability
 loudly (a ``persist_failed`` ledger row), never the run itself."""
 
-TERMINAL_RUN_STATES = ("done", "failed", "stopped")
-"""The run states past which the durable registry retires a run's files once
-it owns no live child: the registry keeps the run in memory for this boot,
-and a restart forgets it — the durable archive holds only runs a restart
-must continue or stop."""
+class RunState(StrEnum):
+    """Explicit factory run lifecycle states with wire-identical string values."""
+
+    RUNNING = "running"
+    STOPPING = "stopping"
+    PAUSED = "paused"
+    DONE = "done"
+    FAILED = "failed"
+    STOPPED = "stopped"
+
+
+RUN_STATE_TRANSITIONS: dict[RunState, frozenset[RunState]] = {
+    RunState.RUNNING: frozenset(
+        {RunState.STOPPING, RunState.PAUSED, RunState.DONE, RunState.FAILED}
+    ),
+    RunState.STOPPING: frozenset({RunState.STOPPED}),
+    RunState.PAUSED: frozenset({RunState.RUNNING, RunState.STOPPING}),
+    RunState.STOPPED: frozenset({RunState.RUNNING}),
+    RunState.DONE: frozenset({RunState.STOPPING}),
+    RunState.FAILED: frozenset({RunState.STOPPING}),
+}
+
+RESUMABLE_RUN_STATES: tuple[RunState, ...] = (RunState.PAUSED, RunState.STOPPED)
+
+TERMINAL_RUN_STATES: tuple[RunState, ...] = (RunState.DONE, RunState.FAILED, RunState.STOPPED)
+"""The run states past which the live registry retires a run's snapshot and
+journal once it owns no live child (stopped runs also keep a bounded durable
+checkpoint so they can resume mid-run after a kernel restart)."""
+
+CHECKPOINTS_DIR_NAME = "checkpoints"
+"""Subdirectory of ``factory-runs/`` storing resumable snapshots of stopped runs."""
 
 RUN_LOST_PYTHON_CALL = (
     "the kernel restart lost this state's running python call "
@@ -663,6 +691,20 @@ def _is_infra_error(message: str) -> bool:
     from a failed kickoff). Infra, not the task's failure."""
     lowered = message.lower()
     return any(marker in lowered for marker in _INFRA_ERROR_MARKERS)
+
+
+def _is_missing_child_error(error: BaseException | str) -> bool:
+    """True when the supervisor reports that a child id no longer exists in the
+    current parent session (as opposed to a teardown refusal or transport fault)."""
+    return "no direct rlm child matches" in str(error).lower()
+
+
+def _transition_run_state(run: "FactoryRun", target: RunState) -> None:
+    """Validate and apply an explicit run-lifecycle state transition."""
+    current = RunState(run.state)
+    if target not in RUN_STATE_TRANSITIONS[current]:
+        raise ValueError(f"illegal factory run state transition: {current.value!r} -> {target.value!r}")
+    run.state = target
 
 
 def _child_name(run_id: str, state_id: str, instance_index: int, attempt: int) -> str:
@@ -1211,7 +1253,8 @@ class FactoryRun:
     # export_machine serializes the exact machine a run is running
     # (byte-pretty, stable formatting).
     machine: "dict[str, Any]" = field(default_factory=dict)
-    state: str = "running"  # running | stopping | paused | done | failed | stopped
+    state: RunState = RunState.RUNNING
+    machine_path: str | None = None
     started_at: float = 0.0
     max_parallel: int = RUN_MAX_PARALLEL_DEFAULT
     max_transitions: int = 0
@@ -1563,7 +1606,8 @@ def _run_json(run: FactoryRun, clock: dict[str, float] | None = None) -> dict[st
         "spec_id": run.spec_id,
         "name": run.name,
         "machine": run.machine,
-        "state": run.state,
+        "machine_path": run.machine_path,
+        "state": RunState(run.state).value,
         "started_at": run.started_at,
         "max_parallel": run.max_parallel,
         "max_transitions": run.max_transitions,
@@ -1613,8 +1657,9 @@ def _run_from_json(data: dict[str, Any]) -> FactoryRun:
         spec_id=data["spec_id"],
         name=data.get("name"),
         machine=data["machine"],
+        machine_path=data.get("machine_path") if isinstance(data.get("machine_path"), str) else None,
     )
-    run.state = data.get("state", "running")
+    run.state = RunState(data.get("state", RunState.RUNNING))
     run.started_at = data.get("started_at", 0.0)
     for field in (
         "max_parallel", "max_transitions", "max_children",
@@ -1745,6 +1790,10 @@ class FactoryExecutor:
             return  # nothing changed since the last write
         if run.state in TERMINAL_RUN_STATES and not self._has_unresolved_actor(run):
             self._persist_marks[run.run_id] = run.revision
+            if run.state == RunState.STOPPED:
+                self._persist_checkpoint(run, directory)
+            else:
+                self._remove_checkpoint(run.run_id, directory)
             self._retire_run_files(run, directory)
             return
         staging = directory / f".{run.run_id}.json.tmp"
@@ -1806,6 +1855,74 @@ class FactoryExecutor:
             )
             run.revision += 1
 
+    def _persist_checkpoint(self, run: FactoryRun, directory: Path) -> None:
+        """Persist a bounded resumable snapshot for a stopped run under
+        ``factory-runs/checkpoints/<run_id>.json`` (atomic write).
+
+        Stopped runs retire their live snapshot and tombstone ``retired.jsonl``
+        so they stay off the live machines view, while keeping their completed
+        states and accepted outputs durable for mid-run ``resume()`` across
+        kernel restarts.
+        """
+        checkpoints_dir = directory / CHECKPOINTS_DIR_NAME
+        staging = checkpoints_dir / f".{run.run_id}.json.tmp"
+        try:
+            payload = _run_json(run, {"wall": time.time(), "mono": self._now_fn()})
+            os.makedirs(checkpoints_dir, exist_ok=True)
+            with open(staging, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle)
+            os.replace(staging, checkpoints_dir / f"{run.run_id}.json")
+            # Bound retained checkpoints on disk to RETAINED_RUNS_LIMIT (oldest mtime first).
+            entries: list[tuple[float, Path]] = []
+            for name in os.listdir(checkpoints_dir):
+                if not name.endswith(".json") or name.startswith("."):
+                    continue
+                path = checkpoints_dir / name
+                try:
+                    entries.append((path.stat().st_mtime, path))
+                except OSError:
+                    continue
+            if len(entries) > RETAINED_RUNS_LIMIT:
+                entries.sort()
+                for _, stale in entries[: len(entries) - RETAINED_RUNS_LIMIT]:
+                    try:
+                        stale.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        except (OSError, TypeError):
+            try:
+                staging.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _remove_checkpoint(self, run_id: str, directory: Path | None = None) -> None:
+        directory = directory or _runs_dir()
+        if directory is None:
+            return
+        try:
+            (directory / CHECKPOINTS_DIR_NAME / f"{run_id}.json").unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _load_checkpoint(self, run_id: str) -> FactoryRun | None:
+        """Load one stopped run's durable checkpoint for mid-run resume."""
+        directory = _runs_dir()
+        if directory is None:
+            return None
+        path = directory / CHECKPOINTS_DIR_NAME / f"{run_id}.json"
+        try:
+            with open(path, encoding="utf-8") as handle:
+                payload = _clean_surrogates(json.load(handle))
+            run = _run_from_json(payload)
+            if run.run_id != run_id or set(run.order) != set(run.states):
+                return None
+            run.transitions_from = _transitions_index(run.machine)
+            rebase_run_clocks(run, payload.get("clock"), self._now_fn())
+            run.seq_base = max((event.get("seq") or 0) for event in run.events) if run.events else 0
+            return run
+        except Exception:  # noqa: BLE001 - corrupt or absent checkpoint
+            return None
+
     def _retire_run_files(self, run: FactoryRun, directory: Path) -> None:
         """Retire a terminal run's snapshot and journal, and tombstone it.
 
@@ -1822,7 +1939,7 @@ class FactoryExecutor:
                 "run_id": run.run_id,
                 "spec_id": run.spec_id,
                 "name": run.name,
-                "state": run.state,
+                "state": RunState(run.state).value,
                 "ended_at": time.time(),
                 "pause_reason": run.pause_reason,
                 "last_error": run.last_error,
@@ -2506,7 +2623,13 @@ class FactoryExecutor:
         resolved, reference_errors = self._resolve_subagents(harness, canonical)
         if reference_errors:
             raise ValueError("; ".join(reference_errors))
-        run = self._create_run(machine.name, canonical, resolved, name=name)
+        run = self._create_run(
+            machine.name,
+            canonical,
+            resolved,
+            name=name,
+            machine_path=str(machine_path) if machine_path is not None else None,
+        )
         result = await self._launch_run(run)
         result["machine"] = machine.name
         if machine_path is not None:
@@ -2576,7 +2699,7 @@ class FactoryExecutor:
             "run_id": run.run_id,
             "spec_id": run.spec_id,
             "name": run.name,
-            "state": run.state,
+            "state": RunState(run.state).value,
             "nodes": nodes,
             "events": [dict(event) for event in run.events[-EVENT_WINDOW:]],
             # The budget's clock: wall time minus paused time (and an open
@@ -2615,103 +2738,277 @@ class FactoryExecutor:
     async def stop(self, run_id: str) -> dict[str, Any]:
         """Cancel the run's live children, reporting stopped only after deletion succeeds."""
         run = self._require_run(run_id)
-        if run.state == "stopped":
-            return {"run_id": run.run_id, "state": run.state, "cancelled": []}
-        if run.state == "stopping" and any(
+        if run.state == RunState.STOPPED:
+            return {"run_id": run.run_id, "state": RunState(run.state).value, "cancelled": []}
+        if run.state == RunState.STOPPING and any(
             instance.ownership_change_in_progress
             for state in run.states.values()
             for entry in state.entries
             for instance in entry.instances
         ):
-            return {"run_id": run.run_id, "state": run.state, "cancelled": []}
-        if run.state != "stopping":
-            run.state = "stopping"
+            return {"run_id": run.run_id, "state": RunState(run.state).value, "cancelled": []}
+        if run.state != RunState.STOPPING:
+            _transition_run_state(run, RunState.STOPPING)
             self._touch(run)
             self._persist_run(run)
         stopped = await self._complete_stop(run, "stopped")
         self._persist_run(run)
-        return {"run_id": run.run_id, "state": run.state, "cancelled": stopped}
+        return {"run_id": run.run_id, "state": RunState(run.state).value, "cancelled": stopped}
 
     async def resume(self, run_id: str) -> dict[str, Any]:
-        """Resume a paused run (escalate, budget, or max_transitions pause).
+        """Resume a paused or stopped run mid-run, keeping completed states and accepted outputs.
 
-        An escalate pause holds its failed entry unsettled, so resume
-        re-admits that entry first: a fresh attempt of the same rendered
-        prompt in the same entry slot -- no extra ``max_entries`` spend,
-        fresh ``retries``. The failure only ever propagates to dependents
-        under ``failure_policy: "continue"``. A budget or max_transitions
-        pause is reported once per run: resuming after it is an explicit
-        operator decision and no further budget pauses fire. Raises
-        ``ValueError`` when the run is not paused, and on a daemonless
-        (``--print``) host for any run this kernel did not start.
+        - Paused runs (escalate, budget, max_children, max_transitions, or
+          unverified task activity): recovers dead/unverified children first
+          (confirming child retirement before any replacement or successor),
+          re-admits held failed entries in their same entry slot (no extra
+          ``max_entries`` spend, fresh ``retries``), and continues.
+        - Stopped runs (in-memory or restored from durable checkpoint after a
+          kernel restart): preserves every completed state and its accepted
+          outputs, re-admits interrupted/cancelled entries in their same entry
+          slot, clears downstream cancellation flags, and continues.
+
+        Raises ``ValueError`` when the run is unknown or not paused/stopped,
+        and on a daemonless (``--print``) host for any run this kernel did not
+        start.
         """
         if _daemonless_host() and run_id not in self._runs:
             raise ValueError(
                 f"factory run {run_id!r} did not start in this process: {PRINT_RUNS_NOT_DURABLE}"
             )
-        run = self._require_run(run_id)
-        if run.state != "paused":
-            raise ValueError(f"factory run {run_id!r} is {run.state!r}, not paused")
+        run = self._runs.get(run_id)
+        if run is None:
+            loaded = self._load_checkpoint(run_id)
+            if loaded is not None:
+                self._runs[loaded.run_id] = loaded
+                run = loaded
+        if run is None:
+            raise ValueError(f"unknown factory run {run_id!r}")
+        if run.state not in RESUMABLE_RUN_STATES:
+            raise ValueError(
+                f"factory run {run_id!r} is {RunState(run.state).value!r}, not paused or stopped"
+            )
+        was_stopped = run.state == RunState.STOPPED
         # Bump the loop generation FIRST: the pause-path control-loop task
         # may still be winding down (an in-flight milestone await). Its
         # state re-checks would otherwise see "running" again and continue
         # as a SECOND loop, admitting and settling the same instances
         # alongside the loop started below.
         run.loop_generation += 1
-        run.state = "running"
+        generation = run.loop_generation
+        _transition_run_state(run, RunState.RUNNING)
         run.pause_reason = None
-        # The budget's paused-time fold: the pause no longer counts
-        # against the run budget (the owner's decision latency is not
-        # machine work).
+        run.last_error = None
+        run.admission_backoff_until = None
+        # The budget's paused-time fold: time spent paused or stopped does
+        # not count against the run budget.
         self._fold_paused(run)
         # Re-arm the pause notice: the escalate -> resume -> fail-again
         # retry flow must tell the parent about every pause, not only the
         # first. The budget and max_* notices stay one per run.
         run.milestones.discard("paused")
+        if was_stopped:
+            run.milestones.discard("finished")
+            run.milestones.discard("failed")
+        self._remove_checkpoint(run.run_id)
         self._touch(run)
-        self._event(run, "resumed", detail="resumed by caller")
-        # An escalate pause holds its failed entry unsettled: re-admit it
-        # BEFORE anything evaluates or admits, so the retry -- not the
-        # failure's propagation -- is what resume runs.
-        self._readmit_held_entries(run)
+        self._event(
+            run,
+            "resumed",
+            detail="resumed stopped run from checkpoint" if was_stopped else "resumed by caller",
+        )
+        # Recover any child whose task activity went UNVERIFIED before
+        # evaluating settles or admitting replacements: dead/unverified
+        # children are explicitly retired via delete_subagent so single-writer
+        # safety holds and resume never re-pauses in a zombie loop.
+        if not await self._recover_unverified_children(run, generation=generation):
+            self._persist_run(run)
+            return {
+                "run_id": run.run_id,
+                "state": RunState(run.state).value,
+                "started": [],
+                "pending": self._pending_state_ids(run),
+            }
+        # Re-admit held failed entries (escalate pause) and, when resuming a
+        # stopped run, cancelled mid-flight entries -- keeping completed
+        # states and accepted outputs intact.
+        self._readmit_held_entries(run, include_stopped=was_stopped)
         # Evaluate settles next: a max_transitions pause left transitions
         # mid-settle, and resume continues after the ones that fired.
         await self._evaluate_settles(run)
+        if not self._loop_alive(run, generation):
+            self._persist_run(run)
+            return {
+                "run_id": run.run_id,
+                "state": RunState(run.state).value,
+                "started": [],
+                "pending": self._pending_state_ids(run),
+            }
         # allow_backoff=False: like run(), resume() must never sleep inside
         # the calling model turn; rate-limited admissions defer to the loop.
-        started = await self._spawn_ready(run, generation=run.loop_generation, allow_backoff=False)
-        if self._run_complete(run):
-            await self._finalize(run)
-        elif run.state == "running":
-            self._start_loop(run)
+        started = await self._spawn_ready(run, generation=generation, allow_backoff=False)
+        if self._loop_alive(run, generation):
+            if self._run_complete(run):
+                await self._finalize(run)
+            elif run.state == RunState.RUNNING:
+                self._start_loop(run)
         self._persist_run(run)
         return {
             "run_id": run.run_id,
-            "state": run.state,
+            "state": RunState(run.state).value,
             "started": started,
             "pending": self._pending_state_ids(run),
         }
 
-    def _readmit_held_entries(self, run: FactoryRun) -> None:
-        """Re-admit every entry an escalate pause holds unsettled.
+    async def _recover_unverified_children(self, run: FactoryRun, *, generation: int) -> bool:
+        """Probe and, when dead or still unverified, retire children holding an
+        ``unverified`` task-activity mark on explicit ``resume()``.
 
-        An escalate failure never queues its settle (the pause lands before
-        the failure propagates), so a held entry is exactly ``error`` with
-        ``is_settle`` unset -- that predicate is the one held-entry
-        definition. Resume turns each held entry back into a fresh attempt
-        of the SAME entry slot: the errored and cancelled instances re-run
-        their rendered prompt (``attempt`` keeps counting, so spawn labels
-        stay unique), ``max_entries`` is not spent again, and the
-        ``retries`` budget restarts (``retry_base`` moves to the current
-        attempt count). A binding-failure entry has no instances: it
-        re-binds through the readiness pass, and a still-broken upstream
-        settles it into the same pause again.
+        Returns ``True`` when recovery completed and the run remains live in
+        ``generation``; returns ``False`` if retirement failed (re-pausing
+        with single-writer ownership preserved) or a concurrent stop/resume
+        claimed the run.
         """
         for state_id in run.order:
             state = run.states[state_id]
+            if state.lifecycle == "resident":
+                continue
             for entry in state.entries:
-                if entry.status != "error" or entry.is_settle:
+                for instance in entry.instances:
+                    if instance.factory_task_activity != "unverified" or instance.child_id is None:
+                        continue
+                    old_child = instance.child_id
+                    results = await self._collect_children([old_child], timeout_ms=0)
+                    if not self._loop_alive(run, generation):
+                        return False
+                    row = next((r for r in results if r.rlm_child_id == old_child), None)
+                    if row is not None and not row.settled:
+                        instance.factory_task_activity = (
+                            "busy"
+                            if row.factory_task_busy is True
+                            else "idle"
+                            if row.factory_task_busy is False
+                            else None
+                        )
+                        continue
+                    if (
+                        row is not None
+                        and row.settled
+                        and row.status == "done"
+                        and row.factory_task_busy is False
+                    ):
+                        instance.factory_task_activity = "idle"
+                        continue
+                    if (
+                        row is not None
+                        and row.settled
+                        and row.status == "done"
+                        and row.factory_task_busy is True
+                    ):
+                        instance.factory_task_activity = "busy"
+                        continue
+                    # The child is dead, errored, cancelled, missing, or still
+                    # unverified on explicit resume: retire it before allowing
+                    # any replacement or successor to touch the shared checkout.
+                    instance.ownership_change_in_progress = True
+                    try:
+                        await self._delete_child_if_present(old_child)
+                    except Exception as exc:
+                        instance.ownership_change_in_progress = False
+                        self._event(
+                            run,
+                            "cancel_failed",
+                            node=state_id,
+                            entry=entry.index,
+                            instance=instance.index,
+                            child=old_child,
+                            error=str(exc),
+                        )
+                        if run.state == RunState.STOPPING:
+                            await self._finish_stop_if_quiescent(run, "stopped")
+                            return False
+                        await self._pause_for_unverified_task_activity(run, state, entry, instance)
+                        return False
+                    instance.ownership_change_in_progress = False
+                    instance.child_id = None
+                    instance.session_dir = None
+                    instance.child_name = None
+                    instance.factory_task_activity = "idle"
+                    instance.hold_announced = False
+                    instance.repair_sent = False
+                    if not self._loop_alive(run, generation):
+                        if run.state == RunState.STOPPING:
+                            await self._finish_stop_if_quiescent(run, "stopped")
+                        return False
+                    if instance.status == "done":
+                        self._event(
+                            run,
+                            "unverified_child_retired",
+                            node=state_id,
+                            entry=entry.index,
+                            instance=instance.index,
+                            child=old_child,
+                            detail="retired unverified child on resume; preserved completed outputs",
+                        )
+                    elif instance.status == "running":
+                        instance.status = "pending"
+                        instance.error = None
+                        instance.answer = None
+                        instance.provisional = False
+                        instance.capture_failed = False
+                        instance.rate_limit_streak = 0
+                        instance.retry_base = instance.attempt
+                        instance.infra_respawned = False
+                        entry.status = "running"
+                        entry.error = None
+                        entry.needs_verify = False
+                        state.error = None
+                        self._event(
+                            run,
+                            "readmitted",
+                            node=state_id,
+                            entry=entry.index,
+                            instance=instance.index,
+                            child=old_child,
+                            detail="resume retired dead/unverified child and re-admitted the entry",
+                        )
+                    else:
+                        self._event(
+                            run,
+                            "unverified_child_retired",
+                            node=state_id,
+                            entry=entry.index,
+                            instance=instance.index,
+                            child=old_child,
+                            detail="retired dead/unverified child on resume",
+                        )
+        return self._loop_alive(run, generation)
+
+    def _readmit_held_entries(self, run: FactoryRun, *, include_stopped: bool = False) -> None:
+        """Re-admit every unsettled entry held by an escalate pause or stop.
+
+        An escalate failure never queues its settle (the pause lands before
+        the failure propagates), so a held entry is ``error`` with
+        ``is_settle`` unset; when resuming a stopped run, ``cancelled``
+        entries with ``is_settle`` unset are also re-admitted while completed
+        entries (and completed foreach siblings) keep their accepted outputs.
+        Resume turns each held entry back into a fresh attempt of the SAME
+        entry slot: the errored and cancelled instances re-run their rendered
+        prompt (``attempt`` keeps counting, so spawn labels stay unique),
+        ``max_entries`` is not spent again, and the ``retries`` budget
+        restarts (``retry_base`` moves to the current attempt count). A
+        binding-failure or pre-preparation entry has no instances: it re-binds
+        through the readiness pass.
+        """
+        reopen_statuses = ("error", "cancelled") if include_stopped else ("error",)
+        for state_id in run.order:
+            state = run.states[state_id]
+            if include_stopped and state.cancelled:
+                state.cancelled = False
+            for entry in state.entries:
+                if entry.status not in reopen_statuses or entry.is_settle:
                     continue
+                was_cancelled_entry = entry.status == "cancelled"
                 entry.status = "running" if entry.instances else "pending"
                 entry.error = None
                 entry.needs_verify = False
@@ -2719,6 +3016,13 @@ class FactoryExecutor:
                 for instance in entry.instances:
                     if instance.status not in ("error", "cancelled"):
                         continue  # running and done siblings keep their state
+                    if instance.status == "cancelled":
+                        # stop() / retraction already deleted this child before
+                        # marking it cancelled; clear the handle so _admit does
+                        # not try to delete an already-retired child.
+                        instance.child_id = None
+                        instance.session_dir = None
+                        instance.child_name = None
                     instance.status = "pending"
                     instance.error = None
                     instance.answer = None
@@ -2727,12 +3031,21 @@ class FactoryExecutor:
                     instance.rate_limit_streak = 0
                     instance.retry_base = instance.attempt
                     instance.infra_respawned = False
+                    instance.factory_task_activity = None
+                    instance.hold_announced = False
+                    instance.repair_sent = False
+                    instance.deadline = None
+                    instance.process = None
                 self._event(
                     run,
                     "readmitted",
                     node=state_id,
                     entry=entry.index,
-                    detail="resume re-admits the failed entry (same rendered prompt)",
+                    detail=(
+                        "resume re-admits the stopped entry (same rendered prompt)"
+                        if was_cancelled_entry
+                        else "resume re-admits the failed entry (same rendered prompt)"
+                    ),
                 )
 
     # -- graph, watch, host activity ------------------------------------------
@@ -3006,7 +3319,7 @@ class FactoryExecutor:
             "run_id": run.run_id,
             "spec_id": run.spec_id,
             "name": run.name,
-            "state": run.state,
+            "state": RunState(run.state).value,
             "pause_reason": run.pause_reason,
             "elapsed_ms": elapsed_ms,
             "machine": _machine_structure(
@@ -3428,6 +3741,172 @@ class FactoryExecutor:
             resolved[state_id] = (prompt, name or None, model, thinking)
         return resolved, errors
 
+    def _resolve_admission_spawn_settings(
+        self, run: FactoryRun, state: _StateRun
+    ) -> tuple[str | None, str | None, str | None]:
+        """Resolve a state's ``model`` and ``thinking`` at child admission time.
+
+        Supports live swaps without relaunching the run:
+        1. Machine directories (``machine.toml``): re-reads ``[roles]`` and
+           ``[states.<id>.agent]`` using the same precedence as ``pa-factory``.
+        2. Library ``MACHINE.md`` files: re-reads the state's inline subagent
+           ``model``/``thinking`` (falling through to harness if string ref).
+        3. Harness subagent references (string ``state.spec["subagent"]``):
+           re-reads the live harness subagent entry's metadata.
+        4. Inline ``subagent`` dicts referencing ``run.machine["roles"]``.
+
+        Falls back to the cached ``(state.model, state.thinking)`` if the
+        external file or harness entry is absent.
+        """
+        if run.machine_path is not None:
+            source = Path(run.machine_path)
+            toml_path = source / MACHINE_DIR_FILE_NAME if source.is_dir() else source
+            if toml_path.name == MACHINE_DIR_FILE_NAME:
+                try:
+                    raw = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+                except FileNotFoundError:
+                    return state.model, state.thinking, None
+                except (OSError, tomllib.TOMLDecodeError) as exc:
+                    return None, None, f"cannot read {toml_path}: {exc}"
+                states_tbl = raw.get("states")
+                raw_state = states_tbl.get(state.state_id) if isinstance(states_tbl, dict) else None
+                if isinstance(raw_state, dict) and isinstance(raw_state.get("agent"), dict):
+                    agent = raw_state["agent"]
+                    roles = raw.get("roles") if isinstance(raw.get("roles"), dict) else {}
+                    role_name = agent.get("role")
+                    direct_model = agent.get("model")
+                    agent_thinking = agent.get("thinking")
+                    if role_name is not None and direct_model is not None:
+                        return None, None, f"state {state.state_id!r} agent names both role and model"
+                    if role_name is not None:
+                        if not isinstance(role_name, str) or role_name not in roles or not isinstance(roles[role_name], dict):
+                            return None, None, f"state {state.state_id!r} references unknown role {role_name!r}"
+                        role_cfg = roles[role_name]
+                        model = role_cfg.get("model")
+                        if not isinstance(model, str) or not model.strip():
+                            return None, None, f"role {role_name!r} model cannot be empty"
+                        thinking = agent_thinking if agent_thinking is not None else role_cfg.get("thinking")
+                    else:
+                        model = direct_model
+                        thinking = agent_thinking
+                    settings_error = _validate_spawn_settings(model, thinking)
+                    if settings_error is not None:
+                        return None, None, f"state {state.state_id!r} {settings_error}"
+                    return model, thinking, None
+            elif source.is_file() and source.name == MACHINE_FILE_NAME:
+                try:
+                    raw_spec = _read_machine_md_spec(source.read_text(encoding="utf-8"))
+                    canonical = canonicalize_factory_spec(raw_spec) if raw_spec is not None else None
+                except FileNotFoundError:
+                    canonical = None
+                except (OSError, ValueError):
+                    return state.model, state.thinking, None
+                if canonical is not None:
+                    for state_spec in canonical.get("states", []):
+                        if state_spec.get("id") == state.state_id:
+                            ref = state_spec.get("subagent")
+                            if isinstance(ref, dict):
+                                model = ref.get("model")
+                                thinking = ref.get("thinking")
+                                settings_error = _validate_spawn_settings(model, thinking)
+                                if settings_error is not None:
+                                    return None, None, f"state {state.state_id!r} {settings_error}"
+                                return model, thinking, None
+                            break
+
+        reference = state.spec.get("subagent")
+        if isinstance(reference, str):
+            harness = self._resolve_harness()
+            entry = harness.get("subagent", reference)
+            if entry is None:
+                entry = next((row for row in harness.list("subagent") if row.title == reference), None)
+            if entry is not None:
+                metadata = entry.metadata if isinstance(entry.metadata, dict) else {}
+                model = metadata.get("model")
+                thinking = metadata.get("thinking")
+                settings_error = _validate_spawn_settings(model, thinking)
+                if settings_error is not None:
+                    return None, None, f"state {state.state_id!r} {settings_error}"
+                return model, thinking, None
+            return state.model, state.thinking, None
+
+        if isinstance(reference, dict):
+            role_name = reference.get("role")
+            roles = run.machine.get("roles") if isinstance(run.machine.get("roles"), dict) else None
+            if role_name is not None and roles is not None:
+                if not isinstance(role_name, str) or role_name not in roles or not isinstance(roles[role_name], dict):
+                    return None, None, f"state {state.state_id!r} references unknown role {role_name!r}"
+                role_cfg = roles[role_name]
+                model = role_cfg.get("model")
+                thinking = reference.get("thinking") if reference.get("thinking") is not None else role_cfg.get("thinking")
+                settings_error = _validate_spawn_settings(model, thinking)
+                if settings_error is not None:
+                    return None, None, f"state {state.state_id!r} {settings_error}"
+                return model, thinking, None
+
+        return state.model, state.thinking, None
+
+    async def _delete_child_if_present(self, child_id: str) -> None:
+        """Delete ``child_id`` under the supervisor; treat a child already absent
+        from the supervisor (``No direct RLM child matches``) as retired while
+        propagating all real teardown failures to preserve single-writer safety."""
+        from . import delete_subagent
+
+        try:
+            await delete_subagent(child_id)
+        except RuntimeError as exc:
+            if _is_missing_child_error(exc):
+                return
+            raise
+
+    async def _collect_children(self, targets: list[str], *, timeout_ms: int) -> list[Any]:
+        """Collect ``targets`` from the supervisor, converting any vanished child
+        (``No direct RLM child matches``) into a settled dead-worker result
+        instead of crashing the entire control loop."""
+        from . import RLMChildResult, collect
+
+        if not targets:
+            return []
+        try:
+            return await collect(targets, timeout_ms=timeout_ms)
+        except RuntimeError as exc:
+            if not _is_missing_child_error(exc):
+                raise
+        # One or more targets vanished from the supervisor: isolate which
+        # target(s) are absent so live siblings still collect normally.
+        resolved: list[Any] = []
+        live_targets: list[str] = []
+        live_rows: list[Any] = []
+        for target in targets:
+            try:
+                rows = await collect([target], timeout_ms=0)
+            except RuntimeError as exc:
+                if not _is_missing_child_error(exc):
+                    raise
+                resolved.append(
+                    RLMChildResult(
+                        rlm_child_id=target,
+                        session_name=None,
+                        session_dir=None,
+                        status="error",
+                        settled=True,
+                        answer_preview=None,
+                        error=f"Child worker unreachable: {exc}",
+                        factory_task_busy=False,
+                    )
+                )
+            else:
+                if rows and any(r.settled for r in rows):
+                    resolved.extend(rows)
+                else:
+                    live_targets.append(target)
+                    live_rows.extend(rows)
+        if live_targets and not resolved and timeout_ms > 0:
+            resolved.extend(await self._collect_children(live_targets, timeout_ms=timeout_ms))
+        else:
+            resolved.extend(live_rows)
+        return resolved
+
     def _create_run(
         self,
         spec_id: str,
@@ -3435,6 +3914,7 @@ class FactoryExecutor:
         resolved: dict[str, tuple[str, str | None, str | None, str | None]],
         *,
         name: str | None,
+        machine_path: str | None = None,
     ) -> FactoryRun:
         run_spec = canonical["run"]
         run = FactoryRun(
@@ -3442,6 +3922,7 @@ class FactoryExecutor:
             spec_id=spec_id,
             name=name,
             machine=canonical,
+            machine_path=machine_path,
             started_at=self._now_fn(),
             max_parallel=run_spec["max_parallel"],
             max_transitions=run_spec["max_transitions"],
@@ -3550,15 +4031,21 @@ class FactoryExecutor:
                 waiter.set_result(run.revision)
         run.watchers = []
 
+    def _mark_paused(self, run: FactoryRun) -> None:
+        """Record the pause moment: the budget excludes paused and stopped time
+        (elapsed = now - started_at - paused_ms), so every pause or stop records
+        its start once and resume folds it into ``paused_ms``."""
+        if run.pause_started_at is None:
+            run.pause_started_at = self._now_fn()
+
     async def _pause(
         self, run: FactoryRun, reason: str, kind: str, detail: str, *, node: str | None = None
     ) -> None:
         """Pause the run and tell the parent. The budget excludes paused time
         (elapsed = now - started_at - paused_ms), so every pause records its
         start; the resume folds it into ``paused_ms``."""
-        run.state = "paused"
-        if run.pause_started_at is None:
-            run.pause_started_at = self._now_fn()
+        _transition_run_state(run, RunState.PAUSED)
+        self._mark_paused(run)
         run.pause_reason = reason
         await self._milestone(run, kind, detail, node=node)
 
@@ -4177,13 +4664,13 @@ class FactoryExecutor:
         ``stop()`` is retracted (deleted and cancelled) instead of
         registered running.
         """
-        from . import _spawn, delete_subagent
+        from . import _spawn
 
         if instance.child_id is not None:
             old_child = instance.child_id
             instance.ownership_change_in_progress = True
             try:
-                await delete_subagent(old_child)
+                await self._delete_child_if_present(old_child)
             except Exception as exc:
                 instance.ownership_change_in_progress = False
                 self._event(
@@ -4215,6 +4702,15 @@ class FactoryExecutor:
                 if run.state == "stopping":
                     await self._finish_stop_if_quiescent(run, "stopped")
                 return "stopped"
+
+        model, thinking, settings_error = self._resolve_admission_spawn_settings(run, state)
+        if settings_error is not None:
+            await self._apply_instance_failure(
+                run, state, entry, instance, f"spawn admission failed: {settings_error}", retry=False
+            )
+            return "failed"
+        state.model = model
+        state.thinking = thinking
 
         instance.attempt += 1
         child_name = _spawn_label(state.name, run.run_id, state.state_id, instance.index, instance.attempt)
@@ -4675,13 +5171,11 @@ class FactoryExecutor:
         concurrent pass (stop(), fail_fast) claimed the instance or the
         worker answered alive (the loop keeps collecting it).
         """
-        from . import collect
-
         child_id = instance.child_id
         await self._sleep_fn(INFRA_VERIFY_QUIET_SECONDS)
         if instance.status != "running" or instance.child_id != child_id:
             return None  # a stop, fail_fast, or resumed lane claimed the instance
-        results = await collect([child_id], timeout_ms=0)
+        results = await self._collect_children([child_id], timeout_ms=0)
         if instance.status != "running" or instance.child_id != child_id:
             return None
         row = next((r for r in results if r.rlm_child_id == child_id), None)
@@ -4706,12 +5200,10 @@ class FactoryExecutor:
         free respawn; a second verified death falls through to the normal
         retries/failure_policy path.
         """
-        from . import delete_subagent
-
         old_child = instance.child_id or ""
         instance.ownership_change_in_progress = True
         try:
-            await delete_subagent(old_child)
+            await self._delete_child_if_present(old_child)
         except Exception as exc:
             instance.ownership_change_in_progress = False
             self._event(
@@ -4927,7 +5419,7 @@ class FactoryExecutor:
     async def _pause_for_unverified_task_activity(
         self, run: FactoryRun, state: _StateRun, entry: _StateEntry, instance: _NodeInstance
     ) -> None:
-        if run.state != "running":
+        if run.state != RunState.RUNNING:
             return
         instance.factory_task_activity = "unverified"
         reason = (
@@ -4959,6 +5451,7 @@ class FactoryExecutor:
         instance: _NodeInstance,
         *,
         task_busy: bool | None,
+        result: Any = None,
     ) -> None:
         """Decide a repair when its turn ends: the child reads idle again
         (the queued repair message keeps it busy until its turn starts).
@@ -4966,7 +5459,7 @@ class FactoryExecutor:
         if (
             instance.status != "running"
             or instance.ownership_change_in_progress
-            or run.state in ("stopping", "stopped")
+            or run.state in (RunState.STOPPING, RunState.STOPPED)
         ):
             return
         instance.factory_task_activity = (
@@ -4978,6 +5471,15 @@ class FactoryExecutor:
             self._event(run, "repaired", node=state.state_id, entry=entry.index, instance=instance.index)
             if entry.status == "running" and all(i.status == "done" for i in entry.instances):
                 await self._settle_emitted(run, state, entry)
+            return
+        if result is not None and result.settled and result.status in ("error", "cancelled"):
+            # The repairing child died or was cancelled while still owing
+            # outputs: route through normal settlement (infra verification +
+            # free respawn or failure policy) instead of waiting out the timer
+            # or pausing forever on UNVERIFIED.
+            await self._apply_settlement(run, state, entry, instance, result)
+            if instance.factory_task_activity == "unverified" and state.lifecycle != "resident":
+                await self._pause_for_unverified_task_activity(run, state, entry, instance)
             return
         if task_busy is None:
             await self._pause_for_unverified_task_activity(run, state, entry, instance)
@@ -5270,7 +5772,7 @@ class FactoryExecutor:
                 for i in other_entry.instances
                 if i.status == "cancelled"
             )
-            run.state = "failed"
+            _transition_run_state(run, RunState.FAILED)
             await self._milestone(
                 run,
                 "failed",
@@ -5372,14 +5874,18 @@ class FactoryExecutor:
     async def _finish_stop_if_quiescent(
         self, run: FactoryRun, detail: str, *, stopped: list[str] | None = None
     ) -> bool:
-        if run.state != "stopping" or self._has_unresolved_actor(run):
+        if run.state != RunState.STOPPING or self._has_unresolved_actor(run):
             return False
         stopped = self._mark_stopped_entries(run, "run stopped") if stopped is None else stopped
         if self._has_unresolved_actor(run):
             return False
-        run.state = "stopped"
+        # Freeze active-budget accounting while stopped so time spent stopped
+        # does not burn run_budget_ms if the run is later resumed mid-run.
+        self._mark_paused(run)
+        _transition_run_state(run, RunState.STOPPED)
         self._event(run, "run_stopped", detail=f"{detail}; {len(stopped)} state(s) cancelled")
         self._touch(run)
+        self._persist_run(run)
         self._evict_terminal_runs()
         return True
 
@@ -5404,12 +5910,10 @@ class FactoryExecutor:
         cancelled instead of registered running. Without this the child
         would keep running under the supervisor after a "stopped" run.
         """
-        from . import delete_subagent
-
         child_id = instance.child_id or ""
         instance.ownership_change_in_progress = True
         try:
-            await delete_subagent(child_id)
+            await self._delete_child_if_present(child_id)
         except Exception as exc:
             instance.ownership_change_in_progress = False
             self._event(
@@ -5474,8 +5978,6 @@ class FactoryExecutor:
                     self._event(run, "cancelled", node=state_id, entry=entry.index, instance=instance.index)
 
     async def _cancel_running(self, run: FactoryRun) -> None:
-        from . import delete_subagent
-
         await self._cancel_python(run)
         for state_id in run.order:
             state = run.states[state_id]
@@ -5493,7 +5995,7 @@ class FactoryExecutor:
                     child_id = instance.child_id
                     instance.ownership_change_in_progress = True
                     try:
-                        await delete_subagent(child_id)
+                        await self._delete_child_if_present(child_id)
                     except Exception as exc:
                         instance.ownership_change_in_progress = False
                         self._event(
@@ -5552,7 +6054,7 @@ class FactoryExecutor:
             if any(entry.status == "error" for entry in state.entries)
         ]
         if errors:
-            run.state = "failed"
+            _transition_run_state(run, RunState.FAILED)
             await self._milestone(
                 run,
                 "failed",
@@ -5560,7 +6062,7 @@ class FactoryExecutor:
             )
             self._evict_terminal_runs()
             return
-        run.state = "done"
+        _transition_run_state(run, RunState.DONE)
         residents = [
             state
             for state in run.states.values()
@@ -5608,8 +6110,8 @@ class FactoryExecutor:
                 # boot — exactly what a hard SIGKILL leaves behind, so a
                 # graceful shutdown is never worse than a kill.
                 return
-            if run.state == "running":
-                run.state = "failed"
+            if run.state == RunState.RUNNING:
+                _transition_run_state(run, RunState.FAILED)
                 # Child agents remain supervisor-owned; these subprocesses
                 # have no owner or deadline enforcer after this lane exits.
                 await self._cancel_python(run)
@@ -5621,8 +6123,6 @@ class FactoryExecutor:
 
     async def _loop_body(self, run: FactoryRun, generation: int) -> None:
         import asyncio
-
-        from . import collect
 
         # The generation re-checks after every await are the resume-race
         # fix: a resume() that lands while this task is suspended at an
@@ -5658,7 +6158,7 @@ class FactoryExecutor:
                 if python_calls:
                     nearest = min(instance.deadline for _, _, instance in python_calls)
                     timeout_ms = min(timeout_ms, max(0, math.ceil((nearest - self._now_fn()) * 1000)))
-                results = await collect(
+                results = await self._collect_children(
                     [instance.child_id for _, _, instance in children + repairing + owner_polls],
                     timeout_ms=timeout_ms,
                 )
@@ -5666,13 +6166,15 @@ class FactoryExecutor:
             elif python_calls:
                 await self._wait_python([instance for _, _, instance in python_calls])
                 if repairing:
-                    results = await collect(
+                    results = await self._collect_children(
                         [instance.child_id for _, _, instance in repairing], timeout_ms=0
                     )
                     results_by_child = {result.rlm_child_id: result for result in results}
             elif repairing:
                 await self._sleep_fn(REPAIR_POLL_SECONDS)
-                results = await collect([instance.child_id for _, _, instance in repairing], timeout_ms=0)
+                results = await self._collect_children(
+                    [instance.child_id for _, _, instance in repairing], timeout_ms=0
+                )
                 results_by_child = {result.rlm_child_id: result for result in results}
             for state, entry, instance in children:
                 # A GENERATION bump mid-batch drops this collect's
@@ -5702,7 +6204,7 @@ class FactoryExecutor:
                     if state.spec.get("emit") is not None
                     else None
                 )
-                if state.spec.get("emit") is not None and missing:
+                if result.status == "done" and state.spec.get("emit") is not None and missing:
                     if result.factory_task_busy is None and state.lifecycle != "resident":
                         await self._pause_for_unverified_task_activity(run, state, entry, instance)
                         return
@@ -5755,6 +6257,7 @@ class FactoryExecutor:
                     entry,
                     instance,
                     task_busy=None if result is None else result.factory_task_busy,
+                    result=result,
                 )
             for state, entry, instance in python_calls:
                 if run.loop_generation != generation:
@@ -5809,7 +6312,7 @@ class FactoryExecutor:
                     "queued instances can never be admitted"
                 )
                 self._event(run, "executor_error", error=reason)
-                run.state = "failed"
+                _transition_run_state(run, RunState.FAILED)
                 try:
                     await self._milestone(run, "failed", reason)
                 except Exception:
@@ -5846,7 +6349,7 @@ class FactoryExecutor:
                 else:
                     reason = "control loop stalled: no in-flight or pending work"
                 self._event(run, "executor_error", error=reason)
-                run.state = "failed"
+                _transition_run_state(run, RunState.FAILED)
                 try:
                     await self._milestone(run, "failed", reason)
                 except Exception:
@@ -6162,10 +6665,10 @@ async def stop_factory(run_id: str) -> dict[str, Any]:
 
 
 async def resume_factory(run_id: str) -> dict[str, Any]:
-    """Resume a paused run (escalate, budget, or max_transitions pause).
+    """Resume a paused or stopped run mid-run, keeping completed states and accepted outputs.
 
-    An escalate pause re-admits the failed entry as a fresh attempt of the
-    same rendered prompt first; see ``FactoryExecutor.resume``.
+    Recovers dead/unverified children, re-admits held failed or stopped entries
+    in their same entry slot, and continues; see ``FactoryExecutor.resume``.
     """
     require_factory_enabled()
     return await (await _armed_executor()).resume(run_id)
@@ -6504,11 +7007,43 @@ def _cap_factory_frame(frame: dict[str, Any]) -> None:
 # MACHINE.md for ``export_machine`` (a stored entry or a live run).
 # ---------------------------------------------------------------------------
 
+MACHINE_FILE_NAME = "MACHINE.md"
 MACHINE_DIR_FILE_NAME = "machine.toml"
 """The file that makes a directory a machine directory (the format
 ``prime-agent factory validate`` checks; loaded by the session's Rust
 loader through the ``factory.compile`` host request)."""
 MACHINE_SPEC_FENCE = "machine-spec"
+
+
+def _read_machine_md_spec(text: str) -> dict[str, Any] | None:
+    """Extract the single fenced ``machine-spec`` JSON object from a MACHINE.md file."""
+    contents: list[str] = []
+    md_lines = text.splitlines()
+    index = 0
+    while index < len(md_lines):
+        line = md_lines[index]
+        if not line.lstrip().startswith("```"):
+            index += 1
+            continue
+        info = line.strip()[3:].strip()
+        index += 1
+        block: list[str] = []
+        closed = False
+        while index < len(md_lines):
+            if md_lines[index].rstrip() == "```":
+                closed = True
+                index += 1
+                break
+            block.append(md_lines[index])
+            index += 1
+        if info == MACHINE_SPEC_FENCE:
+            if not closed:
+                return None
+            contents.append("\n".join(block))
+    if len(contents) != 1:
+        return None
+    spec = json.loads(contents[0])
+    return spec if isinstance(spec, dict) else None
 _PLAIN_FRONTMATTER_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._/@+~-]*")
 
 

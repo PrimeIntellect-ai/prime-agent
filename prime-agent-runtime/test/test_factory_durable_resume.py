@@ -1,0 +1,652 @@
+"""Red-first tests for T-0125 (durable mid-run factory resume + admission-time
+role/model resolution) and T-0175 (dead-child recovery without UNVERIFIED
+re-pause loops).
+"""
+
+from __future__ import annotations
+
+import importlib
+import json
+import os
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any
+from unittest.mock import patch
+
+import rlm as rlm_module
+from rlm.factory import FACTORY_OUTPUTS_FILE, FactoryExecutor, MachineFile
+from test.test_factory import (
+    FACTORY_VALIDATOR,
+    DeleteFailsHost,
+    FakeHost,
+    _ExecutorTestCase,
+    async_test,
+)
+
+factory_module = importlib.import_module("rlm.factory")
+_VALIDATOR_PATCH = patch.object(rlm_module, "host_request_sync", FACTORY_VALIDATOR)
+
+
+def setUpModule() -> None:
+    _VALIDATOR_PATCH.start()
+
+
+def tearDownModule() -> None:
+    _VALIDATOR_PATCH.stop()
+
+
+class MissingChildHost(FakeHost):
+    """FakeHost where named children have completely vanished from the supervisor."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.missing_children: set[str] = set()
+
+    async def __call__(self, request_type: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        payload = payload or {}
+        if request_type == "rlm.collect":
+            for target in payload.get("targets", []):
+                if target in self.missing_children:
+                    self.calls.append((request_type, payload))
+                    raise RuntimeError(
+                        f'No direct RLM child matches "{target}" in the current parent session'
+                    )
+        if request_type == "rlm.delete_subagent":
+            target = payload.get("target")
+            if target in self.missing_children:
+                self.calls.append((request_type, payload))
+                raise RuntimeError(
+                    f'No direct RLM child matches "{target}" in the current parent session'
+                )
+        return await super().__call__(request_type, payload)
+
+
+class _DurableResumeBase(_ExecutorTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self._session_tmp = TemporaryDirectory()
+        self.addCleanup(self._session_tmp.cleanup)
+        self.session_root = Path(self._session_tmp.name)
+        self.host.session_root = self.session_root / "children"
+        self.host.session_root.mkdir(parents=True, exist_ok=True)
+        self.artifacts = self.session_root / "artifacts"
+        self.artifacts.mkdir(parents=True, exist_ok=True)
+        previous_dir = os.environ.get("RLM_SESSION_DIR")
+        os.environ["RLM_SESSION_DIR"] = str(self.artifacts)
+
+        def restore_dir() -> None:
+            if previous_dir is None:
+                os.environ.pop("RLM_SESSION_DIR", None)
+            else:
+                os.environ["RLM_SESSION_DIR"] = previous_dir
+
+        self.addCleanup(restore_dir)
+
+    async def settle(self, started: dict[str, Any], *, executor: FactoryExecutor | None = None) -> dict[str, Any]:
+        ex = executor or self.executor
+        run = ex._runs[started["run_id"]]
+        if run.task is not None:
+            await run.task
+        return await ex.status(started["run_id"])
+
+    def node_status(self, status: dict[str, Any], node_id: str) -> dict[str, Any]:
+        for node in status["nodes"]:
+            if node["id"] == node_id:
+                return node
+        raise AssertionError(f"missing node {node_id!r} in {status}")
+
+
+class RunLifecycleEnumTest(unittest.TestCase):
+    def test_run_state_enum_and_exhaustive_transition_table(self) -> None:
+        RunState = factory_module.RunState
+        transitions = factory_module.RUN_STATE_TRANSITIONS
+
+        expected = {"running", "stopping", "paused", "done", "failed", "stopped"}
+        self.assertEqual({state.value for state in RunState}, expected)
+        self.assertEqual(set(transitions.keys()), set(RunState))
+        # Wire compatibility: StrEnum equals plain string literals.
+        self.assertEqual(RunState.RUNNING, "running")
+        self.assertEqual(RunState.STOPPED, "stopped")
+        self.assertIn(RunState.RUNNING, transitions[RunState.STOPPED])
+        self.assertIn(RunState.RUNNING, transitions[RunState.PAUSED])
+        self.assertNotIn(RunState.RUNNING, transitions[RunState.DONE])
+        self.assertNotIn(RunState.RUNNING, transitions[RunState.FAILED])
+
+        # Exhaustive transition guard rejects invalid transitions.
+        run = factory_module.FactoryRun(run_id="r1", spec_id="s1", name=None, state=RunState.DONE)
+        with self.assertRaises(ValueError):
+            factory_module._transition_run_state(run, RunState.RUNNING)
+
+
+class StoppedRunMidRunResumeTest(_DurableResumeBase):
+    PLAN_EMIT = {"outputs": [{"name": "plan", "type": "text"}], "records": {}}
+    IMPL_EMIT = {"outputs": [{"name": "patch", "type": "text"}], "records": {}}
+
+    def _store_three_step_machine(self, spec_id: str = "pipeline") -> None:
+        self.store_machine(
+            {
+                "run": {"budget_ms": 60_000, "max_parallel": 2},
+                "states": [
+                    {
+                        "id": "plan",
+                        "entry": True,
+                        "max_entries": 1,
+                        "subagent": "worker",
+                        "outputs": [{"name": "plan", "type": "text"}],
+                        "emit": self.PLAN_EMIT,
+                    },
+                    {
+                        "id": "implement",
+                        "max_entries": 1,
+                        "subagent": "worker",
+                        "inputs": [{"name": "plan", "type": "text", "from": "plan.plan"}],
+                        "outputs": [{"name": "patch", "type": "text"}],
+                        "emit": self.IMPL_EMIT,
+                    },
+                    {
+                        "id": "review",
+                        "max_entries": 1,
+                        "subagent": "worker",
+                        "inputs": [{"name": "patch", "type": "text", "from": "implement.patch"}],
+                    },
+                ],
+                "transitions": [
+                    {"from": "plan", "to": "implement"},
+                    {"from": "implement", "to": "review"},
+                ],
+            },
+            spec_id=spec_id,
+        )
+
+    @async_test
+    async def test_resume_stopped_run_keeps_completed_states_and_accepted_outputs(self) -> None:
+        self._store_three_step_machine()
+        self.host.emitted["plan"] = {"plan": "accepted-plan-v1"}
+        self.host.outcomes["implement"] = {"status": "running"}
+
+        started = await self.start("pipeline")
+        run_id = started["run_id"]
+        await self.wait_until(lambda: len(self.host.spawn_calls("implement")) == 1)
+
+        stopped = await rlm_module.rlm.factory.stop(run_id)
+        self.assertEqual(stopped["state"], "stopped")
+        self.assertEqual(self.host.deleted_targets(), ["child-2"])
+
+        # Now let implement complete and resume the stopped run.
+        self.host.outcomes["implement"] = {"status": "done", "answer": "impl ok"}
+        self.host.emitted["implement"] = {"patch": "diff-v1"}
+        resumed = await rlm_module.rlm.factory.resume(run_id)
+        self.assertIn(resumed["state"], ("running", "done"))
+
+        final = await self.settle(started)
+        self.assertEqual(final["state"], "done")
+        # Completed state `plan` was NOT re-run; its accepted output stayed bound.
+        self.assertEqual(len(self.host.spawn_calls("plan")), 1)
+        self.assertEqual(self.node_status(final, "plan")["entries_used"], 1)
+        # Interrupted state `implement` resumed in the SAME entry slot (no extra max_entries).
+        self.assertEqual(len(self.host.spawn_calls("implement")), 2)
+        self.assertEqual(self.node_status(final, "implement")["entries_used"], 1)
+        self.assertEqual(
+            self.host.spawn_calls("implement")[1]["kwargs"]["factoryContract"]["inputs"]["plan"],
+            "accepted-plan-v1",
+        )
+        # Child-2 was already deleted by stop(); resume must not double-delete it.
+        self.assertEqual(self.host.deleted_targets(), ["child-2"])
+        # Downstream state `review` ran once with implement's accepted output.
+        self.assertEqual(len(self.host.spawn_calls("review")), 1)
+        self.assertIn("diff-v1", self.host.spawn_calls("review")[0]["prompt"])
+
+    @async_test
+    async def test_resume_stopped_run_survives_kernel_restart_from_checkpoint(self) -> None:
+        self._store_three_step_machine()
+        self.host.emitted["plan"] = {"plan": "persisted-plan"}
+        self.host.outcomes["implement"] = {"status": "running"}
+
+        started = await self.start("pipeline")
+        run_id = started["run_id"]
+        await self.wait_until(lambda: len(self.host.spawn_calls("implement")) == 1)
+        stopped = await rlm_module.rlm.factory.stop(run_id)
+        self.assertEqual(stopped["state"], "stopped")
+
+        # Advance clock well past the 60s budget while stopped — stopped time
+        # must not burn active budget_ms upon resume.
+        self.clock.advance(7200.0)
+
+        # Simulate kernel restart with a fresh executor.
+        rebooted = FactoryExecutor(now=self.clock, sleep=self.sleeps, harness=self.harness)
+        rebooted.rehydrate_registry()
+        # Post-restart status still answers the tombstone cleanly.
+        tombstone = await rebooted.status(run_id)
+        self.assertEqual(tombstone["state"], "stopped")
+        self.assertTrue(tombstone["retired"])
+
+        # Resume directly on the rebooted executor loads the durable checkpoint.
+        self.host.outcomes["implement"] = {"status": "done", "answer": "impl ok"}
+        self.host.emitted["implement"] = {"patch": "diff-after-restart"}
+        resumed = await rebooted.resume(run_id)
+        self.assertIn(resumed["state"], ("running", "done"))
+        final = await self.settle(started, executor=rebooted)
+        self.assertEqual(final["state"], "done")
+        self.assertEqual(len(self.host.spawn_calls("plan")), 1)
+        self.assertEqual(len(self.host.spawn_calls("implement")), 2)
+        self.assertEqual(len(self.host.spawn_calls("review")), 1)
+        self.assertIn("diff-after-restart", self.host.spawn_calls("review")[0]["prompt"])
+
+    @async_test
+    async def test_resume_stopped_foreach_keeps_completed_siblings(self) -> None:
+        self.store_machine(
+            {
+                "run": {"max_parallel": 1},
+                "states": [
+                    {
+                        "id": "seed",
+                        "entry": True,
+                        "subagent": "worker",
+                        "outputs": [{"name": "items", "type": "json"}],
+                    },
+                    {
+                        "id": "fan",
+                        "subagent": "worker",
+                        "inputs": [{"name": "items", "type": "json", "from": "seed.items"}],
+                        "foreach": {"over": "items", "max": 4},
+                        "outputs": [{"name": "out", "type": "text"}],
+                    },
+                ],
+                "transitions": [{"from": "seed", "to": "fan"}],
+            },
+            spec_id="fanout",
+        )
+        self.host.outcomes["seed"] = {"status": "done", "answer": '```json\n{"items": ["a", "b", "c"]}\n```'}
+        # child-2 (item a) finishes; child-3 (item b) stays running; item c sits pending behind max_parallel=1.
+        self.host.child_outcomes["child-2"] = {"status": "done", "answer": "done-a"}
+        self.host.child_outcomes["child-3"] = {"status": "running"}
+
+        started = await self.start("fanout")
+        run_id = started["run_id"]
+        run = self.executor._runs[run_id]
+        await self.wait_until(
+            lambda: len(self.host.spawn_calls("fan")) == 2
+            and run.states["fan"].entries
+            and run.states["fan"].entries[0].instances[0].status == "done"
+        )
+        stopped = await rlm_module.rlm.factory.stop(run_id)
+        self.assertEqual(stopped["state"], "stopped")
+
+        self.host.child_outcomes.pop("child-3", None)
+        self.host.outcomes["fan"] = {"status": "done", "answer": "done-rest"}
+        await rlm_module.rlm.factory.resume(run_id)
+        final = await self.settle(started)
+        self.assertEqual(final["state"], "done")
+        # 2 spawns before stop + only 2 spawns after resume (items b and c); item a was NOT re-run!
+        self.assertEqual(len(self.host.spawn_calls("fan")), 4)
+        self.assertIn("done-a", run.states["fan"].entries[0].outputs["out"])
+
+    @async_test
+    async def test_resume_still_refuses_done_and_failed_runs(self) -> None:
+        self.store_machine(
+            {"states": [{"id": "only", "entry": True, "subagent": "worker"}]},
+            spec_id="done_case",
+        )
+        started = await self.start("done_case")
+        final = await self.settle(started)
+        self.assertEqual(final["state"], "done")
+        with self.assertRaisesRegex(ValueError, "not paused"):
+            await rlm_module.rlm.factory.resume(started["run_id"])
+
+        self.store_machine(
+            {
+                "run": {"failure_policy": "fail_fast"},
+                "states": [{"id": "only", "entry": True, "subagent": "worker"}],
+            },
+            spec_id="fail_case",
+        )
+        self.host.outcomes["only"] = {"status": "error", "error": "boom"}
+        started_fail = await self.start("fail_case")
+        failed = await self.settle(started_fail)
+        self.assertEqual(failed["state"], "failed")
+        with self.assertRaisesRegex(ValueError, "not paused"):
+            await rlm_module.rlm.factory.resume(started_fail["run_id"])
+
+
+class AdmissionTimeRoleModelResolutionTest(_DurableResumeBase):
+    @async_test
+    async def test_harness_subagent_model_swap_applies_at_next_child_admission(self) -> None:
+        self.harness.update_subagent(
+            "worker",
+            "Worker",
+            "Do the work carefully.",
+            metadata={"model": "provider/model-v1", "thinking": "low"},
+        )
+        self.store_machine(
+            {
+                "states": [
+                    {"id": "plan", "entry": True, "subagent": "worker"},
+                    {"id": "implement", "subagent": "worker"},
+                ],
+                "transitions": [{"from": "plan", "to": "implement"}],
+            },
+            spec_id="swap_subagent",
+        )
+        self.host.outcomes["plan"] = {"status": "running"}
+        started = await self.start("swap_subagent")
+        await self.wait_until(lambda: len(self.host.spawn_calls("plan")) == 1)
+        self.assertEqual(self.host.spawn_calls("plan")[0]["kwargs"]["model"], "provider/model-v1")
+        self.assertEqual(self.host.spawn_calls("plan")[0]["kwargs"]["thinking"], "low")
+
+        # Swap model/thinking in the harness subagent mid-run without relaunching.
+        self.harness.update_subagent(
+            "worker",
+            "Worker",
+            "Do the work carefully.",
+            metadata={"model": "provider/model-v2", "thinking": "high"},
+        )
+        self.host.outcomes["plan"] = {"status": "done", "answer": "plan ok"}
+        final = await self.settle(started)
+        self.assertEqual(final["state"], "done")
+        self.assertEqual(self.host.spawn_calls("implement")[0]["kwargs"]["model"], "provider/model-v2")
+        self.assertEqual(self.host.spawn_calls("implement")[0]["kwargs"]["thinking"], "high")
+
+    @async_test
+    async def test_machine_toml_role_model_swap_applies_at_child_admission_and_after_stop_resume(self) -> None:
+        machine_dir = self.session_root / "feature-impl"
+        machine_dir.mkdir(parents=True)
+        toml_path = machine_dir / "machine.toml"
+        toml_path.write_text(
+            """format = "machine/v1"
+name = "feature-impl"
+description = "Test machine"
+version = "1"
+
+[roles]
+coder = { model = "provider/coder-v1", thinking = "medium" }
+
+[states.plan]
+entry = true
+agent = { role = "coder", prompt = "plan.md" }
+next = "implement"
+
+[states.implement]
+agent = { role = "coder", prompt = "impl.md" }
+""",
+            encoding="utf-8",
+        )
+        compiled_spec = {
+            "run": {"max_parallel": 1},
+            "states": [
+                {
+                    "id": "plan",
+                    "entry": True,
+                    "subagent": {"prompt": "Plan it.", "model": "provider/coder-v1", "thinking": "medium"},
+                },
+                {
+                    "id": "implement",
+                    "subagent": {"prompt": "Implement it.", "model": "provider/coder-v1", "thinking": "medium"},
+                },
+            ],
+            "transitions": [{"from": "plan", "to": "implement"}],
+        }
+        mf = MachineFile(
+            name="feature-impl",
+            description="Test machine",
+            version="1",
+            author="",
+            spec=compiled_spec,
+        )
+        self.host.outcomes["implement"] = {"status": "running"}
+        started = await self.executor.run_machine(mf, machine_path=machine_dir)
+        run_id = started["run_id"]
+        await self.wait_until(lambda: len(self.host.spawn_calls("implement")) == 1)
+        self.assertEqual(self.host.spawn_calls("plan")[0]["kwargs"]["model"], "provider/coder-v1")
+        self.assertEqual(self.host.spawn_calls("implement")[0]["kwargs"]["model"], "provider/coder-v1")
+
+        # Stop mid-run, swap the role's model/thinking in machine.toml, restart kernel, and resume!
+        stopped = await self.executor.stop(run_id)
+        self.assertEqual(stopped["state"], "stopped")
+        toml_path.write_text(
+            toml_path.read_text(encoding="utf-8").replace(
+                'coder = { model = "provider/coder-v1", thinking = "medium" }',
+                'coder = { model = "provider/coder-v2", thinking = "xhigh" }',
+            ),
+            encoding="utf-8",
+        )
+
+        rebooted = FactoryExecutor(now=self.clock, sleep=self.sleeps, harness=self.harness)
+        rebooted.rehydrate_registry()
+        self.host.outcomes["implement"] = {"status": "done", "answer": "impl ok"}
+        await rebooted.resume(run_id)
+        final = await self.settle(started, executor=rebooted)
+        self.assertEqual(final["state"], "done")
+        self.assertEqual(len(self.host.spawn_calls("plan")), 1)
+        self.assertEqual(len(self.host.spawn_calls("implement")), 2)
+        self.assertEqual(self.host.spawn_calls("implement")[1]["kwargs"]["model"], "provider/coder-v2")
+        self.assertEqual(self.host.spawn_calls("implement")[1]["kwargs"]["thinking"], "xhigh")
+
+
+class DeadChildRecoveryT0175Test(_DurableResumeBase):
+    TRIAGE_EMIT = {"outputs": [{"name": "verdict", "type": "text"}], "records": {}}
+
+    def _store_triage_machine(self, spec_id: str = "triage") -> None:
+        self.store_machine(
+            {
+                "states": [
+                    {
+                        "id": "thread_triage",
+                        "entry": True,
+                        "max_entries": 1,
+                        "subagent": "worker",
+                        "outputs": [{"name": "verdict", "type": "text"}],
+                        "emit": self.TRIAGE_EMIT,
+                    },
+                    {
+                        "id": "apply",
+                        "max_entries": 1,
+                        "subagent": "worker",
+                        "inputs": [{"name": "verdict", "type": "text", "from": "thread_triage.verdict"}],
+                    },
+                ],
+                "transitions": [{"from": "thread_triage", "to": "apply"}],
+            },
+            spec_id=spec_id,
+        )
+
+    @async_test
+    async def test_dead_child_on_emit_state_with_unknown_task_activity_respawns_instead_of_unverified_pause(
+        self,
+    ) -> None:
+        self._store_triage_machine()
+        # Exact T-0175 trigger: child-1 dies with infra error AND factory_task_busy=None
+        # before emitting outputs; child-2 succeeds and emits verdict.
+        self.host.child_outcomes["child-1"] = {
+            "status": "error",
+            "error": "Child worker unreachable",
+            "factory_task_busy": None,
+        }
+        orig_call = self.host.__call__
+
+        async def emit_on_second(request_type: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+            res = await orig_call(request_type, payload)
+            if request_type == "rlm.run" and res.get("rlm_child_id") == "child-2":
+                Path(res["session_dir"], FACTORY_OUTPUTS_FILE).write_text(
+                    json.dumps({"verdict": "ok"}), encoding="utf-8"
+                )
+            return res
+
+        with patch.object(rlm_module, "host_request", emit_on_second):
+            started = await self.start("triage")
+            final = await self.settle(started)
+
+        self.assertEqual(final["state"], "done", final)
+        self.assertEqual(self.host.deleted_targets(), ["child-1"])
+        self.assertEqual(len(self.host.spawn_calls("thread_triage")), 2)
+        self.assertEqual(self.node_status(final, "thread_triage")["entries_used"], 1)
+        self.assertEqual(len(self.host.spawn_calls("apply")), 1)
+
+    @async_test
+    async def test_resume_recovers_preexisting_unverified_dead_child_instead_of_repausing_forever(
+        self,
+    ) -> None:
+        # Reproduce the exact zombie paused state already persisted on disk in T-0175:
+        # instance.status="running", child_id="child-1", factory_task_activity="unverified",
+        # run.state="paused", child-1 dead with factory_task_busy=None.
+        self._store_triage_machine()
+        self.host.outcomes["thread_triage"] = {"status": "running"}
+        started = await self.start("triage")
+        run_id = started["run_id"]
+        run = self.executor._runs[run_id]
+        await self.wait_until(lambda: len(self.host.spawn_calls("thread_triage")) == 1)
+
+        # Force the exact pre-fix zombie paused state.
+        state = run.states["thread_triage"]
+        entry = state.entries[0]
+        instance = entry.instances[0]
+        await self.executor._pause_for_unverified_task_activity(run, state, entry, instance)
+        if run.task is not None:
+            await run.task
+
+        # Child-1 is dead with factory_task_busy=None; child-2 will succeed and emit.
+        self.host.child_outcomes["child-1"] = {
+            "status": "error",
+            "error": "Child worker unreachable",
+            "factory_task_busy": None,
+        }
+        self.host.outcomes["thread_triage"] = {"status": "done", "answer": "triage done"}
+        self.host.emitted["thread_triage"] = {"verdict": "approved"}
+
+        resumed = await rlm_module.rlm.factory.resume(run_id)
+        self.assertIn(resumed["state"], ("running", "done"))
+        final = await self.settle(started)
+        self.assertEqual(final["state"], "done", final)
+        self.assertEqual(self.host.deleted_targets(), ["child-1"])
+        self.assertEqual(len(self.host.spawn_calls("thread_triage")), 2)
+        self.assertEqual(self.node_status(final, "thread_triage")["entries_used"], 1)
+        self.assertEqual(len(self.host.spawn_calls("apply")), 1)
+
+    @async_test
+    async def test_resume_recovers_unverified_done_child_and_advances_successor(self) -> None:
+        self._store_triage_machine()
+        self.host.emitted["thread_triage"] = {"verdict": "ready"}
+        self.host.outcomes["thread_triage"] = {"status": "done", "factory_task_busy": None}
+
+        started = await self.start("triage")
+        paused = await self.settle(started)
+        self.assertEqual(paused["state"], "paused")
+        self.assertIn("UNVERIFIED", paused["pause_reason"])
+        self.assertEqual(self.host.spawn_calls("apply"), [])
+
+        # Resume while child-1 is still unverified retires child-1, keeps accepted outputs,
+        # and starts `apply` without re-running `thread_triage`.
+        await rlm_module.rlm.factory.resume(started["run_id"])
+        final = await self.settle(started)
+        self.assertEqual(final["state"], "done", final)
+        self.assertEqual(self.host.deleted_targets(), ["child-1"])
+        self.assertEqual(len(self.host.spawn_calls("thread_triage")), 1)
+        self.assertEqual(len(self.host.spawn_calls("apply")), 1)
+
+    @async_test
+    async def test_resume_unverified_child_preserves_single_writer_when_delete_fails(self) -> None:
+        failing = DeleteFailsHost(clock=self.clock)
+        failing.session_root = self.host.session_root
+        with patch.object(rlm_module, "host_request", failing):
+            self._store_triage_machine()
+            failing.emitted["thread_triage"] = {"verdict": "ready"}
+            failing.outcomes["thread_triage"] = {"status": "done", "factory_task_busy": None}
+
+            started = await self.start("triage")
+            paused = await self.settle(started)
+            self.assertEqual(paused["state"], "paused")
+            self.assertIn("UNVERIFIED", paused["pause_reason"])
+
+            resumed = await rlm_module.rlm.factory.resume(started["run_id"])
+            self.assertEqual(resumed["state"], "paused")
+            self.assertEqual(failing.spawn_calls("apply"), [])
+            self.assertIn("child-1", failing.children)
+            self.assertEqual(failing.deleted_targets(), ["child-1"])
+
+    @async_test
+    async def test_resume_recovers_repairing_child_that_lost_task_observation(self) -> None:
+        self._store_triage_machine()
+        self.host.outcomes["thread_triage"] = {"status": "done", "factory_task_busy": False}
+
+        def lose_observation(payload: dict[str, Any]) -> None:
+            self.host.child_outcomes["child-1"] = {
+                "status": "done",
+                "factory_task_busy": None,
+            }
+
+        self.host.on_message = lose_observation
+        started = await self.start("triage")
+        paused = await self.settle(started)
+        self.assertEqual(paused["state"], "paused")
+        self.assertIn("UNVERIFIED", paused["pause_reason"])
+
+        # Now let replacement child emit valid outputs on resume.
+        self.host.emitted["thread_triage"] = {"verdict": "repaired-by-replacement"}
+        await rlm_module.rlm.factory.resume(started["run_id"])
+        final = await self.settle(started)
+        self.assertEqual(final["state"], "done", final)
+        self.assertEqual(self.host.deleted_targets(), ["child-1"])
+        self.assertEqual(len(self.host.spawn_calls("thread_triage")), 2)
+        self.assertEqual(len(self.host.spawn_calls("apply")), 1)
+
+    @async_test
+    async def test_vanished_child_on_collect_does_not_crash_control_loop(self) -> None:
+        missing_host = MissingChildHost(clock=self.clock)
+        missing_host.session_root = self.host.session_root
+        with patch.object(rlm_module, "host_request", missing_host):
+            self._store_triage_machine()
+            missing_host.missing_children.add("child-1")
+            missing_host.emitted["thread_triage"] = {"verdict": "ok-after-vanish"}
+
+            started = await self.start("triage")
+            final = await self.settle(started)
+
+        self.assertEqual(final["state"], "done", final)
+        self.assertEqual(len(missing_host.spawn_calls("thread_triage")), 2)
+        self.assertEqual(len(missing_host.spawn_calls("apply")), 1)
+
+    @async_test
+    async def test_resume_lifts_unverified_hold_without_delete_when_child_now_idle(self) -> None:
+        self._store_triage_machine()
+        self.host.emitted["thread_triage"] = {"verdict": "ready"}
+        self.host.outcomes["thread_triage"] = {"status": "done", "factory_task_busy": None}
+
+        started = await self.start("triage")
+        paused = await self.settle(started)
+        self.assertEqual(paused["state"], "paused")
+
+        # Child reports idle before resume: hold lifts without deleting child-1.
+        self.host.outcomes["thread_triage"] = {"status": "done", "factory_task_busy": False}
+        await rlm_module.rlm.factory.resume(started["run_id"])
+        final = await self.settle(started)
+        self.assertEqual(final["state"], "done", final)
+        self.assertEqual(self.host.deleted_targets(), [])
+        self.assertEqual(len(self.host.spawn_calls("thread_triage")), 1)
+        self.assertEqual(len(self.host.spawn_calls("apply")), 1)
+
+    @async_test
+    async def test_non_infra_child_error_with_unknown_task_activity_recovers_on_resume(self) -> None:
+        self._store_triage_machine()
+        self.host.child_outcomes["child-1"] = {
+            "status": "error",
+            "error": "tool execution crashed",
+            "factory_task_busy": None,
+        }
+        started = await self.start("triage")
+        paused = await self.settle(started)
+        self.assertEqual(paused["state"], "paused")
+        self.assertEqual(paused["pause_reason"], "tool execution crashed")
+
+        # Resume retires the dead child-1 (clearing unverified ownership) and replaces it.
+        self.host.emitted["thread_triage"] = {"verdict": "recovered"}
+        self.host.outcomes["thread_triage"] = {"status": "done", "factory_task_busy": False}
+        await rlm_module.rlm.factory.resume(started["run_id"])
+        final = await self.settle(started)
+        self.assertEqual(final["state"], "done", final)
+        self.assertEqual(self.host.deleted_targets(), ["child-1"])
+        self.assertEqual(len(self.host.spawn_calls("thread_triage")), 2)
+        self.assertEqual(len(self.host.spawn_calls("apply")), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
