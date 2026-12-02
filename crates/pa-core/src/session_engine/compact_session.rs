@@ -279,6 +279,7 @@ async fn summary_call_with_retry(
     max_tokens: u64,
     mut request: Vec<AgentMessage>,
     on_delta: Option<SummaryDeltaSink>,
+    abort: Option<&pa_agent::abort::AbortSignal>,
     failure: &'static str,
 ) -> anyhow::Result<SummarySlice> {
     let first =
@@ -291,6 +292,7 @@ async fn summary_call_with_retry(
                 max_tokens,
                 request.clone(),
                 on_delta.clone(),
+                abort,
                 failure,
             )
         })
@@ -299,6 +301,7 @@ async fn summary_call_with_retry(
     if !first.truncated {
         return Ok(first);
     }
+    pa_agent::abort::throw_if_aborted_signal(abort)?;
     super::compaction_trace::trace("compact.summarizer_retry", &serde_json::Value::Null);
     // The retry request: the same single-user-message request with the
     // shorter-summary instruction as one more text block.
@@ -313,7 +316,7 @@ async fn summary_call_with_retry(
     }
     let retry = super::semantic_edges::summary_slice_call(compaction, summary_headers, |headers| {
         complete_summary_call(
-            model, session_id, api_key, headers, max_tokens, request, None, failure,
+            model, session_id, api_key, headers, max_tokens, request, None, abort, failure,
         )
     })
     .await?;
@@ -379,9 +382,13 @@ pub(crate) async fn summarize_attempt(
                     )
                 })
             };
+            let joined = match options.abort {
+                Some(signal) => pa_agent::abort::race_with_abort(join, signal).await?,
+                None => join.await,
+            };
             // A JoinError (the closure panicked) degrades to the session
             // fallback, which keeps the merged headers.
-            let routed = join.await.unwrap_or_else(|_| {
+            let routed = joined.unwrap_or_else(|_| {
                 super::auxiliary_model::session_fallback_with_headers(
                     context,
                     &options.model,
@@ -392,6 +399,7 @@ pub(crate) async fn summarize_attempt(
         }
         None => (options.model.clone(), options.api_key.clone(), None),
     };
+    pa_agent::abort::throw_if_aborted_signal(options.abort)?;
     let history_max_tokens = history_summary_completion_budget(options.settings.reserve_tokens);
     let turn_prefix_max_tokens =
         turn_prefix_summary_completion_budget(options.settings.reserve_tokens);
@@ -441,6 +449,7 @@ pub(crate) async fn summarize_attempt(
             history_max_tokens,
             request,
             options.summary_delta.clone(),
+            options.abort,
             "Summarization failed",
         )
         .await
@@ -466,14 +475,13 @@ pub(crate) async fn summarize_attempt(
             turn_prefix_max_tokens,
             request,
             None,
+            options.abort,
             "Turn prefix summarization failed",
         )
         .await?;
         Ok(Some(slice))
     };
-    let (history_slice, turn_prefix_slice) = tokio::join!(history_call, turn_prefix_call);
-    let history_slice = history_slice?;
-    let turn_prefix_slice = turn_prefix_slice?;
+    let (history_slice, turn_prefix_slice) = tokio::try_join!(history_call, turn_prefix_call)?;
     super::compaction_trace::trace(
         "compact.summarizer_resolved",
         &serde_json::json!({

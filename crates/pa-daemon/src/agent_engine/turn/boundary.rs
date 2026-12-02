@@ -96,6 +96,7 @@ impl AgentSessionEngine {
             }
         }
         let compaction = {
+            // The lock covers the clone only; the summarizer call below must not ride it.
             let engine = self.session.blocking_lock().clone();
             let Some(engine) = engine else {
                 self.clear_auto_compaction_abort(&controller);

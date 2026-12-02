@@ -148,8 +148,10 @@ pub async fn complete_summary_call(
     max_tokens: u64,
     request_messages: Vec<AgentMessage>,
     on_delta: Option<SummaryDeltaSink>,
+    abort: Option<&pa_agent::abort::AbortSignal>,
     failure: &'static str,
 ) -> anyhow::Result<SummarySlice> {
+    pa_agent::abort::throw_if_aborted_signal(abort)?;
     let messages = request_messages
         .into_iter()
         .filter_map(|message| match message {
@@ -163,13 +165,13 @@ pub async fn complete_summary_call(
         messages,
         tools: None,
     };
-    // Dropping the summary future must also retire its detached provider task.
-    // The daemon races this future against cancellation at the compaction boundary.
+    // Both an explicit abort signal and dropping the summary future must retire
+    // the detached provider task immediately so the in-flight HTTP stream closes.
     let cancel = tokio_util::sync::CancellationToken::new();
     let _cancel_on_drop = cancel.clone().drop_guard();
     let mut stream_options =
         pa_ai::types::SimpleStreamOptions::from_base(pa_ai::types::StreamOptions {
-            signal: Some(cancel),
+            signal: Some(cancel.clone()),
             max_tokens: Some(max_tokens),
             session_id: Some(session_id.to_string()),
             // One-off prompts ride SSE: they keep the conversation id (cache key, opencode routing)
@@ -180,20 +182,32 @@ pub async fn complete_summary_call(
             ..Default::default()
         });
     stream_options.reasoning = pa_types::ai::minimum_reasoning(model);
-    let assistant = match on_delta {
-        None => pa_ai::complete_simple(model, &context, Some(stream_options)).await?,
-        Some(on_delta) => {
-            // The live path rides the same provider stream: every text delta
-            // forwards to the sink, and the terminal event's message is the
-            // summary; thinking deltas stay off the sink.
-            let mut stream = pa_ai::stream_simple(model, &context, Some(stream_options))?;
-            while let Some(event) = stream.next_event().await {
-                if let pa_types::ai::AssistantMessageEvent::TextDelta { delta, .. } = &event {
-                    on_delta(delta);
+    let call = async {
+        match on_delta {
+            None => pa_ai::complete_simple(model, &context, Some(stream_options)).await,
+            Some(on_delta) => {
+                // The live path rides the same provider stream: every text delta
+                // forwards to the sink, and the terminal event's message is the
+                // summary; thinking deltas stay off the sink.
+                let mut stream = pa_ai::stream_simple(model, &context, Some(stream_options))?;
+                while let Some(event) = stream.next_event().await {
+                    if let pa_types::ai::AssistantMessageEvent::TextDelta { delta, .. } = &event {
+                        on_delta(delta);
+                    }
                 }
+                Ok(stream.result().await)
             }
-            stream.result().await
         }
+    };
+    let assistant = match abort {
+        Some(signal) => match pa_agent::abort::race_with_abort(call, signal).await {
+            Ok(result) => result?,
+            Err(error) => {
+                cancel.cancel();
+                return Err(error);
+            }
+        },
+        None => call.await?,
     };
     let stop_reason = assistant.stop_reason;
     let truncated = match stop_reason {
@@ -206,10 +220,16 @@ pub async fn complete_summary_call(
                 .as_deref()
                 .unwrap_or("Unknown error")
         ),
-        // A tool-call or aborted reply is not a usable summary: committing it
+        pa_types::ai::StopReason::Aborted => {
+            if abort.is_some_and(pa_agent::abort::AbortSignal::is_aborted) {
+                return Err(pa_agent::abort::aborted_error());
+            }
+            anyhow::bail!("{failure}: the summary stopped with reason {stop_reason:?}");
+        }
+        // A tool-call reply is not a usable summary: committing it
         // as the compaction row would irreversibly replace the transcript
         // with a fragment.
-        pa_types::ai::StopReason::ToolUse | pa_types::ai::StopReason::Aborted => {
+        pa_types::ai::StopReason::ToolUse => {
             anyhow::bail!("{failure}: the summary stopped with reason {stop_reason:?}");
         }
     };

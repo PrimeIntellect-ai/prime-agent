@@ -102,6 +102,7 @@ async fn summary_respects_mandatory_thinking() {
         512,
         Vec::new(),
         None,
+        None,
         "summary failed",
     )
     .await
@@ -130,6 +131,7 @@ async fn dropped_summary_closes_hung_transport() {
                 512,
                 Vec::new(),
                 on_delta,
+                None,
                 "summary failed",
             )
             .await
@@ -156,6 +158,67 @@ async fn dropped_summary_closes_hung_transport() {
 }
 
 #[tokio::test]
+async fn aborted_summary_closes_hung_transport() {
+    for reply in [Reply::HangBeforeHeaders, Reply::HangAfterDelta] {
+        let (model, request, server) = mock_summary(reply).await;
+        let (delta_tx, mut delta_rx) = tokio::sync::mpsc::unbounded_channel();
+        let on_delta = matches!(reply, Reply::HangAfterDelta).then(|| {
+            std::sync::Arc::new(move |delta: &str| {
+                delta_tx.send(delta.to_owned()).unwrap();
+            }) as pa_core::session_engine::compaction_exec::SummaryDeltaSink
+        });
+        let controller = pa_agent::abort::AbortController::new();
+        let signal = controller.signal();
+        let task = tokio::spawn(async move {
+            complete_summary_call(
+                &model,
+                "synthetic-session",
+                Some("synthetic-key".into()),
+                None,
+                512,
+                Vec::new(),
+                on_delta,
+                Some(&signal),
+                "summary failed",
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), request)
+            .await
+            .unwrap()
+            .unwrap();
+        if matches!(reply, Reply::HangAfterDelta) {
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), delta_rx.recv())
+                    .await
+                    .unwrap(),
+                Some("summary".into())
+            );
+        }
+        let started = std::time::Instant::now();
+        controller.abort();
+        let err = tokio::time::timeout(Duration::from_millis(500), task)
+            .await
+            .expect("aborted summary settles promptly")
+            .unwrap()
+            .unwrap_err();
+        assert!(pa_agent::abort::is_abort_error(&err), "{err:#}");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "abort took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), server)
+                .await
+                .expect("server sees connection close promptly")
+                .unwrap(),
+            "aborted summary left its provider connection alive"
+        );
+    }
+}
+
+#[tokio::test]
 async fn summary_preserves_unspecified_reasoning_when_off_is_supported() {
     for map in [
         json!({"off":"none","low":"low"}),
@@ -173,6 +236,7 @@ async fn summary_preserves_unspecified_reasoning_when_off_is_supported() {
             None,
             512,
             Vec::new(),
+            None,
             None,
             "summary failed",
         )

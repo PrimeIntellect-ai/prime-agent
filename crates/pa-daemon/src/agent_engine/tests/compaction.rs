@@ -1261,3 +1261,296 @@ fn low_custom_percentage_compacts_real_history_once_and_then_makes_progress() {
         }
     );
 }
+
+/// Read one full HTTP/1.1 request (headers + Content-Length body) from a blocking loopback socket.
+fn read_http_request(stream: &mut std::net::TcpStream) {
+    use std::io::{BufRead, BufReader, Read};
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut content_length: usize = 0;
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).unwrap();
+        assert!(n > 0, "incomplete HTTP request");
+        if line == "\r\n" {
+            break;
+        }
+        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            content_length = value.trim().parse().unwrap();
+        }
+    }
+    let mut body = vec![0u8; content_length];
+    reader.read_exact(&mut body).unwrap();
+}
+
+/// Serve one normal OpenAI-completions SSE reply on `stream`.
+fn reply_sse_text(stream: &mut std::net::TcpStream, text: &str) {
+    use std::io::Write;
+    let chunk = serde_json::json!({
+        "id": "mock-turn",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "mock-compact",
+        "choices": [{
+            "index": 0,
+            "delta": { "role": "assistant", "content": text },
+            "finish_reason": "stop"
+        }]
+    });
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {chunk}\n\ndata: [DONE]\n\n"
+    )
+    .unwrap();
+    stream.flush().unwrap();
+}
+
+/// Build an `AgentSessionEngine` wired to a loopback `openai-completions` HTTP mock with
+/// `keepRecentTokens: 10` so two short turns are immediately compactable.
+fn loopback_compaction_engine(
+    base_url: &str,
+) -> (std::sync::Arc<AgentSessionEngine>, tempfile::TempDir) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let agent_dir = dir.path().join("agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::write(
+        agent_dir.join("models.json"),
+        serde_json::json!({
+            "providers": {
+                "mock": {
+                    "api": "openai-completions",
+                    "baseUrl": base_url,
+                    "apiKey": "sk-mock",
+                    "models": [{
+                        "id": "mock-compact",
+                        "name": "Mock Compact",
+                        "api": "openai-completions",
+                        "contextWindow": 128_000,
+                        "maxTokens": 4096
+                    }]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        serde_json::json!({
+            "defaultProvider": "mock",
+            "defaultModel": "mock-compact",
+            "compaction": {
+                "enabled": false,
+                "reserveTokens": 1000,
+                "keepRecentTokens": 10
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let engine = AgentSessionEngine::new(AgentEngineConfig {
+        cwd: dir.path().to_path_buf(),
+        agent_dir,
+        provider: Some("mock".to_string()),
+        model: Some("mock-compact".to_string()),
+        api_key: Some("sk-mock".to_string()),
+        thinking: None,
+        session_dir: None,
+        session_file: None,
+        faux_script: None,
+        supervisor_link: None,
+        telemetry_disabled: Some(true),
+        cron_store: None,
+        queued_steering_probe: None,
+    })
+    .unwrap();
+    let engine = std::sync::Arc::new(engine);
+    engine.register_arc();
+    (engine, dir)
+}
+
+/// Regression for T-0159: aborting an in-flight `/compact` (both via prompt
+/// slash command and via `run_compaction`) cancels the summarizer HTTP request
+/// immediately — compaction settles as aborted in <500ms even when the mock
+/// server never replies, and the mock server observes the HTTP connection
+/// dropped/closed promptly.
+#[test]
+fn abort_compaction_cancels_in_flight_http_summarizer_immediately() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    for send_partial_delta in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (engine, _dir) = loopback_compaction_engine(&base_url);
+
+        // Two requests serve the seed turns; the 3rd request is the `/compact`
+        // prompt summarizer, and the 4th is the wire `run_compaction` summarizer.
+        let (prompt_req_tx, prompt_req_rx) = std::sync::mpsc::channel::<()>();
+        let (wire_req_tx, wire_req_rx) = std::sync::mpsc::channel::<()>();
+        let (prompt_closed_tx, prompt_closed_rx) = std::sync::mpsc::channel::<Instant>();
+        let (wire_closed_tx, wire_closed_rx) = std::sync::mpsc::channel::<Instant>();
+
+        let server = std::thread::spawn(move || {
+            // 1-2: seed turns so the session has summarizable history.
+            for reply in ["seed reply one", "seed reply two"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                read_http_request(&mut stream);
+                reply_sse_text(&mut stream, reply);
+            }
+            // 3-4: held-open summarizer requests that never send `[DONE]` or close on their own.
+            for (req_tx, closed_tx) in [
+                (prompt_req_tx, prompt_closed_tx),
+                (wire_req_tx, wire_closed_tx),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                read_http_request(&mut stream);
+                if send_partial_delta {
+                    let delta = serde_json::json!({
+                        "id": "mock-summary",
+                        "object": "chat.completion.chunk",
+                        "created": 1,
+                        "model": "mock-compact",
+                        "choices": [{
+                            "index": 0,
+                            "delta": { "role": "assistant", "content": "partial summary" },
+                            "finish_reason": null
+                        }]
+                    });
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {delta}\n\n"
+                    )
+                    .unwrap();
+                    stream.flush().unwrap();
+                }
+                req_tx.send(()).unwrap();
+                // Wait for the client to drop/close the HTTP connection.
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut byte = [0u8; 1];
+                let closed = matches!(stream.read(&mut byte), Ok(0) | Err(_));
+                assert!(closed, "server expected client to close HTTP connection");
+                closed_tx.send(Instant::now()).unwrap();
+            }
+        });
+
+        // Seed two turns past `keepRecentTokens: 10`.
+        let mut seed_events = Vec::new();
+        admit(
+            &engine,
+            format!("first turn {}", "alpha ".repeat(40)),
+            &mut seed_events,
+        );
+        admit(
+            &engine,
+            format!("second turn {}", "beta ".repeat(40)),
+            &mut seed_events,
+        );
+
+        // Case 1: `/compact` sent as a prompt, aborted via `abort_auto_compaction`
+        // (the `abort_compaction` command's path for `/compact`).
+        let prompt_engine = std::sync::Arc::clone(&engine);
+        let prompt_handle = std::thread::spawn(move || {
+            let mut events = Vec::new();
+            admit(&prompt_engine, "/compact".to_string(), &mut events);
+            events
+        });
+        prompt_req_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("/compact summarizer HTTP request reached mock server");
+        let abort_started = Instant::now();
+        engine.abort_auto_compaction();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let join_prompt = std::thread::spawn(move || {
+            let events = prompt_handle.join().unwrap();
+            let _ = done_tx.send(events);
+        });
+        let events = done_rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("/compact settled promptly as aborted without waiting for provider");
+        join_prompt.join().unwrap();
+        assert!(
+            abort_started.elapsed() < Duration::from_millis(500),
+            "/compact abort settle took {:?} (send_partial_delta={send_partial_delta})",
+            abort_started.elapsed()
+        );
+        let closed_at = prompt_closed_rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("mock server saw /compact HTTP connection drop promptly");
+        assert!(
+            closed_at.saturating_duration_since(abort_started) < Duration::from_millis(500),
+            "HTTP connection drop took {:?}",
+            closed_at.saturating_duration_since(abort_started)
+        );
+        let ends = compaction_events(&events);
+        let end = ends
+            .iter()
+            .rev()
+            .find(|event| event["type"] == "compaction_end")
+            .expect("compaction_end emitted");
+        assert_eq!(end["reason"], "manual");
+        assert_eq!(end["aborted"], true);
+        assert!(
+            !compaction_entry_in_entries(&engine),
+            "aborted /compact never commits"
+        );
+
+        // Case 2: wire `compact` command (`run_compaction`), aborted via its `AbortController`.
+        let controller = std::sync::Arc::new(pa_agent::abort::AbortController::new());
+        let signal = controller.signal();
+        let wire_engine = std::sync::Arc::clone(&engine);
+        let wire_handle = std::thread::spawn(move || {
+            wire_engine.run_compaction(
+                crate::engine::CompactionRequest {
+                    custom_instructions: None,
+                },
+                &signal,
+            )
+        });
+        wire_req_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("wire compact summarizer HTTP request reached mock server");
+        let wire_abort_started = Instant::now();
+        controller.abort();
+
+        let (wire_done_tx, wire_done_rx) = std::sync::mpsc::channel();
+        let join_wire = std::thread::spawn(move || {
+            let outcome = wire_handle.join().unwrap();
+            let _ = wire_done_tx.send(outcome);
+        });
+        let outcome = wire_done_rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("wire compact settled promptly as aborted without waiting for provider");
+        join_wire.join().unwrap();
+        assert!(
+            matches!(outcome, crate::engine::CompactionOutcome::Aborted),
+            "expected Aborted outcome, got {outcome:?}"
+        );
+        assert!(
+            wire_abort_started.elapsed() < Duration::from_millis(500),
+            "wire compact abort settle took {:?}",
+            wire_abort_started.elapsed()
+        );
+        let wire_closed_at = wire_closed_rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("mock server saw wire compact HTTP connection drop promptly");
+        assert!(
+            wire_closed_at.saturating_duration_since(wire_abort_started)
+                < Duration::from_millis(500),
+            "wire compact HTTP connection drop took {:?}",
+            wire_closed_at.saturating_duration_since(wire_abort_started)
+        );
+        assert!(
+            !compaction_entry_in_entries(&engine),
+            "aborted wire compact never commits"
+        );
+
+        server.join().unwrap();
+    }
+}

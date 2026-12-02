@@ -646,6 +646,9 @@ impl SessionEngine for AgentSessionEngine {
         request: CompactionRequest,
         signal: &pa_agent::abort::AbortSignal,
     ) -> CompactionOutcome {
+        if signal.is_aborted() {
+            return CompactionOutcome::Aborted;
+        }
         let model = match self.session_model() {
             Ok(model) => model,
             Err(error) => {

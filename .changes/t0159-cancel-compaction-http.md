@@ -1,0 +1,1 @@
+- Cancel the in-flight compaction summarizer HTTP request immediately when `abort_compaction` arrives instead of waiting for the provider response to finish.
