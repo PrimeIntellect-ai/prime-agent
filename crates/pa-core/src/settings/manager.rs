@@ -744,49 +744,94 @@ impl SettingsManager {
         self.merged.theme.as_deref()
     }
 
-    /// Configured custom theme file or directory paths from global and project
-    /// settings (`themes` array), expanded and resolved against their owning
-    /// root (`agent_dir` for global settings, `cwd/.prime/agent` for project settings).
+    /// Resolve custom theme files from default theme directories (when
+    /// `discover_defaults` is true) and global/project `settings.themes` arrays,
+    /// applying the resource resolver's `!`/`+`/`-` override semantics.
+    ///
+    /// Returned in lowest-to-highest precedence order (user auto, user settings,
+    /// project auto, project settings) so later entries win on name collisions.
     #[must_use]
-    pub fn get_theme_paths(
+    pub fn resolve_theme_paths(
         &self,
         cwd: &std::path::Path,
         agent_dir: &std::path::Path,
+        discover_defaults: bool,
     ) -> Vec<std::path::PathBuf> {
-        fn resolve_entry(entry: &str, base: &std::path::Path) -> Option<std::path::PathBuf> {
-            let trimmed = entry.trim();
-            if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.starts_with('!') {
-                return None;
-            }
-            if let Some(rest) = trimmed.strip_prefix("~/") {
-                if let Some(home) = pa_types::platform::home_dir() {
-                    return Some(home.join(rest));
-                }
-            }
-            let path = std::path::PathBuf::from(trimmed);
-            if path.is_absolute() {
-                Some(path)
-            } else {
-                Some(base.join(path))
-            }
+        let home = pa_types::platform::home_dir();
+        self.resolve_theme_paths_with_home(cwd, agent_dir, discover_defaults, home.as_deref())
+    }
+
+    fn resolve_theme_paths_with_home(
+        &self,
+        cwd: &std::path::Path,
+        agent_dir: &std::path::Path,
+        discover_defaults: bool,
+        home: Option<&std::path::Path>,
+    ) -> Vec<std::path::PathBuf> {
+        use crate::packages::resolve::{
+            discovery::collect_auto_theme_entries,
+            manager::collect_files_from_paths,
+            patterns::{apply_patterns, is_enabled_by_overrides, split_patterns},
+            ResourceType,
+        };
+
+        fn trimmed_entries(entries: Option<&Vec<String>>) -> Vec<String> {
+            entries
+                .into_iter()
+                .flatten()
+                .map(|entry| entry.trim())
+                .filter(|entry| !entry.is_empty())
+                .map(str::to_string)
+                .collect()
         }
 
+        fn resolve_scope_entries(
+            entries: &[String],
+            base: &std::path::Path,
+            home: Option<&std::path::Path>,
+        ) -> Vec<std::path::PathBuf> {
+            if entries.is_empty() {
+                return Vec::new();
+            }
+            let (plain, pattern_entries) = split_patterns(entries);
+            let resolved_plain: Vec<std::path::PathBuf> = plain
+                .iter()
+                .map(|entry| expand_theme_entry_path(entry, base, home))
+                .collect();
+            let all_files = collect_files_from_paths(&resolved_plain, ResourceType::Themes);
+            apply_patterns(&all_files, &pattern_entries, base)
+        }
+
+        let global_entries = trimmed_entries(self.global.themes.as_ref());
+        let project_entries = trimmed_entries(self.project.themes.as_ref());
+        let project_base = cwd.join(super::CONFIG_DIR_NAME);
+        let project_dot_prime = cwd.join(".prime");
+
         let mut resolved = Vec::new();
-        if let Some(entries) = &self.global.themes {
-            for entry in entries {
-                if let Some(path) = resolve_entry(entry, agent_dir) {
+        if discover_defaults {
+            for path in collect_auto_theme_entries(&agent_dir.join("themes")) {
+                if is_enabled_by_overrides(&path, &global_entries, agent_dir) {
                     resolved.push(path);
                 }
             }
         }
-        if let Some(entries) = &self.project.themes {
-            let project_base = cwd.join(super::CONFIG_DIR_NAME);
-            for entry in entries {
-                if let Some(path) = resolve_entry(entry, &project_base) {
+        resolved.extend(resolve_scope_entries(&global_entries, agent_dir, home));
+
+        if discover_defaults {
+            for path in collect_auto_theme_entries(&project_dot_prime.join("themes")) {
+                if is_enabled_by_overrides(&path, &project_entries, &project_dot_prime)
+                    && is_enabled_by_overrides(&path, &project_entries, &project_base)
+                {
+                    resolved.push(path);
+                }
+            }
+            for path in collect_auto_theme_entries(&project_base.join("themes")) {
+                if is_enabled_by_overrides(&path, &project_entries, &project_base) {
                     resolved.push(path);
                 }
             }
         }
+        resolved.extend(resolve_scope_entries(&project_entries, &project_base, home));
         resolved
     }
 
@@ -1146,6 +1191,34 @@ fn load_scope(
     (settings, Some(migrated), None)
 }
 
+/// Expand a leading `~`, `~/`, or (on Windows) `~\` against `home`;
+/// otherwise resolve relative paths against `base`.
+fn expand_theme_entry_path(
+    entry: &str,
+    base: &std::path::Path,
+    home: Option<&std::path::Path>,
+) -> std::path::PathBuf {
+    let trimmed = entry.trim();
+    if let Some(home) = home {
+        if trimmed == "~" {
+            return home.to_path_buf();
+        }
+        if let Some(rest) = trimmed.strip_prefix("~/") {
+            return home.join(rest);
+        }
+        #[cfg(windows)]
+        if let Some(rest) = trimmed.strip_prefix("~\\") {
+            return home.join(rest);
+        }
+    }
+    let path = std::path::PathBuf::from(trimmed);
+    if path.is_absolute() {
+        path
+    } else {
+        base.join(path)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1486,5 +1559,107 @@ mod tests {
         assert_eq!(manager.get_image_model(), None);
         let manager = SettingsManager::in_memory(&Settings::default());
         assert_eq!(manager.get_image_model(), None);
+    }
+
+    #[test]
+    fn resolve_theme_paths_applies_override_exclusions_and_tilde_expansion() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let agent_dir = dir.path().join("agent");
+        let cwd = dir.path().join("project");
+        std::fs::create_dir_all(home.join("custom-themes")).unwrap();
+        std::fs::create_dir_all(agent_dir.join("themes")).unwrap();
+        std::fs::create_dir_all(cwd.join(".prime/agent/themes")).unwrap();
+
+        let home_root_theme = home.join("root-home.json");
+        let home_sub_theme = home.join("custom-themes/sub.json");
+        let user_kept = agent_dir.join("themes/kept.json");
+        let user_excluded = agent_dir.join("themes/excluded.json");
+        let proj_kept = cwd.join(".prime/agent/themes/proj-keep.json");
+        let proj_dropped = cwd.join(".prime/agent/themes/proj-drop.json");
+        for file in [
+            &home_root_theme,
+            &home_sub_theme,
+            &user_kept,
+            &user_excluded,
+            &proj_kept,
+            &proj_dropped,
+        ] {
+            std::fs::write(file, r#"{"name":"x","colors":{}}"#).unwrap();
+        }
+
+        std::fs::write(
+            agent_dir.join("settings.json"),
+            serde_json::json!({
+                "themes": [
+                    "-themes/excluded.json",
+                    "~",
+                    "~/custom-themes",
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            cwd.join(".prime/agent/settings.json"),
+            serde_json::json!({
+                "themes": [
+                    "!themes/*.json",
+                    "+themes/proj-keep.json",
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let manager = SettingsManager::create(&cwd, &agent_dir);
+        let resolved = manager.resolve_theme_paths_with_home(
+            &cwd,
+            &agent_dir,
+            /*discover_defaults*/ true,
+            Some(&home),
+        );
+        assert!(resolved.contains(&user_kept), "kept user theme present");
+        assert!(
+            !resolved.contains(&user_excluded),
+            "-themes/excluded.json excludes auto-discovered theme"
+        );
+        assert!(
+            resolved.contains(&home_root_theme),
+            "bare ~ expands against home"
+        );
+        assert!(
+            resolved.contains(&home_sub_theme),
+            "~/custom-themes expands against home"
+        );
+        assert!(
+            resolved.contains(&proj_kept),
+            "+themes/proj-keep.json overrides !themes/*.json"
+        );
+        assert!(
+            !resolved.contains(&proj_dropped),
+            "!themes/*.json excludes other project themes"
+        );
+
+        let no_defaults = manager.resolve_theme_paths_with_home(
+            &cwd,
+            &agent_dir,
+            /*discover_defaults*/ false,
+            Some(&home),
+        );
+        assert!(!no_defaults.contains(&user_kept));
+        assert!(!no_defaults.contains(&proj_kept));
+        assert!(no_defaults.contains(&home_sub_theme));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn expand_theme_entry_path_expands_windows_backslash_tilde() {
+        let home = std::path::Path::new(r"C:\Users\tester");
+        let base = std::path::Path::new(r"C:\project\.prime\agent");
+        assert_eq!(
+            expand_theme_entry_path(r"~\themes", base, Some(home)),
+            std::path::PathBuf::from(r"C:\Users\tester\themes")
+        );
     }
 }

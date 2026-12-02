@@ -194,15 +194,14 @@ fn parse_theme_background(
 
 fn hex_to_color(s: &str) -> Option<Color> {
     let hex = s.strip_prefix('#')?;
-    if hex.len() == 3 {
-        let rgb: Vec<u8> = hex
-            .chars()
-            .filter_map(|c| u8::from_str_radix(&c.to_string(), 16).ok().map(|v| v * 17))
-            .collect();
-        if rgb.len() == 3 {
-            return Some(Color::Rgb(rgb[0], rgb[1], rgb[2]));
-        }
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
+    }
+    if hex.len() == 3 {
+        let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+        let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+        let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+        return Some(Color::Rgb(r, g, b));
     }
     if hex.len() != 6 {
         return None;
@@ -889,7 +888,7 @@ fn collect_theme_files(
 /// user `<agent_dir>/themes/`, project `<cwd>/.prime/themes/` and
 /// `<cwd>/.prime/agent/themes/`, then explicit `extra_paths` (highest priority).
 #[must_use]
-pub fn discover_custom_themes(
+fn discover_custom_themes(
     ctx: &ThemeLoadContext,
 ) -> std::collections::BTreeMap<String, std::path::PathBuf> {
     let mut found = std::collections::BTreeMap::new();
@@ -1353,5 +1352,37 @@ mod tests {
             .warning
             .as_deref()
             .is_some_and(|w| w.contains(r#"Failed to load theme "broken""#)));
+    }
+
+    #[test]
+    fn non_ascii_hex_color_does_not_panic_when_loading_custom_theme() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("non-ascii.json");
+        std::fs::write(
+            &file,
+            r##"{
+                "name": "non-ascii",
+                "colors": {
+                    "accent": "#a€bc",
+                    "muted": "#€",
+                    "text": "#112233"
+                }
+            }"##,
+        )
+        .unwrap();
+
+        let ctx = ThemeLoadContext {
+            extra_paths: vec![file],
+            discover_defaults: false,
+            ..Default::default()
+        };
+        let loaded = load_theme_with_context("non-ascii", ColorMode::TrueColor, &ctx);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.theme.fg_style(ThemeColor::Accent).fg, None);
+        assert_eq!(loaded.theme.fg_style(ThemeColor::Muted).fg, None);
+        assert_eq!(
+            loaded.theme.fg_style(ThemeColor::Text).fg,
+            Some(Color::Rgb(0x11, 0x22, 0x33))
+        );
     }
 }

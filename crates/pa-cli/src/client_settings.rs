@@ -19,7 +19,7 @@ pub struct CliClientSettings {
 impl CliClientSettings {
     #[cfg(test)]
     pub fn new(cwd: PathBuf, agent_dir: PathBuf) -> Arc<Self> {
-        Self::new_with_themes(cwd, agent_dir, Vec::new(), false)
+        Self::new_with_themes(cwd, agent_dir, Vec::new(), /*no_themes*/ false)
     }
 
     pub fn new_with_themes(
@@ -143,13 +143,15 @@ impl ClientSettings for CliClientSettings {
     }
 
     fn theme_context(&self) -> pa_tui::theme::ThemeLoadContext {
-        let mut extra_paths = self.manager().get_theme_paths(&self.cwd, &self.agent_dir);
+        let mut extra_paths =
+            self.manager()
+                .resolve_theme_paths(&self.cwd, &self.agent_dir, !self.no_themes);
         extra_paths.extend(self.cli_theme_paths.iter().cloned());
         pa_tui::theme::ThemeLoadContext {
-            agent_dir: Some(self.agent_dir.clone()),
-            cwd: Some(self.cwd.clone()),
+            agent_dir: None,
+            cwd: None,
             extra_paths,
-            discover_defaults: !self.no_themes,
+            discover_defaults: false,
         }
     }
 
@@ -446,5 +448,34 @@ mod tests {
             std::fs::read_to_string(agent_dir.join("settings.json")).expect("settings file");
         let value: serde_json::Value = serde_json::from_str(&content).expect("parse");
         assert_eq!(value["factory"]["enabled"], false);
+    }
+
+    #[test]
+    fn theme_context_excludes_themes_disabled_via_settings_override() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent_dir = dir.path().join("agent");
+        let themes_dir = agent_dir.join("themes");
+        std::fs::create_dir_all(&themes_dir).expect("themes dir");
+        std::fs::write(
+            themes_dir.join("custom.json"),
+            r##"{"name":"custom","colors":{"accent":"#112233"}}"##,
+        )
+        .expect("custom theme");
+        std::fs::write(
+            themes_dir.join("kept.json"),
+            r##"{"name":"kept","colors":{"accent":"#445566"}}"##,
+        )
+        .expect("kept theme");
+        std::fs::write(
+            agent_dir.join("settings.json"),
+            r#"{"themes":["-themes/custom.json"]}"#,
+        )
+        .expect("settings");
+
+        let settings = CliClientSettings::new(dir.path().to_path_buf(), agent_dir);
+        let ctx = settings.theme_context();
+        let names = pa_tui::theme::available_theme_names(&ctx);
+        assert!(names.contains(&"kept".to_string()));
+        assert!(!names.contains(&"custom".to_string()));
     }
 }
