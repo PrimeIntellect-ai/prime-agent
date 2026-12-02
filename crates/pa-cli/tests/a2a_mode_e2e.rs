@@ -46,27 +46,59 @@ impl A2a {
         env: &[(&str, &str)],
         args: &[&str],
     ) -> Self {
-        let agent_dir = home.path().join(".prime/agent");
+        Self::spawn_at_path(Some(home), None, script, child_script, env, args, true)
+    }
+
+    /// Spawn a second concurrent A2A server sharing this server's `HOME`,
+    /// daemon socket, and `a2a-contexts.json` without shutting the daemon down
+    /// when the peer drops.
+    fn spawn_peer(&self, script: &Value, env: &[(&str, &str)], args: &[&str]) -> Self {
+        Self::spawn_at_path(
+            None,
+            Some(self.home_path().to_path_buf()),
+            script,
+            None,
+            env,
+            args,
+            false,
+        )
+    }
+
+    fn spawn_at_path(
+        owned_home: Option<tempfile::TempDir>,
+        shared_home: Option<std::path::PathBuf>,
+        script: &Value,
+        child_script: Option<&Value>,
+        env: &[(&str, &str)],
+        args: &[&str],
+        shutdown_daemon: bool,
+    ) -> Self {
+        let home_dir = owned_home
+            .as_ref()
+            .map(|dir| dir.path().to_path_buf())
+            .or(shared_home)
+            .expect("home path");
+        let agent_dir = home_dir.join(".prime/agent");
         std::fs::create_dir_all(&agent_dir).unwrap();
-        let socket = home.path().join("daemon.sock");
-        std::fs::write(home.path().join("script.json"), script.to_string()).unwrap();
+        let socket = home_dir.join("daemon.sock");
+        std::fs::write(home_dir.join("script.json"), script.to_string()).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_prime-agent"));
         command
             .args(["--mode", "a2a", "--a2a-port", "0", "--daemon-socket"])
             .arg(&socket)
             .args(args)
-            .env("HOME", home.path())
+            .env("HOME", &home_dir)
             .env("PRIME_AGENT_CODING_AGENT_DIR", &agent_dir)
             .env_remove("PRIME_AGENT_SESSION_DIR")
             .env_remove("PRIME_AGENT_A2A_TOKEN")
-            .env("PRIME_AGENT_FAUX_SCRIPT", home.path().join("script.json"))
+            .env("PRIME_AGENT_FAUX_SCRIPT", home_dir.join("script.json"))
             .envs(env.iter().copied())
-            .current_dir(home.path())
+            .current_dir(&home_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         if let Some(child_script) = child_script {
-            let path = home.path().join("child-script.json");
+            let path = home_dir.join("child-script.json");
             std::fs::write(&path, child_script.to_string()).unwrap();
             command.env("PRIME_AGENT_FAUX_CHILD_SCRIPT", path);
         }
@@ -113,12 +145,12 @@ impl A2a {
             .to_string();
         A2a {
             child,
-            home: Some(home),
+            home: owned_home,
             socket,
             addr: addr.unwrap(),
             token,
             token_file,
-            shutdown_daemon: true,
+            shutdown_daemon,
         }
     }
 
@@ -1112,6 +1144,82 @@ print(f"CHOSEN={idx}")
         .clone();
     assert_eq!(state(&resumed), "TASK_STATE_COMPLETED", "{resumed}");
     assert_eq!(artifact_text(&resumed), "fresh reply after crash");
+}
+
+#[test]
+fn concurrent_second_server_does_not_abort_first_servers_active_choice() {
+    let ask_choice = r#"idx = await rlm.ask_user_choice("Which database?", ["Postgres", "SQLite"])
+print(f"CHOSEN={idx}")
+"#;
+    let script = json!({ "engine": "faux", "responses": [
+        { "content": [
+            { "type": "text", "text": "Need your input." },
+            { "type": "toolCall", "name": "ipython", "arguments": { "code": ask_choice } },
+        ] },
+        "First choice recorded.",
+        "Second turn reply.",
+    ] });
+    let env = [("PRIME_AGENT_A2A_TOKEN", "shared-dir-secret")];
+    let server1 = A2a::start(&script, None, &env);
+
+    // Server 1 puts `ctx-shared` into INPUT_REQUIRED while staying attached to the worker.
+    let paused =
+        server1.send("configure db", Some("ctx-shared"), &json!({}))["result"]["task"].clone();
+    assert_eq!(state(&paused), "TASK_STATE_INPUT_REQUIRED", "{paused}");
+    let first_id = paused["id"].as_str().unwrap().to_string();
+    let choice_id = paused["status"]["message"]["parts"][1]["data"]["choiceId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Start a second concurrent A2A server sharing the same agent_dir / a2a-contexts.json.
+    // It loads `ctx-shared` as restored, attaches to the live resident worker (attachedClients > 0),
+    // and sends a non-blocking prompt — it must NOT abort server 1's active choice/turn.
+    let server2 = server1.spawn_peer(&script, &env, &[]);
+    let second_submitted = server2.send(
+        "second prompt from peer",
+        Some("ctx-shared"),
+        &json!({ "returnImmediately": true }),
+    )["result"]["task"]
+        .clone();
+    let second_id = second_submitted["id"].as_str().unwrap().to_string();
+
+    // Give server 2's task flow time to complete host_session + attach against the live worker.
+    std::thread::sleep(Duration::from_millis(600));
+    let still_paused = server1.rpc("GetTask", &json!({ "id": first_id }))["result"].clone();
+    assert_eq!(
+        state(&still_paused),
+        "TASK_STATE_INPUT_REQUIRED",
+        "concurrent peer server must not abort server 1's live pending choice: {still_paused}"
+    );
+
+    // Server 1 answers its choice and completes cleanly with its expected response.
+    let answered = server1.rpc(
+        "SendMessage",
+        &task_answer_params(
+            &first_id,
+            Some("ctx-shared"),
+            &json!([{ "data": { "choiceId": choice_id, "choiceIndex": 0 } }]),
+        ),
+    )["result"]["task"]
+        .clone();
+    assert_eq!(state(&answered), "TASK_STATE_COMPLETED", "{answered}");
+    assert!(artifact_text(&answered).contains("First choice recorded."));
+
+    // Server 2's queued prompt then completes cleanly without disruption.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let second_done = loop {
+        let task = server2.rpc("GetTask", &json!({ "id": second_id }))["result"].clone();
+        if state(&task) == "TASK_STATE_COMPLETED" {
+            break task;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "server 2 task did not complete: {task}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(artifact_text(&second_done), "Second turn reply.");
 }
 
 #[test]

@@ -809,6 +809,7 @@ impl Server {
             .flatten()
             .filter(|path| !active.is_empty() || std::path::Path::new(path).is_file());
         let mut persist_update: Option<Option<String>> = None;
+        let mut attached_clients_before_attach: Option<u64> = None;
         if active.is_empty() || file.is_some() {
             let mut create = self.create.clone();
             if let DaemonCommand::Create { session_path, .. } = &mut create {
@@ -817,6 +818,7 @@ impl Server {
             let summary = create_daemon_session(&self.link, create)
                 .await
                 .map_err(|error| format!("{error:#}"))?;
+            attached_clients_before_attach = summary.get("attachedClients").and_then(Value::as_u64);
             let created = summary_str(&summary, "activeSessionId");
             let session_file = summary_str(&summary, "sessionFile");
             let next_file = (!session_file.is_empty()).then_some(session_file);
@@ -840,11 +842,14 @@ impl Server {
             .await
             .map_err(|error| format!("{error:#}"))?;
         if needs_reconcile {
-            if file.is_some() {
-                // First attach to a context restored from `a2a-contexts.json`:
-                // stop any orphaned turn, pending `ask_user_choice`, queued
-                // work, or child subagents left behind by an abrupt prior exit
-                // before admitting a new turn.
+            if file.is_some() && attached_clients_before_attach == Some(0) {
+                // First attach to a genuinely orphaned context restored from
+                // `a2a-contexts.json` (zero other live clients attached): stop
+                // any orphaned turn, pending `ask_user_choice`, queued work, or
+                // child subagents left behind by an abrupt prior exit before
+                // admitting a new turn. When another client is already attached
+                // (e.g. a concurrent A2A server sharing `agent_dir`), never
+                // abort its active work.
                 stop_task_work(&self.link, &active, None)
                     .await
                     .map_err(|error| format!("{error:#}"))?;

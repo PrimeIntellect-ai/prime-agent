@@ -200,6 +200,20 @@ impl UserChoiceBroker {
     ///
     /// Panics when the pending lock is poisoned.
     pub fn cancel_all(&self) {
+        self.cancel_all_with_reason(CancelReason::SessionClosed);
+    }
+
+    /// Settle every pending choice `cancelled/interrupted` on an in-flight
+    /// turn abort while keeping the session open (never `session_closed`).
+    ///
+    /// # Panics
+    ///
+    /// Panics when the pending lock is poisoned.
+    pub fn cancel_all_interrupted(&self) {
+        self.cancel_all_with_reason(CancelReason::Interrupted);
+    }
+
+    fn cancel_all_with_reason(&self, reason: CancelReason) {
         let mut active = Vec::new();
         {
             let mut map = self.pending.lock().expect("user choice pending lock");
@@ -211,7 +225,7 @@ impl UserChoiceBroker {
                         registering.insert(
                             choice_id,
                             ChoiceSlot::Registering {
-                                cancelled: Some(cancelled.unwrap_or(CancelReason::SessionClosed)),
+                                cancelled: Some(cancelled.unwrap_or(reason)),
                             },
                         );
                     }
@@ -220,12 +234,7 @@ impl UserChoiceBroker {
             *map = registering;
         }
         for (choice_id, pending) in active {
-            drop(self.finish_settlement(
-                &choice_id,
-                pending,
-                Outcome::Cancelled(CancelReason::SessionClosed),
-                None,
-            ));
+            drop(self.finish_settlement(&choice_id, pending, Outcome::Cancelled(reason), None));
         }
     }
 
@@ -1993,5 +2002,85 @@ mod tests {
             assert_eq!(reconcile_unsettled_choices(&mut guard, &broker).unwrap(), 0);
         }
         assert!(broker.pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancel_all_interrupted_settles_choices_as_interrupted_not_session_closed() {
+        let broker = Arc::new(UserChoiceBroker::default());
+        let events: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let emit_events = Arc::clone(&events);
+        broker.set_emit(Arc::new(move |event| {
+            emit_events.lock().unwrap().push(event);
+        }));
+        let session = Arc::new(tokio::sync::Mutex::new(SessionManager::in_memory(
+            std::path::Path::new("/tmp"),
+        )));
+        let mut handlers = HostRequestHandlers::default();
+        register_user_choice_host_handlers(&broker, &session, &mut handlers);
+        let ask = handlers.get(ASK_USER_CHOICE_REQUEST_TYPE).unwrap().clone();
+
+        let asker = tokio::spawn(async move {
+            ask(crate::kernel::shared::HostRequestPayload {
+                data: json!({
+                    "choiceId": "uc_abort_interrupted",
+                    "question": "Pick one?",
+                    "options": ["A", "B"],
+                }),
+            })
+            .await
+        });
+
+        let mut published = false;
+        for _ in 0..200 {
+            if broker
+                .pending_requests()
+                .iter()
+                .any(|req| req["choiceId"] == "uc_abort_interrupted")
+            {
+                published = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(published, "choice should register before abort");
+
+        broker.cancel_all_interrupted();
+
+        let reply = tokio::time::timeout(Duration::from_secs(2), asker)
+            .await
+            .expect("aborted choice must settle immediately")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reply,
+            json!({ "outcome": "cancelled", "reason": "interrupted" })
+        );
+        assert_ne!(reply["reason"], json!("session_closed"));
+
+        let settled: Vec<Value> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| event["type"] == "user_choice_settled")
+            .cloned()
+            .collect();
+        assert_eq!(
+            settled,
+            [json!({
+                "type": "user_choice_settled",
+                "choiceId": "uc_abort_interrupted",
+                "outcome": "cancelled",
+                "reason": "interrupted",
+            })]
+        );
+        let guard = session.lock().await;
+        assert_eq!(
+            settle_rows(&guard),
+            [json!({
+                "choiceId": "uc_abort_interrupted",
+                "outcome": "cancelled",
+                "reason": "interrupted",
+            })]
+        );
     }
 }
