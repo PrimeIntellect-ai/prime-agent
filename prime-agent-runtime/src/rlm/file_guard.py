@@ -19,6 +19,11 @@ import threading
 from collections.abc import Iterator
 from typing import Any
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    fcntl = None  # type: ignore[assignment]
+
 _O_ACCMODE = getattr(os, "O_ACCMODE", os.O_RDONLY | os.O_WRONLY | os.O_RDWR)
 _O_TRUNC = getattr(os, "O_TRUNC", 0)
 _O_CREAT = getattr(os, "O_CREAT", 0)
@@ -43,8 +48,12 @@ PROTECTED_SETTINGS_KEYS: tuple[str, ...] = (
     "mcpCatalogSources",
 )
 _PROJECT_SETTINGS_SUFFIXES: tuple[str, ...] = (
-    os.path.normcase(os.path.join("", ".prime", "agent", "settings.json")),
-    os.path.normcase(os.path.join("", ".prime", "settings.json")),
+    os.path.normcase(os.sep + os.path.join(".prime", "agent", "settings.json")),
+    os.path.normcase(os.sep + os.path.join(".prime", "settings.json")),
+)
+_PROJECT_SETTINGS_DIR_SUFFIXES: tuple[str, ...] = (
+    os.path.normcase(os.sep + os.path.join(".prime", "agent")),
+    os.path.normcase(os.sep + ".prime"),
 )
 _MISSING = object()
 
@@ -52,6 +61,8 @@ _lock = threading.Lock()
 _hook_registered = False
 _enabled = False
 _read_snapshots: dict[str, tuple[int, int]] = {}
+_pinned_global_settings_candidates: set[str] = set()
+_pinned_global_settings_paths: set[str] = set()
 _suppress_depth: contextvars.ContextVar[int] = contextvars.ContextVar(
     "_rlm_file_guard_suppress_depth",
     default=0,
@@ -63,8 +74,26 @@ _allowed_settings_writes: contextvars.ContextVar[frozenset[str]] = contextvars.C
 _ignored_prefixes: tuple[str, ...] | None = None
 
 
+def _logical_key(path: str | os.PathLike[str]) -> str:
+    return os.path.normcase(os.path.abspath(path))
+
+
 def _canonical_key(path: str | os.PathLike[str]) -> str:
     return os.path.normcase(os.path.realpath(path))
+
+
+def _path_keys(
+    path: str | os.PathLike[str], *, expand_user: bool = True
+) -> tuple[str, str] | None:
+    try:
+        raw = os.fspath(path)
+        if expand_user:
+            raw = os.path.expanduser(raw)
+        logical = _logical_key(raw)
+        canonical = _canonical_key(raw)
+    except (OSError, TypeError, ValueError):
+        return None
+    return logical, canonical
 
 
 def _get_ignored_prefixes() -> tuple[str, ...]:
@@ -113,33 +142,94 @@ def _is_write_open(mode: Any, flags: Any) -> bool:
     return False
 
 
-def _protected_global_settings_paths() -> tuple[str, ...]:
+def _global_settings_candidates_from_env() -> tuple[str, ...]:
     candidates: list[str] = []
     env_dir = os.environ.get("PRIME_AGENT_CODING_AGENT_DIR", "").strip()
     if env_dir:
         candidates.append(os.path.join(os.path.expanduser(env_dir), "settings.json"))
     default_dir = os.path.join(os.path.expanduser("~"), ".prime", "agent", "settings.json")
     candidates.append(default_dir)
-    resolved: list[str] = []
+    out: list[str] = []
     for candidate in candidates:
         try:
-            key = _canonical_key(candidate)
+            logical = _logical_key(candidate)
         except (OSError, ValueError):
             continue
-        if key not in resolved:
-            resolved.append(key)
+        if logical not in out:
+            out.append(logical)
+    return tuple(out)
+
+
+def _pin_current_global_settings_paths() -> None:
+    candidates = _global_settings_candidates_from_env()
+    resolved: set[str] = set()
+    for candidate in candidates:
+        resolved.add(candidate)
+        try:
+            resolved.add(_canonical_key(candidate))
+        except (OSError, ValueError):
+            pass
+    with _lock:
+        _pinned_global_settings_candidates.update(candidates)
+        _pinned_global_settings_paths.update(resolved)
+
+
+def _protected_global_settings_paths() -> tuple[str, ...]:
+    with _lock:
+        pinned_candidates = tuple(_pinned_global_settings_candidates)
+        resolved = set(_pinned_global_settings_paths)
+    for candidate in (*pinned_candidates, *_global_settings_candidates_from_env()):
+        resolved.add(candidate)
+        try:
+            resolved.add(_canonical_key(candidate))
+        except (OSError, ValueError):
+            pass
     return tuple(resolved)
 
 
-def is_protected_settings_path(path: str | os.PathLike[str]) -> bool:
-    """Return True if ``path`` resolves to the global or project Prime settings.json."""
-    try:
-        canonical = _canonical_key(os.path.expanduser(os.fspath(path)))
-    except (OSError, TypeError, ValueError):
-        return False
-    if canonical in _protected_global_settings_paths():
+def _is_protected_settings_keys(logical: str, canonical: str) -> bool:
+    global_paths = _protected_global_settings_paths()
+    if logical in global_paths or canonical in global_paths:
         return True
-    return canonical.endswith(_PROJECT_SETTINGS_SUFFIXES)
+    return logical.endswith(_PROJECT_SETTINGS_SUFFIXES) or canonical.endswith(
+        _PROJECT_SETTINGS_SUFFIXES
+    )
+
+
+def _is_protected_settings_dir_keys(logical: str, canonical: str) -> bool:
+    for key in (logical, canonical):
+        if key.endswith(_PROJECT_SETTINGS_DIR_SUFFIXES):
+            return True
+    global_paths = _protected_global_settings_paths()
+    for key in (logical, canonical):
+        prefix = key if key.endswith(os.sep) else key + os.sep
+        for global_path in global_paths:
+            if global_path.startswith(prefix):
+                return True
+    return False
+
+
+def is_protected_settings_path(path: str | os.PathLike[str]) -> bool:
+    """Return True if ``path`` refers to the global or project Prime settings.json."""
+    keys = _path_keys(path, expand_user=True)
+    if keys is None:
+        return False
+    return _is_protected_settings_keys(*keys)
+
+
+def _json_values_equal(a: Any, b: Any) -> bool:
+    """Type-sensitive recursive JSON equality (distinguishes True/1, False/0, 1/1.0)."""
+    if a is _MISSING or b is _MISSING:
+        return a is b
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        if a.keys() != b.keys():
+            return False
+        return all(_json_values_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_json_values_equal(x, y) for x, y in zip(a, b))
+    return a == b
 
 
 def _diff_protected_keys(old_doc: dict[str, Any], new_doc: dict[str, Any]) -> list[str]:
@@ -147,14 +237,14 @@ def _diff_protected_keys(old_doc: dict[str, Any], new_doc: dict[str, Any]) -> li
     for key in PROTECTED_SETTINGS_KEYS:
         old_val = old_doc.get(key, _MISSING)
         new_val = new_doc.get(key, _MISSING)
-        if old_val == new_val:
+        if _json_values_equal(old_val, new_val):
             continue
         if isinstance(old_val, dict) and isinstance(new_val, dict):
             subkeys = sorted(set(old_val) | set(new_val))
             diffs = [
                 f"{key}.{sub}"
                 for sub in subkeys
-                if old_val.get(sub, _MISSING) != new_val.get(sub, _MISSING)
+                if not _json_values_equal(old_val.get(sub, _MISSING), new_val.get(sub, _MISSING))
             ]
             changed.extend(diffs or [key])
         else:
@@ -170,9 +260,10 @@ def check_settings_edit(
     display_path: str | None = None,
 ) -> None:
     """Refuse agent-side edits that mutate protected billable/infra settings keys."""
-    if not is_protected_settings_path(path):
+    path_str = os.path.expanduser(os.fspath(path))
+    if not is_protected_settings_path(path_str):
         return
-    label = display_path if display_path is not None else os.fspath(path)
+    label = display_path if display_path is not None else path_str
     try:
         new_doc = json.loads(new_content)
     except (TypeError, ValueError) as exc:
@@ -197,14 +288,46 @@ def check_settings_edit(
         )
 
 
-@contextlib.contextmanager
-def allow_settings_write(path: str | os.PathLike[str]) -> Iterator[None]:
-    """Temporarily permit an already-validated ``edit.run`` write to ``path``."""
-    canonical = _canonical_key(os.path.expanduser(os.fspath(path)))
-    current = _allowed_settings_writes.get()
-    token = _allowed_settings_writes.set(current | {canonical})
+def write_checked_text(
+    path: str | os.PathLike[str],
+    new_content: str,
+    *,
+    display_path: str | None = None,
+    encoding: str = "utf-8",
+) -> None:
+    """Validate protected settings keys against disk and write ``new_content``.
+
+    Always reads the current on-disk contents before validating and scopes the
+    internal write allowance strictly to the single write call so callers can
+    never obtain an unrestricted settings-write exemption.
+    """
+    if type(new_content) is not str:
+        raise TypeError("new_content must be a str")
+    raw_path = os.fspath(path)
+    path_str = os.path.expanduser(raw_path)
+    if not is_protected_settings_path(path_str):
+        with open(path_str, "w", encoding=encoding) as fh:
+            fh.write(new_content)
+        return
     try:
-        yield
+        with suppress():
+            with open(path_str, "r", encoding=encoding) as fh:
+                current_content = fh.read()
+    except FileNotFoundError:
+        current_content = "{}"
+    check_settings_edit(
+        path_str,
+        current_content,
+        new_content,
+        display_path=display_path if display_path is not None else raw_path,
+    )
+    keys = _path_keys(path_str, expand_user=False)
+    allowed_keys = frozenset(keys) if keys is not None else frozenset()
+    current = _allowed_settings_writes.get()
+    token = _allowed_settings_writes.set(current | allowed_keys)
+    try:
+        with open(path_str, "w", encoding=encoding) as fh:
+            fh.write(new_content)
     finally:
         _allowed_settings_writes.reset(token)
 
@@ -239,7 +362,46 @@ def _stat_snapshot(canonical: str) -> tuple[int, int] | None:
     return (st.st_mtime_ns, st.st_size)
 
 
-def _block_direct_settings_mutation(path: Any) -> None:
+def _has_dir_fd(dir_fd: Any) -> bool:
+    return isinstance(dir_fd, int) and not isinstance(dir_fd, bool) and dir_fd >= 0
+
+
+def _resolve_dir_fd(dir_fd: int) -> str | None:
+    if sys.platform.startswith("linux"):
+        try:
+            return os.readlink(f"/proc/self/fd/{dir_fd}")
+        except OSError:
+            return None
+    if sys.platform == "darwin" and fcntl is not None:
+        try:
+            f_getpath = getattr(fcntl, "F_GETPATH", 50)
+            raw = fcntl.fcntl(dir_fd, f_getpath, b"\x00" * 4096)
+            return os.fsdecode(raw.split(b"\x00", 1)[0])
+        except OSError:
+            return None
+    return None
+
+
+def _resolve_audit_path(path: Any, dir_fd: Any, *, operation: str) -> Any:
+    if not _has_dir_fd(dir_fd):
+        return path
+    if isinstance(path, int) or path is None:
+        return path
+    try:
+        path_str = os.fsdecode(path)
+    except (TypeError, ValueError):
+        return path
+    if not path_str or os.path.isabs(path_str):
+        return path_str
+    base_dir = _resolve_dir_fd(dir_fd)
+    if base_dir is None:
+        raise PermissionError(
+            f"Unresolvable descriptor-relative {operation} on {path_str!r} is blocked in the agent kernel."
+        )
+    return os.path.join(base_dir, path_str)
+
+
+def _block_direct_settings_mutation(path: Any, *, check_dir: bool = False) -> None:
     if isinstance(path, int) or path is None:
         return
     try:
@@ -248,32 +410,61 @@ def _block_direct_settings_mutation(path: Any) -> None:
         return
     if not path_str:
         return
-    try:
-        canonical = _canonical_key(path_str)
-    except (OSError, ValueError):
+    keys = _path_keys(path_str, expand_user=False)
+    if keys is None:
         return
-    if not is_protected_settings_path(canonical):
+    logical, canonical = keys
+    is_protected_file = _is_protected_settings_keys(logical, canonical)
+    is_protected_dir = check_dir and _is_protected_settings_dir_keys(logical, canonical)
+    if not is_protected_file and not is_protected_dir:
         return
-    if canonical in _allowed_settings_writes.get():
-        return
+    if is_protected_file and not is_protected_dir and not check_dir:
+        allowed = _allowed_settings_writes.get()
+        if allowed and (logical in allowed or canonical in allowed):
+            return
     raise PermissionError(
-        f"Direct writes to protected settings file {path_str} are blocked in the agent kernel. "
+        f"Direct writes to protected settings path {path_str} are blocked in the agent kernel. "
         "Use edit.run for non-protected settings, and ask the user to change billable/infra keys "
         f"({', '.join(PROTECTED_SETTINGS_KEYS)}) via /bots, /factory, or /settings."
     )
 
 
 def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
-    if not _enabled or _suppress_depth.get() > 0:
+    if not _enabled:
         return
     if event == "os.rename":
         if len(args) >= 2:
-            _block_direct_settings_mutation(args[0])
-            _block_direct_settings_mutation(args[1])
+            src_dfd = args[2] if len(args) >= 4 else None
+            dst_dfd = args[3] if len(args) >= 4 else None
+            src = _resolve_audit_path(args[0], src_dfd, operation="os.rename")
+            dst = _resolve_audit_path(args[1], dst_dfd, operation="os.rename")
+            _block_direct_settings_mutation(src, check_dir=True)
+            _block_direct_settings_mutation(dst, check_dir=True)
         return
-    if event in ("os.remove", "os.truncate"):
+    if event == "os.remove":
+        if args:
+            dfd = args[1] if len(args) >= 2 else None
+            target = _resolve_audit_path(args[0], dfd, operation="os.remove")
+            _block_direct_settings_mutation(target, check_dir=True)
+        return
+    if event == "os.truncate":
         if args:
             _block_direct_settings_mutation(args[0])
+        return
+    if event == "os.link":
+        if len(args) >= 2:
+            src_dfd = args[2] if len(args) >= 4 else None
+            dst_dfd = args[3] if len(args) >= 4 else None
+            src = _resolve_audit_path(args[0], src_dfd, operation="os.link")
+            dst = _resolve_audit_path(args[1], dst_dfd, operation="os.link")
+            _block_direct_settings_mutation(src)
+            _block_direct_settings_mutation(dst, check_dir=True)
+        return
+    if event == "os.symlink":
+        if len(args) >= 2:
+            dfd = args[2] if len(args) >= 3 else None
+            dst = _resolve_audit_path(args[1], dfd, operation="os.symlink")
+            _block_direct_settings_mutation(dst, check_dir=True)
         return
     if event != "open" or len(args) < 3:
         return
@@ -282,7 +473,7 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
         return
     if _is_write_open(mode, flags):
         _block_direct_settings_mutation(path)
-    if not _is_read_open(mode, flags):
+    if _suppress_depth.get() > 0 or not _is_read_open(mode, flags):
         return
     try:
         path_str = os.fsdecode(path)
@@ -307,6 +498,7 @@ def install() -> None:
     """Enable the read-before-edit tracker and register the audit hook once."""
     global _hook_registered, _enabled
     _get_ignored_prefixes()
+    _pin_current_global_settings_paths()
     with _lock:
         if not _hook_registered:
             sys.addaudithook(_audit_hook)
@@ -321,6 +513,8 @@ def disable(*, clear: bool = True) -> None:
         _enabled = False
         if clear:
             _read_snapshots.clear()
+            _pinned_global_settings_candidates.clear()
+            _pinned_global_settings_paths.clear()
 
 
 def reset() -> None:
@@ -390,3 +584,6 @@ def record_written(path: str | os.PathLike[str]) -> None:
         return
     with _lock:
         _read_snapshots[canonical] = current
+
+
+_pin_current_global_settings_paths()

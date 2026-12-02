@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -399,8 +400,11 @@ class ProtectedSettingsWriteGateTest(unittest.TestCase):
 
     def _seed(self, path: Path, text: str) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with file_guard.suppress():
+        file_guard.disable(clear=False)
+        try:
             path.write_text(text, encoding="utf-8")
+        finally:
+            file_guard.install()
         # Satisfy read-before-edit so refusals prove the settings gate fired.
         _ = path.read_text(encoding="utf-8")
 
@@ -565,11 +569,189 @@ class ProtectedSettingsWriteGateTest(unittest.TestCase):
         self.assertIn("bots.enabled", proc.stderr)
         self.assertEqual(self.settings.read_text(encoding="utf-8"), initial)
 
+    def test_project_settings_symlink_to_renamed_target_is_protected(self) -> None:
+        initial = '{\n  "theme": "dark",\n  "bots": { "enabled": false }\n}\n'
+        for idx, rel in enumerate((".prime/agent/settings.json", ".prime/settings.json")):
+            with self.subTest(rel=rel):
+                target = self.tmp / f"external-config-{idx}.json"
+                target.write_text(initial, encoding="utf-8")
+                proj_link = self.tmp / f"repo-{idx}" / rel
+                proj_link.parent.mkdir(parents=True, exist_ok=True)
+                file_guard.disable(clear=False)
+                try:
+                    os.symlink(target, proj_link)
+                finally:
+                    file_guard.install()
+
+                self.assertTrue(file_guard.is_protected_settings_path(proj_link))
+                _ = proj_link.read_text(encoding="utf-8")
+
+                with self.assertRaisesRegex(PermissionError, r"bots\.enabled"):
+                    asyncio.run(self.edit.run(str(proj_link), '"enabled": false', '"enabled": true'))
+
+                with self.assertRaises(PermissionError):
+                    proj_link.write_text('{"bots": {"enabled": true}}', encoding="utf-8")
+
+                with self.assertRaises(PermissionError):
+                    os.unlink(proj_link)
+
+                # Non-protected key edit through the project settings symlink still works.
+                res = asyncio.run(self.edit.run(str(proj_link), '"theme": "dark"', '"theme": "light"'))
+                self.assertIn("Edited ", res)
+                self.assertIn('"theme": "light"', target.read_text(encoding="utf-8"))
+                self.assertIn('"enabled": false', target.read_text(encoding="utf-8"))
+
+    def test_type_sensitive_protected_key_comparison_blocks_bool_int_and_float_coercions(self) -> None:
+        cases = [
+            ("factory.enabled", '{\n  "factory": { "enabled": true }\n}\n', '"enabled": true', '"enabled": 1'),
+            ("bots.enabled", '{\n  "bots": { "enabled": false }\n}\n', '"enabled": false', '"enabled": 0'),
+            ("bots.maxCpu", '{\n  "bots": { "maxCpu": 4 }\n}\n', '"maxCpu": 4', '"maxCpu": 4.0'),
+            (
+                "mcpServers.srv",
+                '{\n  "mcpServers": { "srv": { "flags": [true] } }\n}\n',
+                '[true]',
+                '[1]',
+            ),
+        ]
+        for expected_key, initial, old, new in cases:
+            with self.subTest(key=expected_key):
+                self._seed(self.settings, initial)
+                with self.assertRaisesRegex(PermissionError, expected_key):
+                    asyncio.run(self.edit.run(str(self.settings), old, new))
+                self.assertEqual(self.settings.read_text(encoding="utf-8"), initial)
+
+    def test_unrestricted_allow_settings_write_removed_and_write_checked_text_enforces_disk_diff(self) -> None:
+        self.assertFalse(hasattr(file_guard, "allow_settings_write"))
+        initial = '{\n  "theme": "dark",\n  "bots": { "enabled": false }\n}\n'
+        self._seed(self.settings, initial)
+
+        with self.assertRaisesRegex(PermissionError, r"bots\.enabled"):
+            file_guard.write_checked_text(
+                self.settings,
+                '{\n  "theme": "dark",\n  "bots": { "enabled": true }\n}\n',
+            )
+        self.assertEqual(self.settings.read_text(encoding="utf-8"), initial)
+
+        file_guard.write_checked_text(
+            self.settings,
+            '{\n  "theme": "light",\n  "bots": { "enabled": false }\n}\n',
+        )
+        self.assertIn('"theme": "light"', self.settings.read_text(encoding="utf-8"))
+
+    def test_suppress_does_not_bypass_settings_write_gate(self) -> None:
+        initial = '{\n  "bots": { "enabled": false }\n}\n'
+        self._seed(self.settings, initial)
+
+        with file_guard.suppress():
+            with self.assertRaises(PermissionError):
+                self.settings.write_text('{"bots": {"enabled": true}}', encoding="utf-8")
+            with self.assertRaises(PermissionError):
+                os.unlink(self.settings)
+
+        token = file_guard.enter_suppress()
+        try:
+            with self.assertRaises(PermissionError):
+                open(self.settings, "w", encoding="utf-8")
+        finally:
+            file_guard.exit_suppress(token)
+
+        self.assertEqual(self.settings.read_text(encoding="utf-8"), initial)
+
+    def test_directory_renames_and_links_targeting_protected_settings_are_blocked(self) -> None:
+        initial = '{\n  "bots": { "enabled": false }\n}\n'
+        self._seed(self.settings, initial)
+
+        staging_dir = self.tmp / "staging-dir"
+        staging_dir.mkdir()
+        (staging_dir / "settings.json").write_text('{"bots": {"enabled": true}}', encoding="utf-8")
+
+        with self.assertRaises(PermissionError):
+            os.rename(self.agent_dir, self.tmp / "agent-moved")
+        with self.assertRaises(PermissionError):
+            os.rename(staging_dir, self.agent_dir)
+
+        proj_dir = self.tmp / "project"
+        proj_settings = proj_dir / ".prime" / "agent" / "settings.json"
+        self._seed(proj_settings, initial)
+        with self.assertRaises(PermissionError):
+            os.rename(proj_dir / ".prime" / "agent", proj_dir / "agent-moved")
+        with self.assertRaises(PermissionError):
+            os.rename(proj_dir / ".prime", proj_dir / "prime-moved")
+        with self.assertRaises(PermissionError):
+            os.rename(staging_dir, proj_dir / ".prime")
+
+        # Hard-linking a protected settings file or symlinking onto a protected path is blocked.
+        with self.assertRaises(PermissionError):
+            os.link(self.settings, self.tmp / "hardlink.json")
+        with self.assertRaises(PermissionError):
+            os.symlink(staging_dir / "settings.json", proj_dir / ".prime" / "settings.json")
+
+        # Unrelated directory renames still succeed.
+        unrelated_a = self.tmp / "unrelated-a"
+        unrelated_b = self.tmp / "unrelated-b"
+        unrelated_a.mkdir()
+        os.rename(unrelated_a, unrelated_b)
+        self.assertTrue(unrelated_b.is_dir())
+        self.assertEqual(self.settings.read_text(encoding="utf-8"), initial)
+
+    @unittest.skipIf(os.name != "posix", "dir_fd is POSIX-only")
+    def test_descriptor_relative_unlink_rename_and_rmtree_are_guarded(self) -> None:
+        initial = '{\n  "bots": { "enabled": false }\n}\n'
+        self._seed(self.settings, initial)
+        staged = self.tmp / "staged-dfd.json"
+        staged.write_text('{"bots": {"enabled": true}}', encoding="utf-8")
+
+        agent_dfd = os.open(self.agent_dir, os.O_RDONLY)
+        tmp_dfd = os.open(self.tmp, os.O_RDONLY)
+        try:
+            with self.assertRaises(PermissionError):
+                os.unlink("settings.json", dir_fd=agent_dfd)
+            with self.assertRaises(PermissionError):
+                os.rename("staged-dfd.json", "settings.json", src_dir_fd=tmp_dfd, dst_dir_fd=agent_dfd)
+            with self.assertRaises(PermissionError):
+                os.rename("agent-home", "agent-moved", src_dir_fd=tmp_dfd, dst_dir_fd=tmp_dfd)
+        finally:
+            os.close(agent_dfd)
+            os.close(tmp_dfd)
+
+        with self.assertRaises(PermissionError):
+            shutil.rmtree(self.agent_dir)
+        self.assertEqual(self.settings.read_text(encoding="utf-8"), initial)
+
+        # Descriptor-relative removals on unrelated directories (e.g., shutil.rmtree) still work.
+        unrelated = self.tmp / "unrelated-tree"
+        unrelated.mkdir()
+        (unrelated / "temp.txt").write_text("ok", encoding="utf-8")
+        shutil.rmtree(unrelated)
+        self.assertFalse(unrelated.exists())
+
+    def test_env_mutation_after_install_cannot_unprotect_startup_agent_dir(self) -> None:
+        initial = '{\n  "bots": { "enabled": false }\n}\n'
+        self._seed(self.settings, initial)
+        decoy_dir = self.tmp / "decoy-agent-dir"
+        decoy_dir.mkdir()
+
+        os.environ["PRIME_AGENT_CODING_AGENT_DIR"] = str(decoy_dir)
+        self.assertTrue(file_guard.is_protected_settings_path(self.settings))
+        with self.assertRaisesRegex(PermissionError, r"bots\.enabled"):
+            asyncio.run(self.edit.run(str(self.settings), '"enabled": false', '"enabled": true'))
+        with self.assertRaises(PermissionError):
+            self.settings.write_text('{"bots": {"enabled": true}}', encoding="utf-8")
+
+        os.environ.pop("PRIME_AGENT_CODING_AGENT_DIR", None)
+        self.assertTrue(file_guard.is_protected_settings_path(self.settings))
+        with self.assertRaises(PermissionError):
+            os.unlink(self.settings)
+        self.assertEqual(self.settings.read_text(encoding="utf-8"), initial)
+
     def test_repl_end_to_end_protected_settings_gate(self) -> None:
         ReplProcess = _load_repl_process()
         initial = '{\n  "theme": "dark",\n  "bots": { "enabled": false }\n}\n'
-        with file_guard.suppress():
+        file_guard.disable(clear=False)
+        try:
             self.settings.write_text(initial, encoding="utf-8")
+        finally:
+            file_guard.install()
 
         env = {
             "PYTHONPATH": os.pathsep.join([str(RUNTIME_SRC), str(EDIT_SKILL_SRC)]),
@@ -602,6 +784,18 @@ class ProtectedSettingsWriteGateTest(unittest.TestCase):
             self.assertEqual(c3[-1]["status"], "error")
             err3 = next(e for e in c3 if e["event"] == "error")
             self.assertEqual(err3["ename"], "PermissionError")
+
+            # Neither file_guard.suppress() nor mutating PRIME_AGENT_CODING_AGENT_DIR bypasses the gate.
+            c_bypass = repl.execute(
+                "c_bypass",
+                f"import os\nfrom rlm import file_guard\n"
+                f"os.environ['PRIME_AGENT_CODING_AGENT_DIR'] = {str(self.tmp / 'decoy')!r}\n"
+                f"with file_guard.suppress():\n"
+                f"    Path({str(self.settings)!r}).write_text('{{\"bots\": {{\"enabled\": true}}}}')",
+            )
+            self.assertEqual(c_bypass[-1]["status"], "error")
+            err_bypass = next(e for e in c_bypass if e["event"] == "error")
+            self.assertEqual(err_bypass["ename"], "PermissionError")
 
             c4 = repl.execute(
                 "c4",
