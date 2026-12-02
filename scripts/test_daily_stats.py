@@ -96,6 +96,26 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(points["DAU"][DAY], 100)
         self.assertEqual(points["Successful runs"][DAY], 95)
 
+    def test_unwraps_single_element_nested_series_lists(self):
+        response = fixture()
+        response["results"] = [[item] for item in response["results"]]
+        points = stats.parse_results(response, DAY)
+        self.assertEqual(points["DAU"][DAY], 100)
+        self.assertEqual(points["Successful runs"][DAY], 95)
+
+    def test_unexpected_metric_shape_reports_structure_without_leaking_values(self):
+        response = fixture()
+        response["results"][0] = {"action": "secret-value-123", "data": [999], "days": ["2026-10-05"]}
+        with self.assertRaises(stats.ReportError) as raised:
+            stats.parse_results(response, DAY)
+        message = str(raised.exception)
+        self.assertIn("unexpected metric shape", message)
+        self.assertIn("index=0", message)
+        self.assertIn("action=str", message)
+        self.assertIn("keys=['action', 'data', 'days']", message)
+        self.assertNotIn("secret-value-123", message)
+        self.assertNotIn("999", message)
+
     def test_rejects_missing_or_malformed_data(self):
         mutations = [
             lambda r: r["results"].pop(),

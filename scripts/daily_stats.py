@@ -49,9 +49,30 @@ def build_query(day):
     }
 
 
+def _safe_keys(mapping):
+    """Return bounded, identifier-only key names without ever logging values."""
+    names = []
+    for key in sorted(str(k) for k in mapping.keys())[:12]:
+        cleaned = "".join(ch for ch in key if ch.isalnum() or ch in ("_", "-"))
+        names.append(cleaned[:32] or "?")
+    return names
+
+
+def _describe_shape(value):
+    """Describe only JSON container types and key names, never response values."""
+    if isinstance(value, dict):
+        return f"dict(keys={_safe_keys(value)})"
+    if isinstance(value, list):
+        inner = type(value[0]).__name__ if value else "empty"
+        return f"list(len={len(value)}, first={inner})"
+    return type(value).__name__
+
+
 def parse_results(response, day):
     if not isinstance(response, dict):
-        raise ReportError("PostHog returned an unexpected response shape.")
+        raise ReportError(
+            f"PostHog returned an unexpected response shape ({_describe_shape(response)})."
+        )
     if response.get("error"):
         raise ReportError("PostHog returned a query error.")
     status = response.get("query_status")
@@ -60,12 +81,23 @@ def parse_results(response, day):
         raise ReportError("PostHog query has not completed successfully.")
     results = response.get("results")
     if not isinstance(results, list) or len(results) != len(METRICS):
-        raise ReportError("PostHog did not return all six metric series.")
+        raise ReportError(
+            f"PostHog did not return all six metric series ({_describe_shape(results)})."
+        )
     required = {day - timedelta(days=offset) for offset in (0, 1, 7, 30)}
     by_metric = {}
-    for result in results:
+    for index, raw_result in enumerate(results):
+        result = raw_result[0] if (isinstance(raw_result, list) and len(raw_result) == 1) else raw_result
         if not isinstance(result, dict) or not isinstance(result.get("action"), dict):
-            raise ReportError("PostHog returned an unexpected metric shape.")
+            action_shape = (
+                f", action={_describe_shape(result.get('action'))}"
+                if isinstance(result, dict)
+                else ""
+            )
+            raise ReportError(
+                f"PostHog returned an unexpected metric shape "
+                f"(index={index}, item={_describe_shape(raw_result)}{action_shape})."
+            )
         action = result.get("action", {})
         order = action.get("order")
         if type(order) is not int or not 0 <= order < len(METRICS):
