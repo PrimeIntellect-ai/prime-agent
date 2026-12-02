@@ -618,12 +618,19 @@ fn process_sse_chunk(
     Ok(())
 }
 
+/// GPT-6.2 Responses models place top-level `instructions` after `input`
+/// outside prompt-cache breakpoints, so reusable system guidance must be sent
+/// as an initial `developer` input item instead (discussion #4255).
+fn uses_developer_input_for_system_prompt(model: &Model) -> bool {
+    model.id.to_ascii_lowercase().starts_with("gpt-6.2")
+}
+
 fn build_request_body(
     model: &Model,
     context: &Context,
     options: &OpenAICodexResponsesOptions,
 ) -> Value {
-    let messages = convert_responses_messages(
+    let mut messages = convert_responses_messages(
         model,
         context,
         &OPENAI_TOOL_CALL_PROVIDERS,
@@ -631,18 +638,29 @@ fn build_request_body(
             include_system_prompt: false,
         },
     );
+    let guidance = context
+        .system_prompt
+        .clone()
+        .unwrap_or_else(|| "You are a helpful assistant.".to_string());
 
     let mut body = Map::new();
     body.insert("model".into(), json!(model.id));
     body.insert("store".into(), json!(false));
     body.insert("stream".into(), json!(true));
-    body.insert(
-        "instructions".into(),
-        json!(context
-            .system_prompt
-            .clone()
-            .unwrap_or_else(|| "You are a helpful assistant.".to_string())),
-    );
+    if uses_developer_input_for_system_prompt(model) {
+        messages.insert(
+            0,
+            json!({
+                "role": "developer",
+                "content": [{
+                    "type": "input_text",
+                    "text": crate::utils_inner::sanitize_unicode::sanitize_surrogates(&guidance),
+                }],
+            }),
+        );
+    } else {
+        body.insert("instructions".into(), json!(guidance));
+    }
     body.insert("input".into(), Value::Array(messages));
     body.insert(
         "text".into(),
@@ -1639,5 +1657,117 @@ mod tests {
             Some(&json!("resp_3")),
             "the turn after the abort continues the chain"
         );
+    }
+
+    #[test]
+    fn gpt_6_2_codex_sends_reusable_system_prompt_as_initial_developer_input_item() {
+        let mut model = codex_wire_model();
+        model.id = "gpt-6.2-sol".into();
+
+        // Explicit system prompt: goes into input[0] as role="developer" (input_text),
+        // without duplicating it in top-level "instructions".
+        let context = Context {
+            system_prompt: Some("Reusable session guidance.".into()),
+            messages: vec![Message::User(crate::types::UserMessage {
+                content: UserMessageContent::Text("hello".into()),
+                timestamp: 1,
+                rest: Map::default(),
+            })],
+            tools: None,
+        };
+        let body = build_request_body(&model, &context, &OpenAICodexResponsesOptions::default());
+        assert!(
+            body.get("instructions").is_none(),
+            "GPT-6.2 reusable guidance must not duplicate into top-level instructions: {body}"
+        );
+        let input = body["input"].as_array().expect("input array");
+        assert_eq!(input.len(), 2);
+        assert_eq!(
+            input[0],
+            json!({
+                "role": "developer",
+                "content": [{ "type": "input_text", "text": "Reusable session guidance." }]
+            })
+        );
+        assert_eq!(input[1]["role"], json!("user"));
+
+        // Default fallback when system_prompt is None stays preserved in input[0].
+        let fallback_context = Context {
+            system_prompt: None,
+            messages: context.messages.clone(),
+            tools: None,
+        };
+        let fallback_body = build_request_body(
+            &model,
+            &fallback_context,
+            &OpenAICodexResponsesOptions::default(),
+        );
+        assert!(fallback_body.get("instructions").is_none());
+        assert_eq!(
+            fallback_body["input"][0],
+            json!({
+                "role": "developer",
+                "content": [{ "type": "input_text", "text": "You are a helpful assistant." }]
+            })
+        );
+
+        // Older Codex models retain top-level instructions unchanged.
+        let older = codex_wire_model();
+        let older_body =
+            build_request_body(&older, &context, &OpenAICodexResponsesOptions::default());
+        assert_eq!(
+            older_body.get("instructions"),
+            Some(&json!("Reusable session guidance."))
+        );
+        assert_eq!(older_body["input"][0]["role"], json!("user"));
+    }
+
+    #[test]
+    fn gpt_6_2_developer_prefix_integrates_with_websocket_continuation_and_fallback() {
+        let mut model = codex_wire_model();
+        model.id = "gpt-6.2-sol".into();
+        let turn1 = Context {
+            system_prompt: Some("Stable guidance.".into()),
+            messages: vec![Message::User(crate::types::UserMessage {
+                content: UserMessageContent::Text("turn 1".into()),
+                timestamp: 1,
+                rest: Map::default(),
+            })],
+            tools: None,
+        };
+        let body1 = build_request_body(&model, &turn1, &OpenAICodexResponsesOptions::default());
+        let continuation = ContinuationState {
+            last_request_body: body1,
+            last_response_id: "resp_1".into(),
+            last_response_items: Vec::new(),
+            connection_id: 7,
+        };
+
+        // Unchanged developer prefix + new user turn -> sends delta only, no duplicate developer item.
+        let mut turn2 = turn1;
+        turn2
+            .messages
+            .push(Message::User(crate::types::UserMessage {
+                content: UserMessageContent::Text("turn 2".into()),
+                timestamp: 2,
+                rest: Map::default(),
+            }));
+        let body2 = build_request_body(&model, &turn2, &OpenAICodexResponsesOptions::default());
+        let ws2 = build_cached_websocket_request_body(Some(&continuation), &body2, 7);
+        assert_eq!(ws2.get("previous_response_id"), Some(&json!("resp_1")));
+        let delta_input = ws2["input"].as_array().expect("delta input");
+        assert_eq!(delta_input.len(), 1);
+        assert_eq!(delta_input[0]["role"], json!("user"));
+
+        // Edited developer prefix -> falls back to full input without previous_response_id.
+        let mut edited = turn2;
+        edited.system_prompt = Some("Changed guidance.".into());
+        let body_edited =
+            build_request_body(&model, &edited, &OpenAICodexResponsesOptions::default());
+        let ws_edited = build_cached_websocket_request_body(Some(&continuation), &body_edited, 7);
+        assert!(ws_edited.get("previous_response_id").is_none());
+        let full_input = ws_edited["input"].as_array().expect("full input");
+        assert_eq!(full_input.len(), 3);
+        assert_eq!(full_input[0]["role"], json!("developer"));
     }
 }
