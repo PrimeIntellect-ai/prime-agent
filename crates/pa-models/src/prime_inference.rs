@@ -922,6 +922,17 @@ impl PrimeInferenceCatalog {
         credentials: &PrimeInferenceCredentials,
         force: bool,
     ) -> Option<Vec<Model>> {
+        self.refresh_with_status(credentials, force).await.value
+    }
+
+    /// [`PrimeInferenceCatalog::refresh`] returning both the served snapshot
+    /// and any non-fatal network/parse error (last-good retained on error,
+    /// except 401/403 revocation).
+    pub async fn refresh_with_status(
+        &self,
+        credentials: &PrimeInferenceCredentials,
+        force: bool,
+    ) -> crate::cache::RefreshResult<Vec<Model>> {
         let mut headers = vec![(
             "Authorization".to_string(),
             format!("Bearer {}", credentials.api_key),
@@ -930,9 +941,9 @@ impl PrimeInferenceCatalog {
             headers.push(("X-Prime-Team-ID".to_string(), team_id.clone()));
         }
         let scope = self.scope_for(credentials);
-        let snapshot = self
+        let result = self
             .cache
-            .refresh(
+            .refresh_with_status(
                 &scope,
                 RefreshOptions {
                     force,
@@ -940,8 +951,13 @@ impl PrimeInferenceCatalog {
                     is_current: None,
                 },
             )
-            .await?;
-        self.ensure_current_cross_specs(&scope, &snapshot)
+            .await;
+        crate::cache::RefreshResult {
+            value: result
+                .value
+                .and_then(|snapshot| self.ensure_current_cross_specs(&scope, &snapshot)),
+            error: result.error,
+        }
     }
 }
 

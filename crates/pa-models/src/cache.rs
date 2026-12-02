@@ -41,8 +41,19 @@ struct SnapshotFile {
     payload: serde_json::Value,
 }
 
+/// Outcome of one [`CatalogCache::refresh_with_status`] call.
+#[derive(Debug, Clone)]
+pub struct RefreshResult<T> {
+    /// The snapshot served after the refresh (fresh, 304, gated cache hit, or
+    /// last-good fallback).
+    pub value: Option<T>,
+    /// Non-`None` when the network fetch or payload validation failed; `value`
+    /// retains the last-good snapshot in that case (except 401/403 revocation).
+    pub error: Option<String>,
+}
+
 struct InFlight<T> {
-    result: OnceLock<Option<T>>,
+    result: OnceLock<RefreshResult<T>>,
     notify: tokio::sync::Notify,
 }
 
@@ -231,6 +242,18 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
     /// Panics if the cache mutex is poisoned; in debug builds, also if a refresh
     /// settles its shared result twice (the current code never does).
     pub async fn refresh(&self, scope: &str, opts: RefreshOptions) -> Option<T> {
+        self.refresh_with_status(scope, opts).await.value
+    }
+
+    /// [`CatalogCache::refresh`] returning both the served snapshot and any
+    /// non-fatal network/parse error so explicit callers (such as `/reload`)
+    /// can report offline fallback while preserving last-good data.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the cache mutex is poisoned; in debug builds, also if a refresh
+    /// settles its shared result twice (the current code never does).
+    pub async fn refresh_with_status(&self, scope: &str, opts: RefreshOptions) -> RefreshResult<T> {
         enum Gate<T> {
             Coalesced(Arc<InFlight<T>>),
             Gated,
@@ -238,7 +261,10 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
         }
         let cached = self.get(scope);
         if is_catalog_offline() {
-            return cached;
+            return RefreshResult {
+                value: cached,
+                error: None,
+            };
         }
         // The mutex guard must never live across an await: decide under the
         // lock, then act outside it.
@@ -274,7 +300,12 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
         };
         let (inflight, etag, generation) = match gate {
             Gate::Coalesced(pending) => return await_inflight(pending).await,
-            Gate::Gated => return cached,
+            Gate::Gated => {
+                return RefreshResult {
+                    value: cached,
+                    error: None,
+                };
+            }
             Gate::Start(inflight, etag, generation) => (inflight, etag, generation),
         };
         // The driver owns the gate's settlement: a caller that drops
@@ -319,37 +350,65 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
         opts: &RefreshOptions,
         etag: Option<String>,
         generation: u64,
-    ) -> Option<T> {
+    ) -> RefreshResult<T> {
         let fetch = self
             .fetcher
             .fetch_with(&self.url, etag.as_deref(), &opts.headers);
         match fetch.await {
             Ok(FetchOutcome::NotModified) => {
                 if !self.is_current(scope, generation, opts) {
-                    return None;
+                    return RefreshResult {
+                        value: None,
+                        error: None,
+                    };
                 }
                 let updated = {
                     let mut state = self.state.lock().unwrap();
                     if state.scope.as_deref() != Some(scope) || state.generation != generation {
-                        return None;
+                        return RefreshResult {
+                            value: None,
+                            error: None,
+                        };
                     }
-                    let snapshot = state.snapshot.as_mut()?;
+                    let Some(snapshot) = state.snapshot.as_mut() else {
+                        return RefreshResult {
+                            value: None,
+                            error: None,
+                        };
+                    };
                     snapshot.fetched_at = now_ms();
                     snapshot.clone()
                 };
                 self.persist_snapshot(&updated);
-                Some(updated.models)
+                RefreshResult {
+                    value: Some(updated.models),
+                    error: None,
+                }
             }
             Ok(FetchOutcome::Fresh { body, etag }) => {
                 let payload: serde_json::Value = match serde_json::from_slice(&body) {
                     Ok(payload) => payload,
-                    Err(_) => return self.keep_last_good(scope, generation, opts),
+                    Err(error) => {
+                        return RefreshResult {
+                            value: self.keep_last_good(scope, generation, opts),
+                            error: Some(format!("invalid catalog JSON: {error}")),
+                        };
+                    }
                 };
-                let Ok(models) = (self.parse)(&payload, scope) else {
-                    return self.keep_last_good(scope, generation, opts);
+                let models = match (self.parse)(&payload, scope) {
+                    Ok(models) => models,
+                    Err(error) => {
+                        return RefreshResult {
+                            value: self.keep_last_good(scope, generation, opts),
+                            error: Some(error),
+                        };
+                    }
                 };
                 if !self.is_current(scope, generation, opts) {
-                    return None;
+                    return RefreshResult {
+                        value: None,
+                        error: None,
+                    };
                 }
                 let snapshot = Snapshot {
                     scope: scope.to_string(),
@@ -360,17 +419,27 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
                 };
                 let served = snapshot.models.clone();
                 self.store_snapshot(scope, &snapshot);
-                Some(served)
+                RefreshResult {
+                    value: Some(served),
+                    error: None,
+                }
             }
             Err(error) => {
+                let message = error.to_string();
                 if self.is_current(scope, generation, opts)
                     && scope != PUBLIC_SCOPE
                     && matches!(error.status(), Some(401 | 403))
                 {
                     self.clear(scope);
-                    return None;
+                    return RefreshResult {
+                        value: None,
+                        error: Some(message),
+                    };
                 }
-                self.keep_last_good(scope, generation, opts)
+                RefreshResult {
+                    value: self.keep_last_good(scope, generation, opts),
+                    error: Some(message),
+                }
             }
         }
     }
@@ -463,12 +532,15 @@ impl<T: Clone + Send + Sync + 'static> Drop for SettleOnDrop<'_, T> {
                 state.pending = None;
             }
         }
-        let _ = self.inflight.result.set(None);
+        let _ = self.inflight.result.set(RefreshResult {
+            value: None,
+            error: Some("catalog refresh cancelled".to_string()),
+        });
         self.inflight.notify.notify_waiters();
     }
 }
 
-async fn await_inflight<T: Clone>(inflight: Arc<InFlight<T>>) -> Option<T> {
+async fn await_inflight<T: Clone>(inflight: Arc<InFlight<T>>) -> RefreshResult<T> {
     loop {
         let notified = inflight.notify.notified();
         if let Some(result) = inflight.result.get() {

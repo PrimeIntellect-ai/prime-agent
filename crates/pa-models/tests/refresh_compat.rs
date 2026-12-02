@@ -1040,3 +1040,102 @@ async fn prime_inference_small_valid_roster_with_null_specs_caches_and_invalid_r
     assert_eq!(sixty.len(), 60);
     assert_eq!(catalog.get(&creds).expect("60 rows cached").len(), 60);
 }
+
+#[tokio::test]
+async fn force_refresh_report_bypasses_ttl_and_reports_offline_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let compiled = pa_models::transports::prime_inference_offline_entries();
+    let entry = |id: &str| {
+        json!({
+            "id": id,
+            "display_name": id,
+            "pricing": {"input_usd_per_mtok": 1.0, "output_usd_per_mtok": 2.0},
+            "specs": {
+                "context_window": 200_000, "max_output_tokens": 32_768,
+                "supports_reasoning": true,
+                "modalities": {"input": ["text"], "output": ["text"]},
+            },
+        })
+    };
+    let pi_with = |extra: Option<&str>| {
+        let mut data: Vec<Value> = compiled.iter().map(|m| entry(&m.id)).collect();
+        if let Some(id) = extra {
+            data.push(entry(id));
+        }
+        json!({"data": data}).to_string()
+    };
+
+    let server = common::MockServer::start(vec![
+        // Initial warm-up
+        common::ok_json(catalog_json(&["provider-v1"]), None),
+        common::ok_json(pi_with(Some("live/initial-marker")), None),
+        // Forced refresh within TTL publishes new models on both layers
+        common::ok_json(catalog_json(&["provider-v2"]), None),
+        common::ok_json(pi_with(Some("z-ai/glm-5.4")), None),
+        // Offline / server error on subsequent forced refresh
+        common::status(503, "Service Unavailable"),
+        common::status(503, "Service Unavailable"),
+    ])
+    .await;
+
+    let catalog = pa_models::ModelCatalog::with_urls(
+        Some(dir.path().join("models")),
+        Some(dir.path().to_path_buf()),
+        &server.url("/catalog"),
+        &server.url("/api/v1"),
+    );
+    let credentials = pa_models::PrimeCredentials {
+        api_key: "sk-reload".into(),
+        team_id: Some("team-reload".into()),
+    };
+
+    // Initial warm-up
+    let warm = catalog
+        .refresh_with_credentials_report(true, Some(&credentials))
+        .await;
+    assert!(warm.is_ok(), "warm refresh must succeed: {warm:?}");
+    assert!(warm.warning_note().is_none());
+    assert_eq!(server.request_count(), 2);
+
+    // Non-forced refresh inside the 1-hour TTL is gated (no network requests).
+    let gated = catalog
+        .refresh_with_credentials_report(false, Some(&credentials))
+        .await;
+    assert!(gated.is_ok());
+    assert_eq!(server.request_count(), 2, "gated refresh must not fetch");
+
+    // Forced refresh bypasses the 1-hour TTL and picks up newly published models.
+    let forced = catalog
+        .refresh_with_credentials_report(true, Some(&credentials))
+        .await;
+    assert!(forced.is_ok(), "forced refresh must succeed: {forced:?}");
+    assert!(forced.warning_note().is_none());
+    assert_eq!(server.request_count(), 4);
+    let resolved = catalog.resolve(Some(&credentials));
+    assert!(resolved.iter().any(|m| m.id == "provider-v2"));
+    assert!(resolved.iter().any(|m| m.id == "z-ai/glm-5.4"));
+
+    // Forced refresh when upstream fails keeps last-good snapshots and reports a warning.
+    let failed = catalog
+        .refresh_with_credentials_report(true, Some(&credentials))
+        .await;
+    assert!(!failed.is_ok());
+    assert!(failed.provider_error.is_some());
+    assert!(failed.prime_inference_error.is_some());
+    assert!(
+        failed
+            .warning_note()
+            .as_deref()
+            .is_some_and(|note| note.contains("kept cached catalog")),
+        "expected non-fatal offline warning: {failed:?}"
+    );
+    let after_failure = catalog.resolve(Some(&credentials));
+    assert!(
+        after_failure.iter().any(|m| m.id == "provider-v2"),
+        "last-good provider catalog preserved"
+    );
+    assert!(
+        after_failure.iter().any(|m| m.id == "z-ai/glm-5.4"),
+        "last-good Prime Inference catalog preserved"
+    );
+}

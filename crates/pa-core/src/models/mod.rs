@@ -11,7 +11,7 @@ pub use catalog_chain::{
 /// The refresh triggers (`pa-models`' own enum — the daemon's picker-open
 /// and auth-change wiring selects it; pa-daemon's runtime surface goes
 /// through pa-core, so the trigger rides this re-export).
-pub use pa_models::RefreshTrigger;
+pub use pa_models::{CatalogRefreshReport, RefreshTrigger};
 
 pub mod allowlist;
 pub(crate) mod catalog_chain;

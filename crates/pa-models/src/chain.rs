@@ -30,13 +30,54 @@ pub enum RefreshTrigger {
     PickerOpen,
     /// Auth changed (forced — the account's view may be different).
     AuthChange,
+    /// Explicit `/reload` (forced — bypasses the hourly gating window).
+    Reload,
 }
 
 impl RefreshTrigger {
     /// Forced triggers skip the hourly gating window.
     #[must_use]
     pub fn forced(self) -> bool {
-        matches!(self, RefreshTrigger::Startup | RefreshTrigger::AuthChange)
+        matches!(
+            self,
+            RefreshTrigger::Startup | RefreshTrigger::AuthChange | RefreshTrigger::Reload
+        )
+    }
+}
+
+/// Outcome of an awaited catalog refresh across the provider and Prime Inference layers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CatalogRefreshReport {
+    /// Non-`None` when the provider model catalog refresh failed (last-good snapshot retained).
+    pub provider_error: Option<String>,
+    /// Non-`None` when the credentialed Prime Inference catalog refresh failed (last-good snapshot
+    /// retained, except 401/403 revocation).
+    pub prime_inference_error: Option<String>,
+}
+
+impl CatalogRefreshReport {
+    /// Whether every attempted catalog refresh succeeded.
+    #[must_use]
+    pub fn is_ok(&self) -> bool {
+        self.provider_error.is_none() && self.prime_inference_error.is_none()
+    }
+
+    /// Clean non-fatal user-facing note when one or both fetches failed, or `None` on full success.
+    #[must_use]
+    pub fn warning_note(&self) -> Option<String> {
+        match (&self.provider_error, &self.prime_inference_error) {
+            (None, None) => None,
+            (Some(_), Some(_)) => Some(
+                "model catalog refresh failed (offline or unreachable); kept cached catalog"
+                    .to_string(),
+            ),
+            (Some(_), None) => {
+                Some("provider model catalog refresh failed; kept cached catalog".to_string())
+            }
+            (None, Some(_)) => Some(
+                "Prime Inference model catalog refresh failed; kept cached catalog".to_string(),
+            ),
+        }
     }
 }
 
@@ -284,8 +325,22 @@ impl ModelCatalog {
         force: bool,
         credentials: Option<&PrimeCredentials>,
     ) {
-        self.provider_cache
-            .refresh(
+        let _ = self
+            .refresh_with_credentials_report(force, credentials)
+            .await;
+    }
+
+    /// [`ModelCatalog::refresh_with_credentials`] returning a non-fatal
+    /// [`CatalogRefreshReport`] detailing any fetch/validation failures while
+    /// retaining last-good snapshots.
+    pub async fn refresh_with_credentials_report(
+        &self,
+        force: bool,
+        credentials: Option<&PrimeCredentials>,
+    ) -> CatalogRefreshReport {
+        let provider_result = self
+            .provider_cache
+            .refresh_with_status(
                 PUBLIC_SCOPE,
                 RefreshOptions {
                     force,
@@ -294,9 +349,18 @@ impl ModelCatalog {
                 },
             )
             .await;
-        if let Some(credentials) = credentials {
+        let prime_inference_error = if let Some(credentials) = credentials {
             let inference = credentials.as_inference();
-            self.prime_inference.refresh(&inference, force).await;
+            self.prime_inference
+                .refresh_with_status(&inference, force)
+                .await
+                .error
+        } else {
+            None
+        };
+        CatalogRefreshReport {
+            provider_error: provider_result.error,
+            prime_inference_error,
         }
     }
 }
@@ -447,6 +511,7 @@ mod tests {
     fn triggers_force_per_trigger_kind() {
         assert!(RefreshTrigger::Startup.forced());
         assert!(RefreshTrigger::AuthChange.forced());
+        assert!(RefreshTrigger::Reload.forced());
         assert!(!RefreshTrigger::Hourly.forced());
         assert!(!RefreshTrigger::PickerOpen.forced());
     }
