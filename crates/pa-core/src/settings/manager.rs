@@ -744,6 +744,52 @@ impl SettingsManager {
         self.merged.theme.as_deref()
     }
 
+    /// Configured custom theme file or directory paths from global and project
+    /// settings (`themes` array), expanded and resolved against their owning
+    /// root (`agent_dir` for global settings, `cwd/.prime/agent` for project settings).
+    #[must_use]
+    pub fn get_theme_paths(
+        &self,
+        cwd: &std::path::Path,
+        agent_dir: &std::path::Path,
+    ) -> Vec<std::path::PathBuf> {
+        fn resolve_entry(entry: &str, base: &std::path::Path) -> Option<std::path::PathBuf> {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.starts_with('!') {
+                return None;
+            }
+            if let Some(rest) = trimmed.strip_prefix("~/") {
+                if let Some(home) = pa_types::platform::home_dir() {
+                    return Some(home.join(rest));
+                }
+            }
+            let path = std::path::PathBuf::from(trimmed);
+            if path.is_absolute() {
+                Some(path)
+            } else {
+                Some(base.join(path))
+            }
+        }
+
+        let mut resolved = Vec::new();
+        if let Some(entries) = &self.global.themes {
+            for entry in entries {
+                if let Some(path) = resolve_entry(entry, agent_dir) {
+                    resolved.push(path);
+                }
+            }
+        }
+        if let Some(entries) = &self.project.themes {
+            let project_base = cwd.join(super::CONFIG_DIR_NAME);
+            for entry in entries {
+                if let Some(path) = resolve_entry(entry, &project_base) {
+                    resolved.push(path);
+                }
+            }
+        }
+        resolved
+    }
+
     /// Global-only read of the two known values; anything else is unset.
     #[must_use]
     pub fn get_update_channel(&self) -> Option<UpdateChannel> {

@@ -12,11 +12,28 @@ use pa_tui::client_settings::ClientSettings;
 pub struct CliClientSettings {
     cwd: PathBuf,
     agent_dir: PathBuf,
+    cli_theme_paths: Vec<PathBuf>,
+    no_themes: bool,
 }
 
 impl CliClientSettings {
+    #[cfg(test)]
     pub fn new(cwd: PathBuf, agent_dir: PathBuf) -> Arc<Self> {
-        Arc::new(Self { cwd, agent_dir })
+        Self::new_with_themes(cwd, agent_dir, Vec::new(), false)
+    }
+
+    pub fn new_with_themes(
+        cwd: PathBuf,
+        agent_dir: PathBuf,
+        cli_theme_paths: Vec<PathBuf>,
+        no_themes: bool,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            cwd,
+            agent_dir,
+            cli_theme_paths,
+            no_themes,
+        })
     }
 
     fn manager(&self) -> pa_core::settings::SettingsManager {
@@ -123,6 +140,17 @@ impl ClientSettings for CliClientSettings {
 
     fn theme(&self) -> Option<String> {
         self.manager().get_theme().map(str::to_string)
+    }
+
+    fn theme_context(&self) -> pa_tui::theme::ThemeLoadContext {
+        let mut extra_paths = self.manager().get_theme_paths(&self.cwd, &self.agent_dir);
+        extra_paths.extend(self.cli_theme_paths.iter().cloned());
+        pa_tui::theme::ThemeLoadContext {
+            agent_dir: Some(self.agent_dir.clone()),
+            cwd: Some(self.cwd.clone()),
+            extra_paths,
+            discover_defaults: !self.no_themes,
+        }
     }
 
     fn set_theme(&self, theme: &str) -> Result<()> {

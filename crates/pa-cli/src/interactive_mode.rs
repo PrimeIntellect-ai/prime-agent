@@ -507,9 +507,11 @@ fn build_tui_options(
         theme: settings.get_theme().map(str::to_string).unwrap_or_default(),
         // The client-settings seam the interactive commands persist
         // through (`/settings`).
-        client_settings: Some(crate::client_settings::CliClientSettings::new(
+        client_settings: Some(crate::client_settings::CliClientSettings::new_with_themes(
             config.cwd.clone(),
             config.agent_dir.clone(),
+            config.themes.clone(),
+            config.no_themes,
         )),
         version: crate::config::version().to_string(),
         onboarding,

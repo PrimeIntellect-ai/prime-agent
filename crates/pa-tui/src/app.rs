@@ -38,12 +38,18 @@ impl Default for AppOptions {
 
 #[must_use]
 pub fn load_theme(name: &str) -> Theme {
+    load_theme_with_warning(name, &crate::theme::ThemeLoadContext::default()).theme
+}
+
+/// Resolve a built-in or custom theme file using `ctx`, returning any warning
+/// when the configured name is unknown or unreadable and falls back to `prime`.
+#[must_use]
+pub fn load_theme_with_warning(
+    name: &str,
+    ctx: &crate::theme::ThemeLoadContext,
+) -> crate::theme::LoadedTheme {
     let mode = crate::theme::detect_color_mode();
-    // The default brand theme when the caller passes none (empty) or an
-    // unknown name; only known builtins resolve.
-    let known = ["prime", "dark", "light"];
-    let name = if known.contains(&name) { name } else { "prime" };
-    Theme::builtin(name, mode)
+    crate::theme::load_theme_with_context(name, mode, ctx)
 }
 
 /// Run the view against a session stream until the stream ends and the user exits. `on_submit`

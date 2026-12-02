@@ -800,6 +800,169 @@ pub fn load_theme_from_path(path: &std::path::Path, mode: ColorMode) -> Result<T
     Ok(Theme::from_json(&json, mode))
 }
 
+/// Search roots and flags for discovering custom TUI themes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThemeLoadContext {
+    /// Global agent directory (`<agent_dir>/themes/*.json`).
+    pub agent_dir: Option<std::path::PathBuf>,
+    /// Session working directory (`<cwd>/.prime/agent/themes/*.json` and `<cwd>/.prime/themes/*.json`).
+    pub cwd: Option<std::path::PathBuf>,
+    /// Explicit `--theme <path>` CLI flags and `settings.themes` paths (files or directories).
+    pub extra_paths: Vec<std::path::PathBuf>,
+    /// Whether to scan the default user/project theme directories (`false` for `--no-themes`).
+    pub discover_defaults: bool,
+}
+
+impl Default for ThemeLoadContext {
+    fn default() -> Self {
+        Self {
+            agent_dir: None,
+            cwd: None,
+            extra_paths: Vec::new(),
+            discover_defaults: true,
+        }
+    }
+}
+
+/// Resolved theme plus an optional user-facing warning when a configured theme
+/// was missing or invalid and fell back to `prime`.
+#[derive(Debug, Clone)]
+pub struct LoadedTheme {
+    pub theme: Theme,
+    pub warning: Option<String>,
+}
+
+fn theme_name_from_file(path: &std::path::Path) -> Option<String> {
+    if let Ok(raw) = std::fs::read_to_string(path) {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(name) = value
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            {
+                return Some(name.to_string());
+            }
+        }
+    }
+    path.file_stem()
+        .and_then(std::ffi::OsStr::to_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+}
+
+fn collect_theme_files(
+    path: &std::path::Path,
+    out: &mut std::collections::BTreeMap<String, std::path::PathBuf>,
+) {
+    if path.is_file() {
+        if path.extension().and_then(std::ffi::OsStr::to_str) == Some("json") {
+            if let Some(name) = theme_name_from_file(path) {
+                out.insert(name, path.to_path_buf());
+            }
+        }
+        return;
+    }
+    if path.is_dir() {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return;
+        };
+        let mut children: Vec<std::path::PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|child| {
+                child.is_file()
+                    && child.extension().and_then(std::ffi::OsStr::to_str) == Some("json")
+            })
+            .collect();
+        children.sort();
+        for child in children {
+            if let Some(name) = theme_name_from_file(&child) {
+                out.insert(name, child);
+            }
+        }
+    }
+}
+
+/// Discover custom theme JSON files in precedence order:
+/// user `<agent_dir>/themes/`, project `<cwd>/.prime/themes/` and
+/// `<cwd>/.prime/agent/themes/`, then explicit `extra_paths` (highest priority).
+#[must_use]
+pub fn discover_custom_themes(
+    ctx: &ThemeLoadContext,
+) -> std::collections::BTreeMap<String, std::path::PathBuf> {
+    let mut found = std::collections::BTreeMap::new();
+    if ctx.discover_defaults {
+        if let Some(agent_dir) = &ctx.agent_dir {
+            collect_theme_files(&agent_dir.join("themes"), &mut found);
+        }
+        if let Some(cwd) = &ctx.cwd {
+            collect_theme_files(&cwd.join(".prime").join("themes"), &mut found);
+            collect_theme_files(&cwd.join(".prime").join("agent").join("themes"), &mut found);
+        }
+    }
+    for path in &ctx.extra_paths {
+        collect_theme_files(path, &mut found);
+    }
+    found
+}
+
+/// All selectable theme names: built-ins followed by discovered custom themes.
+#[must_use]
+pub fn available_theme_names(ctx: &ThemeLoadContext) -> Vec<String> {
+    let mut names: Vec<String> = pa_types::themes::BUILTIN_THEME_NAMES
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    for custom in discover_custom_themes(ctx).into_keys() {
+        if !names.iter().any(|existing| existing == &custom) {
+            names.push(custom);
+        }
+    }
+    names
+}
+
+/// Resolve `name` against built-in themes and discovered custom themes.
+/// Unknown or unreadable theme names fall back to `"prime"` with a warning.
+#[must_use]
+pub fn load_theme_with_context(name: &str, mode: ColorMode, ctx: &ThemeLoadContext) -> LoadedTheme {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return LoadedTheme {
+            theme: Theme::builtin("prime", mode),
+            warning: None,
+        };
+    }
+    if pa_types::themes::BUILTIN_THEME_NAMES.contains(&trimmed) {
+        return LoadedTheme {
+            theme: Theme::builtin(trimmed, mode),
+            warning: None,
+        };
+    }
+    let custom = discover_custom_themes(ctx);
+    if let Some(path) = custom.get(trimmed) {
+        return match load_theme_from_path(path, mode) {
+            Ok(theme) => LoadedTheme {
+                theme,
+                warning: None,
+            },
+            Err(error) => LoadedTheme {
+                theme: Theme::builtin("prime", mode),
+                warning: Some(format!(
+                    r#"Failed to load theme "{trimmed}" ({error:#}); falling back to "prime"."#
+                )),
+            },
+        };
+    }
+    LoadedTheme {
+        theme: Theme::builtin("prime", mode),
+        warning: Some(format!(
+            r#"Unknown theme "{trimmed}"; falling back to "prime"."#
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1092,5 +1255,103 @@ mod tests {
         line.iter()
             .map(|s| crate::width::str_width(&s.content))
             .collect()
+    }
+
+    #[test]
+    fn custom_theme_loads_from_agent_dir_project_dir_and_extra_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent_dir = dir.path().join("agent");
+        let cwd = dir.path().join("project");
+        let extra_file = dir.path().join("cli-theme.json");
+        std::fs::create_dir_all(agent_dir.join("themes")).unwrap();
+        std::fs::create_dir_all(cwd.join(".prime/agent/themes")).unwrap();
+
+        let make_theme = |name: &str, accent: &str| {
+            let mut doc: serde_json::Value =
+                serde_json::from_str(pa_types::themes::builtin_theme_json("light").unwrap())
+                    .unwrap();
+            doc["name"] = serde_json::json!(name);
+            doc["colors"]["accent"] = serde_json::json!(accent);
+            doc.to_string()
+        };
+
+        std::fs::write(
+            agent_dir.join("themes/light2.json"),
+            make_theme("light2", "#112233"),
+        )
+        .unwrap();
+        std::fs::write(
+            cwd.join(".prime/agent/themes/proj.json"),
+            make_theme("proj", "#445566"),
+        )
+        .unwrap();
+        std::fs::write(&extra_file, make_theme("light2", "#778899")).unwrap();
+
+        // 1. Discovered from <agent_dir>/themes/ and <cwd>/.prime/agent/themes/.
+        let ctx_defaults = ThemeLoadContext {
+            agent_dir: Some(agent_dir.clone()),
+            cwd: Some(cwd.clone()),
+            extra_paths: Vec::new(),
+            discover_defaults: true,
+        };
+        let loaded = load_theme_with_context("light2", ColorMode::TrueColor, &ctx_defaults);
+        assert!(loaded.warning.is_none());
+        assert_eq!(
+            loaded.theme.fg_style(ThemeColor::Accent).fg,
+            Some(Color::Rgb(0x11, 0x22, 0x33))
+        );
+        let available = available_theme_names(&ctx_defaults);
+        assert!(available.contains(&"light2".to_string()));
+        assert!(available.contains(&"proj".to_string()));
+
+        // 2. Explicit extra path (--theme / settings.themes) overrides default dirs and works with --no-themes.
+        let ctx_extra = ThemeLoadContext {
+            agent_dir: Some(agent_dir),
+            cwd: Some(cwd),
+            extra_paths: vec![extra_file],
+            discover_defaults: false,
+        };
+        let loaded_override = load_theme_with_context("light2", ColorMode::TrueColor, &ctx_extra);
+        assert!(loaded_override.warning.is_none());
+        assert_eq!(
+            loaded_override.theme.fg_style(ThemeColor::Accent).fg,
+            Some(Color::Rgb(0x77, 0x88, 0x99))
+        );
+        // Project default dir is skipped when discover_defaults is false.
+        let missing_proj = load_theme_with_context("proj", ColorMode::TrueColor, &ctx_extra);
+        assert!(missing_proj
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains(r#"Unknown theme "proj""#)));
+    }
+
+    #[test]
+    fn unknown_and_corrupt_themes_warn_and_fall_back_to_prime() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_file = dir.path().join("broken.json");
+        std::fs::write(&bad_file, "{not valid json").unwrap();
+
+        let ctx = ThemeLoadContext {
+            extra_paths: vec![bad_file],
+            discover_defaults: false,
+            ..Default::default()
+        };
+        let unknown = load_theme_with_context("doesnotexist", ColorMode::TrueColor, &ctx);
+        assert!(unknown
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains(r#"Unknown theme "doesnotexist""#)));
+        assert_eq!(
+            unknown.theme.fg_style(ThemeColor::Accent).fg,
+            Theme::builtin("prime", ColorMode::TrueColor)
+                .fg_style(ThemeColor::Accent)
+                .fg
+        );
+
+        let corrupt = load_theme_with_context("broken", ColorMode::TrueColor, &ctx);
+        assert!(corrupt
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains(r#"Failed to load theme "broken""#)));
     }
 }

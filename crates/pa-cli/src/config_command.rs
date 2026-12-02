@@ -29,7 +29,13 @@ pub fn run() -> i32 {
     let groups = resource_config::build_groups(&resolved);
     let (rows, items) = selector_rows(&groups);
     let selector = ConfigSelector::new(rows);
-    let theme = pa_tui::app::load_theme(&theme_name);
+    let theme_ctx = pa_tui::theme::ThemeLoadContext {
+        agent_dir: Some(agent_dir.clone()),
+        cwd: Some(cwd.clone()),
+        extra_paths: SettingsManager::create(&cwd, &agent_dir).get_theme_paths(&cwd, &agent_dir),
+        discover_defaults: true,
+    };
+    let theme = pa_tui::app::load_theme_with_warning(&theme_name, &theme_ctx).theme;
     // The config selector navigates with the user's effective bindings.
     let keybindings = KeybindingsManager::create(&agent_dir);
     let options = ConfigSelectorOptions::new(theme, keybindings);

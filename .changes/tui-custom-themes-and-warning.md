@@ -1,0 +1,1 @@
+- Loaded custom TUI theme files from `--theme`, `settings.themes`, `<agent-dir>/themes/`, and project `.prime/themes/` directories, listed them in `/settings`, and surfaced a warning when a configured theme is unknown or invalid.

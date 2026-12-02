@@ -26,6 +26,16 @@ pub(crate) enum PendingConfirm {
 }
 
 impl SessionUi {
+    fn resolved_theme_context(&self) -> crate::theme::ThemeLoadContext {
+        self.client_settings.as_ref().map_or_else(
+            || crate::theme::ThemeLoadContext {
+                cwd: Some(self.cwd.clone()),
+                ..Default::default()
+            },
+            |settings| settings.theme_context(),
+        )
+    }
+
     /// The shipped CHANGELOG.md path: the package directory (`PI_PACKAGE_DIR`
     /// wins, else the running executable's directory) plus `CHANGELOG.md`.
     pub(super) fn changelog_path() -> std::path::PathBuf {
@@ -260,11 +270,8 @@ impl SessionUi {
             // No settings seam: the tier row reads "default", never a blank value.
             values.default_service_tier = "default".to_string();
         }
-        // This surface ships the builtin themes.
-        values.available_themes = pa_types::themes::BUILTIN_THEME_NAMES
-            .iter()
-            .map(ToString::to_string)
-            .collect();
+        let theme_ctx = self.resolved_theme_context();
+        values.available_themes = crate::theme::available_theme_names(&theme_ctx);
         let rows = crate::settings_menu::settings_menu_rows(&values);
         view.overlay = Some(Overlay::Settings(crate::settings_menu::SettingsMenu::new(
             rows,
@@ -297,11 +304,13 @@ impl SessionUi {
             }
             crate::settings_menu::SettingsMenuAction::PreviewTheme { name } => {
                 // Switch live without persisting.
-                view.theme = crate::app::load_theme(&name);
+                let theme_ctx = self.resolved_theme_context();
+                view.theme = crate::app::load_theme_with_warning(&name, &theme_ctx).theme;
             }
             crate::settings_menu::SettingsMenuAction::RestoreTheme { name } => {
                 // Preview the row's theme back.
-                view.theme = crate::app::load_theme(&name);
+                let theme_ctx = self.resolved_theme_context();
+                view.theme = crate::app::load_theme_with_warning(&name, &theme_ctx).theme;
             }
             crate::settings_menu::SettingsMenuAction::Change { id, value } => {
                 self.apply_settings_change(id, &value, view).await;
@@ -605,7 +614,12 @@ impl SessionUi {
                         return;
                     }
                 }
-                view.theme = crate::app::load_theme(value);
+                let theme_ctx = self.resolved_theme_context();
+                let loaded = crate::app::load_theme_with_warning(value, &theme_ctx);
+                view.theme = loaded.theme;
+                if let Some(warning) = loaded.warning {
+                    self.note_as(&warning, StatusKind::Warning, view);
+                }
             }
             other => {
                 self.error_row(&format!("Unknown setting: {other}"), view);
@@ -842,11 +856,14 @@ impl SessionUi {
                 let mut keybindings = view.editor.keybindings().clone();
                 keybindings.reload();
                 view.editor.set_keybindings(keybindings);
-                // An unknown theme name keeps the current theme (the startup loader's
-                // fallback).
                 if let Some(settings) = &self.client_settings {
                     if let Some(name) = settings.theme() {
-                        view.theme = crate::app::load_theme(&name);
+                        let theme_ctx = self.resolved_theme_context();
+                        let loaded = crate::app::load_theme_with_warning(&name, &theme_ctx);
+                        view.theme = loaded.theme;
+                        if let Some(warning) = loaded.warning {
+                            self.note_as(&warning, StatusKind::Warning, view);
+                        }
                     }
                 }
                 // Mark the client's cached model catalog stale and pull the

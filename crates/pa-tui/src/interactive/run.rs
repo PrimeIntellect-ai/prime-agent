@@ -239,8 +239,16 @@ async fn run_interactive_surface(
 
     // The view and the terminal surface come up BEFORE the session attach: the pane paints the
     // startup chrome immediately, and the transcript renders when the snapshot lands.
-    let theme = crate::app::load_theme(&options.theme);
-    let mut view = AgentView::new(theme);
+    let theme_ctx = options.client_settings.as_ref().map_or_else(
+        || crate::theme::ThemeLoadContext {
+            cwd: Some(options.cwd.clone()),
+            ..Default::default()
+        },
+        |settings| settings.theme_context(),
+    );
+    let loaded_theme = crate::app::load_theme_with_warning(&options.theme, &theme_ctx);
+    let theme_warning = loaded_theme.warning;
+    let mut view = AgentView::new(loaded_theme.theme);
     view.code_block_indent = options.code_block_indent.clone();
     // The file-completion provider browses the SESSION cwd, not the process cwd: the completion
     // menu must browse the directory the user sees.
@@ -710,6 +718,13 @@ async fn run_interactive_surface(
             &session.attach_event_generation,
             session.attach_event_sequence,
         );
+    }
+    if let Some(notice) = theme_warning {
+        view.push_entry(crate::chat::ChatEntry::Status {
+            text: format!("\u{26a0} {notice}"),
+            kind: crate::chat::StatusKind::Warning,
+        });
+        session.dirty = true;
     }
     if let Some(notice) = check_tmux_keyboard_setup().await {
         view.push_entry(crate::chat::ChatEntry::Status {
