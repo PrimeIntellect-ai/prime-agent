@@ -725,7 +725,36 @@ fn wave_b9_session_navigation_wire_shapes() {
     assert_eq!(response["success"], false, "{response}");
 }
 
+fn wait_for_queued_prompt(client: &mut Client, session_id: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut poll_seq = 0usize;
+    loop {
+        poll_seq += 1;
+        let poll_id = format!("q-poll-{poll_seq}");
+        client.send_command(
+            &poll_id,
+            &json!({ "type": "get_queue", "activeSessionId": session_id }),
+        );
+        let q = client.read_response(&poll_id);
+        let queued = q["data"]["steering"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+            || q["data"]["followUp"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty());
+        if queued {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "prompt never appeared in worker queue before cancel: {q}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
+#[allow(clippy::too_many_lines)]
 fn wave_b9_prompt_admission_wire_shapes() {
     let _serial = serial_lock();
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -741,7 +770,7 @@ fn wave_b9_prompt_admission_wire_shapes() {
     std::fs::write(
         &script_path,
         json!({ "responses": [
-            { "text": "slow", "delayMs": 400 },
+            { "text": "slow", "delayMs": 2000 },
             { "text": "second", "delayMs": 10 },
         ] })
         .to_string(),
@@ -793,9 +822,10 @@ fn wave_b9_prompt_admission_wire_shapes() {
         "p-2",
         &json!({ "type": "prompt_and_wait", "activeSessionId": session_id, "message": "queued behind", "admissionId": "adm-1" }),
     );
-    // Give the admitted prompt's route its start: TS registers an admission at parse
-    // time; this port registers in the dispatch task, so the cancel must not race it.
-    std::thread::sleep(Duration::from_millis(100));
+    // Wait deterministically until the worker commits `p-2` into its queue so
+    // `cancel_prompt_admission` neither races before worker admission nor runs
+    // after `p-1` + `p-2` already settled under CI load.
+    wait_for_queued_prompt(&mut client, &session_id);
 
     // The queued prompt committed at admission: cancelOwned withdraws
     // that item without aborting the unrelated slow turn.
@@ -819,7 +849,12 @@ fn wave_b9_prompt_admission_wire_shapes() {
     };
     assert_eq!(response["success"], false, "{response}");
 
-    std::thread::sleep(Duration::from_millis(700));
+    client.send_command(
+        "w-1",
+        &json!({ "type": "wait_for_idle", "activeSessionId": session_id }),
+    );
+    let waited = client.read_response("w-1");
+    assert_eq!(waited["success"], true, "{waited}");
     client.send_command(
         "q-1",
         &json!({ "type": "get_queue", "activeSessionId": session_id }),

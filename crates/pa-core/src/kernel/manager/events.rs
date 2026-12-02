@@ -169,7 +169,8 @@ impl Inner {
             StreamName::Stderr => buffers.stderr.push(text, execution.max_chars),
         }
         drop(buffers);
-        if let Some(on_stream) = &execution.opts.on_stream {
+        let on_stream = lock(&execution.on_stream).clone();
+        if let Some(on_stream) = on_stream {
             on_stream(text, stream);
         }
     }
@@ -399,6 +400,7 @@ mod tests {
             started: std::time::Instant::now(),
             max_chars: 1_000,
             opts: ExecuteOptions::default(),
+            on_stream: std::sync::Mutex::new(None),
             namespace_code: true,
             restores_namespace: false,
             buffers: std::sync::Mutex::new(ExecBuffers::default()),

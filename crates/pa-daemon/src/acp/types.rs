@@ -273,19 +273,43 @@ impl TextBlock {
     }
 }
 
+/// Content blocks carried inside an ACP `tool_call_update` content wrapper.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum ToolCallContentBlock {
+    #[serde(rename = "text")]
+    Text { text: String },
+    #[serde(rename = "image")]
+    Image {
+        data: String,
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+    },
+}
+
 /// `{ "type": "content", "content": { ... } }` — the tool-call update shape.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolCallContent {
     #[serde(rename = "type")]
     pub kind: String,
-    pub content: TextBlock,
+    pub content: ToolCallContentBlock,
 }
 
 impl ToolCallContent {
     pub fn new(text: impl Into<String>) -> Self {
         ToolCallContent {
             kind: "content".to_string(),
-            content: TextBlock::new(text),
+            content: ToolCallContentBlock::Text { text: text.into() },
+        }
+    }
+
+    pub fn image(data: impl Into<String>, mime_type: impl Into<String>) -> Self {
+        ToolCallContent {
+            kind: "content".to_string(),
+            content: ToolCallContentBlock::Image {
+                data: data.into(),
+                mime_type: mime_type.into(),
+            },
         }
     }
 }
@@ -489,6 +513,30 @@ impl SetConfigOptionParams {
                 .unwrap_or_default()
                 .to_string(),
             value: params.get("value").cloned().unwrap_or(Value::Null),
+        }
+    }
+}
+
+/// The `_session/rename` / `session/rename` extension request params.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenameSessionParams {
+    pub session_id: String,
+    pub title: Option<String>,
+}
+
+impl RenameSessionParams {
+    pub fn parse(params: &Value) -> RenameSessionParams {
+        RenameSessionParams {
+            session_id: params
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            title: params
+                .get("title")
+                .or_else(|| params.get("name"))
+                .and_then(Value::as_str)
+                .map(str::to_string),
         }
     }
 }

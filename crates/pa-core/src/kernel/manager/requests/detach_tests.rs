@@ -1441,3 +1441,70 @@ async fn a_panicking_sink_still_releases_the_residency_hold() {
     }
     manager.kill();
 }
+
+/// Detaching a cell must release `on_stream` immediately and stop
+/// forwarding post-detach output to the foreground stream callback.
+#[cfg(unix)]
+#[tokio::test]
+async fn on_stream_is_dropped_and_silenced_when_cell_detaches() {
+    use super::*;
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let python = background_cell_kernel(dir.path());
+    let manager = ReplKernelManager::new(crate::kernel::shared::KernelManagerOptions {
+        python: Some(python),
+        ..Default::default()
+    });
+    manager
+        .start(KernelStartOptions::default())
+        .await
+        .expect("ready handshake");
+    let (outcomes, callback) = background_cell_outcomes();
+    let streamed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let sentinel = Arc::new(());
+    let sentinel_weak = Arc::downgrade(&sentinel);
+    let streamed_for_cb = Arc::clone(&streamed);
+    let on_stream: crate::kernel::shared::StreamCallback = Arc::new(move |chunk, _stream| {
+        let _ = Arc::strong_count(&sentinel);
+        streamed_for_cb.lock().unwrap().push(chunk.to_string());
+    });
+    let result = manager
+        .execute(
+            "cell",
+            ExecuteOptions {
+                cell_timeout_ms: Some(200),
+                on_stream: Some(on_stream),
+                on_background_cell: Some(callback),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the bounded call settles");
+    assert!(result.detached.is_some(), "expected detached result");
+    assert!(
+        sentinel_weak.upgrade().is_none(),
+        "on_stream must be dropped on detach so foreground update channels close"
+    );
+    let runner = manager.clone();
+    tokio::time::timeout(
+        Duration::from_secs(6),
+        runner.wait_for_active_execution_to_clear_for_reuse(
+            crate::kernel::manager::Admission::Exclusive,
+            None,
+        ),
+    )
+    .await
+    .expect("the reuse wait settles")
+    .expect("a detached cell is waited out");
+    let outcome = outcomes.lock().unwrap().pop().expect("completion fired");
+    assert!(outcome.result.stdout.contains("finished"), "{outcome:?}");
+    let live = streamed.lock().unwrap().join("");
+    assert!(
+        live.contains("starting"),
+        "live stream saw pre-detach: {live:?}"
+    );
+    assert!(
+        !live.contains("finished"),
+        "post-detach output must not reach the foreground stream callback: {live:?}"
+    );
+    manager.kill();
+}

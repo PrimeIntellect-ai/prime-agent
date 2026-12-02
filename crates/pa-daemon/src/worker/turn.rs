@@ -854,8 +854,14 @@ impl TurnRunner {
                 }
                 let done_result = match &event {
                     EngineEvent::Done(result) => {
-                        if result.is_ok() {
-                            core.turn_completed = true;
+                        match result {
+                            Ok(()) => {
+                                core.turn_completed = true;
+                                core.last_turn_error = None;
+                            }
+                            Err(error) => {
+                                core.last_turn_error = Some(error.clone());
+                            }
                         }
                         pa_core::session_engine::compaction_trace::trace(
                             "turn.done_emitted",
@@ -870,7 +876,10 @@ impl TurnRunner {
                     }
                     // The aborted settle carries its classification
                     // structurally, not through the error text.
-                    EngineEvent::DoneAborted => Some(TurnSettle::Aborted),
+                    EngineEvent::DoneAborted => {
+                        core.last_turn_error = None;
+                        Some(TurnSettle::Aborted)
+                    }
                     _ => None,
                 };
                 // The retry loop decides only after a failed run ended, so

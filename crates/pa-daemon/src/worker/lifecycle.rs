@@ -825,15 +825,19 @@ impl Worker {
             .autonomous_status()
             .await
             .unwrap_or_else(pa_core::autonomous::disabled_autonomous_status);
-        // The bash quiescence count rides the status data as an additive
-        // key (the ACP quiescence observation reads it; a degraded status
-        // still answers).
+        // The bash quiescence count and any terminal turn error ride the
+        // status data as additive keys (the ACP settlement reads them; a
+        // degraded status still answers).
+        let last_turn_error = self.core.lock().unwrap().last_turn_error.clone();
         let mut data = serde_json::to_value(&status).unwrap_or(Value::Null);
         if let Some(object) = data.as_object_mut() {
             object.insert(
                 "outstandingBackgroundJobs".to_string(),
                 json!(self.outstanding_background_jobs()),
             );
+            if let Some(error) = last_turn_error {
+                object.insert("lastTurnError".to_string(), json!(error));
+            }
         }
         response_success(None, "wait_for_headless_completion", Some(data))
     }

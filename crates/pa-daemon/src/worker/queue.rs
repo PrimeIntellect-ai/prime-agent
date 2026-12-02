@@ -335,6 +335,7 @@ pub(crate) fn gather_delivery_batch(core: &mut SessionCore, lane: Lane) -> Vec<Q
     // the prior delivery's cancellation and successful completion facts.
     core.turn_cancelled = false;
     core.turn_completed = false;
+    core.last_turn_error = None;
     // The armed set forces "all" only when the front item is armed; an un-armed
     // front disarms the batch once no armed item remains queued.
     let forced = lane == Lane::Steering && core.forced_all_steering && first.forced_batch;

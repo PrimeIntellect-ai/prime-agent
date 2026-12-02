@@ -4,6 +4,7 @@
 //! admission, and a phase). Updates published before the `session/new`
 //! response is queued are held and released after it.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use tokio::sync::Mutex;
@@ -32,6 +33,7 @@ struct ProducerState {
     event_sequence: u64,
     next_prompt_turn_id: u64,
     active_prompt_turn_id: u64,
+    child_origin_turn_ids: HashMap<String, u64>,
     admission: AdmissionState,
 }
 
@@ -74,6 +76,35 @@ impl UpdateProducer {
         self.state.lock().await.active_prompt_turn_id
     }
 
+    /// Seed the origin turn id for a pre-existing subagent observed at session
+    /// admission without overwriting a previously recorded turn.
+    pub async fn seed_child_origin(&self, child_id: &str, turn_id: u64) {
+        if child_id.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock().await;
+        state
+            .child_origin_turn_ids
+            .entry(child_id.to_string())
+            .or_insert(turn_id);
+    }
+
+    /// Resolve the causal turn id for one `rlm_child_update`: first sight of a
+    /// child binds it to the active prompt turn, and later updates for that
+    /// child keep its origin turn even after the turn settles or another turn
+    /// starts.
+    pub async fn turn_id_for_child(&self, child_id: &str) -> u64 {
+        let mut state = self.state.lock().await;
+        if child_id.is_empty() {
+            return state.active_prompt_turn_id;
+        }
+        let active = state.active_prompt_turn_id;
+        *state
+            .child_origin_turn_ids
+            .entry(child_id.to_string())
+            .or_insert(active)
+    }
+
     /// End the prompt turn: after this, connection-scoped updates resume
     /// turn id `0`.
     pub async fn finish_prompt(&self, turn_id: u64) {
@@ -94,7 +125,10 @@ impl UpdateProducer {
         state.admission.mode = AdmissionMode::Open;
         let held = std::mem::take(&mut state.admission.held);
         for frame in held {
-            self.send(frame);
+            if !self.send(frame) {
+                state.admission.mode = AdmissionMode::Closed;
+                break;
+            }
         }
     }
 
@@ -123,12 +157,21 @@ impl UpdateProducer {
         let frame = self.correlate(update, turn_id, phase, outcome, state.event_sequence);
         match state.admission.mode {
             AdmissionMode::Buffering => {
+                if self.sink.is_closed() {
+                    state.admission.mode = AdmissionMode::Closed;
+                    state.admission.held.clear();
+                    return false;
+                }
                 state.admission.held.push(frame);
                 true
             }
             AdmissionMode::Open => {
-                self.send(frame);
-                true
+                if self.send(frame) {
+                    true
+                } else {
+                    state.admission.mode = AdmissionMode::Closed;
+                    false
+                }
             }
             AdmissionMode::Closed => false,
         }
@@ -177,7 +220,49 @@ impl UpdateProducer {
         )
     }
 
-    fn send(&self, frame: Value) {
-        let _ = self.sink.send(frame);
+    fn send(&self, frame: Value) -> bool {
+        self.sink.send(frame).is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn publish_returns_false_when_stdout_sink_is_closed() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let producer = UpdateProducer::new("acp-1", tx);
+        producer.commit_session_new_response().await;
+        drop(rx);
+
+        let update = AcpSessionUpdate::SessionInfoUpdate {
+            meta: prime_agent_meta(&PrimeAgentSessionMeta::default()),
+        };
+        let ok = producer
+            .publish(&update, 1, PrimeAgentEventPhase::Event, None)
+            .await;
+        assert!(!ok, "closed stdout sink must report publish failure");
+    }
+
+    #[tokio::test]
+    async fn child_origin_turn_ids_stick_across_later_turns() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let producer = UpdateProducer::new("acp-1", tx);
+
+        producer.seed_child_origin("preexisting", 0).await;
+        let turn1 = producer.begin_prompt().await;
+        assert_eq!(turn1, 1);
+        assert_eq!(producer.turn_id_for_child("child-a").await, 1);
+        assert_eq!(producer.turn_id_for_child("preexisting").await, 0);
+
+        producer.finish_prompt(turn1).await;
+        assert_eq!(producer.active_prompt_turn().await, 0);
+        assert_eq!(producer.turn_id_for_child("child-a").await, 1);
+
+        let turn2 = producer.begin_prompt().await;
+        assert_eq!(turn2, 2);
+        assert_eq!(producer.turn_id_for_child("child-a").await, 1);
+        assert_eq!(producer.turn_id_for_child("child-b").await, 2);
     }
 }
