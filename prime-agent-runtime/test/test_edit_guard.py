@@ -229,6 +229,32 @@ class EditReadGuardUnitTest(unittest.TestCase):
         with file_guard._lock:
             self.assertNotIn(file_guard._canonical_key(mod), file_guard._read_snapshots)
 
+    def test_ignored_paths_are_not_blocked_by_edit_guard(self) -> None:
+        lib_prefix = self.tmp / "custom_stdlib"
+        lib_prefix.mkdir()
+        cases = [
+            ("site-packages", self.tmp / "site-packages" / "pkg" / "mod.py"),
+            ("dist-packages", self.tmp / "dist-packages" / "pkg" / "mod.py"),
+            ("__pycache__", self.tmp / "__pycache__" / "note.txt"),
+            ("library-prefix", lib_prefix / "mod.py"),
+        ]
+        orig_prefixes = file_guard._ignored_prefixes
+        try:
+            prefix_key = file_guard._canonical_key(lib_prefix).rstrip(os.sep) + os.sep
+            file_guard._ignored_prefixes = tuple(sorted(set(file_guard._get_ignored_prefixes()) | {prefix_key}))
+            for label, target in cases:
+                with self.subTest(path=label):
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text("x = 1\n", encoding="utf-8")
+                    _ = target.read_text(encoding="utf-8")
+                    result = asyncio.run(self.edit.run(str(target), "x = 1", "x = 2"))
+                    self.assertIn("Edited ", result)
+                    self.assertEqual(target.read_text(encoding="utf-8"), "x = 2\n")
+                    with file_guard._lock:
+                        self.assertNotIn(file_guard._canonical_key(target), file_guard._read_snapshots)
+        finally:
+            file_guard._ignored_prefixes = orig_prefixes
+
     def test_non_repl_invocation_bypasses_guard(self) -> None:
         file_guard.disable(clear=True)
         target = self.tmp / "cli.txt"

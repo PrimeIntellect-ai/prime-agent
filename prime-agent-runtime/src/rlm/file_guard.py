@@ -89,6 +89,8 @@ def _is_fast_ignored(path_str: str) -> bool:
 
 
 def _is_ignored_canonical(canonical: str) -> bool:
+    if canonical.lower().endswith((".pyc", ".pyo")):
+        return True
     if os.name == "posix" and canonical.startswith(_IGNORED_POSIX_PREFIXES):
         return True
     for seg in _IGNORED_SEGMENTS:
@@ -160,11 +162,6 @@ def reset() -> None:
         _read_snapshots.clear()
 
 
-def is_active() -> bool:
-    """Return True when the REPL read guard is installed and enabled."""
-    return _enabled
-
-
 def enter_suppress() -> contextvars.Token[int]:
     """Increment the per-context suppression depth (for bootstrap/snapshot I/O)."""
     return _suppress_depth.set(_suppress_depth.get() + 1)
@@ -199,6 +196,8 @@ def check_before_edit(
         return
     label = display_path if display_path is not None else os.fspath(path)
     canonical = _canonical_key(path)
+    if _is_ignored_canonical(canonical):
+        return
     current = _stat_snapshot(canonical)
     if current is None:
         return
@@ -217,6 +216,8 @@ def record_written(path: str | os.PathLike[str]) -> None:
     if not _enabled:
         return
     canonical = _canonical_key(path)
+    if _is_ignored_canonical(canonical):
+        return
     current = _stat_snapshot(canonical)
     if current is None:
         return
