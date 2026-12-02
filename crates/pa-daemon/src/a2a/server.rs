@@ -10,7 +10,7 @@
 //! passivation can reclaim the worker; the next task re-opens the session
 //! file (a live worker is reused) and attaches again.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -73,6 +73,7 @@ pub(crate) enum Reply {
 #[derive(Debug, Clone)]
 struct PendingChoice {
     choice_id: String,
+    question: String,
     options: Vec<String>,
 }
 
@@ -87,9 +88,9 @@ struct Running {
     /// The task's own prompt run has started: continuations before it
     /// belong to whatever ran ahead of the task.
     started: bool,
-    /// The pending `rlm.ask_user_choice` holding this task in
-    /// `TASK_STATE_INPUT_REQUIRED`.
-    pending_choice: Option<PendingChoice>,
+    /// Outstanding `rlm.ask_user_choice` requests in FIFO order; the front
+    /// entry is the choice currently exposed as `TASK_STATE_INPUT_REQUIRED`.
+    pending_choices: VecDeque<PendingChoice>,
 }
 
 struct Context {
@@ -137,7 +138,7 @@ impl Server {
         max_contexts: usize,
         contexts_path: PathBuf,
     ) -> Arc<Self> {
-        let (contexts, persist_blocked) = load_persisted_contexts(&contexts_path);
+        let (contexts, persist_blocked) = load_initial_contexts(&create, &contexts_path);
         let state = State {
             contexts,
             ..State::default()
@@ -470,7 +471,7 @@ impl Server {
                 .running
                 .as_ref()
                 .filter(|running| running.task_id == task_id)
-                .and_then(|running| running.pending_choice.as_ref())
+                .and_then(|running| running.pending_choices.front())
             else {
                 return Reply::Json(jsonrpc::a2a_error(
                     &id,
@@ -750,7 +751,7 @@ impl Server {
                 cancel_requested: false,
                 run_error: None,
                 started: false,
-                pending_choice: None,
+                pending_choices: VecDeque::new(),
             });
             // Queued under the lock: a cancel that sees the task running
             // sends its stop after this prompt.
@@ -795,10 +796,13 @@ impl Server {
                 context.session_file.clone(),
             )
         };
-        // If a persisted session file disappeared after startup, start fresh
-        // rather than failing to open the missing path.
-        let file =
-            raw_file.filter(|path| !active.is_empty() || std::path::Path::new(path).is_file());
+        // If a persisted session file disappeared after startup (or this
+        // server runs with `--no-session`), start fresh rather than sending an
+        // invalid `session_path` to the daemon.
+        let file = (!is_no_session_create(&self.create))
+            .then_some(raw_file)
+            .flatten()
+            .filter(|path| !active.is_empty() || std::path::Path::new(path).is_file());
         let mut persist_update: Option<Option<String>> = None;
         if active.is_empty() || file.is_some() {
             let mut create = self.create.clone();
@@ -861,7 +865,11 @@ impl Server {
                     Some((
                         context.active_session_id.clone(),
                         running.admission_id.clone(),
-                        running.pending_choice.take().map(|choice| choice.choice_id),
+                        running
+                            .pending_choices
+                            .drain(..)
+                            .map(|choice| choice.choice_id)
+                            .collect::<Vec<_>>(),
                     ))
                 }
                 None => {
@@ -872,7 +880,7 @@ impl Server {
                 }
             }
         };
-        let Some((session, admission_id, pending_choice_id)) = stop else {
+        let Some((session, admission_id, pending_choice_ids)) = stop else {
             // A stop is already running: answer the task it settles.
             let mut status_watch = self
                 .state()
@@ -893,7 +901,7 @@ impl Server {
         let server = Arc::clone(self);
         let task = task_id.to_string();
         let stop = tokio::spawn(async move {
-            if let Some(choice_id) = pending_choice_id {
+            for choice_id in pending_choice_ids {
                 let _ = server
                     .link
                     .request(DaemonCommand::AnswerUserChoice {
@@ -1122,6 +1130,29 @@ async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
+fn is_no_session_create(create: &DaemonCommand) -> bool {
+    matches!(
+        create,
+        DaemonCommand::Create {
+            no_session: Some(true),
+            ..
+        }
+    )
+}
+
+/// Load persisted contexts for durable A2A servers; `--no-session` runs are
+/// ephemeral and skip reading or mutating `a2a-contexts.json` so restored
+/// `session_path` entries never collide with `no_session: Some(true)`.
+fn load_initial_contexts(
+    create: &DaemonCommand,
+    path: &std::path::Path,
+) -> (HashMap<ContextKey, Context>, bool) {
+    if is_no_session_create(create) {
+        return (HashMap::new(), true);
+    }
+    load_persisted_contexts(path)
+}
+
 /// Ensure every A2A-owned daemon session carries `executionMode: "a2a"`, so
 /// the worker disables unobservable `rlm_heartbeat.create` calls even if a
 /// caller constructed `A2aOptions` without populating `executionMode`.
@@ -1177,7 +1208,9 @@ fn apply_session_event(state: &mut State, frame: &Value) {
         }
         // Choice requests can arrive from a background cell after `agent_end`
         // cleared `crediting` while `WaitForIdle` still waits for quiescence.
-        // Gate on `running.started` so runs ahead of this task cannot hijack it.
+        // Gate on `running.started` so runs ahead of this task cannot hijack it,
+        // and queue concurrent requests in FIFO order so a second request never
+        // overwrites an unanswered earlier choice.
         Some("user_choice_requested") => {
             if running.started && !running.cancel_requested {
                 let choice_id = event.get("choiceId").and_then(Value::as_str);
@@ -1195,33 +1228,62 @@ fn apply_session_event(state: &mut State, frame: &Value) {
                 if let (Some(choice_id), Some(question), Some(options)) =
                     (choice_id, question, options)
                 {
-                    let task_id = running.task_id.as_str();
-                    if state
-                        .tasks
-                        .require_input(task_id, choice_id, question, &options)
+                    if !running
+                        .pending_choices
+                        .iter()
+                        .any(|pending| pending.choice_id == choice_id)
                     {
-                        running.pending_choice = Some(PendingChoice {
+                        let expose = running.pending_choices.is_empty();
+                        running.pending_choices.push_back(PendingChoice {
                             choice_id: choice_id.to_string(),
+                            question: question.to_string(),
                             options,
                         });
+                        if expose {
+                            let front =
+                                running.pending_choices.front().expect("just pushed choice");
+                            let task_id = running.task_id.as_str();
+                            if !state.tasks.require_input(
+                                task_id,
+                                &front.choice_id,
+                                &front.question,
+                                &front.options,
+                            ) {
+                                running.pending_choices.pop_back();
+                            }
+                        }
                     }
                 }
             }
             return;
         }
-        // Settlement matches by pending choiceId, so it still transitions
-        // INPUT_REQUIRED -> WORKING even if an asking cell backgrounded
-        // after `agent_end` while `WaitForIdle` waits for quiescence.
+        // Settlement removes the matching choiceId; if it was the exposed front
+        // choice, advance to the next queued choice (staying INPUT_REQUIRED) or
+        // resume WORKING once no pending choices remain.
         Some("user_choice_settled") => {
-            let settled_id = event.get("choiceId").and_then(Value::as_str);
-            if running
-                .pending_choice
-                .as_ref()
-                .is_some_and(|pending| Some(pending.choice_id.as_str()) == settled_id)
-            {
-                running.pending_choice = None;
-                let task_id = running.task_id.as_str();
-                state.tasks.resume_working(task_id);
+            if let Some(settled_id) = event.get("choiceId").and_then(Value::as_str) {
+                if let Some(pos) = running
+                    .pending_choices
+                    .iter()
+                    .position(|pending| pending.choice_id == settled_id)
+                {
+                    running.pending_choices.remove(pos);
+                    if pos == 0 {
+                        let task_id = running.task_id.as_str();
+                        if let Some(next) = running.pending_choices.front() {
+                            if !state.tasks.require_input(
+                                task_id,
+                                &next.choice_id,
+                                &next.question,
+                                &next.options,
+                            ) {
+                                running.pending_choices.clear();
+                            }
+                        } else {
+                            state.tasks.resume_working(task_id);
+                        }
+                    }
+                }
             }
             return;
         }
@@ -1752,7 +1814,7 @@ mod tests {
                     cancel_requested: false,
                     run_error: None,
                     started: false,
-                    pending_choice: None,
+                    pending_choices: VecDeque::new(),
                 }),
                 crediting: false,
                 turn: Arc::default(),
@@ -1778,8 +1840,8 @@ mod tests {
             .running
             .as_ref()
             .unwrap()
-            .pending_choice
-            .is_none());
+            .pending_choices
+            .is_empty());
 
         // Task's own turn starts and ends, clearing `crediting` while
         // `WaitForIdle` still waits for background cells to settle.
@@ -1821,8 +1883,8 @@ mod tests {
             .running
             .as_ref()
             .unwrap()
-            .pending_choice
-            .as_ref()
+            .pending_choices
+            .front()
             .expect("pending choice recorded after agent_end");
         assert_eq!(pending.choice_id, "bg-choice-1");
         assert_eq!(pending.options, vec!["Yes".to_string(), "No".to_string()]);
@@ -1843,8 +1905,8 @@ mod tests {
             .running
             .as_ref()
             .unwrap()
-            .pending_choice
-            .is_none());
+            .pending_choices
+            .is_empty());
 
         // Once cancellation has been requested, late choice requests are ignored.
         state
@@ -1872,7 +1934,211 @@ mod tests {
             .running
             .as_ref()
             .unwrap()
-            .pending_choice
-            .is_none());
+            .pending_choices
+            .is_empty());
+    }
+
+    #[test]
+    fn multiple_concurrent_user_choice_requests_queue_fifo_and_advance_on_settlement() {
+        let key = ContextKey {
+            client: "alice".into(),
+            id: "ctx-multi".into(),
+        };
+        let session_id = "sess-multi".to_string();
+        let task_id = "task-multi".to_string();
+        let admission_id = "a2a-admission:multi".to_string();
+
+        let mut state = State::default();
+        state.tasks.admit(
+            &task_id,
+            "alice",
+            Message {
+                message_id: "msg-1".into(),
+                context_id: Some("ctx-multi".into()),
+                task_id: Some(task_id.clone()),
+                role: Role::User,
+                parts: vec![super::super::types::Part::text("concurrent choices")],
+                metadata: None,
+            },
+        );
+        assert!(state.tasks.start(&task_id));
+        state.sessions.insert(session_id.clone(), key.clone());
+        state.contexts.insert(
+            key.clone(),
+            Context {
+                active_session_id: session_id.clone(),
+                session_file: None,
+                running: Some(Running {
+                    task_id: task_id.clone(),
+                    admission_id,
+                    cancel_requested: false,
+                    run_error: None,
+                    started: true,
+                    pending_choices: VecDeque::new(),
+                }),
+                crediting: true,
+                turn: Arc::default(),
+            },
+        );
+        let status_watch = state.tasks.status_watch(&task_id).unwrap();
+
+        // Three distinct choice requests arrive before any is answered.
+        for (cid, question, opts) in [
+            ("c1", "First?", json!(["A", "B"])),
+            ("c2", "Second?", json!(["C", "D"])),
+            ("c3", "Third?", json!(["E", "F"])),
+        ] {
+            apply_session_event(
+                &mut state,
+                &json!({
+                    "activeSessionId": session_id,
+                    "event": {
+                        "type": "user_choice_requested",
+                        "choiceId": cid,
+                        "question": question,
+                        "options": opts,
+                    }
+                }),
+            );
+        }
+
+        // Only the first choice is exposed; c2 and c3 stay queued behind it.
+        assert_eq!(state.tasks.state(&task_id), Some(TaskState::InputRequired));
+        let seq_after_first = status_watch.borrow().1;
+        let snapshot = state.tasks.snapshot(&task_id, None).unwrap();
+        let status_msg = snapshot.status.message.expect("status message");
+        assert_eq!(status_msg.parts[0].text.as_deref(), Some("First?"));
+        assert_eq!(
+            status_msg.parts[1]
+                .data
+                .as_ref()
+                .and_then(|d| d.get("choiceId"))
+                .and_then(Value::as_str),
+            Some("c1")
+        );
+
+        // An out-of-order settlement of queued c2 removes it without disturbing c1.
+        apply_session_event(
+            &mut state,
+            &json!({
+                "activeSessionId": session_id,
+                "event": { "type": "user_choice_settled", "choiceId": "c2" }
+            }),
+        );
+        assert_eq!(state.tasks.state(&task_id), Some(TaskState::InputRequired));
+        assert_eq!(
+            state.contexts[&key]
+                .running
+                .as_ref()
+                .unwrap()
+                .pending_choices
+                .iter()
+                .map(|c| c.choice_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c1", "c3"]
+        );
+
+        // Settling c1 advances directly to c3 in INPUT_REQUIRED (and bumps status_seq).
+        apply_session_event(
+            &mut state,
+            &json!({
+                "activeSessionId": session_id,
+                "event": { "type": "user_choice_settled", "choiceId": "c1" }
+            }),
+        );
+        assert_eq!(state.tasks.state(&task_id), Some(TaskState::InputRequired));
+        assert!(status_watch.borrow().1 > seq_after_first);
+        let snapshot = state.tasks.snapshot(&task_id, None).unwrap();
+        let status_msg = snapshot.status.message.expect("status message for c3");
+        assert_eq!(status_msg.parts[0].text.as_deref(), Some("Third?"));
+        assert_eq!(
+            status_msg.parts[1]
+                .data
+                .as_ref()
+                .and_then(|d| d.get("choiceId"))
+                .and_then(Value::as_str),
+            Some("c3")
+        );
+
+        // Settling the final choice c3 resumes WORKING.
+        apply_session_event(
+            &mut state,
+            &json!({
+                "activeSessionId": session_id,
+                "event": { "type": "user_choice_settled", "choiceId": "c3" }
+            }),
+        );
+        assert_eq!(state.tasks.state(&task_id), Some(TaskState::Working));
+        assert!(state.contexts[&key]
+            .running
+            .as_ref()
+            .unwrap()
+            .pending_choices
+            .is_empty());
+    }
+
+    #[test]
+    fn no_session_server_skips_persisted_contexts_without_touching_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let contexts_path = dir.path().join(CONTEXTS_FILE_NAME);
+        let live_session = dir.path().join("live.jsonl");
+        let stale_session = dir.path().join("missing.jsonl");
+        std::fs::write(&live_session, "{}\n").unwrap();
+
+        let mut persisted = PersistedContexts {
+            version: CONTEXTS_FILE_VERSION,
+            contexts: BTreeMap::new(),
+        };
+        persisted
+            .contexts
+            .entry("alice".into())
+            .or_default()
+            .insert(
+                "ctx-live".into(),
+                live_session.to_string_lossy().to_string(),
+            );
+        persisted.contexts.entry("bob".into()).or_default().insert(
+            "ctx-stale".into(),
+            stale_session.to_string_lossy().to_string(),
+        );
+        write_persisted_contexts(&contexts_path, &persisted).unwrap();
+        let before = std::fs::read_to_string(&contexts_path).unwrap();
+
+        let no_session_create = DaemonCommand::Create {
+            id: None,
+            session_path: None,
+            continue_recent: None,
+            no_session: Some(true),
+            name: None,
+            config: None,
+            telemetry_disabled: None,
+            runtime_metadata: None,
+            lifecycle: None,
+            env: None,
+            launch_env: None,
+            rest: Map::default(),
+        };
+        let (contexts, persist_blocked) = load_initial_contexts(&no_session_create, &contexts_path);
+        assert!(contexts.is_empty());
+        assert!(persist_blocked);
+        assert_eq!(std::fs::read_to_string(&contexts_path).unwrap(), before);
+
+        let durable_create = DaemonCommand::Create {
+            id: None,
+            session_path: None,
+            continue_recent: None,
+            no_session: Some(false),
+            name: None,
+            config: None,
+            telemetry_disabled: None,
+            runtime_metadata: None,
+            lifecycle: None,
+            env: None,
+            launch_env: None,
+            rest: Map::default(),
+        };
+        let (contexts, persist_blocked) = load_initial_contexts(&durable_create, &contexts_path);
+        assert!(!persist_blocked);
+        assert_eq!(contexts.len(), 1);
     }
 }
