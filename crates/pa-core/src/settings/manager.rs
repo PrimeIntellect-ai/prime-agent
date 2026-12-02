@@ -819,9 +819,7 @@ impl SettingsManager {
 
         if discover_defaults {
             for path in collect_auto_theme_entries(&project_dot_prime.join("themes")) {
-                if is_enabled_by_overrides(&path, &project_entries, &project_dot_prime)
-                    && is_enabled_by_overrides(&path, &project_entries, &project_base)
-                {
+                if is_enabled_by_overrides(&path, &project_entries, &project_dot_prime) {
                     resolved.push(path);
                 }
             }
@@ -1650,6 +1648,41 @@ mod tests {
         assert!(!no_defaults.contains(&user_kept));
         assert!(!no_defaults.contains(&proj_kept));
         assert!(no_defaults.contains(&home_sub_theme));
+    }
+
+    #[test]
+    fn resolve_theme_paths_force_includes_dot_prime_sibling_themes() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent_dir = dir.path().join("agent");
+        let cwd = dir.path().join("project");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::create_dir_all(cwd.join(".prime/themes")).unwrap();
+        std::fs::create_dir_all(cwd.join(".prime/agent")).unwrap();
+
+        let keep = cwd.join(".prime/themes/keep.json");
+        let drop = cwd.join(".prime/themes/drop.json");
+        std::fs::write(&keep, r#"{"name":"keep","colors":{}}"#).unwrap();
+        std::fs::write(&drop, r#"{"name":"drop","colors":{}}"#).unwrap();
+        std::fs::write(
+            cwd.join(".prime/agent/settings.json"),
+            serde_json::json!({
+                "themes": ["!*.json", "+themes/keep.json"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let manager = SettingsManager::create(&cwd, &agent_dir);
+        let resolved =
+            manager.resolve_theme_paths(&cwd, &agent_dir, /*discover_defaults*/ true);
+        assert!(
+            resolved.contains(&keep),
+            "+themes/keep.json must re-enable .prime/themes/keep.json after !*.json"
+        );
+        assert!(
+            !resolved.contains(&drop),
+            "!*.json must still exclude .prime/themes/drop.json"
+        );
     }
 
     #[test]

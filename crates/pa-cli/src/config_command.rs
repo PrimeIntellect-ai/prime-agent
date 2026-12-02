@@ -29,13 +29,11 @@ pub fn run() -> i32 {
     let groups = resource_config::build_groups(&resolved);
     let (rows, items) = selector_rows(&groups);
     let selector = ConfigSelector::new(rows);
-    let theme_ctx = pa_tui::theme::ThemeLoadContext {
-        extra_paths: SettingsManager::create(&cwd, &agent_dir)
-            .resolve_theme_paths(&cwd, &agent_dir, /*discover_defaults*/ true),
-        discover_defaults: false,
-        ..Default::default()
-    };
-    let theme = pa_tui::app::load_theme_with_warning(&theme_name, &theme_ctx).theme;
+    let loaded_theme = load_config_theme(&theme_name, &cwd, &agent_dir);
+    if let Some(warning) = loaded_theme.warning {
+        eprintln!("Warning: {warning}");
+    }
+    let theme = loaded_theme.theme;
     // The config selector navigates with the user's effective bindings.
     let keybindings = KeybindingsManager::create(&agent_dir);
     let options = ConfigSelectorOptions::new(theme, keybindings);
@@ -84,6 +82,20 @@ fn selector_rows(
         }
     }
     (rows, items)
+}
+
+fn load_config_theme(
+    theme_name: &str,
+    cwd: &std::path::Path,
+    agent_dir: &std::path::Path,
+) -> pa_tui::theme::LoadedTheme {
+    let theme_ctx = pa_tui::theme::ThemeLoadContext {
+        extra_paths: SettingsManager::create(cwd, agent_dir)
+            .resolve_theme_paths(cwd, agent_dir, /*discover_defaults*/ true),
+        discover_defaults: false,
+        ..Default::default()
+    };
+    pa_tui::app::load_theme_with_warning(theme_name, &theme_ctx)
 }
 
 #[cfg(test)]
@@ -137,5 +149,24 @@ mod tests {
             other => panic!("expected an item row, got {other:?}"),
         }
         assert_eq!(items.len(), 1);
+    }
+
+    #[test]
+    fn load_config_theme_surfaces_warning_for_corrupt_custom_theme() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent_dir = dir.path().join("agent");
+        let themes_dir = agent_dir.join("themes");
+        std::fs::create_dir_all(&themes_dir).expect("themes dir");
+        std::fs::write(themes_dir.join("broken.json"), "{not valid json").expect("broken theme");
+
+        let loaded = load_config_theme("broken", dir.path(), &agent_dir);
+        assert!(
+            loaded
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains(r#"Failed to load theme "broken""#)),
+            "expected corrupt-theme warning, got: {:?}",
+            loaded.warning
+        );
     }
 }
