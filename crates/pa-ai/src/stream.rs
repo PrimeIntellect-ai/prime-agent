@@ -14,6 +14,51 @@ fn resolve_provider(api: &str) -> Result<Arc<dyn crate::registry::Provider>, Pro
         .ok_or_else(|| ProviderError::Message(format!("No API provider registered for api: {api}")))
 }
 
+fn message_chars(message: &crate::types::Message) -> u64 {
+    match message {
+        crate::types::Message::User(user) => match &user.content {
+            crate::types::UserMessageContent::Text(text) => text.chars().count() as u64,
+            crate::types::UserMessageContent::Blocks(blocks) => user_content_block_chars(blocks),
+        },
+        crate::types::Message::Assistant(assistant) => assistant
+            .content
+            .iter()
+            .map(|block| match block {
+                crate::types::AssistantContent::Text(text) => text.text.chars().count() as u64,
+                crate::types::AssistantContent::Thinking(thinking) => {
+                    thinking.thinking.chars().count() as u64
+                }
+                crate::types::AssistantContent::ToolCall(call) => {
+                    call.name.chars().count() as u64
+                        + serde_json::to_string(&call.arguments)
+                            .map_or(0, |json| json.chars().count() as u64)
+                }
+            })
+            .sum(),
+        crate::types::Message::ToolResult(result) => user_content_block_chars(&result.content),
+    }
+}
+
+fn message_timestamp(message: &crate::types::Message) -> u64 {
+    match message {
+        crate::types::Message::User(user) => user.timestamp,
+        crate::types::Message::Assistant(assistant) => assistant.timestamp,
+        crate::types::Message::ToolResult(result) => result.timestamp,
+    }
+}
+
+fn calculate_usage_tokens(usage: &crate::types::Usage) -> u64 {
+    if usage.total_tokens > 0 {
+        usage.total_tokens
+    } else {
+        usage
+            .input
+            .saturating_add(usage.output)
+            .saturating_add(usage.cache_read)
+            .saturating_add(usage.cache_write)
+    }
+}
+
 /// Estimate a request's input tokens before it is sent: chars/4 over the text the provider will
 /// serialize, images at 1,200 tokens each (the session engine's compaction policy, restated:
 /// `pa-core` cannot be a dependency here).
@@ -33,32 +78,53 @@ fn estimated_input_tokens(context: &Context) -> u64 {
         );
     }
     for message in &context.messages {
-        chars = chars.saturating_add(match message {
-            crate::types::Message::User(user) => match &user.content {
-                crate::types::UserMessageContent::Text(text) => text.chars().count() as u64,
-                crate::types::UserMessageContent::Blocks(blocks) => {
-                    user_content_block_chars(blocks)
-                }
-            },
-            crate::types::Message::Assistant(assistant) => assistant
-                .content
-                .iter()
-                .map(|block| match block {
-                    crate::types::AssistantContent::Text(text) => text.text.chars().count() as u64,
-                    crate::types::AssistantContent::Thinking(thinking) => {
-                        thinking.thinking.chars().count() as u64
-                    }
-                    crate::types::AssistantContent::ToolCall(call) => {
-                        call.name.chars().count() as u64
-                            + serde_json::to_string(&call.arguments)
-                                .map_or(0, |json| json.chars().count() as u64)
-                    }
-                })
-                .sum(),
-            crate::types::Message::ToolResult(result) => user_content_block_chars(&result.content),
-        });
+        chars = chars.saturating_add(message_chars(message));
     }
     chars.div_ceil(4)
+}
+
+/// Input tokens used to budget an outgoing request against `model.context_window`.
+///
+/// On an ordinary continuation for the same `(provider, model)` where a prior
+/// settled assistant reply carries non-zero provider-reported usage (discussion
+/// #4103), anchor on that reported usage (which already covers the system prompt,
+/// tools, and messages through that reply) and add only the chars/4 estimate of
+/// the unsent trailing messages. Ignore usage anchors from failed/aborted turns,
+/// different models, or turns that predate an earlier message in the context
+/// (for example a `CompactionSummary` user message whose timestamp is newer than
+/// kept pre-compaction turns). Fall back to the full character estimate when no
+/// valid anchor exists.
+fn budgeted_input_tokens(model: &Model, context: &Context) -> u64 {
+    for (index, message) in context.messages.iter().enumerate().rev() {
+        let crate::types::Message::Assistant(assistant) = message else {
+            continue;
+        };
+        if matches!(
+            assistant.stop_reason,
+            crate::types::StopReason::Aborted | crate::types::StopReason::Error
+        ) {
+            continue;
+        }
+        if assistant.provider != model.provider || assistant.model != model.id {
+            continue;
+        }
+        let anchor_tokens = calculate_usage_tokens(&assistant.usage);
+        if anchor_tokens == 0 {
+            continue;
+        }
+        if context.messages[..index]
+            .iter()
+            .any(|earlier| message_timestamp(earlier) > assistant.timestamp)
+        {
+            continue;
+        }
+        let unsent_delta_chars: u64 = context.messages[index + 1..]
+            .iter()
+            .map(message_chars)
+            .fold(0u64, u64::saturating_add);
+        return anchor_tokens.saturating_add(unsent_delta_chars.div_ceil(4));
+    }
+    estimated_input_tokens(context)
 }
 
 /// Text chars plus 4,800 per image (1,200 tokens) — the session engine's
@@ -97,7 +163,7 @@ pub fn clamped_request_max_tokens(model: &Model, context: &Context, requested: u
     }
     let available = model
         .context_window
-        .saturating_sub(estimated_input_tokens(context));
+        .saturating_sub(budgeted_input_tokens(model, context));
     if requested > available && available > 0 {
         available
     } else {
@@ -537,5 +603,181 @@ mod tests {
         };
         // 1 (system) + 2 + 1_200 + 2 + ceil((5 + 12) / 4) = 5 + 1_200 + 2
         assert_eq!(estimated_input_tokens(&context), 1 + 2 + 1_200 + 2 + 5 + 2);
+    }
+
+    fn settled_assistant(
+        model: &Model,
+        total_tokens: u64,
+        stop_reason: crate::types::StopReason,
+        timestamp: u64,
+    ) -> crate::types::Message {
+        crate::types::Message::Assistant(crate::types::AssistantMessage {
+            content: vec![crate::types::AssistantContent::Text(
+                crate::types::TextContent {
+                    text: "ack".into(),
+                    text_signature: None,
+                    rest: serde_json::Map::new(),
+                },
+            )],
+            api: model.api.clone(),
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            response_model: None,
+            response_id: None,
+            diagnostics: None,
+            usage: crate::types::Usage {
+                input: total_tokens.saturating_sub(1),
+                output: u64::from(total_tokens > 0),
+                cache_read: 0,
+                cache_write: 0,
+                total_tokens,
+                cost: crate::types::UsageCost::default(),
+            },
+            stop_reason,
+            stop_reason_raw: None,
+            error_message: None,
+            timestamp,
+            rest: serde_json::Map::new(),
+        })
+    }
+
+    fn clamped_for_test(model: &Model, context: &Context, requested: u64) -> u64 {
+        let mut opts = StreamOptions {
+            max_tokens: Some(requested),
+            ..Default::default()
+        };
+        clamp_output_budget(model, context, Some(&mut opts));
+        opts.max_tokens.unwrap_or(requested)
+    }
+
+    #[test]
+    fn continuation_budgets_from_provider_usage_plus_unsent_delta() {
+        // Discussion #4103 repro: 65,536-token window, 4,096 max output.
+        // Turn 1 sends 256,936 ASCII 'a' chars (~64,234 char-estimated tokens),
+        // leaving room for ~1,302 before tool/system overhead or ~104 with overhead.
+        // The provider reports 40,001 actual tokens. On Turn 2 ("ack once more"),
+        // budgeting from provider usage + unsent delta (40,001 + 4 = 40,005) leaves
+        // 25,531 tokens of headroom, so the full 4,096 output budget survives.
+        let model = test_model(65_536, 4_096);
+        let turn1 = Context {
+            system_prompt: Some("Reply with ack.".into()),
+            messages: vec![crate::types::Message::User(crate::types::UserMessage {
+                content: crate::types::UserMessageContent::Text("a".repeat(256_936)),
+                timestamp: 1,
+                rest: serde_json::Map::new(),
+            })],
+            tools: None,
+        };
+        assert_eq!(clamped_for_test(&model, &turn1, 4_096), 1_298);
+
+        let mut turn2 = turn1;
+        turn2.messages.push(settled_assistant(
+            &model,
+            40_001,
+            crate::types::StopReason::Stop,
+            2,
+        ));
+        turn2
+            .messages
+            .push(crate::types::Message::User(crate::types::UserMessage {
+                content: crate::types::UserMessageContent::Text("ack once more".into()),
+                timestamp: 3,
+                rest: serde_json::Map::new(),
+            }));
+        assert_eq!(budgeted_input_tokens(&model, &turn2), 40_005);
+        assert_eq!(clamped_for_test(&model, &turn2, 4_096), 4_096);
+
+        // A large unsent delta after the usage anchor still clamps accurately.
+        let mut turn2_heavy = turn2.clone();
+        turn2_heavy
+            .messages
+            .push(crate::types::Message::User(crate::types::UserMessage {
+                content: crate::types::UserMessageContent::Text("b".repeat(100_000)),
+                timestamp: 4,
+                rest: serde_json::Map::new(),
+            }));
+        assert_eq!(budgeted_input_tokens(&model, &turn2_heavy), 65_005);
+        assert_eq!(clamped_for_test(&model, &turn2_heavy, 4_096), 531);
+    }
+
+    #[test]
+    fn continuation_anchor_ignores_error_aborted_model_change_and_pre_compaction_usage() {
+        let model = test_model(65_536, 4_096);
+        let base_user = crate::types::Message::User(crate::types::UserMessage {
+            content: crate::types::UserMessageContent::Text("a".repeat(256_936)),
+            timestamp: 10,
+            rest: serde_json::Map::new(),
+        });
+        let follow_up = crate::types::Message::User(crate::types::UserMessage {
+            content: crate::types::UserMessageContent::Text("next".into()),
+            timestamp: 30,
+            rest: serde_json::Map::new(),
+        });
+
+        // Error and aborted replies are never valid usage anchors.
+        for stop_reason in [
+            crate::types::StopReason::Error,
+            crate::types::StopReason::Aborted,
+        ] {
+            let ctx = Context {
+                system_prompt: None,
+                messages: vec![
+                    base_user.clone(),
+                    settled_assistant(&model, 40_001, stop_reason, 20),
+                    follow_up.clone(),
+                ],
+                tools: None,
+            };
+            assert_eq!(
+                budgeted_input_tokens(&model, &ctx),
+                estimated_input_tokens(&ctx)
+            );
+        }
+
+        // Usage from a different model/provider is never reused across tokenizers.
+        let mut other_model = model.clone();
+        other_model.id = "other-model".into();
+        let ctx_other = Context {
+            system_prompt: None,
+            messages: vec![
+                base_user,
+                settled_assistant(&other_model, 40_001, crate::types::StopReason::Stop, 20),
+                follow_up,
+            ],
+            tools: None,
+        };
+        assert_eq!(
+            budgeted_input_tokens(&model, &ctx_other),
+            estimated_input_tokens(&ctx_other)
+        );
+
+        // Pre-compaction assistant usage whose timestamp predates an earlier
+        // CompactionSummary user message is ignored so post-compaction headroom
+        // is not artificially shrunk by stale pre-compaction usage.
+        let compaction_summary = crate::types::Message::User(crate::types::UserMessage {
+            content: crate::types::UserMessageContent::Text("summary".into()),
+            timestamp: 100,
+            rest: serde_json::Map::new(),
+        });
+        let pre_compaction_assistant =
+            settled_assistant(&model, 64_500, crate::types::StopReason::Stop, 20);
+        let ctx_compacted = Context {
+            system_prompt: None,
+            messages: vec![
+                compaction_summary,
+                pre_compaction_assistant,
+                crate::types::Message::User(crate::types::UserMessage {
+                    content: crate::types::UserMessageContent::Text("continue".into()),
+                    timestamp: 101,
+                    rest: serde_json::Map::new(),
+                }),
+            ],
+            tools: None,
+        };
+        assert_eq!(
+            budgeted_input_tokens(&model, &ctx_compacted),
+            estimated_input_tokens(&ctx_compacted)
+        );
+        assert_eq!(clamped_for_test(&model, &ctx_compacted, 4_096), 4_096);
     }
 }
