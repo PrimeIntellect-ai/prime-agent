@@ -10,11 +10,12 @@ use serde_json::{json, Value};
 
 struct A2a {
     child: Child,
-    _home: tempfile::TempDir,
+    home: Option<tempfile::TempDir>,
     socket: std::path::PathBuf,
     addr: String,
     token: String,
     token_file: Option<std::path::PathBuf>,
+    shutdown_daemon: bool,
 }
 
 impl A2a {
@@ -35,6 +36,16 @@ impl A2a {
         args: &[&str],
     ) -> Self {
         let home = tempfile::TempDir::new().unwrap();
+        Self::spawn_in_home(home, script, child_script, env, args)
+    }
+
+    fn spawn_in_home(
+        home: tempfile::TempDir,
+        script: &Value,
+        child_script: Option<&Value>,
+        env: &[(&str, &str)],
+        args: &[&str],
+    ) -> Self {
         let agent_dir = home.path().join(".prime/agent");
         std::fs::create_dir_all(&agent_dir).unwrap();
         let socket = home.path().join("daemon.sock");
@@ -102,12 +113,29 @@ impl A2a {
             .to_string();
         A2a {
             child,
-            _home: home,
+            home: Some(home),
             socket,
             addr: addr.unwrap(),
             token,
             token_file,
+            shutdown_daemon: true,
         }
+    }
+
+    fn home_path(&self) -> &std::path::Path {
+        self.home.as_ref().expect("home dir").path()
+    }
+
+    /// Stop only the A2A server process (leaving the daemon, sessions, and
+    /// `<agent_dir>/a2a-contexts.json` intact) and start a fresh server in the
+    /// same home directory.
+    fn restart(mut self, script: &Value, env: &[(&str, &str)], args: &[&str]) -> Self {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.shutdown_daemon = false;
+        let home = self.home.take().expect("home dir");
+        drop(self);
+        Self::spawn_in_home(home, script, None, env, args)
     }
 
     /// One HTTP/1.0 exchange (the server closes after the reply, so an SSE
@@ -257,7 +285,9 @@ impl Drop for A2a {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = self.daemon(&json!({ "type": "shutdown" }));
+        if self.shutdown_daemon {
+            let _ = self.daemon(&json!({ "type": "shutdown" }));
+        }
     }
 }
 
@@ -873,4 +903,224 @@ fn a_client_that_accepts_none_of_the_output_modes_gets_no_task() {
     )["result"]["task"]
         .clone();
     assert_eq!(state(&accepted), "TASK_STATE_COMPLETED", "{accepted}");
+}
+
+fn task_answer_params(task_id: &str, context_id: Option<&str>, parts: &Value) -> Value {
+    let mut message = json!({
+        "messageId": "choice-answer",
+        "role": "ROLE_USER",
+        "taskId": task_id,
+        "parts": parts,
+    });
+    if let Some(context_id) = context_id {
+        message["contextId"] = json!(context_id);
+    }
+    json!({ "message": message })
+}
+
+#[test]
+fn ask_user_choice_round_trips_through_input_required_and_validates_selection() {
+    let ask_first = r#"from pathlib import Path
+idx = await rlm.ask_user_choice("Which database?", ["Postgres", "SQLite"])
+Path("chosen_first.txt").write_text(str(idx))
+print(f"CHOSEN={idx}")
+"#;
+    let ask_second = r#"from pathlib import Path
+idx = await rlm.ask_user_choice("Pick mode?", ["Fast", "Safe"])
+Path("chosen_second.txt").write_text(str(idx))
+print(f"CHOSEN2={idx}")
+"#;
+    let server = A2a::start(
+        &json!({ "engine": "faux", "responses": [
+            { "content": [
+                { "type": "text", "text": "Need your input." },
+                { "type": "toolCall", "name": "ipython", "arguments": { "code": ask_first } },
+            ] },
+            "First choice recorded.",
+            { "content": [
+                { "type": "toolCall", "name": "ipython", "arguments": { "code": ask_second } },
+            ] },
+            "Second choice recorded.",
+        ] }),
+        None,
+        &[],
+    );
+
+    // 1. Blocking SendMessage returns once the task transitions to INPUT_REQUIRED.
+    let paused = server.send("configure db", None, &json!({}))["result"]["task"].clone();
+    assert_eq!(state(&paused), "TASK_STATE_INPUT_REQUIRED", "{paused}");
+    let first_id = paused["id"].as_str().unwrap().to_string();
+    let context_id = paused["contextId"].as_str().unwrap().to_string();
+    let prompt_msg = &paused["status"]["message"];
+    assert_eq!(prompt_msg["parts"][0]["text"], "Which database?");
+    let choice_data = &prompt_msg["parts"][1]["data"];
+    let choice_id = choice_data["choiceId"].as_str().unwrap().to_string();
+    assert!(!choice_id.is_empty());
+    assert_eq!(choice_data["question"], "Which database?");
+    assert_eq!(choice_data["options"], json!(["Postgres", "SQLite"]));
+
+    // 2. Invalid / out-of-range selections return JSON-RPC errors without mutating state.
+    for bad_parts in [
+        json!([{ "data": { "choiceIndex": 5 } }]),
+        json!([{ "data": { "choiceIndex": -1 } }]),
+        json!([{ "data": { "choiceId": "wrong-choice", "choiceIndex": 0 } }]),
+        json!([{ "text": "MySQL" }]),
+        json!([{ "text": "2" }]),
+    ] {
+        let error = server.rpc(
+            "SendMessage",
+            &task_answer_params(&first_id, Some(&context_id), &bad_parts),
+        );
+        assert_eq!(error["error"]["code"], -32602, "{bad_parts} -> {error}");
+        let still = server.rpc("GetTask", &json!({ "id": first_id }))["result"].clone();
+        assert_eq!(state(&still), "TASK_STATE_INPUT_REQUIRED", "{still}");
+    }
+
+    // 3. Valid structured Part::data answer via SendStreamingMessage transitions
+    //    INPUT_REQUIRED -> WORKING -> COMPLETED.
+    let frames = server.sse(
+        "SendStreamingMessage",
+        &task_answer_params(
+            &first_id,
+            Some(&context_id),
+            &json!([{ "data": { "choiceId": choice_id, "choiceIndex": 1 } }]),
+        ),
+    );
+    let states: Vec<&str> = frames
+        .iter()
+        .map(frame_state)
+        .filter(|s| !s.is_empty())
+        .collect();
+    assert!(states.contains(&"TASK_STATE_WORKING"), "{frames:?}");
+    assert_eq!(
+        states.last().copied(),
+        Some("TASK_STATE_COMPLETED"),
+        "{frames:?}"
+    );
+    let completed = server.rpc("GetTask", &json!({ "id": first_id }))["result"].clone();
+    assert_eq!(state(&completed), "TASK_STATE_COMPLETED", "{completed}");
+    assert!(
+        artifact_text(&completed).contains("First choice recorded."),
+        "{completed}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(server.home_path().join("chosen_first.txt")).unwrap(),
+        "1"
+    );
+
+    // 4. Second task answered with exact option label text via blocking SendMessage(taskId).
+    let paused_second =
+        server.send("pick mode", Some(&context_id), &json!({}))["result"]["task"].clone();
+    assert_eq!(
+        state(&paused_second),
+        "TASK_STATE_INPUT_REQUIRED",
+        "{paused_second}"
+    );
+    let second_id = paused_second["id"].as_str().unwrap();
+    let done_second = server.rpc(
+        "SendMessage",
+        &task_answer_params(second_id, None, &json!([{ "text": "Fast" }])),
+    )["result"]["task"]
+        .clone();
+    assert_eq!(state(&done_second), "TASK_STATE_COMPLETED", "{done_second}");
+    assert_eq!(artifact_text(&done_second), "Second choice recorded.");
+    assert_eq!(
+        std::fs::read_to_string(server.home_path().join("chosen_second.txt")).unwrap(),
+        "0"
+    );
+}
+
+#[test]
+fn server_restart_revives_persisted_context_against_existing_session_file() {
+    let script = json!({ "engine": "faux", "responses": ["turn one", "turn two"] });
+    let env = [("PRIME_AGENT_A2A_TOKEN", "restart-secret")];
+    let server = A2a::start(&script, None, &env);
+
+    let first =
+        server.send("first prompt", Some("ctx-persist"), &json!({}))["result"]["task"].clone();
+    assert_eq!(state(&first), "TASK_STATE_COMPLETED", "{first}");
+    assert_eq!(artifact_text(&first), "turn one");
+
+    let sessions_before = server.sessions();
+    assert_eq!(sessions_before.len(), 1, "{sessions_before:?}");
+    let session_file = sessions_before[0]["sessionFile"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(std::path::Path::new(&session_file).is_file());
+
+    let contexts_file = server.home_path().join(".prime/agent/a2a-contexts.json");
+    assert!(contexts_file.is_file(), "persisted context map written");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(&contexts_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    // Restart only the A2A server process; the daemon and a2a-contexts.json persist.
+    let restarted = server.restart(&script, &env, &[]);
+    let second =
+        restarted.send("second prompt", Some("ctx-persist"), &json!({}))["result"]["task"].clone();
+    assert_eq!(state(&second), "TASK_STATE_COMPLETED", "{second}");
+    assert_eq!(artifact_text(&second), "turn two");
+
+    let sessions_after = restarted.sessions();
+    assert_eq!(
+        sessions_after.len(),
+        1,
+        "restart revived the existing session instead of spawning a blank one: {sessions_after:?}"
+    );
+    assert_eq!(sessions_after[0]["sessionFile"], session_file);
+    let log = std::fs::read_to_string(&session_file).unwrap();
+    assert!(log.contains("first prompt"), "prior turn preserved: {log}");
+    assert!(log.contains("second prompt"), "new turn appended: {log}");
+}
+
+#[test]
+fn rlm_heartbeat_create_is_blocked_in_a2a_sessions() {
+    let try_heartbeat = r#"from pathlib import Path
+import rlm
+try:
+    await rlm.host_request("rlm_heartbeat.create", {"instruction": "ping", "interval": "5m"})
+    Path("hb_result.txt").write_text("UNEXPECTED_SUCCESS")
+except Exception as exc:
+    Path("hb_result.txt").write_text(f"ERROR:{exc}")
+print("CHECKED")
+"#;
+    let server = A2a::start(
+        &json!({ "engine": "faux", "responses": [
+            { "content": [
+                { "type": "toolCall", "name": "ipython", "arguments": { "code": try_heartbeat } },
+            ] },
+            "heartbeat refused cleanly",
+        ] }),
+        None,
+        &[],
+    );
+    let task = server.send("set a heartbeat", None, &json!({}))["result"]["task"].clone();
+    assert_eq!(state(&task), "TASK_STATE_COMPLETED", "{task}");
+    assert_eq!(artifact_text(&task), "heartbeat refused cleanly");
+
+    let recorded = std::fs::read_to_string(server.home_path().join("hb_result.txt")).unwrap();
+    assert!(
+        recorded.starts_with("ERROR:")
+            && recorded.contains(
+                "heartbeats are unavailable in A2A mode because A2A task streams close at terminal state"
+            ),
+        "unexpected heartbeat outcome: {recorded}"
+    );
+    let catalog = server.daemon(&json!({ "type": "heartbeats_list" }));
+    assert_eq!(catalog["success"], true, "{catalog}");
+    assert_eq!(
+        catalog["data"]["heartbeats"].as_array().map(Vec::len),
+        Some(0),
+        "no heartbeat leaked into the daemon catalog: {catalog}"
+    );
 }

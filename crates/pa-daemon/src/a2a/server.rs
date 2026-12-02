@@ -15,22 +15,34 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use pa_types::daemon::{DaemonCommand, DaemonResponse, PromptInput};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tokio::sync::broadcast;
 
 use super::jsonrpc::{self, A2aError};
 use super::tasks::{ContextKey, SubscribeError, Tasks};
 use super::types::{
-    prompt_text, ListTasksParams, PartsError, Role, SendMessageRequest, StreamResponse, Task,
-    TaskQuery, TaskState,
+    parse_choice_selection, prompt_text, ChoiceSelectionError, ListTasksParams, Part, PartsError,
+    Role, SendMessageConfiguration, SendMessageRequest, StreamResponse, Task, TaskQuery, TaskState,
 };
 use crate::acp::daemon::{
     acquire_session_input_pause, attach_daemon_session, create_daemon_session,
     release_session_input_pause, stop_session_work, summary_str, DaemonLink, LinkFrame,
 };
 
+const CONTEXTS_FILE_NAME: &str = "a2a-contexts.json";
+const CONTEXTS_FILE_VERSION: u32 = 1;
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PersistedContexts {
+    version: u32,
+    contexts: BTreeMap<String, BTreeMap<String, String>>,
+}
+
 pub struct A2aOptions {
     pub socket_path: PathBuf,
+    /// Agent state directory (`<agent_dir>/a2a-contexts.json` lives here).
+    pub agent_dir: PathBuf,
     pub bind_host: String,
     pub bind_port: u16,
     /// Client name -> bearer token. A client sees only the tasks and
@@ -57,6 +69,12 @@ pub(crate) enum Reply {
     Stream(Value, Box<Task>, broadcast::Receiver<StreamResponse>),
 }
 
+#[derive(Debug, Clone)]
+struct PendingChoice {
+    choice_id: String,
+    options: Vec<String>,
+}
+
 struct Running {
     task_id: String,
     admission_id: String,
@@ -68,6 +86,9 @@ struct Running {
     /// The task's own prompt run has started: continuations before it
     /// belong to whatever ran ahead of the task.
     started: bool,
+    /// The pending `rlm.ask_user_choice` holding this task in
+    /// `TASK_STATE_INPUT_REQUIRED`.
+    pending_choice: Option<PendingChoice>,
 }
 
 struct Context {
@@ -98,6 +119,12 @@ pub(crate) struct Server {
     state: Mutex<State>,
     create: DaemonCommand,
     max_contexts: usize,
+    contexts_path: PathBuf,
+    /// Set when an existing `a2a-contexts.json` could not be loaded: we
+    /// warn and run in-memory without clobbering the file on disk.
+    persist_blocked: bool,
+    /// Serializes atomic snapshots to `contexts_path`.
+    persist_lock: tokio::sync::Mutex<()>,
     /// Held while a new context is counted against the cap and admitted.
     new_contexts: tokio::sync::Mutex<()>,
 }
@@ -107,12 +134,21 @@ impl Server {
         link: Arc<DaemonLink>,
         create: DaemonCommand,
         max_contexts: usize,
+        contexts_path: PathBuf,
     ) -> Arc<Self> {
+        let (contexts, persist_blocked) = load_persisted_contexts(&contexts_path);
+        let state = State {
+            contexts,
+            ..State::default()
+        };
         Arc::new(Self {
             link,
-            state: Mutex::new(State::default()),
-            create,
+            state: Mutex::new(state),
+            create: ensure_a2a_execution_mode(create),
             max_contexts,
+            contexts_path,
+            persist_blocked,
+            persist_lock: tokio::sync::Mutex::new(()),
             new_contexts: tokio::sync::Mutex::new(()),
         })
     }
@@ -197,11 +233,54 @@ impl Server {
                 context.crediting = false;
                 return;
             }
+            // Settlement matches by pending choiceId, so it still transitions
+            // INPUT_REQUIRED -> WORKING even if an asking cell backgrounded
+            // after `agent_end` while `WaitForIdle` waits for quiescence.
+            Some("user_choice_settled") => {
+                let settled_id = event.get("choiceId").and_then(Value::as_str);
+                if running
+                    .pending_choice
+                    .as_ref()
+                    .is_some_and(|pending| Some(pending.choice_id.as_str()) == settled_id)
+                {
+                    running.pending_choice = None;
+                    let task_id = running.task_id.as_str();
+                    state.tasks.resume_working(task_id);
+                }
+                return;
+            }
             _ if !context.crediting => return,
             _ => {}
         }
         let task_id = running.task_id.as_str();
         match event.get("type").and_then(Value::as_str) {
+            Some("user_choice_requested") if !running.cancel_requested => {
+                let choice_id = event.get("choiceId").and_then(Value::as_str);
+                let question = event.get("question").and_then(Value::as_str);
+                let options: Option<Vec<String>> = event
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| item.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .filter(|items: &Vec<String>| !items.is_empty());
+                if let (Some(choice_id), Some(question), Some(options)) =
+                    (choice_id, question, options)
+                {
+                    if state
+                        .tasks
+                        .require_input(task_id, choice_id, question, &options)
+                    {
+                        running.pending_choice = Some(PendingChoice {
+                            choice_id: choice_id.to_string(),
+                            options,
+                        });
+                    }
+                }
+            }
             Some("turn_end") => {
                 let failed = message
                     .filter(|message| {
@@ -354,19 +433,6 @@ impl Server {
                 "a client message has the user role",
             ));
         }
-        let text = match prompt_text(&message.parts) {
-            Ok(text) => text,
-            Err(PartsError::Invalid(reason)) => {
-                return Reply::Json(jsonrpc::invalid_params(&id, "message.parts", reason))
-            }
-            Err(PartsError::NotText) => {
-                return Reply::Json(jsonrpc::a2a_error(
-                    &id,
-                    A2aError::ContentTypeNotSupported,
-                    Some(json!({ "supported": super::http::INPUT_MODE })),
-                ))
-            }
-        };
         // Every reply part is the card's one output mode; a client that takes
         // none of it gets no task (the error table's "implied for an artifact").
         if !config.accepts_output(super::http::OUTPUT_MODE) {
@@ -385,13 +451,31 @@ impl Server {
         }
         message.context_id = message.context_id.filter(|context| !context.is_empty());
         if let Some(referenced) = message.task_id.as_deref().filter(|task| !task.is_empty()) {
-            return Reply::Json(self.refuse_task_message(
-                &id,
-                client,
-                referenced,
-                message.context_id.as_deref(),
-            ));
+            return self
+                .continue_task_message(
+                    id,
+                    client,
+                    referenced,
+                    message.context_id.as_deref(),
+                    &message.parts,
+                    &config,
+                    streaming,
+                )
+                .await;
         }
+        let text = match prompt_text(&message.parts) {
+            Ok(text) => text,
+            Err(PartsError::Invalid(reason)) => {
+                return Reply::Json(jsonrpc::invalid_params(&id, "message.parts", reason))
+            }
+            Err(PartsError::NotText) => {
+                return Reply::Json(jsonrpc::a2a_error(
+                    &id,
+                    A2aError::ContentTypeNotSupported,
+                    Some(json!({ "supported": super::http::INPUT_MODE })),
+                ))
+            }
+        };
         let context = ContextKey {
             client: client.to_string(),
             id: message
@@ -420,7 +504,7 @@ impl Server {
             ));
         }
         let task_id = uuid::Uuid::new_v4().to_string();
-        let (first, frames, mut terminal) = {
+        let (first, frames, mut status_watch) = {
             let mut state = self.state();
             if state.shutting_down {
                 return Reply::Json(server_error(
@@ -446,8 +530,8 @@ impl Server {
                 .tasks
                 .subscribe(&task_id, config.history_length)
                 .expect("an admitted task is live");
-            let terminal = state.tasks.terminal_watch(&task_id).expect("admitted");
-            (first, frames, terminal)
+            let status_watch = state.tasks.status_watch(&task_id).expect("admitted");
+            (first, frames, status_watch)
         };
         drop(new_context_gate);
         tokio::spawn(Arc::clone(self).run_task(task_id.clone(), context, text));
@@ -455,7 +539,9 @@ impl Server {
             return Reply::Stream(id, Box::new(first), frames);
         }
         if !config.return_immediately {
-            let _ = terminal.wait_for(|terminal| *terminal).await;
+            let _ = status_watch
+                .wait_for(|(state, _)| state.is_terminal() || *state == TaskState::InputRequired)
+                .await;
         }
         let snapshot = self.state().tasks.snapshot(&task_id, config.history_length);
         Reply::Json(match snapshot {
@@ -464,53 +550,186 @@ impl Server {
         })
     }
 
-    /// A message naming a `taskId`. Its context is the task's;
-    /// a different `contextId` is rejected. A task is one turn here, so
-    /// continuing one is refused: a terminal task takes no more messages,
-    /// and a running one has no mid-turn input surface.
-    fn refuse_task_message(
+    /// A message naming a `taskId`. Its context is the task's; a different
+    /// `contextId` is rejected. When the task is in `TASK_STATE_INPUT_REQUIRED`,
+    /// the message answers the pending `rlm.ask_user_choice`; otherwise
+    /// continuing a task is refused.
+    #[allow(clippy::too_many_arguments)]
+    async fn continue_task_message(
         &self,
-        id: &Value,
+        id: Value,
         client: &str,
         task_id: &str,
         context_id: Option<&str>,
-    ) -> Value {
-        let state = self.state();
-        let (Some(task_state), Some(task_context)) = (
-            state.tasks.state(task_id),
-            state
-                .tasks
-                .context(task_id)
-                .map(|context| context.id.as_str()),
-        ) else {
-            return task_not_found(id, task_id);
+        parts: &[Part],
+        config: &SendMessageConfiguration,
+        streaming: bool,
+    ) -> Reply {
+        let prepared = {
+            let state = self.state();
+            let (Some(task_state), Some(task_context_key)) = (
+                state.tasks.state(task_id),
+                state.tasks.context(task_id).cloned(),
+            ) else {
+                return Reply::Json(task_not_found(&id, task_id));
+            };
+            // Another client's task answers like an unknown one.
+            if !state.tasks.owned(client, task_id) {
+                return Reply::Json(task_not_found(&id, task_id));
+            }
+            if context_id.is_some_and(|context_id| context_id != task_context_key.id) {
+                return Reply::Json(jsonrpc::invalid_params(
+                    &id,
+                    "message.contextId",
+                    "the contextId does not match the task's context",
+                ));
+            }
+            if task_state != TaskState::InputRequired {
+                let reason = if task_state.is_terminal() {
+                    "the task is terminal; send a new message on its context"
+                } else {
+                    "the task is running and takes no more input; send a new message on its context"
+                };
+                return Reply::Json(jsonrpc::a2a_error(
+                    &id,
+                    A2aError::UnsupportedOperation,
+                    Some(json!({
+                        "taskId": task_id,
+                        "contextId": task_context_key.id,
+                        "reason": reason,
+                    })),
+                ));
+            }
+            let Some(context) = state.contexts.get(&task_context_key) else {
+                return Reply::Json(task_not_found(&id, task_id));
+            };
+            let Some(pending) = context
+                .running
+                .as_ref()
+                .filter(|running| running.task_id == task_id)
+                .and_then(|running| running.pending_choice.as_ref())
+            else {
+                return Reply::Json(jsonrpc::a2a_error(
+                    &id,
+                    A2aError::UnsupportedOperation,
+                    Some(json!({
+                        "taskId": task_id,
+                        "contextId": task_context_key.id,
+                        "reason": "the task has no pending input request",
+                    })),
+                ));
+            };
+            let index = match parse_choice_selection(parts, &pending.options, &pending.choice_id) {
+                Ok(index) => index,
+                Err(ChoiceSelectionError::Invalid(reason)) => {
+                    return Reply::Json(jsonrpc::invalid_params(&id, "message.parts", &reason))
+                }
+                Err(ChoiceSelectionError::UnsupportedMedia) => {
+                    return Reply::Json(jsonrpc::a2a_error(
+                        &id,
+                        A2aError::ContentTypeNotSupported,
+                        Some(json!({ "supported": super::http::INPUT_MODE })),
+                    ))
+                }
+            };
+            let status_watch = state.tasks.status_watch(task_id).expect("live task");
+            let before_seq = status_watch.borrow().1;
+            let stream = if streaming {
+                match state.tasks.subscribe(task_id, config.history_length) {
+                    Ok(pair) => Some(pair),
+                    Err(SubscribeError::NotFound) => {
+                        return Reply::Json(task_not_found(&id, task_id))
+                    }
+                    Err(SubscribeError::Terminal) => {
+                        return Reply::Json(jsonrpc::a2a_error(
+                            &id,
+                            A2aError::UnsupportedOperation,
+                            Some(json!({
+                                "taskId": task_id,
+                                "contextId": task_context_key.id,
+                                "reason": "the task is terminal; send a new message on its context",
+                            })),
+                        ))
+                    }
+                }
+            } else {
+                None
+            };
+            (
+                task_context_key.id,
+                context.active_session_id.clone(),
+                pending.choice_id.clone(),
+                index,
+                status_watch,
+                before_seq,
+                stream,
+            )
         };
-        // Another client's task answers like an unknown one.
-        if !state.tasks.owned(client, task_id) {
-            return task_not_found(id, task_id);
+        let (
+            task_context_id,
+            active_session_id,
+            choice_id,
+            index,
+            mut status_watch,
+            before_seq,
+            stream,
+        ) = prepared;
+        let response = self
+            .link
+            .request(DaemonCommand::AnswerUserChoice {
+                id: None,
+                active_session_id,
+                choice_id,
+                index: Some(index as u64),
+                cancel: None,
+                rest: Map::default(),
+            })
+            .await;
+        match response {
+            Ok(response) if response.success => {}
+            Ok(response) => {
+                return Reply::Json(jsonrpc::a2a_error(
+                    &id,
+                    A2aError::UnsupportedOperation,
+                    Some(json!({
+                        "taskId": task_id,
+                        "contextId": task_context_id,
+                        "reason": response
+                            .error
+                            .unwrap_or_else(|| "the user choice could not be answered".to_string()),
+                    })),
+                ));
+            }
+            Err(error) => {
+                return Reply::Json(server_error(
+                    &id,
+                    "ANSWER_USER_CHOICE_FAILED",
+                    &format!("{error:#}"),
+                ));
+            }
         }
-        if context_id.is_some_and(|context_id| context_id != task_context) {
-            return jsonrpc::invalid_params(
-                id,
-                "message.contextId",
-                "the contextId does not match the task's context",
-            );
+        if let Some((first, frames)) = stream {
+            return Reply::Stream(id, Box::new(first), frames);
         }
-        let reason = if task_state.is_terminal() {
-            "the task is terminal; send a new message on its context"
+        if config.return_immediately {
+            let _ = status_watch.wait_for(|(_, seq)| *seq > before_seq).await;
         } else {
-            "the task is running and takes no more input; send a new message on its context"
-        };
-        jsonrpc::a2a_error(
-            id,
-            A2aError::UnsupportedOperation,
-            Some(json!({ "taskId": task_id, "contextId": task_context, "reason": reason })),
-        )
+            let _ = status_watch
+                .wait_for(|(state, seq)| {
+                    state.is_terminal() || (*state == TaskState::InputRequired && *seq > before_seq)
+                })
+                .await;
+        }
+        let snapshot = self.state().tasks.snapshot(task_id, config.history_length);
+        Reply::Json(match snapshot {
+            Some(task) => jsonrpc::response(&id, &json!({ "task": task })),
+            None => task_not_found(&id, task_id),
+        })
     }
 
     /// The contexts that hold a worker or a live task.
     async fn live_contexts(&self) -> usize {
-        let resident: HashSet<String> = self
+        let rows = self
             .link
             .request(DaemonCommand::List {
                 id: None,
@@ -524,14 +743,19 @@ impl Server {
             .ok()
             .and_then(|response| response.data)
             .and_then(|data| data.get("sessions").and_then(Value::as_array).cloned())
-            .into_iter()
-            .flatten()
-            .filter_map(|row| {
-                row.get("activeSessionId")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            })
-            .collect();
+            .unwrap_or_default();
+        let mut resident_sessions = HashSet::new();
+        let mut resident_files = HashSet::new();
+        for row in &rows {
+            if let Some(id) = row.get("activeSessionId").and_then(Value::as_str) {
+                resident_sessions.insert(id.to_string());
+            }
+            if let Some(file) = row.get("sessionFile").and_then(Value::as_str) {
+                if !file.is_empty() {
+                    resident_files.insert(file.to_string());
+                }
+            }
+        }
         let state = self.state();
         let busy: HashSet<&ContextKey> = state
             .tasks
@@ -543,9 +767,33 @@ impl Server {
             .contexts
             .iter()
             .filter(|(key, context)| {
-                busy.contains(key) || resident.contains(&context.active_session_id)
+                busy.contains(key)
+                    || resident_sessions.contains(&context.active_session_id)
+                    || context
+                        .session_file
+                        .as_deref()
+                        .is_some_and(|file| resident_files.contains(file))
             })
             .count()
+    }
+
+    /// Atomically snapshot persisted `(client, contextId) -> session_file`
+    /// mappings to `<agent_dir>/a2a-contexts.json`.
+    async fn persist_contexts(&self) {
+        if self.persist_blocked {
+            return;
+        }
+        let _guard = self.persist_lock.lock().await;
+        let persisted = {
+            let state = self.state();
+            snapshot_persisted_contexts(&state.contexts)
+        };
+        if let Err(error) = write_persisted_contexts(&self.contexts_path, &persisted) {
+            eprintln!(
+                "a2a: warning: could not persist {}: {error:#}",
+                self.contexts_path.display()
+            );
+        }
     }
 
     /// One task's flow: wait for the context's turn, run the prompt, and
@@ -553,13 +801,13 @@ impl Server {
     async fn run_task(self: Arc<Self>, task_id: String, key: ContextKey, text: String) {
         let turn = Arc::clone(&self.state().contexts[&key].turn);
         let _turn = turn.lock().await;
-        let Some(mut terminal) = self.state().tasks.terminal_watch(&task_id) else {
+        let Some(mut status_watch) = self.state().tasks.status_watch(&task_id) else {
             return;
         };
-        if *terminal.borrow() {
+        if status_watch.borrow().0.is_terminal() {
             return;
         }
-        let outcome = self.run_turn(&task_id, &key, text, &mut terminal).await;
+        let outcome = self.run_turn(&task_id, &key, text, &mut status_watch).await;
         {
             let mut state = self.state();
             let state = &mut *state;
@@ -577,7 +825,9 @@ impl Server {
         }
         // A cancel that took the verdict settles once its stop finished;
         // the detach and the next task wait for that.
-        let _ = terminal.wait_for(|terminal| *terminal).await;
+        let _ = status_watch
+            .wait_for(|(state, _)| state.is_terminal())
+            .await;
         let session = self.current_session(&key);
         if !session.is_empty() {
             let _ = self
@@ -608,7 +858,7 @@ impl Server {
         task_id: &str,
         key: &ContextKey,
         text: String,
-        terminal: &mut tokio::sync::watch::Receiver<bool>,
+        status_watch: &mut tokio::sync::watch::Receiver<(TaskState, u64)>,
     ) -> Result<(), String> {
         let session = self.host_session(key).await?;
         let admission_id = format!("a2a-admission:{}", uuid::Uuid::new_v4());
@@ -624,6 +874,7 @@ impl Server {
                 cancel_requested: false,
                 run_error: None,
                 started: false,
+                pending_choice: None,
             });
             // Queued under the lock: a cancel that sees the task running
             // sends its stop after this prompt.
@@ -634,7 +885,7 @@ impl Server {
         };
         let response = tokio::select! {
             response = prompt => response,
-            _ = terminal.wait_for(|terminal| *terminal) => return Ok(()),
+            _ = status_watch.wait_for(|(state, _)| state.is_terminal()) => return Ok(()),
         };
         settled_ok(response)?;
         // The child-settle barrier: idle, every child agent settled, and
@@ -652,7 +903,7 @@ impl Server {
             .1;
         tokio::select! {
             response = quiescent => settled_ok(response),
-            _ = terminal.wait_for(|terminal| *terminal) => Ok(()),
+            _ = status_watch.wait_for(|(state, _)| state.is_terminal()) => Ok(()),
         }
     }
 
@@ -660,7 +911,7 @@ impl Server {
     /// it; later tasks re-open its file (the daemon reuses a live worker and
     /// revives a passivated one) and attach.
     async fn host_session(&self, key: &ContextKey) -> Result<String, String> {
-        let (mut active, file) = {
+        let (mut active, raw_file) = {
             let state = self.state();
             let context = &state.contexts[key];
             (
@@ -668,6 +919,11 @@ impl Server {
                 context.session_file.clone(),
             )
         };
+        // If a persisted session file disappeared after startup, start fresh
+        // rather than failing to open the missing path.
+        let file =
+            raw_file.filter(|path| !active.is_empty() || std::path::Path::new(path).is_file());
+        let mut should_persist = false;
         if active.is_empty() || file.is_some() {
             let mut create = self.create.clone();
             if let DaemonCommand::Create { session_path, .. } = &mut create {
@@ -678,13 +934,22 @@ impl Server {
                 .map_err(|error| format!("{error:#}"))?;
             let created = summary_str(&summary, "activeSessionId");
             let session_file = summary_str(&summary, "sessionFile");
-            let mut state = self.state();
-            state.sessions.remove(&active);
-            state.sessions.insert(created.clone(), key.clone());
-            let context = state.contexts.get_mut(key).expect("contexts stay");
-            context.active_session_id.clone_from(&created);
-            context.session_file = (!session_file.is_empty()).then_some(session_file);
+            let next_file = (!session_file.is_empty()).then_some(session_file);
+            {
+                let mut state = self.state();
+                state.sessions.remove(&active);
+                state.sessions.insert(created.clone(), key.clone());
+                let context = state.contexts.get_mut(key).expect("contexts stay");
+                context.active_session_id.clone_from(&created);
+                if context.session_file != next_file {
+                    context.session_file = next_file;
+                    should_persist = true;
+                }
+            }
             active = created;
+        }
+        if should_persist {
+            self.persist_contexts().await;
         }
         attach_daemon_session(&self.link, &active)
             .await
@@ -720,6 +985,7 @@ impl Server {
                     Some((
                         context.active_session_id.clone(),
                         running.admission_id.clone(),
+                        running.pending_choice.take().map(|choice| choice.choice_id),
                     ))
                 }
                 None => {
@@ -730,14 +996,16 @@ impl Server {
                 }
             }
         };
-        let Some((session, admission_id)) = stop else {
+        let Some((session, admission_id, pending_choice_id)) = stop else {
             // A stop is already running: answer the task it settles.
-            let mut terminal = self
+            let mut status_watch = self
                 .state()
                 .tasks
-                .terminal_watch(task_id)
+                .status_watch(task_id)
                 .ok_or(A2aError::TaskNotFound)?;
-            let _ = terminal.wait_for(|terminal| *terminal).await;
+            let _ = status_watch
+                .wait_for(|(state, _)| state.is_terminal())
+                .await;
             return self
                 .state()
                 .tasks
@@ -749,6 +1017,19 @@ impl Server {
         let server = Arc::clone(self);
         let task = task_id.to_string();
         let stop = tokio::spawn(async move {
+            if let Some(choice_id) = pending_choice_id {
+                let _ = server
+                    .link
+                    .request(DaemonCommand::AnswerUserChoice {
+                        id: None,
+                        active_session_id: session.clone(),
+                        choice_id,
+                        index: None,
+                        cancel: Some(true),
+                        rest: Map::default(),
+                    })
+                    .await;
+            }
             let (state, error) = match stop_task_work(&server.link, &session, &admission_id).await {
                 Ok(()) => (TaskState::Canceled, None),
                 Err(error) => (
@@ -897,7 +1178,8 @@ fn task_not_found(id: &Value, task_id: &str) -> Value {
 pub async fn run_daemon_attached_a2a_mode(options: A2aOptions) -> anyhow::Result<i32> {
     let clients = super::http::Clients::new(&options.clients)?;
     let link = Arc::new(DaemonLink::connect(&options.socket_path, "a2a").await?);
-    let server = Server::new(link, options.create, options.max_contexts);
+    let contexts_path = options.agent_dir.join(CONTEXTS_FILE_NAME);
+    let server = Server::new(link, options.create, options.max_contexts, contexts_path);
     let listener =
         tokio::net::TcpListener::bind((options.bind_host.as_str(), options.bind_port)).await?;
     let bound = listener.local_addr()?;
@@ -964,6 +1246,119 @@ async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
+/// Ensure every A2A-owned daemon session carries `executionMode: "a2a"`, so
+/// the worker disables unobservable `rlm_heartbeat.create` calls even if a
+/// caller constructed `A2aOptions` without populating `executionMode`.
+fn ensure_a2a_execution_mode(mut create: DaemonCommand) -> DaemonCommand {
+    if let DaemonCommand::Create { config, .. } = &mut create {
+        if let Some(object) = config.get_or_insert_with(|| json!({})).as_object_mut() {
+            object
+                .entry("executionMode".to_string())
+                .or_insert_with(|| json!("a2a"));
+        }
+    }
+    create
+}
+
+fn snapshot_persisted_contexts(contexts: &HashMap<ContextKey, Context>) -> PersistedContexts {
+    let mut out = PersistedContexts {
+        version: CONTEXTS_FILE_VERSION,
+        contexts: BTreeMap::new(),
+    };
+    for (key, context) in contexts {
+        if let Some(session_file) = context.session_file.as_deref().filter(|s| !s.is_empty()) {
+            out.contexts
+                .entry(key.client.clone())
+                .or_default()
+                .insert(key.id.clone(), session_file.to_string());
+        }
+    }
+    out
+}
+
+/// Load persisted `(client, contextId) -> session_file` entries from disk.
+/// Missing file returns empty with persistence enabled. Stale/missing session
+/// files are pruned gracefully. Corrupt or unreadable files warn, start empty,
+/// and return `persist_blocked = true` so the existing file is never silently
+/// clobbered.
+fn load_persisted_contexts(path: &std::path::Path) -> (HashMap<ContextKey, Context>, bool) {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return (HashMap::new(), false);
+        }
+        Err(error) => {
+            eprintln!(
+                "a2a: warning: could not read {}: {error}; starting with empty context map (file left untouched)",
+                path.display()
+            );
+            return (HashMap::new(), true);
+        }
+    };
+    let parsed: PersistedContexts = match serde_json::from_str(&raw) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            eprintln!(
+                "a2a: warning: could not parse {}: {error}; starting with empty context map (file left untouched)",
+                path.display()
+            );
+            return (HashMap::new(), true);
+        }
+    };
+    if parsed.version != CONTEXTS_FILE_VERSION {
+        eprintln!(
+            "a2a: warning: unsupported {} version {}; starting with empty context map (file left untouched)",
+            path.display(),
+            parsed.version
+        );
+        return (HashMap::new(), true);
+    }
+    let mut contexts = HashMap::new();
+    let mut pruned = false;
+    for (client, entries) in parsed.contexts {
+        for (context_id, session_file) in entries {
+            if context_id.is_empty()
+                || session_file.is_empty()
+                || !std::path::Path::new(&session_file).is_file()
+            {
+                pruned = true;
+                continue;
+            }
+            contexts.insert(
+                ContextKey {
+                    client: client.clone(),
+                    id: context_id,
+                },
+                Context {
+                    active_session_id: String::new(),
+                    session_file: Some(session_file),
+                    running: None,
+                    crediting: false,
+                    turn: Arc::default(),
+                },
+            );
+        }
+    }
+    if pruned {
+        let cleaned = snapshot_persisted_contexts(&contexts);
+        if let Err(error) = write_persisted_contexts(path, &cleaned) {
+            eprintln!(
+                "a2a: warning: could not prune stale entries in {}: {error:#}",
+                path.display()
+            );
+        }
+    }
+    (contexts, false)
+}
+
+fn write_persisted_contexts(
+    path: &std::path::Path,
+    persisted: &PersistedContexts,
+) -> anyhow::Result<()> {
+    let serialized = format!("{}\n", serde_json::to_string_pretty(persisted)?);
+    write_private_file_atomic(path, &serialized)
+}
+
 /// Write `token` to an owner-only file (created private, never widened).
 fn write_private_file(path: &std::path::Path, token: &str) -> anyhow::Result<()> {
     use std::io::Write;
@@ -977,4 +1372,148 @@ fn write_private_file(path: &std::path::Path, token: &str) -> anyhow::Result<()>
     pa_core::platform::perms::restrict_open_file(&file)?;
     file.write_all(format!("{token}\n").as_bytes())?;
     Ok(())
+}
+
+/// Atomically write `content` to an owner-only file via a sibling temp file
+/// (`0600` on Unix) and rename.
+fn write_private_file_atomic(path: &std::path::Path, content: &str) -> anyhow::Result<()> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    pa_core::platform::perms::create_dir_all_private(parent)?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(CONTEXTS_FILE_NAME);
+    let temp = parent.join(format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let written = (|| -> anyhow::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        pa_core::platform::perms::set_private_mode(&mut options);
+        let mut file = options.open(&temp)?;
+        pa_core::platform::perms::restrict_open_file(&file)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
+    }
+    if let Err(error) = pa_core::platform::rename_onto(&temp, path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persisted_contexts_round_trip_prune_stale_and_enforce_private_mode() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let contexts_path = dir.path().join(CONTEXTS_FILE_NAME);
+        let live_session = dir.path().join("live.jsonl");
+        let missing_session = dir.path().join("gone.jsonl");
+        std::fs::write(&live_session, "{}\n").unwrap();
+
+        let mut persisted = PersistedContexts {
+            version: CONTEXTS_FILE_VERSION,
+            contexts: BTreeMap::new(),
+        };
+        persisted
+            .contexts
+            .entry("alice".into())
+            .or_default()
+            .insert("ctx-1".into(), live_session.to_string_lossy().to_string());
+        persisted.contexts.entry("bob".into()).or_default().insert(
+            "ctx-1".into(),
+            missing_session.to_string_lossy().to_string(),
+        );
+        write_persisted_contexts(&contexts_path, &persisted).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&contexts_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+
+        let (loaded, persist_blocked) = load_persisted_contexts(&contexts_path);
+        assert!(!persist_blocked);
+        assert_eq!(loaded.len(), 1);
+        let alice_key = ContextKey {
+            client: "alice".into(),
+            id: "ctx-1".into(),
+        };
+        assert_eq!(
+            loaded[&alice_key].session_file.as_deref(),
+            Some(live_session.to_string_lossy().as_ref())
+        );
+        // Stale entry was pruned from disk too.
+        let reloaded_raw: PersistedContexts =
+            serde_json::from_str(&std::fs::read_to_string(&contexts_path).unwrap()).unwrap();
+        assert!(!reloaded_raw.contexts.contains_key("bob"));
+    }
+
+    #[test]
+    fn corrupt_or_unsupported_contexts_file_starts_empty_without_clobbering() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let contexts_path = dir.path().join(CONTEXTS_FILE_NAME);
+        std::fs::write(&contexts_path, "{ not valid json").unwrap();
+        let (loaded, persist_blocked) = load_persisted_contexts(&contexts_path);
+        assert!(loaded.is_empty());
+        assert!(persist_blocked);
+        assert_eq!(
+            std::fs::read_to_string(&contexts_path).unwrap(),
+            "{ not valid json"
+        );
+
+        let future = dir.path().join("future.json");
+        std::fs::write(&future, r#"{"version":99,"contexts":{}}"#).unwrap();
+        let (loaded, persist_blocked) = load_persisted_contexts(&future);
+        assert!(loaded.is_empty());
+        assert!(persist_blocked);
+        assert_eq!(
+            std::fs::read_to_string(&future).unwrap(),
+            r#"{"version":99,"contexts":{}}"#
+        );
+    }
+
+    #[test]
+    fn ensure_a2a_execution_mode_stamps_a2a_when_absent() {
+        let create = DaemonCommand::Create {
+            id: None,
+            session_path: None,
+            continue_recent: None,
+            no_session: None,
+            name: None,
+            config: Some(json!({ "cwd": "/tmp" })),
+            telemetry_disabled: None,
+            runtime_metadata: None,
+            lifecycle: None,
+            env: None,
+            launch_env: None,
+            rest: Map::default(),
+        };
+        let stamped = ensure_a2a_execution_mode(create);
+        let DaemonCommand::Create { config, .. } = stamped else {
+            panic!("expected Create");
+        };
+        assert_eq!(config.unwrap()["executionMode"], "a2a");
+    }
 }
