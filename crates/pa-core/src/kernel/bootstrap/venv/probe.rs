@@ -88,13 +88,51 @@ pub(crate) fn missing_rlm_extra_import_labels(python: &str) -> Vec<&'static str>
         .collect()
 }
 
+fn python_imports_skill(python: &str, skill: &KernelPythonSkill) -> bool {
+    const SKILL_PROBE: &str = r"
+import importlib, importlib.util, os, sys
+name, selected_init = sys.argv[1], sys.argv[2]
+selected_real = os.path.realpath(selected_init)
+try:
+    existing_spec = importlib.util.find_spec(name)
+except Exception:
+    existing_spec = None
+if existing_spec is not None and existing_spec.origin and os.path.realpath(existing_spec.origin) == selected_real:
+    importlib.import_module(name)
+else:
+    spec = importlib.util.spec_from_file_location(
+        name,
+        selected_init,
+        submodule_search_locations=[os.path.dirname(selected_init)],
+    )
+    if spec is None or spec.loader is None:
+        raise ImportError(selected_init)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+";
+    let selected_init = skill
+        .package_path
+        .join("src")
+        .join(&skill.import_name)
+        .join("__init__.py");
+    if !selected_init.is_file() {
+        return python_imports(python, &skill.import_name);
+    }
+    let selected_init = selected_init.to_string_lossy();
+    run_quiet(
+        python,
+        &["-c", SKILL_PROBE, &skill.import_name, &selected_init],
+    )
+}
+
 pub(crate) fn missing_python_skill_import_labels(
     python: &str,
     python_skills: &[KernelPythonSkill],
 ) -> Vec<String> {
     python_skills
         .iter()
-        .filter(|skill| !python_imports(python, &skill.import_name))
+        .filter(|skill| !python_imports_skill(python, skill))
         .map(|skill| format!("{} ({})", skill.name, skill.import_name))
         .collect()
 }
