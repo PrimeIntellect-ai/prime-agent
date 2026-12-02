@@ -215,7 +215,38 @@ struct TerminalEnvironment<'a> {
     ssh_tty: Option<&'a str>,
 }
 
+/// Input backend capability for Kitty keyboard protocol decoding.
+///
+/// The Unix reader parses terminal escape streams; the Windows reader consumes
+/// console `INPUT_RECORD`s and cannot decode Kitty sequences, so terminal
+/// environment markers must not enable the protocol there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputBackend {
+    Unix,
+    NonUnix,
+}
+
+impl InputBackend {
+    const CURRENT: Self = if cfg!(unix) {
+        Self::Unix
+    } else {
+        Self::NonUnix
+    };
+}
+
 fn keyboard_capability(env: &TerminalEnvironment<'_>) -> KeyboardCapability {
+    keyboard_capability_for_backend(env, InputBackend::CURRENT)
+}
+
+fn keyboard_capability_for_backend(
+    env: &TerminalEnvironment<'_>,
+    backend: InputBackend,
+) -> KeyboardCapability {
+    // The Windows reader consumes console INPUT_RECORDs, not Kitty sequences.
+    // A terminal marker cannot grant protocol support to that input backend.
+    if backend != InputBackend::Unix {
+        return KeyboardCapability::Unsupported;
+    }
     let term = env.term.unwrap_or_default();
     if env.tmux.is_some()
         || env.sty.is_some()
@@ -663,6 +694,16 @@ mod tests {
 
     #[test]
     fn only_direct_terminal_markers_skip_the_probe() {
+        let expected_supported = if cfg!(unix) {
+            KeyboardCapability::Supported
+        } else {
+            KeyboardCapability::Unsupported
+        };
+        let expected_unknown = if cfg!(unix) {
+            KeyboardCapability::Unknown
+        } else {
+            KeyboardCapability::Unsupported
+        };
         for env in [
             TerminalEnvironment {
                 kitty_window_id: Some("42"),
@@ -680,8 +721,12 @@ mod tests {
                 term_program: Some("ghostty"),
                 ..Default::default()
             },
+            TerminalEnvironment {
+                term_program: Some("kitty"),
+                ..Default::default()
+            },
         ] {
-            assert_eq!(keyboard_capability(&env), KeyboardCapability::Supported);
+            assert_eq!(keyboard_capability(&env), expected_supported);
         }
         for env in [
             TerminalEnvironment {
@@ -726,7 +771,93 @@ mod tests {
                 ..Default::default()
             },
         ] {
-            assert_eq!(keyboard_capability(&env), KeyboardCapability::Unknown);
+            assert_eq!(keyboard_capability(&env), expected_unknown);
+        }
+    }
+
+    #[test]
+    fn non_unix_backend_always_reports_unsupported_even_with_terminal_markers() {
+        assert_eq!(
+            InputBackend::CURRENT,
+            if cfg!(unix) {
+                InputBackend::Unix
+            } else {
+                InputBackend::NonUnix
+            }
+        );
+        let direct_markers = [
+            TerminalEnvironment {
+                term: Some("xterm-256color"),
+                term_program: Some("ghostty"),
+                ..Default::default()
+            },
+            TerminalEnvironment {
+                kitty_window_id: Some("42"),
+                ..Default::default()
+            },
+            TerminalEnvironment {
+                ghostty_resources_dir: Some("/ghostty"),
+                ..Default::default()
+            },
+            TerminalEnvironment {
+                term_program: Some("kitty"),
+                ..Default::default()
+            },
+        ];
+        for env in &direct_markers {
+            assert_eq!(
+                keyboard_capability_for_backend(env, InputBackend::Unix),
+                KeyboardCapability::Supported
+            );
+            assert_eq!(
+                keyboard_capability_for_backend(env, InputBackend::NonUnix),
+                KeyboardCapability::Unsupported
+            );
+            assert_eq!(
+                keyboard_capability(env),
+                keyboard_capability_for_backend(env, InputBackend::CURRENT)
+            );
+        }
+        let ambiguous = [
+            TerminalEnvironment::default(),
+            TerminalEnvironment {
+                tmux: Some("/tmp/tmux"),
+                kitty_window_id: Some("42"),
+                ..Default::default()
+            },
+            TerminalEnvironment {
+                ssh_connection: Some("remote"),
+                term_program: Some("ghostty"),
+                ..Default::default()
+            },
+        ];
+        for env in &ambiguous {
+            assert_eq!(
+                keyboard_capability_for_backend(env, InputBackend::Unix),
+                KeyboardCapability::Unknown
+            );
+            assert_eq!(
+                keyboard_capability_for_backend(env, InputBackend::NonUnix),
+                KeyboardCapability::Unsupported
+            );
+            assert_eq!(
+                keyboard_capability(env),
+                keyboard_capability_for_backend(env, InputBackend::CURRENT)
+            );
+        }
+        for term in ["dumb", "linux"] {
+            let env = TerminalEnvironment {
+                term: Some(term),
+                ..Default::default()
+            };
+            assert_eq!(
+                keyboard_capability_for_backend(&env, InputBackend::Unix),
+                KeyboardCapability::Unsupported
+            );
+            assert_eq!(
+                keyboard_capability_for_backend(&env, InputBackend::NonUnix),
+                KeyboardCapability::Unsupported
+            );
         }
     }
 
