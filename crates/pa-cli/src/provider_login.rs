@@ -30,6 +30,7 @@ const BUILT_IN_PROVIDER_DISPLAY_NAMES: &[(&str, &str)] = &[
     ("cloudflare-ai-gateway", "Cloudflare AI Gateway"),
     ("cloudflare-workers-ai", "Cloudflare Workers AI"),
     ("deepseek", "DeepSeek"),
+    ("exaone", "EXAONE"),
     ("fireworks", "Fireworks"),
     ("google", "Google Gemini"),
     ("google-vertex", "Google Vertex AI"),

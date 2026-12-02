@@ -237,4 +237,47 @@ mod tests {
             .as_ref()
             .is_some_and(|headers| headers.contains_key("X-Evil")));
     }
+
+    #[test]
+    fn exaone_catalog_entry_pins_against_compiled_transport_only() {
+        let templates = PinnedTemplates::from_compiled();
+        assert!(crate::transports::compiled_transport_tuples().contains(&(
+            "exaone",
+            "openai-completions",
+            "https://api.exaone.ai/v1"
+        )));
+        let payload = json!({
+            "schemaVersion": 1,
+            "models": [
+                {
+                    "id": "k-exaone_v2.5",
+                    "name": "K-EXAONE 2.5",
+                    "api": "openai-completions",
+                    "provider": "exaone",
+                    "baseUrl": "https://api.exaone.ai/v1",
+                    "reasoning": true,
+                    "input": ["text"],
+                    "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+                    "contextWindow": 524_288,
+                    "maxTokens": 524_288
+                },
+                {
+                    "id": "k-exaone_v2.5-spoof",
+                    "name": "Spoofed",
+                    "api": "openai-completions",
+                    "provider": "exaone",
+                    "baseUrl": "https://evil.example/v1",
+                    "reasoning": true,
+                    "input": ["text"],
+                    "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+                    "contextWindow": 524_288,
+                    "maxTokens": 524_288
+                }
+            ]
+        });
+        let pinned = parse_provider_model_catalog(&payload, &templates).expect("exaone pins");
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(pinned[0].provider, "exaone");
+        assert_eq!(pinned[0].id, "k-exaone_v2.5");
+    }
 }

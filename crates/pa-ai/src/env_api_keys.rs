@@ -14,6 +14,7 @@ pub fn get_api_key_env_vars(provider: &str) -> Option<Vec<&'static str>> {
                 "azure-openai-responses" => "AZURE_OPENAI_API_KEY",
                 "prime-inference" => "PRIME_API_KEY",
                 "deepseek" => "DEEPSEEK_API_KEY",
+                "exaone" => "EXAONE_API_KEY",
                 "google" => "GEMINI_API_KEY",
                 "google-vertex" => "GOOGLE_CLOUD_API_KEY",
                 "groq" => "GROQ_API_KEY",
@@ -113,4 +114,14 @@ fn default_adc_path() -> PathBuf {
     home.join(".config")
         .join("gcloud")
         .join("application_default_credentials.json")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_exaone_env_var_name() {
+        assert_eq!(get_api_key_env_vars("exaone"), Some(vec!["EXAONE_API_KEY"]));
+    }
 }

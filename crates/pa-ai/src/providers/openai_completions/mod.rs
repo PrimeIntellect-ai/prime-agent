@@ -130,6 +130,7 @@ pub fn detect_compat(model: &Model) -> ResolvedCompat {
         provider == "cloudflare-ai-gateway" || base_url.contains("gateway.ai.cloudflare.com");
     let is_prime_inference =
         provider == "prime-inference" || base_url.contains("api.pinference.ai");
+    let is_exaone = provider == "exaone" || base_url.contains("api.exaone.ai");
 
     let is_non_standard = provider == "cerebras"
         || base_url.contains("cerebras.ai")
@@ -139,6 +140,7 @@ pub fn detect_compat(model: &Model) -> ResolvedCompat {
         || base_url.contains("deepseek.com")
         || is_zai
         || is_moonshot
+        || is_exaone
         || provider == "opencode"
         || base_url.contains("opencode.ai")
         || is_cloudflare_workers_ai
@@ -147,6 +149,7 @@ pub fn detect_compat(model: &Model) -> ResolvedCompat {
 
     let use_max_tokens = base_url.contains("chutes.ai")
         || is_moonshot
+        || is_exaone
         || is_cloudflare_ai_gateway
         || is_prime_inference;
 

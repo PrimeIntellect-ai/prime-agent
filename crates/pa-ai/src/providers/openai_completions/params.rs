@@ -694,4 +694,58 @@ mod tests {
         let params = reasoning_params_for(&model, ModelThinkingLevel::Max);
         assert_eq!(params.get("reasoning"), Some(&json!({ "effort": "xhigh" })));
     }
+
+    #[test]
+    fn compiled_exaone_k_exaone_2_5_request_params_match_api_contract() {
+        let model = models_generated::get_model("exaone", "k-exaone_v2.5")
+            .expect("compiled catalog carries exaone/k-exaone_v2.5");
+        assert_eq!(
+            get_supported_thinking_levels(model),
+            vec![
+                ModelThinkingLevel::Low,
+                ModelThinkingLevel::High,
+                ModelThinkingLevel::Max,
+            ]
+        );
+        let context = Context {
+            system_prompt: Some("You are helpful.".into()),
+            messages: vec![Message::User(UserMessage {
+                content: UserMessageContent::Text("Hi".into()),
+                timestamp: 1,
+                rest: Map::default(),
+            })],
+            tools: None,
+        };
+        for (requested, expected_effort) in [
+            (ModelThinkingLevel::Off, "low"),
+            (ModelThinkingLevel::Low, "low"),
+            (ModelThinkingLevel::Medium, "high"),
+            (ModelThinkingLevel::High, "high"),
+            (ModelThinkingLevel::Max, "max"),
+        ] {
+            let clamped = clamp_thinking_level(model, requested);
+            let mut options = OpenAICompletionsOptions::from_base(StreamOptions {
+                api_key: Some("test".into()),
+                max_tokens: Some(4_096),
+                ..Default::default()
+            });
+            options.reasoning_effort = (clamped != ModelThinkingLevel::Off).then_some(clamped);
+            options.reasoning_enabled = Some(clamped != ModelThinkingLevel::Off);
+            let params = build_params(
+                model,
+                &context,
+                Some(&options),
+                &crate::providers::openai_completions::get_compat(model),
+                CacheRetention::None,
+                None,
+            );
+            assert_eq!(params["model"], json!("k-exaone_v2.5"));
+            assert_eq!(params["max_tokens"], json!(4_096));
+            assert!(params.get("max_completion_tokens").is_none());
+            assert!(params.get("store").is_none());
+            assert_eq!(params["messages"][0]["role"], json!("system"));
+            assert_eq!(params["stream_options"], json!({ "include_usage": true }));
+            assert_eq!(params["reasoning_effort"], json!(expected_effort));
+        }
+    }
 }

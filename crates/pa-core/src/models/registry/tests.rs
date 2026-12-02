@@ -657,3 +657,41 @@ fn a_prime_base_url_override_voids_the_live_serving_label() {
     assert_eq!(overridden.base_url, "https://my-gateway.example/v1");
     assert_eq!(overridden.serving, None);
 }
+
+#[test]
+fn exaone_model_catalog_lookup_and_auth_availability() {
+    assert_eq!(
+        crate::models::resolver::default_model_per_provider("exaone"),
+        Some("k-exaone_v2.5")
+    );
+
+    let unauthed = ModelRegistry::in_memory(auth_without_env(&serde_json::json!({})));
+    let model = unauthed
+        .get_all()
+        .iter()
+        .find(|m| m.provider == "exaone" && m.id == "k-exaone_v2.5")
+        .expect("compiled fallback exposes exaone/k-exaone_v2.5")
+        .clone();
+    assert_eq!(model.name, "K-EXAONE 2.5");
+    assert_eq!(model.api, "openai-completions");
+    assert_eq!(model.base_url, "https://api.exaone.ai/v1");
+    assert!(!unauthed.has_configured_auth(&model));
+    assert_eq!(
+        unauthed.resolve_set_model_selection("exaone", "k-exaone_v2.5"),
+        Err(SetModelSelectionError::ProviderUnauthenticated {
+            provider: "exaone".to_string(),
+        })
+    );
+
+    let authed = ModelRegistry::in_memory(auth_without_env(&serde_json::json!({
+        "exaone": { "type": "api_key", "key": "exaone-test-key" }
+    })));
+    assert!(authed.has_configured_auth(&model));
+    assert!(authed
+        .resolve_set_model_selection("exaone", "k-exaone_v2.5")
+        .is_ok());
+    assert!(authed
+        .get_available()
+        .iter()
+        .any(|m| m.provider == "exaone" && m.id == "k-exaone_v2.5"));
+}

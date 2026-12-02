@@ -273,6 +273,40 @@ compat: Some(RawCompat {
         }),
     },
     RawModel {
+        provider: "exaone",
+        id: "k-exaone_v2.5",
+        name: "K-EXAONE 2.5",
+        api: "openai-completions",
+        base_url: "https://api.exaone.ai/v1",
+        reasoning: true,
+        thinking_levels: &[
+            (crate::types::ModelThinkingLevel::Off, None),
+            (crate::types::ModelThinkingLevel::Minimal, None),
+            (crate::types::ModelThinkingLevel::Low, Some("low")),
+            (crate::types::ModelThinkingLevel::Medium, None),
+            (crate::types::ModelThinkingLevel::High, Some("high")),
+            (crate::types::ModelThinkingLevel::Xhigh, None),
+            (crate::types::ModelThinkingLevel::Max, Some("max")),
+        ],
+        input: &[crate::types::ModelInput::Text],
+        cost: (0.0, 0.0, 0.0, 0.0),
+        context_window: 524_288,
+        max_tokens: 524_288,
+        featured: None,
+        headers: &[],
+        compat: Some(RawCompat {
+            supports_store: Some(false),
+            supports_developer_role: Some(false),
+            supports_reasoning_effort: Some(true),
+            max_tokens_field: Some(crate::types::MaxTokensField::MaxTokens),
+            requires_reasoning_content_on_assistant_messages: None,
+            thinking_format: None,
+            zai_tool_stream: None,
+            send_session_affinity_headers: None,
+            supports_strict_mode: None,
+        }),
+    },
+    RawModel {
         provider: "fireworks",
         id: "accounts/fireworks/models/deepseek-v4-flash-0731",
         name: "DeepSeek V4 Flash 0731",
@@ -4518,5 +4552,18 @@ mod tests {
             Some(crate::types::CompatKind::OpenAiCompletions(compat))
                 if compat.thinking_format == Some(crate::types::ThinkingFormat::Zai)
         ));
+    }
+
+    #[test]
+    fn exaone_compiled_model_uses_openai_completions_transport() {
+        assert!(get_providers().contains(&"exaone"));
+        let model = get_model("exaone", "k-exaone_v2.5").expect("compiled exaone model");
+        assert_eq!(model.name, "K-EXAONE 2.5");
+        assert_eq!(model.api, "openai-completions");
+        assert_eq!(model.base_url, "https://api.exaone.ai/v1");
+        assert!(model.reasoning);
+        assert_eq!(model.context_window, 524_288);
+        assert_eq!(model.max_tokens, 524_288);
+        assert_eq!(model.input, vec![crate::types::ModelInput::Text]);
     }
 }

@@ -1,0 +1,1 @@
+- Added EXAONE (LG AI Research, K-EXAONE 2.5) as a built-in `/login` API-key provider (`EXAONE_API_KEY`) backed by the OpenAI-completions transport.

@@ -15,6 +15,7 @@ pub fn default_model_per_provider(provider: &str) -> Option<&'static str> {
         "openai-codex" => "gpt-5.5",
         "prime-inference" => PRIME_INFERENCE_DEFAULT_MODEL_ID,
         "deepseek" => "deepseek-v4-pro",
+        "exaone" => "k-exaone_v2.5",
         "google" | "google-vertex" => "gemini-3.1-pro-preview",
         "openrouter" => "moonshotai/kimi-k2.6",
         "vercel-ai-gateway" => "zai/glm-5.1",

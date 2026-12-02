@@ -1412,3 +1412,38 @@ fn a_failed_refresh_with_an_environment_key_resolves() {
     .unwrap();
     assert!(registry.get_api_key_and_headers(&model, None).ok);
 }
+
+#[test]
+fn exaone_resolves_env_and_stored_api_keys() {
+    let mut auth = storage_with_env(
+        &serde_json::json!({}),
+        ScriptedEnv(HashMap::from([(
+            "EXAONE_API_KEY".to_string(),
+            "exaone-env-key".to_string(),
+        )])),
+    );
+    assert_eq!(
+        auth.get_api_key("exaone").as_deref(),
+        Some("exaone-env-key")
+    );
+    assert!(auth.has_auth("exaone"));
+    let status = auth.get_auth_status("exaone");
+    assert!(!status.configured);
+    assert_eq!(status.source, Some(AuthSource::Environment));
+    assert_eq!(status.label.as_deref(), Some("EXAONE_API_KEY"));
+
+    auth.set(
+        "exaone",
+        AuthCredential::ApiKey {
+            key: "exaone-stored-key".to_string(),
+            prime_team: None,
+        },
+    );
+    assert_eq!(
+        auth.get_api_key("exaone").as_deref(),
+        Some("exaone-stored-key")
+    );
+    let stored_status = auth.get_auth_status("exaone");
+    assert!(stored_status.configured);
+    assert_eq!(stored_status.source, Some(AuthSource::Stored));
+}

@@ -100,6 +100,7 @@ fn the_display_names_match_the_ts_map() {
     assert_eq!(display_name("openai"), "OpenAI");
     assert_eq!(display_name("google"), "Google Gemini");
     assert_eq!(display_name("prime-inference"), "Prime Inference");
+    assert_eq!(display_name("exaone"), "EXAONE");
     assert_eq!(display_name("a-custom-provider"), "a-custom-provider");
 }
 
@@ -311,5 +312,55 @@ async fn a_stored_web_search_key_pairs_with_the_logout_row() {
                     .to_string()
             )
         );
+    assert!(auth.logout_options().await.is_empty());
+}
+
+#[tokio::test]
+async fn exaone_registers_in_login_and_persists_api_key() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let agent = dir.path().join("agent");
+    std::fs::create_dir_all(&agent).expect("agent dir");
+    let auth = ProviderAuth::new(dir.path(), agent.clone());
+
+    let rows = auth.login_options().await;
+    let exaone_row = rows
+        .iter()
+        .find(|row| row.id == "exaone")
+        .expect("exaone appears in /login rows")
+        .clone();
+    assert_eq!(exaone_row.name, "EXAONE");
+    assert_eq!(exaone_row.auth_type, AuthType::ApiKey);
+    assert_eq!(exaone_row.flow, AuthFlow::ApiKeyPrompt);
+    assert!(exaone_row.available);
+
+    match auth.login(&exaone_row, Some("exaone-test-key")).await {
+        ProviderAuthOutcome::Status(message) => {
+            assert!(
+                message.starts_with("Saved API key for EXAONE. Credentials saved to "),
+                "unexpected store status: {message}"
+            );
+        }
+        other => panic!("expected store status, got {other:?}"),
+    }
+
+    let mut storage = pa_core::auth::AuthStorage::create(&agent);
+    assert_eq!(
+        storage.get_api_key("exaone").as_deref(),
+        Some("exaone-test-key")
+    );
+
+    let stored = auth.logout_options().await;
+    let logout_row = stored
+        .iter()
+        .find(|row| row.id == "exaone")
+        .expect("exaone appears in /logout rows");
+    assert_eq!(logout_row.name, "EXAONE");
+    assert_eq!(
+        auth.logout(logout_row).await,
+        ProviderAuthOutcome::Status(
+            "Removed stored API key for EXAONE. Environment variables and models.json config are unchanged."
+                .to_string()
+        )
+    );
     assert!(auth.logout_options().await.is_empty());
 }
