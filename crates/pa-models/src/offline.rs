@@ -4,8 +4,7 @@
 ///
 /// Accepts `1`, `true`, `yes`, and `on` (trimmed, ASCII case-insensitive).
 /// Unset, empty, `0`, `false`, `no`, `off`, and unrecognized values return `false`.
-#[must_use]
-pub fn is_offline_env_value(value: Option<&str>) -> bool {
+fn is_offline_env_value(value: Option<&str>) -> bool {
     value.is_some_and(|raw| {
         let normalized = raw.trim();
         normalized == "1"
