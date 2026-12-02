@@ -924,6 +924,57 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn reload_revoked_prime_inference_clears_cache_and_reports_revocation_warning() {
+        let mut fixture = fixture(create_phase_answers()).await;
+        let before = get_model_catalog(&fixture.worker, "catalog-session").await;
+        assert!(has_model(&before, "probe-v1"));
+        assert!(has_model(&before, "live/team-a-marker"));
+
+        fixture
+            .server
+            .push(Answer::Raw(ok_json(&catalog_aggregate(&["probe-v1"]))));
+        fixture
+            .server
+            .push(Answer::Raw(status(401, "Unauthorized")));
+
+        let reload = fixture
+            .worker
+            .dispatch("reload", &json!({ "activeSessionId": "catalog-session" }))
+            .await;
+        assert!(
+            reload.success,
+            "revoked Prime Inference reload must stay non-fatal: {reload:?}"
+        );
+        let warning = reload
+            .data
+            .as_ref()
+            .and_then(|d| d.get("catalogWarning"))
+            .and_then(Value::as_str)
+            .expect("revoked Prime Inference reload must surface a catalogWarning");
+        assert!(
+            !warning.contains("kept cached catalog"),
+            "revocation warning must not claim cached catalog was kept: {warning}"
+        );
+        assert!(
+            warning.contains("cleared cached Prime Inference catalog"),
+            "revocation warning must report cleared cache: {warning}"
+        );
+        assert!(
+            catalog_changed_within(&mut fixture.events, Duration::from_secs(2)).await,
+            "clearing the revoked Prime Inference cache must broadcast model_catalog_changed"
+        );
+        let after = get_model_catalog(&fixture.worker, "catalog-session").await;
+        assert!(
+            has_model(&after, "probe-v1"),
+            "provider catalog still served"
+        );
+        assert!(
+            !has_model(&after, "live/team-a-marker"),
+            "revoked Prime Inference snapshot must be cleared from the live catalog"
+        );
+    }
+
     #[allow(clippy::await_holding_lock)] // the faux registry is process-global: the guard must span the async flow
     #[tokio::test]
     async fn reload_updates_live_rlm_find_models_registry() {

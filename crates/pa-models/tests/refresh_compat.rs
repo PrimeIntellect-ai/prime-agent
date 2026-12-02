@@ -1041,9 +1041,7 @@ async fn prime_inference_small_valid_roster_with_null_specs_caches_and_invalid_r
     assert_eq!(catalog.get(&creds).expect("60 rows cached").len(), 60);
 }
 
-#[tokio::test]
-async fn force_refresh_report_bypasses_ttl_and_reports_offline_fallback() {
-    let dir = tempfile::tempdir().unwrap();
+fn pi_reload_payload(extra: Option<&str>) -> String {
     let compiled = pa_models::transports::prime_inference_offline_entries();
     let entry = |id: &str| {
         json!({
@@ -1057,13 +1055,17 @@ async fn force_refresh_report_bypasses_ttl_and_reports_offline_fallback() {
             },
         })
     };
-    let pi_with = |extra: Option<&str>| {
-        let mut data: Vec<Value> = compiled.iter().map(|m| entry(&m.id)).collect();
-        if let Some(id) = extra {
-            data.push(entry(id));
-        }
-        json!({"data": data}).to_string()
-    };
+    let mut data: Vec<Value> = compiled.iter().map(|m| entry(&m.id)).collect();
+    if let Some(id) = extra {
+        data.push(entry(id));
+    }
+    json!({"data": data}).to_string()
+}
+
+#[tokio::test]
+async fn force_refresh_report_bypasses_ttl_and_reports_offline_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let pi_with = pi_reload_payload;
 
     let server = common::MockServer::start(vec![
         // Initial warm-up
@@ -1091,7 +1093,7 @@ async fn force_refresh_report_bypasses_ttl_and_reports_offline_fallback() {
 
     // Initial warm-up
     let warm = catalog
-        .refresh_with_credentials_report(true, Some(&credentials))
+        .refresh_with_credentials_report(pa_models::RefreshTrigger::Startup, Some(&credentials))
         .await;
     assert!(warm.is_ok(), "warm refresh must succeed: {warm:?}");
     assert!(warm.warning_note().is_none());
@@ -1099,14 +1101,14 @@ async fn force_refresh_report_bypasses_ttl_and_reports_offline_fallback() {
 
     // Non-forced refresh inside the 1-hour TTL is gated (no network requests).
     let gated = catalog
-        .refresh_with_credentials_report(false, Some(&credentials))
+        .refresh_with_credentials_report(pa_models::RefreshTrigger::PickerOpen, Some(&credentials))
         .await;
     assert!(gated.is_ok());
     assert_eq!(server.request_count(), 2, "gated refresh must not fetch");
 
     // Forced refresh bypasses the 1-hour TTL and picks up newly published models.
     let forced = catalog
-        .refresh_with_credentials_report(true, Some(&credentials))
+        .refresh_with_credentials_report(pa_models::RefreshTrigger::Reload, Some(&credentials))
         .await;
     assert!(forced.is_ok(), "forced refresh must succeed: {forced:?}");
     assert!(forced.warning_note().is_none());
@@ -1117,11 +1119,14 @@ async fn force_refresh_report_bypasses_ttl_and_reports_offline_fallback() {
 
     // Forced refresh when upstream fails keeps last-good snapshots and reports a warning.
     let failed = catalog
-        .refresh_with_credentials_report(true, Some(&credentials))
+        .refresh_with_credentials_report(pa_models::RefreshTrigger::Reload, Some(&credentials))
         .await;
     assert!(!failed.is_ok());
     assert!(failed.provider_error.is_some());
+    assert!(failed.provider_kept_cache);
     assert!(failed.prime_inference_error.is_some());
+    assert!(failed.prime_inference_kept_cache);
+    assert!(!failed.prime_inference_cache_cleared);
     assert!(
         failed
             .warning_note()
@@ -1138,4 +1143,129 @@ async fn force_refresh_report_bypasses_ttl_and_reports_offline_fallback() {
         after_failure.iter().any(|m| m.id == "z-ai/glm-5.4"),
         "last-good Prime Inference catalog preserved"
     );
+}
+
+#[tokio::test]
+async fn reload_401_clears_cached_prime_inference_and_warns_accurately() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = common::MockServer::start(vec![
+        common::ok_json(catalog_json(&["provider-v1"]), None),
+        common::ok_json(pi_reload_payload(Some("internal/revoked-route")), None),
+        common::ok_json(catalog_json(&["provider-v1"]), None),
+        common::status(401, "Unauthorized"),
+        common::ok_json(catalog_json(&["provider-v1"]), None),
+        common::status(401, "Unauthorized"),
+    ])
+    .await;
+
+    let catalog = pa_models::ModelCatalog::with_urls(
+        Some(dir.path().join("models")),
+        Some(dir.path().to_path_buf()),
+        &server.url("/catalog"),
+        &server.url("/api/v1"),
+    );
+    let credentials = pa_models::PrimeCredentials {
+        api_key: "sk-revoked".into(),
+        team_id: Some("team-revoked".into()),
+    };
+
+    let warm = catalog
+        .refresh_with_credentials_report(pa_models::RefreshTrigger::Startup, Some(&credentials))
+        .await;
+    assert!(warm.is_ok(), "warm refresh must succeed: {warm:?}");
+    assert!(catalog
+        .resolve(Some(&credentials))
+        .iter()
+        .any(|m| m.id == "internal/revoked-route"));
+
+    // 401 clears the credential-scoped Prime Inference cache and must not claim it was kept.
+    let revoked = catalog
+        .refresh_with_credentials_report(pa_models::RefreshTrigger::Reload, Some(&credentials))
+        .await;
+    assert!(!revoked.is_ok());
+    assert!(revoked.provider_error.is_none());
+    assert!(revoked.prime_inference_error.is_some());
+    assert!(!revoked.prime_inference_kept_cache);
+    assert!(revoked.prime_inference_cache_cleared);
+    let revoked_note = revoked.warning_note().expect("401 must surface a warning");
+    assert!(
+        !revoked_note.contains("kept cached catalog"),
+        "{revoked_note}"
+    );
+    assert!(
+        revoked_note.contains("cleared cached Prime Inference catalog"),
+        "{revoked_note}"
+    );
+    assert!(catalog
+        .live_prime_inference_snapshot(&credentials)
+        .is_none());
+    assert!(!catalog
+        .resolve(Some(&credentials))
+        .iter()
+        .any(|m| m.id == "internal/revoked-route"));
+
+    // Repeating reload while still 401 has no cached PI snapshot left to clear.
+    let still_revoked = catalog
+        .refresh_with_credentials_report(pa_models::RefreshTrigger::Reload, Some(&credentials))
+        .await;
+    assert!(!still_revoked.prime_inference_kept_cache);
+    assert!(!still_revoked.prime_inference_cache_cleared);
+    let still_note = still_revoked
+        .warning_note()
+        .expect("repeated 401 must surface a warning");
+    assert!(!still_note.contains("kept cached catalog"), "{still_note}");
+    assert!(
+        still_note.contains("no cached catalog available"),
+        "{still_note}"
+    );
+}
+
+#[tokio::test]
+async fn reload_mixed_provider_failure_and_prime_inference_403_warns_accurately() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = common::MockServer::start(vec![
+        common::ok_json(catalog_json(&["provider-v1"]), None),
+        common::ok_json(pi_reload_payload(Some("internal/revoked-route")), None),
+        common::status(503, "Service Unavailable"),
+        common::status(403, "Forbidden"),
+    ])
+    .await;
+
+    let catalog = pa_models::ModelCatalog::with_urls(
+        Some(dir.path().join("models")),
+        Some(dir.path().to_path_buf()),
+        &server.url("/catalog"),
+        &server.url("/api/v1"),
+    );
+    let credentials = pa_models::PrimeCredentials {
+        api_key: "sk-revoked".into(),
+        team_id: Some("team-revoked".into()),
+    };
+
+    let warm = catalog
+        .refresh_with_credentials_report(pa_models::RefreshTrigger::Startup, Some(&credentials))
+        .await;
+    assert!(warm.is_ok(), "warm refresh must succeed: {warm:?}");
+
+    let mixed = catalog
+        .refresh_with_credentials_report(pa_models::RefreshTrigger::Reload, Some(&credentials))
+        .await;
+    assert!(mixed.provider_error.is_some());
+    assert!(mixed.provider_kept_cache);
+    assert!(mixed.prime_inference_error.is_some());
+    assert!(!mixed.prime_inference_kept_cache);
+    assert!(mixed.prime_inference_cache_cleared);
+    let mixed_note = mixed
+        .warning_note()
+        .expect("mixed failure must surface a warning");
+    assert!(!mixed_note.contains("kept cached catalog"), "{mixed_note}");
+    assert!(
+        mixed_note.contains("kept cached provider catalog")
+            && mixed_note.contains("cleared cached Prime Inference catalog"),
+        "{mixed_note}"
+    );
+    assert!(!catalog
+        .resolve(Some(&credentials))
+        .iter()
+        .any(|m| m.id == "internal/revoked-route"));
 }

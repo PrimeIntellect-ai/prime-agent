@@ -543,7 +543,9 @@ impl ModelRegistry {
     /// private routes). Both fetches are awaited, so the resolved catalog
     /// reflects them when the call returns.
     pub async fn refresh_available_models(&mut self) -> Vec<Model> {
-        self.refresh_available_models_forced(false).await.0
+        self.refresh_available_models_for_trigger(pa_models::RefreshTrigger::PickerOpen)
+            .await
+            .0
     }
 
     /// [`ModelRegistry::refresh_available_models`] with the refresh trigger's
@@ -553,31 +555,31 @@ impl ModelRegistry {
         &mut self,
         trigger: pa_models::RefreshTrigger,
     ) -> Vec<Model> {
-        self.refresh_available_models_forced(trigger.forced())
-            .await
-            .0
+        self.refresh_available_models_for_trigger(trigger).await.0
     }
 
     /// Force-refresh both catalog layers (provider catalog + the account's
     /// scoped Prime Inference snapshot, which carries its authorized private
-    /// routes), bypassing the 1-hour TTL and reloading this registry in place.
-    /// Offline or failed fetches retain last-good snapshots and report a
+    /// routes) via [`pa_models::RefreshTrigger::Reload`], bypassing the 1-hour
+    /// TTL and reloading this registry in place. Failed fetches report a
     /// non-fatal [`pa_models::CatalogRefreshReport`].
     pub async fn force_refresh_catalog(&mut self) -> pa_models::CatalogRefreshReport {
-        self.refresh_available_models_forced(true).await.1
+        self.refresh_available_models_for_trigger(pa_models::RefreshTrigger::Reload)
+            .await
+            .1
     }
 
-    /// The awaited refresh body: reload, the gated-or-forced chain fetch,
+    /// The awaited refresh body: reload, the trigger-gated chain fetch,
     /// then the auth-filtered catalog and refresh report.
-    async fn refresh_available_models_forced(
+    async fn refresh_available_models_for_trigger(
         &mut self,
-        force: bool,
+        trigger: pa_models::RefreshTrigger,
     ) -> (Vec<Model>, pa_models::CatalogRefreshReport) {
         self.refresh();
         let credentials = self.prime_credentials();
         let report = self
             .catalog
-            .refresh_with_credentials_report(force, credentials.as_ref())
+            .refresh_with_credentials_report(trigger, credentials.as_ref())
             .await;
         self.load_models();
         (self.get_available().into_iter().cloned().collect(), report)

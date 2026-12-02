@@ -48,11 +48,16 @@ impl RefreshTrigger {
 /// Outcome of an awaited catalog refresh across the provider and Prime Inference layers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CatalogRefreshReport {
-    /// Non-`None` when the provider model catalog refresh failed (last-good snapshot retained).
+    /// Non-`None` when the provider model catalog refresh failed.
     pub provider_error: Option<String>,
-    /// Non-`None` when the credentialed Prime Inference catalog refresh failed (last-good snapshot
-    /// retained, except 401/403 revocation).
+    /// True when the provider refresh failed but a cached snapshot remained available.
+    pub provider_kept_cache: bool,
+    /// Non-`None` when the credentialed Prime Inference catalog refresh failed.
     pub prime_inference_error: Option<String>,
+    /// True when the Prime Inference refresh failed but a cached snapshot remained available.
+    pub prime_inference_kept_cache: bool,
+    /// True when HTTP 401/403 cleared an existing credential-scoped Prime Inference cache.
+    pub prime_inference_cache_cleared: bool,
 }
 
 impl CatalogRefreshReport {
@@ -67,16 +72,69 @@ impl CatalogRefreshReport {
     pub fn warning_note(&self) -> Option<String> {
         match (&self.provider_error, &self.prime_inference_error) {
             (None, None) => None,
-            (Some(_), Some(_)) => Some(
-                "model catalog refresh failed (offline or unreachable); kept cached catalog"
-                    .to_string(),
-            ),
             (Some(_), None) => {
-                Some("provider model catalog refresh failed; kept cached catalog".to_string())
+                if self.provider_kept_cache {
+                    Some("provider model catalog refresh failed; kept cached catalog".to_string())
+                } else {
+                    Some(
+                        "provider model catalog refresh failed; no cached catalog available"
+                            .to_string(),
+                    )
+                }
             }
-            (None, Some(_)) => Some(
-                "Prime Inference model catalog refresh failed; kept cached catalog".to_string(),
-            ),
+            (None, Some(_)) => {
+                if self.prime_inference_cache_cleared {
+                    Some(
+                        "Prime Inference model catalog refresh failed; cleared cached Prime Inference catalog"
+                            .to_string(),
+                    )
+                } else if self.prime_inference_kept_cache {
+                    Some(
+                        "Prime Inference model catalog refresh failed; kept cached catalog"
+                            .to_string(),
+                    )
+                } else {
+                    Some(
+                        "Prime Inference model catalog refresh failed; no cached catalog available"
+                            .to_string(),
+                    )
+                }
+            }
+            (Some(_), Some(_)) => {
+                if self.provider_kept_cache
+                    && self.prime_inference_kept_cache
+                    && !self.prime_inference_cache_cleared
+                {
+                    Some(
+                        "model catalog refresh failed (offline or unreachable); kept cached catalog"
+                            .to_string(),
+                    )
+                } else if !self.provider_kept_cache
+                    && !self.prime_inference_kept_cache
+                    && !self.prime_inference_cache_cleared
+                {
+                    Some(
+                        "model catalog refresh failed (offline or unreachable); no cached catalog available"
+                            .to_string(),
+                    )
+                } else {
+                    let provider_outcome = if self.provider_kept_cache {
+                        "kept cached provider catalog"
+                    } else {
+                        "no cached provider catalog available"
+                    };
+                    let pi_outcome = if self.prime_inference_cache_cleared {
+                        "cleared cached Prime Inference catalog"
+                    } else if self.prime_inference_kept_cache {
+                        "kept cached Prime Inference catalog"
+                    } else {
+                        "no cached Prime Inference catalog available"
+                    };
+                    Some(format!(
+                        "model catalog refresh failed; {provider_outcome}, {pi_outcome}"
+                    ))
+                }
+            }
         }
     }
 }
@@ -326,14 +384,24 @@ impl ModelCatalog {
         credentials: Option<&PrimeCredentials>,
     ) {
         let _ = self
-            .refresh_with_credentials_report(force, credentials)
+            .refresh_with_credentials_inner(force, credentials)
             .await;
     }
 
-    /// [`ModelCatalog::refresh_with_credentials`] returning a non-fatal
-    /// [`CatalogRefreshReport`] detailing any fetch/validation failures while
-    /// retaining last-good snapshots.
+    /// [`ModelCatalog::refresh_with_credentials`] gated by [`RefreshTrigger`],
+    /// returning a non-fatal [`CatalogRefreshReport`] detailing any
+    /// fetch/validation failures and whether each failed layer kept or cleared
+    /// its cached snapshot.
     pub async fn refresh_with_credentials_report(
+        &self,
+        trigger: RefreshTrigger,
+        credentials: Option<&PrimeCredentials>,
+    ) -> CatalogRefreshReport {
+        self.refresh_with_credentials_inner(trigger.forced(), credentials)
+            .await
+    }
+
+    async fn refresh_with_credentials_inner(
         &self,
         force: bool,
         credentials: Option<&PrimeCredentials>,
@@ -349,18 +417,26 @@ impl ModelCatalog {
                 },
             )
             .await;
-        let prime_inference_error = if let Some(credentials) = credentials {
-            let inference = credentials.as_inference();
-            self.prime_inference
-                .refresh_with_status(&inference, force)
-                .await
-                .error
-        } else {
-            None
-        };
+        let (prime_inference_error, prime_inference_kept_cache, prime_inference_cache_cleared) =
+            if let Some(credentials) = credentials {
+                let inference = credentials.as_inference();
+                let result = self
+                    .prime_inference
+                    .refresh_with_status(&inference, force)
+                    .await;
+                let kept_cache = result.error.is_some() && result.value.is_some();
+                (result.error, kept_cache, result.cache_cleared)
+            } else {
+                (None, false, false)
+            };
+        let provider_kept_cache =
+            provider_result.error.is_some() && provider_result.value.is_some();
         CatalogRefreshReport {
             provider_error: provider_result.error,
+            provider_kept_cache,
             prime_inference_error,
+            prime_inference_kept_cache,
+            prime_inference_cache_cleared,
         }
     }
 }
@@ -514,6 +590,70 @@ mod tests {
         assert!(RefreshTrigger::Reload.forced());
         assert!(!RefreshTrigger::Hourly.forced());
         assert!(!RefreshTrigger::PickerOpen.forced());
+    }
+
+    #[test]
+    fn warning_note_distinguishes_kept_cleared_and_missing_caches() {
+        assert_eq!(CatalogRefreshReport::default().warning_note(), None);
+
+        let pi_revoked = CatalogRefreshReport {
+            prime_inference_error: Some("Catalog request failed with status 401".into()),
+            prime_inference_cache_cleared: true,
+            ..Default::default()
+        };
+        let note = pi_revoked.warning_note().expect("warning");
+        assert!(
+            note.contains("cleared cached Prime Inference catalog"),
+            "{note}"
+        );
+        assert!(!note.contains("kept cached catalog"), "{note}");
+
+        let pi_cold_failed = CatalogRefreshReport {
+            prime_inference_error: Some("timeout".into()),
+            ..Default::default()
+        };
+        let note = pi_cold_failed.warning_note().expect("warning");
+        assert!(note.contains("no cached catalog available"), "{note}");
+        assert!(!note.contains("kept cached catalog"), "{note}");
+
+        let mixed = CatalogRefreshReport {
+            provider_error: Some("503".into()),
+            provider_kept_cache: true,
+            prime_inference_error: Some("403".into()),
+            prime_inference_cache_cleared: true,
+            ..Default::default()
+        };
+        let note = mixed.warning_note().expect("warning");
+        assert!(note.contains("kept cached provider catalog"), "{note}");
+        assert!(
+            note.contains("cleared cached Prime Inference catalog"),
+            "{note}"
+        );
+        assert!(!note.contains("kept cached catalog"), "{note}");
+
+        let both_kept = CatalogRefreshReport {
+            provider_error: Some("503".into()),
+            provider_kept_cache: true,
+            prime_inference_error: Some("503".into()),
+            prime_inference_kept_cache: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            both_kept.warning_note().as_deref(),
+            Some("model catalog refresh failed (offline or unreachable); kept cached catalog")
+        );
+
+        let both_cold = CatalogRefreshReport {
+            provider_error: Some("503".into()),
+            prime_inference_error: Some("503".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            both_cold.warning_note().as_deref(),
+            Some(
+                "model catalog refresh failed (offline or unreachable); no cached catalog available"
+            )
+        );
     }
 
     /// The compiled Prime Inference entries as a valid snapshot payload

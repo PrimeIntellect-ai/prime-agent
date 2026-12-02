@@ -957,6 +957,7 @@ impl PrimeInferenceCatalog {
                 .value
                 .and_then(|snapshot| self.ensure_current_cross_specs(&scope, &snapshot)),
             error: result.error,
+            cache_cleared: result.cache_cleared,
         }
     }
 }
