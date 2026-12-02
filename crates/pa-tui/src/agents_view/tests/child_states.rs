@@ -420,3 +420,40 @@ fn narrow_panes_keep_column_alignment_and_scrub_control_bytes() {
         "scrubbed error detail missing: {detail:?}"
     );
 }
+
+/// Daemon summaries carry `repliedSinceTask` as a live runtime flag independent
+/// of settlement; an idle child with only that flag must stay unclassified
+/// rather than rendering as `no answer`.
+#[test]
+fn reply_flag_without_settlement_stays_unclassified_in_row_and_detail() {
+    let mode = expanded_mode(vec![
+        child_snapshot(
+            "c-idle-unreplied",
+            "kid-idle-no",
+            "idle",
+            &json!({ "repliedSinceTask": false }),
+        ),
+        child_snapshot(
+            "c-idle-replied",
+            "kid-idle-yes",
+            "idle",
+            &json!({ "repliedSinceTask": true }),
+        ),
+    ]);
+
+    for title in ["kid-idle-no", "kid-idle-yes"] {
+        let row_text = rendered_row_text(&mode, title, 120);
+        let detail_text = rendered_detail_text(&mode, title, 120);
+        assert!(
+            !row_text.contains("no answer")
+                && !row_text.contains("answered")
+                && !row_text.contains("error")
+                && !row_text.contains("cancelled"),
+            "{title} without settlement must not render an outcome chip: {row_text:?}"
+        );
+        assert!(
+            detail_text.is_empty(),
+            "{title} without settlement must not fabricate a settled detail block: {detail_text:?}"
+        );
+    }
+}

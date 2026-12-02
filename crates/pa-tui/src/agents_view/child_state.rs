@@ -211,24 +211,9 @@ fn extract_explicit_reply(summary: &Value) -> Option<bool> {
         .and_then(Value::as_bool)
 }
 
-fn has_child_result_fields(summary: &Value) -> bool {
-    summary.get("settled").and_then(Value::as_bool).is_some()
-        || non_empty_str(summary, "status").is_some()
-        || non_empty_str(summary, "taskState").is_some()
-        || non_empty_str(summary, "statusLabel").is_some()
-        || non_empty_str(summary, "workerState") == Some("failed")
-        || extract_answer_preview(summary).is_some()
-        || extract_error_detail(summary).is_some()
-        || extract_explicit_reply(summary).is_some()
-}
-
 /// Classify a spawned child summary JSON value and section into a [`ChildState`].
 #[must_use]
 pub(super) fn classify_summary(summary: &Value, section: Section) -> Option<ChildState> {
-    if !has_child_result_fields(summary) {
-        return None;
-    }
-
     let explicit_reply = extract_explicit_reply(summary);
     let settled = summary.get("settled").and_then(Value::as_bool);
     let status = non_empty_str(summary, "status")
@@ -277,16 +262,13 @@ pub(super) fn classify_summary(summary: &Value, section: Section) -> Option<Chil
             let live_running = section == Section::Running
                 || summary.get("isStreaming").and_then(Value::as_bool) == Some(true)
                 || non_empty_str(summary, "activity") == Some("working");
-            if live_running {
-                ChildOutcome::Running
-            } else if error_detail.is_some() {
-                ChildOutcome::Failed {
-                    detail: error_detail,
-                }
-            } else if let Some(preview) = answer_preview {
-                ChildOutcome::SettledAnswer { preview }
-            } else {
-                ChildOutcome::SettledEmpty
+            match (error_detail, answer_preview) {
+                // Reply flags (`repliedSinceTask`) and non-terminal/unknown
+                // status strings carry no settlement outcome on their own.
+                (None, None) => return None,
+                _ if live_running => ChildOutcome::Running,
+                (detail @ Some(_), _) => ChildOutcome::Failed { detail },
+                (None, Some(preview)) => ChildOutcome::SettledAnswer { preview },
             }
         }
     };
@@ -311,6 +293,26 @@ mod tests {
             "sessionName": "worker",
         });
         assert_eq!(classify_summary(&bare, Section::Idle), None);
+    }
+
+    #[test]
+    fn reply_flag_or_unknown_status_without_outcome_returns_none() {
+        for summary in [
+            json!({ "runtimeKind": "subagent", "repliedSinceTask": false }),
+            json!({ "runtimeKind": "subagent", "repliedSinceTask": true }),
+            json!({ "runtimeKind": "subagent", "replied_since_task": false }),
+            json!({ "runtimeKind": "subagent", "replied_since_task": true }),
+            json!({ "runtimeKind": "subagent", "status": "paused" }),
+            json!({ "runtimeKind": "subagent", "statusLabel": "starting" }),
+        ] {
+            for section in [Section::Idle, Section::Inactive, Section::Running] {
+                assert_eq!(
+                    classify_summary(&summary, section),
+                    None,
+                    "summary {summary} in {section:?} must stay unclassified"
+                );
+            }
+        }
     }
 
     #[test]
