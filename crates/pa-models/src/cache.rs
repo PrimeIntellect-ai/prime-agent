@@ -27,6 +27,15 @@ struct Snapshot<T> {
     etag: Option<String>,
     payload: serde_json::Value,
     models: T,
+    persisted: bool,
+}
+
+fn disk_snapshot_is_compatible<T>(in_memory: &Snapshot<T>, disk: &Snapshot<T>) -> bool {
+    match (&in_memory.etag, &disk.etag) {
+        (Some(mem_etag), Some(disk_etag)) => mem_etag == disk_etag,
+        (_, None) => in_memory.persisted,
+        (None, Some(_)) => false,
+    }
 }
 
 /// The disk form of a snapshot (`{url, scope, fetchedAt, etag?, payload}`).
@@ -405,6 +414,7 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
                     etag,
                     payload,
                     models,
+                    persisted: false,
                 };
                 let served = snapshot.models.clone();
                 self.store_snapshot(scope, &snapshot);
@@ -435,7 +445,9 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
         }
         // Reload the disk snapshot before persisting so external cache merges
         // written after boot are preserved instead of overwritten by the
-        // daemon's stale in-memory payload.
+        // daemon's stale in-memory payload. Only adopt disk when it is
+        // compatible with the in-memory version so a failed persist cannot
+        // roll back a newer validated snapshot.
         let disk_snapshot =
             self.cache_path
                 .as_deref()
@@ -453,32 +465,56 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
         if !self.is_current(scope, generation, opts) {
             return None;
         }
-        let updated = {
+        let (updated, expected_snapshot_gen) = {
             let mut state = self.state.lock().unwrap();
             if state.scope.as_deref() != Some(scope) || state.generation != generation {
                 return None;
             }
             let (updated, reloaded_disk) = {
                 let snapshot = state.snapshot.as_mut()?;
-                if let Some(mut disk) = disk_snapshot {
-                    let previous_fetched_at = snapshot.fetched_at.max(disk.fetched_at);
-                    if disk.etag.is_none() {
-                        disk.etag.clone_from(&snapshot.etag);
+                match disk_snapshot {
+                    Some(mut disk) if disk_snapshot_is_compatible(snapshot, &disk) => {
+                        let previous_fetched_at = snapshot.fetched_at.max(disk.fetched_at);
+                        if disk.etag.is_none() {
+                            disk.etag.clone_from(&snapshot.etag);
+                        }
+                        disk.fetched_at = now_ms().max(previous_fetched_at);
+                        disk.persisted = false;
+                        *snapshot = disk;
+                        (snapshot.clone(), true)
                     }
-                    disk.fetched_at = now_ms().max(previous_fetched_at);
-                    *snapshot = disk;
-                    (snapshot.clone(), true)
-                } else {
-                    snapshot.fetched_at = now_ms().max(snapshot.fetched_at);
-                    (snapshot.clone(), false)
+                    Some(disk) => {
+                        tracing::debug!(
+                            in_memory_etag = ?snapshot.etag,
+                            disk_etag = ?disk.etag,
+                            in_memory_persisted = snapshot.persisted,
+                            "304 refresh skipped incompatible disk snapshot; keeping in-memory snapshot"
+                        );
+                        snapshot.fetched_at = now_ms().max(snapshot.fetched_at);
+                        (snapshot.clone(), false)
+                    }
+                    None => {
+                        snapshot.fetched_at = now_ms().max(snapshot.fetched_at);
+                        (snapshot.clone(), false)
+                    }
                 }
             };
             if reloaded_disk {
                 state.snapshot_generation += 1;
             }
-            updated
+            (updated, state.snapshot_generation)
         };
-        self.persist_snapshot(&updated);
+        if self.persist_snapshot(&updated) {
+            let mut state = self.state.lock().unwrap();
+            if state.scope.as_deref() == Some(scope)
+                && state.generation == generation
+                && state.snapshot_generation == expected_snapshot_gen
+            {
+                if let Some(current) = state.snapshot.as_mut() {
+                    current.persisted = true;
+                }
+            }
+        }
         Some(updated.models)
     }
 
@@ -494,34 +530,47 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
     }
 
     fn store_snapshot(&self, scope: &str, snapshot: &Snapshot<T>) {
-        {
+        let expected_snapshot_gen = {
             let mut state = self.state.lock().unwrap();
             if state.scope.as_deref() != Some(scope) {
                 return;
             }
             state.snapshot = Some(snapshot.clone());
             state.snapshot_generation += 1;
-        }
-        self.persist_snapshot(snapshot);
-    }
-
-    fn persist_snapshot(&self, snapshot: &Snapshot<T>) {
-        if let Some(path) = &self.cache_path {
-            let stored = SnapshotFile {
-                url: self.url.to_string(),
-                scope: snapshot.scope.clone(),
-                fetched_at: snapshot.fetched_at,
-                etag: snapshot.etag.clone(),
-                payload: snapshot.payload.clone(),
-            };
-            let Ok(bytes) = serde_json::to_vec(&stored) else {
-                return;
-            };
-            if let Err(error) = write_atomic(path, &bytes) {
-                // Keep the validated in-memory snapshot if persistence fails.
-                tracing::debug!(path = %path.display(), %error, "catalog cache write failed");
+            state.snapshot_generation
+        };
+        if self.persist_snapshot(snapshot) {
+            let mut state = self.state.lock().unwrap();
+            if state.scope.as_deref() == Some(scope)
+                && state.snapshot_generation == expected_snapshot_gen
+            {
+                if let Some(current) = state.snapshot.as_mut() {
+                    current.persisted = true;
+                }
             }
         }
+    }
+
+    fn persist_snapshot(&self, snapshot: &Snapshot<T>) -> bool {
+        let Some(path) = &self.cache_path else {
+            return true;
+        };
+        let stored = SnapshotFile {
+            url: self.url.to_string(),
+            scope: snapshot.scope.clone(),
+            fetched_at: snapshot.fetched_at,
+            etag: snapshot.etag.clone(),
+            payload: snapshot.payload.clone(),
+        };
+        let Ok(bytes) = serde_json::to_vec(&stored) else {
+            return false;
+        };
+        if let Err(error) = write_atomic(path, &bytes) {
+            // Keep the validated in-memory snapshot if persistence fails.
+            tracing::debug!(path = %path.display(), %error, "catalog cache write failed");
+            return false;
+        }
+        true
     }
 
     /// Load + validate a disk snapshot through the parse function; only fully
@@ -540,6 +589,7 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
             etag: stored.etag,
             payload: stored.payload,
             models,
+            persisted: true,
         })
     }
 }
@@ -880,5 +930,184 @@ mod tests {
             serde_json::json!({"ids": ["base-a"]})
         );
         assert_eq!(stored_after["etag"], r#""e1""#);
+    }
+
+    #[tokio::test]
+    async fn not_modified_keeps_newer_in_memory_snapshot_when_disk_etag_differs() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot.json");
+        let recorded_requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded = Arc::clone(&recorded_requests);
+        let responses = vec![
+            http_ok(r#"{"ids":["v2-fresh"]}"#, r#""e2""#),
+            http_304(),
+            http_304(),
+        ];
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for response in responses {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase());
+                let _ = socket.write_all(&response).await;
+                let _ = socket.flush().await;
+            }
+        });
+        let url = format!("http://127.0.0.1:{port}/catalog");
+        let cache = string_list_cache(path.clone(), &url);
+
+        let initial = cache
+            .refresh(
+                PUBLIC_SCOPE,
+                RefreshOptions {
+                    force: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("initial v2 refresh");
+        assert_eq!(initial, vec!["v2-fresh"]);
+
+        // Simulate a stale older disk snapshot left behind after a failed persist.
+        let stale_disk = serde_json::json!({
+            "url": url,
+            "scope": PUBLIC_SCOPE,
+            "fetchedAt": 1u64,
+            "etag": r#""e1""#,
+            "payload": {"ids": ["v1-stale"]},
+        });
+        std::fs::write(&path, serde_json::to_vec(&stale_disk).unwrap()).unwrap();
+
+        let after_304 = cache
+            .refresh(
+                PUBLIC_SCOPE,
+                RefreshOptions {
+                    force: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("304 keeps newer in-memory snapshot");
+        assert_eq!(after_304, vec!["v2-fresh"]);
+        assert_eq!(cache.get(PUBLIC_SCOPE).expect("cached"), vec!["v2-fresh"]);
+
+        let stored_after: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            stored_after["payload"],
+            serde_json::json!({"ids": ["v2-fresh"]})
+        );
+        assert_eq!(stored_after["etag"], r#""e2""#);
+
+        // Next refresh must still send If-None-Match: "e2" (no oscillation to "e1").
+        let after_second_304 = cache
+            .refresh(
+                PUBLIC_SCOPE,
+                RefreshOptions {
+                    force: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("second 304");
+        assert_eq!(after_second_304, vec!["v2-fresh"]);
+        let reqs = recorded_requests.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert!(
+            reqs[2].contains(r#"if-none-match: "e2""#),
+            "subsequent refresh must keep e2 etag, got: {}",
+            reqs[2]
+        );
+    }
+
+    #[tokio::test]
+    async fn not_modified_keeps_unpersisted_snapshot_when_stale_disk_omits_etag() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot.json");
+        let no_etag_body = r#"{"ids":["v1-no-etag-old"]}"#;
+        let http_ok_no_etag = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{no_etag_body}",
+            no_etag_body.len()
+        )
+        .into_bytes();
+        let url = spawn_scripted_http(vec![
+            http_ok_no_etag,
+            http_ok(r#"{"ids":["v2-unpersisted"]}"#, r#""e2""#),
+            http_304(),
+        ])
+        .await;
+        let cache = string_list_cache(path.clone(), &url);
+
+        let first = cache
+            .refresh(
+                PUBLIC_SCOPE,
+                RefreshOptions {
+                    force: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("first refresh");
+        assert_eq!(first, vec!["v1-no-etag-old"]);
+        let stale_no_etag_bytes = std::fs::read(&path).unwrap();
+
+        let second = cache
+            .refresh(
+                PUBLIC_SCOPE,
+                RefreshOptions {
+                    force: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("second refresh");
+        assert_eq!(second, vec!["v2-unpersisted"]);
+
+        // Reproduce the exact state left when the second refresh's persist failed:
+        // stale un-etagged file remains on disk and in-memory snapshot is unpersisted.
+        std::fs::write(&path, &stale_no_etag_bytes).unwrap();
+        {
+            let mut state = cache.state.lock().unwrap();
+            state.snapshot.as_mut().unwrap().persisted = false;
+        }
+
+        let after_304 = cache
+            .refresh(
+                PUBLIC_SCOPE,
+                RefreshOptions {
+                    force: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("304 keeps unpersisted v2");
+        assert_eq!(after_304, vec!["v2-unpersisted"]);
+
+        let stored_after: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            stored_after["payload"],
+            serde_json::json!({"ids": ["v2-unpersisted"]})
+        );
+        assert_eq!(stored_after["etag"], r#""e2""#);
+        assert!(
+            cache
+                .state
+                .lock()
+                .unwrap()
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .persisted
+        );
     }
 }

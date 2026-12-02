@@ -20,7 +20,6 @@ const MAX_SKIPPED_SAMPLE_ID_CHARS: usize = 128;
 pub struct ModelCatalogV1 {
     pub schema_version: u64,
     pub models: Vec<Model>,
-    pub skipped_entries: usize,
 }
 
 /// How an invalid entry is handled.
@@ -151,7 +150,6 @@ pub fn parse_model_catalog(
     Ok(ModelCatalogV1 {
         schema_version: 1,
         models: parsed,
-        skipped_entries,
     })
 }
 
@@ -417,7 +415,6 @@ mod tests {
             parse_model_catalog(&catalog(models), InvalidEntries::SkipInvalid).expect("valid kept");
         let ids: Vec<&str> = parsed.models.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, ["zero-cost-valid"]);
-        assert_eq!(parsed.skipped_entries, negative_cases.len());
     }
 
     #[derive(Default)]
@@ -513,7 +510,7 @@ mod tests {
         let (parsed, captured) =
             capture_thread_warns(|| parse_model_catalog(&clean, InvalidEntries::SkipInvalid));
         let parsed = parsed.expect("clean");
-        assert_eq!(parsed.skipped_entries, 0);
+        assert_eq!(parsed.models.len(), 1);
         assert!(captured.is_empty(), "clean catalog emits no warning");
 
         let mixed = catalog(vec![
@@ -532,7 +529,6 @@ mod tests {
             capture_thread_warns(|| parse_model_catalog(&mixed, InvalidEntries::SkipInvalid));
         let parsed = parsed.expect("mixed");
         assert_eq!(parsed.models.len(), 2);
-        assert_eq!(parsed.skipped_entries, 6);
         assert_eq!(captured.len(), 1, "one aggregate warn summary");
         let record = &captured[0];
         assert_eq!(record.skipped, Some(6));
