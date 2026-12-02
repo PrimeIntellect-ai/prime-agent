@@ -1254,6 +1254,7 @@ class FactoryRun:
     # (byte-pretty, stable formatting).
     machine: "dict[str, Any]" = field(default_factory=dict)
     state: RunState = RunState.RUNNING
+    stopped_from_terminal: bool = False
     machine_path: str | None = None
     started_at: float = 0.0
     max_parallel: int = RUN_MAX_PARALLEL_DEFAULT
@@ -1608,6 +1609,7 @@ def _run_json(run: FactoryRun, clock: dict[str, float] | None = None) -> dict[st
         "machine": run.machine,
         "machine_path": run.machine_path,
         "state": RunState(run.state).value,
+        "stopped_from_terminal": run.stopped_from_terminal,
         "started_at": run.started_at,
         "max_parallel": run.max_parallel,
         "max_transitions": run.max_transitions,
@@ -1660,6 +1662,7 @@ def _run_from_json(data: dict[str, Any]) -> FactoryRun:
         machine_path=data.get("machine_path") if isinstance(data.get("machine_path"), str) else None,
     )
     run.state = RunState(data.get("state", RunState.RUNNING))
+    run.stopped_from_terminal = bool(data.get("stopped_from_terminal", False))
     run.started_at = data.get("started_at", 0.0)
     for field in (
         "max_parallel", "max_transitions", "max_children",
@@ -1763,9 +1766,13 @@ class FactoryExecutor:
 
     # -- registry persistence -----------------------------------------------
 
-    def _persist_run(self, run: FactoryRun) -> None:
+    def _persist_run(self, run: FactoryRun) -> bool:
         """Snapshot one run to the session artifact dir (atomic write) when it
         changed since the last write; a finished run retires its files instead.
+
+        Returns ``True`` when the current revision is durably persisted (or when
+        persistence is unavailable/already up-to-date), and ``False`` when a
+        snapshot or checkpoint write failed.
 
         Callers persist only at consistent points: the control loop's
         iteration boundary (before it waits on its children), a fired
@@ -1785,17 +1792,18 @@ class FactoryExecutor:
         """
         directory = _runs_dir()
         if directory is None:
-            return  # no session artifact dir, or a daemonless host: memory only
+            return True  # no session artifact dir, or a daemonless host: memory only
         if self._persist_marks.get(run.run_id) == run.revision:
-            return  # nothing changed since the last write
+            return True  # nothing changed since the last write
         if run.state in TERMINAL_RUN_STATES and not self._has_unresolved_actor(run):
-            self._persist_marks[run.run_id] = run.revision
-            if run.state == RunState.STOPPED:
-                self._persist_checkpoint(run, directory)
+            if run.state == RunState.STOPPED and not run.stopped_from_terminal:
+                if not self._persist_checkpoint(run, directory):
+                    return False
             else:
                 self._remove_checkpoint(run.run_id, directory)
+            self._persist_marks[run.run_id] = run.revision
             self._retire_run_files(run, directory)
-            return
+            return True
         staging = directory / f".{run.run_id}.json.tmp"
         try:
             payload = _run_json(run, {"wall": time.time(), "mono": self._now_fn()})
@@ -1815,6 +1823,7 @@ class FactoryExecutor:
             journal = directory / f"{run.run_id}{ADMISSIONS_JOURNAL_SUFFIX}"
             with open(journal, "w", encoding="utf-8"):
                 pass
+            return True
         except (OSError, TypeError) as error:
             # TypeError: a snapshot field json.dump cannot serialize
             # (round-4 belt note) — the same durability loss as a disk
@@ -1829,7 +1838,7 @@ class FactoryExecutor:
             except OSError:
                 pass
             if (run.run_id, "snapshot") in self._persist_failed:
-                return
+                return False
             self._persist_failed.add((run.run_id, "snapshot"))
             # One DURABLE marker, exactly once per run and writer
             # (round-4 probe R4-04): the in-memory row warns "a kernel
@@ -1854,15 +1863,17 @@ class FactoryExecutor:
                 }
             )
             run.revision += 1
+            return False
 
-    def _persist_checkpoint(self, run: FactoryRun, directory: Path) -> None:
+    def _persist_checkpoint(self, run: FactoryRun, directory: Path) -> bool:
         """Persist a bounded resumable snapshot for a stopped run under
         ``factory-runs/checkpoints/<run_id>.json`` (atomic write).
 
         Stopped runs retire their live snapshot and tombstone ``retired.jsonl``
         so they stay off the live machines view, while keeping their completed
         states and accepted outputs durable for mid-run ``resume()`` across
-        kernel restarts.
+        kernel restarts. Returns ``True`` when the checkpoint landed on disk
+        and ``False`` on write failure (retaining the live snapshot for retry).
         """
         checkpoints_dir = directory / CHECKPOINTS_DIR_NAME
         staging = checkpoints_dir / f".{run.run_id}.json.tmp"
@@ -1872,7 +1883,29 @@ class FactoryExecutor:
             with open(staging, "w", encoding="utf-8") as handle:
                 json.dump(payload, handle)
             os.replace(staging, checkpoints_dir / f"{run.run_id}.json")
-            # Bound retained checkpoints on disk to RETAINED_RUNS_LIMIT (oldest mtime first).
+            self._persist_failed.discard((run.run_id, "checkpoint"))
+        except (OSError, TypeError) as error:
+            try:
+                staging.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if (run.run_id, "checkpoint") not in self._persist_failed:
+                self._persist_failed.add((run.run_id, "checkpoint"))
+                run.events.append(
+                    {
+                        "seq": run.seq_base + len(run.events) + 1,
+                        "kind": "persist_failed",
+                        "stage": "recorded",
+                        "detail": (
+                            f"the stopped run checkpoint could not be written; "
+                            f"live snapshot retained until checkpoint succeeds: {error}"
+                        ),
+                    }
+                )
+                run.revision += 1
+            return False
+        # Bound retained checkpoints on disk to RETAINED_RUNS_LIMIT (oldest mtime first).
+        try:
             entries: list[tuple[float, Path]] = []
             for name in os.listdir(checkpoints_dir):
                 if not name.endswith(".json") or name.startswith("."):
@@ -1889,11 +1922,9 @@ class FactoryExecutor:
                         stale.unlink(missing_ok=True)
                     except OSError:
                         pass
-        except (OSError, TypeError):
-            try:
-                staging.unlink(missing_ok=True)
-            except OSError:
-                pass
+        except OSError:
+            pass
+        return True
 
     def _remove_checkpoint(self, run_id: str, directory: Path | None = None) -> None:
         directory = directory or _runs_dir()
@@ -2748,6 +2779,8 @@ class FactoryExecutor:
         ):
             return {"run_id": run.run_id, "state": RunState(run.state).value, "cancelled": []}
         if run.state != RunState.STOPPING:
+            if run.state in (RunState.DONE, RunState.FAILED):
+                run.stopped_from_terminal = True
             _transition_run_state(run, RunState.STOPPING)
             self._touch(run)
             self._persist_run(run)
@@ -2788,6 +2821,10 @@ class FactoryExecutor:
             raise ValueError(
                 f"factory run {run_id!r} is {RunState(run.state).value!r}, not paused or stopped"
             )
+        if run.state == RunState.STOPPED and run.stopped_from_terminal:
+            raise ValueError(
+                f"factory run {run_id!r} already finished before stop and cannot be resumed"
+            )
         was_stopped = run.state == RunState.STOPPED
         # Bump the loop generation FIRST: the pause-path control-loop task
         # may still be winding down (an in-flight milestone await). Its
@@ -2810,7 +2847,6 @@ class FactoryExecutor:
         if was_stopped:
             run.milestones.discard("finished")
             run.milestones.discard("failed")
-        self._remove_checkpoint(run.run_id)
         self._touch(run)
         self._event(
             run,
@@ -2822,7 +2858,8 @@ class FactoryExecutor:
         # children are explicitly retired via delete_subagent so single-writer
         # safety holds and resume never re-pauses in a zombie loop.
         if not await self._recover_unverified_children(run, generation=generation):
-            self._persist_run(run)
+            if self._persist_run(run) and run.state != RunState.STOPPED:
+                self._remove_checkpoint(run.run_id)
             return {
                 "run_id": run.run_id,
                 "state": RunState(run.state).value,
@@ -2833,11 +2870,17 @@ class FactoryExecutor:
         # stopped run, cancelled mid-flight entries -- keeping completed
         # states and accepted outputs intact.
         self._readmit_held_entries(run, include_stopped=was_stopped)
+        # Persist the replacement live snapshot before removing the durable
+        # checkpoint so a kernel restart during settle evaluation or spawning
+        # cannot lose the stopped run's completed outputs and progress.
+        if self._persist_run(run):
+            self._remove_checkpoint(run.run_id)
         # Evaluate settles next: a max_transitions pause left transitions
         # mid-settle, and resume continues after the ones that fired.
         await self._evaluate_settles(run)
         if not self._loop_alive(run, generation):
-            self._persist_run(run)
+            if self._persist_run(run) and run.state != RunState.STOPPED:
+                self._remove_checkpoint(run.run_id)
             return {
                 "run_id": run.run_id,
                 "state": RunState(run.state).value,
@@ -2852,7 +2895,8 @@ class FactoryExecutor:
                 await self._finalize(run)
             elif run.state == RunState.RUNNING:
                 self._start_loop(run)
-        self._persist_run(run)
+        if self._persist_run(run) and run.state != RunState.STOPPED:
+            self._remove_checkpoint(run.run_id)
         return {
             "run_id": run.run_id,
             "state": RunState(run.state).value,
@@ -2882,7 +2926,7 @@ class FactoryExecutor:
                     if not self._loop_alive(run, generation):
                         return False
                     row = next((r for r in results if r.rlm_child_id == old_child), None)
-                    if row is not None and not row.settled:
+                    if instance.status == "running" and row is not None and not row.settled:
                         instance.factory_task_activity = (
                             "busy"
                             if row.factory_task_busy is True
@@ -3758,6 +3802,7 @@ class FactoryExecutor:
         Falls back to the cached ``(state.model, state.thinking)`` if the
         external file or harness entry is absent.
         """
+        reference: Any = state.spec.get("subagent")
         if run.machine_path is not None:
             source = Path(run.machine_path)
             toml_path = source / MACHINE_DIR_FILE_NAME if source.is_dir() else source
@@ -3799,7 +3844,7 @@ class FactoryExecutor:
                     canonical = canonicalize_factory_spec(raw_spec) if raw_spec is not None else None
                 except FileNotFoundError:
                     canonical = None
-                except (OSError, ValueError):
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
                     return state.model, state.thinking, None
                 if canonical is not None:
                     for state_spec in canonical.get("states", []):
@@ -3812,9 +3857,9 @@ class FactoryExecutor:
                                 if settings_error is not None:
                                     return None, None, f"state {state.state_id!r} {settings_error}"
                                 return model, thinking, None
+                            if isinstance(ref, str):
+                                reference = ref
                             break
-
-        reference = state.spec.get("subagent")
         if isinstance(reference, str):
             harness = self._resolve_harness()
             entry = harness.get("subagent", reference)

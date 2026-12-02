@@ -308,6 +308,159 @@ class StoppedRunMidRunResumeTest(_DurableResumeBase):
         with self.assertRaisesRegex(ValueError, "not paused"):
             await rlm_module.rlm.factory.resume(started_fail["run_id"])
 
+    @async_test
+    async def test_resume_refuses_done_and_failed_runs_after_stop(self) -> None:
+        # Done run with a resident child: stop() cleans up the resident and lands in
+        # "stopped", but the finished run must NOT write a checkpoint or become resumable.
+        self.host.outcomes["watcher"] = {"status": "running"}
+        self.store_factory(
+            {
+                "nodes": [
+                    {"id": "work", "subagent": "worker"},
+                    {"id": "watcher", "subagent": "worker", "lifecycle": "resident"},
+                ],
+            },
+            spec_id="done_with_resident",
+        )
+        started = await self.start("done_with_resident")
+        run_id = started["run_id"]
+        done_status = await self.settle(started)
+        self.assertEqual(done_status["state"], "done")
+
+        stopped = await rlm_module.rlm.factory.stop(run_id)
+        self.assertEqual(stopped["state"], "stopped")
+        self.assertEqual(stopped["cancelled"], ["watcher"])
+        checkpoint = factory_module._runs_dir() / factory_module.CHECKPOINTS_DIR_NAME / f"{run_id}.json"
+        self.assertFalse(checkpoint.exists())
+        with self.assertRaisesRegex(ValueError, "already finished before stop"):
+            await rlm_module.rlm.factory.resume(run_id)
+        # Resident was not re-admitted.
+        self.assertEqual(len(self.host.spawn_calls("watcher")), 1)
+
+        # After a kernel restart, no checkpoint exists so resume still refuses.
+        rebooted = FactoryExecutor(now=self.clock, sleep=self.sleeps, harness=self.harness)
+        rebooted.rehydrate_registry()
+        with self.assertRaisesRegex(ValueError, "unknown factory run"):
+            await rebooted.resume(run_id)
+
+        # Failed run stopped afterwards is also not resumable.
+        self.store_machine(
+            {
+                "run": {"failure_policy": "fail_fast"},
+                "states": [{"id": "only", "entry": True, "subagent": "worker"}],
+            },
+            spec_id="fail_then_stop",
+        )
+        self.host.outcomes["only"] = {"status": "error", "error": "boom"}
+        started_fail = await self.start("fail_then_stop")
+        fail_id = started_fail["run_id"]
+        failed = await self.settle(started_fail)
+        self.assertEqual(failed["state"], "failed")
+        stopped_fail = await rlm_module.rlm.factory.stop(fail_id)
+        self.assertEqual(stopped_fail["state"], "stopped")
+        fail_checkpoint = factory_module._runs_dir() / factory_module.CHECKPOINTS_DIR_NAME / f"{fail_id}.json"
+        self.assertFalse(fail_checkpoint.exists())
+        with self.assertRaisesRegex(ValueError, "already finished before stop"):
+            await rlm_module.rlm.factory.resume(fail_id)
+
+    @async_test
+    async def test_failed_checkpoint_retains_live_snapshot_and_retries(self) -> None:
+        self._store_three_step_machine()
+        self.host.emitted["plan"] = {"plan": "accepted-plan-v1"}
+        self.host.outcomes["implement"] = {"status": "running"}
+
+        started = await self.start("pipeline")
+        run_id = started["run_id"]
+        await self.wait_until(lambda: len(self.host.spawn_calls("implement")) == 1)
+
+        runs_dir = factory_module._runs_dir()
+        live_snapshot = runs_dir / f"{run_id}.json"
+        checkpoints_path = runs_dir / factory_module.CHECKPOINTS_DIR_NAME
+        self.assertTrue(live_snapshot.exists())
+
+        # Force checkpoint creation to fail by placing a regular file where the
+        # checkpoints directory must be created.
+        checkpoints_path.write_text("blocker", encoding="utf-8")
+        stopped = await rlm_module.rlm.factory.stop(run_id)
+        self.assertEqual(stopped["state"], "stopped")
+        # Live snapshot must NOT have been retired because checkpoint write failed.
+        self.assertTrue(live_snapshot.exists())
+        run = self.executor._runs[run_id]
+        self.assertNotEqual(self.executor._persist_marks.get(run_id), run.revision)
+        self.assertTrue(any(ev["kind"] == "persist_failed" for ev in run.events))
+
+        # Remove the fault and retry persistence: checkpoint now succeeds and live snapshot retires.
+        checkpoints_path.unlink()
+        self.assertTrue(self.executor._persist_run(run))
+        self.assertTrue((checkpoints_path / f"{run_id}.json").exists())
+        self.assertFalse(live_snapshot.exists())
+        self.assertEqual(self.executor._persist_marks.get(run_id), run.revision)
+
+    @async_test
+    async def test_resume_persists_live_snapshot_before_removing_checkpoint(self) -> None:
+        import asyncio
+
+        self._store_three_step_machine()
+        self.host.emitted["plan"] = {"plan": "accepted-plan-v1"}
+        self.host.outcomes["implement"] = {"status": "running"}
+
+        started = await self.start("pipeline")
+        run_id = started["run_id"]
+        await self.wait_until(lambda: len(self.host.spawn_calls("implement")) == 1)
+
+        stopped = await rlm_module.rlm.factory.stop(run_id)
+        self.assertEqual(stopped["state"], "stopped")
+        runs_dir = factory_module._runs_dir()
+        live_snapshot = runs_dir / f"{run_id}.json"
+        checkpoint = runs_dir / factory_module.CHECKPOINTS_DIR_NAME / f"{run_id}.json"
+        self.assertFalse(live_snapshot.exists())
+        self.assertTrue(checkpoint.exists())
+
+        # Pause resume() inside _spawn_ready (on the next rlm.run) and verify the replacement
+        # live snapshot is ALREADY persisted with state=="running" and re-admitted entries
+        # before the checkpoint is removed.
+        rebooted = FactoryExecutor(now=self.clock, sleep=self.sleeps, harness=self.harness)
+        rebooted.rehydrate_registry()
+        spawn_count_before = len(self.host.calls_of("rlm.run"))
+        gate = self.host.gate("rlm.run", spawn_count_before + 1)
+        entered = self.host.gate_entered("rlm.run", spawn_count_before + 1)
+        self.host.outcomes["implement"] = {"status": "done", "answer": "impl ok"}
+        self.host.emitted["implement"] = {"patch": "diff-v1"}
+        resume_task = asyncio.create_task(rebooted.resume(run_id))
+        await entered.wait()
+        self.assertTrue(live_snapshot.exists())
+        self.assertFalse(checkpoint.exists())
+        snap_data = json.loads(live_snapshot.read_text(encoding="utf-8"))
+        self.assertEqual(snap_data["state"], "running")
+        self.assertEqual(snap_data["states"]["implement"]["entries"][0]["status"], "running")
+        self.assertFalse(snap_data["states"]["review"]["cancelled"])
+        gate.set()
+        await resume_task
+        final = await self.settle(started, executor=rebooted)
+        self.assertEqual(final["state"], "done")
+
+        # Separate run: if persisting the replacement live snapshot fails during resume,
+        # the durable checkpoint must remain on disk.
+        self.host.outcomes["implement"] = {"status": "running"}
+        started2 = await self.start("pipeline")
+        run_id2 = started2["run_id"]
+        await self.wait_until(lambda: len(self.host.spawn_calls("implement")) == 3)
+        await rlm_module.rlm.factory.stop(run_id2)
+        checkpoint2 = runs_dir / factory_module.CHECKPOINTS_DIR_NAME / f"{run_id2}.json"
+        self.assertTrue(checkpoint2.exists())
+
+        rebooted_fail = FactoryExecutor(now=self.clock, sleep=self.sleeps, harness=self.harness)
+        rebooted_fail.rehydrate_registry()
+        with patch.object(rebooted_fail, "_persist_run", return_value=False):
+            await rebooted_fail.resume(run_id2)
+            if rebooted_fail._runs[run_id2].task is not None:
+                rebooted_fail._runs[run_id2].task.cancel()
+                try:
+                    await rebooted_fail._runs[run_id2].task
+                except asyncio.CancelledError:
+                    pass
+        self.assertTrue(checkpoint2.exists())
+
 
 class AdmissionTimeRoleModelResolutionTest(_DurableResumeBase):
     @async_test
@@ -421,6 +574,110 @@ agent = { role = "coder", prompt = "impl.md" }
         self.assertEqual(len(self.host.spawn_calls("implement")), 2)
         self.assertEqual(self.host.spawn_calls("implement")[1]["kwargs"]["model"], "provider/coder-v2")
         self.assertEqual(self.host.spawn_calls("implement")[1]["kwargs"]["thinking"], "xhigh")
+
+    @async_test
+    async def test_incomplete_live_machine_md_edit_falls_back_to_cached_settings(self) -> None:
+        machine_md = self.session_root / "MACHINE.md"
+        initial_spec = {
+            "run": {"max_parallel": 1},
+            "states": [
+                {
+                    "id": "plan",
+                    "entry": True,
+                    "subagent": {"prompt": "Plan it.", "model": "provider/cached-v1", "thinking": "low"},
+                },
+                {
+                    "id": "implement",
+                    "subagent": {"prompt": "Implement it.", "model": "provider/cached-v1", "thinking": "low"},
+                },
+            ],
+            "transitions": [{"from": "plan", "to": "implement"}],
+        }
+        machine_md.write_text(
+            f"```machine-spec\n{json.dumps(initial_spec)}\n```\n",
+            encoding="utf-8",
+        )
+        mf = MachineFile(
+            name="md-fallback",
+            description="Test MACHINE.md fallback",
+            version="1",
+            author="",
+            spec=initial_spec,
+        )
+        self.host.outcomes["plan"] = {"status": "running"}
+        started = await self.executor.run_machine(mf, machine_path=machine_md)
+        await self.wait_until(lambda: len(self.host.spawn_calls("plan")) == 1)
+
+        # Write a syntactically valid JSON but structurally incomplete spec (missing state "id")
+        # that makes canonicalize_factory_spec() raise KeyError.
+        machine_md.write_text(
+            '```machine-spec\n{"states":[{}]}\n```\n',
+            encoding="utf-8",
+        )
+        self.host.outcomes["plan"] = {"status": "done", "answer": "plan ok"}
+        final = await self.settle(started)
+        self.assertEqual(final["state"], "done", final)
+        self.assertEqual(len(self.host.spawn_calls("implement")), 1)
+        self.assertEqual(self.host.spawn_calls("implement")[0]["kwargs"]["model"], "provider/cached-v1")
+        self.assertEqual(self.host.spawn_calls("implement")[0]["kwargs"]["thinking"], "low")
+
+    @async_test
+    async def test_live_machine_md_subagent_string_reference_swap_resolves_new_harness_entry(self) -> None:
+        self.harness.create_subagent(
+            "Worker V1",
+            "Do v1 work.",
+            id="worker_v1",
+            metadata={"model": "provider/v1", "thinking": "low"},
+        )
+        self.harness.create_subagent(
+            "Worker V2",
+            "Do v2 work.",
+            id="worker_v2",
+            metadata={"model": "provider/v2", "thinking": "high"},
+        )
+        machine_md = self.session_root / "MACHINE.md"
+        initial_spec = {
+            "run": {"max_parallel": 1},
+            "states": [
+                {"id": "plan", "entry": True, "subagent": "worker_v1"},
+                {"id": "implement", "subagent": "worker_v1"},
+            ],
+            "transitions": [{"from": "plan", "to": "implement"}],
+        }
+        machine_md.write_text(
+            f"```machine-spec\n{json.dumps(initial_spec)}\n```\n",
+            encoding="utf-8",
+        )
+        mf = MachineFile(
+            name="md-ref-swap",
+            description="Test MACHINE.md subagent ref swap",
+            version="1",
+            author="",
+            spec=initial_spec,
+        )
+        self.host.outcomes["plan"] = {"status": "running"}
+        started = await self.executor.run_machine(mf, machine_path=machine_md)
+        await self.wait_until(lambda: len(self.host.spawn_calls("plan")) == 1)
+        self.assertEqual(self.host.spawn_calls("plan")[0]["kwargs"]["model"], "provider/v1")
+
+        # Update MACHINE.md so "implement" points to a different harness subagent entry.
+        updated_spec = {
+            "run": {"max_parallel": 1},
+            "states": [
+                {"id": "plan", "entry": True, "subagent": "worker_v1"},
+                {"id": "implement", "subagent": "worker_v2"},
+            ],
+            "transitions": [{"from": "plan", "to": "implement"}],
+        }
+        machine_md.write_text(
+            f"```machine-spec\n{json.dumps(updated_spec)}\n```\n",
+            encoding="utf-8",
+        )
+        self.host.outcomes["plan"] = {"status": "done", "answer": "plan ok"}
+        final = await self.settle(started)
+        self.assertEqual(final["state"], "done", final)
+        self.assertEqual(self.host.spawn_calls("implement")[0]["kwargs"]["model"], "provider/v2")
+        self.assertEqual(self.host.spawn_calls("implement")[0]["kwargs"]["thinking"], "high")
 
 
 class DeadChildRecoveryT0175Test(_DurableResumeBase):
@@ -646,6 +903,53 @@ class DeadChildRecoveryT0175Test(_DurableResumeBase):
         self.assertEqual(self.host.deleted_targets(), ["child-1"])
         self.assertEqual(len(self.host.spawn_calls("thread_triage")), 2)
         self.assertEqual(len(self.host.spawn_calls("apply")), 1)
+
+    @async_test
+    async def test_resume_unsettled_done_child_retires_before_releasing_checkout_hold(self) -> None:
+        self._store_triage_machine()
+        self.host.emitted["thread_triage"] = {"verdict": "ready"}
+        self.host.outcomes["thread_triage"] = {"status": "done", "factory_task_busy": None}
+
+        started = await self.start("triage")
+        paused = await self.settle(started)
+        self.assertEqual(paused["state"], "paused")
+        self.assertIn("UNVERIFIED", paused["pause_reason"])
+        self.assertEqual(self.host.spawn_calls("apply"), [])
+
+        # Before resume, the already-done instance's child is unsettled (still running) with
+        # factory_task_busy=False. resume() must NOT clear ownership and spawn "apply" while
+        # child-1 is still running; it must retire child-1 first.
+        self.host.child_outcomes["child-1"] = {
+            "status": "running",
+            "factory_task_busy": False,
+        }
+        await rlm_module.rlm.factory.resume(started["run_id"])
+        final = await self.settle(started)
+        self.assertEqual(final["state"], "done", final)
+        self.assertEqual(self.host.deleted_targets(), ["child-1"])
+        self.assertEqual(len(self.host.spawn_calls("thread_triage")), 1)
+        self.assertEqual(len(self.host.spawn_calls("apply")), 1)
+
+        # And if retiring that unsettled done child fails, ownership stays held and "apply"
+        # is never spawned against the shared checkout.
+        failing = DeleteFailsHost(clock=self.clock)
+        failing.session_root = self.session_root / "children-fail"
+        failing.session_root.mkdir(parents=True, exist_ok=True)
+        with patch.object(rlm_module, "host_request", failing):
+            self._store_triage_machine(spec_id="triage_fail_del")
+            failing.emitted["thread_triage"] = {"verdict": "ready"}
+            failing.outcomes["thread_triage"] = {"status": "done", "factory_task_busy": None}
+            started2 = await self.start("triage_fail_del")
+            paused2 = await self.settle(started2)
+            self.assertEqual(paused2["state"], "paused")
+            failing.child_outcomes["child-1"] = {
+                "status": "running",
+                "factory_task_busy": False,
+            }
+            resumed2 = await rlm_module.rlm.factory.resume(started2["run_id"])
+            self.assertEqual(resumed2["state"], "paused")
+            self.assertEqual(failing.spawn_calls("apply"), [])
+            self.assertEqual(failing.deleted_targets(), ["child-1"])
 
 
 if __name__ == "__main__":
