@@ -1,0 +1,1 @@
+- Fixed auto-backgrounded `python_repl` cells dropping video attachments from completion messages.
