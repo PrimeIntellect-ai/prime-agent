@@ -504,27 +504,7 @@ class AdmissionTimeRoleModelResolutionTest(_DurableResumeBase):
     async def test_machine_toml_role_model_swap_applies_at_child_admission_and_after_stop_resume(self) -> None:
         machine_dir = self.session_root / "feature-impl"
         machine_dir.mkdir(parents=True)
-        toml_path = machine_dir / "machine.toml"
-        toml_path.write_text(
-            """format = "machine/v1"
-name = "feature-impl"
-description = "Test machine"
-version = "1"
-
-[roles]
-coder = { model = "provider/coder-v1", thinking = "medium" }
-
-[states.plan]
-entry = true
-agent = { role = "coder", prompt = "plan.md" }
-next = "implement"
-
-[states.implement]
-agent = { role = "coder", prompt = "impl.md" }
-""",
-            encoding="utf-8",
-        )
-        compiled_spec = {
+        compiled_v1 = {
             "run": {"max_parallel": 1},
             "states": [
                 {
@@ -539,30 +519,51 @@ agent = { role = "coder", prompt = "impl.md" }
             ],
             "transitions": [{"from": "plan", "to": "implement"}],
         }
+        compiled_v2 = {
+            "run": {"max_parallel": 1},
+            "states": [
+                {
+                    "id": "plan",
+                    "entry": True,
+                    "subagent": {"prompt": "Plan it.", "model": "provider/coder-v2", "thinking": "xhigh"},
+                },
+                {
+                    "id": "implement",
+                    "subagent": {"prompt": "Implement it.", "model": "provider/coder-v2", "thinking": "xhigh"},
+                },
+            ],
+            "transitions": [{"from": "plan", "to": "implement"}],
+        }
+        self.host.compiled[str(machine_dir)] = {
+            "name": "feature-impl",
+            "version": 1,
+            "description": "Test machine",
+            "author": "",
+            "path": str(machine_dir),
+            "spec": compiled_v1,
+        }
         mf = MachineFile(
             name="feature-impl",
             description="Test machine",
             version="1",
             author="",
-            spec=compiled_spec,
+            spec=compiled_v1,
         )
         self.host.outcomes["implement"] = {"status": "running"}
-        started = await self.executor.run_machine(mf, machine_path=machine_dir)
+        started = await self.executor.run_machine(
+            mf,
+            machine_path=machine_dir,
+            machine_params={"task": "ship it"},
+        )
         run_id = started["run_id"]
         await self.wait_until(lambda: len(self.host.spawn_calls("implement")) == 1)
         self.assertEqual(self.host.spawn_calls("plan")[0]["kwargs"]["model"], "provider/coder-v1")
         self.assertEqual(self.host.spawn_calls("implement")[0]["kwargs"]["model"], "provider/coder-v1")
 
-        # Stop mid-run, swap the role's model/thinking in machine.toml, restart kernel, and resume!
+        # Stop mid-run, swap the compiled role's model/thinking, restart kernel, and resume.
         stopped = await self.executor.stop(run_id)
         self.assertEqual(stopped["state"], "stopped")
-        toml_path.write_text(
-            toml_path.read_text(encoding="utf-8").replace(
-                'coder = { model = "provider/coder-v1", thinking = "medium" }',
-                'coder = { model = "provider/coder-v2", thinking = "xhigh" }',
-            ),
-            encoding="utf-8",
-        )
+        self.host.compiled[str(machine_dir)]["spec"] = compiled_v2
 
         rebooted = FactoryExecutor(now=self.clock, sleep=self.sleeps, harness=self.harness)
         rebooted.rehydrate_registry()
@@ -574,6 +575,13 @@ agent = { role = "coder", prompt = "impl.md" }
         self.assertEqual(len(self.host.spawn_calls("implement")), 2)
         self.assertEqual(self.host.spawn_calls("implement")[1]["kwargs"]["model"], "provider/coder-v2")
         self.assertEqual(self.host.spawn_calls("implement")[1]["kwargs"]["thinking"], "xhigh")
+        # Verify factory.compile received the persisted machine_params across kernel restart.
+        compile_calls = self.host.calls_of("factory.compile")
+        self.assertGreaterEqual(len(compile_calls), 3)
+        self.assertEqual(
+            compile_calls[-1],
+            {"path": str(machine_dir), "params": {"task": "ship it"}},
+        )
 
     @async_test
     async def test_incomplete_live_machine_md_edit_falls_back_to_cached_settings(self) -> None:
@@ -593,10 +601,14 @@ agent = { role = "coder", prompt = "impl.md" }
             ],
             "transitions": [{"from": "plan", "to": "implement"}],
         }
-        machine_md.write_text(
-            f"```machine-spec\n{json.dumps(initial_spec)}\n```\n",
-            encoding="utf-8",
-        )
+        self.host.compiled[str(machine_md)] = {
+            "name": "md-fallback",
+            "version": 1,
+            "description": "Test MACHINE.md fallback",
+            "author": "",
+            "path": str(machine_md),
+            "spec": initial_spec,
+        }
         mf = MachineFile(
             name="md-fallback",
             description="Test MACHINE.md fallback",
@@ -608,12 +620,9 @@ agent = { role = "coder", prompt = "impl.md" }
         started = await self.executor.run_machine(mf, machine_path=machine_md)
         await self.wait_until(lambda: len(self.host.spawn_calls("plan")) == 1)
 
-        # Write a syntactically valid JSON but structurally incomplete spec (missing state "id")
-        # that makes canonicalize_factory_spec() raise KeyError.
-        machine_md.write_text(
-            '```machine-spec\n{"states":[{}]}\n```\n',
-            encoding="utf-8",
-        )
+        # Simulate a half-saved editor buffer / compile error on factory.compile:
+        # admission falls back to the cached model/thinking without failing the run.
+        del self.host.compiled[str(machine_md)]
         self.host.outcomes["plan"] = {"status": "done", "answer": "plan ok"}
         final = await self.settle(started)
         self.assertEqual(final["state"], "done", final)
@@ -644,10 +653,14 @@ agent = { role = "coder", prompt = "impl.md" }
             ],
             "transitions": [{"from": "plan", "to": "implement"}],
         }
-        machine_md.write_text(
-            f"```machine-spec\n{json.dumps(initial_spec)}\n```\n",
-            encoding="utf-8",
-        )
+        self.host.compiled[str(machine_md)] = {
+            "name": "md-ref-swap",
+            "version": 1,
+            "description": "Test MACHINE.md subagent ref swap",
+            "author": "",
+            "path": str(machine_md),
+            "spec": initial_spec,
+        }
         mf = MachineFile(
             name="md-ref-swap",
             description="Test MACHINE.md subagent ref swap",
@@ -660,8 +673,8 @@ agent = { role = "coder", prompt = "impl.md" }
         await self.wait_until(lambda: len(self.host.spawn_calls("plan")) == 1)
         self.assertEqual(self.host.spawn_calls("plan")[0]["kwargs"]["model"], "provider/v1")
 
-        # Update MACHINE.md so "implement" points to a different harness subagent entry.
-        updated_spec = {
+        # Update compiled MACHINE.md so "implement" points to a different harness subagent entry.
+        self.host.compiled[str(machine_md)]["spec"] = {
             "run": {"max_parallel": 1},
             "states": [
                 {"id": "plan", "entry": True, "subagent": "worker_v1"},
@@ -669,16 +682,11 @@ agent = { role = "coder", prompt = "impl.md" }
             ],
             "transitions": [{"from": "plan", "to": "implement"}],
         }
-        machine_md.write_text(
-            f"```machine-spec\n{json.dumps(updated_spec)}\n```\n",
-            encoding="utf-8",
-        )
         self.host.outcomes["plan"] = {"status": "done", "answer": "plan ok"}
         final = await self.settle(started)
         self.assertEqual(final["state"], "done", final)
         self.assertEqual(self.host.spawn_calls("implement")[0]["kwargs"]["model"], "provider/v2")
         self.assertEqual(self.host.spawn_calls("implement")[0]["kwargs"]["thinking"], "high")
-
 
 class DeadChildRecoveryT0175Test(_DurableResumeBase):
     TRIAGE_EMIT = {"outputs": [{"name": "verdict", "type": "text"}], "records": {}}

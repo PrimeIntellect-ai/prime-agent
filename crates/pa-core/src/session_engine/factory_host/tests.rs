@@ -880,6 +880,24 @@ async fn factory_compile_answers_the_spec_or_every_problem() {
             machine_dir.display()
         )
     );
+
+    // Direct MACHINE.md file paths compile through pa_factory::read_machine_md.
+    let md_path = dir.path().join("notes/MACHINE.md");
+    std::fs::create_dir_all(md_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &md_path,
+        "---\nname: notes\ndescription: Take notes.\nversion: 1\nauthor: Tester\n---\n\n```machine-spec\n{\"states\": [{\"id\": \"a\", \"entry\": true, \"subagent\": {\"prompt\": \"Write notes.\", \"model\": \"provider/v2\"}}], \"transitions\": []}\n```\n",
+    )
+    .unwrap();
+    let md_reply = call(json!({"path": md_path.display().to_string(), "params": {}}))
+        .await
+        .unwrap();
+    assert_eq!(md_reply["name"], "notes");
+    assert_eq!(md_reply["path"], md_path.display().to_string());
+    assert_eq!(
+        md_reply["spec"]["states"][0]["subagent"]["model"],
+        "provider/v2"
+    );
 }
 
 /// `factory.describe` resolves a library machine by name for the machines

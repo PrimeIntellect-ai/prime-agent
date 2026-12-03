@@ -5847,9 +5847,11 @@ class FactoryMachineDirectoryTest(_ExecutorTestCase):
 
         self.assertEqual(status["state"], "done")
         self.assertEqual(result["machine_path"], str(self.machine_dir))
-        self.assertEqual(
-            self.host.calls_of("factory.compile"),
-            [{"name": "review", "params": {"task": "ship it"}}],
+        compile_calls = self.host.calls_of("factory.compile")
+        self.assertEqual(compile_calls[0], {"name": "review", "params": {"task": "ship it"}})
+        self.assertTrue(
+            all(call == {"name": "review", "params": {"task": "ship it"}} for call in compile_calls),
+            compile_calls,
         )
         # The python state imported from the directory and received the
         # params; the prompt rendered both, and no unused param was
@@ -8678,7 +8680,12 @@ class FactoryRunFromLibraryTest(unittest.TestCase):
         self.assertEqual(status["state"], "done")
         self.assertEqual(status["spec_id"], "sweep")
         self.assertEqual(len(self.host.calls_of("rlm.run")), 2)
-        self.assertEqual(self.host.calls_of("factory.compile"), [{"name": "sweep", "params": {}}])
+        compile_calls = self.host.calls_of("factory.compile")
+        self.assertEqual(compile_calls[0], {"name": "sweep", "params": {}})
+        self.assertTrue(
+            all(call == {"name": "sweep", "params": {}} for call in compile_calls),
+            compile_calls,
+        )
 
     @async_test
     async def test_stored_entries_win_over_library_machines(self) -> None:

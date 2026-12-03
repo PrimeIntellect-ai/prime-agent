@@ -54,7 +54,6 @@ import os
 import re
 import signal
 import time
-import tomllib
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -1262,6 +1261,8 @@ class FactoryRun:
     state: RunState = RunState.RUNNING
     stopped_from_terminal: bool = False
     machine_path: str | None = None
+    machine_compile_target: "dict[str, Any] | None" = None
+    machine_params: "dict[str, Any] | None" = None
     started_at: float = 0.0
     max_parallel: int = RUN_MAX_PARALLEL_DEFAULT
     max_transitions: int = 0
@@ -1614,6 +1615,8 @@ def _run_json(run: FactoryRun, clock: dict[str, float] | None = None) -> dict[st
         "name": run.name,
         "machine": run.machine,
         "machine_path": run.machine_path,
+        "machine_compile_target": run.machine_compile_target,
+        "machine_params": run.machine_params,
         "state": RunState(run.state).value,
         "stopped_from_terminal": run.stopped_from_terminal,
         "started_at": run.started_at,
@@ -1666,6 +1669,16 @@ def _run_from_json(data: dict[str, Any]) -> FactoryRun:
         name=data.get("name"),
         machine=data["machine"],
         machine_path=data.get("machine_path") if isinstance(data.get("machine_path"), str) else None,
+        machine_compile_target=(
+            dict(data["machine_compile_target"])
+            if isinstance(data.get("machine_compile_target"), dict)
+            else None
+        ),
+        machine_params=(
+            dict(data["machine_params"])
+            if isinstance(data.get("machine_params"), dict)
+            else None
+        ),
     )
     run.state = RunState(data.get("state", RunState.RUNNING))
     run.stopped_from_terminal = bool(data.get("stopped_from_terminal", False))
@@ -2642,7 +2655,13 @@ class FactoryExecutor:
         return await self._launch_run(run)
 
     async def run_machine(
-        self, machine: MachineFile, *, machine_path: Path | None = None, name: str | None = None
+        self,
+        machine: MachineFile,
+        *,
+        machine_path: Path | None = None,
+        machine_compile_target: dict[str, Any] | None = None,
+        machine_params: dict[str, Any] | None = None,
+        name: str | None = None,
     ) -> dict[str, Any]:
         """Validate a library machine and start a run of it.
 
@@ -2666,6 +2685,10 @@ class FactoryExecutor:
             resolved,
             name=name,
             machine_path=str(machine_path) if machine_path is not None else None,
+            machine_compile_target=(
+                dict(machine_compile_target) if machine_compile_target is not None else None
+            ),
+            machine_params=dict(machine_params) if machine_params else None,
         )
         result = await self._launch_run(run)
         result["machine"] = machine.name
@@ -3830,110 +3853,56 @@ class FactoryExecutor:
             resolved[state_id] = (prompt, name or None, model, thinking)
         return resolved, errors
 
-    def _resolve_admission_spawn_settings(
+    async def _resolve_admission_spawn_settings(
         self, run: FactoryRun, state: _StateRun
     ) -> tuple[str | None, str | None, str | None]:
         """Resolve a state's ``model`` and ``thinking`` at child admission time.
 
         Supports live swaps without relaunching the run:
-        1. Machine directories (``machine.toml``): re-reads ``[roles]`` and
-           ``[states.<id>.agent]`` using the same precedence as ``pa-factory``.
-        2. Library ``MACHINE.md`` files: re-reads the state's inline subagent
-           ``model``/``thinking`` (falling through to harness if string ref).
-        3. Harness subagent references (string ``state.spec["subagent"]``):
-           re-reads the live harness subagent entry's metadata.
-        4. Inline ``subagent`` dicts referencing ``run.machine["roles"]``.
+        1. Machine directories (``machine.toml``) and library ``MACHINE.md``
+           files: re-compile through the host's ``factory.compile`` Rust loader
+           (preserving ``run.machine_params``), canonicalize via
+           ``canonicalize_factory_spec``, and resolve via ``_resolve_subagents``.
+        2. Stored harness factory entries: re-resolve ``state.spec`` through
+           ``_resolve_subagents`` against the live harness.
 
         Falls back to the cached ``(state.model, state.thinking)`` if the
-        external file or harness entry is absent.
+        external machine file/directory or harness entry is absent or cannot
+        currently be compiled (for example, a half-saved editor buffer).
         """
-        reference: Any = state.spec.get("subagent")
-        if run.machine_path is not None:
-            source = Path(run.machine_path)
-            toml_path = source / MACHINE_DIR_FILE_NAME if source.is_dir() else source
-            if toml_path.name == MACHINE_DIR_FILE_NAME:
-                try:
-                    raw = tomllib.loads(toml_path.read_text(encoding="utf-8"))
-                except FileNotFoundError:
-                    return state.model, state.thinking, None
-                except (OSError, tomllib.TOMLDecodeError) as exc:
-                    return None, None, f"cannot read {toml_path}: {exc}"
-                states_tbl = raw.get("states")
-                raw_state = states_tbl.get(state.state_id) if isinstance(states_tbl, dict) else None
-                if isinstance(raw_state, dict) and isinstance(raw_state.get("agent"), dict):
-                    agent = raw_state["agent"]
-                    roles = raw.get("roles") if isinstance(raw.get("roles"), dict) else {}
-                    role_name = agent.get("role")
-                    direct_model = agent.get("model")
-                    agent_thinking = agent.get("thinking")
-                    if role_name is not None and direct_model is not None:
-                        return None, None, f"state {state.state_id!r} agent names both role and model"
-                    if role_name is not None:
-                        if not isinstance(role_name, str) or role_name not in roles or not isinstance(roles[role_name], dict):
-                            return None, None, f"state {state.state_id!r} references unknown role {role_name!r}"
-                        role_cfg = roles[role_name]
-                        model = role_cfg.get("model")
-                        if not isinstance(model, str) or not model.strip():
-                            return None, None, f"role {role_name!r} model cannot be empty"
-                        thinking = agent_thinking if agent_thinking is not None else role_cfg.get("thinking")
-                    else:
-                        model = direct_model
-                        thinking = agent_thinking
-                    settings_error = _validate_spawn_settings(model, thinking)
-                    if settings_error is not None:
-                        return None, None, f"state {state.state_id!r} {settings_error}"
-                    return model, thinking, None
-            elif source.is_file() and source.name == MACHINE_FILE_NAME:
-                try:
-                    raw_spec = _read_machine_md_spec(source.read_text(encoding="utf-8"))
-                    canonical = canonicalize_factory_spec(raw_spec) if raw_spec is not None else None
-                except FileNotFoundError:
-                    canonical = None
-                except (OSError, ValueError, KeyError, TypeError, AttributeError):
-                    return state.model, state.thinking, None
-                if canonical is not None:
-                    for state_spec in canonical.get("states", []):
-                        if state_spec.get("id") == state.state_id:
-                            ref = state_spec.get("subagent")
-                            if isinstance(ref, dict):
-                                model = ref.get("model")
-                                thinking = ref.get("thinking")
-                                settings_error = _validate_spawn_settings(model, thinking)
-                                if settings_error is not None:
-                                    return None, None, f"state {state.state_id!r} {settings_error}"
-                                return model, thinking, None
-                            if isinstance(ref, str):
-                                reference = ref
-                            break
-        if isinstance(reference, str):
-            harness = self._resolve_harness()
-            entry = harness.get("subagent", reference)
-            if entry is None:
-                entry = next((row for row in harness.list("subagent") if row.title == reference), None)
-            if entry is not None:
-                metadata = entry.metadata if isinstance(entry.metadata, dict) else {}
-                model = metadata.get("model")
-                thinking = metadata.get("thinking")
-                settings_error = _validate_spawn_settings(model, thinking)
-                if settings_error is not None:
-                    return None, None, f"state {state.state_id!r} {settings_error}"
-                return model, thinking, None
-            return state.model, state.thinking, None
+        harness = self._resolve_harness()
+        state_spec = state.spec
+        if run.machine_compile_target is not None or run.machine_path is not None:
+            from . import host_request
 
-        if isinstance(reference, dict):
-            role_name = reference.get("role")
-            roles = run.machine.get("roles") if isinstance(run.machine.get("roles"), dict) else None
-            if role_name is not None and roles is not None:
-                if not isinstance(role_name, str) or role_name not in roles or not isinstance(roles[role_name], dict):
-                    return None, None, f"state {state.state_id!r} references unknown role {role_name!r}"
-                role_cfg = roles[role_name]
-                model = role_cfg.get("model")
-                thinking = reference.get("thinking") if reference.get("thinking") is not None else role_cfg.get("thinking")
-                settings_error = _validate_spawn_settings(model, thinking)
-                if settings_error is not None:
-                    return None, None, f"state {state.state_id!r} {settings_error}"
-                return model, thinking, None
+            compile_target = (
+                dict(run.machine_compile_target)
+                if run.machine_compile_target is not None
+                else {"path": run.machine_path}
+            )
+            payload = {**compile_target, "params": dict(run.machine_params or {})}
+            try:
+                compiled = await host_request("factory.compile", payload)
+                canonical = canonicalize_factory_spec(compiled["spec"])
+            except (RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+                return state.model, state.thinking, None
+            matched = next(
+                (spec for spec in canonical.get("states", []) if spec.get("id") == state.state_id),
+                None,
+            )
+            if matched is None:
+                return state.model, state.thinking, None
+            state_spec = matched
 
+        resolved, errors = self._resolve_subagents(harness, {"states": [state_spec]})
+        if state.state_id in resolved:
+            _, _, model, thinking = resolved[state.state_id]
+            return model, thinking, None
+        if errors:
+            error = errors[0]
+            if "references unknown subagent" in error:
+                return state.model, state.thinking, None
+            return None, None, error
         return state.model, state.thinking, None
 
     async def _delete_child_if_present(self, child_id: str) -> None:
@@ -4006,6 +3975,8 @@ class FactoryExecutor:
         *,
         name: str | None,
         machine_path: str | None = None,
+        machine_compile_target: dict[str, Any] | None = None,
+        machine_params: dict[str, Any] | None = None,
     ) -> FactoryRun:
         run_spec = canonical["run"]
         run = FactoryRun(
@@ -4014,6 +3985,8 @@ class FactoryExecutor:
             name=name,
             machine=canonical,
             machine_path=machine_path,
+            machine_compile_target=machine_compile_target,
+            machine_params=machine_params,
             started_at=self._now_fn(),
             max_parallel=run_spec["max_parallel"],
             max_transitions=run_spec["max_transitions"],
@@ -4794,7 +4767,11 @@ class FactoryExecutor:
                     await self._finish_stop_if_quiescent(run, "stopped")
                 return "stopped"
 
-        model, thinking, settings_error = self._resolve_admission_spawn_settings(run, state)
+        model, thinking, settings_error = await self._resolve_admission_spawn_settings(run, state)
+        if run.state != "running":
+            if run.state == "stopping":
+                await self._finish_stop_if_quiescent(run, "stopped")
+            return "stopped"
         if settings_error is not None:
             await self._apply_instance_failure(
                 run, state, entry, instance, f"spawn admission failed: {settings_error}", retry=False
@@ -6740,7 +6717,13 @@ async def run_factory(
         author=compiled.get("author") or "",
         spec=compiled["spec"],
     )
-    return await executor.run_machine(machine, machine_path=Path(compiled["path"]), name=name)
+    return await executor.run_machine(
+        machine,
+        machine_path=Path(compiled["path"]),
+        machine_compile_target=target,
+        machine_params=params,
+        name=name,
+    )
 
 
 async def status_factory(run_id: str) -> dict[str, Any]:
@@ -7248,35 +7231,7 @@ loader through the ``factory.compile`` host request)."""
 MACHINE_SPEC_FENCE = "machine-spec"
 
 
-def _read_machine_md_spec(text: str) -> dict[str, Any] | None:
-    """Extract the single fenced ``machine-spec`` JSON object from a MACHINE.md file."""
-    contents: list[str] = []
-    md_lines = text.splitlines()
-    index = 0
-    while index < len(md_lines):
-        line = md_lines[index]
-        if not line.lstrip().startswith("```"):
-            index += 1
-            continue
-        info = line.strip()[3:].strip()
-        index += 1
-        block: list[str] = []
-        closed = False
-        while index < len(md_lines):
-            if md_lines[index].rstrip() == "```":
-                closed = True
-                index += 1
-                break
-            block.append(md_lines[index])
-            index += 1
-        if info == MACHINE_SPEC_FENCE:
-            if not closed:
-                return None
-            contents.append("\n".join(block))
-    if len(contents) != 1:
-        return None
-    spec = json.loads(contents[0])
-    return spec if isinstance(spec, dict) else None
+
 _PLAIN_FRONTMATTER_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._/@+~-]*")
 
 
