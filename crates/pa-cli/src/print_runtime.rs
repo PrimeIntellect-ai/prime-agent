@@ -1331,9 +1331,15 @@ async fn select_model(
             flag_provider.is_none_or(|provider| model.provider.eq_ignore_ascii_case(provider))
         })
         .collect();
-    pa_core::models::find_preferred_default_model(&candidates)
-        .or_else(|| candidates.first())
-        .cloned()
+    let live_models: Vec<Model> = registry
+        .live_prime_inference_models()
+        .into_iter()
+        .filter(|model| {
+            flag_provider.is_none_or(|provider| model.provider.eq_ignore_ascii_case(provider))
+        })
+        .collect();
+    pa_core::models::find_preferred_default_model(&candidates, &live_models)
+        .or_else(|| candidates.first().cloned())
         .ok_or_else(|| match flag_provider {
             Some(provider) => format!("No available models for provider \"{provider}\". Check models.json and provider authentication."),
             None => "No authenticated models available. Configure a provider or select a model explicitly.".to_string(),

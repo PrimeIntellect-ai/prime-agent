@@ -245,6 +245,22 @@ pub(crate) fn is_always_on_adaptive_thinking_model(model_id: &str) -> bool {
         || model_id.contains("opus-5.5")
 }
 
+/// The `thinking` payload a model needs when thinking is OFF.
+///
+/// `None` for a model that thinks every turn: it takes no field, and an
+/// explicit `disabled` is a 400. Sonnet 5.5 rejects `disabled` too but does
+/// accept `between_tools`, which is how it turns thinking off between tool
+/// calls - the value Anthropic's own error names.
+pub(crate) fn thinking_disabled_payload(model_id: &str) -> Option<serde_json::Value> {
+    if is_always_on_adaptive_thinking_model(model_id) {
+        return None;
+    }
+    if model_id.contains("sonnet-5-5") || model_id.contains("sonnet-5.5") {
+        return Some(json!({ "type": "between_tools" }));
+    }
+    Some(json!({ "type": "disabled" }))
+}
+
 /// Check if a model supports adaptive thinking (Opus 4.6+, Sonnet 4.6+, Haiku 5+). Haiku 5.x
 /// rejects `thinking: {type: "enabled", budget_tokens}` with a 400, like the other 5.x families.
 pub(crate) fn supports_adaptive_thinking(model_id: &str) -> bool {

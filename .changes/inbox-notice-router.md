@@ -1,1 +1,0 @@
-- Inbox arrivals now wake an idle agent once per batch, and a delivered row marks the items it shows as read.

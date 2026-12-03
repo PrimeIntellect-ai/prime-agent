@@ -63,7 +63,9 @@ pub fn update_user_agent(version: &str) -> String {
 ///
 /// # Errors
 ///
-/// Returns an error only when the manifest body cannot be read after a successful fetch.
+/// Returns an error when the manifest URL is not secure
+/// ([`super::is_secure_update_url`]), or when the manifest body cannot be
+/// read after a successful fetch.
 ///
 /// # Panics
 ///
@@ -82,9 +84,10 @@ pub async fn latest_release(
     let url = format!("{}/{manifest_path}", base_url.trim_end_matches('/'));
     // The manifest carries the archive digests: fetching it over plaintext
     // would let the same party serve the archive and vouch for it.
-    if !super::is_secure_update_url(&url) {
-        return Ok(None);
-    }
+    anyhow::ensure!(
+        super::is_secure_update_url(&url),
+        super::INSECURE_UPDATE_URL_MESSAGE
+    );
     let response = super::update_client()
         .get(&url)
         .header("User-Agent", update_user_agent(current_version))
@@ -322,6 +325,22 @@ mod tests {
         assert!(
             head.contains(&format!("user-agent: {}", update_user_agent("1.2.2"))),
             "the request identifies the release updater: {head}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_insecure_manifest_url_is_refused_with_the_reason() {
+        let error = latest_release(
+            "1.2.2",
+            None,
+            "http://example.com",
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .expect_err("a plaintext manifest URL is refused");
+        assert_eq!(
+            error.to_string(),
+            crate::update::INSECURE_UPDATE_URL_MESSAGE
         );
     }
 

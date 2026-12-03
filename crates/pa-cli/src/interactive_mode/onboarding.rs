@@ -34,6 +34,7 @@ impl StartupModelProbe {
                 default_model_id: settings.get_default_model(),
                 all_models: &all,
                 available_models: &available,
+                live_models: &[],
             });
         let ready = match &startup_model {
             Some(model) => registry.has_configured_auth(model) || self.api_key.is_some(),

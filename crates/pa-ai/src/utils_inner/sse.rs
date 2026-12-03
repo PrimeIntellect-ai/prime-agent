@@ -233,5 +233,10 @@ mod tests {
         let events = decoder.finish();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].data, "partial");
+
+        // A `\r` held back for a possible CRLF still ends the last line at EOF.
+        let mut decoder = SseDecoder::new();
+        decoder.push_text("data: a\r");
+        assert_eq!(decoder.finish()[0].data, "a");
     }
 }

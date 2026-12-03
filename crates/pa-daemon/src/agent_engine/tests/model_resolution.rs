@@ -1404,3 +1404,41 @@ fn an_inexact_model_selection_shows_one_warning_row_across_turns() {
     }
     registration.unregister();
 }
+
+#[test]
+fn unauthenticated_startup_chain_prefers_default_over_first_catalog_entry() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let agent_dir = dir.path().join("agent");
+    let engine = AgentSessionEngine::new(AgentEngineConfig {
+        cwd: dir.path().to_path_buf(),
+        agent_dir,
+        provider: None,
+        model: None,
+        api_key: None,
+        thinking: None,
+        session_dir: None,
+        session_file: None,
+        faux_script: None,
+        supervisor_link: None,
+        telemetry_disabled: Some(true),
+        cron_store: None,
+        queued_steering_probe: None,
+    })
+    .unwrap();
+    let auth = pa_core::auth::AuthStorage::in_memory_without_env(
+        &pa_core::auth::AuthStorageData::default(),
+        std::sync::Arc::new(pa_core::auth::NoOAuth),
+    );
+    let mut registry = pa_core::models::ModelRegistry::in_memory(auth);
+    assert!(
+        registry.get_available().is_empty(),
+        "hermetic registry has no configured auth"
+    );
+    let resolved = engine
+        .startup_chain_model(&mut registry)
+        .expect("resolved unauthenticated startup model");
+    assert_eq!(
+        (resolved.provider.as_str(), resolved.id.as_str()),
+        ("prime-inference", "z-ai/glm-5.3")
+    );
+}

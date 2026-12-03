@@ -724,7 +724,9 @@ impl Supervisor {
 
     /// Record one RLM child admission: the spawn edge in the daemon-owned
     /// ledger (durable topology) and the child's display file (hydration
-    /// metadata). No-op for top-level sessions.
+    /// metadata). No-op for top-level sessions. A parent without a session
+    /// file records no edge: nothing durable anchors one (TS v0.9.5
+    /// `recordRlmSubagentState`'s `parentSession.sessionFile` guard).
     pub(super) async fn record_rlm_child_admission(
         self: &Arc<Self>,
         command: &DaemonCommand,
@@ -758,10 +760,7 @@ impl Supervisor {
             .get("rlmDepth")
             .and_then(Value::as_u64)
             .unwrap_or(1) as u32;
-        let parent = metadata
-            .get("parentSessionFile")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("RLM child admission is missing parentSessionFile"))?;
+        let parent = metadata.get("parentSessionFile").and_then(Value::as_str);
         let child = summary
             .get("sessionFile")
             .and_then(Value::as_str)
@@ -785,27 +784,41 @@ impl Supervisor {
                 },
                 str::to_string,
             );
-        let ledger = self.rlm_spawn_ledger_for(None).await?;
-        ledger
-            .append_spawn(&crate::rlm_ledger::RlmSpawnInput {
-                child_id: child_id.clone(),
-                parent: parent.to_string(),
-                child: child.to_string(),
-                depth,
-                name: session_name.clone(),
-                factory: metadata
-                    .get("factory")
-                    .and_then(|factory| serde_json::from_value(factory.clone()).ok()),
-                decision_child: config
-                    .as_ref()
-                    .and_then(|config| config.get("decisionChild"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                refine_child,
-            })
-            .inspect_err(|error| {
-                self.log_line(&format!("failed to append RLM ledger spawn: {error:#}"));
-            })?;
+        // A parent without a session file (a client-owned in-memory
+        // session, the ACP `--no-session` shape) has no ledger edge to
+        // anchor: the edge is skipped and the child still admits with
+        // its display entry. A parent with a session file keeps the hard
+        // append failure below.
+        match parent.filter(|parent| !parent.is_empty()) {
+            Some(parent) => {
+                let ledger = self.rlm_spawn_ledger_for(None).await?;
+                ledger
+                    .append_spawn(&crate::rlm_ledger::RlmSpawnInput {
+                        child_id: child_id.clone(),
+                        parent: parent.to_string(),
+                        child: child.to_string(),
+                        depth,
+                        name: session_name.clone(),
+                        factory: metadata
+                            .get("factory")
+                            .and_then(|factory| serde_json::from_value(factory.clone()).ok()),
+                        decision_child: config
+                            .as_ref()
+                            .and_then(|config| config.get("decisionChild"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        refine_child,
+                    })
+                    .inspect_err(|error| {
+                        self.log_line(&format!("failed to append RLM ledger spawn: {error:#}"));
+                    })?;
+            }
+            None => {
+                self.log_line(&format!(
+                    "skipped RLM ledger spawn for {child_id}: the parent session has no session file"
+                ));
+            }
+        }
         let display = crate::rlm_ledger::RlmSubagentDisplayEntry {
             type_tag: "rlm_subagent".to_string(),
             child_id,

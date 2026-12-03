@@ -6,9 +6,14 @@
 use super::{AgentSessionEngine, EngineModelSelection, Model, RestoredSessionModel, SessionEngine};
 
 impl AgentSessionEngine {
-    /// The startup chain: the saved settings default, then the featured
-    /// default, then the first available model.
-    fn startup_chain_model(&self, registry: &pa_core::models::ModelRegistry) -> Option<Model> {
+    /// The startup chain: the saved settings default, then the preferred
+    /// default, then the first available model; when no provider has
+    /// configured auth, falls back to the preferred default in the full
+    /// catalog before its first entry.
+    pub(super) fn startup_chain_model(
+        &self,
+        registry: &mut pa_core::models::ModelRegistry,
+    ) -> Option<Model> {
         let available: Vec<Model> = registry.get_available().into_iter().cloned().collect();
         let all: Vec<Model> = registry.get_all().to_vec();
         let settings =
@@ -17,15 +22,15 @@ impl AgentSessionEngine {
             .get_default_provider()
             .zip(settings.get_default_model())
             .map(|(provider, model)| (provider.to_string(), model.to_string()));
-        let resolved = pa_core::models::find_initial_model(&pa_core::models::InitialModelOptions {
+        let resolved = pa_core::models::find_startup_model(&pa_core::models::InitialModelOptions {
             cli_provider: None,
             cli_model: None,
             default_provider: default.as_ref().map(|(provider, _)| provider.as_str()),
             default_model_id: default.as_ref().map(|(_, model)| model.as_str()),
             all_models: &all,
             available_models: &available,
-        })
-        .or_else(|| all.first().cloned());
+            live_models: &registry.live_prime_inference_models(),
+        });
         if let (Some(model), Some(default)) = (&resolved, &default) {
             self.record_startup_default_fallback(model, default);
         }
@@ -163,7 +168,7 @@ impl AgentSessionEngine {
         } else {
             // The restore miss is on the record — the startup chain owns the
             // session.
-            let fallback = self.startup_chain_model(&registry);
+            let fallback = self.startup_chain_model(&mut registry);
             let message = match &fallback {
                 Some(fallback) => format!(
                     "Could not restore model {provider}/{model_id}. Using {}/{}",
@@ -244,14 +249,14 @@ impl AgentSessionEngine {
     /// arm or the startup chain.
     fn resolve_registry_model_unchecked(&self) -> anyhow::Result<Model> {
         let auth = pa_core::auth::AuthStorage::create(&self.config.agent_dir);
-        let registry =
+        let mut registry =
             pa_core::models::ModelRegistry::create(auth, self.config.agent_dir.join("models.json"));
         let selection = self.current_selection();
         let Some(model_name) = selection.model.as_deref() else {
             if let Some(model) = self.restored_model_resolution(&registry) {
                 return Ok(model);
             }
-            let Some(model) = self.startup_chain_model(&registry) else {
+            let Some(model) = self.startup_chain_model(&mut registry) else {
                 anyhow::bail!(
                     "No models available. Check your installation or add models to models.json."
                 );
