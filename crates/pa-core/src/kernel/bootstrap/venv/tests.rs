@@ -1552,11 +1552,11 @@ async fn unwritable_stale_venv_names_the_venv_and_both_env_overrides() {
 
 /// The verifiers harness bootstraps as root and runs sessions as an
 /// `agent_user`: the venv's interpreter must not live in the installer's
-/// private home (root's `0700` home here). Needs root (to run the
-/// interpreter as another user) and uv.
+/// private home. Needs root (to run the interpreter as another user) and uv.
+/// Sync so the shared env lock is never held across an await.
 #[cfg(unix)]
-#[tokio::test]
-async fn venv_built_by_another_user_runs_its_python() {
+#[test]
+fn venv_built_by_another_user_runs_its_python() {
     use std::os::unix::process::CommandExt;
 
     if unsafe { libc::geteuid() } != 0 {
@@ -1569,17 +1569,42 @@ async fn venv_built_by_another_user_runs_its_python() {
         eprintln!("skipped: uv not found");
         return;
     };
+    // uv's default install dir follows HOME/XDG_DATA_HOME: make it private, so
+    // only the bootstrap's own install dir lets another user run the python.
+    let home = dir.path().join("installer-home");
+    std::fs::create_dir(&home).unwrap();
+    set_mode(&home, 0o700);
     let venv = dir.path().join("shared/kernel-venv");
     std::fs::create_dir_all(venv.parent().unwrap()).unwrap();
-    create_venv(
-        &UvCommand {
-            executable: &uv,
-            project: Some(dir.path()),
-        },
-        &venv,
-    )
-    .await
-    .expect("the venv is created");
+    let created = {
+        let _guard = crate::packages::test_support::ENV_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let previous_home = std::env::var_os("HOME");
+        let previous_data_home = std::env::var_os("XDG_DATA_HOME");
+        std::env::set_var("HOME", &home);
+        std::env::remove_var("XDG_DATA_HOME");
+        let created = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(create_venv(
+                &UvCommand {
+                    executable: &uv,
+                    project: Some(dir.path()),
+                },
+                &venv,
+            ));
+        match previous_home {
+            Some(value) => std::env::set_var("HOME", value),
+            None => std::env::remove_var("HOME"),
+        }
+        if let Some(value) = previous_data_home {
+            std::env::set_var("XDG_DATA_HOME", value);
+        }
+        created
+    };
+    created.expect("the venv is created");
 
     let status = std::process::Command::new(kernel_venv_python(&venv))
         .args(["-c", "pass"])
