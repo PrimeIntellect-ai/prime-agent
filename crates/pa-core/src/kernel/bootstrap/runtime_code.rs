@@ -98,23 +98,29 @@ pub fn build_rlm_bootstrap_code(
     runtime_code.push_str(RLM_BOOTSTRAP_RUNTIME_TAIL_CODE);
     let base_code = format!("{RLM_BOOTSTRAP_HEADER_CODE}\n\n{runtime_code}");
     // TS: `[...new Set(pythonSkills.map(...))]` — first-seen order, so the pre-import loop follows
-    // the session's skill discovery order.
-    let mut import_names: Vec<&str> = Vec::new();
+    // the session's skill discovery order. Carry each skill's selected `package_path` so an
+    // explicit `PRIME_AGENT_KERNEL_PYTHON` interpreter cannot silently substitute an unrelated
+    // installed package with the same import name (discussion #3971).
+    let mut imports: Vec<(&str, String)> = Vec::new();
     for skill in python_skills {
         let import_name = skill.import_name.as_str();
-        if !import_names.contains(&import_name) {
-            import_names.push(import_name);
+        if !imports.iter().any(|(seen, _)| *seen == import_name) {
+            imports.push((
+                import_name,
+                skill.package_path.to_string_lossy().into_owned(),
+            ));
         }
     }
-    if import_names.is_empty() {
+    if imports.is_empty() {
         return base_code;
     }
-    let imports_json = serde_json::to_string(&import_names).unwrap_or_else(|_| "[]".to_string());
+    let imports_json = serde_json::to_string(&imports).unwrap_or_else(|_| "[]".to_string());
     format!(
         r#"
 {base_code}
 
 import importlib as _prime_agent_importlib
+import importlib.util as _prime_agent_importlib_util
 import inspect as _prime_agent_inspect
 import sys as _prime_agent_sys
 import types as _prime_agent_types
@@ -168,12 +174,49 @@ def _prime_agent_wrap_skill_module(module):
     _prime_agent_sys.modules[module.__name__] = wrapped
     return wrapped
 
+def _prime_agent_import_skill_module(name, package_path):
+    selected_init = _prime_agent_os.path.join(package_path, "src", name, "__init__.py")
+    if not _prime_agent_os.path.isfile(selected_init):
+        return _prime_agent_importlib.import_module(name)
+    selected_real = _prime_agent_os.path.realpath(selected_init)
+    try:
+        existing_spec = _prime_agent_importlib_util.find_spec(name)
+    except Exception:
+        existing_spec = None
+    if (
+        existing_spec is not None
+        and existing_spec.origin
+        and _prime_agent_os.path.realpath(existing_spec.origin) == selected_real
+    ):
+        return _prime_agent_importlib.import_module(name)
+    prefix = name + "."
+    for loaded_name in list(_prime_agent_sys.modules):
+        if loaded_name == name or loaded_name.startswith(prefix):
+            _prime_agent_sys.modules.pop(loaded_name, None)
+    spec = _prime_agent_importlib_util.spec_from_file_location(
+        name,
+        selected_init,
+        submodule_search_locations=[_prime_agent_os.path.dirname(selected_init)],
+    )
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load selected skill source {{selected_init}}")
+    module = _prime_agent_importlib_util.module_from_spec(spec)
+    _prime_agent_sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        for loaded_name in list(_prime_agent_sys.modules):
+            if loaded_name == name or loaded_name.startswith(prefix):
+                _prime_agent_sys.modules.pop(loaded_name, None)
+        raise
+    return module
+
 _PRIME_AGENT_SKILL_IMPORT_ERRORS = {{}}
 
-for _prime_agent_skill_name in {imports_json}:
+for _prime_agent_skill_name, _prime_agent_skill_path in {imports_json}:
     try:
         globals()[_prime_agent_skill_name] = _prime_agent_wrap_skill_module(
-            _prime_agent_importlib.import_module(_prime_agent_skill_name)
+            _prime_agent_import_skill_module(_prime_agent_skill_name, _prime_agent_skill_path)
         )
     except Exception as _prime_agent_skill_error:
         # An empty exception message would otherwise be dropped by the
@@ -233,8 +276,144 @@ mod tests {
             pyproject_path: PathBuf::from("/pkg/edit/pyproject.toml"),
         }];
         let code = build_rlm_bootstrap_code(&skills, false);
-        assert!(code.contains(r#"for _prime_agent_skill_name in ["edit"]"#));
+        assert!(code.contains("_prime_agent_import_skill_module"));
+        assert!(code.contains(r#""edit""#));
+        assert!(code.contains("/pkg/edit"));
         assert!(code.contains("_PrimeAgentUnavailableSkill"));
+    }
+
+    #[test]
+    fn bootstrap_binds_skill_import_to_selected_source_over_installed_homonym() {
+        let Some(python) = ["python3.11", "python3"].into_iter().find(|bin| {
+            std::process::Command::new(bin)
+                .args(["-I", "-B", "-c", "pass"])
+                .status()
+                .is_ok_and(|status| status.success())
+        }) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let site = dir.path().join("site");
+        std::fs::create_dir_all(site.join("homonym")).unwrap();
+        std::fs::write(
+            site.join("homonym/__init__.py"),
+            "def run():
+    return 'installed-homonym'
+",
+        )
+        .unwrap();
+
+        let skill_dir = dir.path().join("selected-skill");
+        std::fs::create_dir_all(skill_dir.join("src/homonym")).unwrap();
+        std::fs::write(
+            skill_dir.join("src/homonym/helper.py"),
+            "VALUE = 'selected-source'
+",
+        )
+        .unwrap();
+        std::fs::write(
+            skill_dir.join("src/homonym/__init__.py"),
+            "from .helper import VALUE
+def run():
+    return VALUE
+",
+        )
+        .unwrap();
+
+        let skill = KernelPythonSkill {
+            name: "homonym".into(),
+            import_name: "homonym".into(),
+            package_path: skill_dir.clone(),
+            pyproject_path: skill_dir.join("pyproject.toml"),
+        };
+        let bootstrap = build_rlm_bootstrap_code(&[skill], false);
+        let script = format!(
+            "import sys
+sys.path.insert(0, {site:?})
+{bootstrap}
+assert homonym.run() == 'selected-source', homonym.run()
+assert _PRIME_AGENT_SKILL_IMPORT_ERRORS == {{}}, _PRIME_AGENT_SKILL_IMPORT_ERRORS
+print('OK_SELECTED')
+",
+            site = site.to_string_lossy(),
+        );
+        let output = std::process::Command::new(python)
+            .args(["-I", "-B", "-c", &script])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout: {}
+stderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("OK_SELECTED"));
+    }
+
+    #[test]
+    fn bootstrap_reports_selected_source_dependency_error_instead_of_falling_back_to_homonym() {
+        let Some(python) = ["python3.11", "python3"].into_iter().find(|bin| {
+            std::process::Command::new(bin)
+                .args(["-I", "-B", "-c", "pass"])
+                .status()
+                .is_ok_and(|status| status.success())
+        }) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let site = dir.path().join("site");
+        std::fs::create_dir_all(site.join("homonym")).unwrap();
+        std::fs::write(
+            site.join("homonym/__init__.py"),
+            "def run():
+    return 'installed-homonym'
+",
+        )
+        .unwrap();
+
+        let skill_dir = dir.path().join("broken-skill");
+        std::fs::create_dir_all(skill_dir.join("src/homonym")).unwrap();
+        std::fs::write(
+            skill_dir.join("src/homonym/__init__.py"),
+            "import _nonexistent_dep_t0112
+def run():
+    return 'selected-source'
+",
+        )
+        .unwrap();
+
+        let skill = KernelPythonSkill {
+            name: "homonym".into(),
+            import_name: "homonym".into(),
+            package_path: skill_dir.clone(),
+            pyproject_path: skill_dir.join("pyproject.toml"),
+        };
+        let bootstrap = build_rlm_bootstrap_code(&[skill], false);
+        let script = format!(
+            "import sys
+sys.path.insert(0, {site:?})
+{bootstrap}
+assert isinstance(homonym, _PrimeAgentUnavailableSkill), type(homonym)
+assert 'homonym' in _PRIME_AGENT_SKILL_IMPORT_ERRORS
+assert '_nonexistent_dep_t0112' in _PRIME_AGENT_SKILL_IMPORT_ERRORS['homonym']
+assert isinstance(sys.modules['homonym'], _PrimeAgentUnavailableSkill)
+print('OK_UNAVAILABLE')
+",
+            site = site.to_string_lossy(),
+        );
+        let output = std::process::Command::new(python)
+            .args(["-I", "-B", "-c", &script])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout: {}
+stderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("OK_UNAVAILABLE"));
     }
 
     /// The TS #2381 parser table: marker+JSON, noise-prefixed marker, no marker, non-JSON payload
