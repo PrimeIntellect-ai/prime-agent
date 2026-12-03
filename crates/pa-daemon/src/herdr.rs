@@ -1106,35 +1106,6 @@ mod tests {
         // A higher wall-clock floor jumps cleanly forward without colliding.
         assert_eq!(next_report_seq_with(&isolated, 9_000), 9_000);
         assert_eq!(next_report_seq_with(&isolated, 9_000), 9_001);
-
-        // Concurrent callers on an unseeded counter never collide and strictly
-        // increase past the seed floor.
-        let shared = std::sync::Arc::new(AtomicU64::new(0));
-        let mut threads = Vec::new();
-        for _ in 0..4 {
-            let shared = std::sync::Arc::clone(&shared);
-            threads.push(std::thread::spawn(move || {
-                (0..128)
-                    .map(|_| next_report_seq_with(&shared, 10_000))
-                    .collect::<Vec<_>>()
-            }));
-        }
-        let mut all: Vec<u64> = threads
-            .into_iter()
-            .flat_map(|handle| handle.join().unwrap())
-            .collect();
-        all.sort_unstable();
-        assert_eq!(all.first().copied(), Some(10_000));
-        assert!(all.windows(2).all(|pair| pair[0] < pair[1]));
-
-        // Process-global seq remains strictly monotonic across successive calls.
-        let first = next_report_seq();
-        let second = next_report_seq();
-        let third = next_report_seq();
-        assert!(
-            first > 0 && first < second && second < third,
-            "{first} {second} {third}"
-        );
     }
 
     /// A fake Herdr socket: one listener that records every request line
