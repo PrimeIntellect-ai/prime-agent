@@ -517,7 +517,7 @@ impl SetConfigOptionParams {
     }
 }
 
-/// The `_session/rename` / `session/rename` extension request params.
+/// The `_session/rename` extension request params.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenameSessionParams {
     pub session_id: String,
@@ -534,7 +534,6 @@ impl RenameSessionParams {
                 .to_string(),
             title: params
                 .get("title")
-                .or_else(|| params.get("name"))
                 .and_then(Value::as_str)
                 .map(str::to_string),
         }

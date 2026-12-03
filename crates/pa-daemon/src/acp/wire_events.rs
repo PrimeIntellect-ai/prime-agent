@@ -56,7 +56,6 @@ impl WireMappingState {
 /// stop-reason response.
 pub struct AssistantStop {
     pub stop_reason: Option<pa_types::ai::StopReason>,
-    pub error_message: Option<String>,
 }
 
 /// Extract the assistant stop reason from one wire event, when the event
@@ -73,11 +72,6 @@ pub fn assistant_stop(event: &Value) -> Option<AssistantStop> {
         stop_reason: message
             .get("stopReason")
             .and_then(|value| pa_types::ai::StopReason::deserialize(value).ok()),
-        error_message: message
-            .get("errorMessage")
-            .and_then(Value::as_str)
-            .filter(|text| !text.is_empty())
-            .map(str::to_string),
     })
 }
 
@@ -1122,20 +1116,5 @@ mod tests {
                 { "mimeType": "video/mp4", "path": "/tmp/clip.mp4", "bytes": 4 },
             ])
         );
-    }
-
-    #[test]
-    fn assistant_stop_captures_error_message() {
-        let stop = assistant_stop(&json!({
-            "type": "message_end",
-            "message": {
-                "role": "assistant",
-                "stopReason": "error",
-                "errorMessage": "401 unauthorized",
-            },
-        }))
-        .expect("assistant message_end");
-        assert_eq!(stop.stop_reason, Some(pa_types::ai::StopReason::Error));
-        assert_eq!(stop.error_message.as_deref(), Some("401 unauthorized"));
     }
 }

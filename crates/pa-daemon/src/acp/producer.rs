@@ -4,7 +4,6 @@
 //! admission, and a phase). Updates published before the `session/new`
 //! response is queued are held and released after it.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use tokio::sync::Mutex;
@@ -33,7 +32,6 @@ struct ProducerState {
     event_sequence: u64,
     next_prompt_turn_id: u64,
     active_prompt_turn_id: u64,
-    child_origin_turn_ids: HashMap<String, u64>,
     admission: AdmissionState,
 }
 
@@ -71,38 +69,9 @@ impl UpdateProducer {
         state.active_prompt_turn_id
     }
 
-    /// The turn every non-child update currently belongs to.
+    /// The active prompt turn id (`0` when no prompt turn is active).
     pub async fn active_prompt_turn(&self) -> u64 {
         self.state.lock().await.active_prompt_turn_id
-    }
-
-    /// Seed the origin turn id for a pre-existing subagent observed at session
-    /// admission without overwriting a previously recorded turn.
-    pub async fn seed_child_origin(&self, child_id: &str, turn_id: u64) {
-        if child_id.is_empty() {
-            return;
-        }
-        let mut state = self.state.lock().await;
-        state
-            .child_origin_turn_ids
-            .entry(child_id.to_string())
-            .or_insert(turn_id);
-    }
-
-    /// Resolve the causal turn id for one `rlm_child_update`: first sight of a
-    /// child binds it to the active prompt turn, and later updates for that
-    /// child keep its origin turn even after the turn settles or another turn
-    /// starts.
-    pub async fn turn_id_for_child(&self, child_id: &str) -> u64 {
-        let mut state = self.state.lock().await;
-        if child_id.is_empty() {
-            return state.active_prompt_turn_id;
-        }
-        let active = state.active_prompt_turn_id;
-        *state
-            .child_origin_turn_ids
-            .entry(child_id.to_string())
-            .or_insert(active)
     }
 
     /// End the prompt turn: after this, connection-scoped updates resume
@@ -246,23 +215,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn child_origin_turn_ids_stick_across_later_turns() {
+    async fn prompt_turns_reset_to_zero_after_finish_and_advance_on_next_turn() {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let producer = UpdateProducer::new("acp-1", tx);
 
-        producer.seed_child_origin("preexisting", 0).await;
+        assert_eq!(producer.active_prompt_turn().await, 0);
         let turn1 = producer.begin_prompt().await;
         assert_eq!(turn1, 1);
-        assert_eq!(producer.turn_id_for_child("child-a").await, 1);
-        assert_eq!(producer.turn_id_for_child("preexisting").await, 0);
+        assert_eq!(producer.active_prompt_turn().await, 1);
 
         producer.finish_prompt(turn1).await;
         assert_eq!(producer.active_prompt_turn().await, 0);
-        assert_eq!(producer.turn_id_for_child("child-a").await, 1);
 
         let turn2 = producer.begin_prompt().await;
         assert_eq!(turn2, 2);
-        assert_eq!(producer.turn_id_for_child("child-a").await, 1);
-        assert_eq!(producer.turn_id_for_child("child-b").await, 2);
+        assert_eq!(producer.active_prompt_turn().await, 2);
     }
 }

@@ -4019,6 +4019,14 @@ fn acp_python_repl_streams_live_tool_call_updates() {
             .any(|text| text.contains("live-chunk-1")),
         "expected live in_progress stdout chunk before completion; saw updates: {tool_updates:?}"
     );
+    let last_in_progress = in_progress_texts
+        .last()
+        .copied()
+        .expect("at least one in_progress update");
+    assert!(
+        last_in_progress.contains("live-chunk-1") && last_in_progress.contains("live-chunk-2"),
+        "latest in_progress snapshot must accumulate both chunks; saw updates: {tool_updates:?}"
+    );
     let completed = tool_updates
         .last()
         .expect("final completed tool_call_update");

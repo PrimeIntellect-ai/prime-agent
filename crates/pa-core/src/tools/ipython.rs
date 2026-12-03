@@ -360,6 +360,42 @@ fn base64_byte_length(data: &str) -> u64 {
     (data.len() as u64 * 3 / 4).saturating_sub(padding)
 }
 
+/// Append `chunk` to `buffer` while keeping at most the trailing `max_chars`
+/// Unicode scalar values so live tool-update snapshots stay bounded.
+fn append_stream_tail(buffer: &mut String, chunk: &str, max_chars: usize) {
+    if max_chars == 0 {
+        buffer.clear();
+        return;
+    }
+    buffer.push_str(chunk);
+    let total_chars = buffer.chars().count();
+    if total_chars > max_chars {
+        let drop_chars = total_chars - max_chars;
+        if let Some((byte_idx, _)) = buffer.char_indices().nth(drop_chars) {
+            buffer.drain(..byte_idx);
+        }
+    }
+}
+
+/// Build an `on_stream` callback that accumulates output chunks into a
+/// tail-capped buffer and emits each cumulative snapshot via `on_update`.
+fn cumulative_stream_handler(on_update: OnUpdate, max_chars: usize) -> StreamHandler {
+    let accumulated = std::sync::Mutex::new(String::new());
+    Arc::new(move |chunk: &str, _stream: &'static str| {
+        let snapshot = {
+            let mut buffer = accumulated
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            append_stream_tail(&mut buffer, chunk, max_chars);
+            buffer.clone()
+        };
+        on_update(ToolUpdate {
+            content: vec![ToolContentBlock::text(snapshot)],
+            details: Some(json!({ "status": "ok" })),
+        });
+    })
+}
+
 /// The model-facing note for a call that returned early while its cell keeps
 /// running (the auto-background): names the cause, the cell, and the
 /// completion contract — a new cell can run while it waits at an await
@@ -484,15 +520,11 @@ pub async fn execute_ipython(
         })
     };
 
-    // Stream cell output chunks as in-flight updates (TS onStream).
+    // Stream cumulative cell output snapshots as in-flight updates so
+    // replacing consumers (ACP tool_call_update and TUI tool cards) show the
+    // full output so far rather than only the latest chunk.
     let stream_update: StreamFn = on_update.clone().map(|on_update| {
-        let cb: StreamHandler = Arc::new(move |chunk: &str, _stream: &'static str| {
-            on_update(ToolUpdate {
-                content: vec![ToolContentBlock::text(chunk.to_string())],
-                details: Some(json!({ "status": "ok" })),
-            });
-        });
-        cb
+        cumulative_stream_handler(on_update, crate::kernel::shared::DEFAULT_MAX_OUTPUT_CHARS)
     });
 
     let result = execute_cell(
@@ -768,6 +800,39 @@ mod tests {
                 { "mimeType": "image/png", "path": "/tmp/plot.png", "bytes": 3 },
                 { "mimeType": "video/mp4", "bytes": 6 },
             ])
+        );
+    }
+
+    #[test]
+    fn cumulative_stream_handler_accumulates_and_tail_caps_utf8_snapshots() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let on_update: OnUpdate = Arc::new({
+            let seen = Arc::clone(&seen);
+            move |update: ToolUpdate| {
+                let text = update
+                    .content
+                    .into_iter()
+                    .find_map(|block| match block {
+                        ToolContentBlock::Text { text } => Some(text),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                seen.lock().unwrap().push(text);
+            }
+        });
+
+        let handler = cumulative_stream_handler(on_update, 8);
+        handler("ab", "stdout");
+        handler("cdé", "stdout");
+        handler("12345", "stderr");
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                "ab".to_string(),
+                "abcdé".to_string(),
+                "cdé12345".to_string()
+            ]
         );
     }
 }

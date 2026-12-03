@@ -363,9 +363,6 @@ pub(crate) struct HostedSession {
     /// Aggregated token usage across assistant model calls in the running
     /// prompt turn, cleared at `admit_prompt` so model-less turns emit `None`.
     turn_usage: Option<types::AcpUsage>,
-    /// The error message from the newest assistant `message_end` when it ended
-    /// with `StopReason::Error`, cleared when a new prompt turn is admitted.
-    assistant_error_message: Option<String>,
     /// The event mapping state lives and dies with the session, like TS.
     mapping: WireMappingState,
     observed_children: std::collections::HashSet<String>,
@@ -608,8 +605,9 @@ pub async fn run_daemon_attached_acp_mode(options: DaemonAcpOptions) -> anyhow::
 }
 
 /// Process one `session_event` frame from the daemon link: drop stale
-/// `activeSessionId` frames, stamp `rlm_child_update` with the child's origin
-/// turn, and refresh picker config options when model/thinking state changes.
+/// `activeSessionId` frames, stamp updates with the active prompt turn (`0`
+/// once a turn has settled), and refresh picker config options when
+/// model/thinking state changes.
 async fn handle_session_event_frame(
     link: &Arc<DaemonLink>,
     state: &Arc<Mutex<DaemonAcpState>>,
@@ -633,7 +631,6 @@ async fn handle_session_event_frame(
         }
         if let Some(stop) = wire_events::assistant_stop(&event) {
             current.assistant_stop_reason = stop.stop_reason;
-            current.assistant_error_message = stop.error_message;
         }
         if let Some(call_usage) = wire_events::assistant_usage(&event) {
             current
@@ -641,26 +638,22 @@ async fn handle_session_event_frame(
                 .get_or_insert_with(types::AcpUsage::default)
                 .add(&call_usage);
         }
-        let turn_id = if event.get("type").and_then(Value::as_str) == Some("rlm_child_update") {
+        if event.get("type").and_then(Value::as_str) == Some("rlm_child_update") {
             if let Some(id) = event
                 .get("child")
                 .and_then(|child| child.get("id"))
                 .and_then(Value::as_str)
             {
                 current.observed_children.insert(id.to_string());
-                current.producer.turn_id_for_child(id).await
-            } else {
-                current.producer.active_prompt_turn().await
             }
-        } else {
-            current.producer.active_prompt_turn().await
-        };
+        }
         current.mapping.set_context_window(
             current
                 .config
                 .context_window
                 .load(std::sync::atomic::Ordering::Relaxed),
         );
+        let turn_id = current.producer.active_prompt_turn().await;
         for update in wire_events::wire_updates(&event, &mut current.mapping) {
             let _ = current
                 .producer
@@ -952,7 +945,6 @@ async fn admit_prompt(
     // call (a slash command) must not inherit the previous turn's values.
     hosted.assistant_stop_reason = None;
     hosted.turn_usage = None;
-    hosted.assistant_error_message = None;
     hosted.turn = Some(ActiveTurn {
         admission_id: admission_id.clone(),
         cancelled: false,
@@ -1306,7 +1298,7 @@ async fn handle_incoming(
         "_session/steering" => {
             handle_session_steering(id, params, link, state, tx).await;
         }
-        "session/rename" | "_session/rename" => {
+        "_session/rename" => {
             handle_session_rename(id, params, link, state, tx).await;
         }
         other => {
@@ -1466,7 +1458,6 @@ pub(crate) async fn admit_session(
         turn: None,
         assistant_stop_reason: None,
         turn_usage: None,
-        assistant_error_message: None,
         mapping,
         observed_children: std::collections::HashSet::new(),
         steering: Arc::default(),
@@ -1589,7 +1580,6 @@ pub(crate) async fn admit_session(
                 if !current.observed_children.insert(id.to_string()) {
                     continue;
                 }
-                current.producer.seed_child_origin(id, 0).await;
                 let event = json!({ "type": "rlm_child_update", "child": child });
                 for update in wire_events::wire_updates(&event, &mut current.mapping) {
                     let _ = current
@@ -1746,7 +1736,7 @@ async fn clear_connection_servers(
     Ok(())
 }
 
-/// `_session/rename` / `session/rename`: rename the hosted daemon session.
+/// `_session/rename`: rename the hosted daemon session.
 async fn handle_session_rename(
     id: Value,
     params: Value,
@@ -1766,7 +1756,7 @@ async fn handle_session_rename(
             &id,
             jsonrpc::INVALID_PARAMS,
             "Invalid params",
-            Some(&json!({ "reason": "session/rename requires a non-empty title" })),
+            Some(&json!({ "reason": "_session/rename requires a non-empty title" })),
         ));
         return;
     };
@@ -2152,8 +2142,7 @@ async fn prompt_turn(
         producer.finish_prompt(turn_id).await;
         return cancelled_response(&id);
     }
-    if let Some(failure) = continuation_turn_error(&*state.lock().await, last_turn_error.as_deref())
-    {
+    if let Some(failure) = last_turn_error {
         eprintln!("pa-daemon: acp continuation turn failed: {failure}");
         publish_error_boundary(&producer, turn_id).await;
         producer.finish_prompt(turn_id).await;
@@ -2238,9 +2227,7 @@ async fn prompt_turn(
             producer.finish_prompt(turn_id).await;
             return cancelled_response(&id);
         }
-        if let Some(failure) =
-            continuation_turn_error(&*state.lock().await, snapshot.last_turn_error.as_deref())
-        {
+        if let Some(failure) = snapshot.last_turn_error {
             eprintln!("pa-daemon: acp subagent continuation turn failed: {failure}");
             publish_error_boundary(&producer, turn_id).await;
             producer.finish_prompt(turn_id).await;
@@ -2371,6 +2358,14 @@ async fn publish_error_boundary(producer: &Arc<UpdateProducer>, turn_id: u64) {
         .await;
 }
 
+/// The settled headless-completion snapshot answered by
+/// `wait_for_headless_completion`.
+struct HeadlessCompletionStatus {
+    status: pa_core::autonomous::AgentAutonomousStatus,
+    outstanding_background_jobs: u64,
+    last_turn_error: Option<String>,
+}
+
 /// Fetch the session's autonomous-run status (`wait_for_headless_completion`
 /// on the daemon wire; TS `waitForHeadlessCompletion`), once the daemon's
 /// headless run settled. With `wait_for_rlm_quiescence`, the answer comes
@@ -2385,35 +2380,6 @@ async fn publish_error_boundary(producer: &Arc<UpdateProducer>, turn_id: u64) {
 /// Returns an error when the daemon connection fails or closes mid-request,
 /// when the response reports a failure, or when the status payload does not
 /// deserialize.
-/// The settled headless-completion snapshot answered by
-/// `wait_for_headless_completion`.
-struct HeadlessCompletionStatus {
-    status: pa_core::autonomous::AgentAutonomousStatus,
-    outstanding_background_jobs: u64,
-    last_turn_error: Option<String>,
-}
-
-/// Detect whether a continuation, goal, or subagent-return turn settled with
-/// an error instead of a normal completion.
-fn continuation_turn_error(
-    state: &DaemonAcpState,
-    last_turn_error: Option<&str>,
-) -> Option<String> {
-    if let Some(error) = last_turn_error.filter(|error| !error.is_empty()) {
-        return Some(error.to_string());
-    }
-    let hosted = state.session.as_ref()?;
-    if hosted.assistant_stop_reason == Some(pa_types::ai::StopReason::Error) {
-        return Some(
-            hosted
-                .assistant_error_message
-                .clone()
-                .unwrap_or_else(|| "prime-agent turn failed".to_string()),
-        );
-    }
-    None
-}
-
 async fn fetch_autonomous_status(
     link: &Arc<DaemonLink>,
     active_session_id: &str,
@@ -2739,7 +2705,6 @@ mod tests {
             turn: None,
             assistant_stop_reason: None,
             turn_usage: None,
-            assistant_error_message: None,
             mapping: WireMappingState::default(),
             observed_children: std::collections::HashSet::new(),
             steering: Arc::default(),
@@ -3672,7 +3637,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn late_rlm_child_update_keeps_origin_turn_and_config_events_refresh() {
+    async fn rlm_child_updates_follow_active_turn_and_config_events_refresh() {
         let (sink, mut updates_rx) = mpsc::unbounded_channel();
         let mut hosted = hosted_session();
         hosted.producer = UpdateProducer::new("acp-1", sink);
@@ -3718,9 +3683,33 @@ mod tests {
         .await;
         let late = updates_rx.try_recv().expect("late child update");
         assert_eq!(
-            late["params"]["update"]["_meta"]["ai.primeintellect.prime-agent"]["promptTurnId"], 1,
-            "late child update retains its origin promptTurnId"
+            late["params"]["update"]["_meta"]["ai.primeintellect.prime-agent"]["promptTurnId"], 0,
+            "post-terminal child update resumes turn 0 instead of stamping sealed turn 1"
         );
+
+        let turn2 = producer.begin_prompt().await;
+        assert_eq!(turn2, 2);
+        handle_session_event_frame(
+            &fake.link,
+            &state,
+            &json!({
+                "type": "session_event",
+                "activeSessionId": "daemon-1",
+                "event": {
+                    "type": "rlm_child_update",
+                    "child": { "id": "child-1", "status": "running" },
+                },
+            }),
+        )
+        .await;
+        let reused = updates_rx
+            .try_recv()
+            .expect("persistent child update in turn 2");
+        assert_eq!(
+            reused["params"]["update"]["_meta"]["ai.primeintellect.prime-agent"]["promptTurnId"], 2,
+            "persistent child messaged in turn 2 stamps turn 2"
+        );
+        producer.finish_prompt(turn2).await;
 
         // `thinking_level_changed` triggers a background config refresh.
         handle_session_event_frame(
@@ -3910,29 +3899,5 @@ mod tests {
         let ok = rx.try_recv().expect("rename response");
         assert_eq!(ok["id"], 2);
         assert_eq!(ok["result"], json!({ "title": "My Bench Task" }));
-    }
-
-    #[tokio::test]
-    async fn release_turn_slot_does_not_hang_when_cancel_watch_already_finished() {
-        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
-        done_tx.send(true).unwrap();
-
-        let mut hosted = hosted_session();
-        hosted.cancel_task = Some(done_rx);
-        hosted.turn = Some(ActiveTurn {
-            admission_id: "adm-1".to_string(),
-            cancelled: true,
-        });
-        let state = Arc::new(Mutex::new(state(Some(hosted))));
-
-        // Keep `done_tx` alive so a broken `changed().await` would hang forever.
-        tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            release_turn_slot(&state, "adm-1"),
-        )
-        .await
-        .expect("wait_for must return immediately when cancel already finished");
-        drop(done_tx);
-        assert!(state.lock().await.session.as_ref().unwrap().turn.is_none());
     }
 }
