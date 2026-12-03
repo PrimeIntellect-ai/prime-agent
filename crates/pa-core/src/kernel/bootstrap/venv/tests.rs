@@ -1552,7 +1552,8 @@ async fn unwritable_stale_venv_names_the_venv_and_both_env_overrides() {
 
 /// The verifiers harness bootstraps as root and runs sessions as an
 /// `agent_user`: the venv's interpreter must not live in the installer's
-/// private home. Needs root (to run the interpreter as another user) and uv.
+/// private home (root's `0700` home here). Needs root (to run the
+/// interpreter as another user) and uv.
 #[cfg(unix)]
 #[tokio::test]
 async fn venv_built_by_another_user_runs_its_python() {
@@ -1562,38 +1563,23 @@ async fn venv_built_by_another_user_runs_its_python() {
         eprintln!("skipped: run as root (the venv python runs as another user)");
         return;
     }
-    let _guard = PRIME_AGENT_ENV_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
     set_mode(dir.path(), 0o755);
     let Ok(uv) = ensure_uv(Some(dir.path())) else {
         eprintln!("skipped: uv not found");
         return;
     };
-    let home = dir.path().join("installer-home");
-    std::fs::create_dir(&home).unwrap();
-    set_mode(&home, 0o700);
     let venv = dir.path().join("shared/kernel-venv");
     std::fs::create_dir_all(venv.parent().unwrap()).unwrap();
-    let previous_home = std::env::var_os("HOME");
-    let previous_data_home = std::env::var_os("XDG_DATA_HOME");
-    std::env::set_var("HOME", &home);
-    std::env::remove_var("XDG_DATA_HOME");
-    let created = create_venv(
+    create_venv(
         &UvCommand {
             executable: &uv,
             project: Some(dir.path()),
         },
         &venv,
     )
-    .await;
-    match previous_home {
-        Some(value) => std::env::set_var("HOME", value),
-        None => std::env::remove_var("HOME"),
-    }
-    if let Some(value) = previous_data_home {
-        std::env::set_var("XDG_DATA_HOME", value);
-    }
-    created.expect("the venv is created");
+    .await
+    .expect("the venv is created");
 
     let status = std::process::Command::new(kernel_venv_python(&venv))
         .args(["-c", "pass"])
