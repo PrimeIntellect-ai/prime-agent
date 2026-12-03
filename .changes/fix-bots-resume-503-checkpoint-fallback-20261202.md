@@ -1,0 +1,1 @@
+- Fixed bots staying paused forever when no node could restore their pause: a resume the platform keeps refusing (HTTP 503) or that twice leaves the sandbox paused on its error now falls back to a durable-checkpoint restore, deleting the stuck sandbox only after a checkpoint is verified restorable.
