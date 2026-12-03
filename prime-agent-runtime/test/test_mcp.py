@@ -441,6 +441,46 @@ class McpRegistryTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 asyncio.run(mcp._auth_identity("github", config))
 
+    def test_auth_identity_falls_back_to_unexpired_token_in_skew_on_refresh_failure(self):
+        config = {"type": "http", "oauth": True, "url": "https://srv.example/mcp"}
+        cred = {
+            "type": "oauth",
+            "endpoint": "https://srv.example/mcp",
+            "access": "still-valid",
+            "expires": (time.time() + 15) * 1000,
+        }
+
+        async def failing_refresh(req_type, payload):
+            self.assertEqual(req_type, "mcp.refresh")
+            self.assertEqual(payload, {"server": "remote"})
+            raise RuntimeError("transient 500")
+
+        with mock.patch.object(mcp, "_read_auth", return_value=cred), mock.patch.object(
+            mcp, "host_request", failing_refresh
+        ):
+            identity = asyncio.run(mcp._auth_identity("remote", config))
+        self.assertEqual(identity, hashlib.sha256(b"still-valid").hexdigest())
+
+    def test_auth_identity_raises_when_expired_token_refresh_fails(self):
+        config = {"type": "http", "oauth": True, "url": "https://srv.example/mcp"}
+        cred = {
+            "type": "oauth",
+            "endpoint": "https://srv.example/mcp",
+            "access": "expired-token",
+            "expires": (time.time() - 1) * 1000,
+        }
+
+        async def failing_refresh(req_type, payload):
+            raise RuntimeError("transient 500")
+
+        with mock.patch.object(mcp, "_read_auth", return_value=cred), mock.patch.object(
+            mcp, "host_request", failing_refresh
+        ):
+            with self.assertRaises(RuntimeError) as caught:
+                asyncio.run(mcp._auth_identity("remote", config))
+        self.assertNotIsInstance(caught.exception, mcp.McpCredentialsUnavailable)
+        self.assertIn("Could not refresh MCP credentials for 'remote'", str(caught.exception))
+
     def test_diagnostics_do_not_contain_headers_or_env_secrets(self):
         async def host_request(*_args):
             raise RuntimeError("bridge failed")

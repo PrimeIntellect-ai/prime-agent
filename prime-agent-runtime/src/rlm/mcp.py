@@ -931,11 +931,25 @@ async def _auth_identity(server: str, config: dict[str, Any]) -> str:
         cred = _bound_auth(provider, config)
         expires = (cred or {}).get("expires")
         if isinstance(expires, (int, float)) and expires <= time.time() * 1000 + _EXPIRY_SKEW_SECONDS * 1000:
+            refresh_error: Exception | None = None
             try:
                 await host_request("mcp.refresh", {"server": server})
             except Exception as exc:
-                raise RuntimeError(f"Could not refresh MCP credentials for '{server}'") from exc
+                refresh_error = exc
             cred = _bound_auth(provider, config)
+            if refresh_error is not None:
+                reloaded_expires = (cred or {}).get("expires")
+                reloaded_access = _resolve_config_value(
+                    str((cred or {}).get("access") or (cred or {}).get("key") or "")
+                )
+                if not (
+                    reloaded_access
+                    and isinstance(reloaded_expires, (int, float))
+                    and time.time() * 1000 < reloaded_expires
+                ):
+                    raise RuntimeError(
+                        f"Could not refresh MCP credentials for '{server}'"
+                    ) from refresh_error
         token = _resolve_config_value(str((cred or {}).get("access") or (cred or {}).get("key") or ""))
     if not token:
         if config.get("oauth") is True or env_name:

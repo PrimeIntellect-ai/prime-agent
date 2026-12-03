@@ -697,49 +697,21 @@ impl McpManager {
                     let refreshed = tokio::task::spawn_blocking(move || {
                         let mut store = auth.blocking_lock();
                         store.reload();
-                        let now_ms = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map_or(i64::MAX, |elapsed| elapsed.as_millis() as i64);
-                        match store.get_all().credential(&provider) {
-                            Some(crate::auth::types::AuthCredential::Oauth {
-                                access,
-                                refresh,
-                                expires,
-                                ..
-                            }) => {
-                                if !access.is_empty()
-                                    && now_ms < expires
-                                    && refresh.as_deref().is_none_or(str::is_empty)
-                                {
-                                    return true;
-                                }
-                                let valid_until = now_ms.saturating_add(MCP_REFRESH_SKEW_MS);
-                                if matches!(
-                                    store.refresh_oauth_ahead(&provider, valid_until),
-                                    Some(crate::auth::types::AuthCredential::Oauth {
-                                        access,
-                                        ..
-                                    }) if !access.is_empty()
-                                ) {
-                                    return true;
-                                }
-                                // Proactive refresh inside the skew window failed (e.g.
-                                // transient network error or lock contention): fall back
-                                // to the reloaded stored credential when it is still
-                                // unexpired so valid access tokens are never aborted.
-                                let current_ms = std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map_or(i64::MAX, |elapsed| elapsed.as_millis() as i64);
-                                matches!(
-                                    store.get_all().credential(&provider),
-                                    Some(crate::auth::types::AuthCredential::Oauth {
-                                        access,
-                                        expires,
-                                        ..
-                                    }) if !access.is_empty() && current_ms < expires
-                                )
-                            }
-                            _ => store.get_api_key(&provider).is_some(),
+                        if matches!(
+                            store.get_all().credential(&provider),
+                            Some(crate::auth::types::AuthCredential::Oauth { .. })
+                        ) {
+                            let now_ms = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map_or(i64::MAX, |elapsed| elapsed.as_millis() as i64);
+                            let valid_until = now_ms.saturating_add(MCP_REFRESH_SKEW_MS);
+                            matches!(
+                                store.refresh_oauth_ahead(&provider, valid_until),
+                                Some(crate::auth::types::AuthCredential::Oauth { access, .. })
+                                    if !access.is_empty()
+                            )
+                        } else {
+                            store.get_api_key(&provider).is_some()
                         }
                     })
                     .await

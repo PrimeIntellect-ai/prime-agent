@@ -1154,12 +1154,13 @@ mod tests {
         assert_eq!(notion["status"], "connected");
     }
 
-    /// Proactive skew-window refresh failures (e.g. transient HTTP 500 or missing refresh
-    /// token) must still allow a currently unexpired OAuth access token to serve, while
-    /// truly expired tokens fail `mcp.refresh`.
+    /// When proactive skew-window refresh fails (e.g. transient HTTP 500 or missing refresh
+    /// token), `mcp.refresh` must report an error instead of returning `Ok({})` while the
+    /// token remains inside the skew window (which would cause `McpIntegration._resolve_token`
+    /// to drop the refresh error and misclassify expiry as `NotEnabled`), and must leave the
+    /// still-unexpired credential intact on disk so the kernel can fall back to it.
     #[tokio::test]
-    async fn mcp_refresh_preserves_unexpired_token_in_skew_on_refresh_failure_or_no_refresh_token()
-    {
+    async fn mcp_refresh_errors_without_wiping_unexpired_token_in_skew() {
         let agent = tempfile::tempdir().unwrap();
         let failing_http = Arc::new(ScriptedHttp::new(vec![(
             "https://fixture.example/token",
@@ -1195,11 +1196,25 @@ mod tests {
                 },
             );
         }
-        refresh(HostRequestPayload {
+        let err = refresh(HostRequestPayload {
             data: json!({ "server": "fixture" }),
         })
         .await
-        .expect("unexpired token inside skew must succeed even when proactive refresh fails");
+        .expect_err("failed proactive refresh inside skew must surface a refresh error");
+        assert!(
+            err.to_string()
+                .contains("Could not refresh credentials for fixture"),
+            "unexpected error: {err}"
+        );
+        let stored = AuthStorage::create(agent.path());
+        assert!(
+            matches!(
+                stored.get_all().credential("mcp:fixture"),
+                Some(AuthCredential::Oauth { access, expires, .. })
+                    if access == "still-valid-token" && expires == now_ms + 15_000
+            ),
+            "failed proactive refresh must preserve the still-unexpired stored credential"
+        );
 
         // Case 2: inside 30s skew window with NO refresh token (`refresh: None`).
         {
@@ -1221,11 +1236,25 @@ mod tests {
                 },
             );
         }
-        refresh(HostRequestPayload {
+        let err = refresh(HostRequestPayload {
             data: json!({ "server": "fixture" }),
         })
         .await
-        .expect("unexpired token without a refresh token must succeed inside skew window");
+        .expect_err("unrefreshable token inside skew must report a refresh error");
+        assert!(
+            err.to_string()
+                .contains("Could not refresh credentials for fixture"),
+            "unexpected error: {err}"
+        );
+        let stored = AuthStorage::create(agent.path());
+        assert!(
+            matches!(
+                stored.get_all().credential("mcp:fixture"),
+                Some(AuthCredential::Oauth { access, expires, .. })
+                    if access == "no-refresh-valid-token" && expires == now_ms + 15_000
+            ),
+            "missing refresh token must preserve the still-unexpired stored credential"
+        );
 
         // Case 3: truly expired token (`expires <= now`) with failing refresh MUST fail.
         {
