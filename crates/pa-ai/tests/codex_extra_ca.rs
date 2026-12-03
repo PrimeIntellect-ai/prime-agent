@@ -45,7 +45,7 @@ async fn the_first_codex_websocket_trusts_node_extra_ca_certs() {
     // Explicit provider only for the server: do not install a process default
     // before the production client's first call to ClientConfig::builder().
     let mut config = ServerConfig::builder_with_provider(Arc::new(
-        tokio_rustls::rustls::crypto::ring::default_provider(),
+        tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .expect("server protocol versions")

@@ -149,7 +149,7 @@ async fn an_unreachable_endpoint_times_out_as_a_drop() {
 /// configuration.
 fn http_builder() -> reqwest::ClientBuilder {
     let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()

@@ -21,8 +21,8 @@ tokio-util = { version = "0.7", default-features = false, features = ["rt"] }
 # `http2` enables ALPN-negotiated HTTP/2 for providers whose TS transport
 # speaks it (bedrock); every other provider stays pinned to HTTP/1.1 via the
 # shared client's `http1_only()`. `rustls-no-provider`: every client gets the
-# shared ring configuration from `utils_inner::tls` (reqwest's `rustls`
-# feature would add aws-lc-rs).
+# shared `aws-lc-rs` (`prefer-post-quantum`) configuration from
+# `utils_inner::tls` without enabling reqwest's own TLS defaults.
 reqwest = { version = "0.13", default-features = false, features = [
     "json",
     "rustls-no-provider",
@@ -42,7 +42,8 @@ hmac = "0.13"
 hex = "0.4"
 url = "2"
 rustls = { version = "0.23", default-features = false, features = [
-    "ring",
+    "aws_lc_rs",
+    "prefer-post-quantum",
     "std",
     "tls12",
 ] }
@@ -56,8 +57,8 @@ http = "1"
 # same version the graph resolves for tokio-tungstenite's rustls chain.
 sha1 = "0.11"
 tempfile = "3"
-rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 
 [lints]
 workspace = true

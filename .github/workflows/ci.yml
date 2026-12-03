@@ -455,8 +455,8 @@ jobs:
   #   `make windows-cross`. The Sep-23..25
   #   unix-only test regressions that broke it were fixed by #2833, so it
   #   type-checks every crate (including the cfg(windows) implementations
-  #   and the Windows-only tests) for x86_64-pc-windows-gnu; ring's C needs
-  #   the mingw cross compiler even for check builds.
+  #   and the Windows-only tests) for x86_64-pc-windows-gnu; aws-lc-sys's C
+  #   needs the mingw cross compiler even for check builds.
   #
   #   windows-latest — NOT in this promotion set. The full MSVC battery
   #   surfaced tip-side windows product debt the trunk has carried invisibly
@@ -487,7 +487,7 @@ jobs:
         with:
           targets: x86_64-pc-windows-gnu
           components: clippy
-      - name: Install the mingw-w64 cross toolchain (ring C for the target)
+      - name: Install the mingw-w64 cross toolchain (aws-lc-sys C for the target)
         run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:

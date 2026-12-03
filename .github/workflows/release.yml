@@ -48,6 +48,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  # Build aws-lc-sys statically from bundled source; never link host/Homebrew libcrypto.
+  AWS_LC_SYS_USE_SYSTEM: "0"
   RELEASE_VERSION: ${{ github.ref_name }}
 
 jobs:

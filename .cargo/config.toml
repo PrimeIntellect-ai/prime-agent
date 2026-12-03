@@ -9,3 +9,7 @@ DO_NOT_TRACK = "1"
 # PRIME_AGENT_KERNEL_VENV to a scratch dir instead, or set this to 0 to use the
 # account venv deliberately.
 PRIME_AGENT_REFUSE_ACCOUNT_KERNEL_VENV = "1"
+# Always compile aws-lc-sys statically from bundled source instead of
+# auto-detecting a host or Homebrew libcrypto (which would introduce an
+# unintended dynamic library dependency in local or release binaries).
+AWS_LC_SYS_USE_SYSTEM = "0"

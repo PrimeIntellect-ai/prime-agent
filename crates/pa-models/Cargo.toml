@@ -23,8 +23,8 @@ hex = "0.4"
 
 [dev-dependencies]
 tempfile = "3"
-rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 
 [lints]
 workspace = true

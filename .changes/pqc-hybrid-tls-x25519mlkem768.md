@@ -1,0 +1,1 @@
+- Switched outbound TLS to `aws-lc-rs` with `prefer-post-quantum` (`X25519MLKEM768` offered first with automatic classical `X25519` fallback), built statically from bundled AWS-LC source without `ring` or system `libcrypto`.

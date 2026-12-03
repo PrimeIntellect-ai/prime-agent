@@ -24,7 +24,7 @@ rustix = { version = "1", features = ["system", "fs"] }
 tempfile = "3"
 # The wire tests' client configuration: reqwest builds no client without one
 # (the product passes pa-ai's shared builder).
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 
 [lints]
 workspace = true
