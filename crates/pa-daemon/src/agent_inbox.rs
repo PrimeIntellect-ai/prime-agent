@@ -34,16 +34,15 @@ impl AgentSessionEngine {
     /// The store a session build hands the kernel: the published store
     /// while the session is closed (a replacement points it at the new
     /// session before the session file moves), else the current session
-    /// file's. The closed check runs under the slot's lock, and a
-    /// replacement marks the session closed before it swaps the slot, so a
-    /// build never reopens the outgoing journal over the new session's
-    /// store.
+    /// file's. The closed check and the file read run under the slot's
+    /// lock, and a replacement marks the session closed before it swaps the
+    /// slot, so a build never reopens the outgoing journal over the new
+    /// session's store.
     ///
     /// # Panics
     ///
     /// Panics when the inbox slot lock is poisoned.
     pub(crate) fn build_inbox(&self) -> Arc<SessionInbox> {
-        let session_file = self.current_session_file();
         let mut slot = self
             .inbox
             .lock()
@@ -51,6 +50,9 @@ impl AgentSessionEngine {
         if let Some((_, open)) = slot.as_ref().filter(|_| self.session_is_closed()) {
             return Arc::clone(open);
         }
+        // Read under the slot's lock too: a replacement moves the file and
+        // reopens the slot before it clears the closed marker.
+        let session_file = self.current_session_file();
         self.publish_inbox(&mut slot, session_file.as_deref())
     }
 
