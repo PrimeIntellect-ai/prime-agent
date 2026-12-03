@@ -38,7 +38,7 @@ impl SkippedCatalogEntries {
     #[must_use]
     pub(crate) fn log_line(&self) -> String {
         format!(
-            "pa-models: catalog refresh skipped {} of {} invalid entries (kept={}, sample_ids={:?})",
+            "pa-models: catalog refresh skipped {} invalid of {} entries (kept={}, sample_ids={:?})",
             self.skipped, self.total, self.kept, self.sample_ids
         )
     }
@@ -499,7 +499,7 @@ mod tests {
         );
         let line = report.log_line();
         assert!(
-            line.contains("skipped 6 of 8 invalid entries (kept=2,"),
+            line.contains("skipped 6 invalid of 8 entries (kept=2,"),
             "{line}"
         );
         assert!(line.contains("bad-neg"), "{line}");
@@ -519,5 +519,12 @@ mod tests {
         assert_eq!(report.kept, 0);
         assert_eq!(report.total, 2);
         assert_eq!(report.sample_ids, vec!["bad-a", "bad-b"]);
+        assert!(
+            report
+                .log_line()
+                .contains("skipped 2 invalid of 2 entries (kept=0,"),
+            "{}",
+            report.log_line()
+        );
     }
 }
