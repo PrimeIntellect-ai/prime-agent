@@ -1376,4 +1376,29 @@ mod tests {
             expected
         );
     }
+
+    /// A pull destination through a symlink in the existing part of the
+    /// path is refused: the confinement check canonicalizes the deepest
+    /// existing ancestor, so `cwd/link/x` with `link` pointing outside
+    /// the session directory never resolves.
+    #[cfg(unix)]
+    #[test]
+    fn a_pull_destination_through_a_symlink_is_refused() {
+        use super::*;
+        let cwd = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), cwd.path().join("link")).unwrap();
+        let error = pull_destination(cwd.path(), "link/x.txt").unwrap_err();
+        assert!(
+            error.to_string().contains("outside the session directory"),
+            "{error:#}"
+        );
+        assert!(!outside.path().join("x.txt").exists());
+
+        // A destination without a symlink still resolves inside `cwd`.
+        let plain = pull_destination(cwd.path(), "out/x.txt").unwrap();
+        assert_eq!(plain, cwd.path().join("out/x.txt"));
+        let nested = pull_destination(cwd.path(), "./out/../out/x.txt").unwrap();
+        assert_eq!(nested, cwd.path().join("out/x.txt"));
+    }
 }

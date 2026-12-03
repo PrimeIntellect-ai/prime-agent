@@ -7,7 +7,7 @@
 //! [`SecretStatus::Stale`] candidates. The `/secrets` view lists the same
 //! plan, so the view and the bots never disagree.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use anyhow::{bail, Result};
@@ -256,8 +256,17 @@ pub fn plan_for(
 }
 
 /// The stored logins as candidates: the subscription logins, or (with
-/// `mcp`) the MCP server logins. An OAuth login past its expiry is stale.
-fn login_candidates(auth: &AuthStorage, owner: &str, mcp: bool) -> Vec<Candidate> {
+/// `mcp`) the MCP server logins a bot would actually get — the shared
+/// on/off rule leaves a disabled server or a disabled built-in service's
+/// connections out of the view, so it counts no host a bot never takes.
+/// An OAuth login past its expiry is stale.
+fn login_candidates(
+    auth: &AuthStorage,
+    owner: &str,
+    mcp: bool,
+    user_servers: &HashMap<String, pa_core::mcp::McpServerConfig>,
+    services: &HashMap<String, String>,
+) -> Vec<Candidate> {
     let stored = auth.get_all();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -268,7 +277,14 @@ fn login_candidates(auth: &AuthStorage, owner: &str, mcp: bool) -> Vec<Candidate
         stored
             .0
             .keys()
-            .filter(|provider| provider.starts_with(logins::MCP_PREFIX))
+            .filter(|provider| {
+                provider.starts_with(logins::MCP_PREFIX)
+                    && provider
+                        .strip_prefix(logins::MCP_PREFIX)
+                        .is_some_and(|server| {
+                            pa_core::mcp::mcp_login_enabled(server, user_servers, services)
+                        })
+            })
             .cloned()
             .collect()
     } else {
@@ -304,7 +320,9 @@ fn login_candidates(auth: &AuthStorage, owner: &str, mcp: bool) -> Vec<Candidate
 pub fn view_plan(agent_dir: &Path, owner: &str) -> Vec<Planned> {
     let mut auth = AuthStorage::create(agent_dir);
     let settings = SettingsManager::create(agent_dir, agent_dir);
-    let mut all = login_candidates(&auth, owner, false);
+    let (user_servers, records) = logins::mcp_rule_inputs(agent_dir);
+    let services = logins::connection_services(&records);
+    let mut all = login_candidates(&auth, owner, false, &user_servers, &services);
     all.extend(candidates(
         &mut auth,
         &settings,
@@ -313,7 +331,13 @@ pub fn view_plan(agent_dir: &Path, owner: &str) -> Vec<Planned> {
         Some(PRIME_INFERENCE_PROVIDER_ID),
         settings.get_bots_github(),
     ));
-    all.extend(login_candidates(&auth, owner, true));
+    all.extend(login_candidates(
+        &auth,
+        owner,
+        true,
+        &user_servers,
+        &services,
+    ));
     plan(all, |name| settings.get_bots_inject(name), MAX_RULE_HOSTS)
 }
 
