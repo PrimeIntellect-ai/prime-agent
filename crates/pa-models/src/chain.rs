@@ -7,9 +7,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::bundled::{load_bundled_models, BundledAssets};
-use crate::cache::{CatalogCache, RefreshOptions, PUBLIC_SCOPE};
+use crate::cache::{CatalogCache, OriginCatalogParse, ParseOrigin, RefreshOptions, PUBLIC_SCOPE};
 use crate::fetch::{CatalogFetcher, MODEL_CATALOG_URL};
-use crate::pinning::{parse_provider_model_catalog, PinnedTemplates};
+use crate::pinning::{parse_provider_model_catalog_with_report, PinnedTemplates};
 use crate::prime_inference::{
     merge_prime_inference_models, PrimeInferenceCatalog, PrimeInferenceCredentials,
     PRIME_INFERENCE_BASE_URL,
@@ -208,13 +208,22 @@ impl ModelCatalog {
         let templates = PinnedTemplates::from_compiled();
         let compiled = Arc::new(transports::compiled_models().to_vec());
         let pin_templates = templates.clone();
-        let parse: crate::cache::CatalogParse<Vec<Model>> =
-            Arc::new(move |payload, _scope| parse_provider_model_catalog(payload, &pin_templates));
+        let parse: OriginCatalogParse<Vec<Model>> = Arc::new(move |payload, _scope, origin| {
+            let (result, skipped) =
+                parse_provider_model_catalog_with_report(payload, &pin_templates);
+            if origin == ParseOrigin::FreshFetch {
+                if let Some(report) = skipped {
+                    // Emit once per freshly fetched payload to stderr (captured by the daemon log).
+                    eprintln!("{}", report.log_line());
+                }
+            }
+            result
+        });
         let cache_path = models_dir
             .as_ref()
             .map(|dir| dir.join(PROVIDER_CATALOG_CACHE_FILE));
         Self {
-            provider_cache: CatalogCache::new(
+            provider_cache: CatalogCache::with_origin_parse(
                 model_catalog_url,
                 cache_path,
                 Arc::new(CatalogFetcher::new()),

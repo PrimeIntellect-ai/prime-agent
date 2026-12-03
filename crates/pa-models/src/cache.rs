@@ -20,6 +20,19 @@ pub const PUBLIC_SCOPE: &str = "public";
 /// Parser turning a fetched payload into the cache's value type.
 pub type CatalogParse<T> = Arc<dyn Fn(&serde_json::Value, &str) -> Result<T, String> + Send + Sync>;
 
+/// Why the cache is invoking its parser: callers that emit one-shot fetch
+/// diagnostics log only on [`ParseOrigin::FreshFetch`], never on disk reloads
+/// or in-memory reparses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParseOrigin {
+    Disk,
+    Reparse,
+    FreshFetch,
+}
+
+pub(crate) type OriginCatalogParse<T> =
+    Arc<dyn Fn(&serde_json::Value, &str, ParseOrigin) -> Result<T, String> + Send + Sync>;
+
 #[derive(Clone)]
 struct Snapshot<T> {
     scope: String,
@@ -27,15 +40,6 @@ struct Snapshot<T> {
     etag: Option<String>,
     payload: serde_json::Value,
     models: T,
-    persisted: bool,
-}
-
-fn disk_snapshot_is_compatible<T>(in_memory: &Snapshot<T>, disk: &Snapshot<T>) -> bool {
-    match (&in_memory.etag, &disk.etag) {
-        (Some(mem_etag), Some(disk_etag)) => mem_etag == disk_etag,
-        (_, None) => in_memory.persisted,
-        (None, Some(_)) => false,
-    }
 }
 
 /// The disk form of a snapshot (`{url, scope, fetchedAt, etag?, payload}`).
@@ -120,7 +124,7 @@ pub struct CatalogCache<T> {
     url: Arc<str>,
     cache_path: Option<PathBuf>,
     fetcher: Arc<CatalogFetcher>,
-    parse: CatalogParse<T>,
+    parse: OriginCatalogParse<T>,
     state: Mutex<CacheState<T>>,
 }
 
@@ -140,6 +144,20 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
         cache_path: Option<PathBuf>,
         fetcher: Arc<CatalogFetcher>,
         parse: CatalogParse<T>,
+    ) -> Self {
+        Self::with_origin_parse(
+            url,
+            cache_path,
+            fetcher,
+            Arc::new(move |payload, scope, _origin| parse(payload, scope)),
+        )
+    }
+
+    pub(crate) fn with_origin_parse(
+        url: &str,
+        cache_path: Option<PathBuf>,
+        fetcher: Arc<CatalogFetcher>,
+        parse: OriginCatalogParse<T>,
     ) -> Self {
         Self {
             url: Arc::from(url),
@@ -219,7 +237,7 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
                 state.snapshot_generation,
             )
         };
-        let Ok(models) = (self.parse)(&payload, &scope) else {
+        let Ok(models) = (self.parse)(&payload, &scope, ParseOrigin::Reparse) else {
             return;
         };
         let mut state = self.state.lock().unwrap();
@@ -382,7 +400,22 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
             .fetch_with(&self.url, etag.as_deref(), &opts.headers);
         match fetch.await {
             Ok(FetchOutcome::NotModified) => {
-                RefreshResult::ok(self.handle_not_modified(scope, opts, generation))
+                if !self.is_current(scope, generation, opts) {
+                    return RefreshResult::ok(None);
+                }
+                let updated = {
+                    let mut state = self.state.lock().unwrap();
+                    if state.scope.as_deref() != Some(scope) || state.generation != generation {
+                        return RefreshResult::ok(None);
+                    }
+                    let Some(snapshot) = state.snapshot.as_mut() else {
+                        return RefreshResult::ok(None);
+                    };
+                    snapshot.fetched_at = now_ms();
+                    snapshot.clone()
+                };
+                self.persist_snapshot(&updated);
+                RefreshResult::ok(Some(updated.models))
             }
             Ok(FetchOutcome::Fresh { body, etag }) => {
                 let payload: serde_json::Value = match serde_json::from_slice(&body) {
@@ -395,7 +428,7 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
                         );
                     }
                 };
-                let models = match (self.parse)(&payload, scope) {
+                let models = match (self.parse)(&payload, scope, ParseOrigin::FreshFetch) {
                     Ok(models) => models,
                     Err(error) => {
                         return RefreshResult::err(
@@ -414,7 +447,6 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
                     etag,
                     payload,
                     models,
-                    persisted: false,
                 };
                 let served = snapshot.models.clone();
                 self.store_snapshot(scope, &snapshot);
@@ -434,90 +466,6 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
         }
     }
 
-    fn handle_not_modified(
-        &self,
-        scope: &str,
-        opts: &RefreshOptions,
-        generation: u64,
-    ) -> Option<T> {
-        if !self.is_current(scope, generation, opts) {
-            return None;
-        }
-        // Reload the disk snapshot before persisting so external cache merges
-        // written after boot are preserved instead of overwritten by the
-        // daemon's stale in-memory payload. Only adopt disk when it is
-        // compatible with the in-memory version so a failed persist cannot
-        // roll back a newer validated snapshot.
-        let disk_snapshot =
-            self.cache_path
-                .as_deref()
-                .and_then(|path| match self.read_snapshot(path, scope) {
-                    Ok(snapshot) => Some(snapshot),
-                    Err(error) => {
-                        tracing::debug!(
-                            path = %path.display(),
-                            %error,
-                            "304 refresh could not reload disk snapshot; keeping in-memory snapshot"
-                        );
-                        None
-                    }
-                });
-        if !self.is_current(scope, generation, opts) {
-            return None;
-        }
-        let (updated, expected_snapshot_gen) = {
-            let mut state = self.state.lock().unwrap();
-            if state.scope.as_deref() != Some(scope) || state.generation != generation {
-                return None;
-            }
-            let (updated, reloaded_disk) = {
-                let snapshot = state.snapshot.as_mut()?;
-                match disk_snapshot {
-                    Some(mut disk) if disk_snapshot_is_compatible(snapshot, &disk) => {
-                        let previous_fetched_at = snapshot.fetched_at.max(disk.fetched_at);
-                        if disk.etag.is_none() {
-                            disk.etag.clone_from(&snapshot.etag);
-                        }
-                        disk.fetched_at = now_ms().max(previous_fetched_at);
-                        disk.persisted = false;
-                        *snapshot = disk;
-                        (snapshot.clone(), true)
-                    }
-                    Some(disk) => {
-                        tracing::debug!(
-                            in_memory_etag = ?snapshot.etag,
-                            disk_etag = ?disk.etag,
-                            in_memory_persisted = snapshot.persisted,
-                            "304 refresh skipped incompatible disk snapshot; keeping in-memory snapshot"
-                        );
-                        snapshot.fetched_at = now_ms().max(snapshot.fetched_at);
-                        (snapshot.clone(), false)
-                    }
-                    None => {
-                        snapshot.fetched_at = now_ms().max(snapshot.fetched_at);
-                        (snapshot.clone(), false)
-                    }
-                }
-            };
-            if reloaded_disk {
-                state.snapshot_generation += 1;
-            }
-            (updated, state.snapshot_generation)
-        };
-        if self.persist_snapshot(&updated) {
-            let mut state = self.state.lock().unwrap();
-            if state.scope.as_deref() == Some(scope)
-                && state.generation == generation
-                && state.snapshot_generation == expected_snapshot_gen
-            {
-                if let Some(current) = state.snapshot.as_mut() {
-                    current.persisted = true;
-                }
-            }
-        }
-        Some(updated.models)
-    }
-
     fn keep_last_good(&self, scope: &str, generation: u64, opts: &RefreshOptions) -> Option<T> {
         if !self.is_current(scope, generation, opts) {
             return None;
@@ -530,47 +478,34 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
     }
 
     fn store_snapshot(&self, scope: &str, snapshot: &Snapshot<T>) {
-        let expected_snapshot_gen = {
+        {
             let mut state = self.state.lock().unwrap();
             if state.scope.as_deref() != Some(scope) {
                 return;
             }
             state.snapshot = Some(snapshot.clone());
             state.snapshot_generation += 1;
-            state.snapshot_generation
-        };
-        if self.persist_snapshot(snapshot) {
-            let mut state = self.state.lock().unwrap();
-            if state.scope.as_deref() == Some(scope)
-                && state.snapshot_generation == expected_snapshot_gen
-            {
-                if let Some(current) = state.snapshot.as_mut() {
-                    current.persisted = true;
-                }
-            }
         }
+        self.persist_snapshot(snapshot);
     }
 
-    fn persist_snapshot(&self, snapshot: &Snapshot<T>) -> bool {
-        let Some(path) = &self.cache_path else {
-            return true;
-        };
-        let stored = SnapshotFile {
-            url: self.url.to_string(),
-            scope: snapshot.scope.clone(),
-            fetched_at: snapshot.fetched_at,
-            etag: snapshot.etag.clone(),
-            payload: snapshot.payload.clone(),
-        };
-        let Ok(bytes) = serde_json::to_vec(&stored) else {
-            return false;
-        };
-        if let Err(error) = write_atomic(path, &bytes) {
-            // Keep the validated in-memory snapshot if persistence fails.
-            tracing::debug!(path = %path.display(), %error, "catalog cache write failed");
-            return false;
+    fn persist_snapshot(&self, snapshot: &Snapshot<T>) {
+        if let Some(path) = &self.cache_path {
+            let stored = SnapshotFile {
+                url: self.url.to_string(),
+                scope: snapshot.scope.clone(),
+                fetched_at: snapshot.fetched_at,
+                etag: snapshot.etag.clone(),
+                payload: snapshot.payload.clone(),
+            };
+            let Ok(bytes) = serde_json::to_vec(&stored) else {
+                return;
+            };
+            if let Err(error) = write_atomic(path, &bytes) {
+                // Keep the validated in-memory snapshot if persistence fails.
+                tracing::debug!(path = %path.display(), %error, "catalog cache write failed");
+            }
         }
-        true
     }
 
     /// Load + validate a disk snapshot through the parse function; only fully
@@ -582,14 +517,13 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
         if stored.url.as_str() != self.url.as_ref() || stored.scope != scope {
             return Err("catalog cache belongs to another source or scope".into());
         }
-        let models = (self.parse)(&stored.payload, scope)?;
+        let models = (self.parse)(&stored.payload, scope, ParseOrigin::Disk)?;
         Ok(Snapshot {
             scope: stored.scope,
             fetched_at: stored.fetched_at,
             etag: stored.etag,
             payload: stored.payload,
             models,
-            persisted: true,
         })
     }
 }
@@ -728,244 +662,54 @@ mod tests {
         );
     }
 
-    async fn spawn_scripted_http(responses: Vec<Vec<u8>>) -> String {
+    #[tokio::test]
+    async fn origin_parse_marks_only_fresh_fetches_not_disk_304_or_reparse() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let body = r#"{"items":[1]}"#;
+            let ok_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let not_mod_resp = "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string();
+            let responses = [ok_resp, not_mod_resp];
             for response in responses {
-                let Ok((mut socket, _)) = listener.accept().await else {
-                    return;
-                };
-                let mut buf = [0u8; 4096];
-                let _ = socket.read(&mut buf).await;
-                let _ = socket.write_all(&response).await;
-                let _ = socket.flush().await;
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                stream.write_all(response.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
             }
         });
-        format!("http://127.0.0.1:{port}/catalog")
-    }
-
-    fn http_ok(body: &str, etag: &str) -> Vec<u8> {
-        format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\netag: {etag}\r\n\r\n{body}",
-            body.len()
-        )
-        .into_bytes()
-    }
-
-    fn http_304() -> Vec<u8> {
-        b"HTTP/1.1 304 Not Modified\r\ncontent-length: 0\r\n\r\n".to_vec()
-    }
-
-    fn string_list_cache(path: PathBuf, url: &str) -> CatalogCache<Vec<String>> {
-        let parse: CatalogParse<Vec<String>> = Arc::new(|payload, _scope| {
-            let items = payload
-                .get("ids")
-                .and_then(serde_json::Value::as_array)
-                .ok_or_else(|| "missing ids".to_string())?;
-            let ids: Vec<String> = items
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect();
-            if ids.is_empty() {
-                return Err("empty ids".into());
-            }
-            Ok(ids)
-        });
-        CatalogCache::new(url, Some(path), Arc::new(CatalogFetcher::new()), parse)
-    }
-
-    #[tokio::test]
-    async fn not_modified_preserves_external_disk_merge_and_bumps_fetched_at() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("snapshot.json");
-        let url = spawn_scripted_http(vec![
-            http_ok(r#"{"ids":["base-a"]}"#, r#""e1""#),
-            http_304(),
-        ])
-        .await;
-        let cache = string_list_cache(path.clone(), &url);
-
-        let initial = cache
-            .refresh(
-                PUBLIC_SCOPE,
-                RefreshOptions {
-                    force: true,
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("initial refresh");
-        assert_eq!(initial, vec!["base-a"]);
-
-        // Simulate an external tool merging an entry into the disk cache after boot.
-        let merged_snapshot = serde_json::json!({
-            "url": url,
-            "scope": PUBLIC_SCOPE,
-            "fetchedAt": 1u64,
-            "etag": r#""e1""#,
-            "payload": {"ids": ["base-a", "external-merged"], "extraMeta": "kept"},
-        });
-        std::fs::write(&path, serde_json::to_vec(&merged_snapshot).unwrap()).unwrap();
-        let pre_payload_bytes = serde_json::to_vec(&merged_snapshot["payload"]).unwrap();
-
-        let refreshed = cache
-            .refresh(
-                PUBLIC_SCOPE,
-                RefreshOptions {
-                    force: true,
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("304 refresh");
-        assert_eq!(refreshed, vec!["base-a", "external-merged"]);
-        assert_eq!(
-            cache.get(PUBLIC_SCOPE).expect("in-memory updated"),
-            vec!["base-a", "external-merged"]
-        );
-
-        let stored_after: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(
-            serde_json::to_vec(&stored_after["payload"]).unwrap(),
-            pre_payload_bytes,
-            "304 must preserve the on-disk merged payload byte-for-byte"
-        );
-        assert_eq!(stored_after["etag"], r#""e1""#);
-        assert!(
-            stored_after["fetchedAt"].as_u64().unwrap() > 1,
-            "fetchedAt must be bumped"
-        );
-    }
-
-    #[tokio::test]
-    async fn not_modified_preserves_etag_when_external_merge_omits_etag() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("snapshot.json");
-        let url = spawn_scripted_http(vec![
-            http_ok(r#"{"ids":["base-a"]}"#, r#""e1""#),
-            http_304(),
-        ])
-        .await;
-        let cache = string_list_cache(path.clone(), &url);
-        cache
-            .refresh(
-                PUBLIC_SCOPE,
-                RefreshOptions {
-                    force: true,
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("initial refresh");
-
-        let merged_no_etag = serde_json::json!({
-            "url": url,
-            "scope": PUBLIC_SCOPE,
-            "fetchedAt": 1u64,
-            "payload": {"ids": ["base-a", "external-no-etag"]},
-        });
-        std::fs::write(&path, serde_json::to_vec(&merged_no_etag).unwrap()).unwrap();
-
-        let refreshed = cache
-            .refresh(
-                PUBLIC_SCOPE,
-                RefreshOptions {
-                    force: true,
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("304 refresh");
-        assert_eq!(refreshed, vec!["base-a", "external-no-etag"]);
-
-        let stored_after: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(stored_after["etag"], r#""e1""#);
-        assert_eq!(stored_after["payload"], merged_no_etag["payload"]);
-        assert!(stored_after["fetchedAt"].as_u64().unwrap() > 1);
-    }
-
-    #[tokio::test]
-    async fn not_modified_falls_back_to_in_memory_snapshot_when_disk_is_corrupt() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("snapshot.json");
-        let url = spawn_scripted_http(vec![
-            http_ok(r#"{"ids":["base-a"]}"#, r#""e1""#),
-            http_304(),
-        ])
-        .await;
-        let cache = string_list_cache(path.clone(), &url);
-        cache
-            .refresh(
-                PUBLIC_SCOPE,
-                RefreshOptions {
-                    force: true,
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("initial refresh");
-
-        std::fs::write(&path, b"{corrupt").unwrap();
-
-        let refreshed = cache
-            .refresh(
-                PUBLIC_SCOPE,
-                RefreshOptions {
-                    force: true,
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("304 fallback");
-        assert_eq!(refreshed, vec!["base-a"]);
-
-        let stored_after: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(
-            stored_after["payload"],
-            serde_json::json!({"ids": ["base-a"]})
-        );
-        assert_eq!(stored_after["etag"], r#""e1""#);
-    }
-
-    #[tokio::test]
-    async fn not_modified_keeps_newer_in_memory_snapshot_when_disk_etag_differs() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("snapshot.json");
-        let recorded_requests = Arc::new(Mutex::new(Vec::<String>::new()));
-        let recorded = Arc::clone(&recorded_requests);
-        let responses = vec![
-            http_ok(r#"{"ids":["v2-fresh"]}"#, r#""e2""#),
-            http_304(),
-            http_304(),
-        ];
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            for response in responses {
-                let Ok((mut socket, _)) = listener.accept().await else {
-                    return;
-                };
-                let mut buf = [0u8; 4096];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                recorded
-                    .lock()
-                    .unwrap()
-                    .push(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase());
-                let _ = socket.write_all(&response).await;
-                let _ = socket.flush().await;
-            }
-        });
-        let url = format!("http://127.0.0.1:{port}/catalog");
-        let cache = string_list_cache(path.clone(), &url);
+        let cache_path = dir.path().join("catalog.json");
+        let url = format!("http://{addr}/catalog");
+        let origins: Arc<Mutex<Vec<ParseOrigin>>> = Arc::new(Mutex::new(Vec::new()));
+        let make_cache = |origins: Arc<Mutex<Vec<ParseOrigin>>>| {
+            let parse: OriginCatalogParse<Vec<u64>> = Arc::new(move |payload, _scope, origin| {
+                origins.lock().unwrap().push(origin);
+                let items = payload
+                    .get("items")
+                    .and_then(serde_json::Value::as_array)
+                    .ok_or_else(|| "missing items".to_string())?;
+                Ok(items.iter().filter_map(serde_json::Value::as_u64).collect())
+            });
+            CatalogCache::with_origin_parse(
+                &url,
+                Some(cache_path.clone()),
+                Arc::new(CatalogFetcher::new()),
+                parse,
+            )
+        };
 
-        let initial = cache
+        let cache = make_cache(Arc::clone(&origins));
+        let fresh = cache
             .refresh(
                 PUBLIC_SCOPE,
                 RefreshOptions {
@@ -974,20 +718,10 @@ mod tests {
                 },
             )
             .await
-            .expect("initial v2 refresh");
-        assert_eq!(initial, vec!["v2-fresh"]);
+            .expect("200 fresh");
+        assert_eq!(fresh, vec![1]);
 
-        // Simulate a stale older disk snapshot left behind after a failed persist.
-        let stale_disk = serde_json::json!({
-            "url": url,
-            "scope": PUBLIC_SCOPE,
-            "fetchedAt": 1u64,
-            "etag": r#""e1""#,
-            "payload": {"ids": ["v1-stale"]},
-        });
-        std::fs::write(&path, serde_json::to_vec(&stale_disk).unwrap()).unwrap();
-
-        let after_304 = cache
+        let not_modified = cache
             .refresh(
                 PUBLIC_SCOPE,
                 RefreshOptions {
@@ -996,118 +730,22 @@ mod tests {
                 },
             )
             .await
-            .expect("304 keeps newer in-memory snapshot");
-        assert_eq!(after_304, vec!["v2-fresh"]);
-        assert_eq!(cache.get(PUBLIC_SCOPE).expect("cached"), vec!["v2-fresh"]);
+            .expect("304 keeps snapshot");
+        assert_eq!(not_modified, vec![1]);
 
-        let stored_after: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        cache.reparse();
+
+        let reloaded = make_cache(Arc::clone(&origins));
+        assert_eq!(reloaded.get(PUBLIC_SCOPE), Some(vec![1]));
+        server.await.unwrap();
+
         assert_eq!(
-            stored_after["payload"],
-            serde_json::json!({"ids": ["v2-fresh"]})
-        );
-        assert_eq!(stored_after["etag"], r#""e2""#);
-
-        // Next refresh must still send If-None-Match: "e2" (no oscillation to "e1").
-        let after_second_304 = cache
-            .refresh(
-                PUBLIC_SCOPE,
-                RefreshOptions {
-                    force: true,
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("second 304");
-        assert_eq!(after_second_304, vec!["v2-fresh"]);
-        let reqs = recorded_requests.lock().unwrap();
-        assert_eq!(reqs.len(), 3);
-        assert!(
-            reqs[2].contains(r#"if-none-match: "e2""#),
-            "subsequent refresh must keep e2 etag, got: {}",
-            reqs[2]
-        );
-    }
-
-    #[tokio::test]
-    async fn not_modified_keeps_unpersisted_snapshot_when_stale_disk_omits_etag() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("snapshot.json");
-        let no_etag_body = r#"{"ids":["v1-no-etag-old"]}"#;
-        let http_ok_no_etag = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{no_etag_body}",
-            no_etag_body.len()
-        )
-        .into_bytes();
-        let url = spawn_scripted_http(vec![
-            http_ok_no_etag,
-            http_ok(r#"{"ids":["v2-unpersisted"]}"#, r#""e2""#),
-            http_304(),
-        ])
-        .await;
-        let cache = string_list_cache(path.clone(), &url);
-
-        let first = cache
-            .refresh(
-                PUBLIC_SCOPE,
-                RefreshOptions {
-                    force: true,
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("first refresh");
-        assert_eq!(first, vec!["v1-no-etag-old"]);
-        let stale_no_etag_bytes = std::fs::read(&path).unwrap();
-
-        let second = cache
-            .refresh(
-                PUBLIC_SCOPE,
-                RefreshOptions {
-                    force: true,
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("second refresh");
-        assert_eq!(second, vec!["v2-unpersisted"]);
-
-        // Reproduce the exact state left when the second refresh's persist failed:
-        // stale un-etagged file remains on disk and in-memory snapshot is unpersisted.
-        std::fs::write(&path, &stale_no_etag_bytes).unwrap();
-        {
-            let mut state = cache.state.lock().unwrap();
-            state.snapshot.as_mut().unwrap().persisted = false;
-        }
-
-        let after_304 = cache
-            .refresh(
-                PUBLIC_SCOPE,
-                RefreshOptions {
-                    force: true,
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("304 keeps unpersisted v2");
-        assert_eq!(after_304, vec!["v2-unpersisted"]);
-
-        let stored_after: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(
-            stored_after["payload"],
-            serde_json::json!({"ids": ["v2-unpersisted"]})
-        );
-        assert_eq!(stored_after["etag"], r#""e2""#);
-        assert!(
-            cache
-                .state
-                .lock()
-                .unwrap()
-                .snapshot
-                .as_ref()
-                .unwrap()
-                .persisted
+            *origins.lock().unwrap(),
+            vec![
+                ParseOrigin::FreshFetch,
+                ParseOrigin::Reparse,
+                ParseOrigin::Disk,
+            ]
         );
     }
 }

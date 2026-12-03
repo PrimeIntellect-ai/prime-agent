@@ -1,0 +1,1 @@
+- Provider model catalog refreshes now log one aggregate stderr/daemon-log summary (with skipped/kept/total counts and capped sample IDs) per freshly fetched payload whenever schema-invalid entries are skipped.

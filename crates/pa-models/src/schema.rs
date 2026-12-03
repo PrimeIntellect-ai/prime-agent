@@ -22,6 +22,28 @@ pub struct ModelCatalogV1 {
     pub models: Vec<Model>,
 }
 
+/// Summary of entries dropped during a [`InvalidEntries::SkipInvalid`] parse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SkippedCatalogEntries {
+    pub(crate) skipped: usize,
+    pub(crate) kept: usize,
+    pub(crate) total: usize,
+    pub(crate) sample_ids: Vec<String>,
+}
+
+impl SkippedCatalogEntries {
+    /// Format the one-line daemon-log summary for a freshly fetched catalog
+    /// payload that dropped invalid entries. Unit-tested in isolation; the
+    /// refresh site prints it with `eprintln!` (stderr feeds the daemon log).
+    #[must_use]
+    pub(crate) fn log_line(&self) -> String {
+        format!(
+            "pa-models: catalog refresh skipped {} of {} invalid entries (kept={}, sample_ids={:?})",
+            self.skipped, self.total, self.kept, self.sample_ids
+        )
+    }
+}
+
 /// How an invalid entry is handled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InvalidEntries {
@@ -80,26 +102,40 @@ pub fn parse_model_catalog(
     value: &serde_json::Value,
     policy: InvalidEntries,
 ) -> Result<ModelCatalogV1, String> {
+    parse_model_catalog_with_report(value, policy).0
+}
+
+/// Parse a catalog payload and return any aggregate skip summary produced under
+/// [`InvalidEntries::SkipInvalid`], including when every entry was skipped.
+pub(crate) fn parse_model_catalog_with_report(
+    value: &serde_json::Value,
+    policy: InvalidEntries,
+) -> (
+    Result<ModelCatalogV1, String>,
+    Option<SkippedCatalogEntries>,
+) {
     let Some(object) = value.as_object() else {
-        return Err("Unsupported model catalog schema version".into());
+        return (Err("Unsupported model catalog schema version".into()), None);
     };
     if object
         .get("schemaVersion")
         .and_then(serde_json::Value::as_u64)
         != Some(1)
     {
-        return Err("Unsupported model catalog schema version".into());
+        return (Err("Unsupported model catalog schema version".into()), None);
     }
     let Some(models) = object.get("models").and_then(serde_json::Value::as_array) else {
-        return Err("Invalid model catalog model count".into());
+        return (Err("Invalid model catalog model count".into()), None);
     };
     if models.is_empty() || models.len() > MAX_MODEL_CATALOG_MODELS {
-        return Err("Invalid model catalog model count".into());
+        return (Err("Invalid model catalog model count".into()), None);
     }
     // The envelope accepts only the declared keys (schemaVersion literal +
     // the models array); unknown top-level keys are not rejected (TS parity).
-    let envelope: CatalogEnvelope = serde_json::from_value(value.clone())
-        .map_err(|_| "Invalid model catalog entry".to_string())?;
+    let envelope: CatalogEnvelope = match serde_json::from_value(value.clone()) {
+        Ok(envelope) => envelope,
+        Err(_) => return (Err("Invalid model catalog entry".to_string()), None),
+    };
     let _ = envelope.models.len();
 
     let total = models.len();
@@ -124,33 +160,39 @@ pub fn parse_model_catalog(
                     tracing::debug!(error, "skipping invalid model catalog entry");
                     continue;
                 }
-                InvalidEntries::Reject => return Err(error),
+                InvalidEntries::Reject => return (Err(error), None),
             },
         };
         if !seen.insert((model.provider.clone(), model.id.clone())) {
-            return Err(format!(
-                "Duplicate model catalog entry [\"{}\",\"{}\"]",
-                model.provider, model.id
-            ));
+            return (
+                Err(format!(
+                    "Duplicate model catalog entry [\"{}\",\"{}\"]",
+                    model.provider, model.id
+                )),
+                None,
+            );
         }
         parsed.push(model);
     }
-    if skipped_entries > 0 {
-        tracing::warn!(
-            skipped = skipped_entries,
-            kept = parsed.len(),
-            total,
-            sample_ids = ?skipped_sample_ids,
-            "catalog parse skipped {skipped_entries} of {total} invalid entries"
+    let report = (skipped_entries > 0).then_some(SkippedCatalogEntries {
+        skipped: skipped_entries,
+        kept: parsed.len(),
+        total,
+        sample_ids: skipped_sample_ids,
+    });
+    if parsed.is_empty() {
+        return (
+            Err("Model catalog has no compatible entries".into()),
+            report,
         );
     }
-    if parsed.is_empty() {
-        return Err("Model catalog has no compatible entries".into());
-    }
-    Ok(ModelCatalogV1 {
-        schema_version: 1,
-        models: parsed,
-    })
+    (
+        Ok(ModelCatalogV1 {
+            schema_version: 1,
+            models: parsed,
+        }),
+        report,
+    )
 }
 
 fn parse_entry(candidate: &serde_json::Value) -> Result<Model, String> {
@@ -417,142 +459,51 @@ mod tests {
         assert_eq!(ids, ["zero-cost-valid"]);
     }
 
-    #[derive(Default)]
-    struct WarnRecord {
-        message: String,
-        skipped: Option<u64>,
-        kept: Option<u64>,
-        total: Option<u64>,
-        sample_ids: Option<String>,
-    }
-
-    impl tracing::field::Visit for WarnRecord {
-        fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
-            match field.name() {
-                "skipped" => self.skipped = Some(value),
-                "kept" => self.kept = Some(value),
-                "total" => self.total = Some(value),
-                _ => {}
-            }
-        }
-
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            match field.name() {
-                "message" => self.message = format!("{value:?}"),
-                "sample_ids" => self.sample_ids = Some(format!("{value:?}")),
-                _ => {}
-            }
-        }
-    }
-
-    thread_local! {
-        static THREAD_WARNS: std::cell::RefCell<Option<Vec<WarnRecord>>> =
-            const { std::cell::RefCell::new(None) };
-    }
-
-    struct WarnCollector;
-
-    impl tracing::Subscriber for WarnCollector {
-        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-            *metadata.level() <= tracing::Level::WARN
-        }
-
-        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-
-        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
-
-        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
-
-        fn event(&self, event: &tracing::Event<'_>) {
-            if *event.metadata().level() == tracing::Level::WARN {
-                THREAD_WARNS.with(|slot| {
-                    if let Some(events) = slot.borrow_mut().as_mut() {
-                        let mut record = WarnRecord::default();
-                        event.record(&mut record);
-                        events.push(record);
-                    }
-                });
-            }
-        }
-
-        fn enter(&self, _span: &tracing::span::Id) {}
-
-        fn exit(&self, _span: &tracing::span::Id) {}
-    }
-
-    fn capture_thread_warns<R>(f: impl FnOnce() -> R) -> (R, Vec<WarnRecord>) {
-        static INSTALL: std::sync::Once = std::sync::Once::new();
-        struct ResetGuard;
-        impl Drop for ResetGuard {
-            fn drop(&mut self) {
-                THREAD_WARNS.with(|slot| {
-                    *slot.borrow_mut() = None;
-                });
-            }
-        }
-        INSTALL.call_once(|| {
-            let _ = tracing::subscriber::set_global_default(WarnCollector);
-        });
-        THREAD_WARNS.with(|slot| {
-            *slot.borrow_mut() = Some(Vec::new());
-        });
-        let _guard = ResetGuard;
-        let result = f();
-        let events = THREAD_WARNS.with(|slot| slot.borrow_mut().take().unwrap_or_default());
-        (result, events)
-    }
-
     #[test]
-    fn skip_invalid_emits_warn_summary_with_counts_and_sample_ids() {
+    fn skip_invalid_reports_counts_capped_sample_ids_and_log_line() {
         let clean = catalog(vec![entry(&json!({"id": "clean-1"}))]);
-        let (parsed, captured) =
-            capture_thread_warns(|| parse_model_catalog(&clean, InvalidEntries::SkipInvalid));
+        let (parsed, report) = parse_model_catalog_with_report(&clean, InvalidEntries::SkipInvalid);
         let parsed = parsed.expect("clean");
         assert_eq!(parsed.models.len(), 1);
-        assert!(captured.is_empty(), "clean catalog emits no warning");
+        assert!(report.is_none(), "clean catalog reports no skipped entries");
 
+        let long_id = "x".repeat(MAX_SKIPPED_SAMPLE_ID_CHARS + 20);
         let mixed = catalog(vec![
             entry(&json!({"id": "good-1"})),
             entry(
                 &json!({"id": "bad-neg", "cost": {"input": -1, "output": -1, "cacheRead": 0, "cacheWrite": 0}}),
             ),
             json!({"id": "bad-missing-reasoning", "name": "x", "api": "openai-completions", "provider": "openai", "baseUrl": "https://api.openai.com/v1", "input": ["text"], "cost": {"input": 1, "output": 2, "cacheRead": 0}, "contextWindow": 128_000, "maxTokens": 4_096}),
-            entry(&json!({"id": "bad-ctx", "contextWindow": 0})),
+            entry(&json!({"id": long_id, "contextWindow": 0})),
             entry(&json!({"id": "bad-input", "input": []})),
             entry(&json!({"id": "bad-api", "api": ""})),
             entry(&json!({"id": "bad-sixth", "maxTokens": 0})),
             entry(&json!({"id": "good-2"})),
         ]);
-        let (parsed, captured) =
-            capture_thread_warns(|| parse_model_catalog(&mixed, InvalidEntries::SkipInvalid));
+        let (parsed, report) = parse_model_catalog_with_report(&mixed, InvalidEntries::SkipInvalid);
         let parsed = parsed.expect("mixed");
         assert_eq!(parsed.models.len(), 2);
-        assert_eq!(captured.len(), 1, "one aggregate warn summary");
-        let record = &captured[0];
-        assert_eq!(record.skipped, Some(6));
-        assert_eq!(record.kept, Some(2));
-        assert_eq!(record.total, Some(8));
-        assert!(
-            record.message.contains("skipped 6 of 8 invalid entries"),
-            "{}",
-            record.message
+        let report = report.expect("mixed catalog reports skipped entries");
+        assert_eq!(report.skipped, 6);
+        assert_eq!(report.kept, 2);
+        assert_eq!(report.total, 8);
+        assert_eq!(
+            report.sample_ids,
+            vec![
+                "bad-neg".to_string(),
+                "bad-missing-reasoning".to_string(),
+                "x".repeat(MAX_SKIPPED_SAMPLE_ID_CHARS),
+                "bad-input".to_string(),
+                "bad-api".to_string(),
+            ]
         );
-        let samples = record.sample_ids.as_deref().unwrap_or_default();
-        for id in [
-            "bad-neg",
-            "bad-missing-reasoning",
-            "bad-ctx",
-            "bad-input",
-            "bad-api",
-        ] {
-            assert!(samples.contains(id), "missing sample id {id} in {samples}");
-        }
+        let line = report.log_line();
         assert!(
-            !samples.contains("bad-sixth"),
-            "sample_ids capped at {MAX_SKIPPED_SAMPLE_IDS}: {samples}"
+            line.contains("skipped 6 of 8 invalid entries (kept=2,"),
+            "{line}"
         );
+        assert!(line.contains("bad-neg"), "{line}");
+        assert!(!line.contains("bad-sixth"), "{line}");
 
         let all_bad = catalog(vec![
             entry(&json!({"id": "bad-a", "contextWindow": 0})),
@@ -560,16 +511,13 @@ mod tests {
                 &json!({"id": "bad-b", "cost": {"input": -1, "output": 0, "cacheRead": 0, "cacheWrite": 0}}),
             ),
         ]);
-        let (result, captured) =
-            capture_thread_warns(|| parse_model_catalog(&all_bad, InvalidEntries::SkipInvalid));
+        let (result, report) =
+            parse_model_catalog_with_report(&all_bad, InvalidEntries::SkipInvalid);
         assert!(result.is_err());
-        assert_eq!(
-            captured.len(),
-            1,
-            "all-invalid parse still emits warn summary"
-        );
-        assert_eq!(captured[0].skipped, Some(2));
-        assert_eq!(captured[0].kept, Some(0));
-        assert_eq!(captured[0].total, Some(2));
+        let report = report.expect("all-invalid parse still reports skipped entries");
+        assert_eq!(report.skipped, 2);
+        assert_eq!(report.kept, 0);
+        assert_eq!(report.total, 2);
+        assert_eq!(report.sample_ids, vec!["bad-a", "bad-b"]);
     }
 }
