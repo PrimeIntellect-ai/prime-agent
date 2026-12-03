@@ -1,3 +1,8 @@
+---
+name: rlm-review-evidence
+description: Opt-in evidence reporting convention for RLM review, audit, and verification workflows when inspecting large files or logs in the Python REPL. Use when reviewing, auditing, or verifying large datasets or logs to separate Python-loaded data, emitted evidence slices, and explicit programmatic scan scope.
+---
+
 # RLM Review Evidence Reporting (Opt-In)
 
 When you inspect large files or logs in the Python REPL, keep full data in Python variables and print only bounded output to the model context.
