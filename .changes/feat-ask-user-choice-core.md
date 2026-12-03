@@ -1,0 +1,1 @@
+- `rlm.ask_user_choice(question, options, *, timeout_s=None)` lets a root session ask the user one multiple-choice question and returns the chosen index; daemon clients answer or cancel it with the new `answer_user_choice` command and see open questions in the attach snapshot's `pendingUserChoices`.

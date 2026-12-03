@@ -125,6 +125,9 @@ pub struct AgentView {
     /// it, so two panels can never be open at once, and keys, render, paste, mouse and cursor all
     /// dispatch on the same value.
     pub(crate) overlay: Option<Overlay>,
+    /// The attached session's pending `rlm.ask_user_choice` questions: the
+    /// oldest one owns the editor dock while no other overlay is open.
+    pub user_choice: crate::user_choice::UserChoicePanel,
     pub side_pane: Option<crate::side_question::SideQuestionPane>,
     /// The `terminal.showImages` setting (default true): image blocks
     /// render metadata rows when set, `[Image: ...]` placeholders otherwise.
@@ -249,7 +252,9 @@ impl AgentView {
     /// Returns whether an overlay took or consumed the paste.
     pub fn route_paste(&mut self, text: &str) -> bool {
         match self.overlay.as_mut() {
-            None => false,
+            // A pending `rlm.ask_user_choice` question owns the editor's
+            // dock: never leave a paste to the hidden editor behind it.
+            None => self.user_choice.is_shown(),
             Some(Overlay::ModelPicker(picker)) => {
                 picker.paste(text);
                 true
@@ -363,6 +368,7 @@ impl AgentView {
             working_since: None,
             retry: None,
             overlay: None,
+            user_choice: crate::user_choice::UserChoicePanel::default(),
             side_pane: None,
             show_images: true,
             show_hardware_cursor: false,

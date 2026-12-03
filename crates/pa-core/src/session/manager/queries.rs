@@ -322,6 +322,39 @@ impl SessionManager {
         history
     }
 
+    /// Every `user_choice` and `user_choice_settled` entry across the full
+    /// session history in log order, reachable without hydrating a windowed
+    /// store (pre-boundary rows live in the window's metadata).
+    #[must_use]
+    pub fn user_choice_entries(&self) -> Vec<FileEntry> {
+        use crate::session_engine::user_choice::{
+            USER_CHOICE_ENTRY_TYPE, USER_CHOICE_SETTLED_ENTRY_TYPE,
+        };
+        let is_choice = |entry: &FileEntry| {
+            matches!(
+                entry,
+                FileEntry::Custom { payload, .. }
+                    if payload.custom_type == USER_CHOICE_ENTRY_TYPE
+                        || payload.custom_type == USER_CHOICE_SETTLED_ENTRY_TYPE
+            )
+        };
+        let mut entries: Vec<FileEntry> = self
+            .window
+            .as_ref()
+            .into_iter()
+            .flat_map(|window| window.metadata_entries().iter())
+            .filter_map(|line| serde_json::from_str::<FileEntry>(line).ok())
+            .filter(is_choice)
+            .collect();
+        entries.extend(
+            self.file_entries
+                .iter()
+                .filter(|entry| is_choice(entry))
+                .cloned(),
+        );
+        entries
+    }
+
     #[cfg(test)]
     #[must_use]
     pub fn is_full_history(&self) -> bool {

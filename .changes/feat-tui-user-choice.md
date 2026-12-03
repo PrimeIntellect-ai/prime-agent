@@ -1,0 +1,1 @@
+- The TUI shows a pending `rlm.ask_user_choice` question in the editor dock with numbered options: a digit or Enter answers it, and Esc cancels it.

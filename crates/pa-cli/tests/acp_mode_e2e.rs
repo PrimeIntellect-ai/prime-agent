@@ -23,6 +23,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+#[path = "acp_mode_e2e/user_choice.rs"]
+mod user_choice;
+
 /// The child plus the tempdir it runs in.
 struct AcpChild {
     child: Child,

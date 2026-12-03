@@ -10,8 +10,12 @@ const FAUX_REQUEST_BUDGET: u64 = 16_384;
 /// The automatic threshold compaction at the turn boundary. The faux
 /// provider estimates usage from the serialized context, so the headroom
 /// sits halfway between a baseline turn and the baseline plus the big prompt.
-#[test]
-fn threshold_crossing_auto_compacts_with_the_event_pair() {
+/// The faux engine's seed-turn usage: the serialized context (system
+/// prompt included) of the CURRENT checkout — the skill locations are
+/// absolute, so the baseline moves with the checkout path. Threshold
+/// fixtures that hardcode a headroom sit on a knife's edge across
+/// checkouts; they probe instead.
+fn probe_baseline() -> u64 {
     let (probe, _probe_dir) = faux_engine_with_settings(
         &serde_json::json!({ "responses": [{"text": "seed reply"}] }),
         1,
@@ -29,7 +33,12 @@ fn threshold_crossing_auto_compacts_with_the_event_pair() {
         baseline < 100_000,
         "the probe baseline is implausibly large: {baseline}"
     );
-    drop(probe);
+    baseline
+}
+
+#[test]
+fn threshold_crossing_auto_compacts_with_the_event_pair() {
+    let baseline = probe_baseline();
 
     // ~12k tokens of deterministic extra context on the crossing turn.
     let big_prompt = format!("seed turn {} crossing", "x".repeat(48_000));
@@ -1056,6 +1065,12 @@ fn compact_session_command_emits_the_result_on_success() {
 
 #[test]
 fn threshold_crossing_inside_one_run_compacts_before_the_next_model_turn() {
+    // The headroom must sit between the seed turn's usage and the tool
+    // round's (the baseline is checkout-dependent; the fixed 20_000 this
+    // fixture used left only a ~50-token margin under the seed turn on
+    // CI's longer checkout, where a prompt-size change flipped the seed
+    // turn itself over the threshold).
+    let headroom = probe_baseline() + 10_000;
     let (engine, _dir) = faux_engine_with_settings(
         &json!({
             "responses": [
@@ -1066,7 +1081,9 @@ fn threshold_crossing_inside_one_run_compacts_before_the_next_model_turn() {
                 {"text":"task finished"}
             ]
         }),
-        128_000 - FAUX_REQUEST_BUDGET - 20_000,
+        128_000u64
+            .saturating_sub(FAUX_REQUEST_BUDGET + headroom)
+            .max(1),
     );
     let mut events = Vec::new();
     admit(&engine, "seed".into(), &mut events);
@@ -1097,6 +1114,10 @@ fn threshold_crossing_inside_one_run_compacts_before_the_next_model_turn() {
 #[test]
 fn failed_mid_run_compaction_resumes_without_retrying_each_tool_round() {
     let tool_turn = json!({"content":[{"type":"text","text":"x".repeat(80_000)}, {"type":"toolCall","id":"synthetic-call","name":"synthetic_missing_tool","arguments":{}}]});
+    // Probed like the sibling threshold fixtures: the headroom sits
+    // between the seed turn's usage and the tool round's on every
+    // checkout (see `probe_baseline`).
+    let headroom = probe_baseline() + 10_000;
     let (engine, _dir) = faux_engine_with_settings(
         &json!({
             "responses": [
@@ -1106,7 +1127,9 @@ fn failed_mid_run_compaction_resumes_without_retrying_each_tool_round() {
                 {"text":"task finished"}
             ]
         }),
-        128_000 - FAUX_REQUEST_BUDGET - 20_000,
+        128_000u64
+            .saturating_sub(FAUX_REQUEST_BUDGET + headroom)
+            .max(1),
     );
     let mut events = Vec::new();
     admit(&engine, "seed".into(), &mut events);

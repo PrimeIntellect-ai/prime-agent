@@ -151,6 +151,23 @@ impl AgentView {
                 Some(dock)
             }
         };
+        // A pending `rlm.ask_user_choice` question takes the editor's place
+        // only while no overlay the user opened owns the dock. The budget
+        // is the dock's room below (the crop the frame applies) minus the
+        // rows the dock itself already holds — the prompt context and the
+        // speed footer — so the panel's render, not the crop, decides what
+        // stays visible.
+        let overlay_dock = overlay_dock.or_else(|| {
+            let mut dock = render_prompt_context(&self.detail_label(), &self.theme, width);
+            let dock_room = height.saturating_sub(FULLSCREEN_MIN_TRANSCRIPT_ROWS);
+            let footer_rows = usize::from(self.chrome.speed_text.is_some());
+            let budget = dock_room.saturating_sub(dock.len() + footer_rows);
+            let rows =
+                self.user_choice
+                    .render(&self.theme, width, self.editor.keybindings(), budget)?;
+            dock.extend(rows);
+            Some(dock)
+        });
         // The top bar always renders: the surface is fullscreen-only
         // (operator ruling 2026-09-28 — the bar has no gate left).
         let top = render_top_bar(&self.chrome, &self.theme, width);
@@ -314,6 +331,7 @@ impl AgentView {
             .overlay
             .as_ref()
             .is_some_and(|overlay| !matches!(overlay, Overlay::Mcp(_)))
+            || self.user_choice.is_shown()
         {
             return None;
         }

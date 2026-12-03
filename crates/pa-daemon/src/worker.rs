@@ -806,6 +806,12 @@ impl Worker {
                         );
                     });
                 concrete.set_progress_note_emit(note_emit);
+                // Choice requests and settlements frame as session events.
+                let choice_core = Arc::clone(&core);
+                let choice_events = events.clone();
+                concrete.user_choices.set_emit(Arc::new(move |event| {
+                    emit_worker_event_with(&choice_core, &choice_events, event);
+                }));
             }
             (engine, agent_engine)
         };

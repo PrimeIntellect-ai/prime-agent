@@ -1285,6 +1285,7 @@ async fn parent_renames_a_child_end_to_end() {
             usage_store: None,
             progress_note_emit: None,
             inbox: None,
+            user_choices: None,
         },
         None,
         None,

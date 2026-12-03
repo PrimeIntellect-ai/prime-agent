@@ -167,6 +167,7 @@ async fn abort_during_a_kernel_cell_settles_the_turn_immediately() {
         usage_store: None,
 
         inbox: None,
+        user_choices: None,
         progress_note_emit: None,
         rlm_depth: None,
         factory_child: false,

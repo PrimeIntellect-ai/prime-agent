@@ -36,6 +36,7 @@ use super::jsonrpc::{self, Incoming};
 use super::meta::{self, PrimeAgentEventPhase, PrimeAgentOutcome, PrimeAgentSessionMeta};
 use super::producer::{self, UpdateProducer};
 use super::types;
+use super::user_choice::{self, UserChoiceRequests};
 use super::wire_config::{
     fetch_available_models, fetch_connection_state, handle_set_config_option,
     picker_options_from_state, refresh_wire_config, HostedConfig,
@@ -363,6 +364,9 @@ pub(crate) struct HostedSession {
     /// The event mapping state lives and dies with the session, like TS.
     mapping: WireMappingState,
     observed_children: std::collections::HashSet<String>,
+    /// The `session/request_permission` requests a pending
+    /// `rlm.ask_user_choice` question sent to the client.
+    pub(crate) user_choices: UserChoiceRequests,
     /// The injected steering messages by `messageId`, with their text. The
     /// lock is held across a steering request, so one session's steering
     /// requests run one at a time.
@@ -462,6 +466,12 @@ pub async fn run_daemon_attached_acp_mode(options: DaemonAcpOptions) -> anyhow::
                                     .publish(&update, turn_id, PrimeAgentEventPhase::Event, None)
                                     .await;
                             }
+                            if let Some(request) = current
+                                .user_choices
+                                .on_event(&event, &current.acp_session_id)
+                            {
+                                current.producer.send_request(request).await;
+                            }
                             if matches!(
                                 event.get("type").and_then(Value::as_str),
                                 Some("agent_end" | "auto_retry_start" | "auto_retry_end")
@@ -544,6 +554,14 @@ pub async fn run_daemon_attached_acp_mode(options: DaemonAcpOptions) -> anyhow::
                 continue;
             }
         };
+        if let Incoming::Response { id, outcome } = incoming {
+            let link = Arc::clone(&link);
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                user_choice::answer_client_response(id, outcome, &link, &state).await;
+            });
+            continue;
+        }
         // Handlers run concurrently (like the TS acp agent's request
         // handling): a prompt turn may span minutes, and `session/cancel`
         // must reach the daemon while it is in flight. The state machine
@@ -1344,6 +1362,7 @@ pub(crate) async fn admit_session(
         assistant_stop_reason: None,
         mapping: WireMappingState::default(),
         observed_children: std::collections::HashSet::new(),
+        user_choices: UserChoiceRequests::default(),
         steering: Arc::default(),
     };
     // The ACP MCP servers ride the wire command, not a local manager.
@@ -2424,6 +2443,7 @@ mod tests {
             assistant_stop_reason: None,
             mapping: WireMappingState::default(),
             observed_children: std::collections::HashSet::new(),
+            user_choices: UserChoiceRequests::default(),
             steering: Arc::default(),
         }
     }
@@ -2433,6 +2453,59 @@ mod tests {
             session,
             ..DaemonAcpState::default()
         }
+    }
+
+    /// Two hosted sessions never reuse an outbound request id: the id
+    /// sequence is connection-scoped, so a delayed response from a closed
+    /// session cannot be mistaken for the new session's question.
+    #[test]
+    fn request_permission_ids_never_restart_across_admissions() {
+        let requested = |requests: &mut UserChoiceRequests| {
+            requests
+                .on_event(
+                    &json!({
+                        "type": "user_choice_requested", "choiceId": "uc_1",
+                        "question": "Q?", "options": ["a", "b"],
+                    }),
+                    "acp-1",
+                )
+                .unwrap()
+        };
+        let mut first = UserChoiceRequests::default();
+        let mut second = UserChoiceRequests::default();
+        let first_id = requested(&mut first)["id"].as_u64().unwrap();
+        let second_id = requested(&mut second)["id"].as_u64().unwrap();
+        assert!(
+            second_id > first_id,
+            "a fresh hosted session continued the sequence: {first_id} -> {second_id}"
+        );
+    }
+
+    /// A `selected` reply whose optionId is outside the sent option range
+    /// cancels the question: the worker's `answer` would reject the index,
+    /// and the consumed request mapping would leave it waiting forever.
+    #[test]
+    fn an_out_of_range_option_id_cancels_the_choice() {
+        let selected = json!({ "outcome": { "outcome": "selected", "optionId": "7" } });
+        assert_eq!(
+            user_choice::selected_response(&selected, 2),
+            (None, Some(true))
+        );
+        let unparseable = json!({ "outcome": { "outcome": "selected", "optionId": "x" } });
+        assert_eq!(
+            user_choice::selected_response(&unparseable, 2),
+            (None, Some(true))
+        );
+        let in_range = json!({ "outcome": { "outcome": "selected", "optionId": "1" } });
+        assert_eq!(
+            user_choice::selected_response(&in_range, 2),
+            (Some(1), None)
+        );
+        let cancelled = json!({ "outcome": { "outcome": "cancelled" } });
+        assert_eq!(
+            user_choice::selected_response(&cancelled, 2),
+            (None, Some(true))
+        );
     }
 
     #[tokio::test]

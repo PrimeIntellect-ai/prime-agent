@@ -898,6 +898,12 @@ impl Worker {
             "children": [],
         });
         snapshot["messages"] = Value::Array(messages);
+        if let Some(agent_engine) = &self.agent_engine {
+            let pending = agent_engine.user_choices.pending_requests();
+            if !pending.is_empty() {
+                snapshot["pendingUserChoices"] = Value::Array(pending);
+            }
+        }
         if let Some(entry_id) = history_before_entry_id {
             snapshot["historyBeforeEntryId"] = json!(entry_id);
             if let Some(last_user_prompt_ms) = last_user_prompt_ms {

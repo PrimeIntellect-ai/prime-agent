@@ -1,0 +1,1 @@
+- The ACP surface for `rlm.ask_user_choice`: a pending choice reaches the client as `session/request_permission` and the client option answers it (work in progress).

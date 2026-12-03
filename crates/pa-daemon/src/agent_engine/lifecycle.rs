@@ -204,6 +204,7 @@ impl AgentSessionEngine {
             auto_compaction_abort: std::sync::Mutex::new(None),
             compaction_summary_sink: std::sync::Mutex::new(None),
             progress_note_emit: std::sync::Mutex::new(None),
+            user_choices: std::sync::Arc::default(),
             model_refusal_telemetry,
             semantic_identity: std::sync::Mutex::new(None),
         };
@@ -556,6 +557,7 @@ impl AgentSessionEngine {
             // A moved branch restores its own park (the early return would leave the previous
             // branch's park armed).
             self.restore_quota_park(built).await;
+            self.reconcile_user_choices(built).await;
             self.flush_pending_stale_goal_terminal().await;
             self.finish_prompt_context_adoption(prompt_context_boundary.as_ref());
             return Ok(());
@@ -585,6 +587,7 @@ impl AgentSessionEngine {
                 .await;
         }
         self.restore_quota_park(built).await;
+        self.reconcile_user_choices(built).await;
         // The walk allocated transient trees several times the
         // retained size: release the freed heap.
         pa_types::memory_release::trim_freed_heap();
@@ -601,6 +604,20 @@ impl AgentSessionEngine {
             .expect("prompt context boundary lock");
         if current.as_ref() == adopted {
             *current = None;
+        }
+    }
+
+    /// The restart reconciliation over the adopted durable transcript: the
+    /// build-time pass in `wire_session_runtime` saw only the fresh
+    /// in-memory session, before the worker's file was adopted.
+    async fn reconcile_user_choices(&self, built: &CoreSessionEngine) {
+        let persistence = built.session.shared_persistence();
+        let mut manager = persistence.lock().await;
+        if let Err(error) = pa_core::session_engine::user_choice::reconcile_unsettled_choices(
+            &mut manager,
+            &self.user_choices,
+        ) {
+            eprintln!("pa-daemon: user choice restart reconciliation failed: {error:#}");
         }
     }
 
@@ -693,6 +710,9 @@ impl AgentSessionEngine {
             if let Some(telemetry) = &engine.telemetry {
                 let _ = telemetry.end().await;
             }
+            // Before the kernel teardown's bounded host-request wait, so the
+            // waiting choice handlers finish inside it.
+            self.user_choices.cancel_all();
             engine.dispose_kernel().await;
         }
     }
@@ -704,6 +724,9 @@ impl AgentSessionEngine {
     pub async fn dispose_kernel(&self) {
         let guard = self.session.lock().await;
         if let Some(engine) = guard.as_deref() {
+            // Before the kernel teardown's bounded host-request wait, so the
+            // waiting choice handlers finish inside it.
+            self.user_choices.cancel_all();
             engine.dispose_kernel().await;
         }
     }
@@ -1186,6 +1209,12 @@ impl AgentSessionEngine {
                 children as Arc<dyn pa_core::session_engine::rlm_host::RlmSubagentHost>
             }),
             inbox: Some(inbox),
+            // Child sessions refuse the question: only the root asks the user.
+            user_choices: {
+                self.user_choices
+                    .set_depth(self.rlm_depth.load(std::sync::atomic::Ordering::Relaxed));
+                Some(std::sync::Arc::clone(&self.user_choices))
+            },
             usage_store,
             progress_note_emit,
             rlm_depth: Some(self.rlm_depth.load(std::sync::atomic::Ordering::Relaxed)),

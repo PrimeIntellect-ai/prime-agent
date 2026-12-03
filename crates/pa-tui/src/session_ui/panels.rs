@@ -7,6 +7,7 @@ use super::{
     FactoryUpdate, GoalPanel, HeartbeatsUpdate, InfoContent, InfoPanelAction, KeyEvent, Map,
     Overlay, Result, SessionUi, Value,
 };
+use crate::user_choice::UserChoiceAnswer;
 
 pub(crate) struct ActivityUpdates {
     pub heartbeats: mpsc::UnboundedSender<HeartbeatsUpdate>,
@@ -386,6 +387,50 @@ impl SessionUi {
         Ok(())
     }
 
+    /// One key press while a pending `rlm.ask_user_choice` question owns the
+    /// dock: the answer goes to the daemon off the UI loop, and the panel
+    /// stays inert until the question's settle arrives.
+    pub(super) fn handle_user_choice_key(
+        &mut self,
+        key: KeyEvent,
+        view: &mut AgentView,
+    ) -> Result<()> {
+        let Some(id) = key_event_to_id(&key) else {
+            return Ok(());
+        };
+        let Some(reply) = view.user_choice.handle_key(view.editor.keybindings(), &id) else {
+            return Ok(());
+        };
+        self.dirty = true;
+        let (index, cancel) = match reply.answer {
+            UserChoiceAnswer::Index(index) => (Some(index), None),
+            UserChoiceAnswer::Cancel => (None, Some(true)),
+        };
+        let choice_id = reply.choice_id.clone();
+        let command = DaemonCommand::AnswerUserChoice {
+            id: None,
+            active_session_id: self.active_session_id.clone(),
+            choice_id: reply.choice_id,
+            index,
+            cancel,
+            rest: Map::default(),
+        };
+        let client = self.client.clone();
+        let outcomes = self.choice_answers.clone();
+        tokio::spawn(async move {
+            // The outcome rides the UI loop's channel: a failure must
+            // re-enable the still-pending question, which only the loop
+            // (holding the view) can do.
+            let error = client
+                .request_ok(command)
+                .await
+                .err()
+                .map(|error| format!("{error:#}"));
+            let _ = outcomes.send(crate::user_choice::AnswerOutcome { choice_id, error });
+        });
+        Ok(())
+    }
+
     /// The info panel owns the frame while open: the navigation keys scroll its
     /// window, the close keys dismiss it, every other key is consumed.
     pub(super) fn handle_info_panel_key(
@@ -589,5 +634,150 @@ mod retry_collapse_tests {
             kind: StatusKind::Info,
         }]);
         assert!(!pop_superseded_attempt_row(&mut view));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::daemon_client::DaemonClientEvent;
+    use crossterm::event::{KeyCode, KeyModifiers};
+    use serde_json::json;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    fn rendered_text(view: &mut AgentView) -> String {
+        view.render_frame(80, 30)
+            .iter()
+            .flat_map(|line| line.iter().map(|span| span.content.as_str()))
+            .collect()
+    }
+
+    /// An attach with two pending questions shows the oldest one; a digit
+    /// sends its index, the settle shows the next one, and the cancel key
+    /// cancels it.
+    #[tokio::test]
+    async fn pending_user_choices_answer_through_the_daemon() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir_in("/tmp").unwrap();
+            let socket = dir.path().join("user-choice.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let (answers_tx, mut answers_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                write.write_all(b"{\"type\":\"daemon_hello\",\"protocol\":{\"name\":\"prime-agent.daemon\",\"version\":7},\"serverCapabilities\":[\"user_choice\"],\"clientId\":\"mock\"}\n").await.unwrap();
+                let mut lines = BufReader::new(read).lines();
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    let kind = request["command"]["type"].as_str().unwrap().to_string();
+                    let data = match kind.as_str() {
+                        "attach" => json!({
+                            "activeSessionId": "s1", "snapshot": {
+                                "activeSessionId": "s1", "summary": {"id": "s1", "cwd": "/tmp"},
+                                "state": {"sessionId": "s1", "cwd": "/tmp", "isStreaming": true, "leafId": "leaf"},
+                                "messages": [], "lastEventSequence": 0,
+                                "pendingUserChoices": [
+                                    {"type": "user_choice_requested", "choiceId": "c1", "question": "First question?", "options": ["red", "blue"], "requestedAtMs": 1},
+                                    {"type": "user_choice_requested", "choiceId": "c2", "question": "Second question?", "options": ["yes", "no"], "requestedAtMs": 2},
+                                ],
+                            }, "replay": {"status": "complete", "toSequence": 0},
+                            "lastEventSequence": 0,
+                        }),
+                        "answer_user_choice" => {
+                            answers_tx.send(request["command"].clone()).unwrap();
+                            json!({})
+                        }
+                        _ => json!({}),
+                    };
+                    let mut reply = serde_json::to_vec(&json!({
+                        "type": "response", "id": request["id"], "command": kind,
+                        "success": true, "data": data,
+                    }))
+                    .unwrap();
+                    reply.push(b'\n');
+                    write.write_all(&reply).await.unwrap();
+                }
+            });
+
+            let mut options = crate::interactive::tests::options(
+                crate::interactive::ModelSelection::default(),
+            );
+            options.socket_path = socket.clone();
+            options.session = crate::interactive::SessionSelection::Attach("s1".to_string());
+            let (client, _events) = crate::daemon_client::DaemonClient::connect(&socket)
+                .await
+                .unwrap();
+            let mut session = SessionUi::open(
+                client,
+                &options,
+                mpsc::unbounded_channel().0,
+                mpsc::unbounded_channel().0,
+                mpsc::unbounded_channel().0,
+                mpsc::unbounded_channel().0,
+                mpsc::unbounded_channel().0,
+                mpsc::unbounded_channel().0,
+                mpsc::unbounded_channel().0,
+                mpsc::unbounded_channel().0,
+                mpsc::unbounded_channel().0,
+                mpsc::unbounded_channel().0,
+                ActivityUpdates {
+                    heartbeats: mpsc::unbounded_channel().0,
+                    bash: mpsc::unbounded_channel().0,
+                    factory: mpsc::unbounded_channel().0,
+                    library: mpsc::unbounded_channel().0,
+                    commands: mpsc::unbounded_channel().0,
+                },
+                mpsc::unbounded_channel().0,
+            )
+            .await
+            .unwrap();
+            let mut view = AgentView::new(crate::theme::Theme::builtin(
+                "prime",
+                crate::theme::ColorMode::TrueColor,
+            ));
+            session.rebuild_view(&mut view, &crate::session_ui::RebuildKind::Rebind);
+            let mut running = true;
+
+            let text = rendered_text(&mut view);
+            assert!(text.contains("First question?"));
+            assert!(text.contains("2. blue"));
+            assert!(!text.contains("Second question?"));
+
+            session
+                .handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE), &mut view, &mut running)
+                .await
+                .unwrap();
+            let answer = answers_rx.recv().await.unwrap();
+            assert_eq!(
+                answer,
+                json!({"type": "answer_user_choice", "activeSessionId": "s1", "choiceId": "c1", "index": 1})
+            );
+
+            session.apply_client_event(
+                DaemonClientEvent::SessionEvent {
+                    active_session_id: "s1".to_string(),
+                    event: json!({"type": "user_choice_settled", "choiceId": "c1", "outcome": "chosen", "index": 1}),
+                    meta_sequence: 1,
+                },
+                &mut view,
+            );
+            let text = rendered_text(&mut view);
+            assert!(!text.contains("First question?"));
+            assert!(text.contains("Second question?"));
+
+            session
+                .handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut view, &mut running)
+                .await
+                .unwrap();
+            let answer = answers_rx.recv().await.unwrap();
+            assert_eq!(
+                answer,
+                json!({"type": "answer_user_choice", "activeSessionId": "s1", "choiceId": "c2", "cancel": true})
+            );
+            server.abort();
+        })
+        .await
+        .expect("the bounded flow completes");
     }
 }

@@ -374,6 +374,11 @@ impl SessionUi {
             Some(Overlay::ShareLoader(_)) => return self.handle_share_loader_key(key, view),
             None | Some(Overlay::Onboarding(_) | Overlay::Reload(_)) => {}
         }
+        // A pending `rlm.ask_user_choice` question owns the editor's keys the
+        // same way.
+        if view.user_choice.is_shown() {
+            return self.handle_user_choice_key(key, view);
+        }
         let Some(id) = key_event_to_id(&key) else {
             return Ok(());
         };

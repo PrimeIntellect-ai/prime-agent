@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import sys
 import types
+import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -259,6 +261,80 @@ async def end_turn() -> dict[str, Any]:
     from . import repl
 
     return await host_request("rlm.end_turn", {"cell": repl.current_cell_id()})
+
+
+class UserChoiceCancelled(RuntimeError):
+    """`ask_user_choice` ended without an answer: the user cancelled the
+    question (`user`) or the session closed while it waited
+    (`session_closed`)."""
+
+
+_USER_CHOICE_MAX_TIMEOUT_S = 604800
+
+
+def _validate_user_choice(question: Any, options: Any, timeout_s: Any) -> tuple[str, list[str]]:
+    if not isinstance(question, str):
+        raise TypeError(f"ask_user_choice: question must be a str, got {type(question).__name__}")
+    question = question.strip()
+    if not 1 <= len(question) <= 500:
+        raise ValueError(f"ask_user_choice: question must be 1-500 characters, got {len(question)}")
+    if not isinstance(options, (list, tuple)):
+        raise ValueError(f"ask_user_choice: options must be a list of 2-9 strings, got {type(options).__name__}")
+    if not 2 <= len(options) <= 9:
+        raise ValueError(f"ask_user_choice: options must be a list of 2-9 strings, got {len(options)}")
+    labels: list[str] = []
+    for i, option in enumerate(options):
+        label = option.strip() if isinstance(option, str) else ""
+        if not label or len(label) > 80 or "\n" in label or "\r" in label:
+            raise ValueError(f"ask_user_choice: option {i} must be a non-empty single line of at most 80 characters")
+        if label in labels:
+            raise ValueError(f"ask_user_choice: option {i} duplicates option {labels.index(label)}")
+        labels.append(label)
+    if timeout_s is not None and (
+        isinstance(timeout_s, bool)
+        or not isinstance(timeout_s, (int, float))
+        or not 0 < timeout_s <= _USER_CHOICE_MAX_TIMEOUT_S
+    ):
+        raise ValueError(
+            f"ask_user_choice: timeout_s must be a positive number of seconds up to 604800, got {timeout_s!r}"
+        )
+    return question, labels
+
+
+async def ask_user_choice(question: str, options: list[str], *, timeout_s: float | None = None) -> int:
+    """Ask the user one multiple-choice question and return the 0-based index
+    of the chosen option.
+
+    ``question`` is 1-500 characters; ``options`` is a list of 2-9 unique,
+    single-line labels of at most 80 characters each. ``timeout_s`` is a
+    deadline in seconds (up to 7 days); ``None`` waits until the user answers.
+    A bad argument raises ``TypeError``/``ValueError`` and asks nothing. No
+    answer in time raises ``TimeoutError``; a cancelled question or a closed
+    session raises ``rlm.UserChoiceCancelled``. Only the root session can ask:
+    a child session sends its question to its parent instead. A long wait
+    detaches the cell like any long cell, and the answer arrives as its
+    background completion.
+    """
+    question, labels = _validate_user_choice(question, options, timeout_s)
+    choice_id = f"uc_{uuid.uuid4().hex[:12]}"
+    payload = {"choiceId": choice_id, "question": question, "options": labels, "timeoutS": timeout_s}
+    try:
+        result = await host_request("rlm.ask_user_choice", payload)
+    except BaseException:
+        # The cell was interrupted or its task cancelled: withdraw the
+        # question, then re-raise the interrupt unchanged. A host that can
+        # no longer answer must not replace the interrupt with its error.
+        with contextlib.suppress(RuntimeError):
+            host_request_sync("rlm.ask_user_choice.cancel", {"choiceId": choice_id})
+        raise
+    outcome = result.get("outcome")
+    if outcome == "chosen":
+        return result["index"]
+    if outcome == "timeout":
+        raise TimeoutError(f"ask_user_choice: no answer within {timeout_s}s")
+    if outcome == "cancelled":
+        raise UserChoiceCancelled(f"ask_user_choice: cancelled ({result.get('reason')})")
+    raise RuntimeError(f"rlm.ask_user_choice returned an unexpected outcome: {outcome!r}")
 
 
 async def spawn(
@@ -1047,6 +1123,13 @@ class _RLMNamespace:
     async def end_turn(self) -> dict[str, Any]:
         return await end_turn()
 
+    async def ask_user_choice(
+        self, question: str, options: list[str], *, timeout_s: float | None = None
+    ) -> int:
+        return await ask_user_choice(question, options, timeout_s=timeout_s)
+
+    UserChoiceCancelled = UserChoiceCancelled
+
     factory = _RLMFactoryNamespace()
     inbox = _RLMInboxNamespace()
 
@@ -1092,6 +1175,8 @@ __all__ = [
     "RLMSubagentActivity",
     "create_session",
     "RefinementEvent",
+    "UserChoiceCancelled",
+    "ask_user_choice",
     "bash",
     "delete_subagent",
     "emit",

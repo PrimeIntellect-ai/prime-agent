@@ -66,6 +66,71 @@ impl Worker {
         }
     }
 
+    /// `answer_user_choice { choiceId, index | cancel }`: settle one pending
+    /// `rlm.ask_user_choice` question. Answers once the settlement is in the
+    /// session log; a choice already settled answers "not pending".
+    pub(crate) async fn handle_answer_user_choice(&self, payload: &Value) -> DaemonResponse {
+        if let Err(response) = self.require_created("answer_user_choice") {
+            return response;
+        }
+        let choice_id = payload
+            .get("choiceId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let answer = if payload.get("cancel").and_then(Value::as_bool) == Some(true) {
+            pa_core::session_engine::user_choice::UserChoiceAnswer::Cancel
+        } else {
+            match payload.get("index").and_then(Value::as_u64) {
+                Some(index) => pa_core::session_engine::user_choice::UserChoiceAnswer::Index(
+                    usize::try_from(index).unwrap_or(usize::MAX),
+                ),
+                None => {
+                    return response_failure(
+                        None,
+                        "answer_user_choice",
+                        "answer_user_choice needs an index or cancel: true",
+                        None,
+                    );
+                }
+            }
+        };
+        let client_id = payload
+            .get("clientId")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let result = match &self.agent_engine {
+            Some(agent_engine) => {
+                // The answering caller records a settlement whose waiter
+                // died with its kernel, so it needs the session the ask
+                // recorded its request row into.
+                let session = agent_engine
+                    .session
+                    .lock()
+                    .await
+                    .clone()
+                    .map(|engine| engine.session.shared_persistence());
+                match session {
+                    Some(session) => {
+                        agent_engine
+                            .user_choices
+                            .answer(choice_id, answer, client_id, &session)
+                            .await
+                    }
+                    None => Err(anyhow::anyhow!(
+                        "user choice \"{choice_id}\" is not pending"
+                    )),
+                }
+            }
+            None => Err(anyhow::anyhow!(
+                "user choice \"{choice_id}\" is not pending"
+            )),
+        };
+        match result {
+            Ok(()) => response_success(None, "answer_user_choice", None),
+            Err(error) => response_failure(None, "answer_user_choice", &error.to_string(), None),
+        }
+    }
+
     /// `set_rlm_max_depth`: set the session's recursion bound, optionally persisting it as the
     /// global settings default. The response is the TS `SetRlmMaxDepthResult` wire object.
     pub(crate) async fn handle_set_rlm_max_depth(&self, payload: &Value) -> DaemonResponse {

@@ -203,6 +203,7 @@ async fn turn_boundary_host_requests_round_trip_through_a_real_kernel() {
         usage_store: None,
 
         inbox: None,
+        user_choices: None,
         progress_note_emit: None,
         rlm_depth: None,
         factory_child: false,

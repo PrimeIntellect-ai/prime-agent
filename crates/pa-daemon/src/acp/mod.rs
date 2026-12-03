@@ -8,6 +8,7 @@ mod meta;
 mod producer;
 mod sessions;
 mod types;
+mod user_choice;
 mod wire_config;
 mod wire_events;
 

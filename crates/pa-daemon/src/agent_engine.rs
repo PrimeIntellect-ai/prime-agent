@@ -257,6 +257,9 @@ pub struct AgentSessionEngine {
     /// build; `None` without a worker pump.
     progress_note_emit:
         std::sync::Mutex<Option<pa_core::session_engine::rlm_host::RlmProgressNoteEmit>>,
+    /// The worker's pending `rlm.ask_user_choice` questions: outlives
+    /// every session build, so a client answer reaches the live waiter.
+    pub(crate) user_choices: std::sync::Arc<pa_core::session_engine::user_choice::UserChoiceBroker>,
     usage_store: std::sync::Mutex<
         Option<std::sync::Arc<dyn pa_core::session_engine::usage_store::UsageStore>>,
     >,

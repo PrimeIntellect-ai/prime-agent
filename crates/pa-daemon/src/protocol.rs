@@ -85,6 +85,7 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "abort_bash",
     "cancel_rlm_child",
     "delete_rlm_subagent",
+    "answer_user_choice",
     "wait_for_idle",
     "wait_for_headless_completion",
     "get_session_header",
@@ -358,6 +359,7 @@ pub fn default_server_capabilities() -> Vec<DaemonServerCapability> {
                 "background_cell_abort",
                 "agent_roster",
                 "direct_peer_transport",
+                "user_choice",
             ]
             .iter()
             .map(std::string::ToString::to_string),
@@ -693,6 +695,9 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::DeleteRlmSubagent {
             active_session_id, ..
         }
+        | DaemonCommand::AnswerUserChoice {
+            active_session_id, ..
+        }
         | DaemonCommand::WaitForIdle {
             active_session_id, ..
         }
@@ -999,6 +1004,7 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::CancelRlmChild { .. } => "cancel_rlm_child",
         DaemonCommand::FactoryActivity { .. } => "factory_activity",
         DaemonCommand::DeleteRlmSubagent { .. } => "delete_rlm_subagent",
+        DaemonCommand::AnswerUserChoice { .. } => "answer_user_choice",
         DaemonCommand::WaitForIdle { .. } => "wait_for_idle",
         DaemonCommand::WaitForHeadlessCompletion { .. } => "wait_for_headless_completion",
         DaemonCommand::GetSessionHeader { .. } => "get_session_header",

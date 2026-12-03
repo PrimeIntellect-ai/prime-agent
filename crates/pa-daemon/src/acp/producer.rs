@@ -106,6 +106,17 @@ impl UpdateProducer {
         state.admission.held.clear();
     }
 
+    /// Queue one agent-to-client request behind the updates published
+    /// before it, under the same admission fence as `publish`.
+    pub async fn send_request(&self, frame: Value) {
+        let mut state = self.state.lock().await;
+        match state.admission.mode {
+            AdmissionMode::Buffering => state.admission.held.push(frame),
+            AdmissionMode::Open => self.send(frame),
+            AdmissionMode::Closed => {}
+        }
+    }
+
     /// Publish one update with its correlation fields. Returns `false` when
     /// the producer is fenced or the sink is gone; a false boundary
     /// publication fails the prompt.

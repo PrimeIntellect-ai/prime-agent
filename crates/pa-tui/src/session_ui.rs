@@ -237,6 +237,7 @@ pub(crate) struct SessionUi {
     pending_model_provider: Option<String>,
     pending_thinking_suffix: Option<String>,
     pending_queue: Option<crate::queued::QueuedMessages>,
+    pending_user_choices: Option<Vec<crate::user_choice::PendingChoice>>,
     queue_selection: crate::queued::QueueSelection,
     context: Option<crate::chrome::ContextUsage>,
     list_rows: Vec<Value>,
@@ -384,6 +385,10 @@ pub(crate) struct SessionUi {
     ctrl_c_hint_until: Option<Instant>,
     pub(crate) goal_view: GoalView,
     notes: mpsc::UnboundedSender<String>,
+    /// The `answer_user_choice` outcomes of answered questions: a failure
+    /// reaches the UI loop here so it can re-enable the still-pending
+    /// question.
+    choice_answers: mpsc::UnboundedSender<crate::user_choice::AnswerOutcome>,
     compaction_abort_notes: mpsc::UnboundedSender<CompactionAbortNote>,
     /// The ordered inbox the single submit worker drains: one in-flight request at a time keeps the
     /// wire in submit order while the key path stays free of the round trip; the worker owns its
