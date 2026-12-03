@@ -223,6 +223,10 @@ pub fn bot_row(
         "statusSince": record.status_since,
         // A merged child row carries its own daemon's pause time.
         "pauseAt": super::replies::pause_at(&record.bot_id).or(record.pause_at),
+        // The follower's last verdict held the idle pause on background
+        // work: the page says so instead of a countdown that resets. A
+        // merged child's verdict is its own daemon's, cached in the row.
+        "pauseHeld": super::replies::pause_held(&record.bot_id) || record.pause_held,
         "runningMs": running_ms,
         // The closed running intervals: a parent daemon adds the open one itself.
         "closedRunningMs": record.running_ms,
@@ -298,10 +302,11 @@ pub async fn resume_bot(manager: &BotManager, bot_id: &str) -> Result<BotRecord>
 /// selected, and a bot that pauses while the refresh waits for its lock
 /// is skipped, never woken: it installs the version on its next wake.
 /// Mirrored children another bot's daemon owns are not selected either:
-/// their parent bot refreshes them. The bots refresh concurrently, each
-/// under [`BOT_DEADLINE`], so one slow sandbox cannot stretch the pass by
-/// every bot's budget. Each row reports one bot: refreshed to a version,
-/// skipped with its status, or failed with the error.
+/// they upgrade on their next wake. The bots refresh concurrently, each
+/// inside the manager's own operation budget, so one slow sandbox cannot
+/// stretch the pass by more than one budget. Each row reports one bot:
+/// refreshed to a version, skipped with its status, or failed with the
+/// error.
 pub async fn refresh_bots(manager: &BotManager) -> Vec<Value> {
     let running: Vec<BotRecord> = manager
         .list()
@@ -310,31 +315,25 @@ pub async fn refresh_bots(manager: &BotManager) -> Vec<Value> {
         .collect();
     futures::future::join_all(running.into_iter().map(|record| async move {
         let (bot_id, name) = (record.bot_id.clone(), record.name.clone());
-        match tokio::time::timeout(BOT_DEADLINE, manager.refresh_running(&bot_id)).await {
-            Ok(Ok(BotRefresh::Refreshed(record))) => json!({
+        match manager.refresh_running(&bot_id).await {
+            Ok(BotRefresh::Refreshed(record)) => json!({
                 "botId": record.bot_id,
                 "name": record.name,
                 "outcome": "refreshed",
                 "status": record.status.as_str(),
                 "version": record.version,
             }),
-            Ok(Ok(BotRefresh::Skipped(record))) => json!({
+            Ok(BotRefresh::Skipped(record, status)) => json!({
                 "botId": record.bot_id,
                 "name": record.name,
                 "outcome": "skipped",
-                "status": record.status.as_str(),
+                "status": status,
             }),
-            Ok(Err(error)) => json!({
+            Err(error) => json!({
                 "botId": bot_id,
                 "name": name,
                 "outcome": "failed",
                 "error": format!("{error:#}"),
-            }),
-            Err(_) => json!({
-                "botId": bot_id,
-                "name": name,
-                "outcome": "failed",
-                "error": format!("the bot did not refresh within {BOT_DEADLINE:?}"),
             }),
         }
     }))
@@ -1194,6 +1193,12 @@ mod tests {
                 .guest_versions
                 .insert(sandbox.clone(), "0.0.1".into());
         }
+        // The running bot's guest daemon answers an idle session: only
+        // that report lets the in-place refresh run.
+        platform.state().guest_states.insert(
+            sandboxes[0].clone(),
+            serde_json::json!({ "isStreaming": false, "sessionActions": { "queuedCount": 0 } }),
+        );
         let installs = platform.state().installs;
 
         let rows = refresh_bots(&manager).await;
@@ -1213,14 +1218,155 @@ mod tests {
         // A bot that no longer runs is skipped, never woken: it installs
         // the version on its next wake.
         pause_bot(&manager, "bot-a").await.unwrap();
-        let BotRefresh::Skipped(skipped) = manager.refresh_running("bot-a").await.unwrap() else {
+        let BotRefresh::Skipped(skipped, status) = manager.refresh_running("bot-a").await.unwrap()
+        else {
             panic!("a bot that paused meanwhile is skipped");
         };
+        assert_eq!(status, "paused");
         assert_eq!(skipped.status, BotStatus::Paused);
         assert_eq!(platform.state().installs, installs + 1, "no upgrade ran");
 
         // An unknown bot is an error, not a silent skip.
         assert!(manager.refresh_running("bot-x").await.is_err());
+    }
+
+    /// A guest that runs a turn or background work is skipped as busy:
+    /// the install stops its daemon, so a running answer must not be
+    /// killed mid-flight. The bot installs the version on its next wake.
+    #[tokio::test(start_paused = true)]
+    async fn refresh_skips_a_busy_guest_instead_of_killing_its_turn() {
+        let (_dir, platform, manager) = setup();
+        // A runtime id, never a literal: the pause secret name derives
+        // from it through an HMAC, and a literal would read as a
+        // hard-coded key to the scanner.
+        let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+        manager.spawn(&spec(&bot_id)).await.unwrap();
+        let sandbox = manager.get(&bot_id).unwrap().sandbox_id.unwrap();
+        platform
+            .state()
+            .guest_versions
+            .insert(sandbox.clone(), "0.0.1".into());
+        // The guest's own daemon says the session streams a turn.
+        platform.state().guest_states.insert(
+            sandbox,
+            serde_json::json!({ "isStreaming": true, "sessionActions": { "queuedCount": 0 } }),
+        );
+        let installs = platform.state().installs;
+
+        let BotRefresh::Skipped(record, status) = manager.refresh_running(&bot_id).await.unwrap()
+        else {
+            panic!("a busy bot is skipped");
+        };
+        assert_eq!(status, "busy");
+        assert_eq!(record.status, BotStatus::Running, "the bot keeps running");
+        assert_eq!(platform.state().installs, installs, "no upgrade ran");
+        assert_eq!(
+            platform.state().guest_versions[&record.sandbox_id.clone().unwrap()],
+            "0.0.1"
+        );
+
+        // Once the turn settles, the same refresh upgrades it in place.
+        platform.state().guest_states.insert(
+            record.sandbox_id.clone().unwrap(),
+            serde_json::json!({ "isStreaming": false, "sessionActions": { "queuedCount": 0 } }),
+        );
+        let BotRefresh::Refreshed(record) = manager.refresh_running(&bot_id).await.unwrap() else {
+            panic!("the idle bot upgrades");
+        };
+        assert_eq!(record.version, version::local_version());
+        assert_eq!(platform.state().installs, installs + 1);
+    }
+
+    /// A refresh with the relay configured only after the spawn still
+    /// arms the guest's idle self-pause: the token is minted with its
+    /// platform secret, and the sandbox's rules carry the relay pause
+    /// rule, without which every pause request would authenticate with
+    /// the placeholder and fail.
+    #[tokio::test(start_paused = true)]
+    async fn a_refresh_arms_the_relay_pause_rule() {
+        let (dir, platform, manager) = setup();
+        let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+        let spawned = manager.spawn(&spec(&bot_id)).await.unwrap();
+        let sandbox = spawned.sandbox_id.clone().unwrap();
+        assert!(spawned.pause_token.is_none(), "no relay, no token");
+        platform
+            .state()
+            .guest_versions
+            .insert(sandbox.clone(), "0.0.1".into());
+        platform.state().guest_states.insert(
+            sandbox.clone(),
+            serde_json::json!({ "isStreaming": false, "sessionActions": { "queuedCount": 0 } }),
+        );
+        // The relay is configured only now, after the spawn's rules were
+        // set: the refresh must arm what the wake would have.
+        std::fs::write(
+            dir.path().join("settings.json"),
+            serde_json::json!({
+                "bots": { "relay": { "url": "https://relay.example" }, "selfPauseMinutes": 3 }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let BotRefresh::Refreshed(record) = manager.refresh_running(&bot_id).await.unwrap() else {
+            panic!("the idle bot upgrades");
+        };
+        assert!(record.pause_token.is_some(), "the refresh minted a token");
+        let name = format!(
+            "PRIME_AGENT_BOT_PAUSE_{}",
+            super::super::credentials::key_fingerprint(&bot_id)
+        );
+        assert!(platform.state().secrets.contains_key(&name));
+        assert!(
+            platform
+                .state()
+                .rule_updates
+                .iter()
+                .any(|(id, hosts)| id == &sandbox && hosts.contains(&"relay.example".to_string())),
+            "the pause rule reached the sandbox: {:?}",
+            platform.state().rule_updates
+        );
+    }
+
+    /// A refresh of a bot the platform answer did not resolve reports
+    /// `unknown`, never `stopped`: an empty listing does not prove the
+    /// bot is down, and an operator must not read a live bot as one.
+    #[tokio::test(start_paused = true)]
+    async fn refresh_reports_an_unresolved_bot_as_unknown() {
+        let (dir, platform, manager) = setup();
+        // A runtime id, never a literal: the pause secret name derives
+        // from it through an HMAC, and a literal would read as a
+        // hard-coded key to the scanner.
+        let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+        manager.spawn(&spec(&bot_id)).await.unwrap();
+        let sandbox = manager.get(&bot_id).unwrap().sandbox_id.unwrap();
+        let creates = platform.state().creates.len();
+        let installs = platform.state().installs;
+        drop(manager);
+        // The registry loses the cached sandbox id while the row still
+        // says Running, and the platform's listing shows nothing either:
+        // a partial answer, not an observed end.
+        let path = super::super::registry::BotRegistry::path_in(dir.path());
+        let mut file: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        file["bots"][bot_id.as_str()]["sandboxId"] = serde_json::Value::Null;
+        std::fs::write(&path, serde_json::to_string(&file).unwrap()).unwrap();
+        platform.state().sandboxes.remove(&sandbox);
+        let manager = BotManager::new(
+            dir.path(),
+            std::sync::Arc::clone(&platform)
+                as std::sync::Arc<dyn super::super::platform::BotPlatform>,
+        )
+        .unwrap();
+
+        let BotRefresh::Skipped(record, status) = manager.refresh_running(&bot_id).await.unwrap()
+        else {
+            panic!("an unresolved bot is skipped");
+        };
+        assert_eq!(status, "unknown");
+        assert_eq!(record.status, BotStatus::Running);
+        assert_eq!(platform.state().creates.len(), creates, "nothing recreated");
+        assert_eq!(platform.state().installs, installs, "nothing installed");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1236,15 +1382,23 @@ mod tests {
             "botId": "bot-c", "name": "helper", "ownerSessionId": "guest-session",
             "sandboxId": "sbx-9", "status": "running", "createdAt": 1_i64,
             "guestSessionId": "guest-sbx-9", "statusSince": 1_i64, "closedRunningMs": 1000_i64,
-            "github": false,
+            "github": false, "pauseHeld": true,
         });
         manager.merge_children("bot-a", &[row]).await.unwrap();
+        // The child's own follower verdict is cached in its row.
+        assert!(manager.get("bot-c").unwrap().pause_held);
         // The Mac upgraded while the daemon's own bot ran.
         let sandbox = manager.get("bot-a").unwrap().sandbox_id.unwrap();
         platform
             .state()
             .guest_versions
-            .insert(sandbox, "0.0.1".into());
+            .insert(sandbox.clone(), "0.0.1".into());
+        // The guest daemon answers an idle session: only that report
+        // lets the in-place refresh run.
+        platform.state().guest_states.insert(
+            sandbox,
+            serde_json::json!({ "isStreaming": false, "sessionActions": { "queuedCount": 0 } }),
+        );
         let installs = platform.state().installs;
 
         let rows = refresh_bots(&manager).await;

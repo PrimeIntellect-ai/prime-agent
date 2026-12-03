@@ -130,9 +130,9 @@ fn guest_turn_busy_flags(state: &Value) -> bool {
 
 /// Whether the guest session holds off the idle pause: turn work, or
 /// background kernel work or an active factory run that outlives the
-/// settled turn. Only the pause verdict reads it — never the delivery
-/// lane, whose answers must not wait on work the turn already ended
-/// with.
+/// settled turn. Only the pause verdict and the refresh's busy probe
+/// read it — never the delivery lane, whose answers must not wait on
+/// work the turn already ended with.
 ///
 /// This is the ONE busy predicate both pause sides read: the owner's
 /// verdict over the link's `get_state`, and the guest's own self-pause
@@ -164,12 +164,6 @@ async fn guest_turn_busy<G: GuestCommands>(guest: &mut G, session: &str) -> Resu
     Ok(guest_turn_busy_flags(&guest_state(guest, session).await?))
 }
 
-/// Whether the guest session holds off the idle pause (the pause
-/// verdict's gate).
-async fn guest_pause_busy<G: GuestCommands>(guest: &mut G, session: &str) -> Result<bool> {
-    Ok(guest_pause_busy_flags(&guest_state(guest, session).await?))
-}
-
 /// The guest daemon commands a sync needs; [`GuestClient`] over the link.
 pub(crate) trait GuestCommands: Send {
     fn command(
@@ -186,25 +180,40 @@ impl GuestCommands for GuestClient {
 
 /// Room kept in each part for its `[bot answer part i/n]` line.
 const PART_HEADER_CHARS: usize = 40;
+/// The most parts one answer delivers; a longer answer is cut and ends
+/// with a note pointing at the bot session, so one answer cannot flood
+/// the owner with follow-up deliveries.
+pub(crate) const MAX_ANSWER_PARTS: usize = 4;
 
 /// A turn answer as agent messages: whole when it fits one, else split into
-/// numbered parts that each fit. The parts' bodies join to the full answer.
+/// numbered parts that each fit, up to [`MAX_ANSWER_PARTS`]. The parts'
+/// bodies join to the delivered answer; a longer one is cut and ends with
+/// a note that says where the rest lives.
 fn answer_parts(answer: &str) -> Vec<String> {
     let answer = answer.trim();
     if answer.chars().count() <= DEFAULT_AGENT_MESSAGE_MAX_CHARS {
         return vec![answer.to_string()];
     }
     let chars: Vec<char> = answer.chars().collect();
-    let chunks: Vec<String> = chars
+    let chunks: Vec<&[char]> = chars
         .chunks(DEFAULT_AGENT_MESSAGE_MAX_CHARS - PART_HEADER_CHARS)
-        .map(|chunk| chunk.iter().collect())
         .collect();
-    let count = chunks.len();
-    chunks
-        .into_iter()
+    let count = chunks.len().min(MAX_ANSWER_PARTS);
+    let mut parts: Vec<String> = chunks[..count]
+        .iter()
         .enumerate()
-        .map(|(index, chunk)| format!("[bot answer part {}/{count}]\n{chunk}", index + 1))
-        .collect()
+        .map(|(index, chunk)| {
+            let chunk: String = chunk.iter().collect();
+            format!("[bot answer part {}/{count}]\n{chunk}", index + 1)
+        })
+        .collect();
+    if chunks.len() > count {
+        parts.push(format!(
+            "[bot answer cut after {count} parts: ask the bot to write the full answer to a \
+             file and copy it with rlm.pull_bot_files]"
+        ));
+    }
+    parts
 }
 
 enum Delivery {
@@ -212,6 +221,12 @@ enum Delivery {
     /// An outbox line's sequence number and write time.
     OutboxLine(u64, u64),
 }
+
+/// The most outbox pages one sync reads.
+pub(crate) const MAX_OUTBOX_PAGES: usize = 4;
+/// The most outbox bytes one sync delivers; the rest arrives on the next
+/// sync, resumed from the ledger's last delivered line.
+pub(crate) const MAX_OUTBOX_BYTES: usize = 4 * 1024 * 1024;
 
 /// Wait until the guest session's turn work settles (background work and
 /// factory runs never delay delivery), then deliver the settled run's
@@ -222,15 +237,16 @@ enum Delivery {
 /// message was delivered is still attributed. A delivery that fails, or
 /// that a crash interrupted, is `uncertain` and is never retried. A run
 /// with no answer text delivers what `no_answer` gives, read once the run
-/// settled (the error of an expired owner login). Returns the number of settled runs with an
-/// answer (0 or 1).
+/// settled (the error of an expired owner login). Returns the number of
+/// settled runs with an answer (0 or 1) and whether outbox lines remain
+/// past the read caps, so the caller syncs again before pausing.
 pub(crate) async fn sync_deliveries<G, D, F>(
     guest: &mut G,
     ledger: &BotLedger,
     session: &str,
     no_answer: impl FnOnce() -> Option<String> + Send,
     mut deliver: D,
-) -> Result<usize>
+) -> Result<(usize, bool)>
 where
     G: GuestCommands,
     D: FnMut(String) -> F + Send,
@@ -265,10 +281,21 @@ where
     };
     let rows = page["messages"].as_array().cloned().unwrap_or_default();
     // The guest answers one page of outbox lines per read, so a backlog
-    // never outgrows one link frame.
+    // never outgrows one link frame. One sync reads at most
+    // [`MAX_OUTBOX_PAGES`] pages and [`MAX_OUTBOX_BYTES`] bytes, and
+    // stops at a line that does not move past the last one: a guest that
+    // answers old lines again cannot loop the owner's daemon or grow its
+    // memory. A line past the byte cap never stalls the cursor: taken
+    // alone when nothing else was, it is the page's own bound. The
+    // ledger resumes from the last delivered line, and the returned
+    // backlog flag says the caps stopped mid-history, so the follower
+    // runs another bounded sync before any pause instead of leaving the
+    // rest for an unrelated wake.
     let mut messages: Vec<RemoteParentEntry> = Vec::new();
     let mut after_seq = last_seq;
-    loop {
+    let mut bytes = 0_usize;
+    let mut backlog = false;
+    for page_index in 0..MAX_OUTBOX_PAGES {
         let outbox = guest
             .command(&DaemonCommand::ReadRemoteParent {
                 id: None,
@@ -277,19 +304,49 @@ where
             })
             .await?;
         let page: Vec<RemoteParentEntry> = serde_json::from_value(outbox["entries"].clone())?;
-        let Some(last) = page.last() else {
+        let before = messages.len();
+        for entry in page {
+            if entry.seq <= after_seq {
+                break;
+            }
+            if bytes + entry.message.len() > MAX_OUTBOX_BYTES {
+                // An oversized line left untaken would stall the cursor
+                // forever: every later sync stops at it again. Taken
+                // alone (nothing else was), one line is the page's own
+                // bound; left for the next sync, it leads it and is
+                // taken alone there.
+                backlog = true;
+                if messages.is_empty() {
+                    after_seq = entry.seq;
+                    messages.push(entry);
+                }
+                break;
+            }
+            after_seq = entry.seq;
+            bytes += entry.message.len();
+            messages.push(entry);
+        }
+        if bytes >= MAX_OUTBOX_BYTES {
+            backlog = true;
             break;
-        };
-        after_seq = last.seq;
-        let full = page.len() >= READ_PAGE_LINES;
-        messages.extend(page);
-        if !full {
+        }
+        if messages.len() - before < READ_PAGE_LINES {
             break;
+        }
+        if page_index + 1 == MAX_OUTBOX_PAGES {
+            backlog = true;
         }
     }
     outbox_times.extend(messages.iter().map(|message| message.at_ms));
     let mut deliveries = Vec::new();
     let mut settled = 0;
+    // A capped outbox read cannot attribute a turn that answered through
+    // it: the reply's write time sits past the cap, out of
+    // `outbox_times`, so the turn reads as unanswered and its final
+    // text delivers beside the owner message the next sync covers.
+    // Both are the bot's own words — at most once each — and deferring
+    // the turn instead would swallow a later turn's answer when one
+    // settles before the backlog drains, so the answer delivers now.
     match settled_answer(&rows, last_turn.as_deref()) {
         // A run in which the bot messaged its owner already answered, like
         // a local child that replied: its answer is recorded, not delivered.
@@ -345,7 +402,7 @@ where
         })?;
         outcome?;
     }
-    Ok(settled)
+    Ok((settled, backlog))
 }
 
 /// One bot's follower. A single task per bot syncs, waits out the grace,
@@ -359,6 +416,9 @@ struct Follow {
     grace: Duration,
     /// Unix milliseconds when the running grace wait ends.
     pause_at: Option<i64>,
+    /// The last pause verdict held the pause on background work: the
+    /// `/bots` row says so instead of a countdown that keeps resetting.
+    held: bool,
 }
 
 fn follows() -> &'static Mutex<HashMap<String, Follow>> {
@@ -389,6 +449,16 @@ fn set_pause_at(bot_id: &str, pause_at: Option<i64>) {
     if let Some(follow) = follows().lock().unwrap().get_mut(bot_id) {
         follow.pause_at = pause_at;
     }
+}
+
+/// Whether the bot's last pause verdict was held by background work.
+#[must_use]
+pub(crate) fn pause_held(bot_id: &str) -> bool {
+    follows()
+        .lock()
+        .unwrap()
+        .get(bot_id)
+        .is_some_and(|follow| follow.held)
 }
 
 /// Wait out the grace; returns early with `true` when a send arrives.
@@ -435,6 +505,9 @@ impl Supervisor {
             if follow.running {
                 follow.again = true;
                 follow.grace = follow.grace.max(PAUSE_GRACE);
+                // New work arrived: whatever held the last pause no
+                // longer describes the bot.
+                follow.held = false;
             }
         }
     }
@@ -477,14 +550,17 @@ impl Supervisor {
                 again: false,
                 grace,
                 pause_at: None,
+                held: false,
             };
         }
         let this = Arc::clone(self);
         let bot_id = bot_id.to_string();
         tokio::spawn(async move {
             loop {
-                this.sync_with_retries(&bot_id).await;
-                if take_again(&bot_id) {
+                // A backlog past the read caps syncs again at once: the
+                // pause never leaves queued owner messages for an
+                // unrelated wake.
+                if this.sync_with_retries(&bot_id).await || take_again(&bot_id) {
                     continue;
                 }
                 let grace = follows()
@@ -564,11 +640,13 @@ impl Supervisor {
     }
 
     /// A failed sync (a dropped link) is tried again before the pause step,
-    /// so a settled answer is not left behind.
-    async fn sync_with_retries(self: &Arc<Self>, bot_id: &str) {
+    /// so a settled answer is not left behind. Answers whether outbox
+    /// lines remain past the read caps; a fully failed sync answers
+    /// `false`: the pause attempts carry it from there.
+    async fn sync_with_retries(self: &Arc<Self>, bot_id: &str) -> bool {
         for attempt in 1..=SYNC_ATTEMPTS {
             match self.sync_bot(bot_id).await {
-                Ok(()) => return,
+                Ok(backlog) => return backlog,
                 Err(error) => {
                     eprintln!(
                         "pa-daemon: bots: {bot_id}: reply sync failed (attempt {attempt}): {error:#}"
@@ -577,10 +655,12 @@ impl Supervisor {
                 }
             }
         }
+        false
     }
 
     /// Wait for the bot session to settle, then deliver what is new.
-    async fn sync_bot(self: &Arc<Self>, bot_id: &str) -> Result<()> {
+    /// Answers whether outbox lines remain past the read caps.
+    async fn sync_bot(self: &Arc<Self>, bot_id: &str) -> Result<bool> {
         let manager = manager_for(&self.options.agent_dir)?;
         let record = manager
             .get(bot_id)
@@ -591,7 +671,7 @@ impl Supervisor {
         // A turn that failed on an expired login ends with that error. The
         // refresher keeps the login state current while the bot runs.
         manager.refresh_logins(record).await;
-        let settled = sync_deliveries(
+        let (settled, backlog) = sync_deliveries(
             &mut client,
             &ledger,
             &record.guest_session_id,
@@ -639,7 +719,7 @@ impl Supervisor {
         if let Err(error) = manager.pull_global_harness(record).await {
             eprintln!("pa-daemon: bots: {bot_id}: the harness pull failed: {error:#}");
         }
-        Ok(())
+        Ok(backlog)
     }
 
     /// Pull the bot's children (its own daemon's `list_bots` rows) into
@@ -760,9 +840,18 @@ impl Supervisor {
             return Ok(true);
         }
         // A failed catch-up does not keep an idle bot running: what it did
-        // not deliver stays after the last mark for the next follow.
-        if let Err(error) = self.sync_bot(bot_id).await {
-            eprintln!("pa-daemon: bots: {bot_id}: catch-up before the pause failed: {error:#}");
+        // not deliver stays after the last mark for the next follow. A
+        // catch-up that hits the read caps runs another round instead of
+        // pausing on a backlog.
+        match self.sync_bot(bot_id).await {
+            Ok(backlog) => {
+                if backlog {
+                    return Ok(true);
+                }
+            }
+            Err(error) => {
+                eprintln!("pa-daemon: bots: {bot_id}: catch-up before the pause failed: {error:#}");
+            }
         }
         let mut client = GuestClient::connect(&manager, &record).await?;
         let quiet = || {
@@ -773,7 +862,11 @@ impl Supervisor {
                 .is_some_and(|follow| follow.again)
                 && !manager.attached(bot_id)
         };
-        match pause_verdict(&mut client, &record.guest_session_id, quiet).await? {
+        let verdict = pause_verdict(&mut client, &record.guest_session_id, quiet).await?;
+        if let Some(follow) = follows().lock().unwrap().get_mut(bot_id) {
+            follow.held = verdict == PauseVerdict::Held;
+        }
+        match verdict {
             PauseVerdict::Pause => {
                 drop(client);
                 manager.pause(bot_id).await?;
@@ -784,7 +877,7 @@ impl Supervisor {
                 }
                 Ok(false)
             }
-            PauseVerdict::FollowAgain | PauseVerdict::Keep => Ok(true),
+            PauseVerdict::FollowAgain | PauseVerdict::Keep | PauseVerdict::Held => Ok(true),
         }
     }
 }
@@ -796,6 +889,11 @@ pub(crate) enum PauseVerdict {
     FollowAgain,
     /// A send arrived or a TUI attached during the grace period.
     Keep,
+    /// The guest runs no turn work, but background kernel work or a
+    /// factory run outlives the settled turn: follow it again, and say
+    /// the pause is held instead of showing a countdown that keeps
+    /// resetting while the bot stays up and billing.
+    Held,
 }
 
 /// The decision at the end of the grace period after a settled turn.
@@ -810,8 +908,11 @@ pub(crate) async fn pause_verdict<G: GuestCommands>(
     if !quiet() {
         return Ok(PauseVerdict::Keep);
     }
-    Ok(if guest_pause_busy(guest, session).await? {
+    let state = guest_state(guest, session).await?;
+    Ok(if guest_turn_busy_flags(&state) {
         PauseVerdict::FollowAgain
+    } else if guest_pause_busy_flags(&state) {
+        PauseVerdict::Held
     } else if quiet() {
         PauseVerdict::Pause
     } else {

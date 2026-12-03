@@ -32,9 +32,11 @@ build to complete, then creates and deletes one short-lived sandbox. That
 first create converts the container image into a VM artifact, so the
 first bot of a new tag does not sit in `PENDING`.
 
-The tag defaults to `latest`. `bots::DEFAULT_BOT_IMAGE` points at
-`prime/primeintellect/prime-agent-bot:latest`, so a plain
-`make bot-image VERSION=...` republishes what bots boot.
+The tag defaults to `latest`. Bots boot this image only when
+`PRIME_AGENT_BOT_IMAGE` names it (`bots::DEFAULT_BOT_IMAGE` is the public
+`python:3.12-bookworm` base, so accounts outside the team can spawn bots
+too); a plain `make bot-image VERSION=...` republishes what that override
+points at.
 
 ## Registry and access
 
@@ -46,6 +48,9 @@ The tag defaults to `latest`. `bots::DEFAULT_BOT_IMAGE` points at
   Prime team, so a team image needs no extra configuration.
 - The image is **team-private**. The base is public, but the image also
   carries a prime-agent build; publish it only where that build may go.
+  Bots do not need it: they default to the public base and install their
+  release at create. The image is an internal fast start, opted into with
+  `PRIME_AGENT_BOT_IMAGE`.
 - Push with a Prime API key that has images and sandbox permissions. Use
   `PRIME_TEAM_ID` to scope the push without changing the CLI's default
   team.

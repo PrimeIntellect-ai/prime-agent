@@ -28,27 +28,13 @@ pub const MAX_TRANSFER_BYTES: usize = 200 * 1024 * 1024;
 
 /// A gateway upload request.
 #[derive(Debug, Clone)]
-pub struct UploadRequest {
+pub struct UploadRequest<'a> {
     /// The absolute path inside the sandbox where the file is written.
     pub path: String,
     /// The multipart file name; a single path segment.
     pub filename: String,
     /// The file bytes; bounded to [`MAX_TRANSFER_BYTES`].
-    pub content: Vec<u8>,
-}
-
-/// A gateway upload response.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UploadResult {
-    /// Always true on the success path (a `false` body is a typed
-    /// `invalid_response`).
-    pub success: bool,
-    /// The path the gateway reports.
-    pub path: String,
-    /// The uploaded size.
-    pub size: i64,
-    /// The gateway's ISO-8601 timestamp (non-empty wire string).
-    pub timestamp: String,
+    pub content: &'a [u8],
 }
 
 /// Per-sandbox gateway credentials (the `POST /sandbox/{id}/auth`
@@ -139,13 +125,14 @@ impl<T: SandboxTransport> PrimeSandboxClient<T> {
     /// [`MAX_TRANSFER_BYTES`] (nothing is sent),
     /// [`SandboxErrorCode::InvalidRequest`] for invalid paths, filenames,
     /// or gateway auth, a status-mapped error for non-2xx responses, and
-    /// [`SandboxErrorCode::InvalidResponse`] for malformed bodies.
+    /// [`SandboxErrorCode::InvalidResponse`] when the body names a
+    /// failure.
     pub async fn upload_file(
         &self,
         sandbox_id: &str,
-        request: UploadRequest,
+        request: UploadRequest<'_>,
         options: &GatewayOptions,
-    ) -> Result<UploadResult, SandboxError> {
+    ) -> Result<(), SandboxError> {
         assert_sandbox_id(sandbox_id)?;
         validate_sandbox_file_path(&request.path)?;
         if request.filename.is_empty() || request.filename.contains(['/', '\\', '\0']) {
@@ -165,7 +152,7 @@ impl<T: SandboxTransport> PrimeSandboxClient<T> {
             &[("path", request.path.as_str()), ("sandbox_id", sandbox_id)],
         )?;
         let boundary = uuid::Uuid::new_v4().simple().to_string();
-        let body = build_multipart(&request.filename, &request.content, &boundary);
+        let body = build_multipart(&request.filename, request.content, &boundary);
         let headers = gateway_headers(&auth, &format!("multipart/form-data; boundary={boundary}"));
         self.request_json(
             Method::Post,
@@ -175,7 +162,7 @@ impl<T: SandboxTransport> PrimeSandboxClient<T> {
             self.request_timeout_or(options.request_timeout),
             gateway_secrets(&auth, self.api_key.as_str()),
             "Sandbox upload",
-            parse_upload_result,
+            move |value| parse_upload_result(&value),
         )
         .await
     }
@@ -261,48 +248,16 @@ fn build_multipart(filename: &str, content: &[u8], boundary: &str) -> Vec<u8> {
     body
 }
 
-/// The upload response contract (TS `uploadFile` parse): `success` must
-/// be exactly true, `size` a non-negative integer, `path` and
-/// `timestamp` non-empty strings.
-fn parse_upload_result(value: serde_json::Value) -> Result<UploadResult, SandboxError> {
-    #[derive(Deserialize)]
-    struct RawUploadResult {
-        success: bool,
-        path: String,
-        size: i64,
-        timestamp: String,
-    }
-    if !value.is_object() {
-        return Err(SandboxError::invalid_response(
-            "Sandbox upload response must be a JSON object",
-        ));
-    }
-    let raw: RawUploadResult = serde_json::from_value(value).map_err(|error| {
-        SandboxError::invalid_response(format!(
-            "Sandbox upload response record is malformed: {error}"
-        ))
-    })?;
-    if !raw.success {
+/// The upload response check: the HTTP status carries the outcome, so
+/// the body is only read for an explicit `success: false`; extra or
+/// missing fields never fail a working upload.
+fn parse_upload_result(value: &serde_json::Value) -> Result<(), SandboxError> {
+    if value.get("success") == Some(&serde_json::Value::Bool(false)) {
         return Err(SandboxError::invalid_response(
             "Sandbox upload response reported failure",
         ));
     }
-    if raw.path.is_empty() || raw.timestamp.is_empty() {
-        return Err(SandboxError::invalid_response(
-            "Sandbox upload response path and timestamp must be non-empty strings",
-        ));
-    }
-    if raw.size < 0 {
-        return Err(SandboxError::invalid_response(
-            "Sandbox upload response size must be non-negative",
-        ));
-    }
-    Ok(UploadResult {
-        success: true,
-        path: raw.path,
-        size: raw.size,
-        timestamp: raw.timestamp,
-    })
+    Ok(())
 }
 
 /// The auth response contract (TS `getSandboxAuth` parse): `snake_case`
@@ -423,39 +378,23 @@ mod tests {
     }
 
     #[test]
-    fn upload_responses_parse_strictly() {
-        let ok = serde_json::json!({
+    fn upload_responses_fail_only_on_an_explicit_failure() {
+        // The HTTP status carries the outcome; the body's extra fields
+        // (path, size, timestamp) are advisory, so their absence never
+        // fails a working upload.
+        assert!(parse_upload_result(&serde_json::json!({
             "success": true,
             "path": "/tmp/x.tar",
             "size": 4,
             "timestamp": "2026-09-16T00:00:00Z",
-        });
+        }))
+        .is_ok());
+        assert!(parse_upload_result(&serde_json::json!({})).is_ok());
+        assert!(parse_upload_result(&serde_json::json!("not an object")).is_ok());
         assert_eq!(
-            parse_upload_result(ok).unwrap(),
-            UploadResult {
-                success: true,
-                path: "/tmp/x.tar".to_string(),
-                size: 4,
-                timestamp: "2026-09-16T00:00:00Z".to_string(),
-            }
-        );
-        let failure = serde_json::json!({
-            "success": false,
-            "path": "/x",
-            "size": 1,
-            "timestamp": "2026-09-16T00:00:00Z",
-        });
-        assert_eq!(
-            parse_upload_result(failure).unwrap_err().code(),
-            SandboxErrorCode::InvalidResponse
-        );
-        let missing_size = serde_json::json!({
-            "success": true,
-            "path": "/x",
-            "timestamp": "2026-09-16T00:00:00Z",
-        });
-        assert_eq!(
-            parse_upload_result(missing_size).unwrap_err().code(),
+            parse_upload_result(&serde_json::json!({ "success": false }))
+                .unwrap_err()
+                .code(),
             SandboxErrorCode::InvalidResponse
         );
     }
