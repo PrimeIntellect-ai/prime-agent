@@ -317,12 +317,13 @@ async fn run_agents_view_flow(
             .as_ref()
             .and_then(|settings| settings.theme())
             .unwrap_or_else(|| base.theme.clone());
-        let theme_context = base
-            .client_settings
-            .as_ref()
-            .map_or_else(pa_tui::theme::ThemeLoadContext::default, |settings| {
-                settings.theme_context()
-            });
+        let theme_context = if let Some(settings) = base.client_settings.clone() {
+            tokio::task::spawn_blocking(move || settings.theme_context())
+                .await
+                .unwrap_or_default()
+        } else {
+            pa_tui::theme::ThemeLoadContext::default()
+        };
         let view_options = pa_tui::agents_view::AgentsViewOptions {
             socket_path: base.socket_path.clone(),
             cwd: base.cwd.clone(),

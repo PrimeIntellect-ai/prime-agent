@@ -1408,6 +1408,53 @@ mod backfill_tests {
         .expect("mock session open and reload outcome complete within ten seconds");
     }
 
+    #[tokio::test]
+    async fn reload_outcome_preserves_invalid_theme_warning_after_success_note() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("reload-theme-warn.sock");
+            let (mut session, server) = mock_session(&socket, mpsc::unbounded_channel().0).await;
+            session.client_settings = Some(std::sync::Arc::new(
+                crate::client_settings::ThemeStubSettings::new(
+                    Some("missing-custom-theme"),
+                    crate::theme::ThemeLoadContext::default(),
+                ),
+            ));
+            let mut view = AgentView::new(crate::theme::Theme::builtin(
+                "prime",
+                crate::theme::ColorMode::TrueColor,
+            ));
+            session.apply_reload_outcome(Ok(None), &mut view).await;
+
+            let statuses: Vec<(&str, crate::chat::StatusKind)> = view
+                .chat
+                .iter()
+                .filter_map(|entry| match entry {
+                    ChatEntry::Status { text, kind } => Some((text.as_str(), kind.clone())),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                statuses.iter().any(|(text, kind)| {
+                    text.contains("Reloaded keybindings, skills, prompts, themes")
+                        && *kind == crate::chat::StatusKind::Info
+                }),
+                "reload confirmation missing: {statuses:?}"
+            );
+            assert!(
+                statuses.iter().any(|(text, kind)| {
+                    text.contains("missing-custom-theme")
+                        && *kind == crate::chat::StatusKind::Warning
+                }),
+                "invalid theme warning was overwritten or dropped: {statuses:?}"
+            );
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("mock session reload theme warning test completes within ten seconds");
+    }
+
     /// The open `/heartbeats` view paints its next-run column from the clock at paint time, so
     /// the 2s countdown tick repaints it.
     #[tokio::test]

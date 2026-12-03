@@ -328,3 +328,43 @@ fn agents_view_loads_custom_theme_from_theme_context() {
         expected.fg_style(crate::theme::ThemeColor::Accent).fg
     );
 }
+
+#[test]
+fn agents_view_surfaces_warning_for_unknown_theme_without_clobbering_status() {
+    let base_options = || AgentsViewOptions {
+        socket_path: PathBuf::from("/tmp/agents-view-test.sock"),
+        cwd: PathBuf::from("/tmp"),
+        session_dir: None,
+        theme: "no-such-theme".to_string(),
+        theme_context: crate::theme::ThemeLoadContext::default(),
+        version: "0.0.0".to_string(),
+        anchor_session_id: None,
+        scope: None,
+        query: None,
+        expanded_ancestors: Vec::new(),
+        selected_row_identity: None,
+        selected_key: None,
+        status_message: None,
+        keybindings: crate::keybindings::KeybindingsManager::new(),
+        show_hardware_cursor: false,
+        incident_notice_state: None,
+        create_config: serde_json::json!({}),
+    };
+
+    let mode = AgentsViewMode::new(base_options());
+    let status = mode
+        .status
+        .as_ref()
+        .expect("unknown theme surfaces a warning status");
+    assert!(
+        status.text().contains("no-such-theme"),
+        "unexpected warning text: {}",
+        status.text()
+    );
+    assert_eq!(status.tone(), StatusTone::Warning);
+
+    let mut with_explicit = base_options();
+    with_explicit.status_message = Some("explicit status".to_string());
+    let mode = AgentsViewMode::new(with_explicit);
+    assert_eq!(mode.status_text(), Some("explicit status"));
+}

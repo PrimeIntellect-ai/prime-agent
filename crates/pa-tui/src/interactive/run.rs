@@ -239,13 +239,15 @@ async fn run_interactive_surface(
 
     // The view and the terminal surface come up BEFORE the session attach: the pane paints the
     // startup chrome immediately, and the transcript renders when the snapshot lands.
-    let theme_ctx = options
-        .client_settings
-        .as_ref()
-        .map_or_else(crate::theme::ThemeLoadContext::default, |settings| {
-            settings.theme_context()
-        });
-    let loaded_theme = crate::app::load_theme_with_warning(&options.theme, &theme_ctx);
+    let theme_ctx = if let Some(settings) = options.client_settings.clone() {
+        tokio::task::spawn_blocking(move || settings.theme_context())
+            .await
+            .unwrap_or_default()
+    } else {
+        crate::theme::ThemeLoadContext::default()
+    };
+    let theme_name = resolve_startup_theme_name(&options.theme, options.client_settings.as_deref());
+    let loaded_theme = crate::app::load_theme_with_warning(&theme_name, &theme_ctx);
     let theme_warning = loaded_theme.warning;
     let mut view = AgentView::new(loaded_theme.theme);
     view.code_block_indent = options.code_block_indent.clone();
@@ -1951,13 +1953,41 @@ async fn run_interactive_surface(
     Ok(outcome)
 }
 
+/// Resolve the theme name for a chat surface open/reopen: prefer the live
+/// persisted setting so switching themes in `/settings` carries over when
+/// reopening a chat from the agents view instead of snapping back to the
+/// process-startup `options.theme`.
+fn resolve_startup_theme_name(
+    fallback: &str,
+    settings: Option<&dyn crate::client_settings::ClientSettings>,
+) -> String {
+    settings
+        .and_then(crate::client_settings::ClientSettings::theme)
+        .unwrap_or_else(|| fallback.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The boundary the select arms is always the current phase's
-    /// 80ms edge — the wake must precede the phase change it observes
-    /// (an off-by-one parks the loop for a whole boundary). Samples sit
+    #[test]
+    fn startup_theme_prefers_live_client_settings_over_stale_option() {
+        let live = crate::client_settings::ThemeStubSettings::new(
+            Some("custom-live"),
+            crate::theme::ThemeLoadContext::default(),
+        );
+        assert_eq!(
+            resolve_startup_theme_name("prime", Some(&live)),
+            "custom-live"
+        );
+
+        let unset = crate::client_settings::ThemeStubSettings::new(
+            None,
+            crate::theme::ThemeLoadContext::default(),
+        );
+        assert_eq!(resolve_startup_theme_name("prime", Some(&unset)), "prime");
+        assert_eq!(resolve_startup_theme_name("prime", None), "prime");
+    }
     /// at least a millisecond inside their phase because `Instant`
     /// round-trips can lose sub-millisecond ticks on the platform
     /// clock, and the phase is floored from whole milliseconds.

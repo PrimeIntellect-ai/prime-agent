@@ -34,6 +34,15 @@ impl SessionUi {
             })
     }
 
+    async fn refresh_theme_context(&self) -> crate::theme::ThemeLoadContext {
+        let Some(settings) = self.client_settings.clone() else {
+            return crate::theme::ThemeLoadContext::default();
+        };
+        tokio::task::spawn_blocking(move || settings.refresh_theme_context())
+            .await
+            .unwrap_or_default()
+    }
+
     /// The shipped CHANGELOG.md path: the package directory (`PI_PACKAGE_DIR`
     /// wins, else the running executable's directory) plus `CHANGELOG.md`.
     pub(super) fn changelog_path() -> std::path::PathBuf {
@@ -268,7 +277,7 @@ impl SessionUi {
             // No settings seam: the tier row reads "default", never a blank value.
             values.default_service_tier = "default".to_string();
         }
-        let theme_ctx = self.resolved_theme_context();
+        let theme_ctx = self.refresh_theme_context().await;
         values.available_themes = crate::theme::available_theme_names(&theme_ctx);
         let rows = crate::settings_menu::settings_menu_rows(&values);
         view.overlay = Some(Overlay::Settings(crate::settings_menu::SettingsMenu::new(
@@ -854,15 +863,16 @@ impl SessionUi {
                 let mut keybindings = view.editor.keybindings().clone();
                 keybindings.reload();
                 view.editor.set_keybindings(keybindings);
-                if let Some(settings) = &self.client_settings {
-                    if let Some(name) = settings.theme() {
-                        let theme_ctx = self.resolved_theme_context();
-                        let loaded = crate::app::load_theme_with_warning(&name, &theme_ctx);
-                        view.theme = loaded.theme;
-                        if let Some(warning) = loaded.warning {
-                            self.note_as(&warning, StatusKind::Warning, view);
-                        }
-                    }
+                let mut theme_warning = None;
+                let theme_name = self
+                    .client_settings
+                    .as_ref()
+                    .and_then(|settings| settings.theme());
+                let theme_ctx = self.refresh_theme_context().await;
+                if let Some(name) = theme_name {
+                    let loaded = crate::app::load_theme_with_warning(&name, &theme_ctx);
+                    view.theme = loaded.theme;
+                    theme_warning = loaded.warning;
                 }
                 // Mark the client's cached model catalog stale and pull the
                 // daemon's freshly force-refreshed snapshot.
@@ -883,6 +893,15 @@ impl SessionUi {
                     None => {
                         self.note("Reloaded keybindings, skills, prompts, themes", view);
                     }
+                }
+                if let Some(warning) = theme_warning {
+                    // Push as a separate row after the reload status so the
+                    // confirmation note never overwrites the warning.
+                    view.push_entry(crate::chat::ChatEntry::Status {
+                        text: warning,
+                        kind: StatusKind::Warning,
+                    });
+                    self.last_status_index = None;
                 }
             }
             Err(error) => {

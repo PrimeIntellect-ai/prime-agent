@@ -32,17 +32,22 @@ pub fn git_dependency_install_args(configured: Option<&Vec<String>>) -> Vec<Stri
     }
 }
 
+/// Timeout for local `npm root -g` / `bun pm bin -g` probes so a stalled
+/// package manager cannot hang resource resolution indefinitely.
+const GLOBAL_NPM_ROOT_TIMEOUT_MS: u64 = 5_000;
+
 /// Ask npm for the global module root (`npm root -g`; bun uses its own
 /// layout). The caller caches per npm-command identity.
 pub fn discover_global_npm_root(command: &str, args: &[String]) -> Result<PathBuf> {
     let mut full_args = args.to_vec();
+    let timeout = Some(std::time::Duration::from_millis(GLOBAL_NPM_ROOT_TIMEOUT_MS));
     if command == "bun" {
         full_args.extend(["pm".to_string(), "bin".to_string(), "-g".to_string()]);
         let bin_dir = run_command_capture(
             command,
             &full_args.iter().map(String::as_str).collect::<Vec<_>>(),
             None,
-            None,
+            timeout,
             &[],
         )?;
         let bin_dir = PathBuf::from(bin_dir.trim());
@@ -58,7 +63,7 @@ pub fn discover_global_npm_root(command: &str, args: &[String]) -> Result<PathBu
             command,
             &full_args.iter().map(String::as_str).collect::<Vec<_>>(),
             None,
-            None,
+            timeout,
             &[],
         )?;
         Ok(PathBuf::from(root.trim()))

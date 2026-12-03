@@ -92,7 +92,7 @@ pub struct PackageManager {
     agent_dir: PathBuf,
     settings: SettingsManager,
     progress: Option<ProgressCallback>,
-    global_npm_root: Option<PathBuf>,
+    global_npm_root: std::sync::OnceLock<PathBuf>,
     /// `None` disables built-in skills entirely.
     bundled_skills_dir: Option<PathBuf>,
     extra_builtin_skill_overrides: Vec<String>,
@@ -125,7 +125,7 @@ impl PackageManager {
             agent_dir: options.agent_dir,
             settings: options.settings,
             progress: None,
-            global_npm_root: None,
+            global_npm_root: std::sync::OnceLock::new(),
             bundled_skills_dir,
             extra_builtin_skill_overrides: options.extra_builtin_skill_overrides,
         }
@@ -518,11 +518,12 @@ impl PackageManager {
     }
 
     pub(super) fn global_npm_root(&self) -> Result<PathBuf> {
-        if let Some(root) = &self.global_npm_root {
+        if let Some(root) = self.global_npm_root.get() {
             return Ok(root.clone());
         }
         let (program, args) = npm::npm_command(self.settings.settings().npm_command.as_ref());
         let root = npm::discover_global_npm_root(&program, &args)?;
+        let _ = self.global_npm_root.set(root.clone());
         Ok(root)
     }
 
