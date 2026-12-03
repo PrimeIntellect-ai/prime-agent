@@ -197,6 +197,10 @@ pub struct AgentSessionEngine {
     core_state: std::sync::Mutex<core_state::CoreSessionState>,
     threshold_yielded: Arc<std::sync::atomic::AtomicBool>,
     threshold_checks_enabled: Arc<std::sync::atomic::AtomicBool>,
+    /// Snapshot `(leaf_id, live_message_count)` recorded when an automatic
+    /// threshold check skipped as `TooShort`; suppresses duplicate checks while
+    /// history is unchanged and clears automatically once the transcript grows.
+    pub(crate) too_short_skip_snapshot: std::sync::Mutex<Option<(Option<String>, usize)>>,
     /// The build gate: at most one `build_session` in flight; the eager build
     /// and the first demand seam meet at one build.
     pub(crate) session_build: tokio::sync::Mutex<()>,
