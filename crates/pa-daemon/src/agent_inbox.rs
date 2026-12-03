@@ -26,14 +26,32 @@ impl AgentSessionEngine {
     /// The inbox store for the current session file, opened and
     /// published on first use (see [`Self::open_inbox_at`]). Runs when a
     /// session opens (create, replacement), so notices route into the
-    /// inbox before the first build, and at every build of an open session.
+    /// inbox before the first build.
     pub(crate) fn open_inbox(&self) -> Arc<SessionInbox> {
-        let session_file = self
-            .session_file
+        self.open_inbox_at(self.current_session_file().as_deref())
+    }
+
+    /// The store a session build hands the kernel: the published store
+    /// while the session is closed (a replacement points it at the new
+    /// session before the session file moves), else the current session
+    /// file's. The closed check runs under the slot's lock, and a
+    /// replacement marks the session closed before it swaps the slot, so a
+    /// build never reopens the outgoing journal over the new session's
+    /// store.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the inbox slot lock is poisoned.
+    pub(crate) fn build_inbox(&self) -> Arc<SessionInbox> {
+        let session_file = self.current_session_file();
+        let mut slot = self
+            .inbox
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        self.open_inbox_at(session_file.as_deref())
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, open)) = slot.as_ref().filter(|_| self.session_is_closed()) {
+            return Arc::clone(open);
+        }
+        self.publish_inbox(&mut slot, session_file.as_deref())
     }
 
     /// The inbox store for one session file (`None`: an in-memory
@@ -45,12 +63,27 @@ impl AgentSessionEngine {
     ///
     /// Panics when the inbox slot lock is poisoned.
     pub(crate) fn open_inbox_at(&self, session_file: Option<&Path>) -> Arc<SessionInbox> {
-        let dir = session_file
-            .and_then(pa_core::session_engine::harness_digest::session_artifact_dir_for_log);
         let mut slot = self
             .inbox
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.publish_inbox(&mut slot, session_file)
+    }
+
+    fn current_session_file(&self) -> Option<std::path::PathBuf> {
+        self.session_file
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn publish_inbox(
+        &self,
+        slot: &mut Option<(Option<std::path::PathBuf>, Arc<SessionInbox>)>,
+        session_file: Option<&Path>,
+    ) -> Arc<SessionInbox> {
+        let dir = session_file
+            .and_then(pa_core::session_engine::harness_digest::session_artifact_dir_for_log);
         if let Some((_, open)) = slot.as_ref().filter(|(open_dir, _)| *open_dir == dir) {
             return Arc::clone(open);
         }

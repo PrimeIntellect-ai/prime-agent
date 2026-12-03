@@ -562,11 +562,6 @@ impl Worker {
             core.child_script.clone_from(&child_script);
             (self.summary_locked(&core, inputs), rlm_depth)
         };
-        // Mail that waited while the session was closed (or arrived
-        // before this worker) gets one arrival notice now.
-        if let Some(router) = &self.inbox_router {
-            router.announce_waiting();
-        }
         // The engine's agent-level queues drain per the same modes the
         // worker lane delivers by.
         self.engine
@@ -642,6 +637,12 @@ impl Worker {
                 pa_core::models::ModelRegistry::create(auth, agent_dir.join("models.json"));
             let _ = registry.refresh_available_models().await;
         });
+        // Mail that waited while the session was closed (or arrived
+        // before this worker) gets one arrival notice, once the session's
+        // identity and queue modes are bound.
+        if let Some(router) = &self.inbox_router {
+            router.announce_waiting();
+        }
         self.work_notify.notify_one();
         // Warm the context-tree cache at session open, so an early `/context`
         // answers from it instead of walking the artifact tree inline.
