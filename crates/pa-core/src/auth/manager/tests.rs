@@ -1412,3 +1412,273 @@ fn a_failed_refresh_with_an_environment_key_resolves() {
     .unwrap();
     assert!(registry.get_api_key_and_headers(&model, None).ok);
 }
+
+#[test]
+fn refresh_oauth_reloads_latest_refresh_token_after_waiting_on_flight() {
+    // Caller 1 refreshes R1 -> (A2, R2, expires = now + 5s).
+    // Caller 2 entered refresh_oauth_ahead(now + 60s) with pre-lock data holding R1,
+    // waited on the flight, and still needs a refresh because A2 expires before now + 60s.
+    // Caller 2 MUST re-read the post-lock credential and pass R2, never stale R1.
+    struct RotatingOAuth {
+        seen_refresh_tokens: std::sync::Mutex<Vec<String>>,
+        first_entered: std::sync::Barrier,
+    }
+
+    impl OAuthIntegration for RotatingOAuth {
+        fn api_key_for(&self, _provider: &str, credential: &AuthCredential) -> Option<String> {
+            match credential {
+                AuthCredential::Oauth { access, .. } => Some(access.clone()),
+                _ => None,
+            }
+        }
+
+        fn refresh(
+            &self,
+            provider_id: &str,
+            credentials: &AuthStorageData,
+        ) -> Result<AuthCredential, String> {
+            let Some(AuthCredential::Oauth {
+                refresh: Some(token),
+                ..
+            }) = credentials.credential(provider_id)
+            else {
+                return Err("missing oauth refresh token".to_string());
+            };
+            let call_idx = {
+                let mut seen = self.seen_refresh_tokens.lock().unwrap();
+                seen.push(token);
+                seen.len()
+            };
+            if call_idx == 1 {
+                self.first_entered.wait();
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                Ok(AuthCredential::Oauth {
+                    access: "a-2".into(),
+                    refresh: Some("r-2".into()),
+                    expires: now_epoch_ms() + 5_000,
+                    account_id: None,
+                    enterprise_url: None,
+                    endpoint: None,
+                    token_endpoint: None,
+                    client_id: None,
+                    resource: None,
+                    issuer: None,
+                    audience_mode: None,
+                })
+            } else {
+                Ok(AuthCredential::Oauth {
+                    access: "a-3".into(),
+                    refresh: Some("r-3".into()),
+                    expires: now_epoch_ms() + 3_600_000,
+                    account_id: None,
+                    enterprise_url: None,
+                    endpoint: None,
+                    token_endpoint: None,
+                    client_id: None,
+                    resource: None,
+                    issuer: None,
+                    audience_mode: None,
+                })
+            }
+        }
+    }
+
+    let provider = "mcp:notion-stale-reload-test";
+    let oauth = Arc::new(RotatingOAuth {
+        seen_refresh_tokens: std::sync::Mutex::new(Vec::new()),
+        first_entered: std::sync::Barrier::new(2),
+    });
+    let initial = AuthCredential::Oauth {
+        access: "a-1".into(),
+        refresh: Some("r-1".into()),
+        expires: now_epoch_ms() - 1_000,
+        account_id: None,
+        enterprise_url: None,
+        endpoint: None,
+        token_endpoint: None,
+        client_id: None,
+        resource: None,
+        issuer: None,
+        audience_mode: None,
+    };
+    let backend: Arc<dyn crate::auth::storage::AuthStorageBackend> =
+        Arc::new(crate::auth::storage::InMemoryAuthStorageBackend::default());
+    let mut seed = AuthStorageData::default();
+    seed.insert(provider, &initial);
+    let seed_json = serde_json::to_string_pretty(&seed.0).unwrap();
+    backend
+        .with_lock(&mut |_| Ok(((), Some(seed_json.clone()))))
+        .unwrap();
+
+    let b1 = Arc::clone(&backend);
+    let o1 = Arc::clone(&oauth) as Arc<dyn OAuthIntegration>;
+    let t1 = std::thread::spawn(move || {
+        let mut auth = AuthStorage::from_storage(b1, o1);
+        auth.get_api_key(provider)
+    });
+
+    // Wait until t1 is inside the first refresh flight (before it commits R2),
+    // then start t2 so t2's unlocked LOAD reads R1 and blocks on the flight lock.
+    oauth.first_entered.wait();
+    let o2 = Arc::clone(&oauth) as Arc<dyn OAuthIntegration>;
+    let mut auth2 = AuthStorage::from_storage(Arc::clone(&backend), o2);
+    let refreshed2 = auth2.refresh_oauth_ahead(provider, now_epoch_ms() + 60_000);
+    let key1 = t1.join().unwrap();
+    assert_eq!(key1.as_deref(), Some("a-2"));
+    assert!(refreshed2.is_some());
+
+    let observed = oauth.seen_refresh_tokens.lock().unwrap().clone();
+    assert_eq!(
+        observed,
+        vec!["r-1".to_string(), "r-2".to_string()],
+        "second refresh must use the rotated R2 reloaded after waiting on the flight, never stale R1"
+    );
+}
+
+#[test]
+fn cross_process_oauth_refresh_serializes_rotating_refresh_tokens() {
+    // Real two-process race against the same file-backed auth.json:
+    // Both OS processes observe the same expired OAuth credential with R1 and call
+    // get_api_key("mcp:notion") concurrently. Exactly ONE process may execute the
+    // refresh (rotating R1 -> R2); the other MUST wait on the cross-process refresh
+    // lock, reload auth.json, and reuse the fresh token without double-spending R1.
+    const CHILD_DIR_ENV: &str = "PA_TEST_CROSS_PROCESS_REFRESH_DIR";
+    const PROVIDER: &str = "mcp:notion";
+
+    struct RecordingFileOAuth {
+        log_path: std::path::PathBuf,
+        ready_path: Option<std::path::PathBuf>,
+        delay_ms: u64,
+    }
+
+    impl OAuthIntegration for RecordingFileOAuth {
+        fn api_key_for(&self, _provider: &str, credential: &AuthCredential) -> Option<String> {
+            match credential {
+                AuthCredential::Oauth { access, .. } => Some(access.clone()),
+                _ => None,
+            }
+        }
+
+        fn refresh(
+            &self,
+            provider_id: &str,
+            credentials: &AuthStorageData,
+        ) -> Result<AuthCredential, String> {
+            use std::io::Write as _;
+            let Some(AuthCredential::Oauth {
+                refresh: Some(token),
+                ..
+            }) = credentials.credential(provider_id)
+            else {
+                return Err("missing oauth refresh token".to_string());
+            };
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.log_path)
+                .unwrap();
+            writeln!(file, "{} {token}", std::process::id()).unwrap();
+            let _ = file.flush();
+            if let Some(ready) = &self.ready_path {
+                let _ = std::fs::write(ready, "in-flight");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(self.delay_ms));
+            Ok(AuthCredential::Oauth {
+                access: format!("fresh-from-{}", std::process::id()),
+                refresh: Some("r-2".into()),
+                expires: now_epoch_ms() + 3_600_000,
+                account_id: None,
+                enterprise_url: None,
+                endpoint: Some("https://mcp.notion.com/mcp".into()),
+                token_endpoint: Some("https://mcp.notion.com/token".into()),
+                client_id: Some("notion-client".into()),
+                resource: None,
+                issuer: None,
+                audience_mode: None,
+            })
+        }
+    }
+
+    if let Ok(dir) = std::env::var(CHILD_DIR_ENV) {
+        let dir = std::path::PathBuf::from(dir);
+        let oauth = Arc::new(RecordingFileOAuth {
+            log_path: dir.join("refresh-calls.log"),
+            ready_path: Some(dir.join("child-in-flight")),
+            delay_ms: 400,
+        });
+        let mut auth = AuthStorage::create_with_oauth(&dir, oauth);
+        let key = auth.get_api_key(PROVIDER);
+        assert!(key.is_some(), "child must obtain a fresh access token");
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = dir.path().join("refresh-calls.log");
+    let ready_path = dir.path().join("child-in-flight");
+    {
+        let mut seed = AuthStorage::create(dir.path());
+        seed.set(
+            PROVIDER,
+            AuthCredential::Oauth {
+                access: "expired-access".into(),
+                refresh: Some("r-1".into()),
+                expires: 1,
+                account_id: None,
+                enterprise_url: None,
+                endpoint: Some("https://mcp.notion.com/mcp".into()),
+                token_endpoint: Some("https://mcp.notion.com/token".into()),
+                client_id: Some("notion-client".into()),
+                resource: None,
+                issuer: None,
+                audience_mode: None,
+            },
+        );
+    }
+
+    let exe = std::env::current_exe().unwrap();
+    let mut child = std::process::Command::new(exe)
+        .arg("--exact")
+        .arg("auth::manager::tests::cross_process_oauth_refresh_serializes_rotating_refresh_tokens")
+        .arg("--nocapture")
+        .env(CHILD_DIR_ENV, dir.path())
+        .spawn()
+        .expect("spawn child process");
+
+    // Wait until the child is actively inside its token refresh HTTP window.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !ready_path.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "child process never entered refresh"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    // Parent OS process tries to resolve the same expired MCP OAuth token mid-flight.
+    let oauth = Arc::new(RecordingFileOAuth {
+        log_path: log_path.clone(),
+        ready_path: None,
+        delay_ms: 0,
+    });
+    let mut parent_auth = AuthStorage::create_with_oauth(dir.path(), oauth);
+    let parent_key = parent_auth.get_api_key(PROVIDER);
+    let status = child.wait().expect("wait for child");
+    assert!(status.success(), "child process failed: {status}");
+
+    let expected_access = format!("fresh-from-{}", child.id());
+    assert_eq!(
+        parent_key.as_deref(),
+        Some(expected_access.as_str()),
+        "parent process must wait for child's refresh and reuse its fresh token"
+    );
+    let calls: Vec<String> = std::fs::read_to_string(&log_path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        calls.len(),
+        1,
+        "exactly one OS process must spend single-use refresh token R1; saw calls: {calls:?}"
+    );
+}

@@ -656,6 +656,10 @@ fn logout_blocking(provider_row: &ProviderRow, agent_dir: &Path) -> ProviderAuth
     if let Some(error) = auth.drain_errors().pop() {
         return ProviderAuthOutcome::Error(format!("Logout failed: {error}"));
     }
+    if let Some(server) = provider_row.id.strip_prefix("mcp:") {
+        let _ = crate::mcp_login::cli_mcp_manager(agent_dir, agent_dir)
+            .remove_connection_record(server);
+    }
     match provider_row.auth_type {
         AuthType::Oauth => ProviderAuthOutcome::Status(format!(
             "Logged out of {}",

@@ -136,8 +136,7 @@ impl McpConnectionStore {
 
     /// Insert or update one record (locked read-modify-write: the on-disk state wins
     /// for every OTHER id first).
-    #[cfg(test)]
-    pub fn upsert(&mut self, record: &McpConnectionRecord) -> Result<(), anyhow::Error> {
+    pub(crate) fn upsert(&mut self, record: &McpConnectionRecord) -> Result<(), anyhow::Error> {
         self.with_disk_state(|records| {
             records.insert(record.connection_id.clone(), record.clone());
         })

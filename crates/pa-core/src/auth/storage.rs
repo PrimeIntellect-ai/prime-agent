@@ -317,6 +317,7 @@ impl AuthStorageBackend for FileAuthStorageBackend {
     /// fetch plus the write: 150 attempts at 100ms; a peer that cannot
     /// take the lock serves the stored credential instead.
     fn refresh_lock(&self, provider: &str) -> Result<Option<RefreshLock>> {
+        self.ensure_parent_dir()?;
         let mut refresh_file = self.auth_path.as_os_str().to_os_string();
         refresh_file.push(".refresh.");
         // The per-provider lock-file key: a short FNV-1a hash, stable and
@@ -531,6 +532,47 @@ mod tests {
         assert_eq!(
             backend.read().unwrap().as_deref(),
             Some(r#"{ "written": "locally" }"#)
+        );
+    }
+
+    #[test]
+    fn refresh_lock_is_per_provider_and_never_blocks_the_document_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        let backend = FileAuthStorageBackend::new(&path);
+
+        let notion_guard = backend
+            .refresh_lock("mcp:notion")
+            .unwrap()
+            .expect("file backend returns a refresh lock guard");
+
+        // Another provider's refresh lock is independent and acquires immediately.
+        let granola_guard = backend
+            .refresh_lock("mcp:granola")
+            .unwrap()
+            .expect("independent provider acquires immediately");
+        drop(granola_guard);
+
+        // The document lock (`with_lock`) stays unblocked while a refresh lock is held.
+        backend
+            .with_lock(&mut |_| Ok(((), Some(r#"{ "other": "ok" }"#.to_string()))))
+            .unwrap();
+
+        // A second acquirer for the same provider waits until the first guard drops.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let peer_thread = std::thread::spawn(move || {
+            let other = FileAuthStorageBackend::new(&path);
+            let t0 = std::time::Instant::now();
+            let _guard = other.refresh_lock("mcp:notion").unwrap().unwrap();
+            tx.send(t0.elapsed()).unwrap();
+        });
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        drop(notion_guard);
+        let elapsed = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        peer_thread.join().unwrap();
+        assert!(
+            elapsed >= std::time::Duration::from_millis(100),
+            "same-provider refresh lock must wait for holder release; waited {elapsed:?}"
         );
     }
 }
