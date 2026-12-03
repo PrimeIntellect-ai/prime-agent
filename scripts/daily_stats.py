@@ -88,28 +88,48 @@ def parse_results(response, day):
     by_metric = {}
     for index, raw_result in enumerate(results):
         result = raw_result[0] if (isinstance(raw_result, list) and len(raw_result) == 1) else raw_result
-        if not isinstance(result, dict) or not isinstance(result.get("action"), dict):
-            action_shape = (
-                f", action={_describe_shape(result.get('action'))}"
-                if isinstance(result, dict)
-                else ""
-            )
+        if not isinstance(result, dict):
             raise ReportError(
                 f"PostHog returned an unexpected metric shape "
-                f"(index={index}, item={_describe_shape(raw_result)}{action_shape})."
+                f"(index={index}, item={_describe_shape(raw_result)})."
             )
-        action = result.get("action", {})
-        order = action.get("order")
+        action = result.get("action")
+        if action is not None and not isinstance(action, dict):
+            raise ReportError(
+                f"PostHog returned an unexpected metric shape "
+                f"(index={index}, item={_describe_shape(raw_result)}, "
+                f"action={_describe_shape(action)})."
+            )
+        if action is None and ("order" not in result or "custom_name" not in result):
+            raise ReportError(
+                f"PostHog returned an unexpected metric shape "
+                f"(index={index}, item={_describe_shape(raw_result)}, "
+                f"action={_describe_shape(action)})."
+            )
+        if isinstance(action, dict):
+            if "order" in result and "order" in action and result["order"] != action["order"]:
+                raise ReportError("PostHog metric series order is missing or invalid.")
+            if ("custom_name" in result and "custom_name" in action and
+                    result["custom_name"] != action["custom_name"]):
+                raise ReportError("PostHog metric series is duplicated or mislabeled.")
+            order = action["order"] if "order" in action else result.get("order")
+            custom_name = (
+                action["custom_name"] if "custom_name" in action else result.get("custom_name")
+            )
+        else:
+            order = result.get("order")
+            custom_name = result.get("custom_name")
         if type(order) is not int or not 0 <= order < len(METRICS):
             raise ReportError("PostHog metric series order is missing or invalid.")
         name = METRICS[order]
-        if name in by_metric or action.get("custom_name") != name:
+        if name in by_metric or custom_name != name:
             raise ReportError("PostHog metric series is duplicated or mislabeled.")
-        expected = build_query(day)["series"][order]
-        if (action.get("id") != expected["event"] or
-                action.get("math") != expected["math"] or
-                action.get("math_property") != expected.get("math_property")):
-            raise ReportError("PostHog returned an unexpected aggregation.")
+        if isinstance(action, dict):
+            expected = build_query(day)["series"][order]
+            if (action.get("id") != expected["event"] or
+                    action.get("math") != expected["math"] or
+                    action.get("math_property") != expected.get("math_property")):
+                raise ReportError("PostHog returned an unexpected aggregation.")
         days, values = result.get("days", []), result.get("data", [])
         if (not isinstance(days, list) or not isinstance(values, list) or
                 len(days) != len(values) or not days):
