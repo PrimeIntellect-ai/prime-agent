@@ -719,9 +719,14 @@ mod tests {
     #[tokio::test]
     async fn shell_runner_snapshot_tracks_workspace_changes() {
         let dir = tempfile::TempDir::new().unwrap();
+        let empty_gitconfig = dir.path().join(".gitconfig-empty");
         let run = |args: &[&str]| {
             let mut command = std::process::Command::new("git");
-            command.args(args).current_dir(dir.path());
+            command
+                .args(args)
+                .current_dir(dir.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", &empty_gitconfig);
             command
                 .output()
                 .map(|output| {
@@ -785,12 +790,14 @@ mod tests {
             std::fs::write(path, text).unwrap();
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         };
+        let empty_gitconfig = root.path().join(".gitconfig-empty");
         let git = |dir: &Path, args: &[&str]| {
             let mut command = std::process::Command::new("git");
             command
                 .args(args)
                 .current_dir(dir)
                 .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", &empty_gitconfig)
                 .env("GIT_AUTHOR_NAME", "t")
                 .env("GIT_AUTHOR_EMAIL", "t@e")
                 .env("GIT_COMMITTER_NAME", "t")
@@ -939,12 +946,15 @@ mod tests {
     #[tokio::test]
     async fn snapshot_tracks_edits_inside_a_submodule() {
         let root = tempfile::TempDir::new().unwrap();
+        let empty_gitconfig = root.path().join(".gitconfig-empty");
         let git = |dir: &Path, args: &[&str]| {
             let status = std::process::Command::new("git")
                 .args(["-c", "user.name=t", "-c", "user.email=t@e"])
                 .args(["-c", "protocol.file.allow=always"])
                 .args(args)
                 .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", &empty_gitconfig)
                 .status()
                 .unwrap();
             assert!(status.success(), "git {args:?}");
