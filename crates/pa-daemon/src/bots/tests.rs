@@ -832,6 +832,19 @@ impl BotPlatform for FakePlatform {
     }
 }
 
+/// The local-tarball override for one test. The variable is
+/// process-global, and a parallel test's install can resolve it while
+/// this test runs and read the file after this test's dir is gone, so
+/// the tarball lives in a directory that outlives the test.
+fn local_tarball_override(bytes: &[u8]) -> crate::test_support::KernelEnvOverride {
+    let tarball = tempfile::tempdir().unwrap().keep().join("bot.tar.gz");
+    std::fs::write(&tarball, bytes).unwrap();
+    crate::test_support::KernelEnvOverride::apply(&[(
+        version::TARBALL_OVERRIDE_ENV,
+        Some(tarball.display().to_string()),
+    )])
+}
+
 pub(crate) fn setup() -> (tempfile::TempDir, Arc<FakePlatform>, BotManager) {
     let dir = tempfile::tempdir().unwrap();
     let platform = Arc::new(FakePlatform::default());
@@ -2957,14 +2970,9 @@ async fn a_failed_install_fails_spawn_and_cleans_up() {
 /// One test, one environment override: the tarball variable is global.
 #[tokio::test(start_paused = true)]
 async fn a_local_tarball_rides_the_upload_endpoint_or_the_exec_stream() {
-    let (dir, platform, manager) = setup();
+    let (_dir, platform, manager) = setup();
     let bytes = b"not really a tarball".to_vec();
-    let tarball = dir.path().join("bot.tar.gz");
-    std::fs::write(&tarball, &bytes).unwrap();
-    let _env = crate::test_support::KernelEnvOverride::apply(&[(
-        version::TARBALL_OVERRIDE_ENV,
-        Some(tarball.display().to_string()),
-    )]);
+    let _env = local_tarball_override(&bytes);
 
     let spawned = manager.spawn(&spec("bot-tarball")).await.unwrap();
 
@@ -3017,12 +3025,7 @@ async fn only_a_spawning_bot_checks_its_guest_tarball_copy() {
     // empty `auth.json` and the helper would skip its write.
     guest_auth(dir.path());
     let bytes = b"not really a tarball".to_vec();
-    let tarball = dir.path().join("bot.tar.gz");
-    std::fs::write(&tarball, &bytes).unwrap();
-    let _env = crate::test_support::KernelEnvOverride::apply(&[(
-        version::TARBALL_OVERRIDE_ENV,
-        Some(tarball.display().to_string()),
-    )]);
+    let _env = local_tarball_override(&bytes);
 
     // A plain bot: spawn (install), pause, lose the sandbox, restore.
     let spawned = manager.spawn(&spec("bot-plain")).await.unwrap();
@@ -3076,12 +3079,7 @@ async fn allow_spawns_restores_the_guest_tarball_copy() {
     guest_auth(dir.path());
     platform.state().key_hosts = 1;
     let bytes = b"not really a tarball".to_vec();
-    let tarball = dir.path().join("bot.tar.gz");
-    std::fs::write(&tarball, &bytes).unwrap();
-    let _env = crate::test_support::KernelEnvOverride::apply(&[(
-        version::TARBALL_OVERRIDE_ENV,
-        Some(tarball.display().to_string()),
-    )]);
+    let _env = local_tarball_override(&bytes);
     manager.spawn(&spec("bot-a")).await.unwrap();
     // The guest lost its tarball copy.
     platform.state().tarball_missing = true;
@@ -3145,12 +3143,7 @@ async fn a_failed_tarball_restore_refuses_the_grant() {
     let (dir, platform, manager) = setup();
     guest_auth(dir.path());
     platform.state().key_hosts = 1;
-    let tarball = dir.path().join("bot.tar.gz");
-    std::fs::write(&tarball, b"not really a tarball").unwrap();
-    let _env = crate::test_support::KernelEnvOverride::apply(&[(
-        version::TARBALL_OVERRIDE_ENV,
-        Some(tarball.display().to_string()),
-    )]);
+    let _env = local_tarball_override(b"not really a tarball");
     manager.spawn(&spec("bot-a")).await.unwrap();
     platform.state().tarball_missing = true;
     // The transfer endpoint refuses, and so does the exec-stream fallback
