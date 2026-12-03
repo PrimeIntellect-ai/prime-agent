@@ -136,6 +136,55 @@ class McpIntegrationTest(unittest.TestCase):
         self.assertNotIsInstance(ctx.exception, NotEnabled)
         self.assertIn("refresh", str(ctx.exception).lower())
 
+    def test_unexpired_token_in_skew_used_when_proactive_refresh_fails(self):
+        # Token is inside the 30s skew window but still unexpired: when proactive
+        # refresh fails (e.g. HTTP 500 or missing refresh token), fall back to the
+        # unexpired access token instead of aborting or raising NotEnabled.
+        self._write_auth(
+            {"type": "oauth", "access": "still-valid", "refresh": "r", "expires": (time.time() + 15) * 1000}
+        )
+
+        async def failing_host_request(req_type, payload):
+            self.assertEqual(req_type, "mcp.refresh")
+            raise RuntimeError("transient 500")
+
+        with mock.patch.object(mcp_base, "host_request", failing_host_request):
+            self.assertEqual(_run(_Integration()._resolve_token()), "still-valid")
+
+    def test_unexpired_token_in_skew_used_when_refresh_returns_ok_without_extending(self):
+        # Even if mcp.refresh succeeds with a short-lived token (or no-op) whose
+        # expiry stays inside the 30s skew window, an unexpired access token must
+        # still be used instead of raising NotEnabled.
+        self._write_auth(
+            {"type": "oauth", "access": "short-lived", "expires": (time.time() + 15) * 1000}
+        )
+
+        async def ok_host_request(req_type, payload):
+            self.assertEqual(req_type, "mcp.refresh")
+            return {}
+
+        with mock.patch.object(mcp_base, "host_request", ok_host_request):
+            self.assertEqual(_run(_Integration()._resolve_token()), "short-lived")
+
+    def test_token_expiring_during_failed_refresh_raises_recoverable_error_not_not_enabled(self):
+        # If the token expires while proactive mcp.refresh is failing, the error
+        # must remain a recoverable refresh RuntimeError, never NotEnabled.
+        self._write_auth(
+            {"type": "oauth", "access": "dying", "refresh": "r", "expires": (time.time() + 15) * 1000}
+        )
+
+        async def failing_host_request(req_type, payload):
+            self._write_auth(
+                {"type": "oauth", "access": "dying", "refresh": "r", "expires": (time.time() - 1) * 1000}
+            )
+            raise RuntimeError("transient 500")
+
+        with mock.patch.object(mcp_base, "host_request", failing_host_request):
+            with self.assertRaises(RuntimeError) as ctx:
+                _run(_Integration()._resolve_token())
+        self.assertNotIsInstance(ctx.exception, NotEnabled)
+        self.assertIn("refresh", str(ctx.exception).lower())
+
     def test_bearer_token_env_wins(self):
         class EnvIntegration(_Integration):
             bearer_token_env = "DEMO_MCP_TOKEN"

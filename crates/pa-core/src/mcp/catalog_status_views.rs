@@ -109,15 +109,12 @@ pub(crate) fn http_connection_status(
             options.endpoint,
         ) {
             Ok(()) => match record.as_ref().map(|record| record.status) {
-                Some(RecordStatus::Connected) => {
-                    return HttpStatusResult {
-                        status: McpConnectionStatus::Connected,
-                        login_pending: false,
-                        setup_hint: None,
-                        record,
-                    }
-                }
-                Some(RecordStatus::Pending) => {
+                Some(RecordStatus::Pending)
+                    if record
+                        .as_ref()
+                        .and_then(|r| r.last_error.as_ref())
+                        .is_some() =>
+                {
                     return HttpStatusResult {
                         status: McpConnectionStatus::Pending,
                         login_pending: false,
@@ -133,13 +130,13 @@ pub(crate) fn http_connection_status(
                         record,
                     }
                 }
-                None => {
+                // A usable, endpoint-bound OAuth grant (with no active login attempt
+                // and no recorded verification error) is ready for dispatch across restarts.
+                Some(RecordStatus::Connected | RecordStatus::Pending) | None => {
                     return HttpStatusResult {
-                        status: McpConnectionStatus::Pending,
+                        status: McpConnectionStatus::Connected,
                         login_pending: false,
-                        setup_hint: Some(
-                            "Credentials stored; connection verification pending.".to_string(),
-                        ),
+                        setup_hint: None,
                         record,
                     }
                 }

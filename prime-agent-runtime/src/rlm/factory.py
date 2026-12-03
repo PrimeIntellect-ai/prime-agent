@@ -6922,6 +6922,9 @@ def _cap_node_presentation_frame(frame: dict[str, Any]) -> None:
     result = frame.get("result")
     if not isinstance(result, dict):
         return
+    frame_size = len(json.dumps(frame))
+    if frame_size <= FACTORY_FRAME_CAP:
+        return
     candidates: list[tuple[dict[str, Any], str, dict[str, Any], str]] = []
     entry = result.get("entry")
     if isinstance(entry, dict):
@@ -6946,32 +6949,44 @@ def _cap_node_presentation_frame(frame: dict[str, Any]) -> None:
             )
             if isinstance(instance.get(field), str) and instance[field]
         )
-    while len(json.dumps(frame)) > FACTORY_FRAME_CAP:
-        candidates = [
-            candidate
-            for candidate in candidates
-            if isinstance(candidate[0].get(candidate[1]), str)
-            and candidate[0][candidate[1]]
-        ]
-        if not candidates:
-            return
-        container, field, flags, flag = max(
-            candidates,
-            key=lambda candidate: len(json.dumps(candidate[0][candidate[1]])) - 2,
-        )
+    if not candidates:
+        return
+    # Measure each candidate once and trim largest-first (stable sort preserves
+    # tie-breaking order), tracking serialized frame size incrementally.
+    sized = [
+        (len(json.dumps(container[field])) - 2, container, field, flags, flag)
+        for container, field, flags, flag in candidates
+    ]
+    sized.sort(key=lambda item: item[0], reverse=True)
+    for encoded_size, container, field, flags, flag in sized:
+        if frame_size <= FACTORY_FRAME_CAP:
+            break
         value = container[field]
-        encoded_size = len(json.dumps(value)) - 2
-        excess = len(json.dumps(frame)) - FACTORY_FRAME_CAP
-        target_size = max(0, encoded_size - excess)
-        low, high = 0, len(value)
-        while low < high:
-            middle = (low + high + 1) // 2
-            if len(json.dumps(value[:middle])) - 2 <= target_size:
-                low = middle
-            else:
-                high = middle - 1
+        if not isinstance(value, str) or not value:
+            continue
+        if flag not in flags:
+            flag_delta = len(json.dumps(flag)) + 6 + (2 if flags else 0)
+        elif flags[flag] is not True:
+            flag_delta = 4 - len(json.dumps(flags[flag]))
+        else:
+            flag_delta = 0
+        excess = frame_size + flag_delta - FACTORY_FRAME_CAP
+        target_size = max(0, encoded_size - max(0, excess))
+        if target_size == 0:
+            low = 0
+            new_encoded_size = 0
+        else:
+            low, high = 0, len(value)
+            while low < high:
+                middle = (low + high + 1) // 2
+                if len(json.dumps(value[:middle])) - 2 <= target_size:
+                    low = middle
+                else:
+                    high = middle - 1
+            new_encoded_size = len(json.dumps(value[:low])) - 2
         container[field] = value[:low]
         flags[flag] = True
+        frame_size += flag_delta - (encoded_size - new_encoded_size)
 
 
 async def _run_activity(request: dict[str, Any]) -> None:
@@ -7016,28 +7031,149 @@ def _wire_run_row_is_live(row: Any) -> bool:
     return isinstance(usage, dict) and usage.get("running", 0) > 0
 
 
-def _shed_runs_frame(runs: list[Any]) -> bool:
-    """One shed step for an all-runs reply under the wire cap, newest data
-    kept longest: a run row's event tail trims from its oldest end first
-    (the by-ref reply's own trim rule, applied per row, oldest row first),
-    then the oldest DROPPABLE row drops — a live row never silently drops
-    (the count and panels read it; the honest answer for a frame only
-    live rows cannot fit is the loud failure). At least one row always
-    stays, so a reply never claims a registry it did not read. Returns
-    whether one step shed; ``False`` means only unsheddable rows remain."""
+def _apply_tail_pops(tails: list[tuple[list[Any], list[Any]]], pops: int) -> None:
+    """Apply ``pops`` oldest-first event removals across ``tails`` in place."""
+    remaining = pops
+    for tail, orig in tails:
+        droppable = len(orig) - 1
+        if remaining >= droppable:
+            tail[:] = [orig[-1]]
+            remaining -= droppable
+        elif remaining > 0:
+            tail[:] = orig[remaining:]
+            remaining = 0
+        else:
+            tail[:] = orig
+
+
+def _dropped_tail_chunks(
+    tails: list[tuple[list[Any], list[Any]]], pops: int
+) -> list[list[Any]]:
+    """Return the exact removed prefix slices for ``pops`` tail removals."""
+    chunks: list[list[Any]] = []
+    remaining = pops
+    for _, orig in tails:
+        droppable = len(orig) - 1
+        if remaining >= droppable:
+            chunks.append(orig[:-1])
+            remaining -= droppable
+        elif remaining > 0:
+            chunks.append(orig[:remaining])
+            remaining = 0
+        if remaining == 0:
+            break
+    return chunks
+
+
+def _shed_factory_frame_to_cap(
+    frame: dict[str, Any], initial_size: int, cap: int
+) -> bool:
+    """Shed oldest events then oldest droppable runs to fit ``frame`` under ``cap``.
+
+    Uses binary search over exact serialized drop sizes (``O(log N)`` encodes)
+    instead of re-encoding the entire frame after every popped item:
+    1. Top-level ``result["events"]`` trims oldest-first down to 1 event.
+    2. Each run row's ``events`` tail trims oldest-first (oldest row first)
+       down to 1 event before any whole row drops.
+    3. Droppable (non-live) rows in ``result["runs"]`` drop oldest-first,
+       always keeping live rows and at least one row overall.
+    """
+    result = frame.get("result")
+    if not isinstance(result, dict):
+        return False
+
+    size = initial_size
+
+    events = result.get("events")
+    if isinstance(events, list) and len(events) > 1:
+        orig_events = list(events)
+        events[:] = [orig_events[-1]]
+        floored_size = len(json.dumps(frame))
+        if floored_size <= cap:
+            excess = size - cap
+            # Removing k items from a non-singleton JSON array reduces the
+            # serialized length by exactly len(json.dumps(removed)) when the
+            # list is unaliased; verify against the floored measurement.
+            unaliased = size - len(json.dumps(orig_events[:-1])) == floored_size
+            lo, hi = 1, len(orig_events) - 1
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if unaliased:
+                    fits = len(json.dumps(orig_events[:mid])) >= excess
+                else:
+                    events[:] = orig_events[mid:]
+                    fits = len(json.dumps(frame)) <= cap
+                if fits:
+                    hi = mid
+                else:
+                    lo = mid + 1
+            events[:] = orig_events[lo:]
+            return True
+        size = floored_size
+
+    runs = result.get("runs")
+    if not isinstance(runs, list):
+        return False
+
+    tails: list[tuple[list[Any], list[Any]]] = []
+    seen_tail_ids: set[int] = set()
     for row in runs:
         if not isinstance(row, dict):
             continue
         tail = row.get("events")
-        if isinstance(tail, list) and len(tail) > 1:
-            tail.pop(0)
+        if isinstance(tail, list) and len(tail) > 1 and id(tail) not in seen_tail_ids:
+            seen_tail_ids.add(id(tail))
+            tails.append((tail, list(tail)))
+
+    if tails:
+        for tail, orig in tails:
+            tail[:] = [orig[-1]]
+        floored_size = len(json.dumps(frame))
+        if floored_size <= cap:
+            excess = size - cap
+            total_steps = sum(len(orig) - 1 for _, orig in tails)
+            all_chunks = [orig[:-1] for _, orig in tails]
+            expected_full_drop = len(json.dumps(all_chunks)) - 2 * len(all_chunks)
+            unaliased = size - expected_full_drop == floored_size
+            lo, hi = 1, total_steps
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if unaliased:
+                    chunks = _dropped_tail_chunks(tails, mid)
+                    saved = len(json.dumps(chunks)) - 2 * len(chunks)
+                    fits = saved >= excess
+                else:
+                    _apply_tail_pops(tails, mid)
+                    fits = len(json.dumps(frame)) <= cap
+                if fits:
+                    hi = mid
+                else:
+                    lo = mid + 1
+            _apply_tail_pops(tails, lo)
             return True
-    if len(runs) > 1:
-        for index, row in enumerate(runs):
-            if not _wire_run_row_is_live(row):
-                runs.pop(index)
-                return True
-    return False
+        size = floored_size
+
+    droppable = [
+        index for index, row in enumerate(runs) if not _wire_run_row_is_live(row)
+    ]
+    max_drop = min(len(droppable), max(0, len(runs) - 1))
+    if max_drop == 0:
+        return False
+
+    excess = size - cap
+    if len(json.dumps([runs[i] for i in droppable[:max_drop]])) < excess:
+        return False
+
+    lo, hi = 1, max_drop
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if len(json.dumps([runs[i] for i in droppable[:mid]])) >= excess:
+            hi = mid
+        else:
+            lo = mid + 1
+    drop_set = set(droppable[:lo])
+    runs[:] = [row for index, row in enumerate(runs) if index not in drop_set]
+    return True
 
 
 def _cap_factory_frame(frame: dict[str, Any]) -> None:
@@ -7049,30 +7185,36 @@ def _cap_factory_frame(frame: dict[str, Any]) -> None:
     dock's count, the page's panels, and the ``/factory off`` guard read
     this list, and every live run reports). A frame that still cannot fit
     fails loudly (a graph must never truncate silently)."""
-    while len(json.dumps(frame)) > FACTORY_FRAME_CAP:
-        result = frame.get("result")
-        events = result.get("events") if isinstance(result, dict) else None
-        if isinstance(events, list) and len(events) > 1:
-            events.pop(0)
-            continue
-        runs = result.get("runs") if isinstance(result, dict) else None
-        if isinstance(runs, list) and _shed_runs_frame(runs):
-            continue
-        frame.pop("result", None)
-        frame["status"] = "error"
-        frame["reason"] = "factory activity reply exceeds the wire cap"
-        return
+    # Validate strict JSON finiteness on the initial encode so a clean frame
+    # under the cap only serializes once before the lone-surrogate belt.
+    try:
+        encoded = json.dumps(frame, allow_nan=False)
+    except ValueError:
+        size = len(json.dumps(frame))
+        has_non_finite = True
+    else:
+        size = len(encoded)
+        has_non_finite = False
+
+    if size > FACTORY_FRAME_CAP:
+        if not _shed_factory_frame_to_cap(frame, size, FACTORY_FRAME_CAP):
+            frame.pop("result", None)
+            frame["status"] = "error"
+            frame["reason"] = "factory activity reply exceeds the wire cap"
+            return
+
     # A non-finite float anywhere in the frame would serialize as the
     # non-JSON tokens NaN/Infinity and break every strict consumer of
     # the reply (the host bridge's parser included) — validation blocks
     # them at the machine's source; this belt fails loudly if one ever
     # slips through, instead of emitting the token.
-    try:
-        json.dumps(frame, allow_nan=False)
-    except ValueError:
-        frame.pop("result", None)
-        frame["status"] = "error"
-        frame["reason"] = "factory activity reply contains non-finite values"
+    if has_non_finite:
+        try:
+            json.dumps(frame, allow_nan=False)
+        except ValueError:
+            frame.pop("result", None)
+            frame["status"] = "error"
+            frame["reason"] = "factory activity reply contains non-finite values"
     # The same belt for lone surrogates (round-10 probe R10-01): a lone
     # \\udXXX escape in the reply's text would pass every earlier check,
     # serialize as the escape, and the host's serde_json rejects the whole

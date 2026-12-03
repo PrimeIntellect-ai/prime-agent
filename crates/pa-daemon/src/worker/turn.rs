@@ -936,6 +936,7 @@ impl TurnRunner {
                                 stream_kind.unwrap_or_default(),
                                 delta,
                                 sequence,
+                                &events,
                             ) {
                                 return false;
                             }
@@ -1248,9 +1249,14 @@ impl TurnRunner {
         });
         let held_run_end = turn.await.ok().flatten();
         let accepted_rows = accepted_prefix.load(std::sync::atomic::Ordering::SeqCst);
-        // The emit path is joined: a stale parked partial must not
-        // surface after the settle events.
-        coalescer.close();
+        // The emit path is joined: flush any remaining non-suppressed parked
+        // delta before closing, while suppressed/aborted turns drop stale
+        // partials so nothing surfaces after suppressed or aborted settles.
+        let flush_on_close = {
+            let core = self.core.lock().unwrap();
+            !core.abort_requested && !core.turn_cancelled && !core.suppress_aborted_row
+        };
+        coalescer.close(&self.events, flush_on_close);
         flusher.abort();
         if let Some(frame) = held_run_end {
             self.emit_turn_event(frame);

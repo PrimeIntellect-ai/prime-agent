@@ -227,36 +227,46 @@ impl<'a> ResponsesStreamProcessor<'a> {
                     .map(|slot| slot.content_index);
                 if let Some(content_index) = content_index {
                     if self.block_kind(content_index) == Some("thinking") {
-                        let mut append = false;
                         if let Some(slot) = self.current_slot(output_index) {
-                            let last_part = slot
-                                .item
-                                .get_mut("summary")
-                                .and_then(|summary| summary.as_array_mut())
-                                .and_then(|parts| parts.last_mut());
-                            if let Some(last_part) = last_part {
-                                if let Some(Value::String(text)) = last_part
-                                    .as_object_mut()
-                                    .expect("part is an object")
-                                    .get_mut("text")
-                                {
-                                    text.push_str(delta);
-                                    append = true;
+                            if let Some(item_obj) = slot.item.as_object_mut() {
+                                let summary = item_obj
+                                    .entry("summary".to_string())
+                                    .or_insert_with(|| json!([]));
+                                if !summary.is_array() {
+                                    *summary = json!([]);
+                                }
+                                if let Some(parts) = summary.as_array_mut() {
+                                    if parts.is_empty() {
+                                        parts.push(json!({ "type": "summary_text", "text": "" }));
+                                    }
+                                    let last_part = parts.last_mut().expect("non-empty summary");
+                                    if !last_part.is_object() {
+                                        *last_part = json!({ "type": "summary_text", "text": "" });
+                                    }
+                                    let part_obj =
+                                        last_part.as_object_mut().expect("part is an object");
+                                    let text_entry = part_obj
+                                        .entry("text".to_string())
+                                        .or_insert_with(|| json!(""));
+                                    if !text_entry.is_string() {
+                                        *text_entry = json!("");
+                                    }
+                                    if let Some(Value::String(text)) = part_obj.get_mut("text") {
+                                        text.push_str(delta);
+                                    }
                                 }
                             }
                         }
-                        if append {
-                            if let Some(AssistantContent::Thinking(block)) =
-                                self.output.content.get_mut(content_index)
-                            {
-                                block.thinking.push_str(delta);
-                            }
-                            self.writer.push(AssistantMessageEvent::ThinkingDelta {
-                                content_index: content_index as u64,
-                                delta: delta.to_string(),
-                                partial: self.output.clone(),
-                            });
+                        if let Some(AssistantContent::Thinking(block)) =
+                            self.output.content.get_mut(content_index)
+                        {
+                            block.thinking.push_str(delta);
                         }
+                        self.writer.push(AssistantMessageEvent::ThinkingDelta {
+                            content_index: content_index as u64,
+                            delta: delta.to_string(),
+                            partial: self.output.clone(),
+                        });
                     }
                 }
             }
@@ -1032,6 +1042,91 @@ mod tests {
                 );
             }
             other => panic!("expected tool call, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn reasoning_summary_text_delta_lazily_initializes_missing_part_and_text() {
+        let model: Model = serde_json::from_value(json!({
+            "id": "gpt-5", "name": "GPT-5", "provider": "openai", "api": "openai-responses",
+            "baseUrl": "https://unused.invalid", "reasoning": true, "input": ["text"],
+            "contextWindow": 10000, "maxTokens": 100,
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}
+        }))
+        .unwrap();
+
+        // Case 1: delta arrives before any `response.reasoning_summary_part.added`.
+        let mut output = initial_assistant_message(&model.api, &model.provider, &model.id);
+        let (writer, stream) = create_assistant_message_event_stream();
+        {
+            let mut processor = ResponsesStreamProcessor::new(
+                &model,
+                &mut output,
+                &writer,
+                ResponsesStreamHooks::default(),
+            );
+            for event in [
+                json!({"type": "response.output_item.added", "output_index": 0,
+                    "item": {"id": "rs_1", "type": "reasoning", "summary": []}}),
+                json!({"type": "response.reasoning_summary_text.delta", "output_index": 0,
+                    "summary_index": 0, "delta": "First "}),
+                json!({"type": "response.reasoning_summary_text.delta", "output_index": 0,
+                    "summary_index": 0, "delta": "thought."}),
+            ] {
+                processor.handle_event(&event).unwrap();
+            }
+        }
+        writer.end(Some(output.clone()));
+        let deltas: Vec<String> = stream
+            .collect()
+            .await
+            .into_iter()
+            .filter_map(|event| match event {
+                AssistantMessageEvent::ThinkingDelta { delta, .. } => Some(delta),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deltas, vec!["First ", "thought."]);
+        match &output.content[0] {
+            AssistantContent::Thinking(block) => assert_eq!(block.thinking, "First thought."),
+            other => panic!("expected thinking block, got {other:?}"),
+        }
+
+        // Case 2: `reasoning_summary_part.added` omits `"text"`.
+        let mut output = initial_assistant_message(&model.api, &model.provider, &model.id);
+        let (writer, stream) = create_assistant_message_event_stream();
+        {
+            let mut processor = ResponsesStreamProcessor::new(
+                &model,
+                &mut output,
+                &writer,
+                ResponsesStreamHooks::default(),
+            );
+            for event in [
+                json!({"type": "response.output_item.added", "output_index": 0,
+                    "item": {"id": "rs_2", "type": "reasoning"}}),
+                json!({"type": "response.reasoning_summary_part.added", "output_index": 0,
+                    "part": {"type": "summary_text"}}),
+                json!({"type": "response.reasoning_summary_text.delta", "output_index": 0,
+                    "summary_index": 0, "delta": "Second thought."}),
+            ] {
+                processor.handle_event(&event).unwrap();
+            }
+        }
+        writer.end(Some(output.clone()));
+        let deltas: Vec<String> = stream
+            .collect()
+            .await
+            .into_iter()
+            .filter_map(|event| match event {
+                AssistantMessageEvent::ThinkingDelta { delta, .. } => Some(delta),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deltas, vec!["Second thought."]);
+        match &output.content[0] {
+            AssistantContent::Thinking(block) => assert_eq!(block.thinking, "Second thought."),
+            other => panic!("expected thinking block, got {other:?}"),
         }
     }
 }

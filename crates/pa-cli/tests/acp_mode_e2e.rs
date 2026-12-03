@@ -3209,3 +3209,315 @@ fn acp_daemon_attached_close_holds_the_input_pause_until_the_next_session_new() 
     let _second = new_session(&mut client);
     drop(client);
 }
+
+#[test]
+fn acp_rapid_thinking_text_toolcall_burst_preserves_all_streamed_bytes() {
+    use std::fmt::Write as _;
+    use std::io::Read as _;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    const THOUGHT_1: &str = "Analyzing the query carefully. ";
+    const THOUGHT_2: &str = "Selecting the next tool call.";
+    const TEXT_1: &str = "Checking the probe tool now. ";
+    const TEXT_2: &str = "Please hold on.";
+    const FOLLOWUP: &str = "Completed after probe tool.";
+
+    fn serve_responses_sse(mut stream: TcpStream, req_index: usize) -> std::io::Result<()> {
+        let mut reader = BufReader::new(stream.try_clone()?);
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line)? == 0 {
+                return Ok(());
+            }
+            if line == "\r\n" {
+                break;
+            }
+            let lower = line.to_ascii_lowercase();
+            if let Some(value) = lower.strip_prefix("content-length:") {
+                content_length = value.trim().parse().unwrap_or_default();
+            }
+        }
+        if content_length > 0 {
+            let mut body = vec![0u8; content_length];
+            reader.read_exact(&mut body)?;
+        }
+
+        // Request 0 fires an immediate burst (0ms between SSE events, all within
+        // the 50ms TurnStreamCoalescer window):
+        //   reasoning_summary_text.delta (without reasoning_summary_part.added)
+        //   -> output_item.added(message) [thinking_delta -> text_start]
+        //   -> output_text.delta
+        //   -> output_item.added(function_call) [text_delta -> toolcall_start]
+        let events: Vec<Value> = if req_index == 0 {
+            vec![
+                json!({
+                    "type": "response.created",
+                    "response": { "id": "resp_burst_1" }
+                }),
+                json!({
+                    "type": "response.output_item.added",
+                    "output_index": 0,
+                    "item": { "id": "rs_1", "type": "reasoning", "summary": [] }
+                }),
+                json!({
+                    "type": "response.reasoning_summary_text.delta",
+                    "output_index": 0,
+                    "summary_index": 0,
+                    "delta": THOUGHT_1
+                }),
+                json!({
+                    "type": "response.reasoning_summary_text.delta",
+                    "output_index": 0,
+                    "summary_index": 0,
+                    "delta": THOUGHT_2
+                }),
+                json!({
+                    "type": "response.output_item.added",
+                    "output_index": 1,
+                    "item": { "id": "msg_1", "type": "message", "role": "assistant", "content": [] }
+                }),
+                json!({
+                    "type": "response.content_part.added",
+                    "output_index": 1,
+                    "part": { "type": "output_text", "text": "" }
+                }),
+                json!({
+                    "type": "response.output_text.delta",
+                    "output_index": 1,
+                    "delta": TEXT_1
+                }),
+                json!({
+                    "type": "response.output_text.delta",
+                    "output_index": 1,
+                    "delta": TEXT_2
+                }),
+                json!({
+                    "type": "response.output_item.added",
+                    "output_index": 2,
+                    "item": {
+                        "id": "fc_1",
+                        "type": "function_call",
+                        "call_id": "call_1",
+                        "name": "nonexistent_probe_tool",
+                        "arguments": ""
+                    }
+                }),
+                json!({
+                    "type": "response.function_call_arguments.delta",
+                    "output_index": 2,
+                    "delta": "{}"
+                }),
+                json!({
+                    "type": "response.output_item.done",
+                    "output_index": 0,
+                    "item": {
+                        "id": "rs_1",
+                        "type": "reasoning",
+                        "status": "completed",
+                        "summary": [{ "type": "summary_text", "text": format!("{THOUGHT_1}{THOUGHT_2}") }]
+                    }
+                }),
+                json!({
+                    "type": "response.output_item.done",
+                    "output_index": 1,
+                    "item": {
+                        "id": "msg_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{ "type": "output_text", "text": format!("{TEXT_1}{TEXT_2}") }]
+                    }
+                }),
+                json!({
+                    "type": "response.output_item.done",
+                    "output_index": 2,
+                    "item": {
+                        "id": "fc_1",
+                        "type": "function_call",
+                        "call_id": "call_1",
+                        "name": "nonexistent_probe_tool",
+                        "arguments": "{}"
+                    }
+                }),
+                json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_burst_1",
+                        "status": "completed",
+                        "usage": { "input_tokens": 10, "output_tokens": 20, "total_tokens": 30 }
+                    }
+                }),
+            ]
+        } else {
+            vec![
+                json!({
+                    "type": "response.created",
+                    "response": { "id": "resp_burst_2" }
+                }),
+                json!({
+                    "type": "response.output_item.added",
+                    "output_index": 0,
+                    "item": { "id": "msg_2", "type": "message", "role": "assistant", "content": [] }
+                }),
+                json!({
+                    "type": "response.content_part.added",
+                    "output_index": 0,
+                    "part": { "type": "output_text", "text": "" }
+                }),
+                json!({
+                    "type": "response.output_text.delta",
+                    "output_index": 0,
+                    "delta": FOLLOWUP
+                }),
+                json!({
+                    "type": "response.output_item.done",
+                    "output_index": 0,
+                    "item": {
+                        "id": "msg_2",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{ "type": "output_text", "text": FOLLOWUP }]
+                    }
+                }),
+                json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_burst_2",
+                        "status": "completed",
+                        "usage": { "input_tokens": 15, "output_tokens": 5, "total_tokens": 20 }
+                    }
+                }),
+            ]
+        };
+
+        let mut payload = String::new();
+        for event in events {
+            let _ = write!(payload, "data: {event}\n\n");
+        }
+        stream.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{payload}"
+            )
+            .as_bytes(),
+        )
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock responses server");
+    let url = format!(
+        "http://127.0.0.1:{}/v1",
+        listener.local_addr().unwrap().port()
+    );
+    let req_counter = Arc::new(AtomicUsize::new(0));
+    let server_counter = Arc::clone(&req_counter);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { break };
+            let idx = server_counter.fetch_add(1, Ordering::SeqCst);
+            std::thread::spawn(move || {
+                let _ = serve_responses_sse(stream, idx);
+            });
+        }
+    });
+
+    let home = tempfile::TempDir::new().unwrap();
+    let socket = home.path().join("daemon.sock");
+    let agent_dir = home.path().join(".prime/agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::write(
+        agent_dir.join("models.json"),
+        json!({
+            "providers": {
+                "mock-openai": {
+                    "api": "openai-responses",
+                    "baseUrl": url,
+                    "apiKey": "sk-mock-acp-burst",
+                    "models": [
+                        {
+                            "id": "mock-responses",
+                            "name": "Mock Responses",
+                            "api": "openai-responses",
+                            "reasoning": true,
+                            "contextWindow": 128_000,
+                            "maxTokens": 4096
+                        }
+                    ]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let child = Command::new(env!("CARGO_BIN_EXE_prime-agent"))
+        .args([
+            "--mode",
+            "acp",
+            "--no-session",
+            "--provider",
+            "mock-openai",
+            "--model",
+            "mock-responses",
+            "--daemon-socket",
+        ])
+        .arg(&socket)
+        .env("HOME", home.path())
+        .env("PRIME_AGENT_CODING_AGENT_DIR", &agent_dir)
+        .env(
+            pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
+            "15000",
+        )
+        .current_dir(home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("binary present");
+    let mut client = AcpChild::wrap(child, Some(home), socket);
+
+    let session_id = initialize_and_new_session(&mut client);
+    let prompt = client.request(
+        "session/prompt",
+        &json!({
+            "sessionId": session_id,
+            "prompt": [{ "type": "text", "text": "run rapid stream probe" }]
+        }),
+    );
+    let (prompt_response, updates) = client.wait_response(prompt, TIMEOUT);
+    assert_end_turn(&prompt_response);
+
+    let mut thoughts_msg1 = String::new();
+    let mut text_msg1 = String::new();
+    let mut text_msg2 = String::new();
+    for update in &updates {
+        let body = &update["params"]["update"];
+        let kind = body["sessionUpdate"].as_str().unwrap_or_default();
+        let msg_id = body["messageId"].as_str().unwrap_or_default();
+        let text = body["content"]["text"].as_str().unwrap_or_default();
+        match (kind, msg_id) {
+            ("agent_thought_chunk", "prime-agent-assistant-1") => thoughts_msg1.push_str(text),
+            ("agent_message_chunk", "prime-agent-assistant-1") => text_msg1.push_str(text),
+            ("agent_message_chunk", "prime-agent-assistant-2") => text_msg2.push_str(text),
+            _ => {}
+        }
+    }
+
+    assert_eq!(
+        thoughts_msg1,
+        format!("{THOUGHT_1}{THOUGHT_2}"),
+        "100% of agent_thought_chunk bytes must survive thinking_delta -> text_start within 50ms: {updates:?}"
+    );
+    assert_eq!(
+        text_msg1,
+        format!("{TEXT_1}{TEXT_2}"),
+        "100% of agent_message_chunk bytes must survive text_delta -> toolcall_start within 50ms: {updates:?}"
+    );
+    assert_eq!(
+        text_msg2, FOLLOWUP,
+        "follow-up assistant reply must arrive intact: {updates:?}"
+    );
+    drop(client);
+}

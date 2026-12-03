@@ -14,7 +14,7 @@ pub use crate::providers::google_stream::GoogleStreamState;
 pub const API_GOOGLE_GENERATIVE_AI: &str = "google-generative-ai";
 pub const API_GOOGLE_VERTEX: &str = "google-vertex";
 
-/// Thinking level values accepted by Gemini 3 models (`GoogleThinkingLevel`).
+/// Thinking level values accepted by Gemini 3+ and Gemini 4 models (`GoogleThinkingLevel`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)] // full TS option surface; the UNSPECIFIED variant is accepted wire input
 pub enum GoogleThinkingLevel {
@@ -23,6 +23,7 @@ pub enum GoogleThinkingLevel {
     Low,
     Medium,
     High,
+    Xhigh,
 }
 
 impl GoogleThinkingLevel {
@@ -33,6 +34,7 @@ impl GoogleThinkingLevel {
             GoogleThinkingLevel::Low => "LOW",
             GoogleThinkingLevel::Medium => "MEDIUM",
             GoogleThinkingLevel::High => "HIGH",
+            GoogleThinkingLevel::Xhigh => "XHIGH",
         }
     }
 }
@@ -514,6 +516,7 @@ fn mapped_thinking_level(
         "LOW" => Some(GoogleThinkingLevel::Low),
         "MEDIUM" => Some(GoogleThinkingLevel::Medium),
         "HIGH" => Some(GoogleThinkingLevel::High),
+        "XHIGH" => Some(GoogleThinkingLevel::Xhigh),
         _ => None,
     }
 }
@@ -575,7 +578,8 @@ pub fn get_thinking_level(
     }
     match effort {
         // Only Gemma 4 (above) takes MINIMAL without a map; LOW is accepted by every level-based
-        // Gemini.
+        // Gemini. XHIGH requires an explicit `thinkingLevelMap` entry because Argon and Carbon
+        // only accept LOW/MEDIUM/HIGH.
         ModelThinkingLevel::Minimal | ModelThinkingLevel::Low => GoogleThinkingLevel::Low,
         ModelThinkingLevel::Medium => GoogleThinkingLevel::Medium,
         _ => GoogleThinkingLevel::High,

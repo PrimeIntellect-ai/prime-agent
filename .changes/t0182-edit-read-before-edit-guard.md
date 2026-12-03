@@ -1,0 +1,1 @@
+- Guard `edit.run` in the Python REPL kernel with a `sys.addaudithook` read tracker so editing an unread file or a file changed on disk (`mtime_ns`/`size`) since it was last read is refused until read/re-read, while sequential `edit.run` calls after one read refresh the snapshot automatically.

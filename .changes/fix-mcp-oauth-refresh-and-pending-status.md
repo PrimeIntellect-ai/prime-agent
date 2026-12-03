@@ -1,0 +1,1 @@
+- Fixed MCP OAuth connections (such as Notion and Granola) forcing re-logins on concurrent token refreshes or within the 30-second expiry skew window, and fixed `mcp.list_connections()` leaving connected OAuth integrations in `status: pending` after daemon restarts.

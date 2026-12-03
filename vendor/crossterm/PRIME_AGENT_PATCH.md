@@ -111,3 +111,7 @@ The parser test runs like the poll test above:
 record. The inbox console also uses those records for pasted characters absent from the active
 keyboard layout. Report the character as a press, like the surrogate path, so consumers that drop
 key releases retain it. Ordinary key-up records still report releases.
+
+# Rust 1.98 compiler warning cleanup (2026-12-01)
+
+Removed the two dead `winapi`/`crossterm_winapi` `#[cfg]` guards in `src/lib.rs`, gated test-only `InternalEventFilter` with `#[cfg(test)]` in `src/event/filter.rs`, and dropped redundant closure parens in `src/terminal/sys/unix.rs` so `crossterm` builds with zero warnings.

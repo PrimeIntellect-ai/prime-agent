@@ -128,7 +128,9 @@ pub type SummaryDeltaSink = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Run one summarizer wire call through `pa_ai::complete_simple`: `headers`
 /// are the routed model's merged request headers; `on_delta` is the live sink
-/// ([`SummaryDeltaSink`]); `failure` labels the unusable-reply bails. Only a
+/// ([`SummaryDeltaSink`]); `failure` labels the unusable-reply bails. The
+/// requested budget clamps to the routed model's advertised `maxTokens`
+/// ceiling (discussion #4104) before the request leaves. Only a
 /// reply with non-empty text is a usable summary — anything less would be
 /// committed as the compaction row and replace the transcript. A reply
 /// stopped at the output cap resolves with `truncated: true`; the caller
@@ -163,6 +165,12 @@ pub async fn complete_summary_call(
         messages,
         tools: None,
     };
+    // The summary budget (the history call's `0.8 × reserveTokens`) can exceed
+    // the routed model's advertised `maxTokens` ceiling (discussion #4104:
+    // DeepSeek models advertise 8 192); a request asking for more fails
+    // provider validation with a HarnessError. Clamp at the request: a lower
+    // budget is never raised, a model without a declared ceiling is unchanged.
+    let max_tokens = pa_ai::clamp_to_model_max_tokens(model, max_tokens);
     // Dropping the summary future must also retire its detached provider task.
     // The daemon races this future against cancellation at the compaction boundary.
     let cancel = tokio_util::sync::CancellationToken::new();
