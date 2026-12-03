@@ -165,7 +165,7 @@ fn windows_match_uncached_reference_with_variable_height_and_hidden_entries() {
                     entry,
                     width,
                     index == 0,
-                    index > 0 && AgentView::is_compact_neighbor(&view.chat[index - 1]),
+                    view.preceded_by_tool_activity(index),
                 ));
             }
             assert_eq!(layout.total, reference.len());
@@ -572,7 +572,7 @@ fn height_cache_tracks_mutations_and_spacing_in_all_details() {
                     entry,
                     width,
                     index == 0,
-                    index > 0 && AgentView::is_compact_neighbor(&view.chat[index - 1]),
+                    view.preceded_by_tool_activity(index),
                 ));
             }
             assert_eq!(layout.total, reference.len());

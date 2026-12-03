@@ -5,7 +5,7 @@
 //! rebuilds, and the Ctrl+O reset need no code.
 
 use super::AgentView;
-use crate::chat::{ChatEntry, Detail};
+use crate::chat::Detail;
 
 impl AgentView {
     /// The detail one entry's card renders at: the conversation level,
@@ -29,16 +29,11 @@ impl AgentView {
         }
     }
 
-    /// Toggle the clicked card's own expansion (an inbox-notice run head
-    /// toggles the whole run). The row change of every entry it resizes
-    /// folds into the tail bookkeeping, so a paused window keeps its
-    /// absolute row while the card grows or shrinks.
+    /// Toggle the clicked card's own expansion. The row change folds into
+    /// the tail bookkeeping, so a paused window keeps its absolute row
+    /// while the card grows or shrinks.
     pub(crate) fn toggle_card_expansion(&mut self, index: usize) {
-        let entries = match self.chat.get(index) {
-            Some(ChatEntry::InboxNotice(_)) => self.inbox_run(index),
-            _ => index..index + 1,
-        };
-        self.resize_toggled(index, entries, |view| {
+        self.resize_toggled(index, index..index + 1, |view| {
             if !view.toggled_cards.remove(&index) {
                 view.toggled_cards.insert(index);
             }
