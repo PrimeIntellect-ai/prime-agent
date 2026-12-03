@@ -135,6 +135,11 @@ where
     let mut retries_on_provider = 0u32;
     let mut candidate_index = 0usize;
     let mut switched = false;
+    // Track every (provider, model_id) that already served a failed attempt in
+    // this episode so a mid-turn `set_model` can never turn the failing route
+    // into its own zero-delay backup.
+    let mut failed_routes: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
     loop {
         let message = attempt().await?;
         if message.stop_reason != StopReason::Error {
@@ -220,6 +225,7 @@ where
             .await?;
             return Ok(message);
         }
+        failed_routes.insert((message.provider.clone(), message.model.clone()));
         total_retries += 1;
         retries_on_provider += 1;
         // The whole-episode ceiling binds first: a long candidate chain
@@ -239,7 +245,19 @@ where
             return Ok(message);
         }
         if retries_on_provider > failover.max_retries {
-            let Some(next) = candidates.get(candidate_index) else {
+            let mut next = None;
+            while let Some(candidate) = candidates.get(candidate_index) {
+                candidate_index += 1;
+                let same_model = message.model.is_empty() || candidate.id == message.model;
+                let already_failed = failed_routes
+                    .iter()
+                    .any(|(provider, id)| provider == &candidate.provider && id == &candidate.id);
+                if same_model && !already_failed {
+                    next = Some(candidate);
+                    break;
+                }
+            }
+            let Some(next) = next else {
                 if switched {
                     let _ = restore().await?;
                 }
@@ -253,7 +271,6 @@ where
                 .await?;
                 return Ok(message);
             };
-            candidate_index += 1;
             retries_on_provider = 0;
             let backup_model = format!("{}/{}", next.provider, next.id);
             switch(next).await?;
@@ -1005,5 +1022,88 @@ mod tests {
         assert!(harness.events.is_empty());
         assert!(harness.switches.is_empty());
         assert!(harness.restores.is_empty());
+    }
+
+    fn error_message_from(provider: &str, model_id: &str, error: &str) -> AssistantMessage {
+        let mut msg = error_message(Some("server_error"), Some(500), error);
+        msg.provider = provider.to_string();
+        msg.model = model_id.to_string();
+        msg
+    }
+
+    #[tokio::test]
+    async fn candidate_matching_failed_served_route_is_skipped() {
+        let failover = ProviderFailoverPolicy {
+            enabled: true,
+            max_retries: 1,
+            base_delay_ms: 5,
+            max_delay_ms: 50,
+        };
+        let candidates = vec![model("backup-a"), model("backup-b")];
+        // Attempt 1 fails on primary; mid-turn switch moves attempt 2 onto backup-a
+        // which also fails. Failover must skip backup-a and switch to backup-b.
+        let script = vec![
+            error_message_from("primary", "glm-5.3", "primary down"),
+            error_message_from("backup-a", "glm-5.3", "backup-a down"),
+            ok_message("recovered on backup-b"),
+        ];
+        let harness = drive(&failover, &candidates, script).await;
+        assert_eq!(harness.attempts, 3);
+        assert_eq!(harness.switches, vec!["backup-b/glm-5.3"]);
+        assert!(
+            !harness.switches.iter().any(|s| s == "backup-a/glm-5.3"),
+            "failed served route must not be re-selected as backup: {:?}",
+            harness.switches
+        );
+    }
+
+    #[tokio::test]
+    async fn single_candidate_matching_failed_served_route_gives_up_without_zero_delay_resend() {
+        let failover = ProviderFailoverPolicy {
+            enabled: true,
+            max_retries: 1,
+            base_delay_ms: 5,
+            max_delay_ms: 50,
+        };
+        let candidates = vec![model("backup-a")];
+        let script = vec![
+            error_message_from("primary", "glm-5.3", "primary down"),
+            error_message_from("backup-a", "glm-5.3", "backup-a down"),
+            error_message_from("backup-a", "glm-5.3", "must not resend"),
+        ];
+        let harness = drive(&failover, &candidates, script).await;
+        assert_eq!(harness.attempts, 2);
+        assert!(
+            harness.switches.is_empty(),
+            "sole candidate already failed as served route: {:?}",
+            harness.switches
+        );
+        assert!(matches!(
+            harness.events.last(),
+            Some(AutoRetryEvent::End { success: false, .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn mid_turn_switch_to_different_model_id_does_not_fail_over_to_stale_candidates() {
+        let failover = ProviderFailoverPolicy {
+            enabled: true,
+            max_retries: 1,
+            base_delay_ms: 5,
+            max_delay_ms: 50,
+        };
+        let candidates = vec![model("backup-a")];
+        let script = vec![
+            error_message_from("primary", "glm-5.3", "primary down"),
+            error_message_from("other", "claude-sonnet", "other down"),
+            error_message_from("backup-a", "glm-5.3", "must not hijack model"),
+        ];
+        let harness = drive(&failover, &candidates, script).await;
+        assert_eq!(harness.attempts, 2);
+        assert!(
+            harness.switches.is_empty(),
+            "stale candidates for old model id must not run: {:?}",
+            harness.switches
+        );
     }
 }

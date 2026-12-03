@@ -72,7 +72,7 @@ impl AgentSessionEngine {
         first_attempt: bool,
         boundary_passed: &std::sync::Arc<std::sync::atomic::AtomicBool>,
         pending_model_changes: &std::sync::Arc<
-            std::sync::Mutex<Vec<pa_types::session::ModelChangeEntry>>,
+            std::sync::Mutex<Vec<(u64, pa_types::session::ModelChangeEntry)>>,
         >,
         aborted: &dyn Fn() -> bool,
         emit: &mut dyn FnMut(EngineEvent) -> bool,
@@ -91,6 +91,7 @@ impl AgentSessionEngine {
             let live = std::sync::Arc::clone(&live);
             let tx = tx.clone();
             let pending_model_changes = pending_model_changes.clone();
+            let model_switch_generation = std::sync::Arc::clone(&self.model_switch_generation);
             let boundary_passed = std::sync::Arc::clone(&boundary_passed);
             let autonomous_state = std::sync::Arc::clone(&self.autonomous);
             let autonomous_driver = std::sync::Arc::clone(
@@ -104,6 +105,7 @@ impl AgentSessionEngine {
                     let live = live.load(std::sync::atomic::Ordering::SeqCst);
                     let tx = tx.clone();
                     let pending_model_changes = pending_model_changes.clone();
+                    let model_switch_generation = std::sync::Arc::clone(&model_switch_generation);
                     let boundary_passed = std::sync::Arc::clone(&boundary_passed);
                     let autonomous_state = std::sync::Arc::clone(&autonomous_state);
                     let autonomous_driver = std::sync::Arc::clone(&autonomous_driver);
@@ -224,10 +226,17 @@ impl AgentSessionEngine {
                                                 EngineEvent::AssistantMessage(value)
                                             };
                                             let _ = tx.send(event);
-                                            for change in pending_model_changes.lock()
+                                            for (change_generation, change) in pending_model_changes
+                                                .lock()
                                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                                .drain(..) {
-                                                let _ = tx.send(EngineEvent::ModelChange(change));
+                                                .drain(..)
+                                            {
+                                                if model_switch_generation
+                                                    .load(std::sync::atomic::Ordering::SeqCst)
+                                                    == change_generation
+                                                {
+                                                    let _ = tx.send(EngineEvent::ModelChange(change));
+                                                }
                                             }
                                         }
                                     }

@@ -170,7 +170,8 @@ impl AgentSessionEngine {
             request_auth_registry: std::sync::Mutex::new(None),
             selection_api_key_provider: std::sync::RwLock::new(None),
             image_route: std::sync::Mutex::new(None),
-            reload_lock: std::sync::Mutex::new(()),
+            reload_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            model_switch_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             own_summary: std::sync::Arc::new(std::sync::Mutex::new(None)),
             create_resources: std::sync::RwLock::default(),
             autonomous: std::sync::Arc::new(tokio::sync::Mutex::new(
@@ -980,27 +981,10 @@ impl AgentSessionEngine {
                 inner_stream_fn(model, context, options)
             });
         {
-            // The build's slot install serializes with the other slot
-            // writers' fence (`set_model`, the failover switch and
-            // restore, the image-route apply/clear): the lock is
-            // acquired by yielding, never by blocking this worker: the
-            // holders run synchronous store I/O, so a blocking acquire
-            // on an async path would stall the executor for that span.
-            let _reload_serialized = loop {
-                match self.reload_lock.try_lock() {
-                    Ok(guard) => break guard,
-                    Err(std::sync::TryLockError::WouldBlock) => {}
-                    // The poisoned error CARRIES the acquired guard (the
-                    // panicking holder is gone, the lock is free): recover
-                    // it — a fresh .lock() here would wait on the guard
-                    // this match's scrutinee still holds.
-                    Err(std::sync::TryLockError::Poisoned(poison)) => break poison.into_inner(),
-                }
-                // Park, never hot-spin: the lock's holders run
-                // synchronous store I/O, and yield_now would leave this
-                // task immediately runnable through all of it.
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            };
+            // The build's slot install serializes with the other model-state
+            // writers' fence (`set_model`, the failover switch and restore,
+            // the image-route apply/clear).
+            let _reload_serialized = self.reload_lock.lock().await;
             let mut target = self.provider_target.write().expect("provider target lock");
             // The daemon's only stream is the live-auth seam, which
             // re-resolves request auth on every provider call; the
