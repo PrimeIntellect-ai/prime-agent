@@ -82,7 +82,7 @@ def fixture():
     ]}
 
 
-def legacy_action_fixture():
+def action_metadata_fixture():
     """Synthetic fixture for PostHog responses carrying metadata under `action`."""
     days = [(DAY - timedelta(days=offset)).isoformat() for offset in (30, 7, 1, 0)]
     values = ([20, 50, 80, 100], [120, 200, 220, 300], [500, 600, 650, 700],
@@ -111,13 +111,13 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(points["DAU"][DAY], 100)
         self.assertEqual(points["Successful runs"][DAY], 95)
 
-    def test_parses_legacy_action_shape(self):
-        points = stats.parse_results(legacy_action_fixture(), DAY)
+    def test_parses_action_metadata_shape(self):
+        points = stats.parse_results(action_metadata_fixture(), DAY)
         self.assertEqual(points["DAU"][DAY], 100)
         self.assertEqual(points["Successful runs"][DAY], 95)
 
     def test_unwraps_single_element_nested_series_lists(self):
-        for builder in (fixture, legacy_action_fixture):
+        for builder in (fixture, action_metadata_fixture):
             with self.subTest(builder=builder.__name__):
                 response = builder()
                 response["results"] = [[item] for item in response["results"]]
@@ -170,15 +170,15 @@ class ReportTests(unittest.TestCase):
             mutation(response)
             with self.subTest(mutation=mutations.index(mutation)), self.assertRaises(ValueError):
                 stats.parse_results(response, DAY)
-        legacy_mutations = [
+        action_mutations = [
             lambda r: r["results"][0]["action"].__setitem__("order", 1),
             lambda r: r["results"][3]["action"].__setitem__("math_property", "cost"),
             lambda r: r["results"][0].__setitem__("order", 2),
         ]
-        for mutation in legacy_mutations:
-            response = legacy_action_fixture()
+        for mutation in action_mutations:
+            response = action_metadata_fixture()
             mutation(response)
-            with self.subTest(legacy_mutation=legacy_mutations.index(mutation)), self.assertRaises(ValueError):
+            with self.subTest(action_mutation=action_mutations.index(mutation)), self.assertRaises(ValueError):
                 stats.parse_results(response, DAY)
 
     def test_percentage_changes_and_zero_baselines(self):
