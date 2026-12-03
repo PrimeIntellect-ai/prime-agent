@@ -466,6 +466,80 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(error["ename"], "KeyboardInterrupt")
         self.assertEqual(one(events, "done")["status"], "error")
 
+    def test_interrupt_without_pthread_kill_breaks_sync_cell_and_recovers(self):
+        # Windows fallback seam: without signal.pthread_kill, _thread.interrupt_main()
+        # must still break a pure-Python synchronous loop via _sigint_handler and
+        # leave the kernel ready for subsequent cells.
+        code = "\n".join(
+            [
+                "import signal, time",
+                "if hasattr(signal, 'pthread_kill'):",
+                "    del signal.pthread_kill",
+                "print('sync-ready', flush=True)",
+                "deadline = time.monotonic() + 2.5",
+                "counter = 0",
+                "while time.monotonic() < deadline:",
+                "    counter += 1",
+                "'timed-out'",
+            ]
+        )
+        self.repl.send({"type": "execute", "id": "sync-nokill", "code": code})
+        events = []
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            ev = self.repl.read_event(timeout=5.0)
+            events.append(ev)
+            if ev.get("event") == "stdout" and "sync-ready" in ev.get("text", ""):
+                break
+        else:
+            self.fail("sync cell never printed readiness marker")
+        self.repl.send({"type": "interrupt", "id": "sync-nokill"})
+        events.extend(self.repl.until_done("sync-nokill"))
+        error = one(events, "error")
+        self.assertEqual(error["ename"], "KeyboardInterrupt")
+        self.assertEqual(one(events, "done")["status"], "error")
+        follow = self.repl.execute("after-sync-nokill", "1 + 1")
+        self.assertEqual(one(follow, "done")["status"], "ok")
+        self.assertEqual(one(follow, "result")["text"], "2")
+
+    def test_interrupt_without_pthread_kill_breaks_finishing_repr(self):
+        # Windows fallback seam: finishing-phase repr runs synchronously on the
+        # main thread and must also break via _thread.interrupt_main().
+        code = "\n".join(
+            [
+                "import signal, time",
+                "if hasattr(signal, 'pthread_kill'):",
+                "    del signal.pthread_kill",
+                "class SlowRepr:",
+                "    def __repr__(self):",
+                "        print('repr-ready', flush=True)",
+                "        deadline = time.monotonic() + 2.5",
+                "        n = 0",
+                "        while time.monotonic() < deadline:",
+                "            n += 1",
+                "        return 'late'",
+                "SlowRepr()",
+            ]
+        )
+        self.repl.send({"type": "execute", "id": "repr-nokill", "code": code})
+        events = []
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            ev = self.repl.read_event(timeout=5.0)
+            events.append(ev)
+            if ev.get("event") == "stdout" and "repr-ready" in ev.get("text", ""):
+                break
+        else:
+            self.fail("SlowRepr never printed readiness marker")
+        self.repl.send({"type": "interrupt"})
+        events.extend(self.repl.until_done("repr-nokill"))
+        error = one(events, "error")
+        self.assertEqual(error["ename"], "KeyboardInterrupt")
+        self.assertEqual(one(events, "done")["status"], "error")
+        follow = self.repl.execute("after-repr-nokill", "6 * 7")
+        self.assertEqual(one(follow, "done")["status"], "ok")
+        self.assertEqual(one(follow, "result")["text"], "42")
+
     def test_stdout_buffer_write_works_and_surfaces_as_null(self):
         # Libraries write bytes via sys.stdout.buffer; the tagged writer must
         # expose a working buffer whose bytes surface (null-attributed) before done.
@@ -2315,19 +2389,52 @@ class FinishRequestTest(unittest.TestCase):
         previous_loop = repl._loop
         self.addCleanup(setattr, repl, "_loop", previous_loop)
 
-        async def main() -> list[dict]:
+        async def main() -> tuple[list[dict], int]:
             loop = asyncio.get_running_loop()
             repl._loop = loop
             errors: list[dict] = []
             loop.set_exception_handler(lambda _loop, context: errors.append(context))
             # A stand-in signal module without pthread_kill, as on Windows.
-            with mock.patch.object(repl, "signal", object()):
+            with (
+                mock.patch.object(repl, "signal", object()),
+                mock.patch.object(repl._thread, "interrupt_main") as interrupt_main,
+            ):
                 repl._request_interrupt(None)
+                calls = interrupt_main.call_count
             await asyncio.sleep(0)
             await asyncio.sleep(0)
-            return errors
+            return errors, calls
 
-        self.assertEqual(asyncio.run(main()), [])
+        errors, calls = asyncio.run(main())
+        self.assertEqual(errors, [])
+        self.assertEqual(calls, 1)
+        self.assertIn("fin", repl._sigint_targets)
+
+    def test_interrupt_without_pthread_kill_dispatches_via_sigint_handler_and_honors_parking(self):
+        # _thread.interrupt_main() routes through the active Python SIGINT handler,
+        # so snapshot/restore SIGINT parking captures the interrupt instead of
+        # raising mid-commit, and stale/unknown targets do not call interrupt_main.
+        repl = self.repl_module
+        repl._inflight.add("snap")
+        repl._finishing_rid = "snap"
+        previous_loop = repl._loop
+        self.addCleanup(setattr, repl, "_loop", previous_loop)
+        repl._loop = None
+        parked: list[int] = []
+        previous_handler = signal.signal(signal.SIGINT, lambda signum, _frame: parked.append(signum))
+        self.addCleanup(signal.signal, signal.SIGINT, previous_handler)
+
+        with mock.patch.object(repl, "signal", object()):
+            # Unknown target must be ignored without tripping SIGINT.
+            repl._request_interrupt("unknown")
+            self.assertEqual(parked, [])
+            # Matching target trips SIGINT through the parked handler cleanly.
+            repl._request_interrupt("snap")
+            # Run one bytecode step so CPython dispatches the pending signal.
+            _ = sum(range(10))
+
+        self.assertEqual(parked, [signal.SIGINT])
+        self.assertIn("snap", repl._sigint_targets)
 
     @unittest.skipUnless(hasattr(signal, "pthread_kill"), "the SIGINT delivery path needs pthread_kill")
     def test_two_interrupts_before_the_handler_runs_cancel_both_cells(self):
@@ -3595,6 +3702,89 @@ class ProtocolFrameAtomicityTest(unittest.TestCase):
         self.assertIsNotNone(error)
         self.assertEqual(error["ename"], "KeyboardInterrupt")
         events = repl.execute("after", "6 * 7")
+        self.assertEqual(one(events, "result")["text"], "42")
+
+    def test_interrupt_without_pthread_sigmask_keeps_display_frame_whole(self):
+        # Windows seam: without pthread_kill or pthread_sigmask, _send parks
+        # the Python SIGINT handler across the write loop so _thread.interrupt_main
+        # cannot raise mid-frame and tear a JSON line.
+        repl = ReplProcess()
+        self.addCleanup(repl.close)
+        repl.ready()
+        cell = "\n".join(
+            [
+                "import signal",
+                "import rlm.repl as repl_module",
+                "if hasattr(signal, 'pthread_kill'):",
+                "    del signal.pthread_kill",
+                "if hasattr(signal, 'pthread_sigmask'):",
+                "    del signal.pthread_sigmask",
+                "real_write = repl_module.os.write",
+                "armed = []",
+                "def write(fd, data):",
+                "    if fd == repl_module._protocol_fd and len(data) > 4096 and not armed:",
+                "        armed.append(True)",
+                "        sent = real_write(fd, bytes(data[:4096]))",
+                "        repl_module._request_interrupt('tear-win')",
+                "        return sent",
+                "    return real_write(fd, data)",
+                "repl_module.os.write = write",
+                "try:",
+                "    repl_module.emit({'text/plain': 'x' * 200000})",
+                "finally:",
+                "    repl_module.os.write = real_write",
+            ]
+        )
+        repl.send({"type": "execute", "id": "tear-win", "code": cell})
+        events = repl.until_done("tear-win")
+        display = one(events, "display")
+        self.assertIsNotNone(display, f"events: {events}")
+        self.assertEqual(len(display["data"]["text/plain"]), 200000)
+        error = one(events, "error")
+        self.assertIsNotNone(error)
+        self.assertEqual(error["ename"], "KeyboardInterrupt")
+        events = repl.execute("after-win", "6 * 7")
+        self.assertEqual(one(events, "result")["text"], "42")
+
+    def test_interrupt_without_pthread_sigmask_keeps_tagged_stdout_frame_whole(self):
+        # Windows seam for _TaggedWriter.write(): interrupting mid-frame during
+        # a large print() must finish the in-flight stdout frame intact before
+        # delivering KeyboardInterrupt, leaving the protocol stream valid.
+        repl = ReplProcess()
+        self.addCleanup(repl.close)
+        repl.ready()
+        cell = "\n".join(
+            [
+                "import signal",
+                "import rlm.repl as repl_module",
+                "if hasattr(signal, 'pthread_kill'):",
+                "    del signal.pthread_kill",
+                "if hasattr(signal, 'pthread_sigmask'):",
+                "    del signal.pthread_sigmask",
+                "real_write = repl_module.os.write",
+                "armed = []",
+                "def write(fd, data):",
+                "    if fd == repl_module._protocol_fd and len(data) > 4096 and not armed:",
+                "        armed.append(True)",
+                "        sent = real_write(fd, bytes(data[:4096]))",
+                "        repl_module._request_interrupt('tear-stdout')",
+                "        return sent",
+                "    return real_write(fd, data)",
+                "repl_module.os.write = write",
+                "try:",
+                "    print('y' * 65536, end='', flush=True)",
+                "finally:",
+                "    repl_module.os.write = real_write",
+            ]
+        )
+        repl.send({"type": "execute", "id": "tear-stdout", "code": cell})
+        events = repl.until_done("tear-stdout")
+        stdout_text = "".join(ev["text"] for ev in events if ev.get("event") == "stdout")
+        self.assertEqual(stdout_text, "y" * 65536)
+        error = one(events, "error")
+        self.assertIsNotNone(error)
+        self.assertEqual(error["ename"], "KeyboardInterrupt")
+        events = repl.execute("after-stdout", "6 * 7")
         self.assertEqual(one(events, "result")["text"], "42")
 
 
