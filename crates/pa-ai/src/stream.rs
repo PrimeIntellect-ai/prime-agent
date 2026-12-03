@@ -3,9 +3,7 @@
 use std::sync::Arc;
 
 use crate::event_stream::AssistantMessageEventStream;
-use crate::providers::simple_options::{
-    default_request_max_tokens, folded_request_max_tokens_with_ceiling, MIN_THINKING_TOKENS,
-};
+use crate::providers::simple_options::{default_request_max_tokens, MIN_THINKING_TOKENS};
 use crate::registry::{ensure_builtins, get_api_provider};
 use crate::types::{AssistantMessage, Context, Model, SimpleStreamOptions, StreamOptions};
 use crate::utils_inner::ProviderError;
@@ -146,13 +144,28 @@ fn user_content_block_chars(blocks: &[crate::types::UserOrToolContent]) -> u64 {
         .sum()
 }
 
+/// Remaining output room in `model.context_window` after
+/// `budgeted_input_tokens(model, context)`, or `None` when the model's combined
+/// ceiling is unknown (`context_window == 0`).
+#[must_use]
+fn available_output_room(model: &Model, context: &Context) -> Option<u64> {
+    if model.context_window == 0 {
+        return None;
+    }
+    Some(
+        model
+            .context_window
+            .saturating_sub(budgeted_input_tokens(model, context)),
+    )
+}
+
 /// The requested output budget clamped against the model's advertised
 /// `maxTokens` ceiling (discussion #4104: a provider rejects a request
 /// whose output budget exceeds the advertised ceiling outright) and its
 /// combined input+output ceiling: a provider enforcing
 /// `input + max_tokens <= contextWindow` rejects an unsatisfiable request
 /// outright, so the facade shrinks the output budget to whatever room the
-/// estimated input leaves. Zero room means the input alone fills the
+/// budgeted input leaves. Zero room means the input alone fills the
 /// window — no budget can save the request, so it stays as sent for the
 /// overflow recovery arm.
 ///
@@ -160,12 +173,9 @@ fn user_content_block_chars(blocks: &[crate::types::UserOrToolContent]) -> u64 {
 #[must_use]
 pub fn clamped_request_max_tokens(model: &Model, context: &Context, requested: u64) -> u64 {
     let requested = crate::providers::simple_options::clamp_to_model_max_tokens(model, requested);
-    if model.context_window == 0 {
+    let Some(available) = available_output_room(model, context) else {
         return requested; // combined ceiling unknown — leave the request alone
-    }
-    let available = model
-        .context_window
-        .saturating_sub(budgeted_input_tokens(model, context));
+    };
     if requested > available && available > 0 {
         available
     } else {
@@ -175,9 +185,9 @@ pub fn clamped_request_max_tokens(model: &Model, context: &Context, requested: u
 
 /// The combined `max_tokens` ceiling for budget-folding thinking providers
 /// (Anthropic, Bedrock) against `context`: `model.max_tokens` clamped to
-/// whatever room `estimated_input_tokens(context)` leaves in
-/// `model.context_window`, so adding `thinking_budget` on top of the base
-/// output budget never overflows the context window.
+/// whatever room [`available_output_room`] leaves in `model.context_window`,
+/// so adding `thinking_budget` on top of the base output budget never
+/// overflows the context window.
 ///
 /// When `model.context_window == 0` (combined ceiling unknown) or when the
 /// estimated remaining room cannot hold even a minimum valid thinking request
@@ -186,12 +196,12 @@ pub fn clamped_request_max_tokens(model: &Model, context: &Context, requested: u
 /// arm instead of failing locally with a non-overflow error.
 #[must_use]
 pub(crate) fn thinking_max_tokens_ceiling(model: &Model, context: &Context) -> u64 {
-    if model.context_window == 0 || model.max_tokens == 0 {
-        return model.max_tokens;
+    if model.max_tokens == 0 {
+        return 0;
     }
-    let available = model
-        .context_window
-        .saturating_sub(estimated_input_tokens(context));
+    let Some(available) = available_output_room(model, context) else {
+        return model.max_tokens;
+    };
     if available > MIN_THINKING_TOKENS {
         model.max_tokens.min(available)
     } else {
@@ -219,39 +229,6 @@ fn clamp_output_budget(model: &Model, context: &Context, options: Option<&mut St
     if sent != requested {
         options.max_tokens = Some(sent);
     }
-}
-
-/// The `max_tokens` a simple completion will actually carry on the wire
-/// for `model` against `context` with `options`: the pinned (or default)
-/// budget clamped against the estimated input, with the budget-folding
-/// thinking providers' allowance folded on top under
-/// [`thinking_max_tokens_ceiling`] — the number a `Length` stop hit.
-/// [`default_request_max_tokens`] names only the pre-facade budget; callers
-/// reporting the effective request limit (the refine child's output-limit
-/// failure) read it from here, never a second copy.
-///
-/// The fold uses the thinking-budget defaults (no `thinking_budgets`):
-/// every current caller pins none, so this is the wire number exactly.
-/// A caller that sets `SimpleStreamOptions::thinking_budgets` must thread
-/// it through [`folded_request_max_tokens_with_ceiling`] or its report is
-/// approximate by the budgets' delta from the defaults.
-#[must_use]
-pub fn simple_request_max_tokens(
-    model: &Model,
-    context: &Context,
-    options: Option<&crate::types::SimpleStreamOptions>,
-) -> Option<u64> {
-    let requested = options
-        .and_then(|options| options.base.max_tokens)
-        .or_else(|| default_request_max_tokens(model))?;
-    let clamped = clamped_request_max_tokens(model, context, requested);
-    let ceiling = thinking_max_tokens_ceiling(model, context);
-    let reasoning = options
-        .and_then(|options| options.reasoning)
-        .unwrap_or(crate::types::ModelThinkingLevel::Off);
-    Some(folded_request_max_tokens_with_ceiling(
-        model, clamped, ceiling, reasoning,
-    ))
 }
 
 /// The session-identity header a session-scoped request declares to its inference endpoint.
@@ -416,70 +393,31 @@ mod tests {
     }
 
     #[test]
-    fn simple_request_max_tokens_names_the_wire_budget() {
-        // The refine child's Length failure must name the budget the wire
-        // request actually carries: the pinned default clamped against the
-        // estimated input (the facade guard), never the pre-facade number.
-        let model = test_model(10_000, 8_192);
+    fn thinking_max_tokens_ceiling_clamps_to_available_room_and_keeps_overflow_arm() {
         let context = text_context(20_000); // ~5_000 estimated input tokens
-        let options = SimpleStreamOptions::from_base(StreamOptions {
-            max_tokens: Some(8_192),
-            ..Default::default()
-        });
+                                            // Room exceeds MIN_THINKING_TOKENS and is tighter than max_tokens -> clamps to room.
         assert_eq!(
-            simple_request_max_tokens(&model, &context, Some(&options)),
-            Some(5_000)
+            thinking_max_tokens_ceiling(&test_model(10_000, 65_536), &context),
+            5_000
         );
-        // No pinned budget: the model's default clamps the same way.
+        // Room exceeds max_tokens -> keeps max_tokens.
         assert_eq!(
-            simple_request_max_tokens(&model, &context, None),
-            Some(5_000)
+            thinking_max_tokens_ceiling(&test_model(100_000, 16_384), &context),
+            16_384
         );
-        // A model with no default budget (providers that default
-        // server-side) has no wire number to name.
-        let bare = test_model(10_000, 0);
-        assert_eq!(simple_request_max_tokens(&bare, &context, None), None);
-        // An unknown combined ceiling leaves the request alone.
-        let unknown = test_model(0, 8_192);
+        // Room <= MIN_THINKING_TOKENS -> stays at max_tokens so overflow recovery runs.
         assert_eq!(
-            simple_request_max_tokens(&unknown, &context, None),
-            Some(8_192)
+            thinking_max_tokens_ceiling(&test_model(5_500, 65_536), &context),
+            65_536
         );
-        // The budget-folding providers' thinking fold respects the remaining
-        // context window: with 5_000 room left in a 10_000-token window,
-        // folding the 8_192 medium thinking budget must clamp at 5_000 instead
-        // of overflowing to 13_192.
-        let anthropic_tight: Model = serde_json::from_value(serde_json::json!({
-            "id": "claude-sonnet-4-5", "name": "Claude",
-            "api": crate::providers::anthropic::API_ANTHROPIC_MESSAGES,
-            "provider": "anthropic", "baseUrl": "http://localhost", "reasoning": true,
-            "input": ["text"], "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
-            "contextWindow": 10_000, "maxTokens": 65_536,
-        }))
-        .expect("test model");
-        let mut options = SimpleStreamOptions::from_base(StreamOptions {
-            max_tokens: Some(8_192),
-            ..Default::default()
-        });
-        options.reasoning = Some(crate::types::ModelThinkingLevel::Medium);
+        // Unknown combined ceiling or zero max_tokens -> stays at model.max_tokens.
         assert_eq!(
-            simple_request_max_tokens(&anthropic_tight, &context, Some(&options)),
-            Some(5_000)
+            thinking_max_tokens_ceiling(&test_model(0, 65_536), &context),
+            65_536
         );
-        // When the room fits the base budget (8_192) but not base + thinking
-        // budget (16_384), the combined budget clamps to the available room.
-        let mut anthropic_partial = anthropic_tight.clone();
-        anthropic_partial.context_window = 15_000; // ~10_000 room left
         assert_eq!(
-            simple_request_max_tokens(&anthropic_partial, &context, Some(&options)),
-            Some(10_000)
-        );
-        // When the window leaves plenty of room, the full thinking budget folds on top.
-        let mut anthropic_roomy = anthropic_tight;
-        anthropic_roomy.context_window = 50_000; // ~45_000 room left
-        assert_eq!(
-            simple_request_max_tokens(&anthropic_roomy, &context, Some(&options)),
-            Some(8_192 + 8_192)
+            thinking_max_tokens_ceiling(&test_model(10_000, 0), &context),
+            0
         );
     }
 

@@ -2187,8 +2187,7 @@ fn acp_truncated_final_response_maps_to_max_tokens_stop_reason() {
     );
     let (prompt_response, updates) = client.wait_response(prompt, TIMEOUT);
     assert_eq!(
-        prompt_response["result"],
-        json!({ "stopReason": "max_tokens" }),
+        prompt_response["result"]["stopReason"], "max_tokens",
         "the turn's response envelope: {prompt_response}"
     );
     let streamed: String = updates

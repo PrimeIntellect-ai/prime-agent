@@ -157,25 +157,6 @@ pub fn adjust_max_tokens_for_thinking(
 #[must_use]
 pub fn effective_request_max_tokens(model: &Model, reasoning: ModelThinkingLevel) -> u64 {
     let base = default_request_max_tokens(model).unwrap_or(0);
-    folded_request_max_tokens_at(model, base, reasoning)
-}
-
-#[must_use]
-pub fn folded_request_max_tokens_at(
-    model: &Model,
-    base: u64,
-    reasoning: ModelThinkingLevel,
-) -> u64 {
-    folded_request_max_tokens_with_ceiling(model, base, model.max_tokens, reasoning)
-}
-
-#[must_use]
-pub(crate) fn folded_request_max_tokens_with_ceiling(
-    model: &Model,
-    base: u64,
-    ceiling: u64,
-    reasoning: ModelThinkingLevel,
-) -> u64 {
     if matches!(reasoning, ModelThinkingLevel::Off) || base == 0 {
         return base;
     }
@@ -197,7 +178,7 @@ pub(crate) fn folded_request_max_tokens_with_ceiling(
     if !budget_folds {
         return base;
     }
-    match adjust_max_tokens_for_thinking(base, ceiling, reasoning, None) {
+    match adjust_max_tokens_for_thinking(base, model.max_tokens, reasoning, None) {
         Ok((max_tokens, _thinking_budget)) => max_tokens.max(base),
         Err(_) => base,
     }

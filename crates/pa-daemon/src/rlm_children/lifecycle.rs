@@ -1015,6 +1015,17 @@ pub(super) fn should_mark_error(state: &ChildRecord) -> bool {
 /// the child's final say even after a crash. The newest non-empty text row
 /// wins, read with the live worker's text rule; a file with no assistant
 /// rows (the prompt arm's never-started turn) answers nothing.
+pub(super) fn last_assistant_text_from_file(session_file: &str) -> Option<String> {
+    let content = std::fs::read_to_string(session_file).ok()?;
+    content.lines().rev().find_map(|line| {
+        let row: Value = serde_json::from_str(line.trim()).ok()?;
+        let message = row.get("message").filter(|_| row["type"] == "message")?;
+        (crate::types::message_role(message) == Some("assistant"))
+            .then(|| crate::types::message_text(message))
+            .filter(|text| !text.is_empty())
+    })
+}
+
 /// Whether the child's newest persisted assistant row stopped at the output limit.
 pub(super) fn last_assistant_stopped_on_length_from_file(session_file: &str) -> bool {
     let Ok(content) = std::fs::read_to_string(session_file) else {
@@ -1030,17 +1041,6 @@ pub(super) fn last_assistant_stopped_on_length_from_file(session_file: &str) -> 
                 .then(|| message.get("stopReason").and_then(Value::as_str) == Some("length"))
         })
         .unwrap_or(false)
-}
-
-pub(super) fn last_assistant_text_from_file(session_file: &str) -> Option<String> {
-    let content = std::fs::read_to_string(session_file).ok()?;
-    content.lines().rev().find_map(|line| {
-        let row: Value = serde_json::from_str(line.trim()).ok()?;
-        let message = row.get("message").filter(|_| row["type"] == "message")?;
-        (crate::types::message_role(message) == Some("assistant"))
-            .then(|| crate::types::message_text(message))
-            .filter(|text| !text.is_empty())
-    })
 }
 
 /// The error a child's final turn ended in, read from its durable session
@@ -1257,6 +1257,49 @@ pub(super) mod exit_capture_tests {
         assert_eq!(last_assistant_text_from_file(&bare.to_string_lossy()), None);
         let _ = std::fs::remove_file(&file);
         let _ = std::fs::remove_file(&bare);
+    }
+
+    #[test]
+    fn length_stop_reader_checks_only_the_newest_assistant_row() {
+        let length_file = std::env::temp_dir().join(format!(
+            "pa-rlm-length-stop-{}.jsonl",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let stop_row = r#"{"type":"message","message":{"role":"assistant","content":"ok","stopReason":"stop"}}"#;
+        let length_row = r#"{"type":"message","message":{"role":"assistant","content":"partial","stopReason":"length"}}"#;
+        let trailing_custom = r#"{"type":"custom_message","customType":"notice","content":"x"}"#;
+        std::fs::write(
+            &length_file,
+            format!(
+                "{stop_row}
+{length_row}
+{trailing_custom}
+"
+            ),
+        )
+        .expect("write length session file");
+        assert!(last_assistant_stopped_on_length_from_file(
+            &length_file.to_string_lossy()
+        ));
+
+        // A later clean stop clears the earlier length stop.
+        std::fs::write(
+            &length_file,
+            format!(
+                "{length_row}
+{stop_row}
+"
+            ),
+        )
+        .expect("write clean-stop session file");
+        assert!(!last_assistant_stopped_on_length_from_file(
+            &length_file.to_string_lossy()
+        ));
+
+        let _ = std::fs::remove_file(&length_file);
+        assert!(!last_assistant_stopped_on_length_from_file(
+            &length_file.to_string_lossy()
+        ));
     }
 
     /// The retry episode's durable outcome row, as the worker persists it.
