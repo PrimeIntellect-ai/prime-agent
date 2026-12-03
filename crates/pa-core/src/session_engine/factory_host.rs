@@ -630,7 +630,9 @@ fn compile_machine(data: &Value, levels: &[pa_factory::Level]) -> anyhow::Result
     let (dir, kind) = match (text("path"), text("name")) {
         (Some(path), _) => {
             let path_buf = PathBuf::from(path);
-            let kind = if path_buf.file_name().and_then(|name| name.to_str()) == Some("MACHINE.md")
+            let kind = if path_buf.is_dir() {
+                pa_factory::MachineKind::Directory
+            } else if path_buf.file_name().and_then(|name| name.to_str()) == Some("MACHINE.md")
                 || path_buf.is_file()
             {
                 pa_factory::MachineKind::File

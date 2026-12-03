@@ -2899,6 +2899,16 @@ class FactoryExecutor:
         # stopped run, cancelled mid-flight entries -- keeping completed
         # states and accepted outputs intact.
         self._readmit_held_entries(run, include_stopped=was_stopped)
+        await self._settle_reopened_done_entries(run, generation=generation)
+        if not self._loop_alive(run, generation):
+            if self._persist_run(run) and run.state != RunState.STOPPED:
+                self._remove_checkpoint(run.run_id)
+            return {
+                "run_id": run.run_id,
+                "state": RunState(run.state).value,
+                "started": [],
+                "pending": self._pending_state_ids(run),
+            }
         # Persist the replacement live snapshot before removing the durable
         # checkpoint so a kernel restart during settle evaluation or spawning
         # cannot lose the stopped run's completed outputs and progress.
@@ -3159,6 +3169,41 @@ class FactoryExecutor:
                         else "resume re-admits the failed entry (same rendered prompt)"
                     ),
                 )
+
+    async def _settle_reopened_done_entries(
+        self, run: FactoryRun, *, generation: int
+    ) -> None:
+        """Complete capture/settle for reopened entries whose instances were already all done."""
+        for state_id in run.order:
+            state = run.states[state_id]
+            for entry in state.entries:
+                if (
+                    entry.status != "running"
+                    or not entry.instances
+                    or not all(inst.status == "done" for inst in entry.instances)
+                ):
+                    continue
+                if not self._loop_alive(run, generation):
+                    return
+                entry.answer = self._entry_answer(entry)
+                if "emit" in state.spec:
+                    await self._settle_emitted(run, state, entry)
+                    continue
+                capture_failure = await self._capture_outputs(run, state, entry)
+                if entry.status != "running" or not self._loop_alive(run, generation):
+                    continue
+                if capture_failure is not None:
+                    for inst in entry.instances:
+                        inst.status = "error"
+                        inst.provisional = True
+                        inst.capture_failed = True
+                    for inst in entry.instances:
+                        if not self._loop_alive(run, generation):
+                            return
+                        await self._apply_instance_failure(run, state, entry, inst, capture_failure)
+                    continue
+                entry.status = "done"
+                self._queue_settle(run, state, entry)
 
     # -- graph, watch, host activity ------------------------------------------
 
@@ -4767,8 +4812,9 @@ class FactoryExecutor:
                     await self._finish_stop_if_quiescent(run, "stopped")
                 return "stopped"
 
+        admission_generation = run.loop_generation
         model, thinking, settings_error = await self._resolve_admission_spawn_settings(run, state)
-        if run.state != "running":
+        if run.state != "running" or run.loop_generation != admission_generation:
             if run.state == "stopping":
                 await self._finish_stop_if_quiescent(run, "stopped")
             return "stopped"
@@ -5546,7 +5592,11 @@ class FactoryExecutor:
             # free respawn or failure policy) instead of waiting out the timer
             # or pausing forever on UNVERIFIED.
             await self._apply_settlement(run, state, entry, instance, result)
-            if instance.factory_task_activity == "unverified" and state.lifecycle != "resident":
+            if (
+                instance.status == "running"
+                and instance.factory_task_activity == "unverified"
+                and state.lifecycle != "resident"
+            ):
                 await self._pause_for_unverified_task_activity(run, state, entry, instance)
             return
         if task_busy is None:
@@ -7223,7 +7273,6 @@ def _cap_factory_frame(frame: dict[str, Any]) -> None:
 # MACHINE.md for ``export_machine`` (a stored entry or a live run).
 # ---------------------------------------------------------------------------
 
-MACHINE_FILE_NAME = "MACHINE.md"
 MACHINE_DIR_FILE_NAME = "machine.toml"
 """The file that makes a directory a machine directory (the format
 ``prime-agent factory validate`` checks; loaded by the session's Rust
