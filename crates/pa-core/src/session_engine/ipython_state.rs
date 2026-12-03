@@ -764,7 +764,7 @@ mod tests {
         let outcome = compact_once(&engine, &model).await.unwrap();
         assert_eq!(
             outcome,
-            CompactOutcome::Skipped(CompactSkip::AlreadyCompacted.user_message())
+            CompactOutcome::Skipped(CompactSkip::AlreadyCompacted)
         );
         registration.unregister();
     }

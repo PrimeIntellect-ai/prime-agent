@@ -709,9 +709,9 @@ impl SessionEngine for AgentSessionEngine {
             }
         };
         match compaction {
-            pa_core::session_engine::compact_session::CompactOutcome::Skipped(message) => {
+            pa_core::session_engine::compact_session::CompactOutcome::Skipped(skip) => {
                 CompactionOutcome::Skipped {
-                    message: message.to_string(),
+                    message: skip.user_message().to_string(),
                 }
             }
             pa_core::session_engine::compact_session::CompactOutcome::Ran(run) => {

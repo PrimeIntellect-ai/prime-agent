@@ -275,8 +275,8 @@ async fn execute_compact(
         Err(error) => return Err(format!("{error:#}")),
     };
     match outcome {
-        CompactOutcome::Skipped(message) => {
-            execution.compaction_skipped = Some(message);
+        CompactOutcome::Skipped(skip) => {
+            execution.compaction_skipped = Some(skip.user_message());
         }
         CompactOutcome::Ran(run) => {
             if let Some(telemetry) = &engine.telemetry {
