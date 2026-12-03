@@ -1693,27 +1693,15 @@ def _cap_bash_activity_frame(frame: dict[str, Any]) -> None:
     from the oldest end: a tail keeps its newest lines, a list keeps its
     newest rows.
     """
+    from .bash import _cap_activity_rows, _cap_tail_text
+
     tail = frame.get("tail")
     if isinstance(tail, str):
-        while len(json.dumps(frame)) > 16_384:
-            excess = len(json.dumps(frame)) - 16_384
-            keep = max(0, len(tail) - excess // 6 - 1)
-            if keep >= len(tail):
-                # The frame cannot fit no matter how the payload shrinks
-                # (oversized request metadata): emit the smallest frame
-                # instead of looping forever on the reader thread.
-                frame["tail"] = ""
-                break
-            tail = tail[-keep:] if keep else ""
-            frame["tail"] = tail
+        frame["tail"] = _cap_tail_text(frame, tail, min_keep=0)
         return
     rows = frame.get("activities")
-    while len(json.dumps(frame)) > 16_384 and isinstance(rows, list) and len(rows) > 1:
-        victim = next(
-            (index for index, row in enumerate(rows) if row.get("status") != "running"),
-            0,
-        )
-        rows.pop(victim)
+    if isinstance(rows, list):
+        _cap_activity_rows(frame, rows)
 
 
 

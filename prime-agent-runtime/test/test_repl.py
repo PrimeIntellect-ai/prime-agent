@@ -3598,5 +3598,94 @@ class ProtocolFrameAtomicityTest(unittest.TestCase):
         self.assertEqual(one(events, "result")["text"], "42")
 
 
+class BashActivityFrameCapTest(unittest.TestCase):
+    def test_cap_bash_activity_frame_bounded_dumps_and_exact_priority(self):
+        if SRC not in sys.path:
+            sys.path.insert(0, SRC)
+        from rlm import repl as repl_module
+
+        live_indices = {0, 40, 199}
+        rows = [
+            {
+                "id": f"act-{i:03d}",
+                "command": f"echo task-{i:03d} " + "a" * 200,
+                "pid": 3000 + i,
+                "startedAt": "2026-12-02T20:00:00Z",
+                "durationMs": 500,
+                "status": "running" if i in live_indices else "finished",
+                "exitCode": None if i in live_indices else 0,
+                "persistent": False,
+            }
+            for i in range(200)
+        ]
+        frame = {"event": "done", "id": "b1", "status": "ok", "activities": list(rows)}
+
+        # Compute exact step-by-step reference output.
+        expected_rows = list(rows)
+        expected_frame = {"event": "done", "id": "b1", "status": "ok", "activities": expected_rows}
+        while len(json.dumps(expected_frame)) > 16_384 and len(expected_rows) > 1:
+            victim = next(
+                (idx for idx, row in enumerate(expected_rows) if row.get("status") != "running"),
+                0,
+            )
+            expected_rows.pop(victim)
+
+        real_dumps = json.dumps
+        dumps_calls = 0
+
+        def counting_dumps(*args, **kwargs):
+            nonlocal dumps_calls
+            dumps_calls += 1
+            return real_dumps(*args, **kwargs)
+
+        with mock.patch.object(repl_module.json, "dumps", side_effect=counting_dumps):
+            repl_module._cap_bash_activity_frame(frame)
+
+        self.assertLessEqual(len(real_dumps(frame)), 16_384)
+        self.assertEqual(frame, expected_frame)
+        self.assertLessEqual(
+            dumps_calls,
+            20,
+            f"expected O(log N) json.dumps calls in _cap_bash_activity_frame, got {dumps_calls}",
+        )
+
+    def test_cap_bash_activity_frame_tail_bounded_dumps_and_oversized_metadata(self):
+        if SRC not in sys.path:
+            sys.path.insert(0, SRC)
+        from rlm import repl as repl_module
+
+        real_dumps = json.dumps
+        dumps_calls = 0
+
+        def counting_dumps(*args, **kwargs):
+            nonlocal dumps_calls
+            dumps_calls += 1
+            return real_dumps(*args, **kwargs)
+
+        frame = {
+            "event": "done",
+            "id": "b-tail",
+            "status": "ok",
+            "activityId": "act-1",
+            "tail": ('"' * 16_000) + "TAILEND",
+        }
+        with mock.patch.object(repl_module.json, "dumps", side_effect=counting_dumps):
+            repl_module._cap_bash_activity_frame(frame)
+
+        self.assertTrue(frame["tail"].endswith("TAILEND"))
+        self.assertLessEqual(len(real_dumps(frame)), 16_384)
+        self.assertLessEqual(dumps_calls, 20)
+
+        # Oversized metadata cannot fit even with an empty tail: must set tail="" cleanly.
+        huge_meta = {
+            "event": "done",
+            "id": "x" * 20_000,
+            "status": "ok",
+            "tail": "abc",
+        }
+        repl_module._cap_bash_activity_frame(huge_meta)
+        self.assertEqual(huge_meta["tail"], "")
+
+
 if __name__ == "__main__":
     unittest.main()
