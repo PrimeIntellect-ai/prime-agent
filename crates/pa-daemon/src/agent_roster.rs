@@ -36,9 +36,21 @@ pub(crate) struct AgentRoster {
     delta_watermarks: HashMap<String, DeltaWatermark>,
     /// Every row's `usage` and `totalUsage` are stamped from this fold.
     usage: Arc<crate::usage_ledger::UsageLedger>,
-    /// Parent-tracked child outcomes keyed by child `activeSessionId`, stamped
-    /// onto the child's roster summary across every write/delta.
-    child_outcomes: HashMap<String, ChildOutcomeSummary>,
+    /// Parent-tracked child outcomes keyed by durable child identity
+    /// (`sessionFile`, else `sessionId`, else `activeSessionId`), stamped onto
+    /// the child's roster summary across live writes, passivation, and revival.
+    child_outcomes: HashMap<ChildOutcomeKey, ChildOutcomeSummary>,
+}
+
+/// Lookup/storage key for parent-tracked child outcomes, ordered by durability:
+/// canonical `sessionFile` survives passivation and revival, `sessionId` covers
+/// durable rows before a file is known, and `activeSessionId` covers ephemeral
+/// (`--no-session`) children.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ChildOutcomeKey {
+    SessionFile(String),
+    SessionId(String),
+    ActiveSessionId(String),
 }
 
 /// One worker's stale-delta slot: the process generation the watermark
@@ -216,13 +228,22 @@ impl AgentRoster {
         if let (Some(file), Some(object)) = (&file, summary.as_object_mut()) {
             self.usage.stamp(object, Path::new(file));
         }
+        let session_id = summary
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
         let active_id = summary
             .get("activeSessionId")
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
             .map(str::to_string);
-        if let (Some(active_id), Some(object)) = (active_id.as_deref(), summary.as_object_mut()) {
-            if let Some(outcome) = self.child_outcomes.get(active_id) {
+        if let Some(outcome) = self.lookup_and_promote_child_outcome(
+            file.as_deref(),
+            session_id.as_deref(),
+            active_id.as_deref(),
+        ) {
+            if let Some(object) = summary.as_object_mut() {
                 outcome.stamp_onto_summary(object);
             }
         }
@@ -248,7 +269,7 @@ impl AgentRoster {
             if let Some(existing) = self.agent_id_by_session_file.get(&file) {
                 if existing != &agent_id {
                     let existing = existing.clone();
-                    self.delete(&existing);
+                    self.remove_entry_without_outcomes(&existing);
                 }
             }
             self.agent_id_by_session_file.insert(file, agent_id.clone());
@@ -289,19 +310,113 @@ impl AgentRoster {
         changed
     }
 
-    /// Record the parent child registry's projected outcome for a child's
-    /// `activeSessionId` and re-stamp any existing roster row immediately.
+    fn canonical_outcome_key(
+        canonical_file: Option<&str>,
+        session_id: Option<&str>,
+        active_id: Option<&str>,
+    ) -> Option<ChildOutcomeKey> {
+        if let Some(file) = canonical_file.filter(|f| !f.is_empty()) {
+            return Some(ChildOutcomeKey::SessionFile(file.to_string()));
+        }
+        if let Some(session_id) = session_id.filter(|id| !id.is_empty()) {
+            return Some(ChildOutcomeKey::SessionId(session_id.to_string()));
+        }
+        active_id
+            .filter(|id| !id.is_empty())
+            .map(|id| ChildOutcomeKey::ActiveSessionId(id.to_string()))
+    }
+
+    fn lookup_and_promote_child_outcome(
+        &mut self,
+        canonical_file: Option<&str>,
+        session_id: Option<&str>,
+        active_id: Option<&str>,
+    ) -> Option<ChildOutcomeSummary> {
+        let candidates = [
+            canonical_file
+                .filter(|f| !f.is_empty())
+                .map(|f| ChildOutcomeKey::SessionFile(f.to_string())),
+            session_id
+                .filter(|id| !id.is_empty())
+                .map(|id| ChildOutcomeKey::SessionId(id.to_string())),
+            active_id
+                .filter(|id| !id.is_empty())
+                .map(|id| ChildOutcomeKey::ActiveSessionId(id.to_string())),
+        ];
+        let matched_key = candidates
+            .iter()
+            .flatten()
+            .find(|key| self.child_outcomes.contains_key(*key))?
+            .clone();
+        let outcome = self.child_outcomes.get(&matched_key)?.clone();
+        if let Some(target_key) = Self::canonical_outcome_key(canonical_file, session_id, active_id)
+        {
+            if target_key != matched_key {
+                self.child_outcomes.remove(&matched_key);
+                self.child_outcomes.insert(target_key, outcome.clone());
+            }
+        }
+        Some(outcome)
+    }
+
+    /// Record the parent child registry's projected outcome for a child and
+    /// re-stamp any existing roster row immediately. Resolves by durable
+    /// `sessionFile`, then `sessionId`, then live `activeSessionId`, so
+    /// outcomes survive passivation (which strips `activeSessionId`) and
+    /// revival (which assigns a new one).
     pub(crate) fn record_child_outcome(
         &mut self,
         child_active_session_id: &str,
+        child_session_file: Option<&str>,
+        child_session_id: Option<&str>,
         outcome: ChildOutcomeSummary,
     ) -> Option<AgentRosterEntry> {
-        let agent_id = self
-            .agent_id_by_active_session_id
-            .get(child_active_session_id)
-            .cloned();
+        let canonical_file = child_session_file
+            .filter(|file| !file.is_empty())
+            .map(canonical_roster_path);
+        let session_id = child_session_id.filter(|id| !id.is_empty());
+        let active_id = (!child_active_session_id.is_empty()).then_some(child_active_session_id);
+
+        let agent_id = canonical_file
+            .as_deref()
+            .and_then(|file| self.agent_id_by_session_file.get(file).cloned())
+            .or_else(|| {
+                session_id.and_then(|sid| {
+                    self.entries
+                        .iter()
+                        .find(|(_, entry)| {
+                            entry.summary.get("sessionId").and_then(Value::as_str) == Some(sid)
+                        })
+                        .map(|(id, _)| id.clone())
+                })
+            })
+            .or_else(|| {
+                active_id.and_then(|aid| self.agent_id_by_active_session_id.get(aid).cloned())
+            });
+
+        let mut entry_file = None;
+        let mut entry_session_id = None;
+        let mut entry_active_id = None;
         let updated = agent_id.and_then(|agent_id| {
             let entry = self.entries.get_mut(&agent_id)?;
+            entry_file = entry
+                .summary
+                .get("sessionFile")
+                .and_then(Value::as_str)
+                .filter(|file| !file.is_empty())
+                .map(canonical_roster_path);
+            entry_session_id = entry
+                .summary
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string);
+            entry_active_id = entry
+                .summary
+                .get("activeSessionId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string);
             if let Some(object) = entry.summary.as_object_mut() {
                 outcome.stamp_onto_summary(object);
             }
@@ -309,24 +424,75 @@ impl AgentRoster {
                 classify_summary_value(&entry.summary, entry.queued_child.unwrap_or(false));
             Some(entry.clone())
         });
-        self.child_outcomes
-            .insert(child_active_session_id.to_string(), outcome);
+
+        for file in [canonical_file.as_deref(), entry_file.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            self.child_outcomes
+                .remove(&ChildOutcomeKey::SessionFile(file.to_string()));
+        }
+        for sid in [session_id, entry_session_id.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            self.child_outcomes
+                .remove(&ChildOutcomeKey::SessionId(sid.to_string()));
+        }
+        for aid in [active_id, entry_active_id.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            self.child_outcomes
+                .remove(&ChildOutcomeKey::ActiveSessionId(aid.to_string()));
+        }
+        if let Some(key) = Self::canonical_outcome_key(
+            canonical_file.as_deref().or(entry_file.as_deref()),
+            session_id.or(entry_session_id.as_deref()),
+            active_id.or(entry_active_id.as_deref()),
+        ) {
+            self.child_outcomes.insert(key, outcome);
+        }
         updated
     }
 
+    fn remove_entry_without_outcomes(&mut self, agent_id: &str) -> Option<AgentRosterEntry> {
+        let entry = self.entries.remove(agent_id)?;
+        self.drop_indexes(&entry);
+        Some(entry)
+    }
+
     pub(crate) fn delete(&mut self, agent_id: &str) {
-        let Some(entry) = self.entries.remove(agent_id) else {
+        let Some(entry) = self.remove_entry_without_outcomes(agent_id) else {
             return;
         };
+        if let Some(file) = entry
+            .summary
+            .get("sessionFile")
+            .and_then(Value::as_str)
+            .filter(|file| !file.is_empty())
+        {
+            self.child_outcomes
+                .remove(&ChildOutcomeKey::SessionFile(canonical_roster_path(file)));
+        }
+        if let Some(session_id) = entry
+            .summary
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
+            self.child_outcomes
+                .remove(&ChildOutcomeKey::SessionId(session_id.to_string()));
+        }
         if let Some(active_id) = entry
             .summary
             .get("activeSessionId")
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
         {
-            self.child_outcomes.remove(active_id);
+            self.child_outcomes
+                .remove(&ChildOutcomeKey::ActiveSessionId(active_id.to_string()));
         }
-        self.drop_indexes(&entry);
     }
 
     pub(crate) fn get(&self, agent_id: &str) -> Option<&AgentRosterEntry> {

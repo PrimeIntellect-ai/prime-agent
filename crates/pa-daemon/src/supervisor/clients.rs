@@ -753,6 +753,8 @@ impl Supervisor {
             DaemonCommand::WorkerChildOutcome {
                 worker_token,
                 child_active_session_id,
+                child_session_file,
+                child_session_id,
                 outcome,
                 ..
             } => {
@@ -762,6 +764,8 @@ impl Supervisor {
                         &type_name,
                         worker_token,
                         child_active_session_id,
+                        child_session_file.as_deref(),
+                        child_session_id.as_deref(),
                         outcome.clone(),
                     )
                     .await;

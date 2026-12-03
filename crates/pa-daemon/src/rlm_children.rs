@@ -208,12 +208,23 @@ struct ChildRecord {
     /// The child's durable session file.
     session_file: Option<String>,
     last_emitted_status: Option<&'static str>,
-    /// Last projected outcome published to the supervisor roster (deduplicates
-    /// identical updates while republishing whenever verdict, reply, preview,
-    /// or error changes).
-    last_published_outcome: Option<pa_types::daemon::agent_roster::ChildOutcomeSummary>,
+    /// Last projected outcome acknowledged by the supervisor roster
+    /// (deduplicates identical updates while republishing whenever identity,
+    /// verdict, reply, preview, or error changes, and retrying after failures).
+    last_published_outcome: Option<PublishedChildOutcome>,
+    /// Serializes outcome snapshot -> supervisor RPC -> dedup commit per child
+    /// so concurrent transitions cannot reach the roster out of order.
+    outcome_publish_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     /// Serializes kickoff admission, rename, and retirement for this child.
     rename_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PublishedChildOutcome {
+    active_session_id: String,
+    session_file: Option<String>,
+    session_id: Option<String>,
+    outcome: pa_types::daemon::agent_roster::ChildOutcomeSummary,
 }
 
 impl ChildRecord {
@@ -878,6 +889,7 @@ impl SupervisorChildSessions {
                 session_file: None,
                 last_emitted_status: None,
                 last_published_outcome: None,
+                outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
                 rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             })));
     }
@@ -1148,31 +1160,48 @@ impl SupervisorChildSessionsInner {
     /// so agents-view rows receive `taskState`, `repliedSinceTask`,
     /// `answerPreview`, and `error` over the live roster feed.
     pub(crate) async fn publish_child_outcome(&self, record: &Arc<Mutex<ChildRecord>>) {
-        let update = {
-            let mut record = record.lock().await;
-            let outcome = record.outcome_summary();
-            if record.last_published_outcome.as_ref() == Some(&outcome) {
-                return;
-            }
-            record.last_published_outcome = Some(outcome.clone());
-            (record.active_session_id.clone(), outcome)
-        };
         if self.worker_token.is_empty() || self.link.socket_path().as_os_str().is_empty() {
             return;
         }
-        let (child_active_session_id, outcome) = update;
-        let _ = self
+        let publish_lock = {
+            let record = record.lock().await;
+            Arc::clone(&record.outcome_publish_lock)
+        };
+        let _publish_guard = publish_lock.lock().await;
+        let snapshot = {
+            let record = record.lock().await;
+            let snapshot = PublishedChildOutcome {
+                active_session_id: record.active_session_id.clone(),
+                session_file: record.session_file.clone(),
+                session_id: record.session_id.clone(),
+                outcome: record.outcome_summary(),
+            };
+            if record.last_published_outcome.as_ref() == Some(&snapshot) {
+                return;
+            }
+            snapshot
+        };
+        let mut wire = json!({
+            "type": "worker_child_outcome",
+            "workerToken": self.worker_token,
+            "childActiveSessionId": snapshot.active_session_id,
+            "outcome": snapshot.outcome,
+        });
+        if let Some(session_file) = &snapshot.session_file {
+            wire["childSessionFile"] = json!(session_file);
+        }
+        if let Some(session_id) = &snapshot.session_id {
+            wire["childSessionId"] = json!(session_id);
+        }
+        if self
             .link
-            .request(
-                json!({
-                    "type": "worker_child_outcome",
-                    "workerToken": self.worker_token,
-                    "childActiveSessionId": child_active_session_id,
-                    "outcome": outcome,
-                }),
-                Duration::from_secs(5),
-            )
-            .await;
+            .request_success(wire, Duration::from_secs(5))
+            .await
+            .is_ok()
+        {
+            let mut record = record.lock().await;
+            record.last_published_outcome = Some(snapshot);
+        }
     }
 
     pub(crate) async fn emit_child_update(&self, record: &Arc<Mutex<ChildRecord>>) {

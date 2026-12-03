@@ -703,3 +703,138 @@ async fn child_registry_settle_projects_outcome_onto_roster_summary() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn child_outcome_survives_passivation_post_passivation_update_and_revival() {
+    use pa_types::daemon::agent_roster::ChildOutcomeSummary;
+
+    let dir = tempfile::tempdir().unwrap();
+    let supervisor = Arc::new(supervisor_with_registered_worker(dir.path()).await);
+    let mut events = supervisor.events.subscribe();
+    let child_file = dir.path().join("child-passivate.jsonl");
+    let child_file_str = child_file.to_string_lossy().to_string();
+
+    let live_summary = json!({
+        "id": "a-child-live",
+        "lifecycle": "active",
+        "activity": "idle",
+        "isSessionActive": false,
+        "isStreaming": false,
+        "isCompacting": false,
+        "activeSessionId": "a-child-live",
+        "sessionId": "s-child-durable",
+        "sessionFile": child_file_str,
+        "sessionName": "kid-durable",
+        "cwd": dir.path().to_string_lossy(),
+        "rlmDepth": 1,
+        "runtimeKind": "subagent",
+        "rlmChildId": "child-durable",
+        "parentSessionPath": dir.path().join("session.jsonl").to_string_lossy(),
+        "parentActiveSessionId": "a-delta",
+        "messageCount": 2,
+        "attachedClients": 0,
+        "workerState": "ready",
+    });
+    supervisor.write_roster_summary(&live_summary, Some("w-child-1"));
+
+    // 1. Initial running outcome lands on the live row.
+    let resp = supervisor
+        .handle_worker_child_outcome(
+            "o1",
+            "worker_child_outcome",
+            "delta-token",
+            "a-child-live",
+            Some(&child_file_str),
+            Some("s-child-durable"),
+            ChildOutcomeSummary {
+                task_state: "running".to_string(),
+                replied_since_task: false,
+                answer_preview: None,
+                error: None,
+            },
+        )
+        .await;
+    assert!(resp.success, "{resp:?}");
+    let _ = drain_roster_pushes(&mut events);
+
+    // 2. Passivating the child strips `activeSessionId`, yet the stored outcome
+    //    remains stamped on the passive row.
+    let passivated = {
+        let mut roster = supervisor.roster.lock().unwrap();
+        let current = roster
+            .by_active_session_id("a-child-live")
+            .cloned()
+            .expect("live child row");
+        roster.write_summary(passivated_summary(current.summary), None, None)
+    };
+    assert!(passivated.summary.get("activeSessionId").is_none());
+    assert_eq!(passivated.summary["taskState"], "running");
+
+    // 3. A post-passivation outcome update still resolves the passive row by
+    //    durable identity and pushes the updated roster entry.
+    let resp = supervisor
+        .handle_worker_child_outcome(
+            "o2",
+            "worker_child_outcome",
+            "delta-token",
+            "a-child-live",
+            Some(&child_file_str),
+            Some("s-child-durable"),
+            ChildOutcomeSummary {
+                task_state: "completed".to_string(),
+                replied_since_task: true,
+                answer_preview: Some("finished after passivate".to_string()),
+                error: None,
+            },
+        )
+        .await;
+    assert!(resp.success, "{resp:?}");
+    let pushes = drain_roster_pushes(&mut events);
+    assert_eq!(pushes.len(), 1, "passive row update pushes: {pushes:?}");
+    assert_eq!(pushes[0]["changed"][0]["summary"]["taskState"], "completed");
+    assert_eq!(pushes[0]["changed"][0]["summary"]["repliedSinceTask"], true);
+    assert_eq!(
+        pushes[0]["changed"][0]["summary"]["answerPreview"],
+        "finished after passivate"
+    );
+
+    // 4. Reviving the child with a brand-new activeSessionId preserves the outcome.
+    let mut revived_summary = live_summary.clone();
+    revived_summary["id"] = json!("a-child-revived");
+    revived_summary["activeSessionId"] = json!("a-child-revived");
+    let revived = supervisor
+        .write_roster_summary(&revived_summary, Some("w-child-2"))
+        .expect("revived row");
+    assert_eq!(revived.summary["taskState"], "completed");
+    assert_eq!(revived.summary["repliedSinceTask"], true);
+    assert_eq!(revived.summary["answerPreview"], "finished after passivate");
+
+    // 5. A later parent update carrying the spawn-time activeSessionId plus
+    //    durable identity still updates the revived row.
+    let resp = supervisor
+        .handle_worker_child_outcome(
+            "o3",
+            "worker_child_outcome",
+            "delta-token",
+            "a-child-live",
+            Some(&child_file_str),
+            Some("s-child-durable"),
+            ChildOutcomeSummary {
+                task_state: "error".to_string(),
+                replied_since_task: true,
+                answer_preview: None,
+                error: Some("late failure".to_string()),
+            },
+        )
+        .await;
+    assert!(resp.success, "{resp:?}");
+    let after = supervisor
+        .roster
+        .lock()
+        .unwrap()
+        .by_active_session_id("a-child-revived")
+        .cloned()
+        .expect("revived row present");
+    assert_eq!(after.summary["taskState"], "error");
+    assert_eq!(after.summary["error"], "late failure");
+}

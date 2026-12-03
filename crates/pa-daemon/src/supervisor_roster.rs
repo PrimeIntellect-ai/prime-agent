@@ -203,12 +203,15 @@ impl Supervisor {
 
     /// Record a parent worker's projected child outcome onto the child's
     /// roster summary and push the updated row to roster subscribers.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn handle_worker_child_outcome(
         self: &Arc<Self>,
         command_id: &str,
         type_name: &str,
         worker_token: &str,
         child_active_session_id: &str,
+        child_session_file: Option<&str>,
+        child_session_id: Option<&str>,
         outcome: pa_types::daemon::agent_roster::ChildOutcomeSummary,
     ) -> DaemonResponse {
         if self.registry.find_by_token(worker_token).await.is_none() {
@@ -219,19 +222,18 @@ impl Supervisor {
                 None,
             );
         }
-        if child_active_session_id.is_empty() {
-            return response_failure(
-                Some(command_id),
-                type_name,
-                "Missing childActiveSessionId",
-                None,
-            );
+        let has_identity = !child_active_session_id.is_empty()
+            || child_session_file.is_some_and(|file| !file.is_empty())
+            || child_session_id.is_some_and(|id| !id.is_empty());
+        if !has_identity {
+            return response_failure(Some(command_id), type_name, "Missing child identity", None);
         }
-        let changed = self
-            .roster
-            .lock()
-            .unwrap()
-            .record_child_outcome(child_active_session_id, outcome);
+        let changed = self.roster.lock().unwrap().record_child_outcome(
+            child_active_session_id,
+            child_session_file,
+            child_session_id,
+            outcome,
+        );
         if let Some(entry) = changed {
             self.push_roster_update(vec![entry], Vec::new());
         }
