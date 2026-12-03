@@ -18,7 +18,7 @@ use super::platform::{
     PlatformResult,
 };
 use super::version::{self, GUEST_VERSION_SCRIPT, INSTALL_SCRIPT};
-use super::{bot_label, owner_label, BotManager, BotSpec, BotStatus, BOT_LABEL};
+use super::{bot_label, owner_label, BotManager, BotRefresh, BotSpec, BotStatus, BOT_LABEL};
 
 #[derive(Default)]
 pub(crate) struct FakeState {
@@ -4347,6 +4347,88 @@ async fn a_rules_refresh_writes_a_plain_bots_prime_cli_config() {
                 && env.contains_key("BOT_PRIME_CONFIG")),
         "the refresh wrote the guest prime CLI config"
     );
+}
+
+/// An in-place upgrade of a plain bot whose rules predate the sandbox
+/// API rule pushes the fresh rules, like a wake would: the bootstrap
+/// writes the guest's prime CLI config, which needs the rule to work.
+#[tokio::test(start_paused = true)]
+async fn a_refresh_pushes_the_sandbox_api_rule_to_an_old_record() {
+    let (dir, platform, manager) = setup();
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    // Spawned while the owner held no key: no sandbox API rule.
+    let spawned = manager.spawn(&spec(&bot_id)).await.unwrap();
+    let sandbox = spawned.sandbox_id.clone().unwrap();
+    assert!(!spawned.prime_rule);
+    // The owner logs in (explicitly: the spawn's auth read left an empty
+    // document), and the guest reports idle so the upgrade runs.
+    std::fs::write(
+        dir.path().join("auth.json"),
+        serde_json::json!({
+            "prime-inference": {
+                "type": "api_key",
+                "key": "injected-by-platform",
+                "primeTeam": { "teamId": "team-1", "name": "Team One" },
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    platform
+        .state()
+        .guest_versions
+        .insert(sandbox.clone(), "0.0.1".into());
+    platform.state().guest_states.insert(
+        sandbox.clone(),
+        serde_json::json!({ "isStreaming": false, "sessionActions": { "queuedCount": 0 } }),
+    );
+
+    let BotRefresh::Refreshed(record) = manager.refresh_running(&bot_id).await.unwrap() else {
+        panic!("the idle bot upgrades");
+    };
+    assert!(record.prime_rule, "the push marked the rule");
+    assert!(
+        platform
+            .state()
+            .rule_updates
+            .iter()
+            .any(|(id, hosts)| id == &sandbox
+                && hosts.contains(&super::credentials::sandbox_api_host())),
+        "the upgrade pushed the sandbox API rule: {:?}",
+        platform.state().rule_updates
+    );
+}
+
+/// A `/secrets` refresh inside a bot keeps its children on the inherited
+/// rules: the guest's Prime record is the placeholder, so provisioning
+/// from it would swap the inherited sandbox API rule for one that
+/// injects the placeholder itself.
+#[tokio::test(start_paused = true)]
+async fn a_nested_rules_refresh_keeps_the_inherited_rules() {
+    let (dir, platform, manager) = setup();
+    nested_context(dir.path(), "bot-a", "owner-9");
+    guest_auth(dir.path());
+    let spawned = manager.spawn(&spec("bot-child")).await.unwrap();
+    let sandbox = spawned.sandbox_id.clone().unwrap();
+    let puts = platform.state().secret_puts;
+
+    assert!(manager.refresh_network_rules().await.is_empty());
+    // No platform secret is provisioned from inside a bot: the guest's
+    // own Prime record is the placeholder, never a real key.
+    assert_eq!(platform.state().secret_puts, puts);
+    // The child's rules were re-applied as the inherited set, with the
+    // sandbox API host it already carried.
+    let updates = platform.state().rule_updates.clone();
+    assert_eq!(updates.len(), 1, "one rules push: {updates:?}");
+    assert_eq!(updates[0].0, sandbox);
+    assert!(
+        updates[0]
+            .1
+            .contains(&super::credentials::sandbox_api_host()),
+        "the pushed hosts: {:?}",
+        updates[0].1
+    );
+    assert!(manager.get("bot-child").unwrap().prime_rule);
 }
 
 /// A nested child's prime CLI config comes from its parent bot's own

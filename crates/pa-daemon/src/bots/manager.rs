@@ -596,6 +596,27 @@ impl BotManager {
         });
     }
 
+    /// The credentials a `/secrets` refresh applies to `record`'s
+    /// sandbox: the inherited nested set inside a bot (a guest holds no
+    /// real key — its Prime record is the placeholder — so provisioning
+    /// from its auth storage would replace a child's inherited sandbox
+    /// API rule with one that injects the placeholder itself), else the
+    /// current plan with `record`'s provider as the required one (the
+    /// bot's own key or login stays required unless the user turned it
+    /// off; then the new rules leave it out).
+    async fn refresh_credentials(
+        &self,
+        record: &BotRecord,
+    ) -> Result<(GuestCredentials, Vec<String>, Option<String>)> {
+        if let Some(context) = super::nested::NestedContext::read(&self.agent_dir) {
+            let (credentials, logins) = self.nested_credentials(&context, record, record.github)?;
+            return Ok((credentials, logins, None));
+        }
+        let provider = guest_provider(record).to_string();
+        let required = self.injects(&provider).await.then_some(provider.as_str());
+        self.credentials_for(record, required, record.github).await
+    }
+
     /// Send every running or paused bot its header rules again, from the
     /// current secrets plan. The platform replaces each sandbox's whole
     /// policy; a paused sandbox gets it on resume. A secret that the plan
@@ -622,11 +643,7 @@ impl BotManager {
             else {
                 continue;
             };
-            // The bot's own key or login stays required unless the user
-            // turned it off; then the new rules leave it out.
-            let provider = guest_provider(&record).to_string();
-            let required = self.injects(&provider).await.then_some(provider.as_str());
-            let outcome = match self.credentials_for(&record, required, record.github).await {
+            let outcome = match self.refresh_credentials(&record).await {
                 Ok((credentials, logins, relay_host)) => {
                     let prime_config = credentials.prime_config_json.clone();
                     let prime_rule = credentials
@@ -1043,13 +1060,17 @@ impl BotManager {
         // The in-place upgrade skipped the wake path's relay
         // preparation: the token must exist and the sandbox's rules must
         // carry the pause rule, or the guest's idle self-pause would
-        // authenticate with the placeholder and fail. Best effort, like
-        // the wake: a failed push leaves the stale marker, so the next
-        // wake retries it.
+        // authenticate with the placeholder and fail. It skipped the
+        // sandbox API rule reconciliation too: the bootstrap just wrote
+        // the guest's prime CLI config, and a sandbox whose rules
+        // predate the rule would send a placeholder nobody replaces.
+        // Best effort, like the wake: a failed push leaves the stale
+        // marker, so the next wake retries it.
         let relay_host = self.relay_settings().await.rule_host();
         self.ensure_pause_token(&mut record, relay_host.as_deref())
             .await?;
-        if relay_host.is_some() && record.pause_rule_host != relay_host {
+        let prime_rule_due = !record.prime_rule && self.owner_prime().await.is_ok();
+        if (relay_host.is_some() && record.pause_rule_host != relay_host) || prime_rule_due {
             if let Err(error) = self.push_relay_rules(&mut record, &sandbox).await {
                 eprintln!(
                     "pa-daemon: bots: {}: the relay rules push failed: {error:#}",

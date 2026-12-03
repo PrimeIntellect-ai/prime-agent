@@ -713,7 +713,10 @@ pub fn guest_prime_config(
                 guest.insert(field.to_string(), value.clone());
             }
         }
-    } else if let Some(team) = team {
+    }
+    // The config's own `team_id` wins (the user chose it); a config that
+    // names none falls back to the team the injected key bills to.
+    if let Some(team) = team.filter(|_| !guest.contains_key("team_id")) {
         guest.insert(
             "team_id".to_string(),
             serde_json::Value::String(team.team_id.clone()),
@@ -917,6 +920,25 @@ mod tests {
         let guest = guest_prime_config(Some(&rogue), None);
         assert_eq!(guest["api_key"], GUEST_API_KEY_PLACEHOLDER);
         assert_eq!(guest["team_id"], "team-1");
+
+        // A config that names no team falls back to the injected key's
+        // billing team, and a config that names one keeps it.
+        let personal = json!({ "api_key": "sk-real", "base_url": "https://api.primeintellect.ai" });
+        let team = PrimeTeamCredential {
+            team_id: "team-7".into(),
+            name: "Team Seven".into(),
+            slug: None,
+            role: None,
+            created_at: None,
+        };
+        let guest = guest_prime_config(Some(&personal), Some(&team));
+        assert_eq!(guest["api_key"], GUEST_API_KEY_PLACEHOLDER);
+        assert_eq!(guest["team_id"], "team-7");
+        assert_eq!(guest["team_name"], "Team Seven");
+        assert_eq!(guest["base_url"], "https://api.primeintellect.ai");
+        let chosen = json!({ "team_id": "team-config" });
+        let guest = guest_prime_config(Some(&chosen), Some(&team));
+        assert_eq!(guest["team_id"], "team-config");
 
         // No config at all: the team the key bills to fills the fields.
         let team = PrimeTeamCredential {
