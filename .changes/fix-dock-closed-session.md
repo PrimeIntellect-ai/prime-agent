@@ -1,0 +1,1 @@
+- Fixed the activity dock still showing a stopped session's shell after the session closed.
