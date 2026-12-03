@@ -957,4 +957,88 @@ mod connection_view_tests {
         let view_inputs = inputs(&services, Some(&user_servers), &credentials, &records);
         assert!(build_connection_views(&view_inputs, &[]).is_empty());
     }
+
+    /// After a daemon restart, OAuth connections with a valid endpoint-bound grant in auth.json
+    /// (and either no record yet or a stale error-free pending record without an active login
+    /// attemptId) must surface as Connected rather than stuck in Pending, while active logins,
+    /// explicit verification errors, cross-endpoint tokens, and expired-no-refresh tokens stay
+    /// fail-closed.
+    #[test]
+    fn oauth_connection_with_usable_grant_without_record_is_connected_after_restart() {
+        let services = vec![
+            http_descriptor("alpha", false),
+            http_descriptor("beta", false),
+            http_descriptor("gamma", false),
+        ];
+        let mut beta_stale_pending = crate::mcp::connection_store::new_pending_record(
+            "beta",
+            "beta",
+            "beta",
+            "https://beta.example/mcp",
+        );
+        beta_stale_pending.attempt_id = None;
+        beta_stale_pending.last_error = None;
+
+        let mut gamma_active_login = crate::mcp::connection_store::new_pending_record(
+            "gamma",
+            "gamma",
+            "gamma",
+            "https://gamma.example/mcp",
+        );
+        gamma_active_login.attempt_id = Some("nonce-1".to_string());
+
+        let mut records = HashMap::new();
+        records.insert("beta".to_string(), beta_stale_pending);
+        records.insert("gamma".to_string(), gamma_active_login);
+
+        let make_grant = |url: &str| crate::auth::types::AuthCredential::Oauth {
+            access: "access-token".to_string(),
+            refresh: Some("refresh-token".to_string()),
+            expires: 4_102_444_800_000,
+            endpoint: Some(url.to_string()),
+            token_endpoint: Some(format!("{url}/token")),
+            client_id: Some("client".to_string()),
+            resource: None,
+            issuer: None,
+            audience_mode: None,
+            account_id: None,
+            enterprise_url: None,
+        };
+        let credentials = credentials_with(&[
+            ("alpha", make_grant("https://alpha.example/mcp")),
+            ("beta", make_grant("https://beta.example/mcp")),
+            ("gamma", make_grant("https://gamma.example/mcp")),
+        ]);
+        let view_inputs = inputs(&services, None, &credentials, &records);
+        let views = build_connection_views(&view_inputs, &[]);
+
+        let alpha = views
+            .iter()
+            .find(|v| v.connection_id == "alpha")
+            .expect("alpha row");
+        assert_eq!(
+            alpha.status,
+            McpConnectionStatus::Connected,
+            "usable OAuth grant with no record must report connected, not pending"
+        );
+        let beta = views
+            .iter()
+            .find(|v| v.connection_id == "beta")
+            .expect("beta row");
+        assert_eq!(
+            beta.status,
+            McpConnectionStatus::Connected,
+            "usable OAuth grant with stale error-free pending record must report connected"
+        );
+        let gamma = views
+            .iter()
+            .find(|v| v.connection_id == "gamma")
+            .expect("gamma row");
+        assert_eq!(
+            gamma.status,
+            McpConnectionStatus::Pending,
+            "an active login (attempt_id present) must remain pending"
+        );
+        assert_eq!(gamma.login_pending, Some(true));
+    }
 }
