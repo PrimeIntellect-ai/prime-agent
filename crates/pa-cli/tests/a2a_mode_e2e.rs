@@ -246,6 +246,26 @@ impl A2a {
         serde_json::from_str(&body).unwrap()
     }
 
+    fn post_with_extensions(
+        &self,
+        method: &str,
+        params: &Value,
+        extensions: Option<&str>,
+    ) -> (u16, std::collections::HashMap<String, String>, String) {
+        let auth = format!("Bearer {}", self.token);
+        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+        let mut headers = vec![
+            ("Authorization", auth.as_str()),
+            ("A2A-Version", "1.0"),
+            ("Content-Type", "application/json"),
+        ];
+        if let Some(ext) = extensions {
+            headers.push(("A2A-Extensions", ext));
+        }
+        let (status, resp_headers, resp_body) = self.http("POST", "/", &headers, &body.to_string());
+        (status, resp_headers.into_iter().collect(), resp_body)
+    }
+
     /// A streaming method: every SSE frame's JSON-RPC result.
     fn sse(&self, method: &str, params: &Value) -> Vec<Value> {
         let (_, body) = self.post(method, params);
@@ -253,6 +273,22 @@ impl A2a {
             .filter_map(|frame| frame.strip_prefix("data: "))
             .map(|frame| serde_json::from_str::<Value>(frame).unwrap()["result"].clone())
             .collect()
+    }
+
+    fn sse_with_extensions(
+        &self,
+        method: &str,
+        params: &Value,
+        extensions: Option<&str>,
+    ) -> (std::collections::HashMap<String, String>, Vec<Value>) {
+        let (status, headers, body) = self.post_with_extensions(method, params, extensions);
+        assert_eq!(status, 200, "{body}");
+        let frames = body
+            .split("\n\n")
+            .filter_map(|frame| frame.strip_prefix("data: "))
+            .map(|frame| serde_json::from_str::<Value>(frame).unwrap()["result"].clone())
+            .collect();
+        (headers, frames)
     }
 
     fn send(&self, text: &str, context: Option<&str>, configuration: &Value) -> Value {
@@ -1274,4 +1310,159 @@ print("CHECKED")
         Some(0),
         "no heartbeat leaked into the daemon catalog: {catalog}"
     );
+}
+
+#[test]
+fn agent_card_advertises_optional_trace_v1_and_default_client_is_unchanged() {
+    const TRACE_URI: &str = "https://primeintellect.ai/a2a/extensions/trace-v1";
+    let server = A2a::start(
+        &json!({ "engine": "faux", "responses": [
+            { "content": [
+                { "type": "thinking", "thinking": "planning the calculation" },
+                { "type": "toolCall", "name": "ipython", "arguments": { "code": "print(6 * 7)" } },
+            ] },
+            "The answer is 42.",
+        ] }),
+        None,
+        &[],
+    );
+
+    let (status, _, card_body) = server.http("GET", "/.well-known/agent-card.json", &[], "");
+    assert_eq!(status, 200);
+    let card: Value = serde_json::from_str(&card_body).unwrap();
+    let extensions = card["capabilities"]["extensions"]
+        .as_array()
+        .expect("AgentCard advertises capabilities.extensions");
+    assert!(
+        extensions
+            .iter()
+            .any(|ext| ext["uri"] == TRACE_URI && ext["required"] == false),
+        "trace-v1 must be advertised with required: false: {card}"
+    );
+
+    // Default client (no A2A-Extensions header) receives zero trace frames or trace artifacts.
+    let (headers, frames) = server.sse_with_extensions(
+        "SendStreamingMessage",
+        &send_params("compute", None, &json!({})),
+        None,
+    );
+    assert!(
+        !headers.contains_key("a2a-extensions"),
+        "default client must not get A2A-Extensions response header: {headers:?}"
+    );
+    assert!(
+        frames.iter().all(|frame| {
+            frame["statusUpdate"]["status"]["message"]["metadata"]
+                .get(TRACE_URI)
+                .is_none()
+        }),
+        "default stream must not include trace-v1 status updates: {frames:?}"
+    );
+    assert!(
+        frames
+            .iter()
+            .all(|frame| { frame["artifactUpdate"]["artifact"]["name"].as_str() != Some("trace") }),
+        "default stream must not include trace artifacts: {frames:?}"
+    );
+    let task_id = frames[0]["task"]["id"].as_str().unwrap();
+    let fetched = server.rpc("GetTask", &json!({ "id": task_id }))["result"].clone();
+    assert_eq!(state(&fetched), "TASK_STATE_COMPLETED");
+    assert_eq!(artifact_text(&fetched), "The answer is 42.");
+    assert_eq!(
+        fetched["artifacts"].as_array().map(Vec::len),
+        Some(1),
+        "default GetTask returns only the response artifact: {fetched}"
+    );
+}
+
+#[test]
+fn trace_v1_extension_streams_thinking_tools_children_usage_and_trace_artifact() {
+    const TRACE_URI: &str = "https://primeintellect.ai/a2a/extensions/trace-v1";
+    let spawn_code = "handle = await rlm.spawn(\"child job\", name=\"kid\")\nprint(\"CHILD_OK\")";
+    let server = A2a::start(
+        &json!({ "engine": "faux", "responses": [
+            { "content": [
+                { "type": "thinking", "thinking": "spawning child worker" },
+                { "type": "toolCall", "name": "ipython", "arguments": { "code": spawn_code } },
+            ] },
+            "delegated",
+            "child finished cleanly",
+        ] }),
+        Some(&json!({ "engine": "faux", "responses": ["child done"] })),
+        &[],
+    );
+
+    let (headers, frames) = server.sse_with_extensions(
+        "SendStreamingMessage",
+        &send_params("run trace", None, &json!({})),
+        Some(TRACE_URI),
+    );
+    assert_eq!(
+        headers.get("a2a-extensions").map(String::as_str),
+        Some(TRACE_URI),
+        "negotiated extension URI must echo in response header: {headers:?}"
+    );
+
+    let trace_kinds: Vec<String> = frames
+        .iter()
+        .filter_map(|frame| {
+            frame["statusUpdate"]["status"]["message"]["metadata"]
+                .get(TRACE_URI)?
+                .get("kind")?
+                .as_str()
+                .map(str::to_string)
+        })
+        .collect();
+    for expected in [
+        "thinking_delta",
+        "tool_execution_start",
+        "tool_execution_end",
+        "rlm_child_update",
+        "usage",
+    ] {
+        assert!(
+            trace_kinds.iter().any(|kind| kind == expected),
+            "expected trace-v1 kind {expected:?} in {trace_kinds:?}"
+        );
+    }
+
+    let trace_artifact_frame = frames
+        .iter()
+        .find(|frame| frame["artifactUpdate"]["artifact"]["name"].as_str() == Some("trace"))
+        .expect("stream must emit named trace artifact before terminal status");
+    let trace_data = trace_artifact_frame["artifactUpdate"]["artifact"]["parts"][0]["data"]
+        .as_object()
+        .expect("trace artifact carries structured data");
+    assert!(
+        trace_data.contains_key("usage"),
+        "trace artifact must carry accumulated usage: {trace_data:?}"
+    );
+
+    // GetTask with A2A-Extensions includes both response and trace artifacts;
+    // GetTask without A2A-Extensions omits the trace artifact.
+    let task_id = frames[0]["task"]["id"].as_str().unwrap();
+    let (status, get_headers, body) =
+        server.post_with_extensions("GetTask", &json!({ "id": task_id }), Some(TRACE_URI));
+    assert_eq!(status, 200);
+    assert_eq!(
+        get_headers.get("a2a-extensions").map(String::as_str),
+        Some(TRACE_URI)
+    );
+    let with_ext: Value = serde_json::from_str(&body).unwrap();
+    let names_with: Vec<&str> = with_ext["result"]["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a["name"].as_str())
+        .collect();
+    assert_eq!(names_with, vec!["response", "trace"]);
+
+    let without_ext = server.rpc("GetTask", &json!({ "id": task_id }))["result"].clone();
+    let names_without: Vec<&str> = without_ext["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a["name"].as_str())
+        .collect();
+    assert_eq!(names_without, vec!["response"]);
 }

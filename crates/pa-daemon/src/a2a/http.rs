@@ -15,7 +15,7 @@ use tokio::sync::broadcast;
 
 use super::jsonrpc::{self, A2aError};
 use super::server::{Reply, Server};
-use super::types::{StreamResponse, Task};
+use super::types::{NegotiatedExtensions, StreamResponse, Task, TRACE_V1_EXTENSION_URI};
 
 pub(crate) const INPUT_MODE: &str = "text/plain";
 pub(crate) const OUTPUT_MODE: &str = "text/markdown";
@@ -165,6 +165,11 @@ async fn handle(
         return Ok(plain(StatusCode::NOT_FOUND, "not found"));
     }
     let content_type = header(hyper::header::CONTENT_TYPE);
+    let request_headers_extensions: Vec<String> = headers
+        .get_all(hyper::header::HeaderName::from_static("a2a-extensions"))
+        .iter()
+        .filter_map(|value| value.to_str().ok().map(str::to_string))
+        .collect();
     let version = Some(header(hyper::header::HeaderName::from_static(
         "a2a-version",
     )))
@@ -216,14 +221,32 @@ async fn handle(
             Some(json!({ "supported": "1.0" })),
         )));
     }
-    Ok(match server.dispatch(request, client).await {
+    let extensions = parse_extensions(&request_headers_extensions);
+    let mut response = match server.dispatch(request, client, extensions).await {
         Reply::Json(reply) => json_response(&reply),
         Reply::Stream(id, first, frames) => Response::builder()
             .header("content-type", "text/event-stream")
             .header("cache-control", "no-cache")
             .body(sse_body(id, &first, frames))
             .expect("static response"),
-    })
+    };
+    if extensions.trace_v1 {
+        response.headers_mut().insert(
+            hyper::header::HeaderName::from_static("a2a-extensions"),
+            hyper::header::HeaderValue::from_static(TRACE_V1_EXTENSION_URI),
+        );
+    }
+    Ok(response)
+}
+
+fn parse_extensions(values: &[String]) -> NegotiatedExtensions {
+    let trace_v1 = values.iter().any(|value| {
+        value
+            .split(',')
+            .map(str::trim)
+            .any(|uri| uri == TRACE_V1_EXTENSION_URI)
+    });
+    NegotiatedExtensions { trace_v1 }
 }
 
 /// The SSE body: the first frame, then the live frames until the terminal
@@ -235,26 +258,29 @@ fn sse_body(id: Value, first: &Task, frames: broadcast::Receiver<StreamResponse>
         let id = id.clone();
         async move {
             let mut frames = frames?;
-            let (envelope, next) = match frames.recv().await {
+            match frames.recv().await {
                 Ok(frame) => {
-                    let terminal = matches!(&frame, StreamResponse::StatusUpdate(update) if update.status.state.is_terminal());
-                    (
-                        jsonrpc::response(&id, &to_json(&frame)),
+                    let terminal = matches!(
+                        &frame,
+                        StreamResponse::StatusUpdate(update) if update.status.state.is_terminal()
+                    );
+                    let envelope = jsonrpc::response(&id, &to_json(&frame));
+                    Some((
+                        Ok(Frame::data(sse_line(&envelope))),
                         (!terminal).then_some(frames),
-                    )
+                    ))
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => (
-                    jsonrpc::error_response(
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    let envelope = jsonrpc::error_response(
                         &id,
                         jsonrpc::INTERNAL_ERROR,
                         "the stream fell behind and was closed; read the task with GetTask",
                         None,
-                    ),
-                    None,
-                ),
-                Err(broadcast::error::RecvError::Closed) => return None,
-            };
-            Some((Ok(Frame::data(sse_line(&envelope))), next))
+                    );
+                    Some((Ok(Frame::data(sse_line(&envelope))), None))
+                }
+                Err(broadcast::error::RecvError::Closed) => None,
+            }
         }
     });
     http_body_util::BodyExt::boxed(StreamBody::new(
@@ -310,6 +336,13 @@ fn agent_card(url: &str, product_version: &str) -> Value {
             "streaming": true,
             "pushNotifications": false,
             "extendedAgentCard": false,
+            "extensions": [
+                {
+                    "uri": TRACE_V1_EXTENSION_URI,
+                    "description": "Opt-in structured execution trace stream (thinking deltas, tool execution, bash, subagent updates, and token usage).",
+                    "required": false,
+                }
+            ],
         },
         "securitySchemes": {
             "bearer": { "httpAuthSecurityScheme": { "scheme": "Bearer" } },
@@ -418,5 +451,33 @@ mod tests {
         ] {
             assert!(!is_loopback_host(host), "{host}");
         }
+    }
+
+    #[test]
+    fn agent_card_advertises_optional_trace_v1_and_header_parser_negotiates_it() {
+        let card = agent_card("http://127.0.0.1:7800/", "0.10.5");
+        let extensions = card["capabilities"]["extensions"]
+            .as_array()
+            .expect("capabilities.extensions array");
+        assert_eq!(extensions.len(), 1);
+        assert_eq!(extensions[0]["uri"], TRACE_V1_EXTENSION_URI);
+        assert_eq!(extensions[0]["required"], false);
+
+        assert!(!parse_extensions(&[]).trace_v1);
+        assert!(!parse_extensions(&["https://example.com/other".to_string()]).trace_v1);
+        assert!(parse_extensions(&[TRACE_V1_EXTENSION_URI.to_string()]).trace_v1);
+        assert!(
+            parse_extensions(&[format!(
+                "https://example.com/other, {TRACE_V1_EXTENSION_URI}"
+            )])
+            .trace_v1
+        );
+        assert!(
+            parse_extensions(&[
+                "https://example.com/other".to_string(),
+                format!(" {TRACE_V1_EXTENSION_URI} "),
+            ])
+            .trace_v1
+        );
     }
 }
