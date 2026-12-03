@@ -432,8 +432,7 @@ const EXIT_DRAIN_MAX: Duration = Duration::from_millis(400);
 
 /// Whether the kitty keyboard protocol is active. The LF mapping (`\n` is
 /// shift+enter under kitty, enter in legacy mode) and legacy meta-escape
-/// repair switch on this flag; kitty-printable twin dedup runs at the byte
-/// layer in vendored crossterm instead.
+/// repair switch on this flag.
 pub(crate) fn kitty_active() -> bool {
     KITTY_ACTIVE.load(Ordering::SeqCst)
 }
