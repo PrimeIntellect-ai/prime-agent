@@ -485,6 +485,11 @@ impl BotManager {
         self.logins.stale(&record.logins)
     }
 
+    #[cfg(test)]
+    pub(super) fn login_refresher_running(&self) -> bool {
+        *lock(&self.logins.refresher)
+    }
+
     /// The error for a bot whose model runs on an expired owner login.
     #[must_use]
     pub fn login_expired(&self, record: &BotRecord) -> Option<String> {
@@ -521,6 +526,11 @@ impl BotManager {
     /// Start the login refresher unless it runs. It refreshes the logins
     /// of running bots and stops once no running bot uses a login.
     fn watch_logins(&self) {
+        // Inside a bot the guest's auth holds placeholders, never refreshable
+        // tokens: the owner's Mac refreshes the login secrets children use.
+        if super::nested::NestedContext::read(&self.agent_dir).is_some() {
+            return;
+        }
         let mut running = lock(&self.logins.refresher);
         if *running {
             return;
@@ -930,6 +940,9 @@ impl BotManager {
             return Ok(BotRefresh::Skipped(record, rechecked.status.as_str()));
         }
         let deadline = Instant::now() + OPERATION_BUDGET;
+        // Refresh expiring/expired owner logins (including MCP OAuth access
+        // tokens) and ensure the periodic refresher runs before bootstrapping.
+        self.refresh_logins(&record).await;
         if let Err(error) = self.install_and_bootstrap(&mut record, deadline).await {
             // The install's busy refusal leaves the guest running: the
             // pass reports it skipped, not failed.
@@ -1497,7 +1510,23 @@ impl BotManager {
             outcome?;
         }
         let orphans = lock(&self.registry).orphans();
-        self.delete_orphans(orphans).await
+        self.delete_orphans(orphans).await?;
+        // Refresh logins of bots already Running across a daemon restart and
+        // restart the periodic refresher so standing bots keep fresh tokens
+        // even before any Mac-side follow occurs.
+        if nested.is_none() {
+            let in_use: BTreeSet<String> = lock(&self.registry)
+                .all()
+                .into_iter()
+                .filter(|record| record.status == BotStatus::Running)
+                .flat_map(|record| record.logins)
+                .collect();
+            if !in_use.is_empty() {
+                self.logins.tick(&in_use).await;
+                self.watch_logins();
+            }
+        }
+        Ok(())
     }
 
     fn lock_for(&self, bot_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -1578,6 +1607,11 @@ impl BotManager {
             .await?;
         let woken = match self.resolve_existing(&mut record).await? {
             Some(sandbox) => {
+                // Refresh expiring/expired owner logins (including MCP OAuth
+                // access tokens) before resuming the sandbox so platform
+                // secrets begin propagating across the resume and bootstrap
+                // window.
+                self.refresh_logins(&record).await;
                 let woken = self.wake(&mut record, sandbox, deadline).await?;
                 if woken.is_none() {
                     lose_sandbox(&mut record);
@@ -1600,7 +1634,9 @@ impl BotManager {
         // and fail. A sandbox this wake created already carries the rule
         // (its create applied the fresh credentials). A failed push
         // leaves the stale marker, so the next wake retries.
+        let mut logins_changed = false;
         if relay_host.is_some() && record.pause_rule_host != relay_host && reused {
+            let previous_logins = record.logins.clone();
             // Best effort, like the registration: a credentials failure
             // must not block the wake (the sandbox keeps its old rules
             // and stays usable); the stale marker makes the next wake
@@ -1610,10 +1646,19 @@ impl BotManager {
                     "pa-daemon: bots: {}: the relay rules push failed: {error:#}",
                     record.name
                 );
+            } else if record.logins != previous_logins {
+                record = self.commit(&record)?;
+                logins_changed = true;
             }
         }
-        // A resumed bot gets a fresh token before its first request.
-        self.refresh_logins(&record).await;
+        // Start the periodic login refresher once the bot is committed as
+        // Running; if `push_relay_rules` changed the bot's login set, refresh
+        // the updated logins too.
+        if logins_changed {
+            self.refresh_logins(&record).await;
+        } else if !record.logins.is_empty() {
+            self.watch_logins();
+        }
         self.install_and_bootstrap(&mut record, deadline).await?;
         self.commit(&record)
     }

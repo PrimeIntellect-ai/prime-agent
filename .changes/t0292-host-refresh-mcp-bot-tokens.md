@@ -1,0 +1,1 @@
+- Host-side bot login refresh now pushes refreshed MCP OAuth access tokens to Prime Secrets before sandbox resume, during `prime-agent bots refresh`, and across daemon restarts (`reconcile_on_boot`), while avoiding redundant refreshes of peer-updated tokens and never shipping refresh tokens to sandbox guests.
