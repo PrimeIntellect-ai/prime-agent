@@ -1578,7 +1578,7 @@ impl BotManager {
             .await?;
         let woken = match self.resolve_existing(&mut record).await? {
             Some(sandbox) => {
-                let woken = self.wake(sandbox, deadline).await?;
+                let woken = self.wake(&mut record, sandbox, deadline).await?;
                 if woken.is_none() {
                     lose_sandbox(&mut record);
                 }
@@ -1754,25 +1754,31 @@ impl BotManager {
         Ok(found)
     }
 
-    /// Bring an existing sandbox to `Running`; `None` when it died.
-    async fn wake(&self, sandbox: BotSandbox, deadline: Instant) -> Result<Option<BotSandbox>> {
+    /// Bring an existing sandbox to `Running`; `None` when it died, or a
+    /// paused one whose unrestorable pause a durable checkpoint replaced.
+    async fn wake(
+        &self,
+        record: &mut BotRecord,
+        sandbox: BotSandbox,
+        deadline: Instant,
+    ) -> Result<Option<BotSandbox>> {
         match sandbox.status {
             BotStatus::Running => Ok(Some(sandbox)),
-            BotStatus::Paused => self.resume_until_running(&sandbox, deadline).await,
+            BotStatus::Paused => self.resume_until_running(record, &sandbox, deadline).await,
             _ => self.poll_until_running(&sandbox.id, deadline).await,
         }
     }
 
     async fn resume_until_running(
         &self,
+        record: &mut BotRecord,
         sandbox: &BotSandbox,
         deadline: Instant,
     ) -> Result<Option<BotSandbox>> {
         let mut baseline = match retry(|| self.platform.resume(&sandbox.id)).await {
             Ok(resumed) if resumed.status == BotStatus::Running => return Ok(Some(resumed)),
             Ok(resumed) => resumed.error_message,
-            Err(PlatformError::NotFound(_)) => return Ok(None),
-            Err(error) => return Err(error).context("resume bot sandbox"),
+            Err(error) => return self.resume_error(record, sandbox, error).await,
         };
         let mut retried = false;
         let started = Instant::now();
@@ -1780,7 +1786,11 @@ impl BotManager {
             let current = match self.platform.get(&sandbox.id).await {
                 Ok(current) => current,
                 Err(PlatformError::NotFound(_)) => return Ok(None),
-                Err(PlatformError::Transient(_) | PlatformError::Conflict(_)) => {
+                Err(
+                    PlatformError::Transient(_)
+                    | PlatformError::ServiceUnavailable(_)
+                    | PlatformError::Conflict(_),
+                ) => {
                     sleep_poll(started, deadline).await?;
                     continue;
                 }
@@ -1793,14 +1803,28 @@ impl BotManager {
                     if current.error_message.is_some() && current.error_message != baseline =>
                 {
                     if retried {
-                        bail!(
+                        // The platform accepted two resumes and the sandbox
+                        // still sits paused on the failure: the pause is
+                        // unrestorable here too. A verified durable
+                        // checkpoint trades the stuck sandbox for a fresh
+                        // restore; without one the error stands, so no
+                        // state is ever lost.
+                        let error = anyhow!(
                             "bot sandbox {} did not resume: {}",
                             sandbox.id,
                             current.error_message.unwrap_or_default()
                         );
+                        return self
+                            .fall_back_to_durable_checkpoint(record, sandbox, error)
+                            .await;
                     }
                     retried = true;
-                    let again = retry(|| self.platform.resume(&sandbox.id)).await?;
+                    // The retry's failure gets the same verdict as the
+                    // first resume's: a refused one falls back too.
+                    let again = match retry(|| self.platform.resume(&sandbox.id)).await {
+                        Ok(again) => again,
+                        Err(error) => return self.resume_error(record, sandbox, error).await,
+                    };
                     if again.status == BotStatus::Running {
                         return Ok(Some(again));
                     }
@@ -1810,6 +1834,112 @@ impl BotManager {
             }
             sleep_poll(started, deadline).await?;
         }
+    }
+
+    /// A resume error's verdict, the first resume's and the in-loop
+    /// retry's alike: the sandbox is gone on `NotFound`, the pause is
+    /// unrestorable when the platform refused the resume on every retry
+    /// (HTTP 503: no node can restore the pause, or none with the
+    /// capacity) and a verified durable checkpoint trades the stuck
+    /// sandbox for a fresh restore, and the error itself otherwise.
+    async fn resume_error(
+        &self,
+        record: &mut BotRecord,
+        sandbox: &BotSandbox,
+        error: PlatformError,
+    ) -> Result<Option<BotSandbox>> {
+        match error {
+            PlatformError::NotFound(_) => Ok(None),
+            error @ PlatformError::ServiceUnavailable(_) => {
+                let error = anyhow!(error).context("resume bot sandbox");
+                self.fall_back_to_durable_checkpoint(record, sandbox, error)
+                    .await
+            }
+            error => Err(error).context("resume bot sandbox"),
+        }
+    }
+
+    /// Replace a paused sandbox whose pause cannot be restored with a
+    /// fresh restore from a verified durable checkpoint. `Ok(None)` when
+    /// the trade happened — the caller loses the sandbox and
+    /// [`Self::acquire_new`] rebuilds it from the checkpoint — and the
+    /// original `error` unchanged when it cannot: without a verified
+    /// checkpoint the paused sandbox is the only copy of the bot's
+    /// state, so it stays and the resume failure surfaces.
+    async fn fall_back_to_durable_checkpoint(
+        &self,
+        record: &mut BotRecord,
+        sandbox: &BotSandbox,
+        error: anyhow::Error,
+    ) -> Result<Option<BotSandbox>> {
+        let Some(checkpoint) = self.verified_durable_checkpoint(record).await else {
+            return Err(error);
+        };
+        eprintln!(
+            "pa-daemon: bot {}: resume failed ({error:#}); falling back to durable checkpoint \
+             restore from {checkpoint}",
+            record.name
+        );
+        // The checkpoint outlives the sandbox, so the stuck one can go; a
+        // missing one already did. A delete that still fails keeps the
+        // sandbox and fails the wake: a second live sandbox beside the
+        // stuck one would leak and collide, and the next wake retries.
+        match retry(|| self.platform.delete(&sandbox.id)).await {
+            Ok(()) | Err(PlatformError::NotFound(_)) => Ok(None),
+            Err(error) => Err(error).context("delete the paused sandbox that cannot resume"),
+        }
+    }
+
+    /// The checkpoint a stuck paused sandbox can be traded for: the
+    /// newest one the platform reports for the bot, once it is durable —
+    /// the paused state is then safely captured — and its metadata query,
+    /// the one the restore itself runs, answers it. `None` when the
+    /// newest is still uploading, a listing or query fails, or nothing
+    /// exists: the paused sandbox then holds the only copy of the newest
+    /// state, so it is never deleted.
+    async fn verified_durable_checkpoint(&self, record: &mut BotRecord) -> Option<String> {
+        self.prefer_platform_checkpoint(record).await;
+        let label = bot_label(&record.bot_id);
+        let listed = retry(|| self.platform.list_checkpoints(&label))
+            .await
+            .ok()?;
+        let mut newest: Option<&BotCheckpoint> = None;
+        for checkpoint in &listed {
+            if newest.is_none_or(|found| checkpoint_millis(checkpoint) > checkpoint_millis(found)) {
+                newest = Some(checkpoint);
+            }
+        }
+        let newest = newest?;
+        // A newest checkpoint still uploading means the paused sandbox
+        // holds the only copy of the state it froze: trading it would
+        // abort the upload and roll the bot back, so an older durable
+        // checkpoint never justifies the delete.
+        if !newest.durable {
+            eprintln!(
+                "pa-daemon: bot {}: the newest checkpoint {} is still uploading; the paused \
+                 sandbox keeps its state",
+                record.bot_id, newest.id
+            );
+            return None;
+        }
+        // The listing says durable; the metadata query the restore runs
+        // must agree, or nothing is proven.
+        match self.platform.durable_checkpoint(&newest.id).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return None,
+            Err(error) => {
+                eprintln!(
+                    "pa-daemon: bot {}: the checkpoint {} could not be verified: {error}",
+                    record.bot_id, newest.id
+                );
+                return None;
+            }
+        }
+        // The verified checkpoint becomes the restore head, so the
+        // restore this delete pays for starts from it even when the next
+        // checkpoint listing fails.
+        self.promote_checkpoint(record, &newest.id);
+        Some(newest.id.clone())
     }
 
     async fn poll_until_running(
@@ -1823,7 +1953,12 @@ impl BotManager {
                 Ok(current) if current.status == BotStatus::Running => return Ok(Some(current)),
                 Ok(current) if current.status.is_terminal() => return Ok(None),
                 Err(PlatformError::NotFound(_)) => return Ok(None),
-                Ok(_) | Err(PlatformError::Transient(_) | PlatformError::Conflict(_)) => {}
+                Ok(_)
+                | Err(
+                    PlatformError::Transient(_)
+                    | PlatformError::ServiceUnavailable(_)
+                    | PlatformError::Conflict(_),
+                ) => {}
                 Err(error) => return Err(error.into()),
             }
             sleep_poll(started, deadline).await?;
@@ -1934,12 +2069,20 @@ impl BotManager {
             return;
         }
         // The winner may already sit in the older list (the recorded head
-        // never became durable): it must exist once, as the head. The
-        // winner is recorded without pruning: the restore may still fail
-        // and fall back to the older ones, so they must outlive it. The
-        // successful restore prunes what it supersedes.
-        record.older_checkpoint_ids.retain(|id| id != &newest.id);
-        if let Some(old) = record.checkpoint_id.replace(newest.id.clone()) {
+        // never became durable): it must exist once, as the head.
+        self.promote_checkpoint(record, &newest.id);
+    }
+
+    /// Record `winner` as the restore head, the old head joining the
+    /// older list behind it. The winner is recorded without pruning: the
+    /// restore may still fail and fall back to the older ones, so they
+    /// must outlive it. The successful restore prunes what it supersedes.
+    fn promote_checkpoint(&self, record: &mut BotRecord, winner: &str) {
+        if record.checkpoint_id.as_deref() == Some(winner) {
+            return;
+        }
+        record.older_checkpoint_ids.retain(|id| id != winner);
+        if let Some(old) = record.checkpoint_id.replace(winner.to_string()) {
             record.older_checkpoint_ids.push(old);
         }
         if let Err(error) = self.commit(record) {
@@ -2826,7 +2969,11 @@ impl BotManager {
         loop {
             match self.platform.exec(sandbox_id, script, env, stdin).await {
                 Ok(output) => return Ok(output),
-                Err(PlatformError::Transient(reason) | PlatformError::Conflict(reason)) => {
+                Err(
+                    PlatformError::Transient(reason)
+                    | PlatformError::ServiceUnavailable(reason)
+                    | PlatformError::Conflict(reason),
+                ) => {
                     attempt += 1;
                     if attempt.is_multiple_of(4) {
                         let current = retry(|| self.platform.get(sandbox_id)).await?;
@@ -3041,7 +3188,11 @@ fn write_spawns_marker(agent_dir: &Path, ids: &BTreeSet<String>) -> Result<()> {
 fn is_transient(error: &anyhow::Error) -> bool {
     matches!(
         error.downcast_ref::<PlatformError>(),
-        Some(PlatformError::Transient(_) | PlatformError::Conflict(_))
+        Some(
+            PlatformError::Transient(_)
+                | PlatformError::ServiceUnavailable(_)
+                | PlatformError::Conflict(_)
+        )
     )
 }
 
@@ -3466,9 +3617,11 @@ where
     let mut attempt = 1;
     loop {
         match call().await {
-            Err(PlatformError::Conflict(_) | PlatformError::Transient(_))
-                if attempt < RETRY_ATTEMPTS =>
-            {
+            Err(
+                PlatformError::Conflict(_)
+                | PlatformError::Transient(_)
+                | PlatformError::ServiceUnavailable(_),
+            ) if attempt < RETRY_ATTEMPTS => {
                 tokio::time::sleep(delay).await;
                 delay = (delay * 2).min(Duration::from_secs(5));
                 attempt += 1;
@@ -3492,9 +3645,11 @@ where
     loop {
         match call().await {
             Err(error) if refuses_disk_restore(&error) => return Err(error),
-            Err(PlatformError::Conflict(_) | PlatformError::Transient(_))
-                if attempt < RETRY_ATTEMPTS =>
-            {
+            Err(
+                PlatformError::Conflict(_)
+                | PlatformError::Transient(_)
+                | PlatformError::ServiceUnavailable(_),
+            ) if attempt < RETRY_ATTEMPTS => {
                 tokio::time::sleep(delay).await;
                 delay = (delay * 2).min(Duration::from_secs(5));
                 attempt += 1;

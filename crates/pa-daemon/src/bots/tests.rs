@@ -111,6 +111,21 @@ pub(crate) struct FakeState {
     /// The next probe answers, then rewrites the stored file: a guest
     /// harness save between the probe and the download.
     pub harness_write_after_probe: bool,
+    /// Every resume answers HTTP 503: no node can restore the pause.
+    pub resume_refused: bool,
+    /// How many resumes ran.
+    pub resumes: u32,
+    /// Resumes after the first this many answer HTTP 503: the platform
+    /// accepts the pause's resume, then refuses the retry.
+    pub refuse_resume_after: Option<u32>,
+    /// Every resume answers a local network fault, unlike the platform's
+    /// own 503.
+    pub resume_network_fault: bool,
+    /// Resumes are accepted but the sandbox stays paused, the failure
+    /// reported by `get`: the reply predates it, like the platform's.
+    pub stuck_resume_error: Option<String>,
+    /// Every delete is refused: the node holding the sandbox is gone.
+    pub fail_delete: bool,
 }
 
 /// An in-memory Prime account: sandboxes are running as soon as they exist.
@@ -266,7 +281,17 @@ impl BotPlatform for FakePlatform {
     }
 
     fn get<'a>(&'a self, sandbox_id: &'a str) -> BoxFuture<'a, PlatformResult<BotSandbox>> {
-        async move { self.state().sandbox(sandbox_id).cloned() }.boxed()
+        async move {
+            let mut state = self.state();
+            let mut sandbox = state.sandbox(sandbox_id)?.clone();
+            // A resume the platform accepted but cannot finish leaves the
+            // sandbox paused with the failure's message.
+            if sandbox.status == BotStatus::Paused {
+                sandbox.error_message = state.stuck_resume_error.clone();
+            }
+            Ok(sandbox)
+        }
+        .boxed()
     }
 
     fn list<'a>(&'a self, label: &'a str) -> BoxFuture<'a, PlatformResult<Vec<BotSandbox>>> {
@@ -285,7 +310,13 @@ impl BotPlatform for FakePlatform {
 
     fn delete<'a>(&'a self, sandbox_id: &'a str) -> BoxFuture<'a, PlatformResult<()>> {
         async move {
-            if let Ok(sandbox) = self.state().sandbox(sandbox_id) {
+            let mut state = self.state();
+            if state.fail_delete {
+                return Err(PlatformError::Other(
+                    "the node holding the sandbox is gone".into(),
+                ));
+            }
+            if let Ok(sandbox) = state.sandbox(sandbox_id) {
                 sandbox.status = BotStatus::Stopped;
             }
             Ok(())
@@ -326,6 +357,26 @@ impl BotPlatform for FakePlatform {
     fn resume<'a>(&'a self, sandbox_id: &'a str) -> BoxFuture<'a, PlatformResult<BotSandbox>> {
         async move {
             let mut state = self.state();
+            state.resumes += 1;
+            if state.resume_refused
+                || state
+                    .refuse_resume_after
+                    .is_some_and(|after| state.resumes > after)
+            {
+                return Err(PlatformError::ServiceUnavailable(
+                    "Failed to resume sandbox: No node can restore the pause now".into(),
+                ));
+            }
+            if state.resume_network_fault {
+                return Err(PlatformError::Transient("connection reset".into()));
+            }
+            if state.stuck_resume_error.is_some() {
+                // The call is accepted, but the sandbox stays paused; the
+                // reply predates the failure, like the platform's.
+                let mut sandbox = state.sandbox(sandbox_id)?.clone();
+                sandbox.error_message = None;
+                return Ok(sandbox);
+            }
             let sandbox = state.sandbox(sandbox_id)?;
             sandbox.status = BotStatus::Running;
             Ok(sandbox.clone())
@@ -779,6 +830,19 @@ impl BotPlatform for FakePlatform {
         }
         .boxed()
     }
+}
+
+/// The local-tarball override for one test. The variable is
+/// process-global, and a parallel test's install can resolve it while
+/// this test runs and read the file after this test's dir is gone, so
+/// the tarball lives in a directory that outlives the test.
+fn local_tarball_override(bytes: &[u8]) -> crate::test_support::KernelEnvOverride {
+    let tarball = tempfile::tempdir().unwrap().keep().join("bot.tar.gz");
+    std::fs::write(&tarball, bytes).unwrap();
+    crate::test_support::KernelEnvOverride::apply(&[(
+        version::TARBALL_OVERRIDE_ENV,
+        Some(tarball.display().to_string()),
+    )])
 }
 
 pub(crate) fn setup() -> (tempfile::TempDir, Arc<FakePlatform>, BotManager) {
@@ -2287,6 +2351,278 @@ async fn restore_falls_back_to_the_newest_durable_checkpoint() {
     );
 }
 
+/// A resume the platform keeps refusing (HTTP 503: no node can restore
+/// the pause) trades the stuck sandbox for a fresh restore from its
+/// verified durable checkpoint, so the bot wakes instead of staying
+/// paused forever.
+#[tokio::test(start_paused = true)]
+async fn a_refused_resume_restores_the_durable_checkpoint() {
+    let (_dir, platform, manager) = setup();
+    manager.spawn(&spec("bot-a")).await.unwrap();
+    let paused = manager.pause("bot-a").await.unwrap();
+    let sandbox_id = paused.sandbox_id.clone().unwrap();
+    let checkpoint = paused.checkpoint_id.clone().unwrap();
+    platform.state().resume_refused = true;
+
+    let resumed = manager.ensure_running("bot-a").await.unwrap();
+
+    // The stuck sandbox is gone; the new one restored the checkpoint's
+    // memory, and the bot runs on it.
+    assert_eq!(
+        platform.state().sandboxes[&sandbox_id].status,
+        BotStatus::Stopped,
+        "the stuck paused sandbox is deleted"
+    );
+    assert_ne!(resumed.sandbox_id.as_deref(), Some(sandbox_id.as_str()));
+    assert_eq!(resumed.status, BotStatus::Running);
+    let creates = platform.state().creates.clone();
+    assert_eq!(creates.len(), 2);
+    assert_eq!(
+        creates[1].checkpoint_id.as_deref(),
+        Some(checkpoint.as_str())
+    );
+    assert_eq!(creates[1].restore_memory, Some(true));
+    assert_eq!(
+        platform.state().installs,
+        1,
+        "no reinstall behind a restore"
+    );
+}
+
+/// The refused resume keeps the paused sandbox when no durable
+/// checkpoint exists: the sandbox is the only copy of the bot's state,
+/// so the resume error surfaces instead.
+#[tokio::test(start_paused = true)]
+async fn a_refused_resume_without_a_checkpoint_keeps_the_sandbox() {
+    let (_dir, platform, manager) = setup();
+    manager.spawn(&spec("bot-a")).await.unwrap();
+    // The pause's checkpoint never finishes uploading.
+    platform.state().pause_checkpoints_pending = true;
+    let paused = manager.pause("bot-a").await.unwrap();
+    let sandbox_id = paused.sandbox_id.clone().unwrap();
+    let pending = paused.checkpoint_id.clone().unwrap();
+    platform.state().resume_refused = true;
+
+    let error = manager.ensure_running("bot-a").await.unwrap_err();
+
+    assert!(
+        format!("{error:#}").contains("No node can restore the pause now"),
+        "the resume error surfaces: {error:#}"
+    );
+    assert_eq!(
+        platform.state().sandboxes[&sandbox_id].status,
+        BotStatus::Paused,
+        "the paused sandbox is never deleted"
+    );
+    assert_eq!(platform.state().creates.len(), 1);
+    let record = manager.get("bot-a").unwrap();
+    assert_eq!(record.sandbox_id.as_deref(), Some(sandbox_id.as_str()));
+    assert_eq!(record.status, BotStatus::Paused);
+    assert_eq!(record.checkpoint_id.as_deref(), Some(pending.as_str()));
+}
+
+/// A local network fault on the resume is not an unrestorable pause:
+/// the sandbox stays paused and the error surfaces, even with a durable
+/// checkpoint the fallback could have used.
+#[tokio::test(start_paused = true)]
+async fn a_network_fault_on_resume_keeps_the_sandbox() {
+    let (_dir, platform, manager) = setup();
+    manager.spawn(&spec("bot-a")).await.unwrap();
+    let paused = manager.pause("bot-a").await.unwrap();
+    let sandbox_id = paused.sandbox_id.clone().unwrap();
+    assert!(
+        paused.checkpoint_id.is_some(),
+        "a durable checkpoint exists"
+    );
+    platform.state().resume_network_fault = true;
+
+    let error = manager.ensure_running("bot-a").await.unwrap_err();
+
+    let error = format!("{error:#}");
+    assert!(error.contains("resume bot sandbox"), "{error}");
+    assert!(error.contains("connection reset"), "{error}");
+    assert_eq!(
+        platform.state().sandboxes[&sandbox_id].status,
+        BotStatus::Paused,
+        "the paused sandbox is never deleted"
+    );
+    assert_eq!(platform.state().creates.len(), 1);
+    assert_eq!(
+        manager.get("bot-a").unwrap().sandbox_id.as_deref(),
+        Some(sandbox_id.as_str())
+    );
+}
+
+/// The fallback never rolls back past the pause's own checkpoint: while
+/// it is still uploading, the paused sandbox holds the only copy of the
+/// newest state, so an older durable checkpoint does not justify
+/// deleting it.
+#[tokio::test(start_paused = true)]
+async fn a_pending_pause_checkpoint_keeps_the_stuck_sandbox() {
+    let (_dir, platform, manager) = setup();
+    manager.spawn(&spec("bot-a")).await.unwrap();
+    // One durable checkpoint from an earlier pause.
+    let durable = manager.pause("bot-a").await.unwrap().checkpoint_id.unwrap();
+    manager.ensure_running("bot-a").await.unwrap();
+    // The next pause's checkpoint never finishes uploading.
+    platform.state().pause_checkpoints_pending = true;
+    let paused = manager.pause("bot-a").await.unwrap();
+    let sandbox_id = paused.sandbox_id.clone().unwrap();
+    let pending = paused.checkpoint_id.clone().unwrap();
+    platform.state().resume_refused = true;
+
+    let error = manager.ensure_running("bot-a").await.unwrap_err();
+
+    assert!(
+        format!("{error:#}").contains("No node can restore the pause now"),
+        "the resume error surfaces: {error:#}"
+    );
+    assert_eq!(
+        platform.state().sandboxes[&sandbox_id].status,
+        BotStatus::Paused,
+        "the paused sandbox is never deleted"
+    );
+    assert_eq!(platform.state().creates.len(), 1);
+    let record = manager.get("bot-a").unwrap();
+    assert_eq!(record.checkpoint_id.as_deref(), Some(pending.as_str()));
+    assert_eq!(record.older_checkpoint_ids, vec![durable.clone()]);
+    assert!(
+        platform.state().checkpoints.contains_key(&durable),
+        "the older durable checkpoint is kept for when the upload ends"
+    );
+}
+
+/// A checkpoint listing that fails proves nothing about what the paused
+/// sandbox still holds: the fallback stays off and the resume error
+/// surfaces, even with a durable checkpoint recorded.
+#[tokio::test(start_paused = true)]
+async fn a_failed_checkpoint_listing_keeps_the_stuck_sandbox() {
+    let (_dir, platform, manager) = setup();
+    manager.spawn(&spec("bot-a")).await.unwrap();
+    let paused = manager.pause("bot-a").await.unwrap();
+    let sandbox_id = paused.sandbox_id.clone().unwrap();
+    assert!(
+        paused.checkpoint_id.is_some(),
+        "a durable checkpoint exists"
+    );
+    platform.state().fail_checkpoint_list = true;
+    platform.state().resume_refused = true;
+
+    let error = manager.ensure_running("bot-a").await.unwrap_err();
+
+    assert!(
+        format!("{error:#}").contains("No node can restore the pause now"),
+        "the resume error surfaces: {error:#}"
+    );
+    assert_eq!(
+        platform.state().sandboxes[&sandbox_id].status,
+        BotStatus::Paused,
+        "the paused sandbox is never deleted"
+    );
+    assert_eq!(platform.state().creates.len(), 1);
+}
+
+/// A resume the platform accepts twice but cannot finish — the sandbox
+/// stays paused on its error — trades the sandbox for a durable
+/// checkpoint restore like the refused one.
+#[tokio::test(start_paused = true)]
+async fn a_twice_failed_resume_restores_the_durable_checkpoint() {
+    let (_dir, platform, manager) = setup();
+    manager.spawn(&spec("bot-a")).await.unwrap();
+    let paused = manager.pause("bot-a").await.unwrap();
+    let sandbox_id = paused.sandbox_id.clone().unwrap();
+    let checkpoint = paused.checkpoint_id.clone().unwrap();
+    platform.state().stuck_resume_error = Some("No node can restore the pause now".to_string());
+
+    let resumed = manager.ensure_running("bot-a").await.unwrap();
+
+    assert_eq!(
+        platform.state().sandboxes[&sandbox_id].status,
+        BotStatus::Stopped,
+        "the stuck paused sandbox is deleted"
+    );
+    assert_ne!(resumed.sandbox_id.as_deref(), Some(sandbox_id.as_str()));
+    assert_eq!(resumed.status, BotStatus::Running);
+    let creates = platform.state().creates.clone();
+    assert_eq!(creates.len(), 2);
+    assert_eq!(
+        creates[1].checkpoint_id.as_deref(),
+        Some(checkpoint.as_str())
+    );
+    assert_eq!(creates[1].restore_memory, Some(true));
+}
+
+/// A resume the platform accepts once and then refuses on the retry
+/// falls back like one it refuses from the start: the in-loop retry's
+/// 503 also trades the stuck sandbox for the durable checkpoint.
+#[tokio::test(start_paused = true)]
+async fn a_503_on_the_resumed_retry_restores_the_durable_checkpoint() {
+    let (_dir, platform, manager) = setup();
+    manager.spawn(&spec("bot-a")).await.unwrap();
+    let paused = manager.pause("bot-a").await.unwrap();
+    let sandbox_id = paused.sandbox_id.clone().unwrap();
+    let checkpoint = paused.checkpoint_id.clone().unwrap();
+    // The first resume is accepted but cannot finish; the retry is refused.
+    platform.state().stuck_resume_error = Some("No node can restore the pause now".to_string());
+    platform.state().refuse_resume_after = Some(1);
+
+    let resumed = manager.ensure_running("bot-a").await.unwrap();
+
+    assert!(
+        platform.state().resumes > 1,
+        "the retry ran before the fallback"
+    );
+    assert_eq!(
+        platform.state().sandboxes[&sandbox_id].status,
+        BotStatus::Stopped,
+        "the stuck paused sandbox is deleted"
+    );
+    assert_ne!(resumed.sandbox_id.as_deref(), Some(sandbox_id.as_str()));
+    assert_eq!(resumed.status, BotStatus::Running);
+    let creates = platform.state().creates.clone();
+    assert_eq!(creates.len(), 2);
+    assert_eq!(
+        creates[1].checkpoint_id.as_deref(),
+        Some(checkpoint.as_str())
+    );
+    assert_eq!(creates[1].restore_memory, Some(true));
+}
+
+/// The fallback never leaves a second sandbox beside the stuck one: a
+/// delete that fails keeps the paused sandbox and fails the wake, so the
+/// next wake retries instead of leaking or colliding.
+#[tokio::test(start_paused = true)]
+async fn a_failed_delete_of_the_stuck_sandbox_fails_the_wake() {
+    let (_dir, platform, manager) = setup();
+    manager.spawn(&spec("bot-a")).await.unwrap();
+    let paused = manager.pause("bot-a").await.unwrap();
+    let sandbox_id = paused.sandbox_id.clone().unwrap();
+    assert!(
+        paused.checkpoint_id.is_some(),
+        "a durable checkpoint exists"
+    );
+    platform.state().resume_refused = true;
+    platform.state().fail_delete = true;
+
+    let error = manager.ensure_running("bot-a").await.unwrap_err();
+
+    let error = format!("{error:#}");
+    assert!(
+        error.contains("delete the paused sandbox that cannot resume"),
+        "{error}"
+    );
+    assert_eq!(
+        platform.state().sandboxes[&sandbox_id].status,
+        BotStatus::Paused,
+        "the stuck sandbox stays for the next wake"
+    );
+    assert_eq!(platform.state().creates.len(), 1, "no second sandbox");
+    assert_eq!(
+        manager.get("bot-a").unwrap().sandbox_id.as_deref(),
+        Some(sandbox_id.as_str())
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_restore_prefers_an_external_checkpoint_over_the_stale_record() {
     let (_dir, platform, manager) = setup();
@@ -2634,14 +2970,9 @@ async fn a_failed_install_fails_spawn_and_cleans_up() {
 /// One test, one environment override: the tarball variable is global.
 #[tokio::test(start_paused = true)]
 async fn a_local_tarball_rides_the_upload_endpoint_or_the_exec_stream() {
-    let (dir, platform, manager) = setup();
+    let (_dir, platform, manager) = setup();
     let bytes = b"not really a tarball".to_vec();
-    let tarball = dir.path().join("bot.tar.gz");
-    std::fs::write(&tarball, &bytes).unwrap();
-    let _env = crate::test_support::KernelEnvOverride::apply(&[(
-        version::TARBALL_OVERRIDE_ENV,
-        Some(tarball.display().to_string()),
-    )]);
+    let _env = local_tarball_override(&bytes);
 
     let spawned = manager.spawn(&spec("bot-tarball")).await.unwrap();
 
@@ -2694,12 +3025,7 @@ async fn only_a_spawning_bot_checks_its_guest_tarball_copy() {
     // empty `auth.json` and the helper would skip its write.
     guest_auth(dir.path());
     let bytes = b"not really a tarball".to_vec();
-    let tarball = dir.path().join("bot.tar.gz");
-    std::fs::write(&tarball, &bytes).unwrap();
-    let _env = crate::test_support::KernelEnvOverride::apply(&[(
-        version::TARBALL_OVERRIDE_ENV,
-        Some(tarball.display().to_string()),
-    )]);
+    let _env = local_tarball_override(&bytes);
 
     // A plain bot: spawn (install), pause, lose the sandbox, restore.
     let spawned = manager.spawn(&spec("bot-plain")).await.unwrap();
@@ -2753,12 +3079,7 @@ async fn allow_spawns_restores_the_guest_tarball_copy() {
     guest_auth(dir.path());
     platform.state().key_hosts = 1;
     let bytes = b"not really a tarball".to_vec();
-    let tarball = dir.path().join("bot.tar.gz");
-    std::fs::write(&tarball, &bytes).unwrap();
-    let _env = crate::test_support::KernelEnvOverride::apply(&[(
-        version::TARBALL_OVERRIDE_ENV,
-        Some(tarball.display().to_string()),
-    )]);
+    let _env = local_tarball_override(&bytes);
     manager.spawn(&spec("bot-a")).await.unwrap();
     // The guest lost its tarball copy.
     platform.state().tarball_missing = true;
@@ -2822,12 +3143,7 @@ async fn a_failed_tarball_restore_refuses_the_grant() {
     let (dir, platform, manager) = setup();
     guest_auth(dir.path());
     platform.state().key_hosts = 1;
-    let tarball = dir.path().join("bot.tar.gz");
-    std::fs::write(&tarball, b"not really a tarball").unwrap();
-    let _env = crate::test_support::KernelEnvOverride::apply(&[(
-        version::TARBALL_OVERRIDE_ENV,
-        Some(tarball.display().to_string()),
-    )]);
+    let _env = local_tarball_override(b"not really a tarball");
     manager.spawn(&spec("bot-a")).await.unwrap();
     platform.state().tarball_missing = true;
     // The transfer endpoint refuses, and so does the exec-stream fallback

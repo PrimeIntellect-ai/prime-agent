@@ -99,9 +99,17 @@ pub enum PlatformError {
     /// HTTP 409; retried with backoff.
     #[error("conflict: {0}")]
     Conflict(String),
-    /// Network, timeout, 429, or 5xx; retried with backoff.
+    /// Network, timeout, 429, or a 5xx other than 503; retried with
+    /// backoff.
     #[error("{0}")]
     Transient(String),
+    /// HTTP 503: the platform itself refuses the call — a paused sandbox
+    /// no node can restore, or none with capacity to. Retried with
+    /// backoff like every 5xx, but kept distinct from a local network
+    /// fault, so a resume that exhausts its retries can fall back to a
+    /// durable checkpoint instead of mistaking either for the other.
+    #[error("{0}")]
+    ServiceUnavailable(String),
     /// HTTP 429 because the team's checkpoint storage is full; not retried.
     #[error("the team's checkpoint storage is full: {0}")]
     CheckpointQuota(String),
@@ -432,6 +440,7 @@ fn map_error(error: &SandboxError) -> PlatformError {
         {
             PlatformError::CheckpointQuota(message)
         }
+        (_, Some(503)) => PlatformError::ServiceUnavailable(message),
         (_, Some(status)) if status >= 500 || status == 429 => PlatformError::Transient(message),
         _ => PlatformError::Other(message),
     }
@@ -893,7 +902,9 @@ impl BotPlatform for PrimePlatform {
 fn credential_error(error: &anyhow::Error) -> PlatformError {
     let message = format!("{error:#}");
     match error.downcast_ref::<SandboxError>().map(map_error) {
-        Some(PlatformError::Transient(_)) => PlatformError::Transient(message),
+        Some(PlatformError::Transient(_) | PlatformError::ServiceUnavailable(_)) => {
+            PlatformError::Transient(message)
+        }
         Some(PlatformError::Conflict(_)) => PlatformError::Conflict(message),
         Some(
             PlatformError::NotFound(_)
@@ -917,6 +928,33 @@ mod tests {
             Method::Get,
             "https://api.test/sandbox",
             Some(429),
+            None,
+        );
+        assert!(matches!(map_error(&error), PlatformError::Transient(_)));
+    }
+
+    #[test]
+    fn a_refused_resume_is_service_unavailable() {
+        let error =
+            SandboxError::http("Failed to resume sandbox: No node can restore the pause now")
+                .with_http_context(
+                    Method::Post,
+                    "https://api.test/sandbox/sb-1/resume",
+                    Some(503),
+                    None,
+                );
+        assert!(matches!(
+            map_error(&error),
+            PlatformError::ServiceUnavailable(_)
+        ));
+    }
+
+    #[test]
+    fn another_server_error_stays_transient() {
+        let error = SandboxError::http("Sandbox get failed with HTTP 502").with_http_context(
+            Method::Get,
+            "https://api.test/sandbox",
+            Some(502),
             None,
         );
         assert!(matches!(map_error(&error), PlatformError::Transient(_)));
