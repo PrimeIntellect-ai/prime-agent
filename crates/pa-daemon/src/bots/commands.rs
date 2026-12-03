@@ -2,6 +2,7 @@
 //! `refresh_bots`. Workers send them over their supervisor link; the bot
 //! manager lives only in the supervisor process.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -46,22 +47,15 @@ pub async fn admit_bot_spawn(agent_dir: &Path, bots: bool) -> Result<()> {
 /// # Errors
 ///
 /// Returns [`BOT_MAY_NOT_SPAWN_MESSAGE`] for a bot without the context,
-/// and the depth-cap refusals past it.
+/// and the refusal for a spawn that tries to pass `bots=True` on.
 pub async fn admit_nested_spawn(agent_dir: &Path, bots: bool) -> Result<()> {
     let agent_dir = agent_dir.to_path_buf();
     let nested =
         tokio::task::spawn_blocking(move || super::nested::NestedContext::read(&agent_dir))
             .await
             .context("the nested-spawn gate read failed")?;
-    let Some(context) = nested else {
+    if nested.is_none() {
         bail!(BOT_MAY_NOT_SPAWN_MESSAGE);
-    };
-    if !context.may_spawn() {
-        bail!(
-            "bots nest at most two levels deep (owner -> bot -> bot); this bot is at \
-             level {} and cannot spawn another one",
-            context.depth
-        );
     }
     if bots {
         bail!(
@@ -127,37 +121,74 @@ impl Drop for NameReservation {
     }
 }
 
-/// Owner ids with a spawn in flight. Held with [`SPAWNING`] under one
-/// lock, so the `bots.maxBots` cap counts existing bots plus creates that
-/// have not landed in the registry yet: two concurrent spawns under
-/// different names cannot both pass the cap.
-static SPAWNING_OWNERS: std::sync::Mutex<std::collections::BTreeSet<String>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
+/// Each owner's in-flight create bot ids. Held with [`SPAWNING`] under
+/// one lock, so the `bots.maxBots` cap counts existing bots plus creates
+/// that have not landed in the registry yet: concurrent spawns of one
+/// owner all reserve instead of refusing each other, and only the cap
+/// turns the extra ones away.
+static SPAWNING_OWNERS: std::sync::Mutex<
+    std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-/// Reserve one in-flight create for `owner_session_id`.
+/// Reserve one in-flight create (`bot_id`) for `owner_session_id`, then
+/// check the owner's `bots.maxBots` cap against the union of `owned`
+/// live bot ids and every in-flight create, this one included. A landed
+/// bot that still holds its reservation counts once. Concurrent spawns
+/// of one owner are all allowed; only the cap refuses.
 ///
 /// # Errors
 ///
-/// Returns an error when the owner already holds a reservation.
-fn reserve_owner_slot(owner_session_id: &str) -> Result<OwnerSlot> {
+/// Returns an error when the owner is at the cap. The failed reservation
+/// is freed again, so it never counts.
+fn reserve_owner_slot(
+    owner_session_id: &str,
+    bot_id: &str,
+    owned: &BTreeSet<String>,
+    max_bots: usize,
+) -> Result<OwnerSlot> {
     let mut owners = SPAWNING_OWNERS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !owners.insert(owner_session_id.to_string()) {
-        bail!("this session already has a bot starting; wait for it to finish");
+    let in_flight = owners.entry(owner_session_id.to_string()).or_default();
+    in_flight.insert(bot_id.to_string());
+    // A landed bot can still hold its reservation: its spawn stays in
+    // the hand-off while its registry row already counts as live. The
+    // union of the two sets is the cap's count, so a sibling spawn
+    // never counts such a bot twice.
+    let mut counted = owned.clone();
+    counted.extend(in_flight.iter().cloned());
+    if counted.len() > max_bots {
+        in_flight.remove(bot_id);
+        drop(owners);
+        bail!(
+            "the owner's bot list is full: {} live and {} starting, of \
+             bots.maxBots {max_bots} (children a bot spawned count too). Delete a \
+             bot or raise bots.maxBots in the daemon settings.json.",
+            owned.len(),
+            counted.len() - owned.len() - 1
+        );
     }
-    Ok(OwnerSlot(owner_session_id.to_string()))
+    Ok(OwnerSlot((
+        owner_session_id.to_string(),
+        bot_id.to_string(),
+    )))
 }
 
 /// One reserved in-flight create; dropping it frees the slot.
-struct OwnerSlot(String);
+#[derive(Debug)]
+struct OwnerSlot((String, String));
 
 impl Drop for OwnerSlot {
     fn drop(&mut self) {
-        SPAWNING_OWNERS
+        let mut owners = SPAWNING_OWNERS
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.0);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let empty = owners
+            .get_mut(&self.0 .0)
+            .is_some_and(|ids| ids.remove(&self.0 .1) && ids.is_empty());
+        if empty {
+            owners.remove(&self.0 .0);
+        }
     }
 }
 
@@ -520,20 +551,26 @@ impl Supervisor {
             .context("the bots.maxBots read failed")?;
             (owner, max)
         };
+        // The cap counts this owner's live bots plus its in-flight
+        // creates, this one included, so concurrent spawns under
+        // different names cannot both pass it — and no longer refuse
+        // each other.
         let owned = manager.owner_bot_ids(&count_owner).await?;
-        if owned.len() >= max_bots {
-            bail!(
-                "the owner's bot list is full: {} of bots.maxBots {} (children a bot spawned \
-                 count too). Delete a bot or raise bots.maxBots in the daemon settings.json.",
-                owned.len(),
-                max_bots
-            );
-        }
-        // The cap also counts this owner's in-flight creates, so concurrent
-        // spawns under different names cannot both pass it.
-        let _owner_slot = reserve_owner_slot(&count_owner)?;
+        let _owner_slot = reserve_owner_slot(&count_owner, &spec.bot_id, &owned, max_bots)?;
         let started = tokio::time::timeout(BOT_DEADLINE, async {
             let record = manager.spawn(spec).await?;
+            // A create another daemon started for the same owner can land
+            // between the cap read and ours. The platform list is the
+            // truth, so an owner the race pushed past the cap loses this
+            // new bot rather than keeping one too many.
+            let owned_now = manager.owner_bot_ids(&count_owner).await?;
+            if owned_now.len() > max_bots {
+                bail!(
+                    "the owner's bot list filled while this bot started: {} of \
+                     bots.maxBots {max_bots}",
+                    owned_now.len()
+                );
+            }
             hand_off_task(&manager, agent_dir, &record, &spec.prompt, rlm_max_depth).await?;
             anyhow::Ok(record)
         })
@@ -972,9 +1009,63 @@ async fn blocking<T: Send + 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{setup, spec};
+    use super::super::tests::{guest_auth, setup, spec};
     use super::super::version;
     use super::*;
+
+    /// Concurrent spawns of one owner reserve instead of refusing each
+    /// other; only the `bots.maxBots` cap turns extra ones away, counting
+    /// live bots plus in-flight creates. A dropped or refused reservation
+    /// frees its count.
+    #[test]
+    fn concurrent_spawns_of_one_owner_run_up_to_the_cap() {
+        let owner = "owner-concurrent";
+        let none = std::collections::BTreeSet::new();
+        // Three concurrent spawns fit a cap of three.
+        let _first = super::reserve_owner_slot(owner, "bot-1", &none, 3).unwrap();
+        let second = super::reserve_owner_slot(owner, "bot-2", &none, 3).unwrap();
+        let third = super::reserve_owner_slot(owner, "bot-3", &none, 3).unwrap();
+        let refused = super::reserve_owner_slot(owner, "bot-4", &none, 3)
+            .expect_err("the fourth spawn is past the cap");
+        assert!(
+            refused.to_string().contains("bot list is full"),
+            "{refused}"
+        );
+        // A dropped reservation frees its count.
+        drop(second);
+        super::reserve_owner_slot(owner, "bot-5", &none, 3).unwrap();
+        // The live count adds in: an owner at the cap has no room left.
+        let full = ["bot-x", "bot-y", "bot-z"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<std::collections::BTreeSet<_>>();
+        let refused = super::reserve_owner_slot(owner, "bot-6", &full, 3)
+            .expect_err("the live bots fill the cap");
+        assert!(
+            refused.to_string().contains("bot list is full"),
+            "{refused}"
+        );
+        // A refused reservation never counts: a freed slot still fits.
+        drop(third);
+        super::reserve_owner_slot(owner, "bot-7", &none, 3).unwrap();
+    }
+
+    /// A landed bot that still holds its reservation (its spawn is in
+    /// the hand-off) counts once, not twice: the cap counts the union of
+    /// live and in-flight ids, so a sibling spawn is not refused under
+    /// the cap.
+    #[test]
+    fn a_landed_bot_still_holding_its_slot_counts_once() {
+        let owner = "owner-concurrent-landed";
+        let none = std::collections::BTreeSet::new();
+        let _landed = super::reserve_owner_slot(owner, "bot-landed", &none, 2).unwrap();
+        let live = ["bot-landed"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<std::collections::BTreeSet<_>>();
+        super::reserve_owner_slot(owner, "bot-next", &live, 2)
+            .expect("the landed bot counts once, so the second spawn fits");
+    }
 
     #[tokio::test(start_paused = true)]
     async fn pause_refuses_an_attached_bot_and_resume_runs_it_again() {
@@ -1134,8 +1225,11 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn refresh_bots_leaves_mirrored_children_to_their_parent() {
-        let (_dir, platform, manager) = setup();
-        manager.spawn(&spec("bot-a")).await.unwrap();
+        let (dir, platform, manager) = setup();
+        guest_auth(dir.path());
+        let mut parent = spec("bot-a");
+        parent.bots = true;
+        manager.spawn(&parent).await.unwrap();
         // A mirrored child of a bot's own daemon: running in this
         // registry, but this daemon does not own its lifecycle.
         let row = serde_json::json!({

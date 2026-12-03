@@ -93,10 +93,6 @@ pub fn parent_label(bot_id: &str) -> String {
     format!("{BOT_LABEL}-parent:{bot_id}")
 }
 
-/// How deep bots nest: owner -> bot -> bot. A bot at the maximum depth
-/// cannot spawn another one.
-pub const MAX_BOT_DEPTH: u32 = 2;
-
 /// The label that names one owner login a bot carries.
 #[must_use]
 pub fn login_label(provider: &str) -> String {
