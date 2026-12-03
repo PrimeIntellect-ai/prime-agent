@@ -7,6 +7,9 @@
 //! use, so `prime-agent bots allow-spawns` can add it to a running bot. A
 //! bot without the file may not spawn bots: its `rlm.spawn(target =
 //! "sandbox")` fails fast instead of calling the platform without a key.
+//! The sandbox API header rule itself is not what this file gates: every
+//! properly spawned bot carries it, and a bot's children inherit it at any
+//! depth. Only the spawn permission is decided here.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -33,7 +36,7 @@ pub struct NestedContext {
     #[serde(default = "default_max_memory_gb")]
     pub max_memory_gb: u32,
     /// The sandbox's header rules, which the bot's children inherit minus
-    /// the sandbox API rule.
+    /// the per-bot pause relay rules.
     #[serde(default)]
     pub network_rules: BTreeMap<String, pa_sandbox::HeaderRule>,
 }
@@ -85,20 +88,19 @@ impl NestedContext {
         }
     }
 
-    /// The rules the bot's children get: its own rules minus the sandbox
-    /// API rule (so a child cannot call the platform as the owner) and
-    /// minus the parent's own relay pause rule (the pause secret is the
-    /// parent's, never a child's).
+    /// The rules the bot's children get: its own rules minus the per-bot
+    /// pause relay rules (each child gets its own pause token, never its
+    /// parent's). The sandbox API rule stays, so a child's `prime` calls
+    /// carry the same platform-injected key at any depth.
     #[must_use]
     pub fn child_rules(&self) -> BTreeMap<String, pa_sandbox::HeaderRule> {
         self.network_rules
             .iter()
-            .filter(|(host, rule)| {
-                host.as_str() != super::credentials::sandbox_api_host()
-                    && !rule
-                        .headers
-                        .values()
-                        .any(|value| value.contains(super::PAUSE_SECRET_MARK))
+            .filter(|(_, rule)| {
+                !rule
+                    .headers
+                    .values()
+                    .any(|value| value.contains(super::PAUSE_SECRET_MARK))
             })
             .map(|(host, rule)| (host.clone(), rule.clone()))
             .collect()
@@ -128,15 +130,24 @@ mod tests {
                     rule("sandbox-api"),
                 ),
                 ("api.example.com".into(), rule("example")),
+                (
+                    "relay.example.com".into(),
+                    rule("Bearer ${prime.secrets.PRIME_AGENT_BOT_PAUSE_AA}"),
+                ),
             ]),
         }
     }
 
     #[test]
-    fn a_child_inherits_the_rules_but_not_the_sandbox_api_one() {
+    fn a_child_keeps_the_sandbox_api_rule_but_not_the_pause_one() {
         let rules = context().child_rules();
         assert!(rules.contains_key("api.example.com"));
-        assert!(!rules.contains_key(&super::super::credentials::sandbox_api_host()));
+        assert!(rules.contains_key(&super::super::credentials::sandbox_api_host()));
+        assert!(!rules.contains_key("relay.example.com"));
+        assert!(rules.values().all(|rule| !rule
+            .headers
+            .values()
+            .any(|value| value.contains(super::super::PAUSE_SECRET_MARK))));
     }
 
     #[test]

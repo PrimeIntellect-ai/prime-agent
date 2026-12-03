@@ -29,36 +29,48 @@ use super::secrets::{Candidate, Planned, SecretKind, SecretStatus};
 /// rides in with the real key, outside the sandbox.
 pub const GUEST_API_KEY_PLACEHOLDER: &str = "injected-by-platform";
 
-/// The host the sandbox API lives on: the host a nested bot's header rule
+/// The host the sandbox API lives on: the host the bots header rule
 /// targets. The key value the rule injects never enters the sandbox.
 #[must_use]
 pub fn sandbox_api_host() -> String {
     base_url_host(pa_sandbox::DEFAULT_BASE_URL).unwrap_or_else(|| "api.primeintellect.ai".into())
 }
 
-/// The platform secret that holds the owner's sandbox API key for a bot
-/// that spawns bots. Fingerprinted, so a rotated key gets a new secret.
+/// The platform secret that holds the owner's sandbox API key for a
+/// bot's sandbox API header rule. Fingerprinted, so a rotated key gets a
+/// new secret.
 #[must_use]
 pub fn bots_secret_name(key: &str) -> String {
     format!("PRIME_AGENT_BOTS_KEY_{}", key_fingerprint(key))
 }
 
 /// The sandbox API rule added to a bot's current rules: every rule the
-/// policy already has is kept, and the sandbox API host's entry becomes
-/// the injected key (a bot that already had a rule there is upgraded, not
-/// widened).
+/// policy already has is kept, and the sandbox API host gains the
+/// injected key. A rule the user configured on that host is never
+/// clobbered: its headers stay, and the injected key rides along when
+/// the rule sets no `Authorization` of its own (one the user set there
+/// wins, because they chose what the sandbox sends to the platform).
 #[must_use]
 pub fn with_bots_rule(
     mut rules: BTreeMap<String, HeaderRule>,
     key: &str,
 ) -> BTreeMap<String, HeaderRule> {
     let (host, rule) = bots_rule(key);
-    rules.insert(host, rule);
+    let authorization = rule.headers["Authorization"].clone();
+    rules
+        .entry(host)
+        .or_insert_with(|| HeaderRule {
+            headers: BTreeMap::new(),
+        })
+        .headers
+        .entry("Authorization".to_string())
+        .or_insert(authorization);
     rules
 }
 
 /// The header rule that puts the owner's sandbox API key on the sandbox
-/// API host's requests from inside a bot that spawns bots.
+/// API host's requests from inside a bot: the guest sends the
+/// placeholder, and the platform swaps it for the key outside the VM.
 #[must_use]
 pub fn bots_rule(key: &str) -> (String, HeaderRule) {
     (
@@ -648,6 +660,82 @@ pub fn effective_prime_team_of(auth: &mut AuthStorage) -> Option<PrimeTeamCreden
     effective_prime_team(auth)
 }
 
+/// The prime CLI's config document (`~/.prime/config.json`) as raw JSON,
+/// the owner's on the Mac and a bot's own inside its guest. `None` when
+/// the file is missing or not a JSON object. The caller feeds it to
+/// [`guest_prime_config`], which drops the key; the raw document itself
+/// never leaves the host.
+#[must_use]
+pub fn read_prime_cli_config_document(path: &Path) -> Option<serde_json::Value> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text)
+        .ok()
+        .filter(|document: &serde_json::Value| document.is_object())
+}
+
+/// The non-secret fields of the prime CLI config a bot's guest keeps:
+/// every field except the key (forced to the placeholder) and the
+/// host-specific `ssh_key_path`.
+const GUEST_PRIME_CONFIG_FIELDS: [&str; 12] = [
+    "team_id",
+    "team_name",
+    "team_role",
+    "user_id",
+    "user_name",
+    "base_url",
+    "frontend_url",
+    "inference_url",
+    "traces_url",
+    "current_environment",
+    "share_resources_with_team",
+    "traces_opt_out",
+];
+
+/// The guest's prime CLI config (`~/.prime/config.json`): the owner's
+/// non-secret fields with the placeholder key, so the guest's `prime`
+/// sends `Authorization: Bearer injected-by-platform` on
+/// `api.primeintellect.ai`, which the platform's header rule swaps for
+/// the real key outside the VM. The raw key never reaches the guest.
+/// `team`, when the config names none, fills the team fields (the team
+/// the injected key bills to).
+#[must_use]
+pub fn guest_prime_config(
+    config: Option<&serde_json::Value>,
+    team: Option<&PrimeTeamCredential>,
+) -> serde_json::Value {
+    let mut guest = serde_json::Map::new();
+    if let Some(fields) = config
+        .and_then(serde_json::Value::as_object)
+        .filter(|config| !config.is_empty())
+    {
+        for field in GUEST_PRIME_CONFIG_FIELDS {
+            if let Some(value) = fields.get(field) {
+                guest.insert(field.to_string(), value.clone());
+            }
+        }
+    } else if let Some(team) = team {
+        guest.insert(
+            "team_id".to_string(),
+            serde_json::Value::String(team.team_id.clone()),
+        );
+        guest.insert(
+            "team_name".to_string(),
+            serde_json::Value::String(team.name.clone()),
+        );
+        if let Some(role) = &team.role {
+            guest.insert(
+                "team_role".to_string(),
+                serde_json::Value::String(role.clone()),
+            );
+        }
+    }
+    guest.insert(
+        "api_key".to_string(),
+        serde_json::json!(GUEST_API_KEY_PLACEHOLDER),
+    );
+    serde_json::Value::Object(guest)
+}
+
 /// The guest's auth storage: one API-key record per injected provider,
 /// holding the placeholder. The Prime Inference record carries its billing
 /// team. `None` when no provider is injected.
@@ -737,6 +825,116 @@ mod tests {
             format!("Bearer ${{prime.secrets.{}}}", bots_secret_name("sk-prime")),
             "the sandbox API rule is added"
         );
+    }
+
+    /// A `/secrets` rule the user configured on the sandbox API host is
+    /// never clobbered: its `Authorization` wins, and its other headers
+    /// ride alongside the injected key.
+    #[test]
+    fn the_bots_rule_never_clobbers_a_user_rule_on_the_api_host() {
+        let custom = BTreeMap::from([(
+            sandbox_api_host(),
+            HeaderRule {
+                headers: BTreeMap::from([
+                    (
+                        "Authorization".to_string(),
+                        "Bearer ${prime.secrets.MINE}".to_string(),
+                    ),
+                    ("X-Custom".to_string(), "kept".to_string()),
+                ]),
+            },
+        )]);
+        let merged = with_bots_rule(custom, "sk-prime");
+        let api = &merged[&sandbox_api_host()];
+        assert_eq!(
+            api.headers["Authorization"], "Bearer ${prime.secrets.MINE}",
+            "the user's Authorization wins"
+        );
+        assert_eq!(api.headers["X-Custom"], "kept", "the other header stays");
+        assert_eq!(merged.len(), 1, "no host was added");
+
+        // A rule without an Authorization gains the injected key and
+        // keeps its other headers.
+        let custom = BTreeMap::from([(
+            sandbox_api_host(),
+            HeaderRule {
+                headers: BTreeMap::from([("X-Custom".to_string(), "kept".to_string())]),
+            },
+        )]);
+        let merged = with_bots_rule(custom, "sk-prime");
+        let api = &merged[&sandbox_api_host()];
+        assert_eq!(
+            api.headers["Authorization"],
+            format!("Bearer ${{prime.secrets.{}}}", bots_secret_name("sk-prime")),
+            "the injected key rides along"
+        );
+        assert_eq!(api.headers["X-Custom"], "kept", "the other header stays");
+    }
+
+    /// The guest's prime CLI config: the owner's non-secret fields with
+    /// the placeholder key; the raw key and the host-specific ssh key
+    /// path never reach the guest; a missing config falls back to the
+    /// team the injected key bills to.
+    #[test]
+    fn the_guest_prime_config_carries_no_key() {
+        let owner = json!({
+            "api_key": "sk-real-key",
+            "ssh_key_path": "/Users/owner/.ssh/id_rsa",
+            "team_id": "team-1",
+            "team_name": "Team One",
+            "team_role": "MEMBER",
+            "user_id": "user-1",
+            "user_name": "Owner",
+            "base_url": "https://api.primeintellect.ai",
+            "frontend_url": "https://app.primeintellect.ai",
+            "inference_url": "https://api.pinference.ai/api/v1",
+            "current_environment": "production",
+            "share_resources_with_team": true,
+            "traces_opt_out": false,
+        });
+        let guest = guest_prime_config(Some(&owner), None);
+        assert_eq!(guest["api_key"], GUEST_API_KEY_PLACEHOLDER);
+        assert_eq!(guest["team_id"], "team-1");
+        assert_eq!(guest["team_name"], "Team One");
+        assert_eq!(guest["team_role"], "MEMBER");
+        assert_eq!(guest["user_id"], "user-1");
+        assert_eq!(guest["base_url"], "https://api.primeintellect.ai");
+        assert_eq!(guest["inference_url"], "https://api.pinference.ai/api/v1");
+        assert_eq!(guest["current_environment"], "production");
+        assert_eq!(guest["share_resources_with_team"], true);
+        assert!(
+            guest.get("ssh_key_path").is_none(),
+            "the host-specific path never reaches the guest"
+        );
+        assert!(
+            !guest.to_string().contains("sk-real-key"),
+            "the raw key never reaches the guest"
+        );
+
+        // A parent bot's config with a rogue key is forced back to the
+        // placeholder for its children.
+        let rogue = json!({ "api_key": "sk-rogue", "team_id": "team-1" });
+        let guest = guest_prime_config(Some(&rogue), None);
+        assert_eq!(guest["api_key"], GUEST_API_KEY_PLACEHOLDER);
+        assert_eq!(guest["team_id"], "team-1");
+
+        // No config at all: the team the key bills to fills the fields.
+        let team = PrimeTeamCredential {
+            team_id: "team-9".into(),
+            name: "Team Nine".into(),
+            slug: None,
+            role: Some("ADMIN".into()),
+            created_at: None,
+        };
+        let guest = guest_prime_config(None, Some(&team));
+        assert_eq!(guest["api_key"], GUEST_API_KEY_PLACEHOLDER);
+        assert_eq!(guest["team_id"], "team-9");
+        assert_eq!(guest["team_name"], "Team Nine");
+        assert_eq!(guest["team_role"], "ADMIN");
+
+        // No config and no team: the placeholder key alone.
+        let guest = guest_prime_config(None, None);
+        assert_eq!(guest, json!({ "api_key": GUEST_API_KEY_PLACEHOLDER }));
     }
 
     #[test]

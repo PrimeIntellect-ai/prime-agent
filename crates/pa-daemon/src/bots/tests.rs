@@ -12,7 +12,7 @@ use pa_sandbox::CommandSpec;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::exec_stream::ExecStreamHalves;
-use super::manager::ALLOW_SPAWNS_SCRIPT;
+use super::manager::{ALLOW_SPAWNS_SCRIPT, PRIME_CONFIG_SCRIPT};
 use super::platform::{
     BotCheckpoint, BotCreate, BotPlatform, BotSandbox, ExecOutput, GuestCredentials, PlatformError,
     PlatformResult,
@@ -521,6 +521,8 @@ impl BotPlatform for FakePlatform {
                 }
             } else if script == ALLOW_SPAWNS_SCRIPT {
                 // The nested-spawn settings write: it succeeds.
+            } else if script == PRIME_CONFIG_SCRIPT {
+                // The guest prime CLI config write: it succeeds.
             } else if script == version::TARBALL_CHECK_SCRIPT {
                 // The guest's tarball copy, digested like the real check:
                 // present with the right bytes unless the test removed or
@@ -780,6 +782,7 @@ impl BotPlatform for FakePlatform {
                 auth_json: None,
                 mcp_servers: None,
                 mcp_connections: None,
+                prime_config_json: None,
             })
         }
         .boxed()
@@ -4190,8 +4193,9 @@ async fn a_bot_that_spawns_bots_gets_the_sandbox_api_rule_and_context() {
 }
 
 /// The guest path: inside a bot, a child's sandbox carries the owner label
-/// of the Mac owner, the parent label, and the rules minus the sandbox API
-/// one (a child cannot call the platform).
+/// of the Mac owner, the parent label, and the rules minus the per-bot
+/// pause rules: the sandbox API rule is inherited, so the child's `prime`
+/// works at any depth.
 #[tokio::test(start_paused = true)]
 async fn a_bot_inside_a_bot_labels_and_credentials_its_children() {
     let (dir, platform, manager) = setup();
@@ -4213,11 +4217,184 @@ async fn a_bot_inside_a_bot_labels_and_credentials_its_children() {
         "the child keeps the other rules"
     );
     assert!(
-        !rules.contains_key(&super::credentials::sandbox_api_host()),
-        "the child does not get the sandbox API rule"
+        rules.contains_key(&super::credentials::sandbox_api_host()),
+        "the child inherits the sandbox API rule"
     );
+    // The child's guest prime CLI config carries the placeholder key, and
+    // never a raw one.
+    let config = platform
+        .state()
+        .execs
+        .iter()
+        .find(|(_, env)| env.contains_key("BOT_PRIME_CONFIG"))
+        .map(|(_, env)| env["BOT_PRIME_CONFIG"].clone())
+        .expect("the bootstrap carried the prime CLI config");
+    let config: serde_json::Value = serde_json::from_str(&config).unwrap();
+    assert_eq!(config["api_key"], "injected-by-platform");
     // No platform secret is provisioned from inside a bot.
     assert_eq!(platform.state().secret_puts, 0);
+}
+
+/// The Mac path for a plain bot: the owner's key rides the sandbox API
+/// header rule (the secret is ensured, the guest's prime CLI config
+/// carries the placeholder), and the record marks the rule so a later
+/// wake does not push again.
+#[tokio::test(start_paused = true)]
+async fn a_plain_bot_gets_the_sandbox_api_rule_and_prime_cli_config() {
+    let (dir, platform, manager) = setup();
+    guest_auth(dir.path());
+    let spawned = manager.spawn(&spec("bot-plain")).await.unwrap();
+    assert!(!spawned.bots);
+    assert!(spawned.prime_rule, "the record marks the rule");
+
+    // The owner's sandbox key became a platform secret, and the
+    // sandbox's rules inject it on the sandbox API host.
+    let secret = platform
+        .state()
+        .secrets
+        .keys()
+        .find(|name| name.starts_with("PRIME_AGENT_BOTS_KEY_"))
+        .expect("the sandbox key secret")
+        .clone();
+    let authorization = platform.state().creates[0]
+        .network_rules
+        .get(&super::credentials::sandbox_api_host())
+        .expect("the sandbox API rule")
+        .headers["Authorization"]
+        .clone();
+    assert_eq!(authorization, format!("Bearer ${{prime.secrets.{secret}}}"));
+
+    // The bootstrap carried the guest's prime CLI config: the
+    // placeholder key, never the raw one.
+    let config = platform
+        .state()
+        .execs
+        .iter()
+        .find(|(_, env)| env.contains_key("BOT_PRIME_CONFIG"))
+        .map(|(_, env)| env["BOT_PRIME_CONFIG"].clone())
+        .expect("the bootstrap carried the prime CLI config");
+    let config: serde_json::Value = serde_json::from_str(&config).unwrap();
+    assert_eq!(config["api_key"], "injected-by-platform");
+
+    // A later wake does not push the rules again.
+    let pushes = platform.state().rule_updates.len();
+    manager.ensure_running("bot-plain").await.unwrap();
+    assert_eq!(platform.state().rule_updates.len(), pushes);
+}
+
+/// A record from before the sandbox API rule reached every bot reads
+/// `prime_rule: false`; its next wake pushes the fresh rules once the
+/// owner holds a Prime key, and the marker stops the pushes after that.
+#[tokio::test(start_paused = true)]
+async fn a_wake_pushes_the_sandbox_api_rule_to_an_old_record_once() {
+    let (dir, platform, manager) = setup();
+    // Spawned while the owner held no key: no sandbox API rule.
+    let spawned = manager.spawn(&spec("bot-old")).await.unwrap();
+    let sandbox_id = spawned.sandbox_id.clone().unwrap();
+    assert!(!spawned.prime_rule);
+    assert!(!platform.state().creates[0]
+        .network_rules
+        .contains_key(&super::credentials::sandbox_api_host()));
+
+    // The owner logs in: the record's marker is stale now, so the wake
+    // pushes the fresh rules (the sandbox API rule included). The write
+    // is explicit because the spawn's auth read already left an empty
+    // document there, which `guest_auth` would keep as is.
+    std::fs::write(
+        dir.path().join("auth.json"),
+        serde_json::json!({
+            "prime-inference": {
+                "type": "api_key",
+                "key": "injected-by-platform",
+                "primeTeam": { "teamId": "team-1", "name": "Team One" },
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let woken = manager.ensure_running("bot-old").await.unwrap();
+    assert!(woken.prime_rule, "the push marked the rule");
+    let updates = platform.state().rule_updates.clone();
+    assert_eq!(updates.len(), 1, "one rules push");
+    assert_eq!(updates[0].0, sandbox_id);
+    assert!(
+        updates[0]
+            .1
+            .contains(&super::credentials::sandbox_api_host()),
+        "the pushed hosts: {:?}",
+        updates[0].1
+    );
+
+    // The marker the push left stops the next wake from pushing again.
+    manager.ensure_running("bot-old").await.unwrap();
+    assert_eq!(platform.state().rule_updates.len(), 1, "no second push");
+}
+
+/// A `/secrets` refresh of a plain running bot writes its guest prime
+/// CLI config, so the config matches the rules the refresh just set.
+#[tokio::test(start_paused = true)]
+async fn a_rules_refresh_writes_a_plain_bots_prime_cli_config() {
+    let (dir, platform, manager) = setup();
+    guest_auth(dir.path());
+    manager.spawn(&spec("bot-refresh")).await.unwrap();
+
+    assert!(manager.refresh_network_rules().await.is_empty());
+    let execs = platform.state().execs.clone();
+    assert!(
+        execs
+            .iter()
+            .any(|(script, env)| script == PRIME_CONFIG_SCRIPT
+                && env.contains_key("BOT_PRIME_CONFIG")),
+        "the refresh wrote the guest prime CLI config"
+    );
+}
+
+/// A nested child's prime CLI config comes from its parent bot's own
+/// `~/.prime/config.json`: the non-secret fields ride along, and the key
+/// is forced to the placeholder again, so a rogue value the parent's
+/// guest wrote never reaches a child.
+#[tokio::test(start_paused = true)]
+async fn a_nested_child_gets_its_parents_prime_cli_config_without_the_key() {
+    let home = tempfile::tempdir().unwrap();
+    // The parent bot's guest layout: the agent dir under `~/.prime`.
+    let agent = home.path().join(".prime").join("agent");
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::write(
+        home.path().join(".prime").join("config.json"),
+        serde_json::json!({
+            "api_key": "sk-parent-rogue-key",
+            "ssh_key_path": "/root/.ssh/id_rsa",
+            "team_id": "team-parent",
+            "team_name": "Parent Team",
+            "base_url": "https://api.primeintellect.ai",
+            "current_environment": "production",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let platform = Arc::new(FakePlatform::default());
+    let manager = BotManager::new(&agent, Arc::clone(&platform) as Arc<dyn BotPlatform>).unwrap();
+    nested_context(&agent, "bot-a", "owner-9");
+    guest_auth(&agent);
+    manager.spawn(&spec("bot-child")).await.unwrap();
+
+    let config = platform
+        .state()
+        .execs
+        .iter()
+        .find(|(_, env)| env.contains_key("BOT_PRIME_CONFIG"))
+        .map(|(_, env)| env["BOT_PRIME_CONFIG"].clone())
+        .expect("the bootstrap carried the prime CLI config");
+    let config: serde_json::Value = serde_json::from_str(&config).unwrap();
+    assert_eq!(config["api_key"], "injected-by-platform");
+    assert_eq!(config["team_id"], "team-parent");
+    assert_eq!(config["team_name"], "Parent Team");
+    assert_eq!(config["current_environment"], "production");
+    assert!(
+        !config.to_string().contains("sk-parent-rogue-key"),
+        "the parent's raw key never reaches the child"
+    );
+    assert!(config.get("ssh_key_path").is_none());
 }
 
 /// The child's model must run on one of the injected providers.

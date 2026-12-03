@@ -80,6 +80,11 @@ pub struct GuestCredentials {
     pub mcp_servers: Option<serde_json::Value>,
     /// The guest's MCP connection records for the injected catalog logins.
     pub mcp_connections: Option<serde_json::Value>,
+    /// The guest's `~/.prime/config.json` for the `prime` CLI: the
+    /// owner's non-secret fields with the placeholder key. Present when
+    /// the sandbox API header rule is active, so the guest's `prime`
+    /// sends the placeholder the platform swaps for the real key.
+    pub prime_config_json: Option<serde_json::Value>,
 }
 
 /// One finished guest command.
@@ -825,6 +830,7 @@ impl BotPlatform for PrimePlatform {
                 auth_json,
                 mcp_servers: None,
                 mcp_connections: None,
+                prime_config_json: None,
             })
         }
         .boxed()
