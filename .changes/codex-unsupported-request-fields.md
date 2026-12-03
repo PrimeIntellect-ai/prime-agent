@@ -1,0 +1,1 @@
+- Filtered custom `thinking_level_map` entries that map to literal `reasoning.effort: "none"` on Astra/Sol models targeting the ChatGPT Codex backend.
