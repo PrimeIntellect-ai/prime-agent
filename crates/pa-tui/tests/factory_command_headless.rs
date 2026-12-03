@@ -384,6 +384,12 @@ impl pa_tui::client_settings::ClientSettings for RecordingSettings {
         *self.factory_enabled.lock().expect("factory gate lock") = enabled;
         Ok(())
     }
+    fn bots_enabled(&self) -> bool {
+        false
+    }
+    fn set_bots_enabled(&self, _enabled: bool) -> Result<()> {
+        Ok(())
+    }
     fn telemetry_status(&self) -> String {
         "telemetry enabled".to_string()
     }
@@ -839,8 +845,9 @@ fn factory_page_picker_keys_paint_the_moved_selection_on_the_key() {
     });
     let steps = vec![
         // Focus the dock and step down to the factory row (subagents ->
-        // heartbeats -> shells -> factory rows); Enter opens the page.
+        // heartbeats -> shells -> bots -> factory rows); Enter opens the page.
         HeadlessStep::Key(alt_a()),
+        HeadlessStep::Key(down()),
         HeadlessStep::Key(down()),
         HeadlessStep::Key(down()),
         HeadlessStep::Key(down()),
@@ -884,6 +891,7 @@ fn a_paste_on_the_factory_page_stays_out_of_the_hidden_editor() {
     let graph = json!({ "runs": [factory_page_run("run-1", "only-run")] });
     let steps = vec![
         HeadlessStep::Key(alt_a()),
+        HeadlessStep::Key(down()),
         HeadlessStep::Key(down()),
         HeadlessStep::Key(down()),
         HeadlessStep::Key(down()),
@@ -970,6 +978,7 @@ fn a_closed_session_clears_the_run_cards_and_the_run_page() {
     let graph = json!({ "runs": [factory_page_run("run-1", "only-run")] });
     let steps = vec![
         HeadlessStep::Key(alt_a()),
+        HeadlessStep::Key(down()),
         HeadlessStep::Key(down()),
         HeadlessStep::Key(down()),
         HeadlessStep::Key(down()),

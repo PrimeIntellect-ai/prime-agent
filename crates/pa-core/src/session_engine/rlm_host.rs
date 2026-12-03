@@ -2,7 +2,7 @@
 //! host seam, and handler registration for `rlm.spawn` (`rlm.run`),
 //! `rlm.create_session`, `rlm.find_models`, `rlm.list_subagents`,
 //! `rlm.collect`, `rlm.progress.note`, `rlm.delete_subagent`,
-//! `rlm.rename`, and `rlm.session.messages`.
+//! `rlm.rename`, `rlm.session.messages`, and `rlm.pull_bot_files`.
 //!
 //! Wire contract: the Python side (`rlm/__init__.py`) sends typed requests and
 //! parses strict `snake_case` replies. Pure normalization lives in
@@ -16,10 +16,16 @@ use std::time::Instant;
 
 use serde_json::{json, Map, Value};
 
+/// The typed spawn placement [`RlmSpawnRequest::target`] carries. Re-exported
+/// from the pure RLM-surface module (which owns the placement normalizer and
+/// the placement design note) so the request vocabulary imports from one
+/// place.
+pub use crate::kernel::rlm_runtime::RlmSpawnTarget;
 use crate::kernel::rlm_runtime::{
-    find_rlm_model_matches, kwargs_from_payload, normalize_requested_rlm_subagent_model,
-    normalize_requested_rlm_subagent_session_name, normalize_requested_rlm_subagent_thinking_level,
-    RlmModelInfo, DEFAULT_RLM_MODEL_SEARCH_LIMIT, MAX_RLM_MODEL_SEARCH_LIMIT,
+    find_rlm_model_matches, kwargs_from_payload, normalize_requested_rlm_spawn_target,
+    normalize_requested_rlm_subagent_model, normalize_requested_rlm_subagent_session_name,
+    normalize_requested_rlm_subagent_thinking_level, RlmModelInfo, DEFAULT_RLM_MODEL_SEARCH_LIMIT,
+    MAX_RLM_MODEL_SEARCH_LIMIT,
 };
 use crate::kernel::shared::{host_handler, HostRequestHandlers};
 use crate::models::registry::ModelRegistry;
@@ -40,6 +46,9 @@ pub struct RlmSpawnHandle {
     pub name: String,
     pub session_dir: String,
     pub model: String,
+    /// Why the child runs on another model than the one it inherited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }
 
 /// `rlm.create_session` handle: one resident depth-0 daemon session.
@@ -174,6 +183,17 @@ pub struct RlmSpawnRequest {
     /// The factory run that spawned the child; the daemon records it on
     /// the child's ledger spawn edge.
     pub factory: Option<RlmFactoryTag>,
+    /// Typed placement (`target` kwarg; see [`RlmSpawnTarget`] for the
+    /// placement contract). `Local` when the kwarg is omitted; a
+    /// `Sandbox` target routes to the daemon's bot manager.
+    pub target: RlmSpawnTarget,
+    /// A bot's GitHub access (`github` kwarg, sandbox targets only):
+    /// `None` follows the `bots.github` setting.
+    pub github: Option<bool>,
+    /// The `bots` kwarg (sandbox targets only): the bot may spawn its own
+    /// bots. `None` and `false` are the same: a bot spawns bots only when
+    /// asked to.
+    pub bots: bool,
 }
 
 /// The factory executor's run tag on a spawned child (`rlm.spawn`'s
@@ -233,6 +253,16 @@ pub trait RlmSubagentHost: Send + Sync {
         _roles: Vec<String>,
     ) -> RlmHostFuture<Value> {
         Box::pin(async { anyhow::bail!("rlm.session.messages requires a daemon-backed session") })
+    }
+    /// Copy `path` out of the owned bot `bot` into the local directory
+    /// `dest` (`rlm.pull_bot_files`); answers the written file paths.
+    fn pull_bot_files(
+        &self,
+        _bot: String,
+        _path: String,
+        _dest: String,
+    ) -> RlmHostFuture<Vec<String>> {
+        Box::pin(async { anyhow::bail!("rlm.pull_bot_files requires a daemon-backed session") })
     }
 }
 
@@ -562,6 +592,7 @@ pub fn register_rlm_host_handlers(handlers: &mut HostRequestHandlers, bridge: &A
     register_create_session(handlers, bridge);
     register_list_subagents(handlers, bridge);
     register_delete_subagent(handlers, bridge);
+    register_pull_bot_files(handlers, bridge);
     register_collect(handlers, bridge);
     register_rename(handlers, bridge);
     register_session_messages(handlers, bridge);
@@ -702,6 +733,9 @@ fn spawn_request_from_payload(prompt: &str, data: &Value) -> anyhow::Result<RlmS
             "factory",
             "factoryContract",
             "kind",
+            "target",
+            "github",
+            "bots",
         ],
     )?;
     let kind = match optional_string_kwarg(&kwargs, "kind", OPERATION)? {
@@ -714,6 +748,29 @@ fn spawn_request_from_payload(prompt: &str, data: &Value) -> anyhow::Result<RlmS
             )
         }
     };
+    let target = optional_string_kwarg(&kwargs, "target", OPERATION)?;
+    let target = normalize_requested_rlm_spawn_target(target, OPERATION)?.unwrap_or_default();
+    if kind == RlmSpawnKind::Decision && target == RlmSpawnTarget::Sandbox {
+        anyhow::bail!(
+            "The decision child runs locally; rlm.spawn kind=\"decision\" takes no sandbox target."
+        );
+    }
+    let github = match kwargs.get("github") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(github)) => Some(*github),
+        Some(_) => anyhow::bail!("{OPERATION} github must be a bool"),
+    };
+    if github.is_some() && target != RlmSpawnTarget::Sandbox {
+        anyhow::bail!("{OPERATION} github applies only to target=\"sandbox\" (a bot).");
+    }
+    let bots = match kwargs.get("bots") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(bots)) => *bots,
+        Some(_) => anyhow::bail!("{OPERATION} bots must be a bool"),
+    };
+    if bots && target != RlmSpawnTarget::Sandbox {
+        anyhow::bail!("{OPERATION} bots applies only to target=\"sandbox\" (a bot).");
+    }
     let name = optional_string_kwarg(&kwargs, "name", OPERATION)?;
     let name = normalize_requested_rlm_subagent_session_name(name, OPERATION)?;
     if let Some(name) = &name {
@@ -757,8 +814,11 @@ fn spawn_request_from_payload(prompt: &str, data: &Value) -> anyhow::Result<RlmS
         thinking,
         kind,
         cwd,
+        github,
+        bots,
         spawned_by_request_id: None,
         factory,
+        target,
     })
 }
 
@@ -842,6 +902,38 @@ fn register_delete_subagent(handlers: &mut HostRequestHandlers, bridge: &Arc<Rlm
                 };
                 let result = host.delete_subagent(target.to_string()).await?;
                 serde_json::to_value(&result).map_err(anyhow::Error::new)
+            })
+        }),
+    );
+}
+
+fn register_pull_bot_files(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmHostBridge>) {
+    let host = Arc::clone(&bridge.host);
+    handlers.register(
+        "rlm.pull_bot_files",
+        host_handler(move |payload| {
+            let host = Arc::clone(&host);
+            Box::pin(async move {
+                let field = |name: &str| {
+                    payload
+                        .data
+                        .get(name)
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.trim().is_empty())
+                        .map(str::to_string)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("rlm.pull_bot_files {name} must be a non-empty string")
+                        })
+                };
+                // Paths keep their exact text; only the bot selector is trimmed.
+                let files = host
+                    .pull_bot_files(
+                        field("bot")?.trim().to_string(),
+                        field("path")?,
+                        field("dest")?,
+                    )
+                    .await?;
+                Ok(json!({ "files": files }))
             })
         }),
     );
@@ -1035,6 +1127,7 @@ mod tests {
                     name: "worker".into(),
                     session_dir: "/tmp/sub-1".into(),
                     model: "p/m".into(),
+                    notice: None,
                 })
             })
         }
@@ -1559,6 +1652,102 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(error.to_string(), "rlm.spawn name must be a string");
+    }
+
+    #[tokio::test]
+    async fn spawn_target_placement_contract() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let host = RecordingHost::new();
+        let spawn_requests = Arc::clone(&host.spawn_requests);
+        let wiring = wired(dir.path(), Some(host));
+
+        let admitted = call(
+            &wiring,
+            "rlm.run",
+            json!({ "type": "rlm.run", "prompt": "p", "kwargs": { "name": "w1" } }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(admitted["rlm_child_id"], "sub-1");
+        assert_eq!(spawn_requests.lock().await[0].target, RlmSpawnTarget::Local);
+
+        call(
+            &wiring,
+            "rlm.run",
+            json!({ "type": "rlm.run", "prompt": "p", "kwargs": { "name": "w2", "target": "sandbox" } }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            spawn_requests.lock().await[1].target,
+            RlmSpawnTarget::Sandbox
+        );
+
+        let error = call(
+            &wiring,
+            "rlm.run",
+            json!({ "type": "rlm.run", "prompt": "p", "kwargs": { "name": "w3", "target": "edge" } }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "rlm.spawn target must be one of: local, sandbox"
+        );
+        assert_eq!(spawn_requests.lock().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn spawn_bots_kwarg_parse() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let host = RecordingHost::new();
+        let spawn_requests = Arc::clone(&host.spawn_requests);
+        let wiring = wired(dir.path(), Some(host));
+
+        // The bots flag parses onto a sandbox target.
+        let admitted = call(
+            &wiring,
+            "rlm.run",
+            json!({ "type": "rlm.run", "prompt": "p",
+                    "kwargs": { "name": "w1", "target": "sandbox", "bots": true } }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(admitted["rlm_child_id"], "sub-1");
+        assert!(spawn_requests.lock().await[0].bots);
+
+        // Omitted stays false.
+        call(
+            &wiring,
+            "rlm.run",
+            json!({ "type": "rlm.run", "prompt": "p",
+                    "kwargs": { "name": "w2", "target": "sandbox" } }),
+        )
+        .await
+        .unwrap();
+        assert!(!spawn_requests.lock().await[1].bots);
+
+        // The flag applies only to a sandbox target, and must be a bool.
+        let error = call(
+            &wiring,
+            "rlm.run",
+            json!({ "type": "rlm.run", "prompt": "p", "kwargs": { "name": "w3", "bots": true } }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "rlm.spawn bots applies only to target=\"sandbox\" (a bot)."
+        );
+        let error = call(
+            &wiring,
+            "rlm.run",
+            json!({ "type": "rlm.run", "prompt": "p",
+                    "kwargs": { "name": "w4", "target": "sandbox", "bots": "yes" } }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "rlm.spawn bots must be a bool");
     }
 
     #[tokio::test]

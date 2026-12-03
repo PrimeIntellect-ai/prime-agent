@@ -14,7 +14,9 @@ pa-core = { path = "../pa-core" }
 pa-agent = { path = "../pa-agent" }
 pa-ai = { path = "../pa-ai" }
 pa-telemetry = { path = "../pa-telemetry" }
+pa-sandbox = { path = "../pa-sandbox" }
 anyhow = { workspace = true }
+base64 = "0.23"
 futures = { workspace = true }
 globset = "0.4"
 serde = { workspace = true }
@@ -23,11 +25,17 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = "0.7"
 sha2 = "0.11"
+hmac = "0.13"
+tar = "0.4"
 uuid = { version = "1", features = ["v4", "v7"] }
 # The A2A mode's HTTP/SSE listener (the hyper stack reqwest already pulls in).
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
+# The relay pause registration call; TLS rides pa-ai's shared builder.
+reqwest = { version = "0.13", default-features = false, features = [
+    "rustls-no-provider",
+] }
 
 [dev-dependencies]
 filetime = "0.2"

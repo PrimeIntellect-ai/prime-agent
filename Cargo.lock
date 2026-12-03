@@ -1640,9 +1640,11 @@ name = "pa-daemon"
 version = "0.10.7"
 dependencies = [
  "anyhow",
+ "base64",
  "filetime",
  "futures",
  "globset",
+ "hmac",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -1651,13 +1653,16 @@ dependencies = [
  "pa-ai",
  "pa-core",
  "pa-models",
+ "pa-sandbox",
  "pa-telemetry",
  "pa-types",
  "proptest",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
  "socket2",
+ "tar",
  "tempfile",
  "thiserror",
  "tokio",
@@ -1710,6 +1715,20 @@ dependencies = [
  "serde_json",
  "tempfile",
  "vt100",
+]
+
+[[package]]
+name = "pa-sandbox"
+version = "0.10.7"
+dependencies = [
+ "pa-ai",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "url",
+ "uuid",
 ]
 
 [[package]]

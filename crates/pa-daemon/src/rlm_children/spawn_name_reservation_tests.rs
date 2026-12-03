@@ -157,6 +157,9 @@ async fn sessions_with_gated_supervisor(
 
 fn spawn_request(name: &str, prompt: &str) -> RlmSpawnRequest {
     RlmSpawnRequest {
+        target: pa_core::session_engine::rlm_host::RlmSpawnTarget::default(),
+        github: None,
+        bots: false,
         prompt: prompt.to_string(),
         name: Some(name.to_string()),
         model: None,

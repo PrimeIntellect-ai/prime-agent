@@ -288,6 +288,57 @@ pub struct FactorySettings {
     pub enabled: Option<bool>,
 }
 
+/// `bots` (the hosted-sandbox spawn opt-in): `bots.enabled` is
+/// unset/false by default, and the `/bots on` client command persists
+/// it. The daemon's sandbox-admission gate reads the same shared
+/// settings key before any provisioning. `bots.github` (default on)
+/// gives new bots GitHub access, and `bots.gitIdentity` overrides the
+/// git author the bots commit as. `bots.inject.<name>` (default on)
+/// turns off one credential's injection into new bots; `<name>` is its
+/// auth storage id (a provider id or `mcp:<server>`).
+/// `bots.maxBots` (default 10) caps the owner's bot list, the bots a bot
+/// spawns included.
+/// `bots.secrets` holds the custom secrets' hosts and headers (their
+/// values stay in the auth storage). `bots.selfPauseMinutes` (default
+/// 10, `0` disables) is how long a bot's guest daemon stays idle before
+/// it asks the relay to pause its sandbox; `bots.relay.url` names that
+/// relay (unset turns the guest-side self-pause off), and
+/// `bots.relay.token` is the credential the daemon registers the bot's
+/// pause token with.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotsSettings {
+    pub enabled: Option<bool>,
+    pub github: Option<bool>,
+    /// The owner's bot list size cap; kept raw so a malformed value never
+    /// fails the whole settings file.
+    pub max_bots: Option<serde_json::Value>,
+    /// A [`BotGitIdentity`]; kept raw so a malformed value never fails
+    /// the whole settings file.
+    pub git_identity: Option<serde_json::Value>,
+    pub inject: Option<std::collections::BTreeMap<String, bool>>,
+    /// Custom secret name to [`BotSecretDef`], raw so a malformed value
+    /// never fails the whole settings file.
+    pub secrets: Option<serde_json::Value>,
+}
+
+/// One custom bot secret: the platform sets
+/// `<header>: [<scheme> ]<value>` on the bots' HTTPS requests to `host`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotSecretDef {
+    pub host: String,
+    pub header: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheme: Option<String>,
+}
+
+/// `bots.gitIdentity`: the git author name and email of every bot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotGitIdentity {
+    pub name: String,
+    pub email: String,
+}
+
 /// `agentInbox` (the machine-notification inbox): enabled by default;
 /// `enabled: false` is the kill switch that restores direct notice-row
 /// steering. `reminderIntervalMs` (default 10 minutes, `0` disables)
@@ -317,6 +368,9 @@ pub struct TelemetrySettings {
 
 /// The default time limit for user `python_repl` cells: 60 seconds.
 pub const DEFAULT_PYTHON_CELL_TIMEOUT_MS: u64 = 60_000;
+
+/// The default `bots.maxBots`: the owner's bot list size cap.
+pub const DEFAULT_BOTS_MAX_BOTS: usize = 10;
 
 /// The default inbox reminder repeat interval: 10 minutes.
 pub const DEFAULT_AGENT_INBOX_REMINDER_INTERVAL_MS: u64 = 600_000;
@@ -354,6 +408,7 @@ pub struct Settings {
     pub harness_refinements: Option<bool>,
     pub agent_traces: Option<AgentTracesSettings>,
     pub factory: Option<FactorySettings>,
+    pub bots: Option<BotsSettings>,
     pub agent_inbox: Option<AgentInboxSettings>,
     pub telemetry: Option<TelemetrySettings>,
     pub branch_summary: Option<BranchSummarySettings>,

@@ -20,6 +20,7 @@ impl AgentsViewMode {
             RowKind::Subagent => self.open_subagent_row(&row),
             RowKind::Agent => self.open_row(&row, Vec::new()),
             RowKind::PersistentShell => self.open_persistent_shell(&row),
+            RowKind::Bot => self.open_bot_row(&row),
             // A program row is read-only context: the open action never fires on it.
             RowKind::Code => {}
             RowKind::Shells => {
@@ -49,7 +50,7 @@ impl AgentsViewMode {
             | RowKind::FactoryRuns => row.parent_identity.as_deref()?,
             // Unreachable (code rows are not selectable), exhaustive by
             // the match rule; a shell row has no subagents.
-            RowKind::Code | RowKind::PersistentShell => return None,
+            RowKind::Code | RowKind::PersistentShell | RowKind::Bot => return None,
         };
         self.rows.iter().find(|row| {
             row.kind == RowKind::SubagentSummary && row.parent_identity.as_deref() == Some(target)
@@ -157,7 +158,9 @@ impl AgentsViewMode {
             | RowKind::Subagent
             | RowKind::Shells
             | RowKind::FactoryRuns => self.find_subagent_root_row(&row).cloned(),
-            RowKind::Code | RowKind::PersistentShell => None,
+            // A bot row is not a Mac session: the machines page never
+            // opens through it (Enter on a bot row attaches the bot).
+            RowKind::Code | RowKind::PersistentShell | RowKind::Bot => None,
         };
         let Some(agent) = agent else {
             self.set_status("Select a session to open the machines page through");

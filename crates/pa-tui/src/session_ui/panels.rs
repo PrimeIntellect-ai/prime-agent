@@ -3,9 +3,9 @@
 
 use super::{
     key_event_to_id, mpsc, paused_heartbeat_count, picker_viewport_rows, tray_goal_label,
-    AgentView, BashActivityUpdate, CommandCatalogUpdate, DaemonCommand, DockFocusSource,
-    FactoryUpdate, GoalPanel, HeartbeatsUpdate, InfoContent, InfoPanelAction, KeyEvent, Map,
-    Overlay, Result, SessionUi, Value,
+    AgentView, BashActivityUpdate, BotsUpdate, CommandCatalogUpdate, DaemonCommand,
+    DockFocusSource, FactoryUpdate, GoalPanel, HeartbeatsUpdate, InfoContent, InfoPanelAction,
+    KeyEvent, Map, Overlay, Result, SessionUi, Value,
 };
 
 pub(crate) struct ActivityUpdates {
@@ -14,6 +14,7 @@ pub(crate) struct ActivityUpdates {
     pub factory: mpsc::UnboundedSender<FactoryUpdate>,
     pub library: mpsc::UnboundedSender<crate::session_ui::LibraryUpdate>,
     pub commands: mpsc::UnboundedSender<CommandCatalogUpdate>,
+    pub bots: mpsc::UnboundedSender<BotsUpdate>,
 }
 
 impl SessionUi {
@@ -144,6 +145,32 @@ impl SessionUi {
             heartbeats_paused: paused_heartbeat_count(&self.heartbeat_catalog),
             shells,
             shells_persistent: crate::bash_view::ShellCounts::of(&shell_rows).persistent,
+            // The bots group reads the cached `list_bots` rows: the running count is the
+            // collapsed number, alive-not-running feed the expanded breakdown (the per-bot items
+            // still carry each row's own state).
+            bots_running: self
+                .bots_catalog
+                .iter()
+                .filter(|bot| bot.section() == crate::agents_view_state::Section::Running)
+                .count(),
+            bots_alive: self
+                .bots_catalog
+                .iter()
+                .filter(|bot| bot.section() == crate::agents_view_state::Section::Idle)
+                .count(),
+            bots_items: self
+                .bots_catalog
+                .iter()
+                .map(|bot| {
+                    let state = match bot.section() {
+                        crate::agents_view_state::Section::Running => "running",
+                        crate::agents_view_state::Section::Idle => "alive",
+                        crate::agents_view_state::Section::Inactive => "dead",
+                    };
+                    format!("{} {state}", bot.name)
+                })
+                .collect(),
+            factory_specs: crate::factory_view::stored_spec_count(&self.factory_graph),
             factory_runs,
             factory_running: crate::factory_view::FactoryRunCounts::of(&runs).running,
             // The group renders exactly while the daemon advertises the
@@ -276,11 +303,22 @@ impl SessionUi {
                     self.open_factory_node(view, &node.run_id, &node.state_id, node.instance);
                 }
             }
+            crate::interactive::SessionPanel::Bots { error } => {
+                self.open_bots_page(view);
+                if let Some(Overlay::Bots(page)) = view.overlay.as_mut() {
+                    page.set_attach_error(error);
+                }
+            }
         }
         self.panel_returns_to_agents_view = closes_to_agents_view
             && matches!(
                 view.overlay,
-                Some(Overlay::Bash(_) | Overlay::Library(_) | Overlay::Factory { .. })
+                Some(
+                    Overlay::Bash(_)
+                        | Overlay::Library(_)
+                        | Overlay::Factory { .. }
+                        | Overlay::Bots(_),
+                )
             );
     }
 
@@ -321,6 +359,13 @@ impl SessionUi {
             crate::chrome::ActivityGroup::Bash => {
                 self.emit_activity_opened("bash");
                 self.open_bash_view(view);
+            }
+            crate::chrome::ActivityGroup::Bots => {
+                self.emit_activity_opened("bots");
+                match self.bot_refusal("bots") {
+                    Some(refusal) => self.note(&refusal, view),
+                    None => self.open_bots_page(view),
+                }
             }
             crate::chrome::ActivityGroup::Factory => {
                 self.emit_activity_opened("factory");

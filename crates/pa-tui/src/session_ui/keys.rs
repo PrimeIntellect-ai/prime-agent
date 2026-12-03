@@ -128,7 +128,11 @@ impl SessionUi {
             self.stop_selection_auto_scroll();
             if left_press && !event.motion {
                 self.record_pressed_click(view, &event);
-                if !view.begin_frame_selection(row, col) {
+                // The full-height `/bots` page hides the transcript: a press off its text starts
+                // no transcript selection.
+                if !view.begin_frame_selection(row, col)
+                    && !matches!(view.overlay, Some(Overlay::Bots(_)))
+                {
                     view.begin_selection(row, col);
                 }
                 self.dirty = true;
@@ -352,11 +356,13 @@ impl SessionUi {
                 return self.handle_choice_picker_key(key, view).await
             }
             Some(Overlay::Mcp(_)) => return self.handle_mcp_view_key(key, view),
+            Some(Overlay::Secrets(_)) => return self.handle_secrets_view_key(key, view).await,
             Some(Overlay::Factory { .. }) => return self.handle_factory_view_key(key, view).await,
             Some(Overlay::Library(_)) => {
                 self.handle_library_view_key(key, view);
                 return Ok(());
             }
+            Some(Overlay::Bots(_)) => return self.handle_bots_view_key(key, view),
             Some(Overlay::Heartbeats(_)) => {
                 return self.handle_heartbeats_picker_key(key, view).await;
             }
@@ -797,6 +803,11 @@ impl SessionUi {
                 // A completion request parked by this same press must not materialize
                 // a dropdown over the menu on the next tick.
                 view.editor.cancel_autocomplete();
+                if let Some(refusal) = self.bot_refusal(&command) {
+                    self.error_row(&refusal, view);
+                    self.dirty = true;
+                    return Ok(());
+                }
                 // The menu takes the frame from a queue browse: the next Enter must submit a
                 // prompt, not route into apply_queue_selection; ending the browse restores the
                 // stashed draft, so a failed menu open loses nothing.

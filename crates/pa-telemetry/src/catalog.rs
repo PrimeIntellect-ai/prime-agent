@@ -1257,12 +1257,21 @@ const WEB_SEARCH_PROVIDER_CHANGED: EventRule = EventRule {
     )],
 };
 
+/// The bots opt-in toggle: boolean-only (no sandbox id, session id,
+/// model prompt, file path, key, or command argument rides it).
+const BOTS_ENABLED_CHANGED: EventRule = EventRule {
+    name: "bots enabled changed",
+    since: 2,
+    properties: &[("enabled", required(boolean()))],
+};
+
 /// Every catalogued event, flattened.
 #[must_use]
 pub fn catalog() -> Vec<&'static EventRule> {
     let mut all: Vec<&'static EventRule> = vec![
         &HARNESS_REFINEMENTS_CHANGED,
         &WEB_SEARCH_PROVIDER_CHANGED,
+        &BOTS_ENABLED_CHANGED,
         &AGENT_STARTED,
         &AGENT_RUN_COMPLETED,
         &AGENT_SESSION_ENDED,
@@ -1487,6 +1496,34 @@ mod tests {
         let _ = sanitize("agent run completed", &mut properties);
         assert_eq!(properties.get("turn_count"), Some(&json!(1_000_000u64)));
         assert!(properties.get("retry_count").is_none(), "fraction dropped");
+    }
+
+    /// The `bots enabled changed` rule is behavioral, not just a
+    /// catalog row: sanitize keeps the event boolean-only (unknown
+    /// keys drop, a non-boolean `enabled` drops) instead of passing
+    /// the event through untouched.
+    #[test]
+    fn sanitize_keeps_the_bots_enabled_changed_event_boolean_only() {
+        let mut properties = Properties::new();
+        properties.set("enabled", json!(true));
+        properties.set("sandbox_id", json!("sb-bots")); // not a catalogued property
+        properties.set("prompt", json!("private spawn prompt")); // not a catalogued property
+        let adjusted = sanitize("bots enabled changed", &mut properties);
+        assert_eq!(properties.get("enabled"), Some(&json!(true)));
+        assert!(
+            properties.get("sandbox_id").is_none() && properties.get("prompt").is_none(),
+            "the rule keeps the event boolean-only"
+        );
+        assert_eq!(adjusted, 2, "one per dropped key");
+
+        // A non-boolean `enabled` is dropped, never coerced.
+        let mut properties = Properties::new();
+        properties.set("enabled", json!("true"));
+        assert_eq!(sanitize("bots enabled changed", &mut properties), 1);
+        assert!(
+            properties.get("enabled").is_none(),
+            "a string enabled drops"
+        );
     }
 
     #[test]
