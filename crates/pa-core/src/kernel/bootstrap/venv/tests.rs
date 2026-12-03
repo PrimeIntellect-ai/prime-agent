@@ -583,17 +583,31 @@ fn disk_memo_late_write_after_invalidate_is_benign() {
     assert!(!super::super::disk_memo::disk_memo_path(&venv).exists());
 }
 
-/// Env-mutating tests serialize on this lock: the process env is global.
-/// Unix only: its takers are the unix env-override tests.
+/// Env-mutating tests hold the crate's one env lock. It is a std mutex, so
+/// they are sync tests that drive their futures here instead of awaiting
+/// while holding it.
 #[cfg(unix)]
-static PRIME_AGENT_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(future)
+}
+
+#[cfg(unix)]
+fn lock_env() -> std::sync::MutexGuard<'static, ()> {
+    crate::packages::test_support::ENV_MUTEX
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// A caller-owned `PRIME_AGENT_KERNEL_PYTHON` override resolves through
 /// the DIRECT probe and never reads or writes any memo file.
 #[cfg(unix)]
-#[tokio::test]
-async fn custom_override_never_touches_the_disk_memo() {
-    let _guard = PRIME_AGENT_ENV_LOCK.lock().await;
+#[test]
+fn custom_override_never_touches_the_disk_memo() {
+    let _guard = lock_env();
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
@@ -609,9 +623,9 @@ async fn custom_override_never_touches_the_disk_memo() {
     std::env::set_var("HOME", &home);
     std::env::set_var("PRIME_AGENT_KERNEL_PYTHON", &python);
     std::env::remove_var("PRIME_AGENT_KERNEL_VENV");
-    let resolved =
-        super::super::ensure_kernel_python(super::super::EnsureKernelPythonOptions::default())
-            .await;
+    let resolved = block_on(super::super::ensure_kernel_python(
+        super::super::EnsureKernelPythonOptions::default(),
+    ));
     match previous_venv {
         Some(value) => std::env::set_var("PRIME_AGENT_KERNEL_VENV", value),
         None => std::env::remove_var("PRIME_AGENT_KERNEL_VENV"),
@@ -641,18 +655,18 @@ async fn custom_override_never_touches_the_disk_memo() {
 /// An override interpreter this user cannot execute says so instead of
 /// reporting a missing runtime.
 #[cfg(unix)]
-#[tokio::test]
-async fn override_that_cannot_be_executed_reports_the_spawn_error() {
-    let _guard = PRIME_AGENT_ENV_LOCK.lock().await;
+#[test]
+fn override_that_cannot_be_executed_reports_the_spawn_error() {
+    let _guard = lock_env();
     let dir = tempfile::tempdir().unwrap();
     let python = dir.path().join("python");
     // No execute bit: execve fails with EACCES, even for root.
     std::fs::write(&python, "#!/bin/sh\nexit 0\n").unwrap();
     let previous_override = std::env::var("PRIME_AGENT_KERNEL_PYTHON").ok();
     std::env::set_var("PRIME_AGENT_KERNEL_PYTHON", &python);
-    let resolved =
-        super::super::ensure_kernel_python(super::super::EnsureKernelPythonOptions::default())
-            .await;
+    let resolved = block_on(super::super::ensure_kernel_python(
+        super::super::EnsureKernelPythonOptions::default(),
+    ));
     match previous_override {
         Some(value) => std::env::set_var("PRIME_AGENT_KERNEL_PYTHON", value),
         None => std::env::remove_var("PRIME_AGENT_KERNEL_PYTHON"),
@@ -1553,7 +1567,6 @@ async fn unwritable_stale_venv_names_the_venv_and_both_env_overrides() {
 /// The verifiers harness bootstraps as root and runs sessions as an
 /// `agent_user`: the venv's interpreter must not live in the installer's
 /// private home. Needs root (to run the interpreter as another user) and uv.
-/// Sync so the shared env lock is never held across an await.
 #[cfg(unix)]
 #[test]
 fn venv_built_by_another_user_runs_its_python() {
@@ -1577,24 +1590,18 @@ fn venv_built_by_another_user_runs_its_python() {
     let venv = dir.path().join("shared/kernel-venv");
     std::fs::create_dir_all(venv.parent().unwrap()).unwrap();
     let created = {
-        let _guard = crate::packages::test_support::ENV_MUTEX
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = lock_env();
         let previous_home = std::env::var_os("HOME");
         let previous_data_home = std::env::var_os("XDG_DATA_HOME");
         std::env::set_var("HOME", &home);
         std::env::remove_var("XDG_DATA_HOME");
-        let created = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(create_venv(
-                &UvCommand {
-                    executable: &uv,
-                    project: Some(dir.path()),
-                },
-                &venv,
-            ));
+        let created = block_on(create_venv(
+            &UvCommand {
+                executable: &uv,
+                project: Some(dir.path()),
+            },
+            &venv,
+        ));
         match previous_home {
             Some(value) => std::env::set_var("HOME", value),
             None => std::env::remove_var("HOME"),
