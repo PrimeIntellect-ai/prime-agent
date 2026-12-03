@@ -186,6 +186,7 @@ fn run_a2a_mode(options: &RunOptions) -> Result<i32, String> {
         let (_, create) = headless_daemon_create(options)?;
         pa_daemon::a2a::run_daemon_attached_a2a_mode(pa_daemon::a2a::A2aOptions {
             socket_path,
+            agent_dir: options.config.agent_dir.clone(),
             bind_host: options
                 .a2a
                 .host

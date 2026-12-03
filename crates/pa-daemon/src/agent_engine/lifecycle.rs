@@ -882,28 +882,42 @@ impl AgentSessionEngine {
         self.selection.read().expect("model selection lock").clone()
     }
 
-    /// Kernel host-request handlers for messaging and observation,
-    /// routed through the supervisor link. `None` outside a daemon worker.
-    fn extra_host_handlers(&self) -> Option<HostRequestHandlers> {
-        let config = self.config.supervisor_link.as_ref()?;
-        let sender = Arc::new(LinkAgentMessageController::new(
-            Arc::clone(&self.link),
-            config.active_session_id.clone(),
-            config.worker_token.clone(),
-            Arc::clone(&self.own_summary),
-            self.children.clone(),
-        ));
-        let observer = Arc::new(LinkAgentObserveController::new(
-            Arc::clone(&self.link),
-            config.active_session_id.clone(),
-            Arc::clone(&self.own_summary),
-            self.children.clone(),
-        ));
+    /// Kernel host-request handlers for messaging and observation, routed
+    /// through the supervisor link, plus mode-specific guards (such as
+    /// disabling unobservable heartbeats in `--mode a2a`).
+    fn extra_host_handlers(&self, execution_mode: Option<&str>) -> Option<HostRequestHandlers> {
         let mut handlers = HostRequestHandlers::default();
-        register_agent_message_host_handlers(sender, &mut handlers);
-        register_agent_observe_host_handlers(observer, &mut handlers);
-        self.register_kernel_notice_host_handlers(&mut handlers);
-        Some(handlers)
+        if let Some(config) = self.config.supervisor_link.as_ref() {
+            let sender = Arc::new(LinkAgentMessageController::new(
+                Arc::clone(&self.link),
+                config.active_session_id.clone(),
+                config.worker_token.clone(),
+                Arc::clone(&self.own_summary),
+                self.children.clone(),
+            ));
+            let observer = Arc::new(LinkAgentObserveController::new(
+                Arc::clone(&self.link),
+                config.active_session_id.clone(),
+                Arc::clone(&self.own_summary),
+                self.children.clone(),
+            ));
+            register_agent_message_host_handlers(sender, &mut handlers);
+            register_agent_observe_host_handlers(observer, &mut handlers);
+            self.register_kernel_notice_host_handlers(&mut handlers);
+        }
+        if execution_mode == Some("a2a") {
+            handlers.register(
+                "rlm_heartbeat.create",
+                pa_core::kernel::shared::host_handler(|_| {
+                    Box::pin(async {
+                        anyhow::bail!(
+                            "heartbeats are unavailable in A2A mode because A2A task streams close at terminal state"
+                        )
+                    })
+                }),
+            );
+        }
+        (!handlers.is_empty()).then_some(handlers)
     }
 
     /// The configured kernel cron wiring (the worker's shared store).
@@ -1200,7 +1214,8 @@ impl AgentSessionEngine {
             custom_system_prompt: create_resources.system_prompt,
             prompt_guidelines: create_resources.append_system_prompt,
             session_manager: Some(session_manager),
-            extra_host_handlers: self.extra_host_handlers(),
+            extra_host_handlers: self
+                .extra_host_handlers(create_resources.execution_mode.as_deref()),
             conversation_log_path: session_file,
             additional_skill_paths: create_resources.skills,
             additional_prompt_paths: create_resources.prompt_templates,

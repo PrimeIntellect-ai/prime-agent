@@ -84,6 +84,19 @@ impl Part {
         }
     }
 
+    #[must_use]
+    pub fn data(data: Value) -> Self {
+        Part {
+            text: None,
+            raw: None,
+            url: None,
+            data: Some(data),
+            filename: None,
+            media_type: None,
+            metadata: None,
+        }
+    }
+
     fn content_members(&self) -> usize {
         usize::from(self.text.is_some())
             + usize::from(self.raw.is_some())
@@ -117,6 +130,159 @@ pub fn prompt_text(parts: &[Part]) -> Result<String, PartsError> {
         return Err(PartsError::Invalid("the message carries no text"));
     }
     Ok(text)
+}
+
+/// Why a message answering `TASK_STATE_INPUT_REQUIRED` cannot select an option.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChoiceSelectionError {
+    /// Missing, malformed, ambiguous, or out-of-range selection (-32602).
+    Invalid(String),
+    /// A `raw` or `url` part (-32005).
+    UnsupportedMedia,
+}
+
+/// Parse an option index (0-based) from an A2A message answering a pending
+/// `rlm.ask_user_choice` question. Accepts either:
+/// - a structured `Part::data` object containing integer `choiceIndex` or
+///   `optionIndex` (optionally verifying `choiceId`), or
+/// - text matching an exact option label or a 0-based numeric index.
+pub fn parse_choice_selection(
+    parts: &[Part],
+    options: &[String],
+    expected_choice_id: &str,
+) -> Result<usize, ChoiceSelectionError> {
+    if parts.is_empty() {
+        return Err(ChoiceSelectionError::Invalid(
+            "message.parts must not be empty".to_string(),
+        ));
+    }
+    if parts.iter().any(|part| part.content_members() != 1) {
+        return Err(ChoiceSelectionError::Invalid(
+            "each part must contain exactly one of text, raw, url, data".to_string(),
+        ));
+    }
+    if parts
+        .iter()
+        .any(|part| part.raw.is_some() || part.url.is_some())
+    {
+        return Err(ChoiceSelectionError::UnsupportedMedia);
+    }
+    let data_parts: Vec<&Value> = parts.iter().filter_map(|part| part.data.as_ref()).collect();
+    if !data_parts.is_empty() {
+        if data_parts.len() > 1 {
+            return Err(ChoiceSelectionError::Invalid(
+                "expected a single data part for choice selection".to_string(),
+            ));
+        }
+        let Some(object) = data_parts[0].as_object() else {
+            return Err(ChoiceSelectionError::Invalid(
+                "data part must be a JSON object with choiceIndex or optionIndex".to_string(),
+            ));
+        };
+        if let Some(choice_id) = object.get("choiceId") {
+            match choice_id.as_str() {
+                Some(id) if id == expected_choice_id => {}
+                Some(_) => {
+                    return Err(ChoiceSelectionError::Invalid(
+                        "choiceId does not match the pending choice".to_string(),
+                    ));
+                }
+                None => {
+                    return Err(ChoiceSelectionError::Invalid(
+                        "choiceId must be a string".to_string(),
+                    ));
+                }
+            }
+        }
+        let parse_index_field =
+            |field: &str, value: &Value| -> Result<usize, ChoiceSelectionError> {
+                if let Some(index) = value.as_u64() {
+                    usize::try_from(index).map_err(|_| {
+                        ChoiceSelectionError::Invalid(format!(
+                            "{field} {index} is out of range for {} options (0..={})",
+                            options.len(),
+                            options.len().saturating_sub(1)
+                        ))
+                    })
+                } else if let Some(negative) = value.as_i64() {
+                    Err(ChoiceSelectionError::Invalid(format!(
+                        "{field} {negative} is out of range for {} options (0..={})",
+                        options.len(),
+                        options.len().saturating_sub(1)
+                    )))
+                } else {
+                    Err(ChoiceSelectionError::Invalid(format!(
+                        "{field} must be a non-negative integer"
+                    )))
+                }
+            };
+        let index = match (object.get("choiceIndex"), object.get("optionIndex")) {
+            (Some(choice_index), Some(option_index)) => {
+                let ci = parse_index_field("choiceIndex", choice_index)?;
+                let oi = parse_index_field("optionIndex", option_index)?;
+                if ci != oi {
+                    return Err(ChoiceSelectionError::Invalid(
+                        "choiceIndex and optionIndex must agree when both are provided".to_string(),
+                    ));
+                }
+                ci
+            }
+            (Some(choice_index), None) => parse_index_field("choiceIndex", choice_index)?,
+            (None, Some(option_index)) => parse_index_field("optionIndex", option_index)?,
+            (None, None) => {
+                return Err(ChoiceSelectionError::Invalid(
+                    "data part must include an integer choiceIndex or optionIndex".to_string(),
+                ));
+            }
+        };
+        if index >= options.len() {
+            return Err(ChoiceSelectionError::Invalid(format!(
+                "selection index {index} is out of range for {} options (0..={})",
+                options.len(),
+                options.len().saturating_sub(1)
+            )));
+        }
+        return Ok(index);
+    }
+
+    let joined = parts
+        .iter()
+        .filter_map(|part| part.text.as_deref())
+        .collect::<Vec<_>>()
+        .join(
+            "
+",
+        );
+    let trimmed = joined.trim();
+    if trimmed.is_empty() {
+        return Err(ChoiceSelectionError::Invalid(
+            "the message carries no selection".to_string(),
+        ));
+    }
+    if let Some(index) = options.iter().position(|option| option == trimmed) {
+        return Ok(index);
+    }
+    if let Ok(index) = trimmed.parse::<usize>() {
+        if index < options.len() {
+            return Ok(index);
+        }
+        return Err(ChoiceSelectionError::Invalid(format!(
+            "selection index {index} is out of range for {} options (0..={})",
+            options.len(),
+            options.len().saturating_sub(1)
+        )));
+    }
+    if let Ok(negative) = trimmed.parse::<i64>() {
+        return Err(ChoiceSelectionError::Invalid(format!(
+            "selection index {negative} is out of range for {} options (0..={})",
+            options.len(),
+            options.len().saturating_sub(1)
+        )));
+    }
+    Err(ChoiceSelectionError::Invalid(format!(
+        "selection {trimmed:?} does not match any option index (0..={}) or option label",
+        options.len().saturating_sub(1)
+    )))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -290,5 +456,63 @@ mod tests {
             prompt_text(&[text(json!({"text": "  "}))]),
             Err(PartsError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn parse_choice_selection_accepts_data_indices_numeric_text_and_exact_labels() {
+        let options = vec!["Postgres".to_string(), "SQLite".to_string()];
+        assert_eq!(
+            parse_choice_selection(&[Part::data(json!({"choiceIndex": 1}))], &options, "c-1"),
+            Ok(1)
+        );
+        assert_eq!(
+            parse_choice_selection(
+                &[Part::data(json!({"choiceId": "c-1", "optionIndex": 0}))],
+                &options,
+                "c-1"
+            ),
+            Ok(0)
+        );
+        assert_eq!(
+            parse_choice_selection(&[Part::text(" 1 ")], &options, "c-1"),
+            Ok(1)
+        );
+        assert_eq!(
+            parse_choice_selection(&[Part::text("SQLite")], &options, "c-1"),
+            Ok(1)
+        );
+        // Exact label match takes precedence when labels themselves look numeric.
+        let numeric_labels = vec!["1".to_string(), "2".to_string()];
+        assert_eq!(
+            parse_choice_selection(&[Part::text("1")], &numeric_labels, "c-1"),
+            Ok(0)
+        );
+        for invalid in [
+            vec![],
+            vec![Part::text("  ")],
+            vec![Part::text("2")],
+            vec![Part::text("-1")],
+            vec![Part::text("MySQL")],
+            vec![Part::data(json!({"choiceIndex": 2}))],
+            vec![Part::data(json!({"choiceIndex": -1}))],
+            vec![Part::data(json!({"choiceIndex": "0"}))],
+            vec![Part::data(json!({"choiceIndex": 0, "optionIndex": 1}))],
+            vec![Part::data(json!({"choiceId": "wrong", "choiceIndex": 0}))],
+            vec![Part::data(json!({"other": 0}))],
+            vec![Part::data(json!(0))],
+        ] {
+            assert!(
+                matches!(
+                    parse_choice_selection(&invalid, &options, "c-1"),
+                    Err(ChoiceSelectionError::Invalid(_))
+                ),
+                "expected invalid for {invalid:?}"
+            );
+        }
+        let raw_part = serde_json::from_value::<Part>(json!({"raw": "aGk="})).unwrap();
+        assert_eq!(
+            parse_choice_selection(&[raw_part], &options, "c-1"),
+            Err(ChoiceSelectionError::UnsupportedMedia)
+        );
     }
 }

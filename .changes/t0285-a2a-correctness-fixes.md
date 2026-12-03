@@ -1,0 +1,1 @@
+- Fixed three `--mode a2a` correctness bugs: wired `rlm.ask_user_choice` through `TASK_STATE_INPUT_REQUIRED` and `SendMessage`/`SendStreamingMessage` `taskId` answers, persisted `(client, contextId) -> sessionFile` mappings atomically (`0600`) in `<agent_dir>/a2a-contexts.json` across restarts, and disabled unobservable `rlm_heartbeat.create` calls in A2A-owned sessions.

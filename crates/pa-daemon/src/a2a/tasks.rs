@@ -45,12 +45,14 @@ struct TaskEntry {
     /// An assistant message started after streamed text: the next chunk
     /// opens with a blank line.
     separator: bool,
-    /// The FAILED status message.
+    /// The status message (FAILED error or `INPUT_REQUIRED` prompt).
     status_message: Option<Message>,
     updated_at: u64,
+    /// Monotonic counter bumped on every status transition.
+    status_seq: u64,
     /// Dropped at the settle: the receivers drain the last frames and end.
     stream: Option<broadcast::Sender<StreamResponse>>,
-    terminal: watch::Sender<bool>,
+    status_watch: watch::Sender<(TaskState, u64)>,
 }
 
 impl TaskEntry {
@@ -122,12 +124,14 @@ impl TaskEntry {
 
     fn publish_status(&mut self, id: &str, state: TaskState) {
         self.state = state;
+        self.status_seq += 1;
         self.updated_at = crate::util::now_ms();
         self.publish(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
             task_id: id.to_string(),
             context_id: self.context.id.clone(),
             status: self.status(),
         }));
+        self.status_watch.send_replace((state, self.status_seq));
     }
 }
 
@@ -176,8 +180,9 @@ impl Tasks {
                 separator: false,
                 status_message: None,
                 updated_at: crate::util::now_ms(),
+                status_seq: 0,
                 stream: Some(broadcast::channel(STREAM_CAPACITY).0),
-                terminal: watch::channel(false).0,
+                status_watch: watch::channel((TaskState::Submitted, 0)).0,
             },
         );
     }
@@ -208,9 +213,55 @@ impl Tasks {
         }
     }
 
-    /// Resolves once the task is terminal.
-    pub fn terminal_watch(&self, id: &str) -> Option<watch::Receiver<bool>> {
-        self.entries.get(id).map(|entry| entry.terminal.subscribe())
+    /// Transition a live task into `TASK_STATE_INPUT_REQUIRED`, attaching
+    /// the question text and structured `{ choiceId, question, options }`
+    /// `Part::data` to `TaskStatus.message`.
+    pub fn require_input(
+        &mut self,
+        id: &str,
+        choice_id: &str,
+        question: &str,
+        options: &[String],
+    ) -> bool {
+        let Some(entry) = self.live(id) else {
+            return false;
+        };
+        entry.status_message = Some(Message {
+            message_id: uuid::Uuid::new_v4().to_string(),
+            context_id: Some(entry.context.id.clone()),
+            task_id: Some(id.to_string()),
+            role: Role::Agent,
+            parts: vec![
+                Part::text(question),
+                Part::data(serde_json::json!({
+                    "choiceId": choice_id,
+                    "question": question,
+                    "options": options,
+                })),
+            ],
+            metadata: None,
+        });
+        entry.publish_status(id, TaskState::InputRequired);
+        true
+    }
+
+    /// `INPUT_REQUIRED` -> WORKING once a pending choice settles.
+    pub fn resume_working(&mut self, id: &str) -> bool {
+        match self.entries.get_mut(id) {
+            Some(entry) if entry.state == TaskState::InputRequired => {
+                entry.status_message = None;
+                entry.publish_status(id, TaskState::Working);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Observes `(state, seq)` on every status transition.
+    pub fn status_watch(&self, id: &str) -> Option<watch::Receiver<(TaskState, u64)>> {
+        self.entries
+            .get(id)
+            .map(|entry| entry.status_watch.subscribe())
     }
 
     pub fn assistant_message_start(&mut self, id: &str) {
@@ -283,7 +334,6 @@ impl Tasks {
         entry.publish_status(id, state);
         entry.stream = None;
         entry.streamed = String::new();
-        entry.terminal.send_replace(true);
         let snapshot = entry.snapshot(id, None, true);
         self.terminal_order.push_back(id.to_string());
         while self.terminal_order.len() > RETAINED_TERMINAL_TASKS {
@@ -536,10 +586,62 @@ mod tests {
     fn a_canceled_submitted_task_never_starts() {
         let mut tasks = Tasks::default();
         tasks.admit("t", "client", message("c"));
-        let mut terminal = tasks.terminal_watch("t").unwrap();
+        let mut watch = tasks.status_watch("t").unwrap();
         tasks.settle("t", TaskState::Canceled, None).unwrap();
-        assert!(*terminal.borrow_and_update());
+        assert!(watch.borrow_and_update().0.is_terminal());
         assert!(!tasks.start("t"));
+    }
+
+    #[test]
+    fn input_required_transitions_publish_question_and_resume_working() {
+        let mut tasks = Tasks::default();
+        tasks.admit("t", "client", message("c"));
+        let (_, mut rx) = tasks.subscribe("t", None).unwrap();
+        let mut watch = tasks.status_watch("t").unwrap();
+        assert!(tasks.start("t"));
+        let options = vec!["Alpha".to_string(), "Beta".to_string()];
+        assert!(tasks.require_input("t", "choice-1", "Pick one?", &options));
+        let (state, seq) = *watch.borrow_and_update();
+        assert_eq!(state, TaskState::InputRequired);
+        assert_eq!(seq, 2);
+        let snap = tasks.snapshot("t", None).unwrap();
+        let prompt = snap.status.message.unwrap();
+        assert_eq!(prompt.role, Role::Agent);
+        assert_eq!(prompt.parts.len(), 2);
+        assert_eq!(prompt.parts[0].text.as_deref(), Some("Pick one?"));
+        assert_eq!(
+            prompt.parts[1].data,
+            Some(serde_json::json!({
+                "choiceId": "choice-1",
+                "question": "Pick one?",
+                "options": ["Alpha", "Beta"],
+            }))
+        );
+        assert!(tasks.resume_working("t"));
+        let (state, seq) = *watch.borrow_and_update();
+        assert_eq!(state, TaskState::Working);
+        assert_eq!(seq, 3);
+        assert!(tasks.snapshot("t", None).unwrap().status.message.is_none());
+        tasks.assistant_message_end("t", "picked Alpha");
+        tasks.settle("t", TaskState::Completed, None).unwrap();
+        let states: Vec<_> = drain(&mut rx)
+            .into_iter()
+            .filter_map(|frame| {
+                frame
+                    .get("statusUpdate")
+                    .and_then(|u| u["status"]["state"].as_str())
+                    .map(str::to_string)
+            })
+            .collect();
+        assert_eq!(
+            states,
+            vec![
+                "TASK_STATE_WORKING",
+                "TASK_STATE_INPUT_REQUIRED",
+                "TASK_STATE_WORKING",
+                "TASK_STATE_COMPLETED",
+            ]
+        );
     }
 
     #[test]
