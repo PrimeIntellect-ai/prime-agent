@@ -113,6 +113,11 @@ pub(crate) struct FakeState {
     pub harness_write_after_probe: bool,
     /// Every resume answers HTTP 503: no node can restore the pause.
     pub resume_refused: bool,
+    /// How many resumes ran.
+    pub resumes: u32,
+    /// Resumes after the first this many answer HTTP 503: the platform
+    /// accepts the pause's resume, then refuses the retry.
+    pub refuse_resume_after: Option<u32>,
     /// Every resume answers a local network fault, unlike the platform's
     /// own 503.
     pub resume_network_fault: bool,
@@ -352,7 +357,12 @@ impl BotPlatform for FakePlatform {
     fn resume<'a>(&'a self, sandbox_id: &'a str) -> BoxFuture<'a, PlatformResult<BotSandbox>> {
         async move {
             let mut state = self.state();
-            if state.resume_refused {
+            state.resumes += 1;
+            if state.resume_refused
+                || state
+                    .refuse_resume_after
+                    .is_some_and(|after| state.resumes > after)
+            {
                 return Err(PlatformError::ServiceUnavailable(
                     "Failed to resume sandbox: No node can restore the pause now".into(),
                 ));
@@ -2430,6 +2440,75 @@ async fn a_network_fault_on_resume_keeps_the_sandbox() {
     );
 }
 
+/// The fallback never rolls back past the pause's own checkpoint: while
+/// it is still uploading, the paused sandbox holds the only copy of the
+/// newest state, so an older durable checkpoint does not justify
+/// deleting it.
+#[tokio::test(start_paused = true)]
+async fn a_pending_pause_checkpoint_keeps_the_stuck_sandbox() {
+    let (_dir, platform, manager) = setup();
+    manager.spawn(&spec("bot-a")).await.unwrap();
+    // One durable checkpoint from an earlier pause.
+    let durable = manager.pause("bot-a").await.unwrap().checkpoint_id.unwrap();
+    manager.ensure_running("bot-a").await.unwrap();
+    // The next pause's checkpoint never finishes uploading.
+    platform.state().pause_checkpoints_pending = true;
+    let paused = manager.pause("bot-a").await.unwrap();
+    let sandbox_id = paused.sandbox_id.clone().unwrap();
+    let pending = paused.checkpoint_id.clone().unwrap();
+    platform.state().resume_refused = true;
+
+    let error = manager.ensure_running("bot-a").await.unwrap_err();
+
+    assert!(
+        format!("{error:#}").contains("No node can restore the pause now"),
+        "the resume error surfaces: {error:#}"
+    );
+    assert_eq!(
+        platform.state().sandboxes[&sandbox_id].status,
+        BotStatus::Paused,
+        "the paused sandbox is never deleted"
+    );
+    assert_eq!(platform.state().creates.len(), 1);
+    let record = manager.get("bot-a").unwrap();
+    assert_eq!(record.checkpoint_id.as_deref(), Some(pending.as_str()));
+    assert_eq!(record.older_checkpoint_ids, vec![durable.clone()]);
+    assert!(
+        platform.state().checkpoints.contains_key(&durable),
+        "the older durable checkpoint is kept for when the upload ends"
+    );
+}
+
+/// A checkpoint listing that fails proves nothing about what the paused
+/// sandbox still holds: the fallback stays off and the resume error
+/// surfaces, even with a durable checkpoint recorded.
+#[tokio::test(start_paused = true)]
+async fn a_failed_checkpoint_listing_keeps_the_stuck_sandbox() {
+    let (_dir, platform, manager) = setup();
+    manager.spawn(&spec("bot-a")).await.unwrap();
+    let paused = manager.pause("bot-a").await.unwrap();
+    let sandbox_id = paused.sandbox_id.clone().unwrap();
+    assert!(
+        paused.checkpoint_id.is_some(),
+        "a durable checkpoint exists"
+    );
+    platform.state().fail_checkpoint_list = true;
+    platform.state().resume_refused = true;
+
+    let error = manager.ensure_running("bot-a").await.unwrap_err();
+
+    assert!(
+        format!("{error:#}").contains("No node can restore the pause now"),
+        "the resume error surfaces: {error:#}"
+    );
+    assert_eq!(
+        platform.state().sandboxes[&sandbox_id].status,
+        BotStatus::Paused,
+        "the paused sandbox is never deleted"
+    );
+    assert_eq!(platform.state().creates.len(), 1);
+}
+
 /// A resume the platform accepts twice but cannot finish — the sandbox
 /// stays paused on its error — trades the sandbox for a durable
 /// checkpoint restore like the refused one.
@@ -2444,6 +2523,42 @@ async fn a_twice_failed_resume_restores_the_durable_checkpoint() {
 
     let resumed = manager.ensure_running("bot-a").await.unwrap();
 
+    assert_eq!(
+        platform.state().sandboxes[&sandbox_id].status,
+        BotStatus::Stopped,
+        "the stuck paused sandbox is deleted"
+    );
+    assert_ne!(resumed.sandbox_id.as_deref(), Some(sandbox_id.as_str()));
+    assert_eq!(resumed.status, BotStatus::Running);
+    let creates = platform.state().creates.clone();
+    assert_eq!(creates.len(), 2);
+    assert_eq!(
+        creates[1].checkpoint_id.as_deref(),
+        Some(checkpoint.as_str())
+    );
+    assert_eq!(creates[1].restore_memory, Some(true));
+}
+
+/// A resume the platform accepts once and then refuses on the retry
+/// falls back like one it refuses from the start: the in-loop retry's
+/// 503 also trades the stuck sandbox for the durable checkpoint.
+#[tokio::test(start_paused = true)]
+async fn a_503_on_the_resumed_retry_restores_the_durable_checkpoint() {
+    let (_dir, platform, manager) = setup();
+    manager.spawn(&spec("bot-a")).await.unwrap();
+    let paused = manager.pause("bot-a").await.unwrap();
+    let sandbox_id = paused.sandbox_id.clone().unwrap();
+    let checkpoint = paused.checkpoint_id.clone().unwrap();
+    // The first resume is accepted but cannot finish; the retry is refused.
+    platform.state().stuck_resume_error = Some("No node can restore the pause now".to_string());
+    platform.state().refuse_resume_after = Some(1);
+
+    let resumed = manager.ensure_running("bot-a").await.unwrap();
+
+    assert!(
+        platform.state().resumes > 1,
+        "the retry ran before the fallback"
+    );
     assert_eq!(
         platform.state().sandboxes[&sandbox_id].status,
         BotStatus::Stopped,

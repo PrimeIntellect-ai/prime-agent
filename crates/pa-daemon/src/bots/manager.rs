@@ -1778,20 +1778,7 @@ impl BotManager {
         let mut baseline = match retry(|| self.platform.resume(&sandbox.id)).await {
             Ok(resumed) if resumed.status == BotStatus::Running => return Ok(Some(resumed)),
             Ok(resumed) => resumed.error_message,
-            Err(PlatformError::NotFound(_)) => return Ok(None),
-            // The platform refused the resume on every retry (HTTP 503: no
-            // node can restore the pause, or none with the capacity): the
-            // pause is unrestorable, not a local fault. A verified durable
-            // checkpoint trades the stuck sandbox for a fresh restore;
-            // without one the paused sandbox is the only copy of the bot's
-            // state, so the resume error stands.
-            Err(error @ PlatformError::ServiceUnavailable(_)) => {
-                let error = anyhow!(error).context("resume bot sandbox");
-                return self
-                    .fall_back_to_durable_checkpoint(record, sandbox, error)
-                    .await;
-            }
-            Err(error) => return Err(error).context("resume bot sandbox"),
+            Err(error) => return self.resume_error(record, sandbox, error).await,
         };
         let mut retried = false;
         let started = Instant::now();
@@ -1832,7 +1819,12 @@ impl BotManager {
                             .await;
                     }
                     retried = true;
-                    let again = retry(|| self.platform.resume(&sandbox.id)).await?;
+                    // The retry's failure gets the same verdict as the
+                    // first resume's: a refused one falls back too.
+                    let again = match retry(|| self.platform.resume(&sandbox.id)).await {
+                        Ok(again) => again,
+                        Err(error) => return self.resume_error(record, sandbox, error).await,
+                    };
                     if again.status == BotStatus::Running {
                         return Ok(Some(again));
                     }
@@ -1841,6 +1833,29 @@ impl BotManager {
                 _ => {}
             }
             sleep_poll(started, deadline).await?;
+        }
+    }
+
+    /// A resume error's verdict, the first resume's and the in-loop
+    /// retry's alike: the sandbox is gone on `NotFound`, the pause is
+    /// unrestorable when the platform refused the resume on every retry
+    /// (HTTP 503: no node can restore the pause, or none with the
+    /// capacity) and a verified durable checkpoint trades the stuck
+    /// sandbox for a fresh restore, and the error itself otherwise.
+    async fn resume_error(
+        &self,
+        record: &mut BotRecord,
+        sandbox: &BotSandbox,
+        error: PlatformError,
+    ) -> Result<Option<BotSandbox>> {
+        match error {
+            PlatformError::NotFound(_) => Ok(None),
+            error @ PlatformError::ServiceUnavailable(_) => {
+                let error = anyhow!(error).context("resume bot sandbox");
+                self.fall_back_to_durable_checkpoint(record, sandbox, error)
+                    .await
+            }
+            error => Err(error).context("resume bot sandbox"),
         }
     }
 
@@ -1875,31 +1890,56 @@ impl BotManager {
         }
     }
 
-    /// The newest checkpoint the record can restore from, once the
-    /// platform confirms it exists and is durable; `None` when none
-    /// verifies. A paused sandbox is deleted only behind a verified
-    /// checkpoint, so an unverifiable one never justifies losing it.
+    /// The checkpoint a stuck paused sandbox can be traded for: the
+    /// newest one the platform reports for the bot, once it is durable —
+    /// the paused state is then safely captured — and its metadata query,
+    /// the one the restore itself runs, answers it. `None` when the
+    /// newest is still uploading, a listing or query fails, or nothing
+    /// exists: the paused sandbox then holds the only copy of the newest
+    /// state, so it is never deleted.
     async fn verified_durable_checkpoint(&self, record: &mut BotRecord) -> Option<String> {
         self.prefer_platform_checkpoint(record).await;
-        let candidates: Vec<String> = record
-            .checkpoint_id
-            .iter()
-            .chain(record.older_checkpoint_ids.iter().rev())
-            .cloned()
-            .collect();
-        for checkpoint in candidates {
-            match self.platform.durable_checkpoint(&checkpoint).await {
-                Ok(Some(_)) => return Some(checkpoint),
-                // A query that fails proves nothing, but says why no
-                // fallback ran, so the operator can see it.
-                Err(error) => eprintln!(
-                    "pa-daemon: bot {}: the checkpoint {checkpoint} could not be verified: {error}",
-                    record.bot_id
-                ),
-                Ok(None) => {}
+        let label = bot_label(&record.bot_id);
+        let listed = retry(|| self.platform.list_checkpoints(&label))
+            .await
+            .ok()?;
+        let mut newest: Option<&BotCheckpoint> = None;
+        for checkpoint in &listed {
+            if newest.is_none_or(|found| checkpoint_millis(checkpoint) > checkpoint_millis(found)) {
+                newest = Some(checkpoint);
             }
         }
-        None
+        let newest = newest?;
+        // A newest checkpoint still uploading means the paused sandbox
+        // holds the only copy of the state it froze: trading it would
+        // abort the upload and roll the bot back, so an older durable
+        // checkpoint never justifies the delete.
+        if !newest.durable {
+            eprintln!(
+                "pa-daemon: bot {}: the newest checkpoint {} is still uploading; the paused \
+                 sandbox keeps its state",
+                record.bot_id, newest.id
+            );
+            return None;
+        }
+        // The listing says durable; the metadata query the restore runs
+        // must agree, or nothing is proven.
+        match self.platform.durable_checkpoint(&newest.id).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return None,
+            Err(error) => {
+                eprintln!(
+                    "pa-daemon: bot {}: the checkpoint {} could not be verified: {error}",
+                    record.bot_id, newest.id
+                );
+                return None;
+            }
+        }
+        // The verified checkpoint becomes the restore head, so the
+        // restore this delete pays for starts from it even when the next
+        // checkpoint listing fails.
+        self.promote_checkpoint(record, &newest.id);
+        Some(newest.id.clone())
     }
 
     async fn poll_until_running(
@@ -2029,12 +2069,20 @@ impl BotManager {
             return;
         }
         // The winner may already sit in the older list (the recorded head
-        // never became durable): it must exist once, as the head. The
-        // winner is recorded without pruning: the restore may still fail
-        // and fall back to the older ones, so they must outlive it. The
-        // successful restore prunes what it supersedes.
-        record.older_checkpoint_ids.retain(|id| id != &newest.id);
-        if let Some(old) = record.checkpoint_id.replace(newest.id.clone()) {
+        // never became durable): it must exist once, as the head.
+        self.promote_checkpoint(record, &newest.id);
+    }
+
+    /// Record `winner` as the restore head, the old head joining the
+    /// older list behind it. The winner is recorded without pruning: the
+    /// restore may still fail and fall back to the older ones, so they
+    /// must outlive it. The successful restore prunes what it supersedes.
+    fn promote_checkpoint(&self, record: &mut BotRecord, winner: &str) {
+        if record.checkpoint_id.as_deref() == Some(winner) {
+            return;
+        }
+        record.older_checkpoint_ids.retain(|id| id != winner);
+        if let Some(old) = record.checkpoint_id.replace(winner.to_string()) {
             record.older_checkpoint_ids.push(old);
         }
         if let Err(error) = self.commit(record) {
