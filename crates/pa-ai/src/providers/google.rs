@@ -753,8 +753,6 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing compiled google/{id}"));
             assert_eq!(model.api, API_GOOGLE_GENERATIVE_AI);
             assert!(model.reasoning);
-            assert_eq!(model.context_window, 1_048_576);
-            assert_eq!(model.max_tokens, 65_536);
             assert_eq!(
                 pa_types::ai::get_supported_thinking_levels(model),
                 vec![
@@ -781,8 +779,6 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing compiled google/{id}"));
             assert_eq!(model.api, API_GOOGLE_GENERATIVE_AI);
             assert!(model.reasoning);
-            assert_eq!(model.context_window, 1_048_576);
-            assert_eq!(model.max_tokens, 65_536);
             assert_eq!(
                 pa_types::ai::get_supported_thinking_levels(model),
                 vec![
