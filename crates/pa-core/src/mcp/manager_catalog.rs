@@ -614,11 +614,9 @@ pub async fn remove_mcp_connection(
     server: &str,
 ) -> Result<bool, String> {
     let provider_id = format!("mcp:{server}");
-    let credential_removed = {
-        let mut auth = handles.auth_storage.lock().await;
-        auth.remove(&provider_id);
-        auth.drain_errors().is_empty()
-    };
+    let mut auth = handles.auth_storage.lock().await;
+    auth.remove(&provider_id);
+    let credential_removed = auth.drain_errors().is_empty();
     let mut store = handles.store.lock().unwrap();
     store
         .remove(server)

@@ -657,8 +657,13 @@ fn logout_blocking(provider_row: &ProviderRow, agent_dir: &Path) -> ProviderAuth
         return ProviderAuthOutcome::Error(format!("Logout failed: {error}"));
     }
     if let Some(server) = provider_row.id.strip_prefix("mcp:") {
-        let _ = crate::mcp_login::cli_mcp_manager(agent_dir, agent_dir)
-            .remove_connection_record(server);
+        if let Err(error) =
+            crate::mcp_login::cli_mcp_manager(agent_dir, agent_dir).remove_connection_record(server)
+        {
+            return ProviderAuthOutcome::Error(format!(
+                "Credentials were removed, but removing the MCP connection record failed: {error}"
+            ));
+        }
     }
     match provider_row.auth_type {
         AuthType::Oauth => ProviderAuthOutcome::Status(format!(

@@ -558,21 +558,38 @@ mod tests {
             .with_lock(&mut |_| Ok(((), Some(r#"{ "other": "ok" }"#.to_string()))))
             .unwrap();
 
-        // A second acquirer for the same provider waits until the first guard drops.
-        let (tx, rx) = std::sync::mpsc::channel();
+        // A second acquirer for the same provider blocks while the first guard
+        // is held and acquires only after it drops.
+        let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let released_peer = std::sync::Arc::clone(&released);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
         let peer_thread = std::thread::spawn(move || {
             let other = FileAuthStorageBackend::new(&path);
-            let t0 = std::time::Instant::now();
+            ready_tx.send(()).unwrap();
             let _guard = other.refresh_lock("mcp:notion").unwrap().unwrap();
-            tx.send(t0.elapsed()).unwrap();
+            done_tx
+                .send(released_peer.load(std::sync::atomic::Ordering::Acquire))
+                .unwrap();
         });
-        std::thread::sleep(std::time::Duration::from_millis(120));
+        ready_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_millis(150))
+                .is_err(),
+            "same-provider refresh lock must stay blocked while the first guard is held"
+        );
+        released.store(true, std::sync::atomic::Ordering::Release);
         drop(notion_guard);
-        let elapsed = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let observed_released = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
         peer_thread.join().unwrap();
         assert!(
-            elapsed >= std::time::Duration::from_millis(100),
-            "same-provider refresh lock must wait for holder release; waited {elapsed:?}"
+            observed_released,
+            "same-provider refresh lock must only be acquired after holder release"
         );
     }
 }

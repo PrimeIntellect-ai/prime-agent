@@ -1422,6 +1422,41 @@ fn refresh_oauth_reloads_latest_refresh_token_after_waiting_on_flight() {
     struct RotatingOAuth {
         seen_refresh_tokens: std::sync::Mutex<Vec<String>>,
         first_entered: std::sync::Barrier,
+        second_loaded_rx: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    struct LoadSignalingBackend {
+        inner: Arc<dyn crate::auth::storage::AuthStorageBackend>,
+        reads: std::sync::atomic::AtomicUsize,
+        signal_on_read: usize,
+        tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    }
+
+    impl crate::auth::storage::AuthStorageBackend for LoadSignalingBackend {
+        fn read(&self) -> anyhow::Result<Option<String>> {
+            let content = self.inner.read()?;
+            let n = self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            if n == self.signal_on_read {
+                if let Some(tx) = self.tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }
+            Ok(content)
+        }
+
+        fn with_lock(
+            &self,
+            update: &mut dyn FnMut(Option<String>) -> anyhow::Result<((), Option<String>)>,
+        ) -> anyhow::Result<()> {
+            self.inner.with_lock(update)
+        }
+
+        fn refresh_lock(
+            &self,
+            provider: &str,
+        ) -> anyhow::Result<Option<crate::auth::storage::RefreshLock>> {
+            self.inner.refresh_lock(provider)
+        }
     }
 
     impl OAuthIntegration for RotatingOAuth {
@@ -1451,7 +1486,11 @@ fn refresh_oauth_reloads_latest_refresh_token_after_waiting_on_flight() {
             };
             if call_idx == 1 {
                 self.first_entered.wait();
-                std::thread::sleep(std::time::Duration::from_millis(80));
+                self.second_loaded_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("caller 2 must complete its pre-lock LOAD before caller 1 commits R2");
                 Ok(AuthCredential::Oauth {
                     access: "a-2".into(),
                     refresh: Some("r-2".into()),
@@ -1484,9 +1523,11 @@ fn refresh_oauth_reloads_latest_refresh_token_after_waiting_on_flight() {
     }
 
     let provider = "mcp:notion-stale-reload-test";
+    let (second_loaded_tx, second_loaded_rx) = std::sync::mpsc::channel();
     let oauth = Arc::new(RotatingOAuth {
         seen_refresh_tokens: std::sync::Mutex::new(Vec::new()),
         first_entered: std::sync::Barrier::new(2),
+        second_loaded_rx: std::sync::Mutex::new(second_loaded_rx),
     });
     let initial = AuthCredential::Oauth {
         access: "a-1".into(),
@@ -1518,10 +1559,17 @@ fn refresh_oauth_reloads_latest_refresh_token_after_waiting_on_flight() {
     });
 
     // Wait until t1 is inside the first refresh flight (before it commits R2),
-    // then start t2 so t2's unlocked LOAD reads R1 and blocks on the flight lock.
+    // then start t2; its 2nd backend read (refresh_oauth's unlocked LOAD of R1)
+    // releases t1 deterministically with no fixed sleep.
     oauth.first_entered.wait();
     let o2 = Arc::clone(&oauth) as Arc<dyn OAuthIntegration>;
-    let mut auth2 = AuthStorage::from_storage(Arc::clone(&backend), o2);
+    let b2: Arc<dyn crate::auth::storage::AuthStorageBackend> = Arc::new(LoadSignalingBackend {
+        inner: Arc::clone(&backend),
+        reads: std::sync::atomic::AtomicUsize::new(0),
+        signal_on_read: 2,
+        tx: std::sync::Mutex::new(Some(second_loaded_tx)),
+    });
+    let mut auth2 = AuthStorage::from_storage(b2, o2);
     let refreshed2 = auth2.refresh_oauth_ahead(provider, now_epoch_ms() + 60_000);
     let key1 = t1.join().unwrap();
     assert_eq!(key1.as_deref(), Some("a-2"));
@@ -1545,9 +1593,11 @@ fn cross_process_oauth_refresh_serializes_rotating_refresh_tokens() {
     const CHILD_DIR_ENV: &str = "PA_TEST_CROSS_PROCESS_REFRESH_DIR";
     const PROVIDER: &str = "mcp:notion";
 
+    const CHILD_IN_FLIGHT_SIGNAL: &str = "PA_CHILD_IN_FLIGHT";
+
     struct RecordingFileOAuth {
         log_path: std::path::PathBuf,
-        ready_path: Option<std::path::PathBuf>,
+        signal_stdout: bool,
         delay_ms: u64,
     }
 
@@ -1579,8 +1629,9 @@ fn cross_process_oauth_refresh_serializes_rotating_refresh_tokens() {
                 .unwrap();
             writeln!(file, "{} {token}", std::process::id()).unwrap();
             let _ = file.flush();
-            if let Some(ready) = &self.ready_path {
-                let _ = std::fs::write(ready, "in-flight");
+            if self.signal_stdout {
+                println!("{CHILD_IN_FLIGHT_SIGNAL}");
+                let _ = std::io::stdout().flush();
             }
             std::thread::sleep(std::time::Duration::from_millis(self.delay_ms));
             Ok(AuthCredential::Oauth {
@@ -1603,7 +1654,7 @@ fn cross_process_oauth_refresh_serializes_rotating_refresh_tokens() {
         let dir = std::path::PathBuf::from(dir);
         let oauth = Arc::new(RecordingFileOAuth {
             log_path: dir.join("refresh-calls.log"),
-            ready_path: Some(dir.join("child-in-flight")),
+            signal_stdout: true,
             delay_ms: 400,
         });
         let mut auth = AuthStorage::create_with_oauth(&dir, oauth);
@@ -1614,7 +1665,6 @@ fn cross_process_oauth_refresh_serializes_rotating_refresh_tokens() {
 
     let dir = tempfile::tempdir().unwrap();
     let log_path = dir.path().join("refresh-calls.log");
-    let ready_path = dir.path().join("child-in-flight");
     {
         let mut seed = AuthStorage::create(dir.path());
         seed.set(
@@ -1641,28 +1691,40 @@ fn cross_process_oauth_refresh_serializes_rotating_refresh_tokens() {
         .arg("auth::manager::tests::cross_process_oauth_refresh_serializes_rotating_refresh_tokens")
         .arg("--nocapture")
         .env(CHILD_DIR_ENV, dir.path())
+        .stdout(std::process::Stdio::piped())
         .spawn()
         .expect("spawn child process");
 
-    // Wait until the child is actively inside its token refresh HTTP window.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !ready_path.exists() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "child process never entered refresh"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
+    // Block on the child's stdout pipe until it signals entry into its token
+    // refresh window (no polling loop or readiness sleep).
+    let mut child_stdout =
+        std::io::BufReader::new(child.stdout.take().expect("piped child stdout"));
+    let mut line = String::new();
+    let mut saw_in_flight = false;
+    loop {
+        line.clear();
+        let n =
+            std::io::BufRead::read_line(&mut child_stdout, &mut line).expect("read child stdout");
+        if n == 0 {
+            break;
+        }
+        if line.trim() == CHILD_IN_FLIGHT_SIGNAL {
+            saw_in_flight = true;
+            break;
+        }
     }
+    assert!(saw_in_flight, "child process never entered refresh");
 
     // Parent OS process tries to resolve the same expired MCP OAuth token mid-flight.
     let oauth = Arc::new(RecordingFileOAuth {
         log_path: log_path.clone(),
-        ready_path: None,
+        signal_stdout: false,
         delay_ms: 0,
     });
     let mut parent_auth = AuthStorage::create_with_oauth(dir.path(), oauth);
     let parent_key = parent_auth.get_api_key(PROVIDER);
     let status = child.wait().expect("wait for child");
+    drop(child_stdout);
     assert!(status.success(), "child process failed: {status}");
 
     let expected_access = format!("fresh-from-{}", child.id());

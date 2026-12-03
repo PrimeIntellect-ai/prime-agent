@@ -33,36 +33,44 @@ impl McpLoginContext {
     pub async fn run(self, ui: &dyn McpLoginUi, http: &dyn OAuthHttp) -> Result<AuthCredential> {
         let provider_id = format!("mcp:{}", self.server);
         let credential = mcp_login(http, &self.config, ui).await?;
-        {
-            let mut auth = self.auth_storage.lock().await;
+        let mut auth = Arc::clone(&self.auth_storage).lock_owned().await;
+        let connection_store = Arc::clone(&self.connection_store);
+        let server = self.server;
+        let catalog_service_id = self.catalog_service_id;
+        let label = self.config.label;
+        let url = self.config.url;
+        let saved_credential = credential.clone();
+        // Hold the auth lock across both the credential write and the connection-record
+        // commit (matching `remove_mcp_connection`'s `auth_storage -> connection_store`
+        // lock order) and re-check `auth.json` under the connection-store lock so a
+        // concurrent disconnect or newer login never leaves an orphaned Connected record.
+        tokio::task::spawn_blocking(move || -> Result<()> {
             if auth.load_error().is_some() {
                 return Err(anyhow!("auth storage failed to load; login was not saved"));
             }
-            auth.set(&provider_id, credential.clone());
+            auth.set(&provider_id, saved_credential.clone());
             if let Some(error) = auth.drain_errors().pop() {
                 return Err(anyhow!(error)).context("could not save login credentials");
             }
-        }
-        if let Some(service_id) = self.catalog_service_id {
-            let mut record = super::connection_store::new_pending_record(
-                &self.server,
-                &service_id,
-                &self.config.label,
-                &self.config.url,
-            );
-            record.status = super::connection_store::McpConnectionStatus::Connected;
-            record.verified_at = Some(record.updated_at);
-            let store = Arc::clone(&self.connection_store);
-            let persist = tokio::task::spawn_blocking(move || {
-                let mut store = store
+            if let Some(service_id) = catalog_service_id {
+                let mut record =
+                    super::connection_store::new_pending_record(&server, &service_id, &label, &url);
+                record.status = super::connection_store::McpConnectionStatus::Connected;
+                record.verified_at = Some(record.updated_at);
+                let mut store = connection_store
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                store.upsert(&record)
-            })
-            .await
-            .map_err(|error| anyhow!("could not save MCP connection record: {error}"))?;
-            persist.context("could not save MCP connection record")?;
-        }
+                store
+                    .upsert_if(&record, || {
+                        auth.reload();
+                        auth.get_all().credential(&provider_id).as_ref() == Some(&saved_credential)
+                    })
+                    .context("could not save MCP connection record")?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| anyhow!("could not save MCP login: {error}"))??;
         Ok(credential)
     }
 }
@@ -1144,5 +1152,217 @@ mod tests {
             .find(|row| row["connectionId"] == "notion")
             .expect("restarted manager must see notion");
         assert_eq!(notion["status"], "connected");
+    }
+
+    /// Proactive skew-window refresh failures (e.g. transient HTTP 500 or missing refresh
+    /// token) must still allow a currently unexpired OAuth access token to serve, while
+    /// truly expired tokens fail `mcp.refresh`.
+    #[tokio::test]
+    async fn mcp_refresh_preserves_unexpired_token_in_skew_on_refresh_failure_or_no_refresh_token()
+    {
+        let agent = tempfile::tempdir().unwrap();
+        let failing_http = Arc::new(ScriptedHttp::new(vec![(
+            "https://fixture.example/token",
+            500,
+            r#"{"error":"server_error"}"#,
+        )]));
+        let manager = manager(agent.path(), None, failing_http);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let mut handlers = HostRequestHandlers::default();
+        McpManager::register_host_handlers(&manager, &mut handlers);
+        let refresh = handlers.get("mcp.refresh").expect("wired").clone();
+
+        // Case 1: inside 30s skew window with a refresh token, but token endpoint returns 500.
+        {
+            let mut external = AuthStorage::create(agent.path());
+            external.set(
+                "mcp:fixture",
+                AuthCredential::Oauth {
+                    access: "still-valid-token".to_string(),
+                    refresh: Some("fixture-refresh".to_string()),
+                    expires: now_ms + 15_000,
+                    account_id: None,
+                    endpoint: Some("https://fixture.example/mcp".to_string()),
+                    token_endpoint: Some("https://fixture.example/token".to_string()),
+                    client_id: Some("fixture-client".to_string()),
+                    resource: None,
+                    issuer: None,
+                    audience_mode: None,
+                    enterprise_url: None,
+                },
+            );
+        }
+        refresh(HostRequestPayload {
+            data: json!({ "server": "fixture" }),
+        })
+        .await
+        .expect("unexpired token inside skew must succeed even when proactive refresh fails");
+
+        // Case 2: inside 30s skew window with NO refresh token (`refresh: None`).
+        {
+            let mut external = AuthStorage::create(agent.path());
+            external.set(
+                "mcp:fixture",
+                AuthCredential::Oauth {
+                    access: "no-refresh-valid-token".to_string(),
+                    refresh: None,
+                    expires: now_ms + 15_000,
+                    account_id: None,
+                    endpoint: Some("https://fixture.example/mcp".to_string()),
+                    token_endpoint: Some("https://fixture.example/token".to_string()),
+                    client_id: Some("fixture-client".to_string()),
+                    resource: None,
+                    issuer: None,
+                    audience_mode: None,
+                    enterprise_url: None,
+                },
+            );
+        }
+        refresh(HostRequestPayload {
+            data: json!({ "server": "fixture" }),
+        })
+        .await
+        .expect("unexpired token without a refresh token must succeed inside skew window");
+
+        // Case 3: truly expired token (`expires <= now`) with failing refresh MUST fail.
+        {
+            let mut external = AuthStorage::create(agent.path());
+            external.set(
+                "mcp:fixture",
+                AuthCredential::Oauth {
+                    access: "expired-token".to_string(),
+                    refresh: Some("fixture-refresh".to_string()),
+                    expires: now_ms - 1_000,
+                    account_id: None,
+                    endpoint: Some("https://fixture.example/mcp".to_string()),
+                    token_endpoint: Some("https://fixture.example/token".to_string()),
+                    client_id: Some("fixture-client".to_string()),
+                    resource: None,
+                    issuer: None,
+                    audience_mode: None,
+                    enterprise_url: None,
+                },
+            );
+        }
+        let err = refresh(HostRequestPayload {
+            data: json!({ "server": "fixture" }),
+        })
+        .await
+        .expect_err("actually expired token with failing refresh must error");
+        assert!(
+            err.to_string()
+                .contains("Could not refresh credentials for fixture"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// A disconnect that removes credentials before a login commits its connection record
+    /// must not leave behind an orphaned `Connected` record in `mcp-connections.json`.
+    #[tokio::test]
+    async fn login_record_commit_does_not_resurrect_disconnected_connection() {
+        let agent = tempfile::tempdir().unwrap();
+        let mut store = super::super::connection_store::McpConnectionStore::open(
+            agent.path().join("mcp-connections.json"),
+        );
+        let mut record = super::super::connection_store::new_pending_record(
+            "notion",
+            "notion",
+            "Notion",
+            "https://mcp.notion.com/mcp",
+        );
+        record.status = super::super::connection_store::McpConnectionStatus::Connected;
+        record.verified_at = Some(record.updated_at);
+
+        // When the credential was removed before the record commit acquires the lock,
+        // `upsert_if` discards the write instead of recreating an orphaned Connected record.
+        let committed = store
+            .upsert_if(&record, || false)
+            .expect("upsert_if succeeds");
+        assert!(!committed, "superseded login must not write a record");
+        assert!(
+            store.get("notion").is_none(),
+            "in-memory store must remain empty"
+        );
+        assert!(
+            !agent.path().join("mcp-connections.json").exists(),
+            "mcp-connections.json must not be created for a superseded login"
+        );
+
+        // Also verify same-process serialization between `McpLoginContext::run` and
+        // `remove_mcp_connection`: holding `connection_store` while login waits on it
+        // keeps `auth_storage` locked so a concurrent disconnect cannot slip between
+        // credential save and record commit and get undone.
+        let http = Arc::new(ScriptedHttp::new(vec![
+            ("https://mcp.notion.com/mcp", 404, ""),
+            (
+                "https://mcp.notion.com/.well-known/oauth-protected-resource/mcp",
+                404,
+                "",
+            ),
+            (
+                "https://mcp.notion.com/.well-known/oauth-authorization-server",
+                200,
+                r#"{"issuer":"https://mcp.notion.com","authorization_endpoint":"https://mcp.notion.com/authorize","token_endpoint":"https://mcp.notion.com/token","registration_endpoint":"https://mcp.notion.com/register"}"#,
+            ),
+            (
+                "https://mcp.notion.com/register",
+                200,
+                r#"{"client_id":"notion-client"}"#,
+            ),
+            (
+                "https://mcp.notion.com/token",
+                200,
+                r#"{"access_token":"notion-access","refresh_token":"notion-refresh","expires_in":3600}"#,
+            ),
+        ]));
+        let user_servers: UserServersFn = Arc::new(|| None);
+        let oauth_servers = Arc::clone(&user_servers);
+        let manager = Arc::new(Mutex::new(McpManager::new(McpManagerOptions {
+            auth_storage: AuthStorage::create_with_oauth(
+                agent.path(),
+                Arc::new(McpOAuth::with_http(
+                    Arc::clone(&http) as Arc<dyn OAuthHttp>,
+                    oauth_servers,
+                )),
+            ),
+            get_user_servers: Box::new(move || user_servers()),
+            begin_login: None,
+            agent_dir: Some(agent.path().to_path_buf()),
+            get_catalog_sources: None,
+            remote_source: None,
+            probe_override: None,
+        })));
+        let context = manager
+            .lock()
+            .unwrap()
+            .login_context("notion")
+            .expect("notion login context");
+        let handles = manager.lock().unwrap().connection_handles();
+        let ui = PasteUi {
+            auth_url: Arc::new(Mutex::new(String::new())),
+        };
+        let login_http = Arc::clone(&http);
+        let login_task = tokio::spawn(async move { context.run(&ui, login_http.as_ref()).await });
+        login_task.await.unwrap().expect("login succeeds");
+        super::super::remove_mcp_connection(&handles, "notion")
+            .await
+            .expect("disconnect succeeds");
+        assert!(
+            AuthStorage::create(agent.path())
+                .get_all()
+                .credential("mcp:notion")
+                .is_none(),
+            "credential removed after disconnect"
+        );
+        let reloaded_store = super::super::connection_store::McpConnectionStore::open(
+            agent.path().join("mcp-connections.json"),
+        );
+        assert!(
+            reloaded_store.get("notion").is_none(),
+            "connection record removed after disconnect"
+        );
     }
 }

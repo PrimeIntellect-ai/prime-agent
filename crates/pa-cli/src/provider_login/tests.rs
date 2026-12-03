@@ -383,3 +383,56 @@ async fn mcp_logout_removes_both_auth_credential_and_connection_record() {
         "the connection record was removed alongside the credential"
     );
 }
+
+#[tokio::test]
+async fn mcp_logout_reports_error_when_connection_record_removal_fails() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let agent = dir.path().join("agent");
+    std::fs::create_dir_all(&agent).expect("agent dir");
+    let mut storage = pa_core::auth::AuthStorage::create(&agent);
+    storage.set(
+        "mcp:linear",
+        pa_core::auth::AuthCredential::Oauth {
+            access: "linear-access".to_string(),
+            refresh: None,
+            expires: i64::MAX,
+            account_id: None,
+            endpoint: Some("https://mcp.linear.app/mcp".to_string()),
+            token_endpoint: None,
+            client_id: None,
+            resource: None,
+            issuer: None,
+            audience_mode: None,
+            enterprise_url: None,
+        },
+    );
+    // Make `mcp-connections.json` a directory so the atomic rename fails immediately
+    // while `LockDir` on `mcp-connections.json.lock` succeeds.
+    std::fs::create_dir_all(agent.join("mcp-connections.json"))
+        .expect("create blocking directory at mcp-connections.json");
+
+    let auth = ProviderAuth::new(dir.path(), agent.clone());
+    let stored = auth.logout_options().await;
+    let row = stored
+        .iter()
+        .find(|row| row.id == "mcp:linear")
+        .expect("mcp:linear logout row");
+    match auth.logout(row).await {
+        ProviderAuthOutcome::Error(message) => {
+            assert!(
+                message.starts_with(
+                    "Credentials were removed, but removing the MCP connection record failed:"
+                ),
+                "unexpected logout error message: {message}"
+            );
+        }
+        other => panic!("expected ProviderAuthOutcome::Error, got {other:?}"),
+    }
+    let stored_auth: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(agent.join("auth.json")).expect("auth.json"))
+            .expect("parse auth.json");
+    assert!(
+        stored_auth.get("mcp:linear").is_none(),
+        "credentials were still removed before connection record cleanup failed"
+    );
+}
