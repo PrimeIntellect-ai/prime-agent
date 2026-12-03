@@ -18,12 +18,18 @@ impl AgentSessionEngine {
         aborted: &dyn Fn() -> bool,
         emit: &mut dyn FnMut(EngineEvent) -> bool,
     ) -> TurnResult {
+        /// What a failover episode restores on settle: the armed image route
+        /// (re-read from its slot), or the captured session model.
         #[derive(Clone)]
-        struct FailoverPrimary {
+        enum FailoverPrimary {
+            Routed,
+            Session(Box<SessionPrimary>),
+        }
+        #[derive(Clone)]
+        struct SessionPrimary {
             model: pa_types::ai::Model,
             thinking_level: pa_agent::types::ThinkingLevel,
             generation: u64,
-            routed: bool,
             session_restored: bool,
         }
         let turn_model_generation = self
@@ -265,7 +271,10 @@ impl AgentSessionEngine {
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .as_ref()
-                            .is_some_and(|primary| !primary.routed && !primary.session_restored);
+                            .is_some_and(|primary| match primary {
+                                FailoverPrimary::Session(session) => !session.session_restored,
+                                FailoverPrimary::Routed => false,
+                            });
                         if !needs_restore {
                             return Ok(());
                         }
@@ -277,14 +286,15 @@ impl AgentSessionEngine {
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .clone();
-                        let Some(primary) = primary.filter(|primary| {
-                            !primary.routed
-                                && !primary.session_restored
-                                && model_switch_generation.load(std::sync::atomic::Ordering::SeqCst)
-                                    == primary.generation
-                        }) else {
+                        let Some(FailoverPrimary::Session(primary)) = primary else {
                             return Ok(());
                         };
+                        if primary.session_restored
+                            || model_switch_generation.load(std::sync::atomic::Ordering::SeqCst)
+                                != primary.generation
+                        {
+                            return Ok(());
+                        }
                         let Some(agent) = agent_weak.upgrade() else {
                             return Ok(());
                         };
@@ -314,7 +324,7 @@ impl AgentSessionEngine {
                                     model_id: primary.model.id.clone(),
                                 },
                             ));
-                        if let Some(primary) = primary_state
+                        if let Some(FailoverPrimary::Session(primary)) = primary_state
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .as_mut()
@@ -351,22 +361,21 @@ impl AgentSessionEngine {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .clone();
-                    let Some(FailoverPrimary {
+                    let SessionPrimary {
                         model: primary_model,
                         thinking_level,
                         generation,
-                        routed,
                         session_restored,
-                    }) = primary
-                    else {
-                        return Ok(None);
+                    } = match primary {
+                        None => return Ok(None),
+                        Some(FailoverPrimary::Routed) => {
+                            let restored_route = self.restore_armed_route_target(&agent);
+                            return Ok(restored_route.map(|route| {
+                                format!("{}/{}", route.target.model.provider, route.target.model.id)
+                            }));
+                        }
+                        Some(FailoverPrimary::Session(primary)) => *primary,
                     };
-                    if routed {
-                        let restored_route = self.restore_armed_route_target(&agent);
-                        return Ok(restored_route.map(|route| {
-                            format!("{}/{}", route.target.model.provider, route.target.model.id)
-                        }));
-                    }
                     // A user `set_model` after the failover snapshot owns the
                     // session model: do not overwrite their selection on settle.
                     if self
@@ -402,7 +411,7 @@ impl AgentSessionEngine {
                                 .await
                                 .append_model_change(&primary_model.provider, &primary_model.id)?;
                         }
-                        if let Some(primary) = primary_state
+                        if let Some(FailoverPrimary::Session(primary)) = primary_state
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .as_mut()
@@ -612,21 +621,11 @@ impl AgentSessionEngine {
                             let current_generation = self
                                 .model_switch_generation
                                 .load(std::sync::atomic::Ordering::SeqCst);
-                            if let Some(route) =
-                                self.install_armed_route_failover_target(&next, &agent, clamped)?
-                            {
-                                let mut primary = primary_state
+                            if self.install_armed_route_failover_target(&next, &agent, clamped)? {
+                                primary_state
                                     .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                if primary.is_none() {
-                                    *primary = Some(FailoverPrimary {
-                                        model: route.target.model,
-                                        thinking_level: route.agent_override.thinking_level,
-                                        generation: current_generation,
-                                        routed: true,
-                                        session_restored: true,
-                                    });
-                                }
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .get_or_insert(FailoverPrimary::Routed);
                                 None
                             } else {
                                 let agent_model = json_round_trip(&next)
@@ -638,9 +637,11 @@ impl AgentSessionEngine {
                                     // Capture the primary state once (TS `_backupModel`),
                                     // or refresh it if the user ran `set_model` since the
                                     // last snapshot.
-                                    let needs_capture = primary.as_ref().is_none_or(|existing| {
-                                        existing.generation != current_generation
-                                    });
+                                    let needs_capture = !matches!(
+                                        primary.as_ref(),
+                                        Some(FailoverPrimary::Session(existing))
+                                            if existing.generation == current_generation
+                                    );
                                     if needs_capture {
                                         let captured_model =
                                             if current_generation == turn_model_generation {
@@ -649,14 +650,19 @@ impl AgentSessionEngine {
                                                 self.resolve_model()
                                                     .unwrap_or_else(|_| turn_start_model.clone())
                                             };
-                                        *primary = Some(FailoverPrimary {
-                                            model: captured_model,
-                                            thinking_level: map_thinking_level(effective_thinking),
-                                            generation: current_generation,
-                                            routed: false,
-                                            session_restored: false,
-                                        });
-                                    } else if let Some(primary) = primary.as_mut() {
+                                        *primary = Some(FailoverPrimary::Session(Box::new(
+                                            SessionPrimary {
+                                                model: captured_model,
+                                                thinking_level: map_thinking_level(
+                                                    effective_thinking,
+                                                ),
+                                                generation: current_generation,
+                                                session_restored: false,
+                                            },
+                                        )));
+                                    } else if let Some(FailoverPrimary::Session(primary)) =
+                                        primary.as_mut()
+                                    {
                                         primary.session_restored = false;
                                     }
                                 }
