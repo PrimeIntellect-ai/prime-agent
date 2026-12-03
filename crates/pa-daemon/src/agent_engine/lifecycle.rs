@@ -619,6 +619,20 @@ impl AgentSessionEngine {
             return;
         };
         drop(manager);
+        if !self.park_policy().pause_until_reset {
+            // Opt-out overrides any persisted park: cancel a still-pending wake
+            // (leaving already-fired jobs intact) and only record the clear once
+            // no active wake remains.
+            let wake_cleared = persisted
+                .job_id
+                .as_deref()
+                .is_none_or(|job_id| self.cancel_quota_resume_job(job_id));
+            if wake_cleared {
+                self.append_quota_resume_entry_for(Some(persistence), "disabled")
+                    .await;
+            }
+            return;
+        }
         let now_ms = crate::util::now_ms();
         if persisted.resume_at_ms <= now_ms {
             // The wake time passed: the durable wake job owns the resume.
