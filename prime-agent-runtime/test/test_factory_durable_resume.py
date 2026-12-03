@@ -1047,6 +1047,268 @@ class DeadChildRecoveryT0175Test(_DurableResumeBase):
         )
         self.assertFalse(factory_module._is_missing_child_error(RuntimeError("teardown refused")))
 
+    @async_test
+    async def test_resume_readmit_preserves_busy_task_activity_until_child_idle(self) -> None:
+        self.store_machine(
+            {
+                "run": {"max_parallel": 1},
+                "states": [
+                    {
+                        "id": "seed",
+                        "entry": True,
+                        "subagent": "worker",
+                        "outputs": [{"name": "items", "type": "json"}],
+                    },
+                    {
+                        "id": "fan",
+                        "subagent": "worker",
+                        "failure_policy": "escalate",
+                        "inputs": [{"name": "items", "type": "json", "from": "seed.items"}],
+                        "foreach": {"over": "items", "max": 4},
+                    },
+                ],
+                "transitions": [{"from": "seed", "to": "fan"}],
+            },
+            spec_id="busy_failed_readmit",
+        )
+        self.host.outcomes["seed"] = {"status": "done", "answer": '```json\n{"items": ["a", "b"]}\n```'}
+        # child-2 (item a) fails while still running background task work on the shared checkout.
+        self.host.child_outcomes["child-2"] = {
+            "status": "error",
+            "error": "compile failed",
+            "factory_task_busy": True,
+        }
+
+        started = await self.start("busy_failed_readmit")
+        paused = await self.settle(started)
+        self.assertEqual(paused["state"], "paused")
+        self.assertEqual(paused["pause_reason"], "compile failed")
+
+        run = self.executor._runs[started["run_id"]]
+        fan_entry = run.states["fan"].entries[0]
+        self.assertEqual(fan_entry.instances[0].status, "error")
+        self.assertEqual(fan_entry.instances[0].child_id, "child-2")
+        self.assertEqual(fan_entry.instances[0].factory_task_activity, "busy")
+        self.assertEqual(fan_entry.instances[1].status, "cancelled")
+
+        # While child-2 is still busy, resume() must preserve its busy ownership mark and
+        # hold admission on the shared checkout until the background work finishes.
+        collect_polls = 0
+        orig_call = self.host.__call__
+
+        async def finish_busy_on_second_poll(
+            request_type: str, payload: dict[str, Any] | None = None
+        ) -> dict[str, Any]:
+            nonlocal collect_polls
+            if request_type == "rlm.collect" and "child-2" in (payload or {}).get("targets", []):
+                collect_polls += 1
+                if collect_polls >= 2:
+                    self.host.child_outcomes["child-2"] = {
+                        "status": "error",
+                        "error": "compile failed",
+                        "factory_task_busy": False,
+                    }
+            return await orig_call(request_type, payload)
+
+        with patch.object(rlm_module, "host_request", finish_busy_on_second_poll):
+            resumed = await rlm_module.rlm.factory.resume(started["run_id"])
+            self.assertEqual(resumed["state"], "running")
+            self.assertEqual(resumed["started"], [])
+            self.assertEqual(fan_entry.instances[0].factory_task_activity, "busy")
+            self.assertEqual(len(self.host.spawn_calls("fan")), 1)
+
+            final = await self.settle(started)
+
+        self.assertEqual(final["state"], "done", final)
+        self.assertGreaterEqual(collect_polls, 2)
+        self.assertEqual(self.host.deleted_targets(), ["child-2"])
+        self.assertEqual(len(self.host.spawn_calls("fan")), 3)
+
+    @async_test
+    async def test_resume_dead_unverified_sibling_does_not_reopen_failed_continue_entry(self) -> None:
+        self.store_machine(
+            {
+                "run": {"max_parallel": 2},
+                "states": [
+                    {
+                        "id": "seed",
+                        "entry": True,
+                        "subagent": "worker",
+                        "outputs": [{"name": "items", "type": "json"}],
+                    },
+                    {
+                        "id": "fan",
+                        "subagent": "worker",
+                        "failure_policy": "continue",
+                        "inputs": [{"name": "items", "type": "json", "from": "seed.items"}],
+                        "foreach": {"over": "items", "max": 4},
+                        "outputs": [{"name": "summary", "type": "text"}],
+                        "emit": {"outputs": [{"name": "summary", "type": "text"}], "records": {}},
+                    },
+                    {
+                        "id": "after",
+                        "subagent": "worker",
+                    },
+                ],
+                "transitions": [
+                    {"from": "seed", "to": "fan"},
+                    {"from": "fan", "to": "after"},
+                ],
+            },
+            spec_id="continue_unverified_sibling",
+        )
+        self.host.outcomes["seed"] = {"status": "done", "answer": '```json\n{"items": ["a", "b"]}\n```'}
+        # child-2 fails permanently (entry settles error under continue policy), while
+        # child-3 ends its emit turn without emitting and with unverified task activity.
+        self.host.child_outcomes["child-2"] = {
+            "status": "error",
+            "error": "item a failed",
+            "factory_task_busy": False,
+        }
+        self.host.child_outcomes["child-3"] = {
+            "status": "done",
+            "factory_task_busy": None,
+        }
+
+        started = await self.start("continue_unverified_sibling")
+        paused = await self.settle(started)
+        self.assertEqual(paused["state"], "paused")
+        self.assertIn("UNVERIFIED", paused["pause_reason"])
+
+        run = self.executor._runs[started["run_id"]]
+        fan_entry = run.states["fan"].entries[0]
+        self.assertEqual(fan_entry.status, "error")
+        self.assertTrue(fan_entry.is_settle)
+        self.assertEqual(fan_entry.instances[0].status, "error")
+        self.assertEqual(fan_entry.instances[1].status, "running")
+        self.assertEqual(fan_entry.instances[1].factory_task_activity, "unverified")
+
+        # Resume retires dead/unverified child-3 without reopening the already-failed
+        # continue entry or stranding instance 1 as pending; the run finishes cleanly.
+        self.host.child_outcomes["child-3"] = {
+            "status": "error",
+            "error": "worker crashed",
+            "factory_task_busy": None,
+        }
+        await rlm_module.rlm.factory.resume(started["run_id"])
+        final = await self.settle(started)
+
+        self.assertEqual(final["state"], "failed", final)
+        self.assertEqual(fan_entry.status, "error")
+        self.assertEqual(fan_entry.error, "item a failed")
+        self.assertEqual(run.states["fan"].error, "item a failed")
+        self.assertEqual(fan_entry.instances[1].status, "cancelled")
+        self.assertEqual(self.host.deleted_targets(), ["child-3"])
+        self.assertEqual(len(self.host.spawn_calls("fan")), 2)
+        self.assertEqual(len(self.host.spawn_calls("after")), 1)
+
+    @async_test
+    async def test_resume_dead_unverified_sibling_on_escalate_readmits_both_siblings(self) -> None:
+        self.store_machine(
+            {
+                "run": {"max_parallel": 2},
+                "states": [
+                    {
+                        "id": "seed",
+                        "entry": True,
+                        "subagent": "worker",
+                        "outputs": [{"name": "items", "type": "json"}],
+                    },
+                    {
+                        "id": "fan",
+                        "subagent": "worker",
+                        "failure_policy": "escalate",
+                        "inputs": [{"name": "items", "type": "json", "from": "seed.items"}],
+                        "foreach": {"over": "items", "max": 4},
+                        "outputs": [{"name": "summary", "type": "text"}],
+                        "emit": {"outputs": [{"name": "summary", "type": "text"}], "records": {}},
+                    },
+                ],
+                "transitions": [{"from": "seed", "to": "fan"}],
+            },
+            spec_id="escalate_unverified_sibling",
+        )
+        self.host.outcomes["seed"] = {"status": "done", "answer": '```json\n{"items": ["a", "b"]}\n```'}
+        self.host.child_outcomes["child-2"] = {
+            "status": "error",
+            "error": "item a failed",
+            "factory_task_busy": False,
+        }
+        self.host.child_outcomes["child-3"] = {
+            "status": "done",
+            "factory_task_busy": None,
+        }
+
+        started = await self.start("escalate_unverified_sibling")
+        paused = await self.settle(started)
+        self.assertEqual(paused["state"], "paused")
+
+        run = self.executor._runs[started["run_id"]]
+        fan_entry = run.states["fan"].entries[0]
+        self.assertEqual(fan_entry.status, "error")
+        self.assertFalse(fan_entry.is_settle)
+        self.assertEqual(fan_entry.instances[0].status, "error")
+        self.assertEqual(fan_entry.instances[1].status, "running")
+        self.assertEqual(fan_entry.instances[1].factory_task_activity, "unverified")
+
+        # Resume retires child-3, keeps entry in error so _readmit_held_entries re-admits
+        # BOTH item a (error) and item b (cancelled), and finishes cleanly.
+        self.host.child_outcomes["child-3"] = {
+            "status": "error",
+            "error": "worker crashed",
+            "factory_task_busy": None,
+        }
+        self.host.emitted["fan"] = {"summary": "ok"}
+        self.host.outcomes["fan"] = {"status": "done", "factory_task_busy": False}
+        await rlm_module.rlm.factory.resume(started["run_id"])
+        final = await self.settle(started)
+
+        self.assertEqual(final["state"], "done", final)
+        self.assertEqual(len(self.host.spawn_calls("fan")), 4)
+        self.assertEqual(fan_entry.status, "done")
+        self.assertEqual(fan_entry.outputs["summary"], "ok\n\nok")
+
+    @async_test
+    async def test_resume_collect_error_repauses_instead_of_wedging_run(self) -> None:
+        self._store_triage_machine()
+        self.host.emitted["thread_triage"] = {"verdict": "ready"}
+        self.host.outcomes["thread_triage"] = {"status": "done", "factory_task_busy": None}
+
+        started = await self.start("triage")
+        paused = await self.settle(started)
+        self.assertEqual(paused["state"], "paused")
+        self.assertIn("UNVERIFIED", paused["pause_reason"])
+
+        fail_collect = True
+        orig_call = self.host.__call__
+
+        async def flaky_collect(
+            request_type: str, payload: dict[str, Any] | None = None
+        ) -> dict[str, Any]:
+            if request_type == "rlm.collect" and fail_collect:
+                raise RuntimeError("supervisor RPC temporarily unavailable")
+            return await orig_call(request_type, payload)
+
+        with patch.object(rlm_module, "host_request", flaky_collect):
+            resumed = await rlm_module.rlm.factory.resume(started["run_id"])
+            self.assertEqual(resumed["state"], "paused")
+            self.assertEqual(self.host.spawn_calls("apply"), [])
+            self.assertEqual(self.host.deleted_targets(), [])
+
+            run = self.executor._runs[started["run_id"]]
+            self.assertEqual(run.state, factory_module.RunState.PAUSED)
+            self.assertIsNotNone(run.pause_started_at)
+            self.assertTrue(any(ev.get("kind") == "collect_failed" for ev in run.events))
+
+            # Once supervisor collect recovers, a subsequent resume succeeds cleanly.
+            fail_collect = False
+            self.host.outcomes["thread_triage"] = {"status": "done", "factory_task_busy": False}
+            await rlm_module.rlm.factory.resume(started["run_id"])
+            final = await self.settle(started)
+
+        self.assertEqual(final["state"], "done", final)
+        self.assertEqual(len(self.host.spawn_calls("apply")), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

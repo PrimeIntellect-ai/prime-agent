@@ -2915,9 +2915,9 @@ class FactoryExecutor:
         ``unverified`` task-activity mark on explicit ``resume()``.
 
         Returns ``True`` when recovery completed and the run remains live in
-        ``generation``; returns ``False`` if retirement failed (re-pausing
-        with single-writer ownership preserved) or a concurrent stop/resume
-        claimed the run.
+        ``generation``; returns ``False`` if probing or retirement failed
+        (re-pausing with single-writer ownership preserved) or a concurrent
+        stop/resume claimed the run.
         """
         for state_id in run.order:
             state = run.states[state_id]
@@ -2928,7 +2928,24 @@ class FactoryExecutor:
                     if instance.factory_task_activity != "unverified" or instance.child_id is None:
                         continue
                     old_child = instance.child_id
-                    results = await self._collect_children([old_child], timeout_ms=0)
+                    try:
+                        results = await self._collect_children([old_child], timeout_ms=0)
+                    except Exception as exc:
+                        self._event(
+                            run,
+                            "collect_failed",
+                            node=state_id,
+                            entry=entry.index,
+                            instance=instance.index,
+                            child=old_child,
+                            error=str(exc),
+                        )
+                        if not self._loop_alive(run, generation):
+                            if run.state == RunState.STOPPING:
+                                await self._finish_stop_if_quiescent(run, "stopped")
+                            return False
+                        await self._pause_for_unverified_task_activity(run, state, entry, instance)
+                        return False
                     if not self._loop_alive(run, generation):
                         return False
                     row = next((r for r in results if r.rlm_child_id == old_child), None)
@@ -2974,8 +2991,9 @@ class FactoryExecutor:
                             child=old_child,
                             error=str(exc),
                         )
-                        if run.state == RunState.STOPPING:
-                            await self._finish_stop_if_quiescent(run, "stopped")
+                        if not self._loop_alive(run, generation):
+                            if run.state == RunState.STOPPING:
+                                await self._finish_stop_if_quiescent(run, "stopped")
                             return False
                         await self._pause_for_unverified_task_activity(run, state, entry, instance)
                         return False
@@ -3002,27 +3020,46 @@ class FactoryExecutor:
                             detail="retired unverified child on resume; preserved completed outputs",
                         )
                     elif instance.status == "running":
-                        instance.status = "pending"
-                        instance.error = None
-                        instance.answer = None
-                        instance.provisional = False
-                        instance.capture_failed = False
-                        instance.rate_limit_streak = 0
-                        instance.retry_base = instance.attempt
-                        instance.infra_respawned = False
-                        entry.status = "running"
-                        entry.error = None
-                        entry.needs_verify = False
-                        state.error = None
-                        self._event(
-                            run,
-                            "readmitted",
-                            node=state_id,
-                            entry=entry.index,
-                            instance=instance.index,
-                            child=old_child,
-                            detail="resume retired dead/unverified child and re-admitted the entry",
-                        )
+                        if entry.status in TERMINAL_ENTRY_STATUSES:
+                            # Do not reopen an already-terminal entry (e.g. a
+                            # failed failure_policy='continue' or held 'escalate'
+                            # foreach entry whose sibling was still running).
+                            # Marking the retired instance cancelled lets
+                            # _readmit_held_entries re-admit held escalate/stopped
+                            # entries while allowing already-settled continue
+                            # entries to finish cleanly without wedging completion.
+                            instance.status = "cancelled"
+                            self._event(
+                                run,
+                                "unverified_child_retired",
+                                node=state_id,
+                                entry=entry.index,
+                                instance=instance.index,
+                                child=old_child,
+                                detail="retired dead/unverified child on resume for already-terminal entry",
+                            )
+                        else:
+                            instance.status = "pending"
+                            instance.error = None
+                            instance.answer = None
+                            instance.provisional = False
+                            instance.capture_failed = False
+                            instance.rate_limit_streak = 0
+                            instance.retry_base = instance.attempt
+                            instance.infra_respawned = False
+                            entry.status = "running"
+                            entry.error = None
+                            entry.needs_verify = False
+                            state.error = None
+                            self._event(
+                                run,
+                                "readmitted",
+                                node=state_id,
+                                entry=entry.index,
+                                instance=instance.index,
+                                child=old_child,
+                                detail="resume retired dead/unverified child and re-admitted the entry",
+                            )
                     else:
                         self._event(
                             run,
@@ -3082,7 +3119,8 @@ class FactoryExecutor:
                     instance.rate_limit_streak = 0
                     instance.retry_base = instance.attempt
                     instance.infra_respawned = False
-                    instance.factory_task_activity = None
+                    if instance.child_id is None:
+                        instance.factory_task_activity = None
                     instance.hold_announced = False
                     instance.repair_sent = False
                     instance.deadline = None
