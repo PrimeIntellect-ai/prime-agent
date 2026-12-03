@@ -4243,7 +4243,8 @@ async fn a_bot_inside_a_bot_labels_and_credentials_its_children() {
 async fn a_plain_bot_gets_the_sandbox_api_rule_and_prime_cli_config() {
     let (dir, platform, manager) = setup();
     guest_auth(dir.path());
-    let spawned = manager.spawn(&spec("bot-plain")).await.unwrap();
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    let spawned = manager.spawn(&spec(&bot_id)).await.unwrap();
     assert!(!spawned.bots);
     assert!(spawned.prime_rule, "the record marks the rule");
 
@@ -4278,7 +4279,7 @@ async fn a_plain_bot_gets_the_sandbox_api_rule_and_prime_cli_config() {
 
     // A later wake does not push the rules again.
     let pushes = platform.state().rule_updates.len();
-    manager.ensure_running("bot-plain").await.unwrap();
+    manager.ensure_running(&bot_id).await.unwrap();
     assert_eq!(platform.state().rule_updates.len(), pushes);
 }
 
@@ -4288,8 +4289,9 @@ async fn a_plain_bot_gets_the_sandbox_api_rule_and_prime_cli_config() {
 #[tokio::test(start_paused = true)]
 async fn a_wake_pushes_the_sandbox_api_rule_to_an_old_record_once() {
     let (dir, platform, manager) = setup();
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
     // Spawned while the owner held no key: no sandbox API rule.
-    let spawned = manager.spawn(&spec("bot-old")).await.unwrap();
+    let spawned = manager.spawn(&spec(&bot_id)).await.unwrap();
     let sandbox_id = spawned.sandbox_id.clone().unwrap();
     assert!(!spawned.prime_rule);
     assert!(!platform.state().creates[0]
@@ -4312,7 +4314,7 @@ async fn a_wake_pushes_the_sandbox_api_rule_to_an_old_record_once() {
         .to_string(),
     )
     .unwrap();
-    let woken = manager.ensure_running("bot-old").await.unwrap();
+    let woken = manager.ensure_running(&bot_id).await.unwrap();
     assert!(woken.prime_rule, "the push marked the rule");
     let updates = platform.state().rule_updates.clone();
     assert_eq!(updates.len(), 1, "one rules push");
@@ -4326,7 +4328,7 @@ async fn a_wake_pushes_the_sandbox_api_rule_to_an_old_record_once() {
     );
 
     // The marker the push left stops the next wake from pushing again.
-    manager.ensure_running("bot-old").await.unwrap();
+    manager.ensure_running(&bot_id).await.unwrap();
     assert_eq!(platform.state().rule_updates.len(), 1, "no second push");
 }
 
@@ -4336,7 +4338,8 @@ async fn a_wake_pushes_the_sandbox_api_rule_to_an_old_record_once() {
 async fn a_rules_refresh_writes_a_plain_bots_prime_cli_config() {
     let (dir, platform, manager) = setup();
     guest_auth(dir.path());
-    manager.spawn(&spec("bot-refresh")).await.unwrap();
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    manager.spawn(&spec(&bot_id)).await.unwrap();
 
     assert!(manager.refresh_network_rules().await.is_empty());
     let execs = platform.state().execs.clone();
@@ -4408,7 +4411,8 @@ async fn a_nested_rules_refresh_keeps_the_inherited_rules() {
     let (dir, platform, manager) = setup();
     nested_context(dir.path(), "bot-a", "owner-9");
     guest_auth(dir.path());
-    let spawned = manager.spawn(&spec("bot-child")).await.unwrap();
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    let spawned = manager.spawn(&spec(&bot_id)).await.unwrap();
     let sandbox = spawned.sandbox_id.clone().unwrap();
     let puts = platform.state().secret_puts;
 
@@ -4428,7 +4432,58 @@ async fn a_nested_rules_refresh_keeps_the_inherited_rules() {
         "the pushed hosts: {:?}",
         updates[0].1
     );
-    assert!(manager.get("bot-child").unwrap().prime_rule);
+    assert!(manager.get(&bot_id).unwrap().prime_rule);
+}
+
+/// A `/secrets` refresh inside a bot strips a provider the inherited set
+/// no longer carries: the child keeps running, its rules lose the revoked
+/// host, and the spawn gate still refuses a new child on it.
+#[tokio::test(start_paused = true)]
+async fn a_nested_rules_refresh_strips_a_revoked_provider() {
+    let (dir, platform, manager) = setup();
+    nested_context(dir.path(), "bot-a", "owner-9");
+    guest_auth(dir.path());
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    manager.spawn(&spec(&bot_id)).await.unwrap();
+
+    // The owner revokes the child's provider: its host leaves the
+    // inherited set.
+    let path = super::nested::NestedContext::path_in(dir.path());
+    let mut context: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    context["networkRules"]
+        .as_object_mut()
+        .unwrap()
+        .remove("api.pinference.ai");
+    std::fs::write(&path, context.to_string()).unwrap();
+
+    // The refresh still applies: the child's rules lose the revoked host
+    // and keep the inherited sandbox API one.
+    assert!(manager.refresh_network_rules().await.is_empty());
+    let updates = platform.state().rule_updates.clone();
+    assert_eq!(updates.len(), 1, "one rules push: {updates:?}");
+    assert!(
+        !updates[0].1.contains(&"api.pinference.ai".to_string()),
+        "the revoked host is stripped: {:?}",
+        updates[0].1
+    );
+    assert!(
+        updates[0]
+            .1
+            .contains(&super::credentials::sandbox_api_host()),
+        "the sandbox API host stays: {:?}",
+        updates[0].1
+    );
+
+    // The spawn gate still refuses a new child on the revoked provider.
+    let next = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    let refused = manager.spawn(&spec(&next)).await.expect_err("refused");
+    assert!(
+        refused
+            .to_string()
+            .contains("cannot spawn a bot on prime-inference"),
+        "{refused}"
+    );
 }
 
 /// A nested child's prime CLI config comes from its parent bot's own
@@ -4458,7 +4513,8 @@ async fn a_nested_child_gets_its_parents_prime_cli_config_without_the_key() {
     let manager = BotManager::new(&agent, Arc::clone(&platform) as Arc<dyn BotPlatform>).unwrap();
     nested_context(&agent, "bot-a", "owner-9");
     guest_auth(&agent);
-    manager.spawn(&spec("bot-child")).await.unwrap();
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    manager.spawn(&spec(&bot_id)).await.unwrap();
 
     let config = platform
         .state()

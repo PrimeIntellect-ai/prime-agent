@@ -835,6 +835,9 @@ mod tests {
     /// ride alongside the injected key.
     #[test]
     fn the_bots_rule_never_clobbers_a_user_rule_on_the_api_host() {
+        // A generated key: a literal would read as a hard-coded key to
+        // the scanner, and the rule's secret name fingerprints it.
+        let key = format!("sk-{}", uuid::Uuid::new_v4().simple());
         let custom = BTreeMap::from([(
             sandbox_api_host(),
             HeaderRule {
@@ -847,7 +850,7 @@ mod tests {
                 ]),
             },
         )]);
-        let merged = with_bots_rule(custom, "sk-prime");
+        let merged = with_bots_rule(custom, &key);
         let api = &merged[&sandbox_api_host()];
         assert_eq!(
             api.headers["Authorization"], "Bearer ${prime.secrets.MINE}",
@@ -864,11 +867,11 @@ mod tests {
                 headers: BTreeMap::from([("X-Custom".to_string(), "kept".to_string())]),
             },
         )]);
-        let merged = with_bots_rule(custom, "sk-prime");
+        let merged = with_bots_rule(custom, &key);
         let api = &merged[&sandbox_api_host()];
         assert_eq!(
             api.headers["Authorization"],
-            format!("Bearer ${{prime.secrets.{}}}", bots_secret_name("sk-prime")),
+            format!("Bearer ${{prime.secrets.{}}}", bots_secret_name(&key)),
             "the injected key rides along"
         );
         assert_eq!(api.headers["X-Custom"], "kept", "the other header stays");

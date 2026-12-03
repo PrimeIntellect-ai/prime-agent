@@ -603,13 +603,19 @@ impl BotManager {
     /// API rule with one that injects the placeholder itself), else the
     /// current plan with `record`'s provider as the required one (the
     /// bot's own key or login stays required unless the user turned it
-    /// off; then the new rules leave it out).
+    /// off; then the new rules leave it out). The nested set is applied
+    /// without the spawn gate, so a provider the owner revoked is
+    /// stripped from the child's rules, not kept in place.
     async fn refresh_credentials(
         &self,
         record: &BotRecord,
     ) -> Result<(GuestCredentials, Vec<String>, Option<String>)> {
         if let Some(context) = super::nested::NestedContext::read(&self.agent_dir) {
-            let (credentials, logins) = self.nested_credentials(&context, record, record.github)?;
+            // No spawn gate here: a refresh strips what the inherited set
+            // no longer carries, so a provider the owner revoked leaves
+            // the child's rules instead of keeping them in place.
+            let (credentials, logins) =
+                self.nested_credentials(&context, record, record.github, false)?;
             return Ok((credentials, logins, None));
         }
         let provider = guest_provider(record).to_string();
@@ -2856,7 +2862,7 @@ impl BotManager {
         github: bool,
     ) -> Result<(GuestCredentials, Vec<String>, Option<String>)> {
         if let Some(context) = super::nested::NestedContext::read(&self.agent_dir) {
-            let (credentials, logins) = self.nested_credentials(&context, record, github)?;
+            let (credentials, logins) = self.nested_credentials(&context, record, github, true)?;
             return Ok((credentials, logins, None));
         }
         self.credentials_for(record, Some(guest_provider(record)), github)
@@ -3065,13 +3071,16 @@ impl BotManager {
 
     /// The credentials a bot passes its children: this sandbox's rules
     /// minus the per-bot pause rules, and this guest's own auth and MCP
-    /// settings. The child's model must run on one of the injected
-    /// providers.
+    /// settings. With `check_provider`, the spawn gate refuses a child
+    /// whose model runs on a provider this sandbox holds no credentials
+    /// for; a refresh passes `false`, so it strips what the inherited set
+    /// no longer carries instead of keeping a revoked rule in place.
     fn nested_credentials(
         &self,
         context: &super::nested::NestedContext,
         record: &BotRecord,
         github: bool,
+        check_provider: bool,
     ) -> Result<(GuestCredentials, Vec<String>)> {
         let auth_json = read_guest_json(&self.agent_dir, "auth.json");
         // The login dependencies the children carry: the guest auth's
@@ -3121,7 +3130,7 @@ impl BotManager {
         }
         let credible = injected.contains(&provider)
             && (hosts.is_empty() || hosts.iter().any(|host| network_rules.contains_key(host)));
-        if !credible {
+        if !credible && check_provider {
             let known = if injected.is_empty() {
                 "none are".to_string()
             } else {
