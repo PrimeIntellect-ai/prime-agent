@@ -62,6 +62,7 @@ _MISSING = object()
 _SETTINGS_LOCK_STALE_SECONDS = 10.0
 _SETTINGS_LOCK_MAX_ATTEMPTS = 10
 _SETTINGS_LOCK_RETRY_SECONDS = 0.02
+_MAX_PROJECT_SETTINGS_BYTES = 4 * 1024 * 1024
 
 _lock = threading.Lock()
 _hook_registered = False
@@ -277,6 +278,15 @@ def _protected_project_settings_paths() -> tuple[str, ...]:
     return tuple(resolved)
 
 
+def _is_global_settings_path(path_str: str) -> bool:
+    keys = _path_keys(path_str, expand_user=True)
+    if keys is None:
+        return False
+    logical, canonical = keys
+    global_paths = _protected_global_settings_paths()
+    return logical in global_paths or canonical in global_paths
+
+
 def _is_protected_settings_keys(logical: str, canonical: str) -> bool:
     global_paths = _protected_global_settings_paths()
     if logical in global_paths or canonical in global_paths:
@@ -371,13 +381,30 @@ def _parse_serde_json_int(token: str) -> int:
     return value
 
 
+def _validate_utf8_json_strings(value: Any) -> None:
+    if isinstance(value, str):
+        value.encode("utf-8")
+        return
+    if isinstance(value, list):
+        for item in value:
+            _validate_utf8_json_strings(item)
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if isinstance(key, str):
+                key.encode("utf-8")
+            _validate_utf8_json_strings(item)
+
+
 def _parse_strict_settings_json(content: str) -> Any:
-    return json.loads(
+    parsed = json.loads(
         content,
         parse_constant=_reject_json_constant,
         parse_float=_parse_finite_json_float,
         parse_int=_parse_serde_json_int,
     )
+    _validate_utf8_json_strings(parsed)
+    return parsed
 
 
 def check_settings_edit(
@@ -551,6 +578,10 @@ def write_checked_text(
             display_path=label,
         )
         encoded = new_content.encode(encoding)
+        if len(encoded) > _MAX_PROJECT_SETTINGS_BYTES and not _is_global_settings_path(path_str):
+            raise PermissionError(
+                f"Refused to edit {label}: project settings file exceeds {_MAX_PROJECT_SETTINGS_BYTES} bytes."
+            )
         try:
             written_utf8 = encoded.decode("utf-8")
         except UnicodeDecodeError as exc:

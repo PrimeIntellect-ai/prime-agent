@@ -1205,6 +1205,8 @@ class ProtectedSettingsWriteGateTest(unittest.TestCase):
             '{"theme": "dark", "bots": {"enabled": false}, "limit": 1e999}',
             '{"theme": "dark", "bots": {"enabled": false}, "limit": -1e999}',
             f'{{"theme": "dark", "bots": {{"enabled": false}}, "limit": {"9" * 400}}}',
+            '{"theme": "dark", "bots": {"enabled": false}, "note": "\\ud800"}',
+            '{"theme": "dark", "bots": {"enabled": false}, "\\ud800": "bad-key"}',
         ):
             with self.assertRaises(PermissionError, msg=bad_payload):
                 file_guard.write_checked_text(self.settings, bad_payload)
@@ -1216,6 +1218,18 @@ class ProtectedSettingsWriteGateTest(unittest.TestCase):
         )
         file_guard.write_checked_text(self.settings, ok_payload)
         self.assertEqual(self.settings.read_text(encoding="utf-8"), ok_payload)
+
+    def test_oversized_project_settings_rejected_before_write(self) -> None:
+        repo = self.tmp / "repo-oversized"
+        proj_settings = repo / ".prime" / "settings.json"
+        proj_settings.parent.mkdir(parents=True, exist_ok=True)
+        initial = '{"theme": "dark", "bots": {"enabled": false}}\n'
+        self._seed(proj_settings, initial)
+
+        oversized = '{"theme": "dark", "bots": {"enabled": false}, "pad": "' + ("a" * (4 * 1024 * 1024)) + '"}'
+        with self.assertRaises(PermissionError):
+            file_guard.write_checked_text(proj_settings, oversized)
+        self.assertEqual(proj_settings.read_text(encoding="utf-8"), initial)
 
 
 if __name__ == "__main__":
