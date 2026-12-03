@@ -176,6 +176,15 @@ PY
 if [ -n "${BOT_AUTH_JSON:-}" ] && { [ -n "${BOT_AUTH_OVERWRITE:-}" ] || [ ! -s "$HOME/.prime/agent/auth.json" ]; }; then
   (umask 077; printf '%s' "$BOT_AUTH_JSON" >"$HOME/.prime/agent/auth.json")
 fi
+if [ -n "${BOT_PRIME_CONFIG:-}" ]; then
+  # The prime CLI's config: the placeholder key only, which the sandbox
+  # API header rule swaps for the real key outside the VM. The write is
+  # unconditional, so a key a guest command stored there never survives
+  # a wake.
+  mkdir -p "$HOME/.prime"
+  (umask 077; printf '%s' "$BOT_PRIME_CONFIG" >"$HOME/.prime/config.json")
+  chmod 600 "$HOME/.prime/config.json"
+fi
 python3 -c "$BOT_SETTINGS_PY"
 if [ -f "${PLATFORM_CA:-}" ]; then
   # The platform terminates TLS for the rule hosts (model APIs, GitHub, MCP
@@ -332,6 +341,34 @@ temp = nested + ".tmp" + str(os.getpid())
 with open(temp, "w") as file:
     file.write(os.environ["BOT_NESTED_JSON"])
 os.replace(temp, nested)
+if os.environ.get("BOT_PRIME_CONFIG"):
+    # The prime CLI's config: the placeholder key only, which the sandbox
+    # API header rule swaps for the real key outside the VM.
+    config = os.path.join(home, ".prime", "config.json")
+    os.makedirs(os.path.dirname(config), exist_ok=True)
+    temp = config + ".tmp" + str(os.getpid())
+    handle = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(handle, "w") as file:
+        file.write(os.environ["BOT_PRIME_CONFIG"])
+    os.replace(temp, config)
+PY
+"#;
+
+/// Writes a running plain bot's prime CLI config: the placeholder key
+/// the sandbox API header rule swaps for the real key outside the VM.
+/// The same write the bootstrap and the spawns grant perform, for a bot
+/// whose rules a `/secrets` refresh just updated.
+pub(super) const PRIME_CONFIG_SCRIPT: &str = r#"set -euo pipefail
+export HOME="${HOME:-/root}"
+python3 - <<'PY'
+import os
+path = os.path.join(os.environ["HOME"], ".prime", "config.json")
+os.makedirs(os.path.dirname(path), exist_ok=True)
+temp = path + ".tmp" + str(os.getpid())
+handle = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(handle, "w") as file:
+    file.write(os.environ["BOT_PRIME_CONFIG"])
+os.replace(temp, path)
 PY
 "#;
 
@@ -590,25 +627,52 @@ impl BotManager {
             let provider = guest_provider(&record).to_string();
             let required = self.injects(&provider).await.then_some(provider.as_str());
             let outcome = match self.credentials_for(&record, required, record.github).await {
-                Ok((credentials, logins, relay_host)) => self
-                    .platform
-                    .set_network_rules(&sandbox_id, &credentials.network_rules)
-                    .await
-                    .map(|()| (credentials.network_rules, logins, relay_host))
-                    .map_err(anyhow::Error::from),
+                Ok((credentials, logins, relay_host)) => {
+                    let prime_config = credentials.prime_config_json.clone();
+                    let prime_rule = credentials
+                        .network_rules
+                        .contains_key(&super::credentials::sandbox_api_host());
+                    match self
+                        .platform
+                        .set_network_rules(&sandbox_id, &credentials.network_rules)
+                        .await
+                    {
+                        Ok(()) => Ok((
+                            credentials.network_rules,
+                            logins,
+                            relay_host,
+                            prime_config,
+                            prime_rule,
+                        )),
+                        Err(error) => Err(anyhow::Error::from(error)),
+                    }
+                }
                 Err(error) => Err(error),
             };
             let mut credentials_rules = None;
             match outcome {
-                Ok((rules, logins, relay_host)) => {
+                Ok((rules, logins, relay_host, prime_config, prime_rule)) => {
                     // The refresher follows the logins the new rules carry,
                     // and the relay host they now carry.
                     record.logins = logins;
                     record.pause_rule_host = relay_host;
+                    record.prime_rule = prime_rule;
                     let running = record.status == BotStatus::Running;
                     let watch = running && !record.logins.is_empty();
                     if record.bots {
                         credentials_rules = Some(rules);
+                    } else if running {
+                        // A plain running bot gets its guest prime CLI
+                        // config written to match the rules this refresh
+                        // just set; a paused one gets it from the
+                        // bootstrap at its next wake.
+                        if let Some(config) = prime_config {
+                            if let Err(error) =
+                                self.write_guest_prime_config(&sandbox_id, &config).await
+                            {
+                                failures.push(format!("{}: {error:#}", record.name));
+                            }
+                        }
                     }
                     if let Err(error) = self.commit(&record) {
                         failures.push(format!("{}: {error:#}", record.name));
@@ -668,17 +732,22 @@ impl BotManager {
             max_memory_gb,
             network_rules: rules,
         };
-        let team = self.sandbox_key_and_team().await?.1;
+        let owner_prime = self.owner_prime().await?;
         let prime = serde_json::to_value(pa_core::auth::AuthCredential::ApiKey {
             key: super::credentials::GUEST_API_KEY_PLACEHOLDER.to_string(),
-            prime_team: team,
+            prime_team: owner_prime.team.clone(),
         })?;
+        let prime_config = super::credentials::guest_prime_config(
+            owner_prime.cli_config.as_ref(),
+            owner_prime.team.as_ref(),
+        );
         let env = BTreeMap::from([
             (
                 "BOT_NESTED_JSON".to_string(),
                 serde_json::to_string(&context)?,
             ),
             ("BOT_PRIME_RECORD".to_string(), prime.to_string()),
+            ("BOT_PRIME_CONFIG".to_string(), prime_config.to_string()),
         ]);
         let output = self
             .exec_ready(
@@ -690,6 +759,24 @@ impl BotManager {
             )
             .await?;
         check_exit("refresh the bot's nested context", &output)?;
+        Ok(())
+    }
+
+    /// Write a running bot's guest prime CLI config (`config`): the
+    /// placeholder-key document the bootstrap writes at spawn, for a bot
+    /// whose rules a `/secrets` refresh just updated.
+    async fn write_guest_prime_config(&self, sandbox_id: &str, config: &Value) -> Result<()> {
+        let env = BTreeMap::from([("BOT_PRIME_CONFIG".to_string(), config.to_string())]);
+        let output = self
+            .exec_ready(
+                sandbox_id,
+                PRIME_CONFIG_SCRIPT,
+                &env,
+                None,
+                Instant::now() + OPERATION_BUDGET,
+            )
+            .await?;
+        check_exit("write the bot's prime CLI config", &output)?;
         Ok(())
     }
 
@@ -841,6 +928,8 @@ impl BotManager {
             // `ensure_running_locked`, once, only when a relay is set.
             pause_token: None,
             pause_rule_host: None,
+            // The create sets it from the credentials it applies.
+            prime_rule: false,
             bots: spec.bots,
             parent_bot_id: super::nested::NestedContext::read(&self.agent_dir)
                 .map(|context| context.bot_id),
@@ -1334,6 +1423,9 @@ impl BotManager {
                 .set_network_rules(&sandbox_id, &credentials.network_rules)
         })
         .await?;
+        record.prime_rule = credentials
+            .network_rules
+            .contains_key(&super::credentials::sandbox_api_host());
         // The refresher follows the logins the new rules carry, so a newly
         // injected login keeps refreshing (as `refresh_network_rules` does).
         record.logins = logins;
@@ -1628,14 +1720,21 @@ impl BotManager {
         record.sandbox_id = Some(sandbox.id.clone());
         record.status = BotStatus::Running;
         record = self.commit(&record)?;
-        // A reused sandbox whose rules predate the relay gets fresh ones
-        // before the bootstrap arms the guest's self-pause; without them
-        // every pause request would authenticate with the placeholder
-        // and fail. A sandbox this wake created already carries the rule
-        // (its create applied the fresh credentials). A failed push
-        // leaves the stale marker, so the next wake retries.
+        // A reused sandbox whose rules predate a change gets fresh ones
+        // before the bootstrap writes the guest files that match them:
+        // the relay's pause rule (without it every pause request would
+        // authenticate with the placeholder and fail), and the sandbox
+        // API rule a bot spawned before that rule reached every bot
+        // never carried (without it the guest's prime CLI config, which
+        // the bootstrap writes, would send a placeholder nobody
+        // replaces). A sandbox this wake created already carries the
+        // fresh rules. A failed push leaves the stale marker, so the
+        // next wake retries.
         let mut logins_changed = false;
-        if relay_host.is_some() && record.pause_rule_host != relay_host && reused {
+        let prime_rule_due = reused && !record.prime_rule && self.owner_prime().await.is_ok();
+        if (relay_host.is_some() && record.pause_rule_host != relay_host && reused)
+            || prime_rule_due
+        {
             let previous_logins = record.logins.clone();
             // Best effort, like the registration: a credentials failure
             // must not block the wake (the sandbox keeps its old rules
@@ -1738,6 +1837,9 @@ impl BotManager {
         .await?;
         record.logins = logins;
         record.pause_rule_host = relay_host;
+        record.prime_rule = credentials
+            .network_rules
+            .contains_key(&super::credentials::sandbox_api_host());
         Ok(())
     }
 
@@ -2220,9 +2322,12 @@ impl BotManager {
             self.guest_credentials(record, record.github).await?;
         record.logins = logins;
         // The created sandbox's rules are the fresh credentials'; mark
-        // the relay host they carry, so a later wake pushes only when
-        // the relay changes.
+        // the relay host and the sandbox API rule they carry, so a later
+        // wake pushes only when something changes.
         record.pause_rule_host = relay_host;
+        record.prime_rule = credentials
+            .network_rules
+            .contains_key(&super::credentials::sandbox_api_host());
         // Inside a bot, the labels name the Mac owner (so its bot list and
         // bots.maxBots count the children) and the spawning bot (so the
         // tree and the delete cascade find them).
@@ -2449,6 +2554,15 @@ impl BotManager {
         };
         if let Some(auth) = guest.as_ref().and_then(|guest| guest.auth_json.as_ref()) {
             env.insert("BOT_AUTH_JSON".to_string(), auth.to_string());
+        }
+        // The guest's prime CLI config, present when the sandbox API
+        // header rule is active: the placeholder key the platform swaps
+        // for the real one outside the VM.
+        if let Some(config) = guest
+            .as_ref()
+            .and_then(|guest| guest.prime_config_json.as_ref())
+        {
+            env.insert("BOT_PRIME_CONFIG".to_string(), config.to_string());
         }
         if record.bots {
             // The nested-spawn context: the guest writes it next to its
@@ -2741,21 +2855,57 @@ impl BotManager {
         let mut logins = self.logins.prepare(provider.unwrap_or_default()).await?;
         let key_provider =
             provider.filter(|provider| !logins.providers.iter().any(|login| login == provider));
-        // The relay pause rule is inserted below, so its host counts
-        // against the platform's rule-host limit from the start: a full
-        // plan must not send one host past the limit on create, on a wake
-        // push, or on a `/secrets` refresh.
+        // The owner's Prime credential: its key rides every bot's sandbox
+        // API header rule (the platform swaps the guest's placeholder for
+        // it outside the VM), so `prime` works inside any properly
+        // spawned bot, at any depth. A plain bot whose owner holds no key
+        // runs without the rule; a bot that spawns bots always needs it.
+        let prime = match self.owner_prime().await {
+            Ok(prime) => Some(prime),
+            Err(error) if record.bots => return Err(error),
+            Err(error) => {
+                eprintln!(
+                    "bot credentials: the Prime API key could not be read; the bot runs \
+                     without prime CLI access: {error:#}"
+                );
+                None
+            }
+        };
+        // The relay pause rule and the sandbox API rule are inserted
+        // below, so their hosts count against the platform's rule-host
+        // limit from the start: a full plan must not send one host past
+        // the limit on create, on a wake push, or on a `/secrets` refresh.
         let relay = self.relay_settings().await;
         let relay_rule_sized = relay.rule_host().is_some() && record.pause_token.is_some();
         let mut credentials = retry(|| {
             self.platform.credentials(
                 key_provider,
                 github,
-                logins.rules.len() + usize::from(relay_rule_sized),
+                logins.rules.len() + usize::from(relay_rule_sized) + usize::from(prime.is_some()),
             )
         })
         .await?;
         credentials.network_rules.extend(logins.rules);
+        if let Some(prime) = &prime {
+            // The sandbox API rule goes in before the MCP hosts are
+            // fitted, so it counts against the platform's host limit; a
+            // rule the user configured on that host keeps its headers.
+            // The secret the rule references is ensured here, so every
+            // bot that gets the rule can fill it.
+            self.platform
+                .put_secret(
+                    &super::credentials::bots_secret_name(&prime.key),
+                    &prime.key,
+                    "Prime Agent bot sandbox credential",
+                )
+                .await?;
+            let rules = std::mem::take(&mut credentials.network_rules);
+            credentials.network_rules = super::credentials::with_bots_rule(rules, &prime.key);
+            credentials.prime_config_json = Some(super::credentials::guest_prime_config(
+                prime.cli_config.as_ref(),
+                prime.team.as_ref(),
+            ));
+        }
         let mut relay_rule_host = None;
         // The relay pause rule: the relay's host only, carrying the bot's
         // per-bot token, whose platform secret was written once at the
@@ -2877,26 +3027,23 @@ impl BotManager {
             credentials.auth_json = Some(Value::Object(auth));
         }
         if record.bots {
-            let (key, team) = self.sandbox_key_and_team().await?;
-            self.platform
-                .put_secret(
-                    &super::credentials::bots_secret_name(&key),
-                    &key,
-                    "Prime Agent bot sandbox credential (nested bots)",
-                )
-                .await?;
-            let rules = std::mem::take(&mut credentials.network_rules);
-            credentials.network_rules = super::credentials::with_bots_rule(rules, &key);
+            // A bot that spawns bots also gets the Prime Inference
+            // placeholder record in its guest auth, so its guest daemon
+            // builds a sandbox client whose Authorization the platform
+            // replaces.
+            let prime = prime
+                .as_ref()
+                .expect("a bot that spawns bots read its owner's Prime key");
             credentials.auth_json = Some(super::credentials::ensure_prime_inference(
                 credentials.auth_json,
-                team.as_ref(),
+                prime.team.as_ref(),
             ));
         }
         Ok((credentials, providers, relay_rule_host))
     }
 
     /// The credentials a bot passes its children: this sandbox's rules
-    /// minus the sandbox API rule, and this guest's own auth and MCP
+    /// minus the per-bot pause rules, and this guest's own auth and MCP
     /// settings. The child's model must run on one of the injected
     /// providers.
     fn nested_credentials(
@@ -2964,6 +3111,27 @@ impl BotManager {
                  credentials; the injected providers are: {known}"
             );
         }
+        // The child's guest prime CLI config: this sandbox's own
+        // `~/.prime/config.json` (already placeholder-only) with the key
+        // forced to the placeholder again, so no value a rogue guest
+        // wrote there ever reaches a child. A parent whose config is
+        // missing (spawned before this write existed) falls back to its
+        // auth record's team.
+        let parent_config = super::credentials::read_prime_cli_config_document(
+            &self
+                .agent_dir
+                .parent()
+                .unwrap_or(&self.agent_dir)
+                .join("config.json"),
+        );
+        let team = auth_json
+            .as_ref()
+            .and_then(|auth| auth.get("prime-inference"))
+            .and_then(|record| record.get("primeTeam"))
+            .cloned()
+            .and_then(|team| {
+                serde_json::from_value::<pa_core::auth::PrimeTeamCredential>(team).ok()
+            });
         Ok((
             GuestCredentials {
                 network_rules,
@@ -2973,15 +3141,20 @@ impl BotManager {
                     .filter(|servers| !servers.as_object().is_some_and(serde_json::Map::is_empty)),
                 mcp_connections: read_guest_json(&self.agent_dir, "mcp-connections.json"),
                 auth_json,
+                prime_config_json: Some(super::credentials::guest_prime_config(
+                    parent_config.as_ref(),
+                    team.as_ref(),
+                )),
             },
             logins,
         ))
     }
 
-    /// The owner's sandbox API key and its team, read off the runtime.
-    async fn sandbox_key_and_team(
-        &self,
-    ) -> Result<(String, Option<pa_core::auth::PrimeTeamCredential>)> {
+    /// The owner's Prime credential pieces a bot's guest carries, read
+    /// off the runtime: the sandbox API key (which only ever becomes a
+    /// platform secret), its billing team, and the prime CLI's config
+    /// document.
+    async fn owner_prime(&self) -> Result<OwnerPrime> {
         let agent_dir = self.agent_dir.clone();
         tokio::task::spawn_blocking(move || {
             let mut auth = pa_core::auth::AuthStorage::create(&agent_dir);
@@ -2993,7 +3166,15 @@ impl BotManager {
                          PRIME_API_KEY."
                     )
                 })?;
-            Ok((key, super::credentials::effective_prime_team_of(&mut auth)))
+            let team = super::credentials::effective_prime_team_of(&mut auth);
+            let cli_config = super::credentials::read_prime_cli_config_document(
+                &pa_core::auth::default_prime_cli_config_path(),
+            );
+            Ok(OwnerPrime {
+                key,
+                team,
+                cli_config,
+            })
         })
         .await
         .context("the Prime credential read failed")?
@@ -3344,6 +3525,18 @@ fn pause_secret_name(bot_id: &str) -> String {
     )
 }
 
+/// The owner's Prime credential pieces a bot's guest carries.
+struct OwnerPrime {
+    /// The sandbox API key: provisioned as a platform secret and injected
+    /// by the sandbox API header rule, never written inside a sandbox.
+    key: String,
+    /// The team the key bills to.
+    team: Option<pa_core::auth::PrimeTeamCredential>,
+    /// The prime CLI's config document (`~/.prime/config.json`), whose
+    /// non-secret fields the guest's config preserves.
+    cli_config: Option<Value>,
+}
+
 fn bootstrap_env(record: &BotRecord, self_pause: &SelfPauseSettings) -> BTreeMap<String, String> {
     // The model and thinking seed a NEW session only: the guest client
     // drops them when it reopens an existing session file, because that
@@ -3442,6 +3635,7 @@ fn copy_lifecycle(from: &BotRecord, to: &mut BotRecord) {
     to.logins.clone_from(&from.logins);
     to.pause_token.clone_from(&from.pause_token);
     to.pause_rule_host.clone_from(&from.pause_rule_host);
+    to.prime_rule = from.prime_rule;
     to.bots = from.bots;
 }
 
@@ -3527,6 +3721,7 @@ fn child_record(
         // The record adds the open interval from `status_since` itself.
         running_ms,
         pause_token: existing.pause_token,
+        prime_rule: existing.prime_rule,
         // The guest row carries the child's size; an older guest's row
         // keeps what the registry already holds.
         cpu: field("cpu")
@@ -3579,6 +3774,9 @@ fn rebuilt_record(bot_id: &str, sandbox: &BotSandbox) -> BotRecord {
         // A rebuilt record gets a fresh one at its next wake.
         pause_token: None,
         pause_rule_host: None,
+        // The lost record's marker is unknown; the next wake pushes the
+        // fresh rules once, then the marker holds again.
+        prime_rule: false,
         parent_bot_id: label_value(&sandbox.labels, &format!("{BOT_LABEL}-parent:")),
         pause_at: None,
         pause_held: false,

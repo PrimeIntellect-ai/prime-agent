@@ -108,6 +108,12 @@ pub struct BotRecord {
     /// no relay rule. A wake whose relay host differs pushes fresh rules.
     #[serde(default)]
     pub pause_rule_host: Option<String>,
+    /// The sandbox's rules carry the sandbox API header rule (the
+    /// `api.primeintellect.ai` key injection). A record from before that
+    /// rule reached every bot reads `false`, so its next wake pushes
+    /// fresh rules once the owner holds a Prime key.
+    #[serde(default)]
+    pub prime_rule: bool,
     /// The bot may spawn its own bots (the `bots=True` spawn flag).
     #[serde(default)]
     pub bots: bool,
