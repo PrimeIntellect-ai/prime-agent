@@ -141,10 +141,11 @@ pub fn mcp_secret_name(provider: &str, endpoint: &str, owner: &str) -> String {
     format!("PRIME_AGENT_LOGIN_{id}_{id_hash}_{endpoint_hash}_{owner}")
 }
 
-/// The MCP login secret name without its endpoint qualifier. Rules a
-/// sandbox created before the endpoint-qualified name still read it, so
-/// the fresh token is written under both names until every rule moved.
-fn mcp_secret_name_without_endpoint(provider: &str, owner: &str) -> String {
+/// The MCP login secret name before it carried the endpoint. Rules a
+/// sandbox created before that change still name it, so the fresh token
+/// is written under both names until every rule moved.
+#[must_use]
+pub fn legacy_mcp_secret_name(provider: &str, owner: &str) -> String {
     let id = mcp_name_part(provider);
     let id_hash = super::sha256_hex(provider.as_bytes())[..8].to_ascii_uppercase();
     format!("PRIME_AGENT_LOGIN_{id}_{id_hash}_{owner}")
@@ -387,7 +388,7 @@ fn mcp_injection(
     // Rules that predate the endpoint-qualified name keep reading the
     // unqualified secret, so the fresh token is written under both
     // names until every rule moved.
-    let unqualified = mcp_secret_name_without_endpoint(provider, owner);
+    let unqualified = legacy_mcp_secret_name(provider, owner);
     Some(LoginInjection {
         provider: provider.to_string(),
         rules: rule(
@@ -439,7 +440,14 @@ pub fn read_login(
         return Login::Fresh(credential);
     }
     // Due from here on: the refresh runs when the token expires before then.
-    let due_at = now + REFRESH_MARGIN_MS.max((expires - obtained) / 4);
+    // Once a token is already expired, any peer-refreshed credential valid
+    // beyond `REFRESH_MARGIN_MS` satisfies the gate without double-spending a
+    // rotating refresh token.
+    let due_at = if expires <= now {
+        now.saturating_add(REFRESH_MARGIN_MS)
+    } else {
+        now.saturating_add(REFRESH_MARGIN_MS.max(expires.saturating_sub(obtained) / 4))
+    };
     match auth.refresh_oauth_ahead(provider, due_at) {
         // A token valid now is fresh, even when it expires before the
         // next due date: the refresh ran, and reading it as stale would
@@ -893,10 +901,24 @@ impl Logins {
         let flight = Arc::clone(lock(&self.flights).entry(provider.to_string()).or_default());
         let _flight = flight.lock().await;
         let now = now_ms();
-        let obtained = lock(&self.state).seen.get(provider).map(|(_, at)| *at);
+        let seen = lock(&self.state).seen.get(provider).cloned();
         let (auth, owned) = (Arc::clone(&self.auth), provider.to_string());
         let login = tokio::task::spawn_blocking(move || {
-            read_login(&mut auth(&owned), &owned, obtained, now)
+            let mut storage = auth(&owned);
+            // Reuse `seen_at` only while `auth.json` still holds the same
+            // access token: if a peer process on the host already refreshed
+            // it, treat the new token as first seen at `now` so we push it to
+            // Prime Secrets without spending another refresh token.
+            let obtained =
+                seen.and_then(|(seen_fp, at)| match storage.get_all().credential(&owned) {
+                    Some(AuthCredential::Oauth { access, .. })
+                        if key_fingerprint(&access) == seen_fp =>
+                    {
+                        Some(at)
+                    }
+                    _ => None,
+                });
+            read_login(&mut storage, &owned, obtained, now)
         })
         .await?;
         let credential = match login {
@@ -1001,12 +1023,18 @@ mod tests {
 
     use super::*;
     use crate::bots::tests::{spec, FakePlatform};
-    use crate::bots::BotManager;
+    use crate::bots::{BotManager, BotRefresh};
 
     /// An OAuth integration whose refresh hands out the next scripted
     /// credential, or fails when none is scripted.
     #[derive(Default)]
-    struct ScriptedRefresh(Mutex<Option<AuthCredential>>);
+    struct ScriptedRefresh(Mutex<Option<AuthCredential>>, Mutex<usize>);
+
+    impl ScriptedRefresh {
+        fn calls(&self) -> usize {
+            *self.1.lock().unwrap()
+        }
+    }
 
     impl OAuthIntegration for ScriptedRefresh {
         fn api_key_for(&self, _provider: &str, credential: &AuthCredential) -> Option<String> {
@@ -1021,6 +1049,7 @@ mod tests {
             _provider: &str,
             _stored: &AuthStorageData,
         ) -> Result<AuthCredential, String> {
+            *self.1.lock().unwrap() += 1;
             self.0
                 .lock()
                 .unwrap()
@@ -1433,14 +1462,14 @@ mod tests {
             [
                 secret_name("anthropic", "OWNER"),
                 mcp_secret_name("mcp:alpha", "https://alpha.example.org/mcp", "OWNER"),
-                mcp_secret_name_without_endpoint("mcp:alpha", "OWNER"),
+                legacy_mcp_secret_name("mcp:alpha", "OWNER"),
             ]
         );
         // The unqualified secret holds the same fresh token, so a
         // sandbox whose rules predate the endpoint-qualified name keeps
         // working.
         assert_eq!(
-            state.secrets[&mcp_secret_name_without_endpoint("mcp:alpha", "OWNER")],
+            state.secrets[&legacy_mcp_secret_name("mcp:alpha", "OWNER")],
             state.secrets[&mcp_secret_name("mcp:alpha", "https://alpha.example.org/mcp", "OWNER")]
         );
         // The user-declared server is declared in the guest, without its
@@ -1534,7 +1563,7 @@ mod tests {
         assert_eq!(
             injection.secrets[1],
             (
-                mcp_secret_name_without_endpoint("mcp:foo", "OWNER"),
+                legacy_mcp_secret_name("mcp:foo", "OWNER"),
                 "token".to_string()
             )
         );
@@ -1651,5 +1680,442 @@ mod tests {
         let rules = &state.creates[0].network_rules;
         assert!(!rules.contains_key("alpha.example.org"));
         assert!(!rules.contains_key("other.example.org"));
+    }
+
+    fn mcp_oauth_credential(
+        endpoint: &str,
+        token_endpoint: &str,
+        access: &str,
+        refresh: &str,
+        expires: i64,
+    ) -> AuthCredential {
+        AuthCredential::Oauth {
+            access: access.to_string(),
+            refresh: Some(refresh.to_string()),
+            expires,
+            account_id: None,
+            enterprise_url: None,
+            endpoint: Some(endpoint.to_string()),
+            token_endpoint: Some(token_endpoint.to_string()),
+            client_id: Some("notion-client".to_string()),
+            resource: Some(endpoint.to_string()),
+            issuer: Some("https://mcp.notion.com".to_string()),
+            audience_mode: Some("exact".to_string()),
+        }
+    }
+
+    /// An expired `mcp:*` OAuth token with a valid refresh token is refreshed
+    /// on the host and pushed as a fresh access token (never shipping
+    /// `refresh_token` or `tokenEndpoint`). When a peer process on the host
+    /// refreshes `auth.json` to a newer valid token, the next tick pushes the
+    /// peer-refreshed access token without double-spending a refresh token
+    /// against the old token's `seen_at`.
+    #[tokio::test]
+    async fn expired_mcp_oauth_token_refreshes_on_host_and_pushes_fresh_access_token_without_refresh_token(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let platform = Arc::new(FakePlatform::default());
+        let refresh = Arc::new(ScriptedRefresh::default());
+        let endpoint = "https://mcp.notion.com/mcp";
+        let token_endpoint = "https://mcp.notion.com/token";
+        write_auth(
+            dir.path(),
+            "mcp:notion",
+            &mcp_oauth_credential(
+                endpoint,
+                token_endpoint,
+                "notion-access-1",
+                "notion-refresh-1",
+                now_ms() - 5 * MINUTE,
+            ),
+        );
+        *refresh.0.lock().unwrap() = Some(mcp_oauth_credential(
+            endpoint,
+            token_endpoint,
+            "notion-access-2",
+            "notion-refresh-2",
+            now_ms() + 60 * MINUTE,
+        ));
+        let logins = logins(dir.path(), &platform, &refresh);
+        let providers = BTreeSet::from(["mcp:notion".to_string()]);
+
+        logins.tick(&providers).await;
+
+        let name = mcp_secret_name("mcp:notion", endpoint, "OWNER");
+        let legacy = legacy_mcp_secret_name("mcp:notion", "OWNER");
+        {
+            let state = platform.state();
+            assert_eq!(
+                state.secrets.get(&name).map(String::as_str),
+                Some("notion-access-2")
+            );
+            assert_eq!(
+                state.secrets.get(&legacy).map(String::as_str),
+                Some("notion-access-2")
+            );
+            for value in state.secrets.values() {
+                assert!(!value.contains("notion-refresh-1"));
+                assert!(!value.contains("notion-refresh-2"));
+                assert!(!value.contains(token_endpoint));
+            }
+        }
+        assert_eq!(refresh.calls(), 1);
+        assert!(logins.stale(&["mcp:notion".to_string()]).is_empty());
+        assert_eq!(logins.expired("mcp:notion"), None);
+        let AuthCredential::Oauth {
+            access: stored_access,
+            refresh: stored_refresh,
+            ..
+        } = stored(dir.path(), "mcp:notion")
+        else {
+            panic!("stored credential must remain OAuth");
+        };
+        assert_eq!(stored_access, "notion-access-2");
+        assert_eq!(stored_refresh.as_deref(), Some("notion-refresh-2"));
+
+        // Simulate an older `seen_at` from hours ago (e.g. while a bot was
+        // paused), and a peer process on the Mac having refreshed `auth.json`
+        // to a fresh 50-minute token. The next tick must push the peer's
+        // access token without burning another refresh call.
+        lock(&logins.state).seen.insert(
+            "mcp:notion".to_string(),
+            (key_fingerprint("notion-access-2"), now_ms() - 240 * MINUTE),
+        );
+        write_auth(
+            dir.path(),
+            "mcp:notion",
+            &mcp_oauth_credential(
+                endpoint,
+                token_endpoint,
+                "notion-access-3",
+                "notion-refresh-3",
+                now_ms() + 50 * MINUTE,
+            ),
+        );
+        *refresh.0.lock().unwrap() = Some(mcp_oauth_credential(
+            endpoint,
+            token_endpoint,
+            "notion-access-4",
+            "notion-refresh-4",
+            now_ms() + 60 * MINUTE,
+        ));
+
+        logins.tick(&providers).await;
+
+        assert_eq!(
+            refresh.calls(),
+            1,
+            "a peer-refreshed valid token must not trigger a second refresh using the old token's seen_at"
+        );
+        assert_eq!(
+            platform.state().secrets.get(&name).map(String::as_str),
+            Some("notion-access-3"),
+            "the peer-refreshed access token must be pushed to Prime Secrets"
+        );
+    }
+
+    /// A transient refresh failure (near-expiry or expired) must never delete
+    /// the existing MCP platform secret, and a subsequent recovery pushes the
+    /// fresh access token cleanly.
+    #[tokio::test]
+    async fn transient_mcp_oauth_refresh_failure_keeps_existing_platform_secret_and_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let platform = Arc::new(FakePlatform::default());
+        let refresh = Arc::new(ScriptedRefresh::default());
+        let endpoint = "https://mcp.granola.ai/mcp";
+        let token_endpoint = "https://mcp.granola.ai/token";
+        write_auth(
+            dir.path(),
+            "mcp:granola",
+            &mcp_oauth_credential(
+                endpoint,
+                token_endpoint,
+                "granola-access-1",
+                "granola-refresh-1",
+                now_ms() + 60 * MINUTE,
+            ),
+        );
+        let logins = logins(dir.path(), &platform, &refresh);
+        let providers = BTreeSet::from(["mcp:granola".to_string()]);
+        let name = mcp_secret_name("mcp:granola", endpoint, "OWNER");
+        let legacy = legacy_mcp_secret_name("mcp:granola", "OWNER");
+
+        logins.tick(&providers).await;
+        assert_eq!(platform.state().secrets[&name], "granola-access-1");
+
+        // Near-expiry refresh fails transiently: secret stays intact.
+        write_auth(
+            dir.path(),
+            "mcp:granola",
+            &mcp_oauth_credential(
+                endpoint,
+                token_endpoint,
+                "granola-access-1",
+                "granola-refresh-1",
+                now_ms() + 3 * MINUTE,
+            ),
+        );
+        logins.tick(&providers).await;
+        assert_eq!(platform.state().secrets[&name], "granola-access-1");
+        assert_eq!(platform.state().secrets[&legacy], "granola-access-1");
+        assert!(platform.state().secret_deletes.is_empty());
+
+        // Expired refresh fails transiently: existing secret is STILL kept (not deleted)
+        // and auth.json retains the grant for retry.
+        write_auth(
+            dir.path(),
+            "mcp:granola",
+            &mcp_oauth_credential(
+                endpoint,
+                token_endpoint,
+                "granola-access-1",
+                "granola-refresh-1",
+                now_ms() - MINUTE,
+            ),
+        );
+        logins.tick(&providers).await;
+        assert_eq!(platform.state().secrets[&name], "granola-access-1");
+        assert_eq!(platform.state().secrets[&legacy], "granola-access-1");
+        assert!(platform.state().secret_deletes.is_empty());
+        assert!(AuthStorage::create(dir.path())
+            .get_all()
+            .credential("mcp:granola")
+            .is_some());
+
+        // Once the transient outage clears, the next tick refreshes and updates the secret.
+        *refresh.0.lock().unwrap() = Some(mcp_oauth_credential(
+            endpoint,
+            token_endpoint,
+            "granola-access-2",
+            "granola-refresh-2",
+            now_ms() + 60 * MINUTE,
+        ));
+        logins.tick(&providers).await;
+        assert_eq!(platform.state().secrets[&name], "granola-access-2");
+        assert_eq!(platform.state().secrets[&legacy], "granola-access-2");
+        assert!(platform.state().secret_deletes.is_empty());
+        assert!(logins.stale(&["mcp:granola".to_string()]).is_empty());
+        assert_eq!(logins.expired("mcp:granola"), None);
+    }
+
+    /// Resuming a paused bot must refresh expired MCP OAuth tokens and update
+    /// Prime Secrets BEFORE `platform.resume` runs, so the fresh token begins
+    /// propagating across the resume and bootstrap window, and then start the
+    /// periodic refresher once the bot is committed as Running.
+    #[tokio::test]
+    async fn resume_refreshes_expired_mcp_oauth_token_before_resuming_sandbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let platform = Arc::new(FakePlatform::default());
+        let refresh = Arc::new(ScriptedRefresh::default());
+        let endpoint = "https://mcp.notion.com/mcp";
+        let token_endpoint = "https://mcp.notion.com/token";
+        write_auth(
+            dir.path(),
+            "mcp:notion",
+            &mcp_oauth_credential(
+                endpoint,
+                token_endpoint,
+                "notion-1",
+                "notion-r1",
+                now_ms() + 60 * MINUTE,
+            ),
+        );
+        let manager = BotManager::with_logins(
+            dir.path(),
+            Arc::clone(&platform) as Arc<dyn BotPlatform>,
+            logins(dir.path(), &platform, &refresh),
+        )
+        .unwrap();
+        let record = manager.spawn(&spec("bot-mcp-resume")).await.unwrap();
+        assert_eq!(record.logins, ["mcp:notion"]);
+        let name = mcp_secret_name("mcp:notion", endpoint, "OWNER");
+        assert_eq!(platform.state().secrets[&name], "notion-1");
+
+        // Pause the bot, then expire the MCP access token on the host.
+        manager.pause(&record.bot_id).await.unwrap();
+        write_auth(
+            dir.path(),
+            "mcp:notion",
+            &mcp_oauth_credential(
+                endpoint,
+                token_endpoint,
+                "notion-1",
+                "notion-r1",
+                now_ms() - 5 * MINUTE,
+            ),
+        );
+        *refresh.0.lock().unwrap() = Some(mcp_oauth_credential(
+            endpoint,
+            token_endpoint,
+            "notion-2",
+            "notion-r2",
+            now_ms() + 60 * MINUTE,
+        ));
+
+        // Fresh manager simulates no pre-existing refresher task before resume.
+        let reloaded = BotManager::with_logins(
+            dir.path(),
+            Arc::clone(&platform) as Arc<dyn BotPlatform>,
+            logins(dir.path(), &platform, &refresh),
+        )
+        .unwrap();
+        reloaded.ensure_running(&record.bot_id).await.unwrap();
+
+        let state = platform.state();
+        assert_eq!(state.secrets_at_resume.len(), 1, "sandbox resumed once");
+        assert_eq!(
+            state.secrets_at_resume[0].get(&name).map(String::as_str),
+            Some("notion-2"),
+            "fresh MCP access token must be pushed to Prime Secrets before resume_sandbox"
+        );
+        assert!(
+            reloaded.login_refresher_running(),
+            "periodic refresher must be running after resume commits Running"
+        );
+    }
+
+    /// `prime-agent bots refresh` (`refresh_running`) must refresh expiring or
+    /// expired MCP OAuth tokens and start the periodic refresher, not just
+    /// upgrade the guest binary.
+    #[tokio::test]
+    async fn refresh_running_refreshes_expired_mcp_oauth_token_and_starts_refresher() {
+        let dir = tempfile::tempdir().unwrap();
+        let platform = Arc::new(FakePlatform::default());
+        let refresh = Arc::new(ScriptedRefresh::default());
+        let endpoint = "https://mcp.notion.com/mcp";
+        let token_endpoint = "https://mcp.notion.com/token";
+        write_auth(
+            dir.path(),
+            "mcp:notion",
+            &mcp_oauth_credential(
+                endpoint,
+                token_endpoint,
+                "notion-1",
+                "notion-r1",
+                now_ms() + 60 * MINUTE,
+            ),
+        );
+        let manager = BotManager::with_logins(
+            dir.path(),
+            Arc::clone(&platform) as Arc<dyn BotPlatform>,
+            logins(dir.path(), &platform, &refresh),
+        )
+        .unwrap();
+        let record = manager.spawn(&spec("bot-mcp-refresh")).await.unwrap();
+        let sandbox = record.sandbox_id.clone().unwrap();
+        platform.state().guest_states.insert(
+            sandbox,
+            json!({ "isStreaming": false, "sessionActions": { "queuedCount": 0 } }),
+        );
+
+        // Expire the MCP token and use a fresh manager (refresher not yet started).
+        write_auth(
+            dir.path(),
+            "mcp:notion",
+            &mcp_oauth_credential(
+                endpoint,
+                token_endpoint,
+                "notion-1",
+                "notion-r1",
+                now_ms() - 5 * MINUTE,
+            ),
+        );
+        *refresh.0.lock().unwrap() = Some(mcp_oauth_credential(
+            endpoint,
+            token_endpoint,
+            "notion-2",
+            "notion-r2",
+            now_ms() + 60 * MINUTE,
+        ));
+        let reloaded = BotManager::with_logins(
+            dir.path(),
+            Arc::clone(&platform) as Arc<dyn BotPlatform>,
+            logins(dir.path(), &platform, &refresh),
+        )
+        .unwrap();
+
+        let outcome = reloaded.refresh_running(&record.bot_id).await.unwrap();
+        assert!(matches!(outcome, BotRefresh::Refreshed(_)));
+        let name = mcp_secret_name("mcp:notion", endpoint, "OWNER");
+        assert_eq!(
+            platform.state().secrets.get(&name).map(String::as_str),
+            Some("notion-2"),
+            "refresh_running must refresh expired MCP OAuth tokens"
+        );
+        assert!(
+            reloaded.login_refresher_running(),
+            "refresh_running must start the periodic login refresher"
+        );
+    }
+
+    /// Daemon boot reconcile must collect logins of bots already Running across
+    /// a daemon restart, refresh expiring/expired MCP OAuth tokens immediately,
+    /// and restart the 60s periodic refresher.
+    #[tokio::test]
+    async fn reconcile_on_boot_refreshes_running_bot_mcp_oauth_tokens_and_starts_refresher() {
+        let dir = tempfile::tempdir().unwrap();
+        let platform = Arc::new(FakePlatform::default());
+        let refresh = Arc::new(ScriptedRefresh::default());
+        let endpoint = "https://mcp.granola.ai/mcp";
+        let token_endpoint = "https://mcp.granola.ai/token";
+        write_auth(
+            dir.path(),
+            "mcp:granola",
+            &mcp_oauth_credential(
+                endpoint,
+                token_endpoint,
+                "granola-1",
+                "granola-r1",
+                now_ms() + 60 * MINUTE,
+            ),
+        );
+        let manager = BotManager::with_logins(
+            dir.path(),
+            Arc::clone(&platform) as Arc<dyn BotPlatform>,
+            logins(dir.path(), &platform, &refresh),
+        )
+        .unwrap();
+        let record = manager.spawn(&spec("bot-mcp-boot")).await.unwrap();
+        assert_eq!(record.logins, ["mcp:granola"]);
+
+        // Simulate daemon restart while the bot stayed Running and its MCP token expired.
+        write_auth(
+            dir.path(),
+            "mcp:granola",
+            &mcp_oauth_credential(
+                endpoint,
+                token_endpoint,
+                "granola-1",
+                "granola-r1",
+                now_ms() - 5 * MINUTE,
+            ),
+        );
+        *refresh.0.lock().unwrap() = Some(mcp_oauth_credential(
+            endpoint,
+            token_endpoint,
+            "granola-2",
+            "granola-r2",
+            now_ms() + 60 * MINUTE,
+        ));
+        let restarted = BotManager::with_logins(
+            dir.path(),
+            Arc::clone(&platform) as Arc<dyn BotPlatform>,
+            logins(dir.path(), &platform, &refresh),
+        )
+        .unwrap();
+        assert!(!restarted.login_refresher_running());
+
+        restarted.reconcile_on_boot().await.unwrap();
+
+        let name = mcp_secret_name("mcp:granola", endpoint, "OWNER");
+        assert_eq!(
+            platform.state().secrets.get(&name).map(String::as_str),
+            Some("granola-2"),
+            "reconcile_on_boot must refresh expired MCP OAuth tokens for Running bots"
+        );
+        assert!(
+            restarted.login_refresher_running(),
+            "reconcile_on_boot must restart the periodic login refresher"
+        );
     }
 }

@@ -95,6 +95,8 @@ pub(crate) struct FakeState {
     pub secret_puts: usize,
     /// The names every secret delete was asked for, in order.
     pub secret_deletes: Vec<String>,
+    /// Snapshot of platform secrets at the moment each `resume` call ran.
+    pub secrets_at_resume: Vec<BTreeMap<String, String>>,
     /// The next `put_secret` answers a transport error, then succeeds.
     pub fail_next_secret_put: bool,
     /// Each network rules update: the sandbox and its rule hosts.
@@ -357,6 +359,8 @@ impl BotPlatform for FakePlatform {
     fn resume<'a>(&'a self, sandbox_id: &'a str) -> BoxFuture<'a, PlatformResult<BotSandbox>> {
         async move {
             let mut state = self.state();
+            let secrets = state.secrets.clone();
+            state.secrets_at_resume.push(secrets);
             state.resumes += 1;
             if state.resume_refused
                 || state
