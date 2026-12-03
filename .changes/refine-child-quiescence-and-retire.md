@@ -1,1 +1,1 @@
-- Fixed refinement child quiescence and teardown races so headless runs wait for parked refinement outcomes, fast-settling refinement children never outrun flight registration, and cancelled refinement children retire cleanly when their worker disconnects.
+- Fixed refinement child quiescence and teardown races so headless runs wait for parked refinement outcomes and cancelled refinement children retire cleanly when their worker disconnects.

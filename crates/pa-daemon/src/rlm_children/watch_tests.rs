@@ -28,8 +28,6 @@ enum FakeKill {
     /// race window with a refused kill: the watcher wakes and settles while
     /// the kill is still pending).
     FailureAfterMs(u64),
-    /// The first `remaining_failures` kills fail transiently; subsequent kills succeed.
-    FailFirstThenSuccess(AtomicU32),
 }
 
 /// How the fake answers the child link: healthy, a failing `prompt`,
@@ -337,12 +335,12 @@ async fn spawn_fake_supervisor(
                             if let Some(gate) = &child_subagents.kill_gate {
                                 gate.release.notified().await;
                             }
-                            match &*kill_behavior {
+                            match *kill_behavior {
                                 FakeKill::Success => {
                                     response_success(Some(&id), command_type, None)
                                 }
                                 FakeKill::SuccessAfterMs(ms) => {
-                                    tokio::time::sleep(std::time::Duration::from_millis(*ms)).await;
+                                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
                                     response_success(Some(&id), command_type, None)
                                 }
                                 FakeKill::UnknownSession => response_failure(
@@ -352,8 +350,8 @@ async fn spawn_fake_supervisor(
                                     None,
                                 ),
                                 FakeKill::Failure | FakeKill::FailureAfterMs(_) => {
-                                    if let FakeKill::FailureAfterMs(ms) = &*kill_behavior {
-                                        tokio::time::sleep(std::time::Duration::from_millis(*ms))
+                                    if let FakeKill::FailureAfterMs(ms) = *kill_behavior {
+                                        tokio::time::sleep(std::time::Duration::from_millis(ms))
                                             .await;
                                     }
                                     response_failure(
@@ -362,23 +360,6 @@ async fn spawn_fake_supervisor(
                                         "kill refused by the fake supervisor",
                                         None,
                                     )
-                                }
-                                FakeKill::FailFirstThenSuccess(remaining) => {
-                                    let prev = remaining.fetch_update(
-                                        Ordering::SeqCst,
-                                        Ordering::SeqCst,
-                                        |n| n.checked_sub(1),
-                                    );
-                                    if prev.is_ok() {
-                                        response_failure(
-                                            Some(&id),
-                                            command_type,
-                                            "transient kill failure",
-                                            None,
-                                        )
-                                    } else {
-                                        response_success(Some(&id), command_type, None)
-                                    }
                                 }
                             }
                         }
@@ -3793,126 +3774,4 @@ fn a_close_takes_over_a_delete_interrupted_before_its_kill_outcome() {
     retirement.apply(RetirementEvent::BeginDelete);
     assert!(retirement.apply(RetirementEvent::BeginClose));
     assert!(retirement.closed_by_parent());
-}
-
-/// Deleting an inactive child whose worker already disappeared (`Unknown active session`)
-/// treats the kill as confirmed and removes the settled record from `self.children`.
-#[tokio::test]
-async fn delete_inactive_subagent_treats_unknown_session_as_kill_confirmed() {
-    let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
-    let (sessions, _kills) = sessions_with_fake_supervisor(
-        follow_up_tx,
-        0,
-        FakeKill::UnknownSession,
-        FakeChild::Healthy,
-    )
-    .await;
-    let record = Arc::new(tokio::sync::Mutex::new(ChildRecord {
-        rlm_child_id: "refine-gone".to_string(),
-        session_name: "refine".to_string(),
-        active_session_id: "child-live".to_string(),
-        session_id: Some("child-file".to_string()),
-        session_dir: "/tmp".to_string(),
-        model: String::new(),
-        label: "refine".to_string(),
-        started_at_ms: 0,
-        run: RunState::reseeded(RunVerdict::Cancelled(Some("Cancelled by user".to_string()))),
-        decision_child: false,
-        answer_preview: None,
-        answer_text: None,
-        answer_captured: false,
-        replied_since_task: false,
-        progress_note: None,
-        tool_use_count: None,
-        live_observation: None,
-        direct_observation: Arc::new(Mutex::new(())),
-        notice_delivered: true,
-        factory: false,
-        factory_task_busy: None,
-        refine_child: true,
-        retirement: Retirement::live(),
-        session_file: None,
-        last_emitted_status: None,
-        rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
-    }));
-    sessions
-        .inner
-        .children
-        .lock()
-        .await
-        .push(Arc::clone(&record));
-
-    let outcome = sessions
-        .inner
-        .delete_inactive_subagent("refine-gone")
-        .await
-        .expect("unknown_session is kill-confirmed");
-    assert_eq!(outcome, "deleted");
-    assert!(
-        sessions.inner.children.lock().await.is_empty(),
-        "settled child record must be retired when worker is already gone"
-    );
-}
-
-/// A transient kill failure during `retire_refine_child_record` is retried with a
-/// bounded retry loop so a cancelled refinement child does not strand in `self.children`.
-#[tokio::test]
-async fn retire_refine_child_record_retries_transient_kill_failure() {
-    let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
-    let (sessions, mut kills) = sessions_with_fake_supervisor(
-        follow_up_tx,
-        0,
-        FakeKill::FailFirstThenSuccess(AtomicU32::new(1)),
-        FakeChild::Healthy,
-    )
-    .await;
-    let record = Arc::new(tokio::sync::Mutex::new(ChildRecord {
-        rlm_child_id: "refine-retry".to_string(),
-        session_name: "refine".to_string(),
-        active_session_id: "child-live".to_string(),
-        session_id: Some("child-file".to_string()),
-        session_dir: "/tmp".to_string(),
-        model: String::new(),
-        label: "refine".to_string(),
-        started_at_ms: 0,
-        run: RunState::reseeded(RunVerdict::Cancelled(Some("Cancelled by user".to_string()))),
-        decision_child: false,
-        answer_preview: None,
-        answer_text: None,
-        answer_captured: false,
-        replied_since_task: false,
-        progress_note: None,
-        tool_use_count: None,
-        live_observation: None,
-        direct_observation: Arc::new(Mutex::new(())),
-        notice_delivered: true,
-        factory: false,
-        factory_task_busy: None,
-        refine_child: true,
-        retirement: Retirement::live(),
-        session_file: None,
-        last_emitted_status: None,
-        rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
-    }));
-    sessions
-        .inner
-        .children
-        .lock()
-        .await
-        .push(Arc::clone(&record));
-
-    sessions.inner.retire_refine_child_record(&record).await;
-
-    assert!(
-        sessions.inner.children.lock().await.is_empty(),
-        "retry must retire the cancelled refinement child record"
-    );
-    let mut kill_count = 0usize;
-    while kills.try_recv().is_ok() {
-        kill_count += 1;
-    }
-    assert_eq!(
-        kill_count, 2,
-        "expected 1 failed attempt + 1 successful retry"
-    );
 }

@@ -142,368 +142,337 @@ fn create_session_launch_env(
     env
 }
 
-impl SupervisorChildSessions {
-    /// Admit one child session and invoke `on_admitted(rlm_child_id, active_session_id)`
-    /// right after registry admission and BEFORE the detached kickoff/settle task spawns.
-    /// Callers that correlate settle callbacks by child session id (e.g. refinement children)
-    /// use this seam so a fast-settling child cannot outrun flight registration.
-    pub(crate) async fn spawn_with_admission_hook<F>(
-        &self,
-        request: RlmSpawnRequest,
-        on_admitted: F,
-    ) -> Result<RlmSpawnHandle>
-    where
-        F: FnOnce(&str, &str),
-    {
-        self.inner
-            .spawn_with_admission_hook(request, on_admitted)
-            .await
-    }
-}
-
-impl SupervisorChildSessionsInner {
-    pub(super) async fn spawn_with_admission_hook<F>(
-        self: &Arc<Self>,
-        request: RlmSpawnRequest,
-        on_admitted: F,
-    ) -> Result<RlmSpawnHandle>
-    where
-        F: FnOnce(&str, &str),
-    {
-        let this = Arc::clone(self);
-        let identity = this.identity.lock().expect("identity lock").clone();
-        // A refinement child spawns nothing: its children would be
-        // ordinary sessions that can write the harness, and only the
-        // refinement's parent commits harness edits.
-        if identity.refine_child {
-            bail!("A refinement child cannot spawn subagents; finish with the proposal as your final message.");
-        }
-        // The recursion budget bounds subagents only. A refinement
-        // child is a one-shot refinement run owned by its parent, not a
-        // worker of the tree: refusing it at the limit would lock
-        // every depth-2 session (or any session with a lowered max
-        // depth) out of `refine.run()` and the compaction-triggered
-        // refinement, so the `refine_child` spawn never spends the budget.
-        if request.kind != RlmSpawnKind::Refine && identity.rlm_depth >= identity.rlm_max_depth {
-            bail!(rlm_depth_limit_error(
-                identity.rlm_depth,
-                identity.rlm_max_depth
-            ));
-        }
-        let child_id = format!("sub-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
-        let name = request.name.clone().unwrap_or_else(|| {
-            create_default_rlm_subagent_session_name(&request.prompt, &child_id)
-        });
-        // A requested name is reserved before the first await and held
-        // until the admission settles, so parallel same-name spawns
-        // cannot both register; a default name never reserves.
-        let _reservation = request
-            .name
-            .is_some()
-            .then(|| {
-                if !this.reserve_spawn_name(&name) {
-                    return Err(spawn_name_unavailable_error(&name, identity.rlm_depth + 1));
-                }
-                Ok(SpawnNameReservationGuard {
-                    inner: Arc::clone(&this),
-                    name: name.clone(),
-                })
-            })
-            .transpose()?;
-        let admission = async {
-            this.assert_name_available(&name, identity.rlm_depth + 1)
-                .await?;
-            // The child's eventual working directory: the create
-            // below runs it there, so the decision model resolves from
-            // the same project-scoped settings the child's engine
-            // reads (`SettingsManager::create(cwd, agent_dir)`), never
-            // from the parent's cwd — the two can name different
-            // `decisionModel` values.
-            let cwd = resolve_child_cwd(
-                Path::new(identity.cwd.as_deref().unwrap_or("/")),
-                request.cwd.as_deref(),
-                "rlm.spawn",
-            )?;
-            // A decision child runs the settings decision model: the
-            // spawn refuses with the same actionable message the
-            // decision path serves while the setting is unset or
-            // unresolvable, then resolves through the ordinary
-            // child-model path so the allowlist still gates the selector.
-            let model = match request.kind {
-                RlmSpawnKind::Decision => {
-                    // The selector lookup loads settings synchronously
-                    // (a lock with bounded retries), so it runs off the
-                    // async executor — the same offload the allowlist
-                    // loader below it makes.
-                    let selector_cwd = cwd.clone();
-                    let selector_agent_dir = this.agent_dir.clone();
-                    let selector = tokio::task::spawn_blocking(move || {
-                        pa_core::session_engine::decision_api::decision_model_selector(
-                            &selector_cwd,
-                            &selector_agent_dir,
-                        )
-                    })
-                    .await
-                    .context("the decision selector load task join failed")?
-                    .map_err(anyhow::Error::msg)?;
-                    resolve_child_model_allowlisted(&this, Some(&selector), "spawn", "subagent")
-                        .await?
-                }
-                RlmSpawnKind::Subagent | RlmSpawnKind::Refine => {
-                    resolve_child_model_allowlisted(
-                        &this,
-                        request.model.as_deref(),
-                        "spawn",
-                        "subagent",
-                    )
-                    .await?
-                }
-            };
-            assert_thinking_supported(&this.agent_dir, request.thinking.as_deref(), &model)?;
-            let thinking = request.thinking.as_deref().or(identity.thinking.as_deref());
-            let child_dir = this.child_session_dir(&child_id, &identity)?;
-            // Every spawned child — a decision child included —
-            // presents the subagent runtime identity; the decision
-            // flag rides the create command's `decisionChild` key
-            // (the admission projects it onto the ledger edge).
-            let mut runtime_metadata = json!({
-                // The refine child: its engine refuses harness writes and
-                // spawns, and its settle hands the proposal to the parent.
-                "kind": if request.kind == RlmSpawnKind::Refine { "refine" } else { "subagent" },
-                "rlmChildId": child_id,
-                "parentActiveSessionId": this.parent_active_session_id,
-                "rlmDepth": identity.rlm_depth + 1,
-                "createdAt": now_ms(),
-            });
-            // The admission's ledger spawn record reads the run tag back.
-            if let Some(factory) = &request.factory {
-                runtime_metadata["factory"] = json!(factory);
-                // The child's create reads its output contract here,
-                // and a respawn replays it with the rest.
-                if let Some(contract) = &factory.contract {
-                    runtime_metadata["factoryContract"] = contract.clone();
-                }
-            }
-            let created = this
-                .create_child(
-                    &child_id,
-                    Some(&name),
-                    Some(&request.prompt),
-                    identity.rlm_depth + 1,
-                    &model,
-                    thinking,
-                    request.kind,
-                    &cwd.to_string_lossy(),
-                    &child_dir,
-                    request.spawned_by_request_id.as_deref(),
-                    Some(runtime_metadata),
-                    &identity,
-                    // TS runs `rlm.spawn` children in-process
-                    // inside the parent worker, so they share its
-                    // env; the Rust child is a separate worker
-                    // process, so the spawn forwards the parent
-                    // worker's env (filtered) instead.
-                    Some(pa_types::daemon::launch_env::collect_process_launch_env()),
-                )
-                .await?;
-            let record = ChildRecord {
-                rlm_child_id: child_id.clone(),
-                session_name: created.session_name.clone().unwrap_or_else(|| name.clone()),
-                active_session_id: created.active_session_id.clone(),
-                session_id: created.session_id.clone(),
-                session_dir: created.session_dir.clone(),
-                model: model.clone(),
-                label: rlm_child_label(&request.prompt),
-                started_at_ms: now_ms(),
-                run: RunState::held(),
-                decision_child: request.kind == RlmSpawnKind::Decision,
-                answer_preview: None,
-                answer_text: None,
-                answer_captured: false,
-                replied_since_task: false,
-                progress_note: None,
-                tool_use_count: None,
-                live_observation: None,
-                direct_observation: Arc::new(Mutex::new(())),
-                notice_delivered: false,
-                factory: request.factory.is_some(),
-                factory_task_busy: None,
-                refine_child: request.kind == RlmSpawnKind::Refine,
-                retirement: Retirement::live(),
-                session_file: created.session_file.clone(),
-                last_emitted_status: None,
-                rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
-            };
-            let record = Arc::new(Mutex::new(record));
-            this.children.lock().await.push(Arc::clone(&record));
-            this.refresh_running().await;
-            this.emit_child_update(&record).await;
-            anyhow::Ok((record, created, model))
-        }
-        .await;
-        let (record, created, model) = admission?;
-        on_admitted(&child_id, &created.active_session_id);
-        // The handle returns at registration. A positive collect can
-        // release this child before the parent turn boundary.
-        let watcher_this = Arc::clone(&this);
-        let watcher_record = Arc::clone(&record);
-        // TS `spawnMessage`: the kickoff rides prompt admission as
-        // the parent's `agent_message` row, so the child renders a
-        // parent message and the model reads the
-        // "[task from parent]" label.
-        let prompt = request.prompt.as_str();
-        let kickoff_content = format!("[task from parent]\n\n{prompt}");
-        let kickoff_row_id = format!(
-            "{}{child_id}",
-            pa_core::session_engine::agent_messaging::SPAWN_KICKOFF_ID_PREFIX
-        );
-        let mut parent_endpoint = json!({
-            "activeSessionId": this.parent_active_session_id,
-        });
-        if let Some(session_id) = &identity.session_id {
-            parent_endpoint["sessionId"] = json!(session_id);
-        }
-        if let Some(name) = this
-            .parent_session_name
-            .lock()
-            .expect("parent session name lock")
-            .clone()
-        {
-            parent_endpoint["sessionName"] = json!(name);
-        }
-        let kickoff_row =
-            pa_core::session_engine::agent_messaging::create_agent_session_message_row(
-                &pa_core::session_engine::agent_messaging::AgentSessionMessageRowPayload {
-                    id: &kickoff_row_id,
-                    prompt: &kickoff_content,
-                    message: prompt,
-                    from: &parent_endpoint,
-                    from_relationship: Some(
-                        pa_core::session_engine::agent_messaging::AgentFamilyRelationship::Parent,
-                    ),
-                    // TS `spawnMessage` carries no `target`.
-                    target: None,
-                    timestamp: now_ms(),
-                },
-            );
-        let child_active_session_id = created.active_session_id.clone();
-        let child_session_file = created.session_file.clone();
-        let child_log_id = child_id.clone();
-        // Capture the spawning turn before detaching. A normal mid-turn
-        // spawn waits for this boundary, unless a positive collect releases
-        // this child first. An idle parent has no turn to wait for. The
-        // refinement child never waits on the turn: the parent engine
-        // spawns it outside the model's turn (`/refine`, the boundary's
-        // `refine.run`, the compact round). Its prompt instead stays held
-        // until the parent records its flight and releases it
-        // (`release_child_prompt`), so its settle always finds the flight.
-        let refine_child = request.kind == RlmSpawnKind::Refine;
-        let spawning_turn = if refine_child {
-            None
-        } else {
-            let turn = *this.parent_turn.borrow();
-            turn.running.then_some(turn.completed)
-        };
-        tokio::spawn(async move {
-            if refine_child {
-                wait_for_prompt_state(&watcher_record, PromptWait::Release, None).await;
-            } else if let Some(generation) = spawning_turn {
-                tokio::select! {
-                    () = watcher_this.wait_turn_done(generation) => {}
-                    _ = wait_for_prompt_state(
-                        &watcher_record,
-                        PromptWait::Release,
-                        /*deadline*/ None,
-                    ) => {}
-                }
-            }
-            // Share the rename/delete gate through prompt admission. A
-            // delete that wins this gate must finish (or refuse its kill)
-            // before a queued kickoff can reach the worker.
-            let rename_lock = watcher_record.lock().await.rename_lock.clone();
-            let prompt_guard = loop {
-                let signal = watcher_record.lock().await.run.notifier();
-                let wake = signal.notified();
-                tokio::pin!(wake);
-                let _ = wake.as_mut().enable();
-                let guard = rename_lock.lock().await;
-                let record = watcher_record.lock().await;
-                if record.retirement.closed_by_parent() {
-                    return;
-                }
-                if !record.retirement.retiring() {
-                    break guard;
-                }
-                // An interrupted delete still owns admission. A later
-                // refused kill wakes this sender and leaves it runnable.
-                drop(record);
-                drop(guard);
-                wake.await;
-            };
-            if let Err(error) = watcher_this
-                .prompt_child(
-                    &child_active_session_id,
-                    &kickoff_content,
-                    Some(&kickoff_row),
-                )
-                .await
-            {
-                // The route can fail ambiguously around a worker
-                // replacement. The durable session file arbitrates: a
-                // kickoff row in the file landed (re-sending would
-                // duplicate the first turn); one retry is safe.
-                let landed = session_file_carries_spawn_kickoff(
-                    child_session_file.as_deref(),
-                    &kickoff_row_id,
-                );
-                let retried = if landed {
-                    Ok(())
-                } else {
-                    watcher_this
-                        .prompt_child(
-                            &child_active_session_id,
-                            &kickoff_content,
-                            Some(&kickoff_row),
-                        )
-                        .await
-                };
-                if let Err(retry_error) = retried {
-                    drop(prompt_guard);
-                    eprintln!(
-                            "pa-daemon: RLM child task prompt failed for {child_log_id}: {error:#}; retry failed: {retry_error:#}"
-                        );
-                    let _ = watcher_this
-                        .kill_child(&child_active_session_id, ChildCloseReason::Killed)
-                        .await;
-                    watcher_this
-                        .settle_failed(&watcher_record, format!("{retry_error:#}"))
-                        .await;
-                    return;
-                }
-            }
-            // The worker accepted the task: from here an idle read is a
-            // finished run, never the pre-prompt idle worker.
-            watcher_record
-                .lock()
-                .await
-                .run
-                .apply(RunEvent::PromptAdmitted);
-            drop(prompt_guard);
-            watcher_this.watch_child_settle(&watcher_record).await;
-        });
-        Ok(RlmSpawnHandle {
-            rlm_child_id: child_id,
-            name,
-            session_dir: created.session_dir,
-            model,
-        })
-    }
-}
-
 impl RlmSubagentHost for SupervisorChildSessions {
     fn spawn(&self, request: RlmSpawnRequest) -> RlmHostFuture<RlmSpawnHandle> {
         let this = Arc::clone(&self.inner);
-        Box::pin(async move { this.spawn_with_admission_hook(request, |_, _| {}).await })
+        Box::pin(async move {
+            let identity = this.identity.lock().expect("identity lock").clone();
+            // A refinement child spawns nothing: its children would be
+            // ordinary sessions that can write the harness, and only the
+            // refinement's parent commits harness edits.
+            if identity.refine_child {
+                bail!("A refinement child cannot spawn subagents; finish with the proposal as your final message.");
+            }
+            // The recursion budget bounds subagents only. A refinement
+            // child is a one-shot refinement run owned by its parent, not a
+            // worker of the tree: refusing it at the limit would lock
+            // every depth-2 session (or any session with a lowered max
+            // depth) out of `refine.run()` and the compaction-triggered
+            // refinement, so the `refine_child` spawn never spends the budget.
+            if request.kind != RlmSpawnKind::Refine && identity.rlm_depth >= identity.rlm_max_depth
+            {
+                bail!(rlm_depth_limit_error(
+                    identity.rlm_depth,
+                    identity.rlm_max_depth
+                ));
+            }
+            let child_id = format!("sub-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+            let name = request.name.clone().unwrap_or_else(|| {
+                create_default_rlm_subagent_session_name(&request.prompt, &child_id)
+            });
+            // A requested name is reserved before the first await and held
+            // until the admission settles, so parallel same-name spawns
+            // cannot both register; a default name never reserves.
+            let _reservation = request
+                .name
+                .is_some()
+                .then(|| {
+                    if !this.reserve_spawn_name(&name) {
+                        return Err(spawn_name_unavailable_error(&name, identity.rlm_depth + 1));
+                    }
+                    Ok(SpawnNameReservationGuard {
+                        inner: Arc::clone(&this),
+                        name: name.clone(),
+                    })
+                })
+                .transpose()?;
+            let admission = async {
+                this.assert_name_available(&name, identity.rlm_depth + 1)
+                    .await?;
+                // The child's eventual working directory: the create
+                // below runs it there, so the decision model resolves from
+                // the same project-scoped settings the child's engine
+                // reads (`SettingsManager::create(cwd, agent_dir)`), never
+                // from the parent's cwd — the two can name different
+                // `decisionModel` values.
+                let cwd = resolve_child_cwd(
+                    Path::new(identity.cwd.as_deref().unwrap_or("/")),
+                    request.cwd.as_deref(),
+                    "rlm.spawn",
+                )?;
+                // A decision child runs the settings decision model: the
+                // spawn refuses with the same actionable message the
+                // decision path serves while the setting is unset or
+                // unresolvable, then resolves through the ordinary
+                // child-model path so the allowlist still gates the selector.
+                let model = match request.kind {
+                    RlmSpawnKind::Decision => {
+                        // The selector lookup loads settings synchronously
+                        // (a lock with bounded retries), so it runs off the
+                        // async executor — the same offload the allowlist
+                        // loader below it makes.
+                        let selector_cwd = cwd.clone();
+                        let selector_agent_dir = this.agent_dir.clone();
+                        let selector = tokio::task::spawn_blocking(move || {
+                            pa_core::session_engine::decision_api::decision_model_selector(
+                                &selector_cwd,
+                                &selector_agent_dir,
+                            )
+                        })
+                        .await
+                        .context("the decision selector load task join failed")?
+                        .map_err(anyhow::Error::msg)?;
+                        resolve_child_model_allowlisted(&this, Some(&selector), "spawn", "subagent")
+                            .await?
+                    }
+                    RlmSpawnKind::Subagent | RlmSpawnKind::Refine => {
+                        resolve_child_model_allowlisted(
+                            &this,
+                            request.model.as_deref(),
+                            "spawn",
+                            "subagent",
+                        )
+                        .await?
+                    }
+                };
+                assert_thinking_supported(&this.agent_dir, request.thinking.as_deref(), &model)?;
+                let thinking = request.thinking.as_deref().or(identity.thinking.as_deref());
+                let child_dir = this.child_session_dir(&child_id, &identity)?;
+                // Every spawned child — a decision child included —
+                // presents the subagent runtime identity; the decision
+                // flag rides the create command's `decisionChild` key
+                // (the admission projects it onto the ledger edge).
+                let mut runtime_metadata = json!({
+                    // The refine child: its engine refuses harness writes and
+                    // spawns, and its settle hands the proposal to the parent.
+                    "kind": if request.kind == RlmSpawnKind::Refine { "refine" } else { "subagent" },
+                    "rlmChildId": child_id,
+                    "parentActiveSessionId": this.parent_active_session_id,
+                    "rlmDepth": identity.rlm_depth + 1,
+                    "createdAt": now_ms(),
+                });
+                // The admission's ledger spawn record reads the run tag back.
+                if let Some(factory) = &request.factory {
+                    runtime_metadata["factory"] = json!(factory);
+                    // The child's create reads its output contract here,
+                    // and a respawn replays it with the rest.
+                    if let Some(contract) = &factory.contract {
+                        runtime_metadata["factoryContract"] = contract.clone();
+                    }
+                }
+                let created = this
+                    .create_child(
+                        &child_id,
+                        Some(&name),
+                        Some(&request.prompt),
+                        identity.rlm_depth + 1,
+                        &model,
+                        thinking,
+                        request.kind,
+                        &cwd.to_string_lossy(),
+                        &child_dir,
+                        request.spawned_by_request_id.as_deref(),
+                        Some(runtime_metadata),
+                        &identity,
+                        // TS runs `rlm.spawn` children in-process
+                        // inside the parent worker, so they share its
+                        // env; the Rust child is a separate worker
+                        // process, so the spawn forwards the parent
+                        // worker's env (filtered) instead.
+                        Some(pa_types::daemon::launch_env::collect_process_launch_env()),
+                    )
+                    .await?;
+                let record = ChildRecord {
+                    rlm_child_id: child_id.clone(),
+                    session_name: created.session_name.clone().unwrap_or_else(|| name.clone()),
+                    active_session_id: created.active_session_id.clone(),
+                    session_id: created.session_id.clone(),
+                    session_dir: created.session_dir.clone(),
+                    model: model.clone(),
+                    label: rlm_child_label(&request.prompt),
+                    started_at_ms: now_ms(),
+                    run: RunState::held(),
+                    decision_child: request.kind == RlmSpawnKind::Decision,
+                    answer_preview: None,
+                    answer_text: None,
+                    answer_captured: false,
+                    replied_since_task: false,
+                    progress_note: None,
+                    tool_use_count: None,
+                    live_observation: None,
+                    direct_observation: Arc::new(Mutex::new(())),
+                    notice_delivered: false,
+                    factory: request.factory.is_some(),
+                    factory_task_busy: None,
+                    refine_child: request.kind == RlmSpawnKind::Refine,
+                    retirement: Retirement::live(),
+                    session_file: created.session_file.clone(),
+                    last_emitted_status: None,
+                    rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+                };
+                let record = Arc::new(Mutex::new(record));
+                this.children.lock().await.push(Arc::clone(&record));
+                this.refresh_running().await;
+                this.emit_child_update(&record).await;
+                anyhow::Ok((record, created, model))
+            }
+            .await;
+            let (record, created, model) = admission?;
+            // The handle returns at registration. A positive collect can
+            // release this child before the parent turn boundary.
+            let watcher_this = Arc::clone(&this);
+            let watcher_record = Arc::clone(&record);
+            // TS `spawnMessage`: the kickoff rides prompt admission as
+            // the parent's `agent_message` row, so the child renders a
+            // parent message and the model reads the
+            // "[task from parent]" label.
+            let prompt = request.prompt.as_str();
+            let kickoff_content = format!("[task from parent]\n\n{prompt}");
+            let kickoff_row_id = format!(
+                "{}{child_id}",
+                pa_core::session_engine::agent_messaging::SPAWN_KICKOFF_ID_PREFIX
+            );
+            let mut parent_endpoint = json!({
+                "activeSessionId": this.parent_active_session_id,
+            });
+            if let Some(session_id) = &identity.session_id {
+                parent_endpoint["sessionId"] = json!(session_id);
+            }
+            if let Some(name) = this
+                .parent_session_name
+                .lock()
+                .expect("parent session name lock")
+                .clone()
+            {
+                parent_endpoint["sessionName"] = json!(name);
+            }
+            let kickoff_row =
+                pa_core::session_engine::agent_messaging::create_agent_session_message_row(
+                    &pa_core::session_engine::agent_messaging::AgentSessionMessageRowPayload {
+                        id: &kickoff_row_id,
+                        prompt: &kickoff_content,
+                        message: prompt,
+                        from: &parent_endpoint,
+                        from_relationship: Some(
+                            pa_core::session_engine::agent_messaging::AgentFamilyRelationship::Parent,
+                        ),
+                        // TS `spawnMessage` carries no `target`.
+                        target: None,
+                        timestamp: now_ms(),
+                    },
+                );
+            let child_active_session_id = created.active_session_id.clone();
+            let child_session_file = created.session_file.clone();
+            let child_log_id = child_id.clone();
+            // Capture the spawning turn before detaching. A normal mid-turn
+            // spawn waits for this boundary, unless a positive collect releases
+            // this child first. An idle parent has no turn to wait for. The
+            // refinement child never waits on the turn: the parent engine
+            // spawns it outside the model's turn (`/refine`, the boundary's
+            // `refine.run`, the compact round). Its prompt instead stays held
+            // until the parent records its flight and releases it
+            // (`release_child_prompt`), so its settle always finds the flight.
+            let refine_child = request.kind == RlmSpawnKind::Refine;
+            let spawning_turn = if refine_child {
+                None
+            } else {
+                let turn = *this.parent_turn.borrow();
+                turn.running.then_some(turn.completed)
+            };
+            tokio::spawn(async move {
+                if refine_child {
+                    wait_for_prompt_state(&watcher_record, PromptWait::Release, None).await;
+                } else if let Some(generation) = spawning_turn {
+                    tokio::select! {
+                        () = watcher_this.wait_turn_done(generation) => {}
+                        _ = wait_for_prompt_state(
+                            &watcher_record,
+                            PromptWait::Release,
+                            /*deadline*/ None,
+                        ) => {}
+                    }
+                }
+                // Share the rename/delete gate through prompt admission. A
+                // delete that wins this gate must finish (or refuse its kill)
+                // before a queued kickoff can reach the worker.
+                let rename_lock = watcher_record.lock().await.rename_lock.clone();
+                let prompt_guard = loop {
+                    let signal = watcher_record.lock().await.run.notifier();
+                    let wake = signal.notified();
+                    tokio::pin!(wake);
+                    let _ = wake.as_mut().enable();
+                    let guard = rename_lock.lock().await;
+                    let record = watcher_record.lock().await;
+                    if record.retirement.closed_by_parent() {
+                        return;
+                    }
+                    if !record.retirement.retiring() {
+                        break guard;
+                    }
+                    // An interrupted delete still owns admission. A later
+                    // refused kill wakes this sender and leaves it runnable.
+                    drop(record);
+                    drop(guard);
+                    wake.await;
+                };
+                if let Err(error) = watcher_this
+                    .prompt_child(
+                        &child_active_session_id,
+                        &kickoff_content,
+                        Some(&kickoff_row),
+                    )
+                    .await
+                {
+                    // The route can fail ambiguously around a worker
+                    // replacement. The durable session file arbitrates: a
+                    // kickoff row in the file landed (re-sending would
+                    // duplicate the first turn); one retry is safe.
+                    let landed = session_file_carries_spawn_kickoff(
+                        child_session_file.as_deref(),
+                        &kickoff_row_id,
+                    );
+                    let retried = if landed {
+                        Ok(())
+                    } else {
+                        watcher_this
+                            .prompt_child(
+                                &child_active_session_id,
+                                &kickoff_content,
+                                Some(&kickoff_row),
+                            )
+                            .await
+                    };
+                    if let Err(retry_error) = retried {
+                        drop(prompt_guard);
+                        eprintln!(
+                            "pa-daemon: RLM child task prompt failed for {child_log_id}: {error:#}; retry failed: {retry_error:#}"
+                        );
+                        let _ = watcher_this
+                            .kill_child(&child_active_session_id, ChildCloseReason::Killed)
+                            .await;
+                        watcher_this
+                            .settle_failed(&watcher_record, format!("{retry_error:#}"))
+                            .await;
+                        return;
+                    }
+                }
+                // The worker accepted the task: from here an idle read is a
+                // finished run, never the pre-prompt idle worker.
+                watcher_record
+                    .lock()
+                    .await
+                    .run
+                    .apply(RunEvent::PromptAdmitted);
+                drop(prompt_guard);
+                watcher_this.watch_child_settle(&watcher_record).await;
+            });
+            Ok(RlmSpawnHandle {
+                rlm_child_id: child_id,
+                name,
+                session_dir: created.session_dir,
+                model,
+            })
+        })
     }
 
     fn create_session(

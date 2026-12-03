@@ -19,7 +19,7 @@ use anyhow::{anyhow, bail, Context as _};
 use pa_core::session_engine::refine::{
     CommittedRefinement, PreparedRefinement, RefineOptions, RefinementSource,
 };
-use pa_core::session_engine::rlm_host::{RlmSpawnKind, RlmSpawnRequest};
+use pa_core::session_engine::rlm_host::{RlmSpawnKind, RlmSpawnRequest, RlmSubagentHost};
 
 use crate::agent_engine::AgentSessionEngine;
 use crate::rlm_children::{RefineChildOutcome, SupervisorChildSessions};
@@ -131,43 +131,40 @@ impl AgentSessionEngine {
         };
         let (prepared, prompt) = core.session.prepare_refinement(options, &model).await?;
         // The standard spawn semantics: the model and thinking default to
-        // the session's. Record the flight synchronously on registry admission,
-        // BEFORE the detached kickoff/settle watcher starts, so a fast-settling
-        // child can never invoke `park_refine_child_outcome` against a missing
-        // flight entry.
-        let mut flight_payload = Some((prepared, source));
+        // the session's. A refine child's task prompt stays held until the
+        // release below.
         let handle = children
-            .spawn_with_admission_hook(
-                RlmSpawnRequest {
-                    prompt,
-                    name: None,
-                    model: None,
-                    thinking: None,
-                    kind: RlmSpawnKind::Refine,
-                    cwd: None,
-                    spawned_by_request_id: None,
-                    factory: None,
-                },
-                |rlm_child_id, active_session_id| {
-                    let Some((prepared, source)) = flight_payload.take() else {
-                        return;
-                    };
-                    self.refine_flights
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .insert(
-                            active_session_id.to_string(),
-                            RefineChildFlight {
-                                rlm_child_id: rlm_child_id.to_string(),
-                                prepared,
-                                source,
-                            },
-                        );
-                },
-            )
+            .spawn(RlmSpawnRequest {
+                prompt,
+                name: None,
+                model: None,
+                thinking: None,
+                kind: RlmSpawnKind::Refine,
+                cwd: None,
+                spawned_by_request_id: None,
+                factory: None,
+            })
             .await
             .context("the refinement child spawn failed")?;
         let rlm_child_id = handle.rlm_child_id;
+        let active_session_id = children
+            .child_identities()
+            .await
+            .into_iter()
+            .find(|identity| identity.rlm_child_id == rlm_child_id)
+            .map(|identity| identity.active_session_id)
+            .ok_or_else(|| anyhow!("the refinement child admitted without a registry identity"))?;
+        self.refine_flights
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                active_session_id,
+                RefineChildFlight {
+                    rlm_child_id: rlm_child_id.clone(),
+                    prepared,
+                    source,
+                },
+            );
         children.release_child_prompt(&rlm_child_id).await;
         Ok(rlm_child_id)
     }

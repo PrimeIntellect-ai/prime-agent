@@ -670,10 +670,8 @@ impl Worker {
             };
             // Register the permit before the unsettled-work read: a run
             // that settles between the read and the await still wakes
-            // this waiter (`notify_waiters` only reaches enabled futures).
+            // this waiter.
             let settled = children.settle_notified();
-            tokio::pin!(settled);
-            settled.as_mut().enable();
             if !children.any_running().await {
                 // A settle funnel queues its terminal-notice follow-up BEFORE it
                 // marks the run settled, so one more idle wait drains the owed

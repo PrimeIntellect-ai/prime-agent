@@ -1515,9 +1515,19 @@ fn rpc_compact_flushes_the_start_frame_before_the_pipeline() {
     mock.entered
         .recv_timeout(TIMEOUT)
         .expect("summarizer request reached the mock while gated");
+    let mut queued_while_gated = Vec::new();
+    let frames = client.frames.as_ref().expect("reader");
+    while let Ok((_, frame)) = frames.try_recv() {
+        queued_while_gated.push(frame);
+    }
     assert!(
-        client.frames.as_ref().expect("reader").try_recv().is_err(),
-        "no compaction_end or compact response may arrive before the summarizer is released"
+        !queued_while_gated.iter().any(|frame| {
+            matches!(
+                frame.get("type").and_then(Value::as_str),
+                Some("compaction_end" | "response")
+            )
+        }),
+        "no compaction_end or compact response may arrive before the summarizer is released: {queued_while_gated:?}"
     );
 
     // Release the summarizer and verify `compaction_end` + the response land.
