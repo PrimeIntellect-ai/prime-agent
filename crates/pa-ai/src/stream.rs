@@ -78,33 +78,51 @@ fn user_content_block_chars(blocks: &[crate::types::UserOrToolContent]) -> u64 {
         .sum()
 }
 
-/// Clamp the requested output budget against the model's combined input+output ceiling: a provider
-/// enforcing `input + max_tokens <= contextWindow` rejects an unsatisfiable request outright, so
-/// the facade shrinks the output budget to whatever room the estimated input leaves.
+/// The requested output budget clamped against the model's advertised
+/// `maxTokens` ceiling (discussion #4104: a provider rejects a request
+/// whose output budget exceeds the advertised ceiling outright) and its
+/// combined input+output ceiling: a provider enforcing
+/// `input + max_tokens <= contextWindow` rejects an unsatisfiable request
+/// outright, so the facade shrinks the output budget to whatever room the
+/// estimated input leaves. Zero room means the input alone fills the
+/// window — no budget can save the request, so it stays as sent for the
+/// overflow recovery arm.
 ///
-/// The TS facade never clamps; this is a deliberate Rust-side guard. Budget-folding thinking
-/// providers (Anthropic, Bedrock) add their budget after this clamp and cap it at
+/// The TS facade never clamps; this is a deliberate Rust-side guard.
+#[must_use]
+pub fn clamped_request_max_tokens(model: &Model, context: &Context, requested: u64) -> u64 {
+    let requested = crate::providers::simple_options::clamp_to_model_max_tokens(model, requested);
+    if model.context_window == 0 {
+        return requested; // combined ceiling unknown — leave the request alone
+    }
+    let available = model
+        .context_window
+        .saturating_sub(estimated_input_tokens(context));
+    if requested > available && available > 0 {
+        available
+    } else {
+        requested
+    }
+}
+
+/// Clamp the requested output budget against the model's combined
+/// input+output ceiling (the facade guard over
+/// [`clamped_request_max_tokens`]). Budget-folding thinking providers
+/// (Anthropic, Bedrock) add their budget after this clamp and cap it at
 /// `model.max_tokens`.
 fn clamp_output_budget(model: &Model, context: &Context, options: Option<&mut StreamOptions>) {
     let Some(options) = options else {
         return;
     };
-    if model.context_window == 0 {
-        return; // combined ceiling unknown — leave the request alone
-    }
-    let requested = options
+    let Some(requested) = options
         .max_tokens
-        .or_else(|| default_request_max_tokens(model));
-    let Some(requested) = requested else {
+        .or_else(|| default_request_max_tokens(model))
+    else {
         return; // no default budget to clamp
     };
-    let available = model
-        .context_window
-        .saturating_sub(estimated_input_tokens(context));
-    // Zero room means the input alone fills the window — no budget can save the request, so it
-    // stays as sent for the overflow recovery arm.
-    if requested > available && available > 0 {
-        options.max_tokens = Some(available);
+    let sent = clamped_request_max_tokens(model, context, requested);
+    if sent != requested {
+        options.max_tokens = Some(sent);
     }
 }
 
@@ -319,6 +337,36 @@ mod tests {
             1_000u64.saturating_sub((3_000 + 48 + serialized.chars().count() as u64).div_ceil(4));
         assert_eq!(options.max_tokens, Some(room));
         assert!(room > 0 && room < 250);
+    }
+
+    #[test]
+    fn excessive_budgets_clamp_to_the_advertised_max_tokens() {
+        // (model max output, requested budget, sent budget); the window
+        // leaves room for every row, so the advertised ceiling is the only
+        // clamp under test.
+        for (max_output, requested, sent) in [
+            // Discussion #4104: a DeepSeek-style 8 192 output ceiling
+            // lowers an excessive request budget instead of letting it
+            // fail provider validation with a HarnessError.
+            (8_192, 32_000, Some(8_192)),
+            // A request below the ceiling is never raised to it.
+            (8_192, 4_096, Some(4_096)),
+            // A ceiling above the request changes nothing.
+            (65_536, 32_000, Some(32_000)),
+            // A model declaring no max output leaves the request alone.
+            (0, 32_000, Some(32_000)),
+        ] {
+            let mut options = StreamOptions {
+                max_tokens: Some(requested),
+                ..Default::default()
+            };
+            clamp_output_budget(
+                &test_model(200_000, max_output),
+                &text_context(100),
+                Some(&mut options),
+            );
+            assert_eq!(options.max_tokens, sent, "{max_output} {requested}");
+        }
     }
 
     /// The facade is the seam every model request crosses, so the session identity rides it as a
