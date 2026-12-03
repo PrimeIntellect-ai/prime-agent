@@ -705,8 +705,8 @@ fn a_failed_goal_continuation_fails_the_task() {
 #[test]
 fn cancel_retires_the_goal_loop() {
     let server = A2a::start(
-        &json!({ "engine": "faux", "tokensPerSecond": 20, "responses": [
-            "the goal's first step streams slowly enough to cancel it in the middle of the run",
+        &json!({ "engine": "faux", "tokensPerSecond": 5, "responses": [
+            "the goal's first step streams slowly enough to stay mid-turn while CancelTask reaches the daemon even under heavy CI scheduling load",
             "a plain answer",
         ] }),
         None,

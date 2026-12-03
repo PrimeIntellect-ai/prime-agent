@@ -1530,6 +1530,7 @@ impl SessionEngine for AgentSessionEngine {
         if let Some(agent) = agent {
             agent.abort();
         }
+        self.turn_abort_notify.notify_waiters();
         // The session's kernel stops its current user cell too (attached or
         // detached): the run's own signal cannot reach a cell the run left
         // behind (an auto-backgrounded one), so the abort path targets the

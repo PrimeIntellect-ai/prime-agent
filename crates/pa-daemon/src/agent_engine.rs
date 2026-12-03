@@ -155,6 +155,10 @@ pub struct AgentSessionEngine {
     /// The worker's post-drain inbox seam (see `set_inbox_read_hook`).
     pub(crate) inbox_read_hook:
         std::sync::Mutex<Option<pa_core::session_engine::inbox::InboxReadHook>>,
+    /// Wakes `run_turn_once` when `abort_in_flight_turn` fires so aborts
+    /// arriving during `<pickup, AgentStart>` or silent provider waits are
+    /// never dropped even before `Agent::inner.run` is installed.
+    pub(crate) turn_abort_notify: std::sync::Arc<tokio::sync::Notify>,
     pub(crate) quota_park: std::sync::Arc<std::sync::Mutex<Option<QuotaParkState>>>,
     /// Whether the settled turn parked: the park's pause, not the goal's death.
     pub(crate) quota_parked_this_run: std::sync::Arc<std::sync::atomic::AtomicBool>,
