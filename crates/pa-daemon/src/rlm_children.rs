@@ -1207,6 +1207,11 @@ impl SupervisorChildSessionsInner {
             record.last_published_outcome = Some(snapshot);
             true
         } else {
+            // An ambiguous failure may still have been applied by the
+            // supervisor; clear the cached acknowledgement so a rollback to a
+            // previously acknowledged state still sends a corrective update.
+            let mut record = record.lock().await;
+            record.last_published_outcome = None;
             false
         }
     }

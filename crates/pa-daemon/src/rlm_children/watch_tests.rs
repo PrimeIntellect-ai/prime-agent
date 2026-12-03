@@ -4159,7 +4159,24 @@ async fn failed_settlement_outcome_publish_retries_automatically_without_further
 
     // Single settlement publish: first RPC fails, background retry delivers the
     // terminal `completed` outcome without any further child transitions.
+    // Seed a prior acknowledged outcome so we also prove an RPC failure clears
+    // the cached acknowledgement (allowing rollbacks to a prior state to ship).
+    record.lock().await.last_published_outcome = Some(PublishedChildOutcome {
+        active_session_id: "a-retry".to_string(),
+        session_file: Some(dir.path().join("retry.jsonl").to_string_lossy().to_string()),
+        session_id: Some("s-retry".to_string()),
+        outcome: pa_types::daemon::agent_roster::ChildOutcomeSummary {
+            task_state: "running".to_string(),
+            replied_since_task: false,
+            answer_preview: None,
+            error: None,
+        },
+    });
     sessions.inner.publish_child_outcome(&record).await;
+    assert!(
+        record.lock().await.last_published_outcome.is_none(),
+        "failed RPC must clear prior cached acknowledgement"
+    );
     let received = tokio::time::timeout(Duration::from_secs(3), done_rx)
         .await
         .expect("automatic retry delivered within 3s")
