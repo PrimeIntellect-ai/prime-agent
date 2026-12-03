@@ -1545,7 +1545,9 @@ pub(crate) async fn admit_session(
         // Reconcile any worker re-host that updated `guard.binding` while
         // admission was awaiting wire fetches with `guard.session == None`.
         if attached.is_none() && !guard.binding.active_session_id.is_empty() {
-            hosted.daemon_active_session_id = guard.binding.active_session_id.clone();
+            hosted
+                .daemon_active_session_id
+                .clone_from(&guard.binding.active_session_id);
         }
         let live_active_session_id = hosted.daemon_active_session_id.clone();
         if let Some(pause_id) = guard
@@ -1582,7 +1584,9 @@ pub(crate) async fn admit_session(
         let mut guard = state.lock().await;
         let mut rebound = binding.clone();
         if let Some(current) = guard.session.as_ref() {
-            rebound.active_session_id = current.daemon_active_session_id.clone();
+            rebound
+                .active_session_id
+                .clone_from(&current.daemon_active_session_id);
         }
         guard.binding = rebound;
     }
