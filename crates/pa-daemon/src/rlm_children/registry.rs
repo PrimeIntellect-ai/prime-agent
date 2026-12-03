@@ -618,6 +618,7 @@ fn ledger_child_records(
             last_emitted_status: None,
             last_published_outcome: None,
             outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            outcome_retry_scheduled: false,
             rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         });
     }

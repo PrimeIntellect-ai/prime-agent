@@ -742,15 +742,17 @@ async fn child_outcome_survives_passivation_post_passivation_update_and_revival(
         .handle_worker_child_outcome(
             "o1",
             "worker_child_outcome",
-            "delta-token",
-            "a-child-live",
-            Some(&child_file_str),
-            Some("s-child-durable"),
-            ChildOutcomeSummary {
-                task_state: "running".to_string(),
-                replied_since_task: false,
-                answer_preview: None,
-                error: None,
+            WorkerChildOutcomeUpdate {
+                worker_token: "delta-token",
+                child_active_session_id: "a-child-live",
+                child_session_file: Some(&child_file_str),
+                child_session_id: Some("s-child-durable"),
+                outcome: ChildOutcomeSummary {
+                    task_state: "running".to_string(),
+                    replied_since_task: false,
+                    answer_preview: None,
+                    error: None,
+                },
             },
         )
         .await;
@@ -776,15 +778,17 @@ async fn child_outcome_survives_passivation_post_passivation_update_and_revival(
         .handle_worker_child_outcome(
             "o2",
             "worker_child_outcome",
-            "delta-token",
-            "a-child-live",
-            Some(&child_file_str),
-            Some("s-child-durable"),
-            ChildOutcomeSummary {
-                task_state: "completed".to_string(),
-                replied_since_task: true,
-                answer_preview: Some("finished after passivate".to_string()),
-                error: None,
+            WorkerChildOutcomeUpdate {
+                worker_token: "delta-token",
+                child_active_session_id: "a-child-live",
+                child_session_file: Some(&child_file_str),
+                child_session_id: Some("s-child-durable"),
+                outcome: ChildOutcomeSummary {
+                    task_state: "completed".to_string(),
+                    replied_since_task: true,
+                    answer_preview: Some("finished after passivate".to_string()),
+                    error: None,
+                },
             },
         )
         .await;
@@ -815,15 +819,17 @@ async fn child_outcome_survives_passivation_post_passivation_update_and_revival(
         .handle_worker_child_outcome(
             "o3",
             "worker_child_outcome",
-            "delta-token",
-            "a-child-live",
-            Some(&child_file_str),
-            Some("s-child-durable"),
-            ChildOutcomeSummary {
-                task_state: "error".to_string(),
-                replied_since_task: true,
-                answer_preview: None,
-                error: Some("late failure".to_string()),
+            WorkerChildOutcomeUpdate {
+                worker_token: "delta-token",
+                child_active_session_id: "a-child-live",
+                child_session_file: Some(&child_file_str),
+                child_session_id: Some("s-child-durable"),
+                outcome: ChildOutcomeSummary {
+                    task_state: "error".to_string(),
+                    replied_since_task: true,
+                    answer_preview: None,
+                    error: Some("late failure".to_string()),
+                },
             },
         )
         .await;

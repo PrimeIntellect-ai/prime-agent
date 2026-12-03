@@ -762,11 +762,13 @@ impl Supervisor {
                     .handle_worker_child_outcome(
                         &command_id,
                         &type_name,
-                        worker_token,
-                        child_active_session_id,
-                        child_session_file.as_deref(),
-                        child_session_id.as_deref(),
-                        outcome.clone(),
+                        crate::supervisor_roster::WorkerChildOutcomeUpdate {
+                            worker_token,
+                            child_active_session_id,
+                            child_session_file: child_session_file.as_deref(),
+                            child_session_id: child_session_id.as_deref(),
+                            outcome: outcome.clone(),
+                        },
                     )
                     .await;
                 (vec![response_line(&response)], false)

@@ -215,6 +215,9 @@ struct ChildRecord {
     /// Serializes outcome snapshot -> supervisor RPC -> dedup commit per child
     /// so concurrent transitions cannot reach the roster out of order.
     outcome_publish_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// Guards scheduling at most one bounded background retry task per child
+    /// when a `worker_child_outcome` RPC fails.
+    outcome_retry_scheduled: bool,
     /// Serializes kickoff admission, rename, and retirement for this child.
     rename_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
@@ -890,6 +893,7 @@ impl SupervisorChildSessions {
                 last_emitted_status: None,
                 last_published_outcome: None,
                 outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+                outcome_retry_scheduled: false,
                 rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             })));
     }
@@ -1156,13 +1160,14 @@ impl SupervisorChildSessionsInner {
         record.live_observation = Some(observation);
     }
 
-    /// Publish this child's projected outcome to the supervisor's agent roster
-    /// so agents-view rows receive `taskState`, `repliedSinceTask`,
-    /// `answerPreview`, and `error` over the live roster feed.
-    pub(crate) async fn publish_child_outcome(&self, record: &Arc<Mutex<ChildRecord>>) {
-        if self.worker_token.is_empty() || self.link.socket_path().as_os_str().is_empty() {
-            return;
-        }
+    /// Attempt a single serialized `worker_child_outcome` delivery for one child.
+    /// Returns `true` when the latest outcome is acknowledged (either already
+    /// published or just delivered) and `false` when the RPC failed.
+    async fn publish_child_outcome_once(
+        link: &SupervisorLink,
+        worker_token: &str,
+        record: &Arc<Mutex<ChildRecord>>,
+    ) -> bool {
         let publish_lock = {
             let record = record.lock().await;
             Arc::clone(&record.outcome_publish_lock)
@@ -1177,13 +1182,13 @@ impl SupervisorChildSessionsInner {
                 outcome: record.outcome_summary(),
             };
             if record.last_published_outcome.as_ref() == Some(&snapshot) {
-                return;
+                return true;
             }
             snapshot
         };
         let mut wire = json!({
             "type": "worker_child_outcome",
-            "workerToken": self.worker_token,
+            "workerToken": worker_token,
             "childActiveSessionId": snapshot.active_session_id,
             "outcome": snapshot.outcome,
         });
@@ -1193,15 +1198,56 @@ impl SupervisorChildSessionsInner {
         if let Some(session_id) = &snapshot.session_id {
             wire["childSessionId"] = json!(session_id);
         }
-        if self
-            .link
+        if link
             .request_success(wire, Duration::from_secs(5))
             .await
             .is_ok()
         {
             let mut record = record.lock().await;
             record.last_published_outcome = Some(snapshot);
+            true
+        } else {
+            false
         }
+    }
+
+    /// Publish this child's projected outcome to the supervisor's agent roster
+    /// so agents-view rows receive `taskState`, `repliedSinceTask`,
+    /// `answerPreview`, and `error` over the live roster feed. When delivery
+    /// fails (for example on a transient settlement RPC error), schedules one
+    /// bounded background retry independent of later child state transitions.
+    pub(crate) async fn publish_child_outcome(&self, record: &Arc<Mutex<ChildRecord>>) {
+        if self.worker_token.is_empty() || self.link.socket_path().as_os_str().is_empty() {
+            return;
+        }
+        if Self::publish_child_outcome_once(&self.link, &self.worker_token, record).await {
+            return;
+        }
+        let schedule = {
+            let mut guard = record.lock().await;
+            !std::mem::replace(&mut guard.outcome_retry_scheduled, true)
+        };
+        if !schedule {
+            return;
+        }
+        let link = Arc::clone(&self.link);
+        let worker_token = self.worker_token.clone();
+        let weak = Arc::downgrade(record);
+        tokio::spawn(async move {
+            const RETRY_DELAYS_MS: [u64; 3] = [250, 500, 1_000];
+            for delay_ms in RETRY_DELAYS_MS {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                let Some(record) = weak.upgrade() else {
+                    return;
+                };
+                if Self::publish_child_outcome_once(&link, &worker_token, &record).await {
+                    break;
+                }
+            }
+            if let Some(record) = weak.upgrade() {
+                record.lock().await.outcome_retry_scheduled = false;
+            }
+        });
     }
 
     pub(crate) async fn emit_child_update(&self, record: &Arc<Mutex<ChildRecord>>) {
