@@ -493,6 +493,11 @@ _INFRA_ERROR_MARKERS = (
     "supervisor link",
 )
 
+_MISSING_CHILD_MARKERS = (
+    "no direct rlm child matches",
+    "no direct rlm subagent matches",
+)
+
 FACTORY_OUTPUTS_FILE = "factory-outputs.json"
 """A factory child's accepted outputs, beside its session file: the
 child's ``factory.emit`` host request writes it, the executor reads it."""
@@ -696,7 +701,8 @@ def _is_infra_error(message: str) -> bool:
 def _is_missing_child_error(error: BaseException | str) -> bool:
     """True when the supervisor reports that a child id no longer exists in the
     current parent session (as opposed to a teardown refusal or transport fault)."""
-    return "no direct rlm child matches" in str(error).lower()
+    lowered = str(error).lower()
+    return any(marker in lowered for marker in _MISSING_CHILD_MARKERS)
 
 
 def _transition_run_state(run: "FactoryRun", target: RunState) -> None:
@@ -2975,7 +2981,8 @@ class FactoryExecutor:
                         return False
                     instance.ownership_change_in_progress = False
                     instance.child_id = None
-                    instance.session_dir = None
+                    if instance.status != "done":
+                        instance.session_dir = None
                     instance.child_name = None
                     instance.factory_task_activity = "idle"
                     instance.hold_announced = False
@@ -3893,8 +3900,9 @@ class FactoryExecutor:
 
     async def _delete_child_if_present(self, child_id: str) -> None:
         """Delete ``child_id`` under the supervisor; treat a child already absent
-        from the supervisor (``No direct RLM child matches``) as retired while
-        propagating all real teardown failures to preserve single-writer safety."""
+        from the supervisor (``No direct RLM subagent matches`` /
+        ``No direct RLM child matches``) as retired while propagating all real
+        teardown failures to preserve single-writer safety."""
         from . import delete_subagent
 
         try:

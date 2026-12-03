@@ -57,7 +57,7 @@ class MissingChildHost(FakeHost):
             if target in self.missing_children:
                 self.calls.append((request_type, payload))
                 raise RuntimeError(
-                    f'No direct RLM child matches "{target}" in the current parent session'
+                    f'No direct RLM subagent matches "{target}" in the current parent session'
                 )
         return await super().__call__(request_type, payload)
 
@@ -950,6 +950,102 @@ class DeadChildRecoveryT0175Test(_DurableResumeBase):
             self.assertEqual(resumed2["state"], "paused")
             self.assertEqual(failing.spawn_calls("apply"), [])
             self.assertEqual(failing.deleted_targets(), ["child-1"])
+
+    @async_test
+    async def test_resume_unverified_done_foreach_sibling_preserves_emitted_outputs(self) -> None:
+        self.store_machine(
+            {
+                "run": {"max_parallel": 2},
+                "states": [
+                    {
+                        "id": "seed",
+                        "entry": True,
+                        "subagent": "worker",
+                        "outputs": [{"name": "items", "type": "json"}],
+                    },
+                    {
+                        "id": "fan",
+                        "subagent": "worker",
+                        "inputs": [{"name": "items", "type": "json", "from": "seed.items"}],
+                        "foreach": {"over": "items", "max": 4},
+                        "outputs": [{"name": "summary", "type": "text"}],
+                        "emit": {"outputs": [{"name": "summary", "type": "text"}], "records": {}},
+                    },
+                    {
+                        "id": "collect",
+                        "subagent": "worker",
+                        "inputs": [{"name": "summary", "type": "text", "from": "fan.summary"}],
+                    },
+                ],
+                "transitions": [
+                    {"from": "seed", "to": "fan"},
+                    {"from": "fan", "to": "collect"},
+                ],
+            },
+            spec_id="foreach_emit_unverified",
+        )
+        self.host.outcomes["seed"] = {"status": "done", "answer": '```json\n{"items": ["a", "b"]}\n```'}
+        # child-2 (item a) completes with unverified task activity; child-3 (item b) stays running.
+        self.host.child_outcomes["child-2"] = {"status": "done", "factory_task_busy": None}
+        self.host.child_outcomes["child-3"] = {"status": "running"}
+
+        orig_call = self.host.__call__
+
+        async def emit_per_child(request_type: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+            res = await orig_call(request_type, payload)
+            if request_type == "rlm.run":
+                child_id = res.get("rlm_child_id")
+                if child_id == "child-2":
+                    Path(res["session_dir"], FACTORY_OUTPUTS_FILE).write_text(
+                        json.dumps({"summary": "result-a"}), encoding="utf-8"
+                    )
+                elif child_id == "child-3":
+                    Path(res["session_dir"], FACTORY_OUTPUTS_FILE).write_text(
+                        json.dumps({"summary": "result-b"}), encoding="utf-8"
+                    )
+            return res
+
+        with patch.object(rlm_module, "host_request", emit_per_child):
+            started = await self.start("foreach_emit_unverified")
+            paused = await self.settle(started)
+            self.assertEqual(paused["state"], "paused")
+            self.assertIn("UNVERIFIED", paused["pause_reason"])
+            run = self.executor._runs[started["run_id"]]
+            fan_entry = run.states["fan"].entries[0]
+            self.assertEqual(fan_entry.status, "running")
+            self.assertEqual(fan_entry.instances[0].status, "done")
+            self.assertEqual(fan_entry.instances[1].status, "running")
+            done_session_dir = fan_entry.instances[0].session_dir
+            self.assertIsNotNone(done_session_dir)
+
+            # Resume retires unverified child-2 while preserving its session_dir so
+            # _settle_emitted() still reads item a's accepted output when child-3 finishes.
+            self.host.child_outcomes["child-3"] = {"status": "done", "factory_task_busy": False}
+            await rlm_module.rlm.factory.resume(started["run_id"])
+            final = await self.settle(started)
+
+        self.assertEqual(final["state"], "done", final)
+        self.assertEqual(self.host.deleted_targets(), ["child-2"])
+        self.assertEqual(fan_entry.instances[0].session_dir, done_session_dir)
+        self.assertEqual(len(self.host.spawn_calls("fan")), 2)
+        self.assertEqual(fan_entry.outputs["summary"], "result-a\n\nresult-b")
+        self.assertEqual(len(self.host.spawn_calls("collect")), 1)
+        self.assertIn("result-a", self.host.spawn_calls("collect")[0]["prompt"])
+        self.assertIn("result-b", self.host.spawn_calls("collect")[0]["prompt"])
+
+    @async_test
+    async def test_missing_child_error_matches_both_child_and_subagent_messages(self) -> None:
+        self.assertTrue(
+            factory_module._is_missing_child_error(
+                RuntimeError('No direct RLM child matches "child-1" in the current parent session')
+            )
+        )
+        self.assertTrue(
+            factory_module._is_missing_child_error(
+                RuntimeError('No direct RLM subagent matches "child-1" in the current parent session')
+            )
+        )
+        self.assertFalse(factory_module._is_missing_child_error(RuntimeError("teardown refused")))
 
 
 if __name__ == "__main__":
