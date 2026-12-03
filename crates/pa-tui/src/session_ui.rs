@@ -373,6 +373,11 @@ pub(crate) struct SessionUi {
     bots_dock_request: Option<u64>,
     /// The request number of the `list_bots` answer `bots_catalog` holds.
     bots_catalog_request: u64,
+    /// The `bots.enabled` gate, read once at startup and flipped by
+    /// `/bots on`/`/bots off`: the dock's bots group renders exactly
+    /// while this is true. The settings store is a file read, so the
+    /// dock reads this cache — never the store — per paint.
+    bots_enabled: bool,
     /// The bot view's link closed (its error row showed once).
     bot_link_closed: bool,
     /// The activity dock holds keyboard focus (and renders expanded).

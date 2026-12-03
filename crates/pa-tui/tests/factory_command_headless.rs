@@ -845,9 +845,9 @@ fn factory_page_picker_keys_paint_the_moved_selection_on_the_key() {
     });
     let steps = vec![
         // Focus the dock and step down to the factory row (subagents ->
-        // heartbeats -> shells -> bots -> factory rows); Enter opens the page.
+        // heartbeats -> shells -> factory rows; the bots group stays off
+        // the dock while `bots.enabled` is off); Enter opens the page.
         HeadlessStep::Key(alt_a()),
-        HeadlessStep::Key(down()),
         HeadlessStep::Key(down()),
         HeadlessStep::Key(down()),
         HeadlessStep::Key(down()),
@@ -890,8 +890,10 @@ fn factory_page_picker_keys_paint_the_moved_selection_on_the_key() {
 fn a_paste_on_the_factory_page_stays_out_of_the_hidden_editor() {
     let graph = json!({ "runs": [factory_page_run("run-1", "only-run")] });
     let steps = vec![
+        // The dock's factory row (three downs; the bots group stays off the dock while
+        // `bots.enabled` is off) opens the machines page; Enter opens the run page, the
+        // factory page that takes the paste.
         HeadlessStep::Key(alt_a()),
-        HeadlessStep::Key(down()),
         HeadlessStep::Key(down()),
         HeadlessStep::Key(down()),
         HeadlessStep::Key(down()),
@@ -978,7 +980,6 @@ fn a_closed_session_clears_the_run_cards_and_the_run_page() {
     let graph = json!({ "runs": [factory_page_run("run-1", "only-run")] });
     let steps = vec![
         HeadlessStep::Key(alt_a()),
-        HeadlessStep::Key(down()),
         HeadlessStep::Key(down()),
         HeadlessStep::Key(down()),
         HeadlessStep::Key(down()),

@@ -7,6 +7,7 @@ fn the_dock_segments_cover_each_groups_own_cells() {
         heartbeats: 3,
         heartbeats_paused: 1,
         shells: items(1),
+        bots_group: true,
         factory_group: true,
         ..ActivityDock::default()
     };
@@ -125,6 +126,7 @@ fn activity_dock_frames_one_row_with_running_paused_and_goal_counts() {
         heartbeats: 3,
         heartbeats_paused: 1,
         shells: items(1),
+        bots_group: true,
         factory_group: true,
         goal_label: Some("Pursuing goal (0s)".to_string()),
         ..ActivityDock::default()
@@ -162,6 +164,7 @@ fn activity_dock_frames_one_row_with_running_paused_and_goal_counts() {
     // the warning color — every live goal state keeps a surface.
     let dock = ActivityDock {
         goal_label: Some("Goal paused (0s)".to_string()),
+        bots_group: true,
         factory_group: true,
         ..ActivityDock::default()
     };
@@ -185,6 +188,7 @@ fn activity_dock_frames_one_row_with_running_paused_and_goal_counts() {
     // as quiet, not as uniformly busy.
     let dock = ActivityDock {
         heartbeats: 1,
+        bots_group: true,
         factory_group: true,
         ..ActivityDock::default()
     };
@@ -202,6 +206,7 @@ fn activity_dock_frames_one_row_with_running_paused_and_goal_counts() {
     // factory lane is advertised here (the unadvertised lane's row is
     // the pin of its own).
     let advertised = ActivityDock {
+        bots_group: true,
         factory_group: true,
         ..ActivityDock::default()
     };
@@ -365,6 +370,7 @@ fn prompt_bar_subagent_segment_is_the_running_count_only() {
     let dock = ActivityDock {
         subagents_running_direct: 2,
         subagents_running_nested: 0,
+        bots_group: true,
         factory_group: true,
         ..ActivityDock::default()
     };
@@ -383,6 +389,7 @@ fn prompt_bar_subagent_segment_is_the_running_count_only() {
     let dock = ActivityDock {
         subagents_running_direct: 2,
         subagents_running_nested: 7,
+        bots_group: true,
         factory_group: true,
         ..ActivityDock::default()
     };
@@ -404,6 +411,7 @@ fn prompt_bar_subagent_segment_is_the_running_count_only() {
     let dock = ActivityDock {
         subagents_running_direct: 0,
         subagents_running_nested: 1,
+        bots_group: true,
         factory_group: true,
         ..ActivityDock::default()
     };
@@ -444,6 +452,7 @@ fn the_focused_dock_expands_into_one_row_per_group() {
         bots_running: 0,
         bots_alive: 0,
         bots_items: Vec::new(),
+        bots_group: true,
         factory_specs: 2,
         factory_runs: vec!["nightly paused".to_string()],
         factory_running: 0,
@@ -586,10 +595,11 @@ fn an_oversized_first_item_keeps_the_overflow_marker() {
 /// One press steps to the neighboring rendered group and wraps; N groups take exactly N presses.
 #[test]
 fn dock_arrows_visit_every_group_even_when_empty() {
-    // The all-zero dock with the factory lane advertised: the
-    // heartbeats, shells, and factory groups are empty and stay in
-    // the cycle.
+    // The all-zero dock with the bots gate on and the factory lane
+    // advertised: the heartbeats, shells, bots, and factory groups
+    // are empty and stay in the cycle.
     let dock = ActivityDock {
+        bots_group: true,
         factory_group: true,
         ..ActivityDock::default()
     };
@@ -672,6 +682,7 @@ fn dock_arrows_visit_the_same_groups_with_items() {
         heartbeats: 2,
         heartbeats_paused: 1,
         shells: items(1),
+        bots_group: true,
         factory_group: true,
         goal_label: Some("Pursuing goal (0s)".to_string()),
         ..ActivityDock::default()
@@ -752,8 +763,12 @@ fn dock_goal_group_unmounts_with_its_row() {
 #[test]
 fn an_unadvertised_factory_lane_mounts_no_factory_group() {
     let theme = Theme::builtin("prime", ColorMode::TrueColor);
-    // The default dock is the unadvertised lane (the opt-in default).
-    let dock = ActivityDock::default();
+    // The dock with the bots gate on and the lane unadvertised (the
+    // factory's opt-in default).
+    let dock = ActivityDock {
+        bots_group: true,
+        ..ActivityDock::default()
+    };
     assert!(
         !dock.groups().contains(&ActivityGroup::Factory),
         "the unadvertised lane stays out of the traversal cycle"
@@ -787,6 +802,108 @@ fn an_unadvertised_factory_lane_mounts_no_factory_group() {
     );
 }
 
+/// The bots group is the `bots.enabled` opt-in surface: a disabled
+/// gate mounts no bots group anywhere — no row segment, no traversal,
+/// no click region (the operator's directive: the hosted-sandbox lane
+/// stays invisible until `/bots on` turns it on; the factory group's
+/// default-off gate, one lane over).
+#[test]
+fn a_disabled_bots_gate_mounts_no_bots_group() {
+    let theme = Theme::builtin("prime", ColorMode::TrueColor);
+    // The default dock is the disabled gate (the opt-in default).
+    let dock = ActivityDock::default();
+    assert!(
+        !dock.groups().contains(&ActivityGroup::Bots),
+        "the disabled gate stays out of the traversal cycle"
+    );
+    let (frame, segments) = render_activity_dock_segments(&dock, &theme, 120);
+    let text = frame[1]
+        .iter()
+        .map(|span| span.content.as_str())
+        .collect::<String>();
+    assert_eq!(
+        text, " ◆ 0 subagents  ·  ◷ 0 heartbeats  ·  ▸ 0 shells",
+        "no bots segment renders: {text}"
+    );
+    assert!(
+        segments
+            .iter()
+            .all(|segment| segment.group != ActivityGroup::Bots),
+        "no bots click region records"
+    );
+    // The focused dock keeps no hidden row either: the expansion lists
+    // exactly the rendered groups.
+    let focused = ActivityDock {
+        focused: true,
+        ..dock.clone()
+    };
+    let (frame, _) = render_activity_dock_segments(&focused, &theme, 120);
+    let texts = line_texts(&frame);
+    assert_eq!(
+        texts.len(),
+        4,
+        "the rule plus the three always-on rows only: {:?}",
+        &texts[1..]
+    );
+    // The arrows wrap the remaining groups exactly: a stale Bots
+    // selection steps to the row's real ends, never a hidden group.
+    assert_eq!(
+        dock.step(ActivityGroup::Bash, ActivityDirection::Next),
+        ActivityGroup::Subagents,
+        "the cycle wraps past the shells group"
+    );
+    assert_eq!(
+        dock.step(ActivityGroup::Subagents, ActivityDirection::Prev),
+        ActivityGroup::Bash,
+        "the reverse cycle wraps past the subagents group"
+    );
+    assert_eq!(
+        dock.step(ActivityGroup::Bots, ActivityDirection::Prev),
+        ActivityGroup::Bash,
+        "a stale bots selection lands on the row's last group"
+    );
+    assert_eq!(
+        dock.step(ActivityGroup::Bots, ActivityDirection::Next),
+        ActivityGroup::Heartbeats,
+        "a stale bots selection steps from the row's first group"
+    );
+}
+
+/// The enabled gate mounts the group exactly as before: the collapsed
+/// count, the expanded breakdown, and the traversal slot between the
+/// shells and factory groups.
+#[test]
+fn an_enabled_bots_gate_mounts_the_group_as_before() {
+    let theme = Theme::builtin("prime", ColorMode::TrueColor);
+    let dock = ActivityDock {
+        bots_running: 2,
+        bots_alive: 1,
+        bots_items: vec!["triage running".to_string()],
+        bots_group: true,
+        factory_group: true,
+        ..ActivityDock::default()
+    };
+    assert_eq!(
+        dock.groups(),
+        vec![
+            ActivityGroup::Subagents,
+            ActivityGroup::Heartbeats,
+            ActivityGroup::Bash,
+            ActivityGroup::Bots,
+            ActivityGroup::Factory,
+        ]
+    );
+    let frame = render_activity_dock(&dock, &theme, 120);
+    let text = frame[1]
+        .iter()
+        .map(|span| span.content.as_str())
+        .collect::<String>();
+    assert_eq!(
+        text,
+        " ◆ 0 subagents  ·  ◷ 0 heartbeats  ·  ▸ 0 shells  ·  ◈ 2 bots  ·  ⚙ 0 machines"
+    );
+}
+
 /// An empty group keeps its expanded row: its glyph and name render dimmed with no details,
 /// and the row stays selectable.
 #[test]
@@ -796,6 +913,7 @@ fn an_empty_group_renders_a_dimmed_row_and_stays_selectable() {
         heartbeats_paused: 2,
         selected: ActivityGroup::Heartbeats,
         focused: true,
+        bots_group: true,
         factory_group: true,
         ..ActivityDock::default()
     };
