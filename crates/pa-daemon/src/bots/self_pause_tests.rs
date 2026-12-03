@@ -115,25 +115,6 @@ async fn run_loop(
 const LONG: Duration = Duration::from_mins(10);
 
 #[tokio::test(start_paused = true)]
-async fn an_idle_daemon_requests_its_pause_once_per_window() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = write_config(dir.path(), &config_value(1));
-    // Two attempts prove the window re-arms rather than firing per tick.
-    let requests = run_loop(
-        path,
-        Arc::new(AtomicBool::new(false)),
-        Arc::new(AtomicU64::new(0)),
-        false,
-        true,
-        2,
-        LONG,
-    )
-    .await;
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0].sandbox_id, "sbx-1");
-}
-
-#[tokio::test(start_paused = true)]
 async fn a_busy_daemon_never_requests_its_pause() {
     let dir = tempfile::tempdir().unwrap();
     let path = write_config(dir.path(), &config_value(1));
@@ -148,6 +129,58 @@ async fn a_busy_daemon_never_requests_its_pause() {
     )
     .await;
     assert!(requests.is_empty());
+}
+
+/// One pause request per idle window, never a tight retry loop: the gap
+/// between attempts is at least the full window on the paused clock,
+/// whether the relay accepted the request or refused it. (Without the
+/// re-arm, the second attempt fires at the next 30 s tick instead.)
+#[tokio::test(start_paused = true)]
+async fn pause_attempts_stay_a_full_window_apart() {
+    let window = Duration::from_secs(60);
+    for fail in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(dir.path(), &config_value(1));
+        let attempts: Arc<Mutex<Vec<(SelfPauseConfig, tokio::time::Instant)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let (notify, mut waited) = tokio::sync::mpsc::channel::<()>(1);
+        let task = {
+            let (attempts, notify) = (Arc::clone(&attempts), notify);
+            tokio::spawn(async move {
+                let request = |config: SelfPauseConfig| {
+                    let attempts = Arc::clone(&attempts);
+                    let notify = notify.clone();
+                    async move {
+                        attempts
+                            .lock()
+                            .unwrap()
+                            .push((config, tokio::time::Instant::now()));
+                        if attempts.lock().unwrap().len() == 2 {
+                            let _ = notify.send(()).await;
+                        }
+                        if fail {
+                            anyhow::bail!("the relay answered 500");
+                        }
+                        Ok(())
+                    }
+                };
+                let busy = || false;
+                let lines = || 0;
+                let wall = || 0;
+                let before_pause = || std::future::ready(true);
+                self_pause_loop(path, busy, lines, wall, before_pause, request).await;
+            })
+        };
+        let _ = tokio::time::timeout(LONG, waited.recv()).await;
+        task.abort();
+        let attempts = attempts.lock().unwrap().clone();
+        assert_eq!(attempts.len(), 2, "fail={fail}: two attempts ran");
+        assert_eq!(attempts[0].0.sandbox_id, "sbx-1");
+        assert!(
+            attempts[1].1.duration_since(attempts[0].1) >= window,
+            "fail={fail}: the window re-arms before the next attempt"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -165,23 +198,6 @@ async fn a_failed_pre_pause_sync_skips_the_pause() {
     )
     .await;
     assert!(requests.is_empty());
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_failed_request_re_arms_the_window() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = write_config(dir.path(), &config_value(1));
-    let requests = run_loop(
-        path,
-        Arc::new(AtomicBool::new(false)),
-        Arc::new(AtomicU64::new(0)),
-        true,
-        true,
-        2,
-        LONG,
-    )
-    .await;
-    assert_eq!(requests.len(), 2);
 }
 
 #[tokio::test(start_paused = true)]
@@ -250,23 +266,6 @@ async fn a_zero_idle_window_disables_the_loop() {
     assert!(requests.is_empty());
 }
 
-#[test]
-fn a_running_session_summary_is_busy() {
-    for flag in [
-        "isStreaming",
-        "isCompacting",
-        "isBashRunning",
-        "isRunningTools",
-        "hasRunningSubagents",
-        "hasRunningRlmChildren",
-        "hasBackgroundKernelWork",
-    ] {
-        assert!(super::summary_busy(&json!({ flag: true })), "{flag}");
-    }
-    assert!(!super::summary_busy(&json!({"isStreaming": false})));
-    assert!(!super::summary_busy(&json!({})));
-}
-
 /// One roster row the supervisor's self-pause reads: the shape a resident
 /// worker's summary push writes, with the new busy flags flipped on.
 #[test]
@@ -288,14 +287,14 @@ fn background_kernel_work_and_factory_runs_hold_off_the_self_pause() {
         .lock()
         .unwrap()
         .write_seeded(summary.clone(), false);
-    assert!(!supervisor.self_pause_active());
+    assert!(!supervisor.self_pause_active(None));
     summary["hasBackgroundKernelWork"] = json!(true);
     supervisor
         .roster
         .lock()
         .unwrap()
         .write_seeded(summary.clone(), false);
-    assert!(supervisor.self_pause_active());
+    assert!(supervisor.self_pause_active(None));
     // Once the background work and the run finish, the pause may proceed.
     summary["hasBackgroundKernelWork"] = json!(false);
     supervisor
@@ -303,7 +302,34 @@ fn background_kernel_work_and_factory_runs_hold_off_the_self_pause() {
         .lock()
         .unwrap()
         .write_seeded(summary.clone(), false);
-    assert!(!supervisor.self_pause_active());
+    assert!(!supervisor.self_pause_active(None));
+}
+
+/// A queued message holds off the guest's self-pause through the same
+/// predicate the owner's pause verdict reads: the roster summary carries
+/// the queue as `isSessionActive`, and the two sides must not disagree.
+#[test]
+fn a_queued_message_holds_off_the_self_pause() {
+    let dir = tempfile::tempdir().unwrap();
+    let supervisor = Supervisor::new(SupervisorOptions {
+        socket_path: dir.path().join("daemon.sock"),
+        agent_dir: dir.path().join("agent"),
+    })
+    .expect("supervisor");
+    // The shape a session with queued input and no running turn writes.
+    supervisor.roster.lock().unwrap().write_seeded(
+        json!({
+            "sessionId": "s1",
+            "activeSessionId": "a1",
+            "sessionFile": dir.path().join("s1.jsonl"),
+            "activity": "idle",
+            "isStreaming": false,
+            "isCompacting": false,
+            "isSessionActive": true,
+        }),
+        false,
+    );
+    assert!(supervisor.self_pause_active(None));
 }
 
 /// Spawn the loop with a wall clock that advances one tick per call, a
@@ -486,7 +512,8 @@ async fn client_activity_during_the_pre_pause_sync_re_arms_the_window() {
 }
 
 /// A due heartbeat is busy evidence: the relay's wake must not be undone
-/// by the guest pausing its own sandbox before the turn starts.
+/// by the guest pausing its own sandbox before the turn starts. The guard
+/// reads the set the mirror computes, so the two share one filter.
 #[test]
 fn a_due_heartbeat_holds_off_the_pause() {
     let dir = tempfile::tempdir().unwrap();
@@ -496,6 +523,8 @@ fn a_due_heartbeat_holds_off_the_pause() {
     let partition = agent_dir.join("session-artifacts").join("main");
     std::fs::create_dir_all(&partition).unwrap();
     store.register_session_artifact("main", &partition);
+    let live: std::collections::HashSet<String> =
+        ["/w/main.jsonl".to_string()].into_iter().collect();
     let job = store
         .create_rlm_heartbeat(&CreateAgentCronJobInput {
             active_session_id: "live-1".to_string(),
@@ -509,10 +538,16 @@ fn a_due_heartbeat_holds_off_the_pause() {
         })
         .expect("rlm heartbeat");
     // Due in 10 minutes: outside the 30 s horizon.
-    assert!(!heartbeat_due_soon(agent_dir, now));
+    assert!(!heartbeat_due_soon(
+        &crate::bots::wakeup_sync::wakeup_set(agent_dir, &live),
+        now
+    ));
     // Due in 15 seconds: inside it.
     let due_in_15 = now + 10 * 60 * 1000 - 15 * 1000;
-    assert!(heartbeat_due_soon(agent_dir, due_in_15));
+    assert!(heartbeat_due_soon(
+        &crate::bots::wakeup_sync::wakeup_set(agent_dir, &live),
+        due_in_15
+    ));
     // A paused heartbeat never holds off the pause.
     store
         .update_rlm_heartbeat(
@@ -526,7 +561,10 @@ fn a_due_heartbeat_holds_off_the_pause() {
         )
         .expect("pause")
         .expect("updated");
-    assert!(!heartbeat_due_soon(agent_dir, due_in_15));
+    assert!(!heartbeat_due_soon(
+        &crate::bots::wakeup_sync::wakeup_set(agent_dir, &live),
+        due_in_15
+    ));
     // A plain cron job is not a heartbeat.
     store
         .create(&CreateAgentCronJobInput {
@@ -540,46 +578,55 @@ fn a_due_heartbeat_holds_off_the_pause() {
             ..Default::default()
         })
         .expect("plain job");
-    assert!(!heartbeat_due_soon(agent_dir, now + 60 * 1000 - 1000));
+    assert!(!heartbeat_due_soon(
+        &crate::bots::wakeup_sync::wakeup_set(agent_dir, &live),
+        now + 60 * 1000 - 1000
+    ));
 }
 
-/// A dormant session's old overdue heartbeat must not keep an idle sandbox
-/// billing forever: the guard only covers the recent wake window.
+/// A dormant session's heartbeat must not keep an idle sandbox billing
+/// forever: the mirrored set holds only live sessions' jobs, so the guard
+/// never sees a dead session's due time. A LIVE job past due still holds
+/// it: the scheduler fires it within a tick or defers it forward.
 #[test]
-fn an_old_dormant_heartbeat_does_not_block_the_pause() {
+fn a_dormant_sessions_heartbeat_does_not_block_the_pause() {
     let dir = tempfile::tempdir().unwrap();
     let agent_dir = dir.path();
     let now = 1_700_000_000_000_u64;
     let store = AgentCronJobStore::for_session_artifacts();
-    let partition = agent_dir.join("session-artifacts").join("main");
+    let partition = agent_dir.join("session-artifacts").join("dormant");
     std::fs::create_dir_all(&partition).unwrap();
-    store.register_session_artifact("main", &partition);
+    store.register_session_artifact("dormant", &partition);
+    // Due in 15 seconds, but its session has no live worker.
     store
         .create_rlm_heartbeat(&CreateAgentCronJobInput {
             active_session_id: "live-1".to_string(),
-            session_id: "main".to_string(),
-            session_file: "/w/main.jsonl".to_string(),
+            session_id: "dormant".to_string(),
+            session_file: "/w/dormant.jsonl".to_string(),
             cwd: "/w".to_string(),
             prompt: "check".to_string(),
             schedule_text: "every 10m".to_string(),
-            now: Some(now - 20 * 60 * 1000),
+            now: Some(now),
             ..Default::default()
         })
-        .expect("old heartbeat");
-    // Overdue by 10 minutes: dormant, so it does not hold off the pause.
-    assert!(!heartbeat_due_soon(agent_dir, now));
-    // Overdue by 4 minutes: still inside the recent wake window.
-    store
-        .create_rlm_heartbeat(&CreateAgentCronJobInput {
-            active_session_id: "live-2".to_string(),
-            session_id: "main".to_string(),
-            session_file: "/w/main.jsonl".to_string(),
-            cwd: "/w".to_string(),
-            prompt: "check".to_string(),
-            schedule_text: "every 10m".to_string(),
-            now: Some(now - 14 * 60 * 1000),
-            ..Default::default()
-        })
-        .expect("recent heartbeat");
-    assert!(heartbeat_due_soon(agent_dir, now));
+        .expect("dormant session heartbeat");
+    let due_in_15 = now + 10 * 60 * 1000 - 15 * 1000;
+    let other_live: std::collections::HashSet<String> =
+        ["/w/live.jsonl".to_string()].into_iter().collect();
+    assert!(
+        !heartbeat_due_soon(
+            &crate::bots::wakeup_sync::wakeup_set(agent_dir, &other_live),
+            due_in_15
+        ),
+        "a dormant session's heartbeat never holds the pause"
+    );
+    // The same job with its session live holds: the wake is real.
+    let live: std::collections::HashSet<String> =
+        ["/w/live.jsonl".to_string(), "/w/dormant.jsonl".to_string()]
+            .into_iter()
+            .collect();
+    assert!(heartbeat_due_soon(
+        &crate::bots::wakeup_sync::wakeup_set(agent_dir, &live),
+        due_in_15
+    ));
 }

@@ -584,8 +584,11 @@ impl SettingsManager {
 
     /// `bots.relay.url`: the always-on relay that pauses a bot's sandbox
     /// on the guest's request; unset turns the guest-side self-pause off.
-    /// The value is trimmed, and only `http(s)://` origins with a host
-    /// are accepted.
+    /// The value is trimmed. `https` is required — the owner's daemon sends
+    /// its relay token and every bot's pause token to this URL, so a plain
+    /// `http` URL would send them in clear text — except for a loopback
+    /// host (a local relay). Userinfo, a query, or a fragment is refused,
+    /// and so is a URL without a host.
     #[must_use]
     pub fn get_bots_relay_url(&self) -> Option<String> {
         let url = self
@@ -597,9 +600,23 @@ impl SettingsManager {
             .trim()
             .to_string();
         let parsed = url::Url::parse(&url).ok()?;
-        let accepted = matches!(parsed.scheme(), "http" | "https")
+        let loopback = matches!(
+            parsed.host(),
+            Some(url::Host::Ipv4(address)) if address.is_loopback()
+        ) || matches!(
+            parsed.host(),
+            Some(url::Host::Ipv6(address)) if address.is_loopback()
+        ) || matches!(
+            parsed.host(),
+            Some(url::Host::Domain(host)) if host.eq_ignore_ascii_case("localhost")
+        );
+        let accepted = parsed.scheme() == "https" || (parsed.scheme() == "http" && loopback);
+        let clean = parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.query().is_none()
+            && parsed.fragment().is_none()
             && !parsed.host_str().unwrap_or_default().is_empty();
-        accepted.then_some(url)
+        (accepted && clean).then_some(url)
     }
 
     /// `bots.relay.token`: the relay-issued credential the daemon presents

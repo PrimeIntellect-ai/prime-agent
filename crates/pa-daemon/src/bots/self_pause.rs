@@ -25,10 +25,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
-use pa_core::cron::{is_heartbeat_cron_job, parse_iso_millis, JobStatus};
 use serde_json::Value;
 
 use super::credentials::GUEST_API_KEY_PLACEHOLDER;
+use super::wakeup_sync::WakeupSync;
 use crate::supervisor::Supervisor;
 
 /// The env var naming the self-pause configuration file; only the bot
@@ -43,10 +43,6 @@ const TICK: Duration = Duration::from_millis(TICK_MS);
 /// gap means the VM was frozen or the runtime was starved; the idle
 /// window starts over so a due heartbeat can fire first.
 const RESUME_JUMP_MS: u64 = 45_000;
-/// The oldest overdue heartbeat that still holds off a self-pause. A due
-/// job older than this is dormant (no live scheduler) or stuck; an idle
-/// sandbox must not keep billing for it.
-pub(crate) const HEARTBEAT_GUARD_MAX_OVERDUE_MS: u64 = 5 * 60 * 1000;
 /// The pause request's deadline.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -185,21 +181,19 @@ pub(crate) async fn self_pause_loop<F, S>(
     }
 }
 
-/// Whether any active heartbeat is due within the next tick. A relay wake
-/// must not be undone by a self-pause before the local scheduler starts
-/// the due turn.
-pub(crate) fn heartbeat_due_soon(agent_dir: &Path, now_ms: u64) -> bool {
+/// Whether any heartbeat in `wakeups` (the set the relay mirror last
+/// computed, in its wire shape) is due within the next tick, or past due
+/// already. A relay wake must not be undone by a self-pause before the
+/// local scheduler starts the due turn; the set holds only live
+/// sessions' jobs, so a dormant session's heartbeat never holds the
+/// pause.
+pub(crate) fn heartbeat_due_soon(wakeups: &[Value], now_ms: u64) -> bool {
     let horizon = now_ms.saturating_add(TICK_MS);
-    let floor = now_ms.saturating_sub(HEARTBEAT_GUARD_MAX_OVERDUE_MS);
-    crate::update_roster::scan_all_scheduled_jobs(agent_dir)
-        .into_iter()
-        .filter(|job| is_heartbeat_cron_job(job) && job.status == JobStatus::Active)
-        .any(|job| {
-            job.next_run_at
-                .as_deref()
-                .and_then(parse_iso_millis)
-                .is_some_and(|next| (floor..=horizon).contains(&next))
-        })
+    wakeups.iter().any(|wakeup| {
+        wakeup["nextRunAt"]
+            .as_u64()
+            .is_some_and(|next| next.saturating_mul(1000) <= horizon)
+    })
 }
 
 /// Ask the relay to pause this sandbox. The `Authorization` header holds
@@ -236,24 +230,6 @@ async fn request_pause(config: &SelfPauseConfig) -> Result<()> {
     }
 }
 
-/// Whether a roster row's summary says its session runs anything: a turn,
-/// compaction, a shell, tools, children, background kernel work, or an
-/// active factory run.
-fn summary_busy(summary: &Value) -> bool {
-    let flag = |name: &str| summary.get(name).and_then(Value::as_bool) == Some(true);
-    [
-        "isStreaming",
-        "isCompacting",
-        "isBashRunning",
-        "isRunningTools",
-        "hasRunningSubagents",
-        "hasRunningRlmChildren",
-        "hasBackgroundKernelWork",
-    ]
-    .into_iter()
-    .any(flag)
-}
-
 impl Supervisor {
     /// Arm the guest-side self-pause when this daemon runs inside a bot
     /// sandbox (the bootstrap sets [`SELF_PAUSE_ENV`]); a no-op
@@ -263,12 +239,18 @@ impl Supervisor {
             return;
         };
         let path = PathBuf::from(path);
+        // The mirror's liveness filter: this supervisor's live session
+        // files, read fresh before every mirrored set.
+        let live_files: super::wakeup_sync::LiveSessionFiles = {
+            let supervisor = Arc::clone(self);
+            Arc::new(move || {
+                let supervisor = Arc::clone(&supervisor);
+                Box::pin(async move { supervisor.live_session_files().await })
+            })
+        };
         // The relay wake-up mirror reads the same bootstrap-owned file. A
         // missing relay URL in that file leaves the local timers alone.
-        let sync = match crate::bots::wakeup_sync::WakeupSync::new(
-            path.clone(),
-            self.options.agent_dir.clone(),
-        ) {
+        let sync = match WakeupSync::new(path.clone(), self.options.agent_dir.clone(), live_files) {
             Ok(sync) => Some(Arc::new(sync)),
             Err(error) => {
                 eprintln!("pa-daemon: bots: the relay wake-up sync could not be built: {error:#}");
@@ -280,7 +262,8 @@ impl Supervisor {
         }
         let supervisor = Arc::clone(self);
         tokio::spawn(async move {
-            let busy = move || supervisor.self_pause_active();
+            let mirror = sync.clone();
+            let busy = move || supervisor.self_pause_active(mirror.as_deref());
             let lines = || CLIENT_LINES.load(Ordering::Relaxed);
             let wall = crate::util::now_ms;
             let before_pause = {
@@ -311,18 +294,20 @@ impl Supervisor {
     }
 
     /// Whether anything holds off the self-pause: a session running a
-    /// turn, tools, bash, compaction, or subagents, or a client
-    /// attached to a session (the owner's TUI).
-    fn self_pause_active(&self) -> bool {
+    /// turn, tools, bash, compaction, subagents, or queued input (the one
+    /// busy predicate the owner's pause verdict also reads), a client
+    /// attached to a session (the owner's TUI), or a heartbeat the relay
+    /// mirror says is due (a relay wake must not be undone by the pause).
+    fn self_pause_active(&self, mirror: Option<&WakeupSync>) -> bool {
         let busy = self
             .roster
             .lock()
             .unwrap()
             .entries()
             .iter()
-            .any(|entry| summary_busy(&entry.summary));
+            .any(|entry| super::replies::guest_pause_busy_flags(&entry.summary));
         busy || self.session_subscribers.any_attached()
-            || heartbeat_due_soon(&self.options.agent_dir, crate::util::now_ms())
+            || mirror.is_some_and(|sync| sync.due_soon(crate::util::now_ms()))
     }
 }
 

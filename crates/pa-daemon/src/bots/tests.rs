@@ -92,6 +92,8 @@ pub(crate) struct FakeState {
     /// Platform secrets by name, and how many puts ran.
     pub secrets: BTreeMap<String, String>,
     pub secret_puts: usize,
+    /// The names every secret delete was asked for, in order.
+    pub secret_deletes: Vec<String>,
     /// Each network rules update: the sandbox and its rule hosts.
     pub rule_updates: Vec<(String, Vec<String>)>,
     /// Every label the platform listing was asked for, in order.
@@ -726,6 +728,20 @@ impl BotPlatform for FakePlatform {
         .boxed()
     }
 
+    fn delete_secret<'a>(&'a self, name: &'a str) -> BoxFuture<'a, PlatformResult<()>> {
+        async move {
+            let mut state = self.state();
+            state.secret_deletes.push(name.to_string());
+            state.secrets.remove(name);
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn secret_present<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<bool>> {
+        async move { Some(self.state().secrets.contains_key(name)) }.boxed()
+    }
+
     fn set_network_rules<'a>(
         &'a self,
         sandbox_id: &'a str,
@@ -1083,7 +1099,7 @@ async fn a_relay_host_already_in_use_fails_the_spawn() {
         dir.path().join("settings.json"),
         serde_json::json!({
             "bots": {
-                "relay": { "url": "http://key0.example.com", "token": "t" },
+                "relay": { "url": "https://key0.example.com", "token": "t" },
                 "selfPauseMinutes": 3,
             }
         })
@@ -1148,6 +1164,123 @@ async fn a_relay_added_after_the_spawn_reaches_the_existing_sandbox() {
     assert_eq!(platform.state().rule_updates.len(), 1, "no second push");
 }
 
+/// Deleting a bot removes its relay pause-token platform secret: the token
+/// is per bot, so without this every deleted bot leaves a bearer-token
+/// secret on the owner's account for good. The delete is driven by the
+/// record's token, so it happens even after the relay setting went away.
+#[tokio::test(start_paused = true)]
+async fn deleting_a_bot_removes_its_pause_secret() {
+    let (dir, platform, manager) = setup();
+    std::fs::write(
+        dir.path().join("settings.json"),
+        serde_json::json!({
+            "bots": { "relay": { "url": "https://relay.example" }, "selfPauseMinutes": 3 }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // A runtime id, never a literal: the secret name derives from it
+    // through an HMAC, and a literal would read as a hard-coded key to
+    // the scanner.
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    let spawned = manager.spawn(&spec(&bot_id)).await.unwrap();
+    assert!(spawned.pause_token.is_some(), "the relay minted a token");
+    let name = format!(
+        "PRIME_AGENT_BOT_PAUSE_{}",
+        super::credentials::key_fingerprint(&bot_id)
+    );
+    assert!(platform.state().secrets.contains_key(&name));
+
+    std::fs::remove_file(dir.path().join("settings.json")).unwrap();
+    manager.delete(&bot_id).await.unwrap();
+
+    assert!(
+        !platform.state().secrets.contains_key(&name),
+        "the pause secret went with the bot"
+    );
+    assert_eq!(platform.state().secret_deletes, [name]);
+}
+
+/// A record from before the mint-and-write (the spawn minted a token for
+/// every bot, secret or not) gets its secret on the first wake with a
+/// relay configured: the pause rule must never name a secret the
+/// platform does not hold. The value stays the record's own token, so a
+/// rule or registration that already carries it keeps working.
+#[tokio::test(start_paused = true)]
+async fn a_legacy_token_gets_its_pause_secret_on_the_first_relay_wake() {
+    let (dir, platform, manager) = setup();
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    let spawned = manager.spawn(&spec(&bot_id)).await.unwrap();
+    assert!(spawned.pause_token.is_none(), "no relay, no token");
+    // The legacy shape: a token in the record, no secret on the platform.
+    let path = super::registry::BotRegistry::path_in(dir.path());
+    let mut file: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    file["bots"][&bot_id]["pauseToken"] = serde_json::json!("legacy-token");
+    std::fs::write(&path, serde_json::to_string(&file).unwrap()).unwrap();
+    drop(manager);
+    let manager = BotManager::new(
+        dir.path(),
+        std::sync::Arc::clone(&platform) as std::sync::Arc<dyn BotPlatform>,
+    )
+    .unwrap();
+
+    std::fs::write(
+        dir.path().join("settings.json"),
+        serde_json::json!({
+            "bots": { "relay": { "url": "https://relay.example" }, "selfPauseMinutes": 3 }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let woken = manager.ensure_running(&bot_id).await.unwrap();
+    assert_eq!(woken.pause_token.as_deref(), Some("legacy-token"));
+    let name = format!(
+        "PRIME_AGENT_BOT_PAUSE_{}",
+        super::credentials::key_fingerprint(&bot_id)
+    );
+    assert_eq!(
+        platform.state().secrets.get(&name),
+        Some(&"legacy-token".to_string()),
+        "the legacy token's secret is written with its own value"
+    );
+    // The next wake re-asserts nothing: the secret is present.
+    let puts = platform.state().secret_puts;
+    manager.ensure_running(&bot_id).await.unwrap();
+    assert_eq!(platform.state().secret_puts, puts, "no second write");
+}
+
+/// A spawn that fails after the mint leaves no pause secret behind: the
+/// cleanup deletes by the bot's name, with or without a committed token.
+#[tokio::test(start_paused = true)]
+async fn a_failed_spawn_leaves_no_pause_secret_behind() {
+    let (dir, platform, manager) = setup();
+    std::fs::write(
+        dir.path().join("settings.json"),
+        serde_json::json!({
+            "bots": { "relay": { "url": "https://relay.example" }, "selfPauseMinutes": 3 }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // The install fails after the mint: the guest has no published
+    // release to install.
+    platform.state().install_exit_code = crate::bots::version::UNPUBLISHED_EXIT_CODE;
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+
+    let error = manager.spawn(&spec(&bot_id)).await.unwrap_err();
+    assert!(!error.to_string().is_empty(), "{error:#}");
+    let name = format!(
+        "PRIME_AGENT_BOT_PAUSE_{}",
+        super::credentials::key_fingerprint(&bot_id)
+    );
+    assert!(
+        !platform.state().secrets.contains_key(&name),
+        "the failed spawn's pause secret went with the bot"
+    );
+    assert!(platform.state().secret_deletes.contains(&name));
+}
+
 /// A wake whose relay rules push fails stays best effort: the bot
 /// remains usable, and the stale marker retries the push later.
 #[tokio::test(start_paused = true)]
@@ -1161,7 +1294,7 @@ async fn a_failed_relay_rules_push_does_not_block_the_wake() {
         dir.path().join("settings.json"),
         serde_json::json!({
             "bots": {
-                "relay": { "url": "http://key0.example.com" },
+                "relay": { "url": "https://key0.example.com" },
                 "selfPauseMinutes": 3,
             }
         })
@@ -1457,17 +1590,36 @@ async fn boot_reconcile_skips_a_bot_without_an_owner_label() {
 }
 
 /// A lost record is still rebuilt when the owner is an RLM child of this
-/// agent dir: the spawn ledger proves the owner.
+/// agent dir: the spawn ledger proves the owner by the DURABLE session id
+/// of the edge's session file — never the rlm child id (`sub-…`), which no
+/// owner label holds (a child worker seeds its owner label from its own
+/// session file's id).
 #[tokio::test(start_paused = true)]
 async fn a_bot_of_a_spawn_ledger_child_is_adopted() {
     let (dir, platform, manager) = setup();
+    // The child's session file lives outside the sessions root, so only
+    // the ledger edge can prove its owner.
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let mut session = crate::session_store::SessionFile::create("/work", None, 0);
+    session.append_session_info("worker");
+    session.append_message(&serde_json::json!({
+        "role": "user", "content": "hi", "timestamp": 1u64
+    }));
+    let child_file = elsewhere.join(crate::session_store::session_file_name(
+        session.session_id(),
+    ));
+    session.set_path(child_file.clone());
+    session.rewrite().unwrap();
+    let child_session_id = session.session_id().to_string();
+
     let sessions = crate::paths::sessions_dir(dir.path()).unwrap();
     std::fs::create_dir_all(&sessions).unwrap();
     crate::rlm_ledger::RlmSpawnLedger::new(dir.path(), &sessions, |_| {})
         .append_spawn(&crate::rlm_ledger::RlmSpawnInput {
-            child_id: "child-1".to_string(),
+            child_id: "sub-8f2c1a".to_string(),
             parent: sessions.join("parent.jsonl").to_string_lossy().into(),
-            child: sessions.join("child-1.jsonl").to_string_lossy().into(),
+            child: child_file.to_string_lossy().into(),
             depth: 1,
             name: "worker".to_string(),
             factory: None,
@@ -1480,7 +1632,7 @@ async fn a_bot_of_a_spawn_ledger_child_is_adopted() {
         vec![
             BOT_LABEL.to_string(),
             bot_label("bot-child"),
-            owner_label("child-1"),
+            owner_label(&child_session_id),
         ],
     );
 
@@ -1488,7 +1640,7 @@ async fn a_bot_of_a_spawn_ledger_child_is_adopted() {
 
     assert_eq!(
         manager.get("bot-child").unwrap().owner_session_id,
-        "child-1"
+        child_session_id
     );
 }
 
@@ -2975,6 +3127,12 @@ impl BotPlatform for ThrowawaySecret {
         description: &'a str,
     ) -> BoxFuture<'a, PlatformResult<()>> {
         self.inner.put_secret(name, value, description)
+    }
+    fn delete_secret<'a>(&'a self, name: &'a str) -> BoxFuture<'a, PlatformResult<()>> {
+        self.inner.delete_secret(name)
+    }
+    fn secret_present<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<bool>> {
+        self.inner.secret_present(name)
     }
     fn set_network_rules<'a>(
         &'a self,

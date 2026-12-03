@@ -193,6 +193,12 @@ pub trait BotPlatform: Send + Sync {
         value: &'a str,
         description: &'a str,
     ) -> BoxFuture<'a, PlatformResult<()>>;
+    /// Delete the platform secret `name`; a missing secret is success.
+    fn delete_secret<'a>(&'a self, name: &'a str) -> BoxFuture<'a, PlatformResult<()>>;
+    /// Whether the platform holds the secret `name`: `Some` from a
+    /// successful listing, `None` when the listing itself failed (the
+    /// secret's presence stays unknown).
+    fn secret_present<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<bool>>;
     /// Replace a running or paused sandbox's header rules (a paused one
     /// gets them on resume).
     fn set_network_rules<'a>(
@@ -830,6 +836,41 @@ impl BotPlatform for PrimePlatform {
             credentials::ensure_secret(&self.client, name, value, description)
                 .await
                 .map_err(|error| credential_error(&error))
+        }
+        .boxed()
+    }
+
+    fn secret_present<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<bool>> {
+        async move {
+            self.client
+                .list_secrets()
+                .await
+                .ok()
+                .map(|secrets| secrets.iter().any(|secret| secret.name == name))
+        }
+        .boxed()
+    }
+
+    fn delete_secret<'a>(&'a self, name: &'a str) -> BoxFuture<'a, PlatformResult<()>> {
+        async move {
+            // List by name, delete by id (the API deletes by id only): a
+            // name the platform no longer holds is already gone.
+            let id = self
+                .client
+                .list_secrets()
+                .await
+                .map_err(|error| map_error(&error))?
+                .into_iter()
+                .find(|secret| secret.name == name)
+                .map(|secret| secret.id);
+            match id {
+                Some(id) => self
+                    .client
+                    .delete_secret(&id)
+                    .await
+                    .map_err(|error| map_error(&error)),
+                None => Ok(()),
+            }
         }
         .boxed()
     }

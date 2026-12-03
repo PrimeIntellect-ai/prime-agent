@@ -278,6 +278,34 @@ async fn background_kernel_work_and_factory_runs_hold_off_the_pause() {
     assert_eq!(pause, PauseVerdict::Pause);
 }
 
+/// The one busy predicate reads the queue in both shapes: a `get_state`
+/// carries it as `sessionActions.queuedCount`, while the guest's own roster
+/// summary (the slim shape, which strips `sessionActions`) carries it as
+/// `isSessionActive`. A bot with a queued message must never pause itself
+/// while the owner's verdict would keep it running.
+#[test]
+fn a_queued_message_holds_off_the_pause_in_both_shapes() {
+    let state = json!({
+        "isStreaming": false,
+        "isCompacting": false,
+        "sessionActions": { "queuedCount": 2 },
+    });
+    assert!(super::guest_pause_busy_flags(&state), "get_state shape");
+    let summary = json!({
+        "isStreaming": false,
+        "isCompacting": false,
+        "isSessionActive": true,
+    });
+    assert!(super::guest_pause_busy_flags(&summary), "roster shape");
+    let idle = json!({
+        "isStreaming": false,
+        "isCompacting": false,
+        "isSessionActive": false,
+        "sessionActions": { "queuedCount": 0 },
+    });
+    assert!(!super::guest_pause_busy_flags(&idle));
+}
+
 #[tokio::test]
 async fn a_settled_answer_delivers_while_background_work_holds_the_pause() {
     let dir = tempfile::tempdir().unwrap();

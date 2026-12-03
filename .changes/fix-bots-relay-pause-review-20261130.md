@@ -1,0 +1,10 @@
+- Fixed deleting a bot leaving its relay pause-token platform secret behind: the delete removes it, and the secret is now written once, where the token is minted, instead of on every wake.
+- The bots relay URL must now be `https` (plain `http` is loopback-only) with no userinfo, query, or fragment, so a mistyped URL cannot send pause tokens in clear text.
+- The relay's host now counts against the platform's rule-host limit whenever a bot's pause rule will be inserted.
+- The guest's self-pause and the owner's pause verdict now share one busy predicate, so a bot with a queued message never pauses itself while the owner would keep it running.
+- Dormant sessions' heartbeats no longer wake a paused bot: the relay mirror and the pause guard keep only live sessions' heartbeats, and `/heartbeat` jobs reach the relay too.
+- Heartbeat changes made by the supervisor now wake the relay mirror at once instead of waiting for its poll.
+- A bot owned by a spawned child session is adopted again after a registry loss: boot reconcile now proves the owner with the child's durable session id, reads that proof only when an unknown bot appears, and settles bots with bounded concurrency.
+- An attach that failed after resuming a bot no longer leaves it running with no follower: every attach exit path re-arms the pause follower.
+- A bot whose pause token predates the mint-and-write (the spawn used to mint one for every bot) gets its platform secret on the first wake with a relay configured, written only while the platform does not hold it: the pause rule never names a missing secret, and the guest's self-pause can always authenticate.
+- A spawn or wake that fails after the mint leaves no pause-token secret behind: the token persists the moment its write succeeds, and the delete cleans the secret by the bot's name whenever a relay is configured.
