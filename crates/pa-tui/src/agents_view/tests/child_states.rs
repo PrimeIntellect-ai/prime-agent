@@ -64,9 +64,8 @@ fn spawned_children_render_distinct_row_and_detail_states() {
             "kid-run",
             "running",
             &json!({
-                "status": "running",
-                "settled": false,
-                "replied_since_task": false,
+                "taskState": "running",
+                "repliedSinceTask": false,
             }),
         ),
         child_snapshot(
@@ -74,10 +73,9 @@ fn spawned_children_render_distinct_row_and_detail_states() {
             "kid-ans",
             "idle",
             &json!({
-                "status": "done",
-                "settled": true,
-                "answer_text": "verified 3 files",
-                "replied_since_task": false,
+                "taskState": "completed",
+                "answerPreview": "verified 3 files",
+                "repliedSinceTask": false,
             }),
         ),
         child_snapshot(
@@ -85,10 +83,9 @@ fn spawned_children_render_distinct_row_and_detail_states() {
             "kid-rep",
             "idle",
             &json!({
-                "status": "done",
-                "settled": true,
-                "answer_text": "verified 3 files",
-                "replied_since_task": true,
+                "taskState": "completed",
+                "answerPreview": "verified 3 files",
+                "repliedSinceTask": true,
             }),
         ),
         child_snapshot(
@@ -96,9 +93,8 @@ fn spawned_children_render_distinct_row_and_detail_states() {
             "kid-empty",
             "idle",
             &json!({
-                "status": "done",
-                "settled": true,
-                "replied_since_task": false,
+                "taskState": "completed",
+                "repliedSinceTask": false,
             }),
         ),
         child_snapshot(
@@ -106,9 +102,8 @@ fn spawned_children_render_distinct_row_and_detail_states() {
             "kid-err",
             "idle",
             &json!({
-                "status": "error",
-                "settled": true,
-                "replied_since_task": false,
+                "taskState": "error",
+                "repliedSinceTask": false,
             }),
         ),
         child_snapshot(
@@ -116,10 +111,9 @@ fn spawned_children_render_distinct_row_and_detail_states() {
             "kid-err2",
             "idle",
             &json!({
-                "status": "error",
-                "settled": true,
+                "taskState": "error",
                 "error": "provider 429 rate limit",
-                "replied_since_task": false,
+                "repliedSinceTask": false,
             }),
         ),
         child_snapshot(
@@ -127,10 +121,9 @@ fn spawned_children_render_distinct_row_and_detail_states() {
             "kid-can",
             "idle",
             &json!({
-                "status": "cancelled",
-                "settled": true,
+                "taskState": "cancelled",
                 "error": "stopped by parent",
-                "replied_since_task": false,
+                "repliedSinceTask": false,
             }),
         ),
     ]);
@@ -249,8 +242,7 @@ fn unsettled_running_snapshot_is_never_classified_as_failure() {
         "kid-wait",
         "idle",
         &json!({
-            "status": "running",
-            "settled": false,
+            "taskState": "running",
             "error": "wait deadline exceeded",
         }),
     )]);
@@ -340,10 +332,9 @@ fn scoped_subagents_view_renders_distinct_child_states() {
                 "kid-ans",
                 "idle",
                 &json!({
-                    "status": "done",
-                    "settled": true,
-                    "answer_text": "scoped result",
-                    "replied_since_task": false,
+                    "taskState": "completed",
+                    "answerPreview": "scoped result",
+                    "repliedSinceTask": false,
                 }),
             ),
             child_snapshot(
@@ -351,8 +342,7 @@ fn scoped_subagents_view_renders_distinct_child_states() {
                 "kid-err",
                 "idle",
                 &json!({
-                    "status": "error",
-                    "settled": true,
+                    "taskState": "error",
                 }),
             ),
         ],
@@ -380,8 +370,7 @@ fn narrow_panes_keep_column_alignment_and_scrub_control_bytes() {
         "kid-ansi",
         "idle",
         &json!({
-            "status": "error",
-            "settled": true,
+            "taskState": "error",
             "error": "boom\u{1b}[2J\u{7}\nnext",
         }),
     )]);
@@ -456,4 +445,43 @@ fn reply_flag_without_settlement_stays_unclassified_in_row_and_detail() {
             "{title} without settlement must not fabricate a settled detail block: {detail_text:?}"
         );
     }
+}
+
+/// Real wire projection path: stamp a `ChildOutcomeSummary` onto a plain daemon
+/// `SessionSummary` (the exact operation `AgentRoster` performs), merge it
+/// through `summary_for_record`, and verify the agents-view row and detail block.
+#[test]
+fn stamped_child_outcome_flows_through_summary_for_record_into_rendered_row() {
+    use pa_types::daemon::agent_roster::ChildOutcomeSummary;
+
+    let mut summary = child_summary("c-real", "p", "kid-real");
+    ChildOutcomeSummary {
+        task_state: "completed".to_string(),
+        replied_since_task: true,
+        answer_preview: Some("real wire summary".to_string()),
+        error: None,
+    }
+    .stamp_onto_summary(summary.as_object_mut().expect("summary object"));
+
+    let records = crate::agents_view_state::reconcile_unified_sessions(
+        &[roster_entry("c-real", "idle", &summary)],
+        &[],
+        None,
+    );
+    let merged = crate::agents_view_state::summary_for_record(&records[0]);
+    let mode = expanded_mode(vec![roster_entry("c-real", "idle", &merged)]);
+    let row_text = rendered_row_text(&mode, "kid-real", 120);
+    let detail_text = rendered_detail_text(&mode, "kid-real", 120);
+    assert!(
+        row_text.contains("\u{2713}")
+            && row_text.contains("answered")
+            && row_text.contains("replied"),
+        "projected row: {row_text:?}"
+    );
+    assert!(
+        detail_text.contains("answer ready")
+            && detail_text.contains("explicit reply")
+            && detail_text.contains("real wire summary"),
+        "projected detail: {detail_text:?}"
+    );
 }

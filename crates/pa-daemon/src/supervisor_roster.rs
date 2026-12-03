@@ -201,6 +201,43 @@ impl Supervisor {
         }
     }
 
+    /// Record a parent worker's projected child outcome onto the child's
+    /// roster summary and push the updated row to roster subscribers.
+    pub(crate) async fn handle_worker_child_outcome(
+        self: &Arc<Self>,
+        command_id: &str,
+        type_name: &str,
+        worker_token: &str,
+        child_active_session_id: &str,
+        outcome: pa_types::daemon::agent_roster::ChildOutcomeSummary,
+    ) -> DaemonResponse {
+        if self.registry.find_by_token(worker_token).await.is_none() {
+            return response_failure(
+                Some(command_id),
+                type_name,
+                "Worker authentication failed",
+                None,
+            );
+        }
+        if child_active_session_id.is_empty() {
+            return response_failure(
+                Some(command_id),
+                type_name,
+                "Missing childActiveSessionId",
+                None,
+            );
+        }
+        let changed = self
+            .roster
+            .lock()
+            .unwrap()
+            .record_child_outcome(child_active_session_id, outcome);
+        if let Some(entry) = changed {
+            self.push_roster_update(vec![entry], Vec::new());
+        }
+        response_success(Some(command_id), type_name, None)
+    }
+
     /// Re-stamp and push the roster rows of the sessions whose totals moved.
     pub(crate) fn push_spend(&self, moved: &[String]) {
         if moved.is_empty() {

@@ -208,6 +208,10 @@ struct ChildRecord {
     /// The child's durable session file.
     session_file: Option<String>,
     last_emitted_status: Option<&'static str>,
+    /// Last projected outcome published to the supervisor roster (deduplicates
+    /// identical updates while republishing whenever verdict, reply, preview,
+    /// or error changes).
+    last_published_outcome: Option<pa_types::daemon::agent_roster::ChildOutcomeSummary>,
     /// Serializes kickoff admission, rename, and retirement for this child.
     rename_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
@@ -244,6 +248,17 @@ impl ChildRecord {
             Some(RunVerdict::Done) => "completed",
             Some(RunVerdict::Error(_)) => "error",
             Some(RunVerdict::Cancelled(_)) => "cancelled",
+        }
+    }
+
+    /// Project the child registry's tracked outcome onto the canonical
+    /// camelCase wire summary carried on the child's supervisor roster row.
+    fn outcome_summary(&self) -> pa_types::daemon::agent_roster::ChildOutcomeSummary {
+        pa_types::daemon::agent_roster::ChildOutcomeSummary {
+            task_state: self.roster_status().to_string(),
+            replied_since_task: self.replied_since_task,
+            answer_preview: self.answer_preview.clone(),
+            error: self.run.error().map(str::to_string),
         }
     }
 
@@ -729,13 +744,21 @@ impl SupervisorChildSessions {
     /// Record that this child replied since its task was admitted; the
     /// settle watcher reads the flag before a no-reply notice.
     pub async fn mark_replied(&self, child_active_session_id: &str) {
-        let children = self.inner.children.lock().await;
-        for record in children.iter() {
-            let mut record = record.lock().await;
-            if record.active_session_id == child_active_session_id {
-                record.replied_since_task = true;
-                return;
+        let matched = {
+            let children = self.inner.children.lock().await;
+            let mut found = None;
+            for record in children.iter() {
+                let mut guard = record.lock().await;
+                if guard.active_session_id == child_active_session_id {
+                    guard.replied_since_task = true;
+                    found = Some(Arc::clone(record));
+                    break;
+                }
             }
+            found
+        };
+        if let Some(record) = matched {
+            self.inner.publish_child_outcome(&record).await;
         }
     }
 
@@ -756,10 +779,67 @@ impl SupervisorChildSessions {
                 matched
             };
             if matched {
+                self.inner.publish_child_outcome(&record).await;
                 // The settle funnel marks the run settled and fires the hook
                 // that releases the goal continuation, as a real settle does.
                 self.inner.fire_settle_hook(&record).await;
             }
+        }
+    }
+
+    /// Test seam: settle a pushed child record as completed (with optional
+    /// `answer_preview`) through `emit_child_update` -> `worker_child_outcome`.
+    #[cfg(test)]
+    pub(crate) async fn settle_test_child_done(
+        &self,
+        child_active_session_id: &str,
+        answer_preview: Option<String>,
+    ) {
+        self.settle_test_child_inner(
+            child_active_session_id,
+            RunEvent::IdleRead {
+                final_turn_error: None,
+            },
+            answer_preview,
+        )
+        .await;
+    }
+
+    /// Test seam: settle a pushed child record as failed through
+    /// `emit_child_update` -> `worker_child_outcome`.
+    #[cfg(test)]
+    pub(crate) async fn settle_test_child_failed(
+        &self,
+        child_active_session_id: &str,
+        error: String,
+    ) {
+        self.settle_test_child_inner(child_active_session_id, RunEvent::Failed(error), None)
+            .await;
+    }
+
+    #[cfg(test)]
+    async fn settle_test_child_inner(
+        &self,
+        child_active_session_id: &str,
+        event: RunEvent,
+        answer_preview: Option<String>,
+    ) {
+        let children = self.inner.children.lock().await.clone();
+        let mut target = None;
+        for record in children {
+            if record.lock().await.active_session_id == child_active_session_id {
+                target = Some(record);
+                break;
+            }
+        }
+        if let Some(record) = target {
+            {
+                let mut guard = record.lock().await;
+                guard.answer_preview = answer_preview;
+                guard.run.apply(event);
+            }
+            self.inner.emit_child_update(&record).await;
+            self.inner.fire_settle_hook(&record).await;
         }
     }
 
@@ -797,6 +877,7 @@ impl SupervisorChildSessions {
                 retirement: Retirement::live(),
                 session_file: None,
                 last_emitted_status: None,
+                last_published_outcome: None,
                 rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             })));
     }
@@ -1063,7 +1144,39 @@ impl SupervisorChildSessionsInner {
         record.live_observation = Some(observation);
     }
 
+    /// Publish this child's projected outcome to the supervisor's agent roster
+    /// so agents-view rows receive `taskState`, `repliedSinceTask`,
+    /// `answerPreview`, and `error` over the live roster feed.
+    pub(crate) async fn publish_child_outcome(&self, record: &Arc<Mutex<ChildRecord>>) {
+        let update = {
+            let mut record = record.lock().await;
+            let outcome = record.outcome_summary();
+            if record.last_published_outcome.as_ref() == Some(&outcome) {
+                return;
+            }
+            record.last_published_outcome = Some(outcome.clone());
+            (record.active_session_id.clone(), outcome)
+        };
+        if self.worker_token.is_empty() || self.link.socket_path().as_os_str().is_empty() {
+            return;
+        }
+        let (child_active_session_id, outcome) = update;
+        let _ = self
+            .link
+            .request(
+                json!({
+                    "type": "worker_child_outcome",
+                    "workerToken": self.worker_token,
+                    "childActiveSessionId": child_active_session_id,
+                    "outcome": outcome,
+                }),
+                Duration::from_secs(5),
+            )
+            .await;
+    }
+
     pub(crate) async fn emit_child_update(&self, record: &Arc<Mutex<ChildRecord>>) {
+        self.publish_child_outcome(record).await;
         let sink = self
             .child_update_sink
             .lock()

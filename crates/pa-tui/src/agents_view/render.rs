@@ -591,7 +591,8 @@ impl AgentsViewMode {
             let icon = match row.section {
                 _ if row.kind == RowKind::PersistentShell => "$",
                 Section::Running => {
-                    ["\u{25c7}", "\u{25c8}", "\u{25c6}", "\u{25c8}"][self.pulse % 4]
+                    super::child_state::RUNNING_ICONS
+                        [self.pulse % super::child_state::RUNNING_ICONS.len()]
                 }
                 _ => "\u{2022}",
             };

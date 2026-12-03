@@ -308,6 +308,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     retirement: Retirement::live(),
                     session_file: created.session_file.clone(),
                     last_emitted_status: None,
+        last_published_outcome: None,
                     rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
                 };
                 let record = Arc::new(Mutex::new(record));

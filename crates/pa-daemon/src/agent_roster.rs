@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use pa_types::daemon::agent_roster::{
     classify_summary_value, roster_agent_id_for_summary, slim_roster_summary, AgentRosterEntry,
+    ChildOutcomeSummary,
 };
 use serde_json::{Map, Value};
 
@@ -35,6 +36,9 @@ pub(crate) struct AgentRoster {
     delta_watermarks: HashMap<String, DeltaWatermark>,
     /// Every row's `usage` and `totalUsage` are stamped from this fold.
     usage: Arc<crate::usage_ledger::UsageLedger>,
+    /// Parent-tracked child outcomes keyed by child `activeSessionId`, stamped
+    /// onto the child's roster summary across every write/delta.
+    child_outcomes: HashMap<String, ChildOutcomeSummary>,
 }
 
 /// One worker's stale-delta slot: the process generation the watermark
@@ -52,6 +56,7 @@ impl AgentRoster {
             agent_id_by_session_file: HashMap::new(),
             delta_watermarks: HashMap::new(),
             usage,
+            child_outcomes: HashMap::new(),
         }
     }
 
@@ -211,6 +216,16 @@ impl AgentRoster {
         if let (Some(file), Some(object)) = (&file, summary.as_object_mut()) {
             self.usage.stamp(object, Path::new(file));
         }
+        let active_id = summary
+            .get("activeSessionId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
+        if let (Some(active_id), Some(object)) = (active_id.as_deref(), summary.as_object_mut()) {
+            if let Some(outcome) = self.child_outcomes.get(active_id) {
+                outcome.stamp_onto_summary(object);
+            }
+        }
         let stored = AgentRosterEntry {
             agent_id: agent_id.clone(),
             queued_child,
@@ -274,10 +289,43 @@ impl AgentRoster {
         changed
     }
 
+    /// Record the parent child registry's projected outcome for a child's
+    /// `activeSessionId` and re-stamp any existing roster row immediately.
+    pub(crate) fn record_child_outcome(
+        &mut self,
+        child_active_session_id: &str,
+        outcome: ChildOutcomeSummary,
+    ) -> Option<AgentRosterEntry> {
+        let agent_id = self
+            .agent_id_by_active_session_id
+            .get(child_active_session_id)
+            .cloned();
+        let updated = agent_id.and_then(|agent_id| {
+            let entry = self.entries.get_mut(&agent_id)?;
+            if let Some(object) = entry.summary.as_object_mut() {
+                outcome.stamp_onto_summary(object);
+            }
+            entry.status =
+                classify_summary_value(&entry.summary, entry.queued_child.unwrap_or(false));
+            Some(entry.clone())
+        });
+        self.child_outcomes
+            .insert(child_active_session_id.to_string(), outcome);
+        updated
+    }
+
     pub(crate) fn delete(&mut self, agent_id: &str) {
         let Some(entry) = self.entries.remove(agent_id) else {
             return;
         };
+        if let Some(active_id) = entry
+            .summary
+            .get("activeSessionId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
+            self.child_outcomes.remove(active_id);
+        }
         self.drop_indexes(&entry);
     }
 

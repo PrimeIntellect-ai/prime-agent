@@ -537,3 +537,169 @@ async fn roster_delta_push_benchmark() {
         handler_nanos as f64 / flips / 1000.0
     );
 }
+
+#[tokio::test]
+async fn child_registry_settle_projects_outcome_onto_roster_summary() {
+    use pa_types::daemon::agent_roster::{
+        classify_child_roster_state, ChildRosterOutcome, ChildRosterState,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let supervisor = Arc::new(supervisor_with_registered_worker(dir.path()).await);
+    let socket_path = dir.path().join("daemon.sock");
+    let server = tokio::spawn({
+        let supervisor = Arc::clone(&supervisor);
+        async move {
+            let _ = supervisor.run().await;
+        }
+    });
+    // Wait until the supervisor socket is listening.
+    for _ in 0..100 {
+        if socket_path.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // Seed a plain child summary (no hand-injected outcome fields).
+    let child_plain_summary = json!({
+        "id": "a-child-1",
+        "lifecycle": "active",
+        "activity": "idle",
+        "isSessionActive": false,
+        "isStreaming": false,
+        "isCompacting": false,
+        "activeSessionId": "a-child-1",
+        "sessionId": "s-child-1",
+        "sessionFile": dir.path().join("child1.jsonl").to_string_lossy(),
+        "sessionName": "kid-1",
+        "cwd": dir.path().to_string_lossy(),
+        "rlmDepth": 1,
+        "runtimeKind": "subagent",
+        "rlmChildId": "child-1",
+        "parentSessionPath": dir.path().join("session.jsonl").to_string_lossy(),
+        "parentActiveSessionId": "a-delta",
+        "messageCount": 2,
+        "attachedClients": 0,
+        "workerState": "ready",
+    });
+    let entry = supervisor
+        .write_roster_summary(&child_plain_summary, Some("w-child-1"))
+        .expect("child roster entry");
+    assert_eq!(classify_child_roster_state(&entry.summary), None);
+
+    // Connect a real SupervisorChildSessions registry to the supervisor socket.
+    let link = Arc::new(crate::supervisor_link::SupervisorLink::new(
+        socket_path.clone(),
+    ));
+    let sessions = crate::rlm_children::SupervisorChildSessions::new(
+        link,
+        dir.path().join("agent"),
+        "a-delta".to_string(),
+        Arc::new(crate::model_allowlist::ModelRefusalTelemetry::new(
+            dir.path().join("agent"),
+            true,
+        )),
+        "delta-token".to_string(),
+    );
+    sessions
+        .push_test_child(crate::rlm_children::RlmChildIdentity {
+            rlm_child_id: "child-1".to_string(),
+            session_name: "kid-1".to_string(),
+            active_session_id: "a-child-1".to_string(),
+            session_id: Some("s-child-1".to_string()),
+        })
+        .await;
+
+    // 1. Reply + settle Done with an answer preview projects over the real wire command.
+    sessions.mark_replied("a-child-1").await;
+    sessions
+        .settle_test_child_done("a-child-1", Some("verified 3 files".to_string()))
+        .await;
+
+    let entry = supervisor
+        .roster
+        .lock()
+        .unwrap()
+        .by_active_session_id("a-child-1")
+        .cloned()
+        .expect("child entry present");
+    assert_eq!(entry.summary["taskState"], "completed");
+    assert_eq!(entry.summary["repliedSinceTask"], true);
+    assert_eq!(entry.summary["answerPreview"], "verified 3 files");
+    assert!(entry.summary.get("error").is_none());
+    assert_eq!(
+        classify_child_roster_state(&entry.summary),
+        Some(ChildRosterState {
+            outcome: ChildRosterOutcome::Completed {
+                answer_preview: Some("verified 3 files".to_string()),
+            },
+            replied_since_task: Some(true),
+        })
+    );
+
+    // 2. A subsequent plain worker_roster_delta from the child does not wipe the outcome.
+    let rewritten = supervisor
+        .write_roster_summary(&child_plain_summary, Some("w-child-1"))
+        .expect("rewritten entry");
+    assert_eq!(rewritten.summary["taskState"], "completed");
+    assert_eq!(rewritten.summary["repliedSinceTask"], true);
+    assert_eq!(rewritten.summary["answerPreview"], "verified 3 files");
+
+    // 3. A second child settling with an error projects taskState="error" and error detail.
+    let child2_plain = json!({
+        "id": "a-child-2",
+        "lifecycle": "active",
+        "activity": "idle",
+        "isSessionActive": false,
+        "isStreaming": false,
+        "isCompacting": false,
+        "activeSessionId": "a-child-2",
+        "sessionId": "s-child-2",
+        "sessionFile": dir.path().join("child2.jsonl").to_string_lossy(),
+        "sessionName": "kid-2",
+        "cwd": dir.path().to_string_lossy(),
+        "rlmDepth": 1,
+        "runtimeKind": "subagent",
+        "rlmChildId": "child-2",
+        "parentSessionPath": dir.path().join("session.jsonl").to_string_lossy(),
+        "parentActiveSessionId": "a-delta",
+        "messageCount": 1,
+        "attachedClients": 0,
+        "workerState": "ready",
+    });
+    supervisor.write_roster_summary(&child2_plain, Some("w-child-2"));
+    sessions
+        .push_test_child(crate::rlm_children::RlmChildIdentity {
+            rlm_child_id: "child-2".to_string(),
+            session_name: "kid-2".to_string(),
+            active_session_id: "a-child-2".to_string(),
+            session_id: Some("s-child-2".to_string()),
+        })
+        .await;
+    sessions
+        .settle_test_child_failed("a-child-2", "provider 500".to_string())
+        .await;
+    let entry2 = supervisor
+        .roster
+        .lock()
+        .unwrap()
+        .by_active_session_id("a-child-2")
+        .cloned()
+        .expect("child2 entry present");
+    assert_eq!(entry2.summary["taskState"], "error");
+    assert_eq!(entry2.summary["repliedSinceTask"], false);
+    assert_eq!(entry2.summary["error"], "provider 500");
+    assert!(entry2.summary.get("answerPreview").is_none());
+    assert_eq!(
+        classify_child_roster_state(&entry2.summary),
+        Some(ChildRosterState {
+            outcome: ChildRosterOutcome::Error {
+                detail: Some("provider 500".to_string()),
+            },
+            replied_since_task: Some(false),
+        })
+    );
+
+    server.abort();
+}

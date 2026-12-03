@@ -1808,6 +1808,7 @@ async fn a_decision_child_keeps_its_display_running_through_the_watcher_settle()
                 .to_string(),
         ),
         last_emitted_status: None,
+        last_published_outcome: None,
         rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
     }));
     sessions
@@ -3672,6 +3673,7 @@ fn an_already_settled_child_never_re_scores_as_an_unreachable_error() {
         retirement: Retirement::live(),
         session_file: None,
         last_emitted_status: None,
+        last_published_outcome: None,
         rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
     };
     // A running child that goes unreachable is the error class.
@@ -3748,6 +3750,7 @@ async fn the_unreachable_give_up_skips_the_exit_capture_when_a_capture_stands() 
                 .to_string(),
         ),
         last_emitted_status: None,
+        last_published_outcome: None,
         rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
     }));
     let claimed = sessions

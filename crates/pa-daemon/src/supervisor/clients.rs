@@ -750,6 +750,23 @@ impl Supervisor {
                     .await;
                 (vec![response_line(&response)], false)
             }
+            DaemonCommand::WorkerChildOutcome {
+                worker_token,
+                child_active_session_id,
+                outcome,
+                ..
+            } => {
+                let response = self
+                    .handle_worker_child_outcome(
+                        &command_id,
+                        &type_name,
+                        worker_token,
+                        child_active_session_id,
+                        outcome.clone(),
+                    )
+                    .await;
+                (vec![response_line(&response)], false)
+            }
             DaemonCommand::Create { .. } => {
                 let client_id = effective_client_id.lock().unwrap().clone();
                 match self.handle_create(command, client_id).await {
