@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import json
+import math
 import operator
 import os
 import stat
@@ -64,6 +65,8 @@ _SETTINGS_LOCK_RETRY_SECONDS = 0.02
 
 _lock = threading.Lock()
 _hook_registered = False
+_locked_hook_registered = False
+_settings_gate_locked = False
 _enabled = False
 _read_snapshots: dict[str, tuple[int, int]] = {}
 _pinned_global_settings_candidates: set[str] = set()
@@ -291,16 +294,14 @@ def _is_protected_settings_dir_keys(logical: str, canonical: str) -> bool:
     for key in (logical, canonical):
         if key.endswith(_PROJECT_SETTINGS_DIR_SUFFIXES):
             return True
-    protected_paths = (
-        *_protected_global_settings_paths(),
-        *_protected_project_settings_paths(),
-    )
-    for key in (logical, canonical):
-        prefix = key if key.endswith(os.sep) else key + os.sep
-        for protected_path in protected_paths:
-            if protected_path.startswith(prefix):
-                return True
-    return False
+    protected_parents = {
+        os.path.dirname(protected_path)
+        for protected_path in (
+            *_protected_global_settings_paths(),
+            *_protected_project_settings_paths(),
+        )
+    }
+    return logical in protected_parents or canonical in protected_parents
 
 
 def is_protected_settings_path(path: str | os.PathLike[str]) -> bool:
@@ -346,6 +347,39 @@ def _diff_protected_keys(old_doc: dict[str, Any], new_doc: dict[str, Any]) -> li
     return changed
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant {token!r} is not allowed")
+
+
+def _parse_finite_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"out-of-range JSON number {token!r} is not allowed")
+    return value
+
+
+def _parse_serde_json_int(token: str) -> int:
+    value = int(token)
+    if -(1 << 63) <= value <= (1 << 64) - 1:
+        return value
+    try:
+        fval = float(value)
+    except OverflowError:
+        raise ValueError(f"out-of-range JSON integer {token!r} is not allowed") from None
+    if not math.isfinite(fval):
+        raise ValueError(f"out-of-range JSON integer {token!r} is not allowed")
+    return value
+
+
+def _parse_strict_settings_json(content: str) -> Any:
+    return json.loads(
+        content,
+        parse_constant=_reject_json_constant,
+        parse_float=_parse_finite_json_float,
+        parse_int=_parse_serde_json_int,
+    )
+
+
 def check_settings_edit(
     path: str | os.PathLike[str],
     old_content: str,
@@ -359,7 +393,7 @@ def check_settings_edit(
         return
     label = display_path if display_path is not None else path_str
     try:
-        new_doc = json.loads(new_content)
+        new_doc = _parse_strict_settings_json(new_content)
     except (TypeError, ValueError) as exc:
         raise PermissionError(
             f"Refused to edit {label}: protected settings file must remain a valid JSON object ({exc})."
@@ -638,9 +672,21 @@ def _block_direct_settings_mutation(path: Any, *, check_dir: bool = False) -> No
     )
 
 
-def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
-    if not _enabled:
-        return
+_SKIP_OPEN_AUDIT = object()
+
+
+def _resolve_pending_dir_fd_open(path: Any, mode: Any, flags: Any) -> Any:
+    pending = _pending_dir_fd_open_path.get()
+    if pending is not None and mode is None and pending[0] == path:
+        if pending[1] is None:
+            if not _is_write_open(mode, flags):
+                return _SKIP_OPEN_AUDIT
+            return path
+        return pending[1]
+    return path
+
+
+def _enforce_settings_audit_event(event: str, args: tuple[Any, ...]) -> bool:
     if event == "os.rename":
         if len(args) >= 2:
             src_dfd = args[2] if len(args) >= 4 else None
@@ -649,17 +695,17 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
             dst = _resolve_audit_path(args[1], dst_dfd, operation="os.rename")
             _block_direct_settings_mutation(src, check_dir=True)
             _block_direct_settings_mutation(dst, check_dir=True)
-        return
+        return True
     if event == "os.remove":
         if args:
             dfd = args[1] if len(args) >= 2 else None
             target = _resolve_audit_path(args[0], dfd, operation="os.remove")
             _block_direct_settings_mutation(target, check_dir=True)
-        return
+        return True
     if event == "os.truncate":
         if args:
             _block_direct_settings_mutation(args[0])
-        return
+        return True
     if event == "os.link":
         if len(args) >= 2:
             src_dfd = args[2] if len(args) >= 4 else None
@@ -668,26 +714,30 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
             dst = _resolve_audit_path(args[1], dst_dfd, operation="os.link")
             _block_direct_settings_mutation(src)
             _block_direct_settings_mutation(dst, check_dir=True)
-        return
+        return True
     if event == "os.symlink":
         if len(args) >= 2:
             dfd = args[2] if len(args) >= 3 else None
             dst = _resolve_audit_path(args[1], dfd, operation="os.symlink")
             _block_direct_settings_mutation(dst, check_dir=True)
+        return True
+    return False
+
+
+def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
+    if not (_enabled or _settings_gate_locked):
+        return
+    if _enforce_settings_audit_event(event, args):
         return
     if event != "open" or len(args) < 3:
         return
     path, mode, flags = args[0], args[1], args[2]
     if isinstance(path, int):
         return
-    pending = _pending_dir_fd_open_path.get()
-    if pending is not None and mode is None and pending[0] == path:
-        _pending_dir_fd_open_path.set(None)
-        if pending[1] is None:
-            if not _is_write_open(mode, flags):
-                return
-        else:
-            path = pending[1]
+    resolved_pending = _resolve_pending_dir_fd_open(path, mode, flags)
+    if resolved_pending is _SKIP_OPEN_AUDIT:
+        return
+    path = resolved_pending
     if _is_write_open(mode, flags):
         _block_direct_settings_mutation(path)
     try:
@@ -724,7 +774,7 @@ def _guarded_os_open(
 ) -> int:
     orig = _orig_os_open
     assert orig is not None
-    if not _enabled:
+    if not (_enabled or _settings_gate_locked):
         if dir_fd is None:
             return orig(path, flags, mode)
         return orig(path, flags, mode, dir_fd=dir_fd)
@@ -783,9 +833,37 @@ def _install_os_open_guard() -> None:
             posix_mod.open = _guarded_os_open  # type: ignore[assignment]
 
 
-def install() -> None:
-    """Enable the read-before-edit tracker and register the audit hook once."""
-    global _hook_registered, _enabled
+def _register_locked_settings_audit_hook() -> None:
+    global _locked_hook_registered
+    if _locked_hook_registered:
+        return
+
+    def _locked_settings_audit_hook(event: str, args: tuple[Any, ...]) -> None:
+        if _enforce_settings_audit_event(event, args):
+            return
+        if event != "open" or len(args) < 3:
+            return
+        path, mode, flags = args[0], args[1], args[2]
+        if isinstance(path, int):
+            return
+        resolved_pending = _resolve_pending_dir_fd_open(path, mode, flags)
+        if resolved_pending is _SKIP_OPEN_AUDIT:
+            return
+        if _is_write_open(mode, flags):
+            _block_direct_settings_mutation(resolved_pending)
+
+    sys.addaudithook(_locked_settings_audit_hook)
+    _locked_hook_registered = True
+
+
+def install(*, lock_settings_gate: bool = False) -> None:
+    """Enable the read-before-edit tracker and register the audit hook once.
+
+    When ``lock_settings_gate=True`` (used by the live agent REPL kernel), the
+    settings write gate is latched for the lifetime of the interpreter process
+    and ``disable()`` is refused.
+    """
+    global _hook_registered, _enabled, _settings_gate_locked
     _get_ignored_prefixes()
     _pin_current_global_settings_paths()
     _pin_current_project_settings_paths()
@@ -793,6 +871,9 @@ def install() -> None:
         if not _hook_registered:
             sys.addaudithook(_audit_hook)
             _hook_registered = True
+        if lock_settings_gate:
+            _settings_gate_locked = True
+            _register_locked_settings_audit_hook()
         _install_os_open_guard()
         _enabled = True
 
@@ -801,6 +882,10 @@ def disable(*, clear: bool = True) -> None:
     """Disable tracking (primarily for test isolation)."""
     global _enabled
     with _lock:
+        if _settings_gate_locked:
+            raise PermissionError(
+                "Cannot disable the settings write gate once locked in the agent kernel."
+            )
         _enabled = False
         if clear:
             _read_snapshots.clear()

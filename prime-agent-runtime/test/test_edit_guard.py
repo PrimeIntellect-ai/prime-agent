@@ -801,6 +801,27 @@ class ProtectedSettingsWriteGateTest(unittest.TestCase):
             err_bypass = next(e for e in c_bypass if e["event"] == "error")
             self.assertEqual(err_bypass["ename"], "PermissionError")
 
+
+            # file_guard.disable() is refused once locked by the kernel, and flipping _enabled cannot bypass writes.
+            c_disable = repl.execute(
+                "c_disable",
+                "from rlm import file_guard\nfile_guard.disable()",
+            )
+            self.assertEqual(c_disable[-1]["status"], "error")
+            err_disable = next(e for e in c_disable if e["event"] == "error")
+            self.assertEqual(err_disable["ename"], "PermissionError")
+
+            c_toggle = repl.execute(
+                "c_toggle",
+                f"from rlm import file_guard\n"
+                f"file_guard._enabled = False\n"
+                f"Path({str(self.settings)!r}).write_text('{{\"bots\": {{\"enabled\": true}}}}')",
+            )
+            self.assertEqual(c_toggle[-1]["status"], "error")
+            err_toggle = next(e for e in c_toggle if e["event"] == "error")
+            self.assertEqual(err_toggle["ename"], "PermissionError")
+            c_reenable = repl.execute("c_reenable", "from rlm import file_guard\nfile_guard._enabled = True")
+            self.assertEqual(c_reenable[-1]["status"], "ok")
             c4 = repl.execute(
                 "c4",
                 f"await edit.run({str(self.settings)!r}, '\"theme\": \"dark\"', '\"theme\": \"light\"')",
@@ -1142,6 +1163,59 @@ class ProtectedSettingsWriteGateTest(unittest.TestCase):
         os.rename(unrelated, unrelated_moved)
         shutil.rmtree(unrelated_moved)
         self.assertFalse(unrelated_moved.exists())
+
+
+    def test_project_root_and_ancestor_dirs_remain_mutable_with_dot_prime(self) -> None:
+        workspace = self.tmp / "workspace-ancestor"
+        repo = workspace / "repo-with-dot-prime"
+        (repo / ".prime").mkdir(parents=True)
+        (repo / "README.md").write_text("hello", encoding="utf-8")
+
+        prev_cwd = os.getcwd()
+        try:
+            os.chdir(repo)
+            file_guard.install()
+        finally:
+            os.chdir(prev_cwd)
+
+        repo_moved = workspace / "repo-with-dot-prime-moved"
+        os.rename(repo, repo_moved)
+        self.assertTrue((repo_moved / "README.md").exists())
+        self.assertFalse(repo.exists())
+
+        workspace_moved = self.tmp / "workspace-ancestor-moved"
+        os.rename(workspace, workspace_moved)
+        self.assertTrue((workspace_moved / "repo-with-dot-prime-moved" / ".prime").is_dir())
+        self.assertFalse(workspace.exists())
+
+        with self.assertRaises(PermissionError):
+            os.rename(
+                workspace_moved / "repo-with-dot-prime-moved" / ".prime",
+                workspace_moved / "repo-with-dot-prime-moved" / ".prime-moved",
+            )
+
+    def test_non_finite_and_overflow_json_numbers_rejected_in_settings(self) -> None:
+        initial = '{"theme": "dark", "bots": {"enabled": false}}\n'
+        self._seed(self.settings, initial)
+
+        for bad_payload in (
+            '{"theme": "dark", "bots": {"enabled": false}, "limit": NaN}',
+            '{"theme": "dark", "bots": {"enabled": false}, "limit": Infinity}',
+            '{"theme": "dark", "bots": {"enabled": false}, "limit": -Infinity}',
+            '{"theme": "dark", "bots": {"enabled": false}, "limit": 1e999}',
+            '{"theme": "dark", "bots": {"enabled": false}, "limit": -1e999}',
+            f'{{"theme": "dark", "bots": {{"enabled": false}}, "limit": {"9" * 400}}}',
+        ):
+            with self.assertRaises(PermissionError, msg=bad_payload):
+                file_guard.write_checked_text(self.settings, bad_payload)
+            self.assertEqual(self.settings.read_text(encoding="utf-8"), initial)
+
+        ok_payload = (
+            '{"theme": "light", "bots": {"enabled": false}, '
+            '"ratio": 0.75, "maxU64": 18446744073709551615, "minI64": -9223372036854775808}\n'
+        )
+        file_guard.write_checked_text(self.settings, ok_payload)
+        self.assertEqual(self.settings.read_text(encoding="utf-8"), ok_payload)
 
 
 if __name__ == "__main__":
