@@ -40,8 +40,8 @@ pub trait ClientSettings: Send + Sync {
     fn set_compaction_threshold_percent(&self, percent: f64) -> Result<()>;
     /// `theme` (TS `getTheme`/`setTheme`).
     fn theme(&self) -> Option<String>;
-    /// Custom theme search roots (agent dir, cwd, `--theme` and `settings.themes`,
-    /// `--no-themes` flag). Defaults to empty/default discovery.
+    /// Resolved custom theme paths (highest-to-lowest precedence). Defaults to
+    /// empty (built-ins only).
     fn theme_context(&self) -> crate::theme::ThemeLoadContext {
         crate::theme::ThemeLoadContext::default()
     }

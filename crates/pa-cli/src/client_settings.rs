@@ -143,16 +143,26 @@ impl ClientSettings for CliClientSettings {
     }
 
     fn theme_context(&self) -> pa_tui::theme::ThemeLoadContext {
-        let mut extra_paths =
-            self.manager()
-                .resolve_theme_paths(&self.cwd, &self.agent_dir, !self.no_themes);
-        extra_paths.extend(self.cli_theme_paths.iter().cloned());
-        pa_tui::theme::ThemeLoadContext {
-            agent_dir: None,
-            cwd: None,
-            extra_paths,
-            discover_defaults: false,
+        let mut paths = self.cli_theme_paths.clone();
+        if !self.no_themes {
+            let mut manager = pa_core::packages::PackageManager::new(
+                self.cwd.clone(),
+                self.agent_dir.clone(),
+                self.manager(),
+            );
+            if let Ok(resolved) = manager.resolve_with_on_missing(Some(&mut |_| {
+                pa_core::packages::MissingSourceAction::Skip
+            })) {
+                paths.extend(
+                    resolved
+                        .themes
+                        .into_iter()
+                        .filter(pa_core::packages::ResolvedResource::enabled)
+                        .map(|resource| resource.path),
+                );
+            }
         }
+        pa_tui::theme::ThemeLoadContext::from_paths(paths)
     }
 
     fn set_theme(&self, theme: &str) -> Result<()> {
@@ -477,5 +487,52 @@ mod tests {
         let names = pa_tui::theme::available_theme_names(&ctx);
         assert!(names.contains(&"kept".to_string()));
         assert!(!names.contains(&"custom".to_string()));
+    }
+
+    #[test]
+    fn theme_context_includes_package_themes_and_honors_no_themes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent_dir = dir.path().join("agent");
+        let cwd = dir.path().join("project");
+        let pkg_dir = dir.path().join("theme-pkg");
+        let cli_theme = dir.path().join("cli-only.json");
+        std::fs::create_dir_all(pkg_dir.join("themes")).expect("pkg themes");
+        std::fs::create_dir_all(&agent_dir).expect("agent dir");
+        std::fs::create_dir_all(&cwd).expect("cwd");
+        std::fs::write(
+            pkg_dir.join("themes/pkg-theme.json"),
+            r##"{"name":"pkg-theme","colors":{"accent":"#abcdef"}}"##,
+        )
+        .expect("pkg theme");
+        std::fs::write(
+            &cli_theme,
+            r##"{"name":"cli-only","colors":{"accent":"#123456"}}"##,
+        )
+        .expect("cli theme");
+        std::fs::write(
+            agent_dir.join("settings.json"),
+            serde_json::json!({ "packages": [pkg_dir.display().to_string()] }).to_string(),
+        )
+        .expect("settings");
+
+        let settings = CliClientSettings::new_with_themes(
+            cwd.clone(),
+            agent_dir.clone(),
+            vec![cli_theme.clone()],
+            /*no_themes*/ false,
+        );
+        let names = pa_tui::theme::available_theme_names(&settings.theme_context());
+        assert!(names.contains(&"pkg-theme".to_string()));
+        assert!(names.contains(&"cli-only".to_string()));
+
+        let no_themes = CliClientSettings::new_with_themes(
+            cwd,
+            agent_dir,
+            vec![cli_theme],
+            /*no_themes*/ true,
+        );
+        let restricted = pa_tui::theme::available_theme_names(&no_themes.theme_context());
+        assert!(!restricted.contains(&"pkg-theme".to_string()));
+        assert!(restricted.contains(&"cli-only".to_string()));
     }
 }

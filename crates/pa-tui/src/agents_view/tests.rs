@@ -37,6 +37,7 @@ fn mode_with_row(title: &str, model: &str) -> (AgentsViewMode, usize) {
         cwd: PathBuf::from("/tmp"),
         session_dir: None,
         theme: "prime".to_string(),
+        theme_context: crate::theme::ThemeLoadContext::default(),
         version: "0.0.0".to_string(),
         anchor_session_id: None,
         scope: None,
@@ -144,6 +145,7 @@ fn mode_with_parent_and_child() -> AgentsViewMode {
         cwd: PathBuf::from("/tmp"),
         session_dir: None,
         theme: "prime".to_string(),
+        theme_context: crate::theme::ThemeLoadContext::default(),
         version: "0.0.0".to_string(),
         anchor_session_id: None,
         scope: None,
@@ -173,6 +175,7 @@ fn mode_with_anchor(anchor: Option<&str>, roster: Vec<serde_json::Value>) -> Age
         cwd: PathBuf::from("/tmp"),
         session_dir: None,
         theme: "prime".to_string(),
+        theme_context: crate::theme::ThemeLoadContext::default(),
         version: "0.0.0".to_string(),
         anchor_session_id: anchor.map(str::to_string),
         scope: None,
@@ -200,6 +203,7 @@ fn scoped_mode(anchor: Option<&str>, roster: Vec<serde_json::Value>) -> AgentsVi
         cwd: PathBuf::from("/tmp"),
         session_dir: None,
         theme: "prime".to_string(),
+        theme_context: crate::theme::ThemeLoadContext::default(),
         version: "0.0.0".to_string(),
         anchor_session_id: anchor.map(str::to_string),
         scope: Some(AgentsViewScope {
@@ -235,6 +239,7 @@ fn mode_with_user_bindings(bindings: &[(&str, &str)]) -> AgentsViewMode {
         cwd: PathBuf::from("/tmp"),
         session_dir: None,
         theme: "prime".to_string(),
+        theme_context: crate::theme::ThemeLoadContext::default(),
         version: "0.0.0".to_string(),
         anchor_session_id: None,
         scope: None,
@@ -262,6 +267,7 @@ fn fresh_mode(roster: Vec<serde_json::Value>) -> AgentsViewMode {
         cwd: PathBuf::from("/tmp"),
         session_dir: None,
         theme: "prime".to_string(),
+        theme_context: crate::theme::ThemeLoadContext::default(),
         version: "0.0.0".to_string(),
         anchor_session_id: None,
         scope: None,
@@ -278,4 +284,47 @@ fn fresh_mode(roster: Vec<serde_json::Value>) -> AgentsViewMode {
     mode.roster = roster;
     mode.rebuild_rows();
     mode
+}
+
+#[test]
+fn agents_view_loads_custom_theme_from_theme_context() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let theme_file = dir.path().join("custom-agents.json");
+    let mut doc: serde_json::Value =
+        serde_json::from_str(pa_types::themes::builtin_theme_json("light").unwrap()).unwrap();
+    doc["name"] = serde_json::json!("custom-agents");
+    doc["colors"]["accent"] = serde_json::json!("#224466");
+    std::fs::write(&theme_file, doc.to_string()).expect("write theme");
+
+    let expected =
+        crate::theme::load_theme_from_path(&theme_file, crate::theme::detect_color_mode())
+            .expect("load expected custom theme");
+    let prime = crate::app::load_theme("prime");
+    assert_ne!(
+        expected.fg_style(crate::theme::ThemeColor::Accent).fg,
+        prime.fg_style(crate::theme::ThemeColor::Accent).fg
+    );
+    let mode = AgentsViewMode::new(AgentsViewOptions {
+        socket_path: PathBuf::from("/tmp/agents-view-test.sock"),
+        cwd: PathBuf::from("/tmp"),
+        session_dir: None,
+        theme: "custom-agents".to_string(),
+        theme_context: crate::theme::ThemeLoadContext::from_paths(vec![theme_file]),
+        version: "0.0.0".to_string(),
+        anchor_session_id: None,
+        scope: None,
+        query: None,
+        expanded_ancestors: Vec::new(),
+        selected_row_identity: None,
+        selected_key: None,
+        status_message: None,
+        keybindings: crate::keybindings::KeybindingsManager::new(),
+        show_hardware_cursor: false,
+        incident_notice_state: None,
+        create_config: serde_json::json!({}),
+    });
+    assert_eq!(
+        mode.theme.fg_style(crate::theme::ThemeColor::Accent).fg,
+        expected.fg_style(crate::theme::ThemeColor::Accent).fg
+    );
 }

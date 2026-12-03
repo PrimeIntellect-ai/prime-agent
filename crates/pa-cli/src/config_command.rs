@@ -29,7 +29,7 @@ pub fn run() -> i32 {
     let groups = resource_config::build_groups(&resolved);
     let (rows, items) = selector_rows(&groups);
     let selector = ConfigSelector::new(rows);
-    let loaded_theme = load_config_theme(&theme_name, &cwd, &agent_dir);
+    let loaded_theme = load_config_theme(&theme_name, &resolved);
     if let Some(warning) = loaded_theme.warning {
         eprintln!("Warning: {warning}");
     }
@@ -86,15 +86,15 @@ fn selector_rows(
 
 fn load_config_theme(
     theme_name: &str,
-    cwd: &std::path::Path,
-    agent_dir: &std::path::Path,
+    resolved: &pa_core::packages::ResolvedPaths,
 ) -> pa_tui::theme::LoadedTheme {
-    let theme_ctx = pa_tui::theme::ThemeLoadContext {
-        extra_paths: SettingsManager::create(cwd, agent_dir)
-            .resolve_theme_paths(cwd, agent_dir, /*discover_defaults*/ true),
-        discover_defaults: false,
-        ..Default::default()
-    };
+    let paths = resolved
+        .themes
+        .iter()
+        .filter(|resource| resource.enabled())
+        .map(|resource| resource.path.clone())
+        .collect();
+    let theme_ctx = pa_tui::theme::ThemeLoadContext::from_paths(paths);
     pa_tui::app::load_theme_with_warning(theme_name, &theme_ctx)
 }
 
@@ -159,7 +159,10 @@ mod tests {
         std::fs::create_dir_all(&themes_dir).expect("themes dir");
         std::fs::write(themes_dir.join("broken.json"), "{not valid json").expect("broken theme");
 
-        let loaded = load_config_theme("broken", dir.path(), &agent_dir);
+        let settings = SettingsManager::create(dir.path(), &agent_dir);
+        let mut manager = PackageManager::new(dir.path().to_path_buf(), agent_dir, settings);
+        let resolved = manager.resolve().expect("resolve");
+        let loaded = load_config_theme("broken", &resolved);
         assert!(
             loaded
                 .warning

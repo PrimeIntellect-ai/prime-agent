@@ -1,1 +1,1 @@
-- Loaded custom TUI theme files from `--theme`, `settings.themes`, `<agent-dir>/themes/`, and project `.prime/themes/` directories, listed them in `/settings`, and surfaced a warning when a configured theme is unknown or invalid.
+- Loaded custom TUI theme files resolved via `PackageManager::resolve()` (auto-discovered, `settings.themes`, and package-provided themes) plus `--theme`, applied them in chat, `/settings`, `prime-agent config`, and the agents view, and surfaced a warning when a configured theme is unknown or invalid.

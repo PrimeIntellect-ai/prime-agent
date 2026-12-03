@@ -239,13 +239,12 @@ async fn run_interactive_surface(
 
     // The view and the terminal surface come up BEFORE the session attach: the pane paints the
     // startup chrome immediately, and the transcript renders when the snapshot lands.
-    let theme_ctx = options.client_settings.as_ref().map_or_else(
-        || crate::theme::ThemeLoadContext {
-            cwd: Some(options.cwd.clone()),
-            ..Default::default()
-        },
-        |settings| settings.theme_context(),
-    );
+    let theme_ctx = options
+        .client_settings
+        .as_ref()
+        .map_or_else(crate::theme::ThemeLoadContext::default, |settings| {
+            settings.theme_context()
+        });
     let loaded_theme = crate::app::load_theme_with_warning(&options.theme, &theme_ctx);
     let theme_warning = loaded_theme.warning;
     let mut view = AgentView::new(loaded_theme.theme);

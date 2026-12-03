@@ -312,11 +312,23 @@ async fn run_agents_view_flow(
                 handoff = Some((requester, outcome));
             }
         }
+        let theme_name = base
+            .client_settings
+            .as_ref()
+            .and_then(|settings| settings.theme())
+            .unwrap_or_else(|| base.theme.clone());
+        let theme_context = base
+            .client_settings
+            .as_ref()
+            .map_or_else(pa_tui::theme::ThemeLoadContext::default, |settings| {
+                settings.theme_context()
+            });
         let view_options = pa_tui::agents_view::AgentsViewOptions {
             socket_path: base.socket_path.clone(),
             cwd: base.cwd.clone(),
             session_dir: base.session_dir.clone(),
-            theme: base.theme.clone(),
+            theme: theme_name,
+            theme_context,
             version: base.version.clone(),
             anchor_session_id: anchor.clone(),
             scope: frames.last().map(|(scope, _)| scope.clone()),

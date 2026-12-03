@@ -596,6 +596,7 @@ async fn subagent_session_stays_a_distinct_store_entry() {
         cwd: dir.path().to_path_buf(),
         session_dir: Some(session_dir.clone()),
         theme: "prime".to_string(),
+        theme_context: pa_tui::theme::ThemeLoadContext::default(),
         version: "0.0.0".to_string(),
         anchor_session_id: None,
         scope: None,

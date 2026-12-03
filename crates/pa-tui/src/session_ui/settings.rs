@@ -27,13 +27,11 @@ pub(crate) enum PendingConfirm {
 
 impl SessionUi {
     fn resolved_theme_context(&self) -> crate::theme::ThemeLoadContext {
-        self.client_settings.as_ref().map_or_else(
-            || crate::theme::ThemeLoadContext {
-                cwd: Some(self.cwd.clone()),
-                ..Default::default()
-            },
-            |settings| settings.theme_context(),
-        )
+        self.client_settings
+            .as_ref()
+            .map_or_else(crate::theme::ThemeLoadContext::default, |settings| {
+                settings.theme_context()
+            })
     }
 
     /// The shipped CHANGELOG.md path: the package directory (`PI_PACKAGE_DIR`
