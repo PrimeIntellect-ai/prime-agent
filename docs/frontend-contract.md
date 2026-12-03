@@ -10,11 +10,9 @@ Constants from `crates/pa-types/src/daemon/mod.rs`:
 
 - `DAEMON_PROTOCOL_NAME`: `"prime-agent.daemon"`
 - `DAEMON_PROTOCOL_VERSION`: `7`
-- `DAEMON_SCHEMA_REVISION`: `31`
-- `DAEMON_SCHEMA_ID`: `"protocol-7-schema-31-680b13bbeade"`
+- `DAEMON_SCHEMA_REVISION` and `DAEMON_SCHEMA_ID`: defined in `crates/pa-types/src/daemon/mod.rs` (clients compare `schemaId` by exact match during handshake and should read the current constants from `mod.rs` rather than hardcoding a schema hash in documentation).
 
-Every frame is one UTF-8 JSON object terminated by `
-` (JSONL).
+Every frame is one UTF-8 JSON object terminated by `\n` (JSONL).
 
 ### Inbound command wire format (`DaemonCommandWire`)
 
@@ -44,10 +42,10 @@ Clients may send either a bare command object or a `DaemonCommandEnvelope`:
 Outbound frames use `#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]`.
 On connect, the daemon sends `daemon_hello` containing `socketPath`, `protocol`, `schemaId`, `schemaRevision`, `appVersion`, `runtime`, `clientId`, and `serverCapabilities`.
 
-## 2. Consumer topology: local IPC vs. Platform gateway
+## 2. Consumer topology: local IPC and intended Platform gateway design
 
-1. **Local desktop apps, TUI, and CLI:** Connect directly to the local daemon Unix domain socket (or Windows named pipe) using Daemon v7 JSONL.
-2. **Web UI, Platform, and PrimeBots:** Connect through a thin authenticated BFF or relay (`bots.relay.url` / sandbox relay) that terminates user authentication, enforces workspace and tenant authorization, and proxies this same Daemon v7 JSONL subset over WebSocket or SSE. Do not invent a second session protocol in the BFF.
+1. **Local desktop apps, TUI, and CLI (implemented):** Connect directly to the local daemon Unix domain socket (or Windows named pipe) using Daemon v7 JSONL. `pa-daemon` serves this local IPC transport directly and does not serve WebSocket or SSE itself.
+2. **Web UI and Platform gateway (intended design):** Remote browser or platform clients are intended to connect through a thin authenticated BFF or gateway that terminates user authentication, enforces workspace and tenant authorization, and proxies this same Daemon v7 JSONL subset over WebSocket or SSE rather than inventing a second session protocol.
 
 ## 3. Stable frontend command subset
 
@@ -82,7 +80,7 @@ On connect, the daemon sends `daemon_hello` containing `socketPath`, `protocol`,
 | `clear_queue` | `activeSessionId` | `id` | Clear queued steering and follow-up messages. |
 | `resume_queue` | `activeSessionId` | `id` | Resume a suspended queue after abort or compaction. |
 
-### Transcript, traces, subagents, and semantic edges
+### Transcript, traces, and subagents
 
 | Command `type` | Required fields | Optional fields | Purpose |
 |---|---|---|---|
@@ -91,13 +89,11 @@ On connect, the daemon sends `daemon_hello` containing `socketPath`, `protocol`,
 | `get_session_messages` | `activeSessionId`, `start`, `limit`, `roles` | `id`, `sessionFile` | Slice persisted branch rows by role glob (`start`, `limit`, `roles`). |
 | `get_session_stats` | `activeSessionId` | `id` | Read token usage, cost, and context-window stats. |
 | `get_rlm_children` | `activeSessionId` | `id` | List direct RLM child subagents and live activity. |
-| `get_semantic_edges` | `activeSessionId` | `id` | Export Verifiers semantic edges (`data.edges[]` with `source_request_id`, `target_request_id`, `type`). |
 
-### Interactive choices, bash, heartbeats/cron, and controls
+### Bash, heartbeats/cron, and controls
 
 | Command `type` | Required fields | Optional fields | Purpose |
 |---|---|---|---|
-| `answer_user_choice` | `activeSessionId`, `choiceId` | `id`, `index`, `cancel` | Answer or cancel a pending `rlm.ask_user_choice` prompt (first answer wins). |
 | `execute_bash` | `activeSessionId`, `command` | `id`, `excludeFromContext`, `transient`, `runId` | Run an interactive user bash command in the session cwd. |
 | `abort_bash` | `activeSessionId` | `id` | Abort the active interactive bash command. |
 | `list_kernel_bash` | `activeSessionId` | `id` | List background `bash()` jobs owned by the session's `python_repl` kernel. |
@@ -142,12 +138,11 @@ On connect, the daemon sends `daemon_hello` containing `socketPath`, `protocol`,
 
 ### Inner `session_event.event.type` values
 
-Frontends render streaming chat, reasoning blocks (`content[].type == "thinking"`), `python_repl` cells, bash streams, subagent updates, and interactive choices from `session_event.event`:
+Frontends render streaming chat, reasoning blocks (`content[].type == "thinking"`), `python_repl` cells, bash streams, and subagent updates from `session_event.event`:
 
 - **Turns & messages (text + reasoning):** `agent_start`, `agent_end`, `turn_start`, `turn_end`, `message_start`, `message_update`, `message_end`, `session_action_update`.
 - **Tool calls (`python_repl` and built-ins):** `tool_execution_start`, `tool_execution_update`, `tool_execution_end`.
 - **Interactive bash:** `bash_start`, `bash_output`, `bash_end`.
-- **Interactive user choices (`rlm.ask_user_choice`):** `user_choice_requested`, `user_choice_settled` (also rehydrated on attach/resync via `DaemonSessionSnapshot.pendingUserChoices`).
 - **Compaction, retries, and refinement:** `compaction_start`, `compaction_summary_delta`, `compaction_end`, `auto_retry_start`, `auto_retry_end`, `refine_complete`, `refine_failed`.
 
 ## 5. Replay cursors and reconnect contract
@@ -166,7 +161,7 @@ Every `session_event` carries `meta: DaemonEventMeta`:
 2. On reconnect, send `attach` with `resumeCursor: { "activeSessionId": "...", "generation": "...", "sequence": 42 }` (`DaemonResumeCursor`).
 3. Inspect `session_attached.replay` (`DaemonReplayInfo`: `status` is `"complete"`, `"partial"`, or `"unavailable"`, plus `fromSequence`, `toSequence`, `fromCursor`, `toCursor`, `reason`):
    - `"complete"`: keep local transcript state and apply incoming `replayed: true` events in sequence order.
-   - `"partial"` or `"unavailable"`: replace local state from `session_attached.snapshot` (or wait for `session_snapshot_begin` through `session_snapshot_end`) and render any `pendingUserChoices`.
+   - `"partial"` or `"unavailable"`: replace local state from `session_attached.snapshot` (or wait for `session_snapshot_begin` through `session_snapshot_end`).
 4. If `session_binding` arrives, update `activeSessionId` from `previousActiveSessionId` to `activeSessionId` and re-attach.
 
 ## 6. Compatibility and versioning rules
