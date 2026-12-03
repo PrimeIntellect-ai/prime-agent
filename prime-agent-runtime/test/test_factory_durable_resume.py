@@ -1317,6 +1317,84 @@ class DeadChildRecoveryT0175Test(_DurableResumeBase):
         self.assertEqual(final["state"], "done", final)
         self.assertEqual(len(self.host.spawn_calls("apply")), 1)
 
+    @async_test
+    async def test_resume_reopened_done_entry_capture_failure_retries_cleanly(self) -> None:
+        self.store_machine(
+            {
+                "states": [
+                    {
+                        "id": "produce",
+                        "entry": True,
+                        "subagent": "worker",
+                        "retries": 1,
+                        "outputs": [{"name": "result", "type": "json"}],
+                    },
+                    {
+                        "id": "finish",
+                        "subagent": "worker",
+                        "inputs": [{"name": "result", "type": "json", "from": "produce.result"}],
+                    },
+                ],
+                "transitions": [{"from": "produce", "to": "finish"}],
+            },
+            spec_id="reopened_capture_retry",
+        )
+        # First attempt finishes with an answer that fails output capture; stop()
+        # lands mid-capture so the stopped checkpoint holds entry.status == "cancelled"
+        # while inst.status == "done".
+        self.host.outcomes["produce"] = {
+            "status": "done",
+            "answer": "no json block here",
+            "factory_task_busy": False,
+        }
+        orig_capture = self.executor._capture_outputs
+        stop_triggered = False
+
+        async def stop_on_first_capture(run, state, entry):
+            nonlocal stop_triggered
+            if not stop_triggered and state.state_id == "produce":
+                stop_triggered = True
+                await rlm_module.rlm.factory.stop(run.run_id)
+            return await orig_capture(run, state, entry)
+
+        with patch.object(self.executor, "_capture_outputs", side_effect=stop_on_first_capture):
+            started = await self.start("reopened_capture_retry")
+            stopped = await self.settle(started)
+        self.assertTrue(stop_triggered)
+        self.assertEqual(stopped["state"], "stopped")
+
+        run = self.executor._runs[started["run_id"]]
+        entry = run.states["produce"].entries[0]
+        self.assertEqual(entry.status, "cancelled")
+        self.assertEqual(entry.instances[0].status, "done")
+
+        # On resume, _readmit_held_entries reopens the entry with its done instance
+        # and _settle_reopened_done_entries hits capture_failure; it must call
+        # _apply_instance_failure(..., retry=True), re-admit produce, and complete.
+        self.host.child_outcomes["child-1"] = {
+            "status": "done",
+            "answer": "still no json block",
+            "factory_task_busy": False,
+        }
+        self.host.outcomes["produce"] = {
+            "status": "done",
+            "answer": '```json\n{"result": {"ok": true}}\n```',
+            "factory_task_busy": False,
+        }
+        self.host.outcomes["finish"] = {
+            "status": "done",
+            "answer": "all done",
+            "factory_task_busy": False,
+        }
+
+        resumed = await rlm_module.rlm.factory.resume(started["run_id"])
+        self.assertEqual(resumed["state"], "running")
+        final = await self.settle(started)
+
+        self.assertEqual(final["state"], "done", final)
+        self.assertEqual(len(self.host.spawn_calls("produce")), 2)
+        self.assertEqual(len(self.host.spawn_calls("finish")), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3200,7 +3200,13 @@ class FactoryExecutor:
                     for inst in entry.instances:
                         if not self._loop_alive(run, generation):
                             return
-                        await self._apply_instance_failure(run, state, entry, inst, capture_failure)
+                        await self._apply_instance_failure(
+                            run, state, entry, inst, capture_failure, retry=True
+                        )
+                        if not self._loop_alive(run, generation):
+                            return
+                        if entry.status not in ("running", "error"):
+                            break
                     continue
                 entry.status = "done"
                 self._queue_settle(run, state, entry)
