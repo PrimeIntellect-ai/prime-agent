@@ -657,3 +657,211 @@ fn a_prime_base_url_override_voids_the_live_serving_label() {
     assert_eq!(overridden.base_url, "https://my-gateway.example/v1");
     assert_eq!(overridden.serving, None);
 }
+
+fn seed_prime_inference_null_specs_fixture(agent_dir: &std::path::Path, pi_key: &str) {
+    let models_dir = agent_dir.join("models");
+    std::fs::create_dir_all(&models_dir).unwrap();
+    let mut live_entries: Vec<serde_json::Value> =
+        pa_models::transports::prime_inference_offline_entries()
+            .iter()
+            .filter(|model| model.id != crate::models::PRIME_INFERENCE_DEFAULT_MODEL_ID)
+            .take(10)
+            .map(|model| {
+                serde_json::json!({
+                    "id": model.id,
+                    "display_name": model.name,
+                    "pricing": {
+                        "input_usd_per_mtok": model.cost.input.as_f64(),
+                        "output_usd_per_mtok": model.cost.output.as_f64(),
+                    },
+                    "specs": {
+                        "context_window": model.context_window,
+                        "max_output_tokens": model.max_tokens,
+                        "supports_reasoning": model.reasoning,
+                        "modalities": {"input": ["text"], "output": ["text"]},
+                    },
+                })
+            })
+            .collect();
+    live_entries.push(serde_json::json!({
+        "id": "google/gemini-4-neon",
+        "display_name": "Gemini 4 Neon",
+        "pricing": {"input_usd_per_mtok": 1.25, "output_usd_per_mtok": 10.0},
+        "specs": null,
+    }));
+    live_entries.push(serde_json::json!({
+        "id": "anthropic/claude-opus-5.5",
+        "display_name": "Claude Opus 5.5",
+        "pricing": {"input_usd_per_mtok": 5.0, "output_usd_per_mtok": 25.0},
+    }));
+    let snapshot = serde_json::json!({
+        "url": format!("{}/models", crate::models::PRIME_INFERENCE_BASE_URL),
+        "scope": pa_models::prime_inference::scope_key(pi_key, ""),
+        "fetchedAt": 1_000_000_000_000u64,
+        "payload": {"data": live_entries},
+    });
+    std::fs::write(
+        models_dir.join("prime-inference-models-cache.json"),
+        snapshot.to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn prime_inference_null_and_missing_specs_models_resolve_in_registry_with_fallback_limits() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let agent_dir = dir.path().join("agent");
+    let pi_key = format!("sk-pi-null-specs-{}", dir.path().display());
+    seed_prime_inference_null_specs_fixture(&agent_dir, &pi_key);
+
+    let auth = auth_without_env(&serde_json::json!({
+        "prime-inference": {"type": "api_key", "key": pi_key},
+    }));
+    let mut registry = ModelRegistry::create(auth, agent_dir.join("models.json"));
+    assert!(registry.get_error().is_none(), "{:?}", registry.get_error());
+
+    let live = registry.live_prime_inference_models();
+    assert!(
+        live.first()
+            .is_some_and(|m| m.id.to_ascii_lowercase().contains("claude-fable-")),
+        "fixture puts claude-fable-* first alphabetically in live catalog"
+    );
+
+    let gemini = registry
+        .resolve_set_model_selection("prime-inference", "google/gemini-4-neon")
+        .expect("prime-inference/google/gemini-4-neon resolves in registry");
+    assert_eq!(gemini.context_window, 131_072);
+    assert_eq!(gemini.max_tokens, 32_768);
+    assert!((gemini.cost.input.as_f64() - 1.25).abs() < f64::EPSILON);
+    assert!((gemini.cost.output.as_f64() - 10.0).abs() < f64::EPSILON);
+
+    let opus = registry
+        .resolve_set_model_selection("prime-inference", "anthropic/claude-opus-5.5")
+        .expect("prime-inference/anthropic/claude-opus-5.5 resolves in registry");
+    assert_eq!(opus.context_window, 131_072);
+    assert_eq!(opus.max_tokens, 32_768);
+    assert!((opus.cost.input.as_f64() - 5.0).abs() < f64::EPSILON);
+    assert!((opus.cost.output.as_f64() - 25.0).abs() < f64::EPSILON);
+
+    let available: Vec<Model> = registry.get_available().into_iter().cloned().collect();
+    for expected_id in ["google/gemini-4-neon", "anthropic/claude-opus-5.5"] {
+        let resolved = crate::models::find_startup_model(&crate::models::InitialModelOptions {
+            cli_provider: None,
+            cli_model: None,
+            default_provider: Some("prime-inference"),
+            default_model_id: Some(expected_id),
+            all_models: registry.get_all(),
+            available_models: &available,
+            live_models: &live,
+        })
+        .expect("configured served model resolves");
+        assert_eq!(
+            (resolved.provider.as_str(), resolved.id.as_str()),
+            ("prime-inference", expected_id)
+        );
+    }
+
+    let fallback = crate::models::find_startup_model(&crate::models::InitialModelOptions {
+        cli_provider: None,
+        cli_model: None,
+        default_provider: Some("prime-inference"),
+        default_model_id: Some("retired/unavailable-model"),
+        all_models: registry.get_all(),
+        available_models: &available,
+        live_models: &live,
+    })
+    .expect("unavailable configured model falls back to a non-Fable live model");
+    assert_eq!(fallback.provider, "prime-inference");
+    assert!(
+        !fallback.id.to_ascii_lowercase().contains("claude-fable-"),
+        "fallback must never pick claude-fable-*, got {}",
+        fallback.id
+    );
+}
+
+#[test]
+fn prime_inference_null_and_missing_specs_models_enrich_from_provider_catalog_in_registry() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let agent_dir = dir.path().join("agent");
+    let pi_key = format!("sk-pi-cross-specs-{}", dir.path().display());
+    seed_prime_inference_null_specs_fixture(&agent_dir, &pi_key);
+
+    let provider_catalog = serde_json::json!({
+        "url": "https://example.com/provider-model-catalog.v1.json",
+        "scope": "public",
+        "fetchedAt": 1_000_000_000_000u64,
+        "payload": {
+            "schemaVersion": 1,
+            "models": [
+                {
+                    "id": "gemini-4-neon",
+                    "name": "Gemini 4 Neon",
+                    "api": "google-generative-ai",
+                    "provider": "google",
+                    "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+                    "reasoning": true,
+                    "input": ["text", "image"],
+                    "cost": {"input": 1.25, "output": 10.0, "cacheRead": 0.31, "cacheWrite": 0.0},
+                    "contextWindow": 1_048_576,
+                    "maxTokens": 65_536,
+                },
+                {
+                    "id": "claude-opus-5-5",
+                    "name": "Claude Opus 5.5",
+                    "api": "anthropic-messages",
+                    "provider": "anthropic",
+                    "baseUrl": "https://api.anthropic.com",
+                    "reasoning": true,
+                    "input": ["text", "image"],
+                    "cost": {"input": 5.0, "output": 25.0, "cacheRead": 0.5, "cacheWrite": 6.25},
+                    "contextWindow": 1_000_000,
+                    "maxTokens": 128_000,
+                }
+            ]
+        }
+    });
+    std::fs::write(
+        agent_dir
+            .join("models")
+            .join("provider-model-catalog.v1.json"),
+        provider_catalog.to_string(),
+    )
+    .unwrap();
+
+    let auth = auth_without_env(&serde_json::json!({
+        "prime-inference": {"type": "api_key", "key": pi_key},
+    }));
+    let registry = ModelRegistry::create(auth, agent_dir.join("models.json"));
+    assert!(registry.get_error().is_none(), "{:?}", registry.get_error());
+
+    let gemini = registry
+        .resolve_set_model_selection("prime-inference", "google/gemini-4-neon")
+        .expect("enriched prime-inference/google/gemini-4-neon resolves");
+    assert_eq!(gemini.name, "Gemini 4 Neon");
+    assert_eq!(
+        (gemini.context_window, gemini.max_tokens),
+        (1_048_576, 65_536)
+    );
+    assert!(gemini.reasoning);
+    assert_eq!(
+        gemini.input,
+        vec![
+            pa_types::ai::ModelInput::Text,
+            pa_types::ai::ModelInput::Image
+        ]
+    );
+
+    let opus = registry
+        .resolve_set_model_selection("prime-inference", "anthropic/claude-opus-5.5")
+        .expect("enriched prime-inference/anthropic/claude-opus-5.5 resolves");
+    assert_eq!(opus.name, "Claude Opus 5.5");
+    assert_eq!((opus.context_window, opus.max_tokens), (1_000_000, 128_000));
+    assert!(opus.reasoning);
+    assert_eq!(
+        opus.input,
+        vec![
+            pa_types::ai::ModelInput::Text,
+            pa_types::ai::ModelInput::Image
+        ]
+    );
+}

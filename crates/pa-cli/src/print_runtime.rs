@@ -1339,7 +1339,7 @@ async fn select_model(
         })
         .collect();
     pa_core::models::find_preferred_default_model(&candidates, &live_models)
-        .or_else(|| candidates.first().cloned())
+        .or_else(|| pa_core::models::first_fallback_model(&candidates))
         .ok_or_else(|| match flag_provider {
             Some(provider) => format!("No available models for provider \"{provider}\". Check models.json and provider authentication."),
             None => "No authenticated models available. Configure a provider or select a model explicitly.".to_string(),
