@@ -1164,3 +1164,78 @@ fn windows_e2e_harnesses_keep_the_kernel_prewarm_writes_in_scratch() {
         );
     }
 }
+
+/// The script's `fetch` function, verbatim.
+fn fetch_function() -> String {
+    let text =
+        std::fs::read_to_string(repo_root().join("install-rust.sh")).expect("read install-rust.sh");
+    let start = text.find("\nfetch() {\n").expect("the fetch function") + 1;
+    let end = start + text[start..].find("\n}\n").expect("the function's close") + "\n}".len();
+    text[start..end].to_string()
+}
+
+/// The installer's downloads are https-only (the request and every redirect
+/// hop): a plaintext URL is refused before any request, and only the
+/// `PRIME_AGENT_ALLOW_HTTP=1` local-channel knob lets a plain http channel
+/// serve it.
+#[test]
+fn install_rust_sh_fetches_plain_http_only_with_the_local_channel_knob() {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let url = format!(
+        "http://{}/stable",
+        listener.local_addr().expect("local address")
+    );
+    let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let served = std::sync::Arc::clone(&requests);
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut head = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                match stream.read(&mut byte) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => head.push(byte[0]),
+                }
+            }
+            served.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\n9.9.9\n",
+            );
+        }
+    });
+    let dir = tempfile::tempdir().expect("scratch dir");
+    let harness = dir.path().join("fetch.sh");
+    std::fs::write(
+        &harness,
+        format!("{}\nfetch \"$1\" \"$2\" 5\n", fetch_function()),
+    )
+    .expect("write the harness");
+    let output = dir.path().join("stable");
+    let fetch = |allow_http: bool| {
+        let mut command = Command::new("sh");
+        command
+            .arg(&harness)
+            .arg(&url)
+            .arg(&output)
+            .env_remove("PRIME_AGENT_ALLOW_HTTP");
+        if allow_http {
+            command.env("PRIME_AGENT_ALLOW_HTTP", "1");
+        }
+        command.output().expect("run the fetch harness")
+    };
+
+    let refused = fetch(false);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert_eq!(
+        requests.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the plaintext URL is refused before any request"
+    );
+    let fetched = fetch(true);
+    assert!(fetched.status.success(), "{fetched:?}");
+    assert_eq!(
+        std::fs::read_to_string(&output).expect("the fetched file"),
+        "9.9.9\n"
+    );
+}

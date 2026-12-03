@@ -61,6 +61,7 @@ struct CacheState<T> {
     pending: Option<Arc<InFlight<T>>>,
     last_attempt: Option<u64>,
     generation: u64,
+    snapshot_generation: u64,
 }
 
 /// Options for [`CatalogCache::refresh`].
@@ -111,6 +112,7 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
                 pending: None,
                 last_attempt: None,
                 generation: 0,
+                snapshot_generation: 0,
             }),
         }
     }
@@ -140,6 +142,7 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
         }
         state.scope = Some(scope.to_string());
         state.generation += 1;
+        state.snapshot_generation += 1;
         state.pending = None;
         state.snapshot = None;
         state.last_attempt = None;
@@ -152,6 +155,38 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
             }
             // Invalid or missing disk state falls back to the bundled catalog.
             Err(_) => None,
+        }
+    }
+
+    /// Re-run the parser on the current in-memory snapshot's raw payload and
+    /// replace its parsed models in place. Concurrent `clear()`, scope
+    /// changes, or fresh snapshot writes supersede the reparse; a parse
+    /// failure leaves the last-good models untouched.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the cache mutex is poisoned.
+    pub fn reparse(&self) {
+        let (payload, scope, expected_gen, expected_snapshot_gen) = {
+            let state = self.state.lock().unwrap();
+            let Some(snapshot) = state.snapshot.as_ref() else {
+                return;
+            };
+            (
+                snapshot.payload.clone(),
+                snapshot.scope.clone(),
+                state.generation,
+                state.snapshot_generation,
+            )
+        };
+        let Ok(models) = (self.parse)(&payload, &scope) else {
+            return;
+        };
+        let mut state = self.state.lock().unwrap();
+        if state.generation == expected_gen && state.snapshot_generation == expected_snapshot_gen {
+            if let Some(snapshot) = state.snapshot.as_mut() {
+                snapshot.models = models;
+            }
         }
     }
 
@@ -178,6 +213,7 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
             return;
         }
         state.snapshot = None;
+        state.snapshot_generation += 1;
         if let Some(path) = &self.cache_path {
             if let Err(error) = std::fs::remove_file(path) {
                 // Read-only cache directories do not prevent model discovery.
@@ -198,7 +234,7 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
         enum Gate<T> {
             Coalesced(Arc<InFlight<T>>),
             Gated,
-            Start(Arc<InFlight<T>>, Option<Snapshot<T>>, u64),
+            Start(Arc<InFlight<T>>, Option<String>, u64),
         }
         let cached = self.get(scope);
         if is_catalog_offline() {
@@ -228,14 +264,18 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
                     state.last_attempt = Some(now_ms());
                     let inflight = Arc::new(InFlight::new());
                     state.pending = Some(Arc::clone(&inflight));
-                    Gate::Start(inflight, state.snapshot.clone(), state.generation)
+                    let etag = state
+                        .snapshot
+                        .as_ref()
+                        .and_then(|snapshot| snapshot.etag.clone());
+                    Gate::Start(inflight, etag, state.generation)
                 }
             }
         };
-        let (inflight, previous, generation) = match gate {
+        let (inflight, etag, generation) = match gate {
             Gate::Coalesced(pending) => return await_inflight(pending).await,
             Gate::Gated => return cached,
-            Gate::Start(inflight, previous, generation) => (inflight, previous, generation),
+            Gate::Start(inflight, etag, generation) => (inflight, etag, generation),
         };
         // The driver owns the gate's settlement: a caller that drops
         // `refresh` mid-fetch must not leave the shared `pending` gate
@@ -246,7 +286,7 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
             cache: self,
             inflight: Arc::clone(&inflight),
         };
-        let result = self.drive_refresh(scope, &opts, previous, generation).await;
+        let result = self.drive_refresh(scope, &opts, etag, generation).await;
         {
             let mut state = self.state.lock().unwrap();
             if state
@@ -277,10 +317,9 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
         &self,
         scope: &str,
         opts: &RefreshOptions,
-        previous: Option<Snapshot<T>>,
+        etag: Option<String>,
         generation: u64,
     ) -> Option<T> {
-        let etag = previous.as_ref().and_then(|snapshot| snapshot.etag.clone());
         let fetch = self
             .fetcher
             .fetch_with(&self.url, etag.as_deref(), &opts.headers);
@@ -289,11 +328,17 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
                 if !self.is_current(scope, generation, opts) {
                     return None;
                 }
-                let mut snapshot = previous?;
-                snapshot.fetched_at = now_ms();
-                let models = snapshot.models.clone();
-                self.store_snapshot(scope, &snapshot);
-                Some(models)
+                let updated = {
+                    let mut state = self.state.lock().unwrap();
+                    if state.scope.as_deref() != Some(scope) || state.generation != generation {
+                        return None;
+                    }
+                    let snapshot = state.snapshot.as_mut()?;
+                    snapshot.fetched_at = now_ms();
+                    snapshot.clone()
+                };
+                self.persist_snapshot(&updated);
+                Some(updated.models)
             }
             Ok(FetchOutcome::Fresh { body, etag }) => {
                 let payload: serde_json::Value = match serde_json::from_slice(&body) {
@@ -347,14 +392,13 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
             if state.scope.as_deref() != Some(scope) {
                 return;
             }
-            state.snapshot = Some(Snapshot {
-                scope: snapshot.scope.clone(),
-                fetched_at: snapshot.fetched_at,
-                etag: snapshot.etag.clone(),
-                payload: snapshot.payload.clone(),
-                models: snapshot.models.clone(),
-            });
+            state.snapshot = Some(snapshot.clone());
+            state.snapshot_generation += 1;
         }
+        self.persist_snapshot(snapshot);
+    }
+
+    fn persist_snapshot(&self, snapshot: &Snapshot<T>) {
         if let Some(path) = &self.cache_path {
             let stored = SnapshotFile {
                 url: self.url.to_string(),

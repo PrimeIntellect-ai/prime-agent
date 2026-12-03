@@ -81,6 +81,19 @@ pub enum TransportSetting {
     WebSocketCached,
 }
 
+impl TransportSetting {
+    /// The provider transport this setting asks for.
+    #[must_use]
+    pub fn provider_transport(self) -> pa_agent::types::Transport {
+        match self {
+            Self::Auto => pa_agent::types::Transport::Auto,
+            Self::Sse => pa_agent::types::Transport::Sse,
+            Self::WebSocket => pa_agent::types::Transport::Websocket,
+            Self::WebSocketCached => pa_agent::types::Transport::WebsocketCached,
+        }
+    }
+}
+
 fn deserialize_threshold_percent<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<f64>, D::Error> {
@@ -387,7 +400,6 @@ pub struct Settings {
     pub enable_builtin_skills: Option<bool>,
     pub terminal: Option<TerminalSettings>,
     pub images: Option<ImageSettings>,
-    pub enabled_models: Option<Vec<String>>,
     /// Rust-only daemon-level model allowlist: a model outside fails loudly instead
     /// of resolving, with no fallback. `None` is unrestricted.
     pub allowed_models: Option<Vec<String>>,

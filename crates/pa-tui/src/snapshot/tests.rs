@@ -35,6 +35,7 @@ fn rendered_card_text(view: &crate::view::AgentView) -> Vec<String> {
         0,
         crate::chat::Detail::Overview,
         crate::chat::Detail::Overview,
+        false,
         &view.theme,
         100,
         true,
@@ -339,7 +340,6 @@ fn slim_attach() -> Value {
                 "sessionActions": { "queuedCount": 0, "steering": [], "followUps": [] },
                 "compactionCount": 0,
                 "goal": null,
-                "scopedModels": [],
                 "activeToolNames": [],
             },
             "messages": [
@@ -2042,7 +2042,6 @@ fn attach_snapshot_carries_the_goal_state() {
                     "timeUsedSeconds": 1,
                     "continuationsUsed": 0
                 },
-                "scopedModels": [],
                 "activeToolNames": []
             },
             "messages": [],
@@ -2183,6 +2182,7 @@ fn elided_image_tool_results_render_their_marker_metadata() {
         0,
         crate::chat::Detail::All,
         crate::chat::Detail::All,
+        true,
         &crate::theme::Theme::builtin("prime", crate::theme::ColorMode::TrueColor),
         100,
         true,

@@ -191,6 +191,18 @@ impl AgentSession {
         images: Vec<pa_agent::types::ImageContent>,
         options: PromptOptions,
     ) -> anyhow::Result<PromptOutcome> {
+        // `images.blockImages` is a privacy gate, not a routing preference: with
+        // it set no image may reach ANY provider, including a session model that
+        // accepts images natively (where the routing short-circuit never runs).
+        // The setting is read live, like the harness switch.
+        let carries_images =
+            !images.is_empty() || options.batch.iter().any(|row| !row.images.is_empty());
+        let blocked = carries_images
+            && self
+                .refinement_settings
+                .as_ref()
+                .is_some_and(|settings| settings.reopen().get_block_images());
+        anyhow::ensure!(!blocked, "{}", super::image_gate::IMAGES_BLOCKED_MESSAGE);
         let expand = options.expand_prompt_templates.unwrap_or(true);
         // TS `_finishSubmissionNormalization` order: skill commands expand first, prompt templates
         // second; both are gated by the same policy flag.

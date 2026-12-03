@@ -6,6 +6,7 @@ use super::{
     DaemonCommand, Duration, KeyEvent, Map, ModelPicker, ModelPickerAction, ModelPickerOptions,
     Overlay, Result, SessionUi, SetModelOutcome, StatusKind, UI_REQUEST_TIMEOUT_MS,
 };
+use crate::provider_auth::{PRIME_INFERENCE_DEFAULT_MODEL_ID, PRIME_INFERENCE_PROVIDER_ID};
 use serde_json::Value;
 
 /// How long a fetched model catalog stays fresh; a `/model` open past it
@@ -39,36 +40,14 @@ impl SessionUi {
         search: &str,
     ) -> Result<()> {
         let current = self.current_model(view);
-        // One connection-state read feeds both the thinking seed and the
-        // scoped-model list.
         let state = self.connection_state(view).await;
         let thinking_level = self.picker_initial_thinking_level(current.as_ref(), state.as_ref());
-        // The session's scoped list as `provider/id` keys; the picker resolves
-        // them against its loaded catalog.
-        let scoped_models: Vec<String> = state
-            .as_ref()
-            .and_then(|state| state.get("scopedModels"))
-            .and_then(Value::as_array)
-            .map(|entries| {
-                entries
-                    .iter()
-                    .filter_map(|entry| {
-                        let model = entry.get("model")?;
-                        Some(ModelPicker::model_key_provider(
-                            model.get("provider")?.as_str()?,
-                            model.get("id")?.as_str()?,
-                        ))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
         let options = ModelPickerOptions {
             models: self.model_catalog.clone(),
             current,
             configured_providers: self.model_configured_providers.clone(),
             recent_models: self.model_recent_models.clone(),
             thinking_level,
-            scoped_models,
             viewport_rows: picker_viewport_rows(view.terminal_rows()),
         };
         // Always open the menu (an empty catalog renders the empty panel).
@@ -115,14 +94,6 @@ impl SessionUi {
         };
         match action {
             Some(ModelPickerAction::None) | None => {}
-            Some(ModelPickerAction::ScopeToggled { scoped }) => {
-                // The picker stays mounted; only the adoption event rides out.
-                if let Some(telemetry) = self.telemetry.clone() {
-                    tokio::spawn(async move {
-                        telemetry.scoped_models_used("toggle_scope", scoped).await;
-                    });
-                }
-            }
             Some(ModelPickerAction::Cancel) => {
                 view.overlay = None;
                 self.picker_restored_draft = false;
@@ -192,26 +163,7 @@ impl SessionUi {
                 // Fail silently; the picker catalog stays as it is.
                 return;
             };
-            let models: Vec<pa_types::ai::Model> = value
-                .get("models")
-                .cloned()
-                .and_then(|models| serde_json::from_value(models).ok())
-                .unwrap_or_default();
-            let configured_providers: std::collections::HashSet<String> = value
-                .get("configuredProviders")
-                .and_then(Value::as_array)
-                .map(|providers| {
-                    providers
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let _ = updates.send(ModelCatalogUpdate {
-                models,
-                configured_providers,
-            });
+            let _ = updates.send(parse_model_catalog_update(&value));
         });
     }
 
@@ -336,9 +288,63 @@ impl SessionUi {
         }
     }
 
-    /// Cycle within the session's scoped list when one is set, else the available catalog. A `null`
-    /// answer means "no other model"; the status names the provider (`Model: provider/id`, unlike
-    /// the picker's `Model: <id>`).
+    /// Reads the daemon's current catalog snapshot. When `z-ai/glm-5.3` is unlisted in the
+    /// snapshot (a switch to an unlisted default fails with `"Model not found"`), skips
+    /// `set_model` and syncs the footer from `get_state`. When `z-ai/glm-5.3` is listed or
+    /// `get_model_catalog` fails, applies the canonical default via [`Self::apply_model_selection`].
+    pub(crate) async fn apply_prime_inference_default_model(&mut self, view: &mut AgentView) {
+        let catalog = self
+            .bounded_request(
+                Duration::from_millis(UI_REQUEST_TIMEOUT_MS),
+                DaemonCommand::GetModelCatalog {
+                    id: None,
+                    active_session_id: self.active_session_id.clone(),
+                    rest: Map::default(),
+                },
+            )
+            .await;
+        let Ok(value) = catalog else {
+            self.apply_model_selection(
+                PRIME_INFERENCE_PROVIDER_ID,
+                PRIME_INFERENCE_DEFAULT_MODEL_ID,
+                view,
+            )
+            .await;
+            return;
+        };
+        let update = parse_model_catalog_update(&value);
+        self.apply_model_catalog(update, view);
+        let has_default = self.model_catalog.iter().any(|model| {
+            model.provider == PRIME_INFERENCE_PROVIDER_ID
+                && model.id == PRIME_INFERENCE_DEFAULT_MODEL_ID
+        });
+        if has_default {
+            self.apply_model_selection(
+                PRIME_INFERENCE_PROVIDER_ID,
+                PRIME_INFERENCE_DEFAULT_MODEL_ID,
+                view,
+            )
+            .await;
+            return;
+        }
+        let state = self
+            .bounded_request(
+                Duration::from_millis(UI_REQUEST_TIMEOUT_MS),
+                DaemonCommand::GetState {
+                    id: None,
+                    active_session_id: self.active_session_id.clone(),
+                    rest: Map::default(),
+                },
+            )
+            .await;
+        if state.is_ok_and(|data| apply_state_model_label(view, &data, /*fallback*/ None)) {
+            self.update_model_eligibility_filters(view);
+            self.dirty = true;
+        }
+    }
+
+    /// Cycle within the available catalog. A `null` answer means "no other model"; the status names
+    /// the provider (`Model: provider/id`, unlike the picker's `Model: <id>`).
     pub(super) async fn cycle_model(&mut self, direction: CycleDirection, view: &mut AgentView) {
         let cycled = self
             .bounded_request(
@@ -373,21 +379,6 @@ impl SessionUi {
                 self.model_selection.model = Some(model_id.clone());
                 self.refresh_model_label(&provider, &model_id, view).await;
                 self.note(&format!("Model: {provider}/{model_id}"), view);
-                if let Some(telemetry) = self.telemetry.clone() {
-                    // TS has no scoped-models telemetry: the adoption event reports the
-                    // cycle's lane (the response's `isScoped`).
-                    let action = match direction {
-                        CycleDirection::Forward => "cycle_forward",
-                        CycleDirection::Backward => "cycle_backward",
-                    };
-                    let scoped = data
-                        .get("isScoped")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    tokio::spawn(async move {
-                        telemetry.scoped_models_used(action, scoped).await;
-                    });
-                }
             }
             Err(error) => {
                 self.error_row(&format!("{error:#}"), view);
@@ -467,18 +458,7 @@ impl SessionUi {
             )
             .await;
         if let Ok(data) = state {
-            let model = data.get("model");
-            let model_id = model
-                .and_then(|model| model.get("id"))
-                .and_then(Value::as_str)
-                .map_or_else(|| picked_model_id.to_string(), str::to_string);
-            let model_provider = model
-                .and_then(|model| model.get("provider"))
-                .and_then(Value::as_str)
-                .map_or_else(|| picked_provider.to_string(), str::to_string);
-            view.chrome.model_id = Some(model_id);
-            view.chrome.model_provider = Some(model_provider);
-            view.chrome.thinking_suffix = crate::chrome::tray_thinking_suffix(&data);
+            apply_state_model_label(view, &data, Some((picked_provider, picked_model_id)));
         } else {
             // The picked model's effort is unknown when the read fails: a stale suffix would pair
             // the new model with the old model's level, so the bare id wins.
@@ -490,12 +470,62 @@ impl SessionUi {
     }
 }
 
+/// Update the footer model label and thinking suffix from a `get_state` payload. Missing
+/// `model.provider` or `model.id` fields fall back to `fallback` when provided; returns `true`
+/// when the footer was updated.
+fn apply_state_model_label(
+    view: &mut AgentView,
+    data: &Value,
+    fallback: Option<(&str, &str)>,
+) -> bool {
+    let model = data.get("model");
+    let model_provider = model
+        .and_then(|model| model.get("provider"))
+        .and_then(Value::as_str)
+        .or_else(|| fallback.map(|(provider, _)| provider));
+    let model_id = model
+        .and_then(|model| model.get("id"))
+        .and_then(Value::as_str)
+        .or_else(|| fallback.map(|(_, id)| id));
+    let Some((model_provider, model_id)) = model_provider.zip(model_id) else {
+        return false;
+    };
+    view.chrome.model_id = Some(model_id.to_string());
+    view.chrome.model_provider = Some(model_provider.to_string());
+    view.chrome.thinking_suffix = crate::chrome::tray_thinking_suffix(data);
+    true
+}
+
 /// The picker's viewport row budget: TS passes `min(20, rows - 3)` and its
 /// menu subtracts one more row for the hint.
 pub(crate) fn picker_viewport_rows(terminal_rows: u16) -> usize {
     let terminal_rows = terminal_rows as usize;
     let menu_rows = 20.min(terminal_rows.saturating_sub(3).max(1));
     menu_rows.saturating_sub(1).max(1)
+}
+
+/// Parse a daemon `get_model_catalog` response payload into a [`ModelCatalogUpdate`].
+fn parse_model_catalog_update(value: &Value) -> ModelCatalogUpdate {
+    let models: Vec<pa_types::ai::Model> = value
+        .get("models")
+        .cloned()
+        .and_then(|models| serde_json::from_value(models).ok())
+        .unwrap_or_default();
+    let configured_providers: std::collections::HashSet<String> = value
+        .get("configuredProviders")
+        .and_then(Value::as_array)
+        .map(|providers| {
+            providers
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    ModelCatalogUpdate {
+        models,
+        configured_providers,
+    }
 }
 
 /// The catalog entry the current model resolves to (provider plus id). ONLY the session's own
@@ -570,5 +600,175 @@ mod tests {
             Some("openrouter"),
             "without a provider the id-only fallback keeps resolving the first match"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn onboarding_default_skips_set_model_and_syncs_footer_when_default_absent() {
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("onboarding-absent.sock");
+            let commands: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&commands);
+            let catalog_models = vec![
+                entry(PRIME_INFERENCE_PROVIDER_ID, "anthropic/claude-fable-5"),
+                entry(PRIME_INFERENCE_PROVIDER_ID, "google/gemini-4-neon"),
+            ];
+            let (mut session, server) = super::super::lifecycle::mock_session_with_handler(
+                &socket,
+                tokio::sync::mpsc::unbounded_channel().0,
+                &[],
+                move |kind, command| {
+                    recorded
+                        .lock()
+                        .unwrap()
+                        .push((kind.to_string(), command.clone()));
+                    match kind {
+                        "get_model_catalog" => Some(json!({
+                            "models": catalog_models,
+                            "configuredProviders": [PRIME_INFERENCE_PROVIDER_ID],
+                        })),
+                        "get_state" => Some(json!({
+                            "model": {
+                                "provider": PRIME_INFERENCE_PROVIDER_ID,
+                                "id": "google/gemini-4-neon",
+                                "reasoning": true,
+                            },
+                            "thinkingLevel": "high",
+                        })),
+                        _ => None,
+                    }
+                },
+            )
+            .await;
+            let mut view = AgentView::new(crate::theme::Theme::builtin(
+                "prime",
+                crate::theme::ColorMode::TrueColor,
+            ));
+
+            session.apply_prime_inference_default_model(&mut view).await;
+
+            let sent = commands.lock().unwrap();
+            assert!(
+                !sent.iter().any(|(kind, _)| kind == "set_model"),
+                "no set_model switch should be sent when z-ai/glm-5.3 is absent: {sent:?}"
+            );
+            assert!(
+                sent.iter().any(|(kind, _)| kind == "get_model_catalog")
+                    && sent.iter().any(|(kind, _)| kind == "get_state"),
+                "expected catalog snapshot and state refresh commands: {sent:?}"
+            );
+            assert!(
+                !view.chat.iter().any(|row| matches!(
+                    row,
+                    ChatEntry::Status {
+                        kind: StatusKind::Error,
+                        ..
+                    }
+                )),
+                "no error status row should render"
+            );
+            assert_eq!(
+                view.chrome.model_id.as_deref(),
+                Some("google/gemini-4-neon")
+            );
+            assert_eq!(
+                view.chrome.model_provider.as_deref(),
+                Some(PRIME_INFERENCE_PROVIDER_ID)
+            );
+            assert_eq!(view.chrome.thinking_suffix.as_deref(), Some("high"));
+
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("onboarding default test completes within ten seconds");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn onboarding_default_applies_canonical_default_when_present_in_catalog() {
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("onboarding-present.sock");
+            let commands: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&commands);
+            let catalog_models = vec![
+                entry(PRIME_INFERENCE_PROVIDER_ID, "anthropic/claude-fable-5"),
+                entry(
+                    PRIME_INFERENCE_PROVIDER_ID,
+                    PRIME_INFERENCE_DEFAULT_MODEL_ID,
+                ),
+            ];
+            let (mut session, server) = super::super::lifecycle::mock_session_with_handler(
+                &socket,
+                tokio::sync::mpsc::unbounded_channel().0,
+                &[],
+                move |kind, command| {
+                    recorded
+                        .lock()
+                        .unwrap()
+                        .push((kind.to_string(), command.clone()));
+                    match kind {
+                        "get_model_catalog" => Some(json!({
+                            "models": catalog_models,
+                            "configuredProviders": [PRIME_INFERENCE_PROVIDER_ID],
+                        })),
+                        "get_state" => Some(json!({
+                            "model": {
+                                "provider": PRIME_INFERENCE_PROVIDER_ID,
+                                "id": PRIME_INFERENCE_DEFAULT_MODEL_ID,
+                            },
+                        })),
+                        _ => None,
+                    }
+                },
+            )
+            .await;
+            let mut view = AgentView::new(crate::theme::Theme::builtin(
+                "prime",
+                crate::theme::ColorMode::TrueColor,
+            ));
+
+            session.apply_prime_inference_default_model(&mut view).await;
+
+            let sent = commands.lock().unwrap();
+            let set_models: Vec<(&str, &str)> = sent
+                .iter()
+                .filter(|(kind, _)| kind == "set_model")
+                .map(|(_, cmd)| {
+                    (
+                        cmd["provider"].as_str().unwrap_or_default(),
+                        cmd["modelId"].as_str().unwrap_or_default(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                set_models,
+                vec![(
+                    PRIME_INFERENCE_PROVIDER_ID,
+                    PRIME_INFERENCE_DEFAULT_MODEL_ID
+                )]
+            );
+            assert_eq!(
+                view.chrome.model_id.as_deref(),
+                Some(PRIME_INFERENCE_DEFAULT_MODEL_ID)
+            );
+            assert_eq!(
+                view.chrome.model_provider.as_deref(),
+                Some(PRIME_INFERENCE_PROVIDER_ID)
+            );
+
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("onboarding default test completes within ten seconds");
     }
 }

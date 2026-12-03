@@ -184,6 +184,18 @@ impl ModelCatalog {
         }
     }
 
+    /// The live Prime Inference snapshot for these credentials, or `None`
+    /// when no credentialed fetch has landed. The startup chain's live
+    /// fallback uses this to stay empty rather than substituting compiled
+    /// entries: `resolve(None)` returns the compiled table, not the live
+    /// one, so it must never feed the "live models" surface.
+    pub fn live_prime_inference_snapshot(
+        &self,
+        credentials: &PrimeCredentials,
+    ) -> Option<Vec<Model>> {
+        self.prime_inference.get(&credentials.as_inference())
+    }
+
     /// Fire-and-forget refresh for `trigger`; errors are caught and last-good
     /// retained, never surfaced into a session.
     pub fn trigger_refresh(self: &Arc<Self>, trigger: RefreshTrigger) {

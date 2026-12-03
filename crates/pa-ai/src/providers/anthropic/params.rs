@@ -5,7 +5,7 @@ use serde_json::{json, Map, Value};
 use crate::providers::anthropic::convert::{convert_messages, convert_tools};
 use crate::providers::anthropic::{
     get_anthropic_compat, is_always_on_adaptive_thinking_model, supports_adaptive_thinking,
-    AnthropicOptions, AnthropicThinkingDisplay, CacheControl,
+    thinking_disabled_payload, AnthropicOptions, AnthropicThinkingDisplay, CacheControl,
 };
 use crate::types::{Context, Model};
 use crate::utils_inner::sanitize_unicode::sanitize_surrogates;
@@ -127,10 +127,13 @@ pub(crate) fn build_params(
                     }),
                 );
             }
-        } else if options.map(|options| options.thinking_enabled) == Some(Some(false))
-            && !is_always_on_adaptive_thinking_model(&model.id)
-        {
-            params.insert("thinking".into(), json!({ "type": "disabled" }));
+        } else if options.map(|options| options.thinking_enabled) == Some(Some(false)) {
+            // Each family names "off" differently: Fable/Mythos/Opus 5.5 cannot
+            // turn it off at all (no field), Sonnet 5.5 rejects `disabled` and
+            // wants `between_tools`, and the rest take `disabled`.
+            if let Some(disabled) = thinking_disabled_payload(&model.id) {
+                params.insert("thinking".into(), disabled);
+            }
         }
     }
 
@@ -156,7 +159,7 @@ mod tests {
     };
     use serde_json::{json, Map};
 
-    fn thinking_params(model_id: &str) -> (serde_json::Value, serde_json::Value) {
+    fn thinking_fixture(model_id: &str) -> (Model, Context) {
         let model = Model {
             id: model_id.into(),
             name: model_id.into(),
@@ -184,6 +187,11 @@ mod tests {
             })],
             tools: None,
         };
+        (model, context)
+    }
+
+    fn thinking_params(model_id: &str) -> (serde_json::Value, serde_json::Value) {
+        let (model, context) = thinking_fixture(model_id);
         let options = AnthropicOptions {
             thinking_enabled: Some(true),
             thinking_budget_tokens: Some(2048),
@@ -192,6 +200,37 @@ mod tests {
         };
         let params = build_params(&model, &context, false, Some(&options), None);
         (params["thinking"].clone(), params["output_config"].clone())
+    }
+
+    /// The same model fixture with thinking explicitly OFF: what each family
+    /// needs to send (or not send) to keep it off.
+    fn thinking_off_params(model_id: &str) -> serde_json::Value {
+        // Reuse the enabled-path fixture but request OFF: the family gates
+        // decide what the request carries.
+        let options = AnthropicOptions {
+            thinking_enabled: Some(false),
+            ..Default::default()
+        };
+        let (model, context) = thinking_fixture(model_id);
+        let params = build_params(&model, &context, false, Some(&options), None);
+        params["thinking"].clone()
+    }
+
+    /// Sonnet 5.5 rejects `disabled` and names `between_tools` instead; the
+    /// always-on families take no field at all; the rest keep `disabled`
+    /// (discussion #4324).
+    #[test]
+    fn thinking_off_names_the_value_each_family_wants() {
+        // Sonnet 5.5 rejects `disabled` and names `between_tools` instead;
+        // the always-on families take no field at all; the rest keep `disabled`.
+        let sonnet = thinking_off_params("claude-sonnet-5-5");
+        assert_eq!(sonnet, json!({ "type": "between_tools" }), "{sonnet}");
+        let opus = thinking_off_params("claude-opus-5-5");
+        assert!(opus.is_null(), "{opus}");
+        let fable = thinking_off_params("claude-fable-5");
+        assert!(fable.is_null(), "{fable}");
+        let older = thinking_off_params("claude-sonnet-4-5");
+        assert_eq!(older, json!({ "type": "disabled" }), "{older}");
     }
 
     /// Discussion #3710: Haiku 5.x rejects `thinking.type: "enabled"` with a 400 and needs

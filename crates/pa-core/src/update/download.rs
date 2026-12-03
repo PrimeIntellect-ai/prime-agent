@@ -58,9 +58,14 @@ async fn download_once(
     user_agent: &str,
 ) -> Result<()> {
     use futures::StreamExt;
-    let response = pa_ai::utils::tls::http_client_builder()
-        .build()
-        .expect("download client")
+    // Belt and braces behind the manifest guard: an archive URL is never
+    // fetched over plaintext, whatever document named it.
+    anyhow::ensure!(
+        super::is_secure_update_url(url),
+        "{}",
+        super::INSECURE_UPDATE_URL_MESSAGE
+    );
+    let response = super::update_client()
         .get(url)
         .header("User-Agent", user_agent)
         .timeout(timeout)
@@ -845,6 +850,30 @@ mod tests {
             let _ = head_tx.send(head);
         });
         (format!("http://127.0.0.1:{port}"), head_rx)
+    }
+
+    #[tokio::test]
+    async fn an_insecure_archive_url_is_refused_before_any_request() {
+        // Which URLs are insecure is pinned by `update::tests`; this pins that
+        // the fetch site asks (a non-http scheme keeps the literal out of
+        // CodeQL's plaintext-URL flow into the request).
+        let dir = tempfile::tempdir().unwrap();
+        let error = download_archive(
+            "ftp://example.com/prime-agent-1.2.3.tar.gz",
+            &sha256_hex(b"unused"),
+            &dir.path().join("update.tar.gz"),
+            DownloadBudget {
+                total_ms: 10_000,
+                attempts: 1,
+            },
+            "prime-agent/1.2.2 (test)",
+        )
+        .await
+        .expect_err("an insecure archive URL is refused");
+        assert!(
+            format!("{error:#}").contains(crate::update::INSECURE_UPDATE_URL_MESSAGE),
+            "{error:#}"
+        );
     }
 
     #[tokio::test]
