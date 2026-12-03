@@ -2388,6 +2388,53 @@ class StopProvenanceNoticeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["exitCode"], 1)
         self.assertTrue(payload.get("stopped"))
 
+    async def test_ignored_signal_followed_by_natural_failure_does_not_set_stopped(self):
+        if not bash_module._IS_POSIX:
+            self.skipTest("POSIX signal test")
+        # A command that ignores SIGUSR1 and later exits nonzero must not be
+        # misclassified as stopped merely because the signal was delivered.
+        handle = bash("trap '' USR1; echo ready; sleep 0.25; exit 1")
+        deadline = time.monotonic() + 5
+        while "ready" not in handle.output() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        handle.kill(signal.SIGUSR1)
+        payload = await self._collect_notice(handle)
+        self.assertEqual(payload["exitCode"], 1)
+        self.assertNotIn("stopped", payload)
+
+    async def test_ignored_sigterm_escalating_to_sigkill_sets_stopped(self):
+        if not bash_module._IS_POSIX:
+            self.skipTest("POSIX signal test")
+        # If a command ignores SIGTERM and _force_kill escalates to SIGKILL,
+        # observed SIGKILL termination still carries stopped provenance.
+        handle = bash("trap '' TERM; echo ready; sleep 30")
+        deadline = time.monotonic() + 5
+        while "ready" not in handle.output() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        handle.kill(signal.SIGTERM, grace=0.15)
+        payload = await self._collect_notice(handle)
+        self.assertIn(payload["exitCode"], (-int(signal.SIGKILL), 128 + int(signal.SIGKILL)))
+        self.assertTrue(payload.get("stopped"))
+
+    async def test_ignored_usr1_then_external_sigterm_does_not_set_stopped(self):
+        if not bash_module._IS_POSIX:
+            self.skipTest("POSIX signal test")
+        # Delivering an ignored SIGUSR1 via handle.kill() must not attribute a
+        # subsequent external SIGTERM kill to handle.kill().
+        handle = bash("trap '' USR1; echo ready; sleep 30")
+        deadline = time.monotonic() + 5
+        while "ready" not in handle.output() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        try:
+            handle.kill(signal.SIGUSR1)
+            await asyncio.sleep(0.05)
+            os.kill(handle.pid, signal.SIGTERM)
+            payload = await self._collect_notice(handle)
+        finally:
+            handle.kill(signal.SIGKILL)
+        self.assertIn(payload["exitCode"], (-int(signal.SIGTERM), 128 + int(signal.SIGTERM)))
+        self.assertNotIn("stopped", payload)
+
 
 if __name__ == "__main__":
     unittest.main()

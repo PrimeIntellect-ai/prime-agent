@@ -425,6 +425,7 @@ class BashHandle:
         self._status_known = threading.Event()
         self._reaped = False
         self._stop_requested = False
+        self._stop_signals: set[int] = set()
         self._stopped = False
         self._result: BashResult | None = None
         self._callbacks: list[Callable[[], None]] = []
@@ -631,15 +632,25 @@ class BashHandle:
                 and not self._done.is_set()
                 and self._status is None
             ):
-                self._stop_requested = True
+                self._stop_signals.add(int(sig))
         if sig == signal.SIGTERM:
             timer = threading.Timer(grace, self._force_kill)
             timer.daemon = True
             timer.start()
 
     def _force_kill(self) -> None:
-        if not self._reaped:
-            _signal_group(self._pid, signal.SIGKILL)
+        already_exited = self._proc is not None and self._proc.returncode is not None
+        with self._callback_lock:
+            if self._reaped:
+                return
+            delivered = _deliver_signal_group(self._pid, signal.SIGKILL)
+            if (
+                delivered
+                and not already_exited
+                and not self._done.is_set()
+                and self._status is None
+            ):
+                self._stop_signals.add(int(signal.SIGKILL))
 
     def _pump(self) -> None:
         stdout = self._proc.stdout
@@ -862,15 +873,31 @@ class BashHandle:
         return pending > 0
 
     def _finalize_locked(
-        self, exit_code: int, output: str | None = None
+        self,
+        exit_code: int,
+        output: str | None = None,
+        *,
+        killed_without_rc: bool = False,
     ) -> list[Callable[[], None]]:
         with self._callback_lock:
             if self._done.is_set():
                 return []
             # Freeze explicit-stop provenance when the foreground result settles:
-            # exit 0 always remains a normal finish, and later descendant cleanup
-            # kills cannot retroactively relabel an already-settled result.
-            self._stopped = self._stop_requested and exit_code != 0
+            # exit 0 always remains a normal finish, later descendant cleanup
+            # kills cannot retroactively relabel an already-settled result, and
+            # POSIX requires observed signal termination matching a signal we
+            # delivered (so ignored signals followed by a natural nonzero exit
+            # are not misclassified as stopped).
+            if exit_code == 0:
+                self._stopped = False
+            elif not _IS_POSIX:
+                self._stopped = self._stop_requested
+            else:
+                self._stopped = (
+                    (exit_code < 0 and -exit_code in self._stop_signals)
+                    or (exit_code > 128 and (exit_code - 128) in self._stop_signals)
+                    or (killed_without_rc and bool(self._stop_signals))
+                )
             self._result = BashResult(
                 exit_code=exit_code,
                 output=self._buffer.text() if output is None else output,
@@ -881,8 +908,16 @@ class BashHandle:
             self._callbacks = []
         return callbacks
 
-    def _finalize(self, exit_code: int, output: str | None = None) -> None:
-        for callback in self._finalize_locked(exit_code, output):
+    def _finalize(
+        self,
+        exit_code: int,
+        output: str | None = None,
+        *,
+        killed_without_rc: bool = False,
+    ) -> None:
+        for callback in self._finalize_locked(
+            exit_code, output, killed_without_rc=killed_without_rc
+        ):
             callback()
 
     def _add_done_callback(self, callback: Callable[[], None]) -> None:
@@ -1328,6 +1363,7 @@ class PersistentBashHandle(BashHandle):
         self._done = threading.Event()
         self._status: int | None = None
         self._stop_requested = False
+        self._stop_signals: set[int] = set()
         self._stopped = False
         self._result: BashResult | None = None
         self._completion_error: OSError | ValueError | None = None
@@ -1361,8 +1397,25 @@ class PersistentBashHandle(BashHandle):
 
     def _force_kill(self) -> None:
         with self._kill_lock:
-            if not self._reaped:
-                _reap_persistent_group(self._pid, self._start_id)
+            if self._reaped:
+                return
+            if _shell_identity(self._pid, self._start_id) is True:
+                already_exited = (
+                    (self._proc is not None and self._proc.returncode is not None)
+                    or os.path.exists(self._rc_path)
+                )
+                with self._callback_lock:
+                    if not self._reaped:
+                        delivered = _deliver_signal_group(self._pid, signal.SIGKILL)
+                        if (
+                            delivered
+                            and not already_exited
+                            and not self._done.is_set()
+                            and self._status is None
+                        ):
+                            self._stop_signals.add(int(signal.SIGKILL))
+                        return
+            _reap_persistent_group(self._pid, self._start_id)
 
     def _watch(self, running: bool) -> None:
         # running=False: the shell finished while no kernel ran; its pid may
@@ -1375,9 +1428,11 @@ class PersistentBashHandle(BashHandle):
             # pid identity (completion lags by up to _PERSISTENT_POLL seconds).
             while not os.path.exists(self._rc_path) and _shell_identity(self._pid, self._start_id) is not False:
                 time.sleep(_PERSISTENT_POLL)
+        rc_recorded = False
         try:
             with open(self._rc_path) as f:
                 exit_code = int(f.read())
+                rc_recorded = True
         except FileNotFoundError:
             pass  # killed before the wrapper recorded a status
         except (OSError, ValueError) as error:
@@ -1396,7 +1451,11 @@ class PersistentBashHandle(BashHandle):
         if self._completion_error is None and reaped:
             _remove_shell_files(self._home, self._activity_id)
         # Failed I/O must settle waiters too, without losing the recoverable files.
-        self._finalize(exit_code, "" if self._completion_error is not None else None)
+        self._finalize(
+            exit_code,
+            "" if self._completion_error is not None else None,
+            killed_without_rc=(self._proc is None and not rc_recorded and exit_code == -1),
+        )
         with self._callback_lock:
             callback, self._reap_callback = self._reap_callback, None
         if callback is not None:
