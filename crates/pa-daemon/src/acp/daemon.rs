@@ -393,6 +393,8 @@ pub(crate) struct DaemonAcpState {
     /// `activeSessionId` so requests targeting that worker wait for
     /// subscription before sending commands like `PromptAndWait`.
     pub(crate) pending_rehost_attach: HashMap<String, tokio::sync::watch::Receiver<bool>>,
+    #[cfg(test)]
+    pub(crate) rehost_wait_entered: Option<Arc<tokio::sync::Notify>>,
     pub(crate) session_close_done: Option<tokio::sync::watch::Receiver<bool>>,
     pub(crate) closed_input_pause_id: Option<String>,
     pub(crate) closed_input_pause_key: Option<String>,
@@ -769,8 +771,14 @@ pub(crate) async fn wait_for_rehost_attach(
     state: &Arc<Mutex<DaemonAcpState>>,
     active_session_id: &str,
 ) {
+    #[cfg(test)]
+    let wait_entered;
     let pending = {
         let guard = state.lock().await;
+        #[cfg(test)]
+        {
+            wait_entered = guard.rehost_wait_entered.clone();
+        }
         guard
             .pending_rehost_attach
             .get(active_session_id)
@@ -778,6 +786,10 @@ pub(crate) async fn wait_for_rehost_attach(
             .cloned()
     };
     if let Some(mut rx) = pending {
+        #[cfg(test)]
+        if let Some(notify) = wait_entered {
+            notify.notify_one();
+        }
         let _ = rx.wait_for(|done| *done).await;
     }
 }
@@ -4832,7 +4844,9 @@ mod tests {
             }]
         });
 
+        let wait_entered = Arc::new(tokio::sync::Notify::new());
         let mut st = state(None);
+        st.rehost_wait_entered = Some(Arc::clone(&wait_entered));
         st.binding = DaemonBinding {
             active_session_id: "daemon-bound".to_string(),
             session_id: "bound-1".to_string(),
@@ -4915,16 +4929,12 @@ mod tests {
             })
             .await;
 
-        // Wait deterministically until `wait_for_rehost_attach` has cloned B's
-        // watch receiver (receiver_count jumps from 1 -> 2), proving cleanup is
-        // actively blocked on B before the chained B -> C supersede arrives.
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while rehost_b_tx.receiver_count() < 2 {
-                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-            }
-        })
-        .await
-        .expect("cleanup enters wait_for_rehost_attach on B");
+        // Event-driven handoff: `wait_for_rehost_attach` signals `wait_entered`
+        // once it has cloned B's watch receiver and is about to await B, so the
+        // chained B -> C supersede arrives with zero sleep-polling.
+        tokio::time::timeout(std::time::Duration::from_secs(2), wait_entered.notified())
+            .await
+            .expect("cleanup enters wait_for_rehost_attach on B");
         {
             let mut guard = state_arc.lock().await;
             assert_eq!(
