@@ -4807,4 +4807,149 @@ mod tests {
         assert!(state.lock().await.closed_input_pause_id.is_none());
         assert!(state.lock().await.closed_input_pause_key.is_none());
     }
+
+    #[tokio::test]
+    async fn open_saved_session_failed_load_tracks_chained_rehost_during_wait_and_detaches_final_worker(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let session_path = dir.path().join("saved-chain.jsonl");
+        std::fs::write(
+            &session_path,
+            "{\"type\":\"session\",\"id\":\"saved-chain\"}\n",
+        )
+        .unwrap();
+        let params = types::NewSessionParams::parse(&json!({
+            "cwd": dir.path().display().to_string(),
+            "mcpServers": []
+        }));
+        let catalog_row = json!({
+            "sessions": [{
+                "id": "saved-chain",
+                "path": session_path.display().to_string(),
+                "cwd": dir.path().display().to_string(),
+                "rlmDepth": 0,
+                "messageCount": 1
+            }]
+        });
+
+        let mut st = state(None);
+        st.binding = DaemonBinding {
+            active_session_id: "daemon-bound".to_string(),
+            session_id: "bound-1".to_string(),
+            cwd: dir.path().to_path_buf(),
+            client_owned: true,
+            mcp_owner_id: "owner-1".to_string(),
+        };
+        let state_arc = Arc::new(Mutex::new(st));
+        let mut fake = fake_link();
+        let (rehost_b_tx, rehost_b_rx) = tokio::sync::watch::channel(false);
+
+        let task = tokio::spawn({
+            let link = Arc::clone(&fake.link);
+            let state = Arc::clone(&state_arc);
+            async move {
+                let opts = DaemonAcpOptions {
+                    socket_path: PathBuf::from("/tmp/acp-test.sock"),
+                    actual_cwd: PathBuf::from("/tmp"),
+                    product_version: "0.0.0-test".to_string(),
+                    create: serde_json::from_value(json!({ "type": "create", "config": {} }))
+                        .unwrap(),
+                };
+                crate::acp::sessions::open_saved_session(
+                    &json!(3),
+                    "saved-chain",
+                    &params,
+                    &link,
+                    &state,
+                    &opts,
+                )
+                .await
+            }
+        });
+
+        let _ = fake
+            .expect(move |_| {
+                Some(daemon_response(
+                    "list_saved_sessions",
+                    Some(catalog_row.clone()),
+                ))
+            })
+            .await;
+        let _ = fake
+            .expect(|_| {
+                Some(daemon_response(
+                    "create",
+                    Some(json!({
+                        "activeSessionId": "daemon-load-a",
+                        "sessionId": "saved-chain",
+                        "cwd": dir.path().display().to_string()
+                    })),
+                ))
+            })
+            .await;
+        let _ = fake.expect(|_| Some(daemon_response("attach", None))).await;
+
+        // Before `get_messages` fails, worker A re-hosts to B with an in-flight
+        // re-host attach watch.
+        let state_for_b = Arc::clone(&state_arc);
+        let _ = fake
+            .expect(move |cmd| {
+                assert!(matches!(cmd, DaemonCommand::GetMessages { .. }));
+                let mut guard = state_for_b
+                    .try_lock()
+                    .expect("state free during get_messages");
+                guard.pending_load_active_session_id = Some("daemon-load-b".to_string());
+                guard
+                    .pending_rehost_attach
+                    .insert("daemon-load-b".to_string(), rehost_b_rx.clone());
+                Some(DaemonResponse {
+                    id: None,
+                    command: "get_messages".to_string(),
+                    success: false,
+                    data: None,
+                    error: Some("history failed".to_string()),
+                    error_info: None,
+                })
+            })
+            .await;
+
+        // While cleanup is waiting on B's re-host attach, a chained re-host
+        // moves `pending_load_active_session_id` from B -> C before B settles.
+        tokio::task::yield_now().await;
+        {
+            let mut guard = state_arc.lock().await;
+            assert_eq!(
+                guard.pending_load_active_session_id.as_deref(),
+                Some("daemon-load-b"),
+                "pending_load_active_session_id must stay tracked while waiting on re-host attach"
+            );
+            guard.pending_load_active_session_id = Some("daemon-load-c".to_string());
+            let _ = rehost_b_tx.send(true);
+            guard.pending_rehost_attach.remove("daemon-load-b");
+        }
+
+        // Cleanup must re-resolve to C and detach C (NOT stale B!).
+        let detach_cmd = fake
+            .expect(|cmd| {
+                assert!(matches!(
+                    cmd,
+                    DaemonCommand::Detach { active_session_id: Some(id), .. }
+                        if id == "daemon-load-c"
+                ));
+                Some(daemon_response("detach", None))
+            })
+            .await;
+        assert!(matches!(detach_cmd, DaemonCommand::Detach { .. }));
+
+        let res = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("chained rehost cleanup settles")
+            .unwrap();
+        assert!(res.is_err());
+        assert!(state_arc
+            .lock()
+            .await
+            .pending_load_active_session_id
+            .is_none());
+    }
 }

@@ -211,19 +211,7 @@ pub(super) async fn open_saved_session(
     };
     state.lock().await.pending_load_active_session_id = Some(loaded.active_session_id.clone());
     if let Err(error) = attach_daemon_session(link, &loaded.active_session_id).await {
-        // Extract before awaiting so the state mutex guard is dropped before
-        // `wait_for_rehost_attach`, and never detach a replacement that points
-        // at the connection's already-bound live worker.
-        let detach_target = {
-            let mut guard = state.lock().await;
-            guard.pending_load_active_session_id.take().filter(|id| {
-                id != &loaded.active_session_id && id != &guard.binding.active_session_id
-            })
-        };
-        if let Some(live_id) = detach_target {
-            wait_for_rehost_attach(state, &live_id).await;
-            detach_daemon_session(link, &live_id).await;
-        }
+        cleanup_failed_pending_load(link, state, &loaded.active_session_id, true).await;
         return Err(internal(error));
     }
     let live_loaded_id = state
@@ -240,19 +228,51 @@ pub(super) async fn open_saved_session(
             Ok((loaded, history))
         }
         Err(error) => {
-            let detach_target = {
-                let mut guard = state.lock().await;
-                let target = guard
-                    .pending_load_active_session_id
-                    .take()
-                    .unwrap_or(loaded.active_session_id);
-                (target != guard.binding.active_session_id).then_some(target)
-            };
-            if let Some(detach_target) = detach_target {
-                wait_for_rehost_attach(state, &detach_target).await;
-                detach_daemon_session(link, &detach_target).await;
-            }
+            cleanup_failed_pending_load(link, state, &loaded.active_session_id, false).await;
             Err(internal(error))
+        }
+    }
+}
+
+/// Wait for any in-flight (including chained B -> C) re-host attaches for a
+/// failed `session/load` while keeping `pending_load_active_session_id` tracked
+/// so concurrent `session_binding` frames keep updating it, then clear the slot
+/// and detach the settled worker unless it is the connection's live bound
+/// worker (or, when `skip_if_unchanged`, the initial unattached worker).
+async fn cleanup_failed_pending_load(
+    link: &Arc<DaemonLink>,
+    state: &Arc<Mutex<DaemonAcpState>>,
+    initial_active_session_id: &str,
+    skip_if_unchanged: bool,
+) {
+    loop {
+        let wait_target = {
+            let mut guard = state.lock().await;
+            let current = guard
+                .pending_load_active_session_id
+                .clone()
+                .unwrap_or_else(|| initial_active_session_id.to_string());
+            if (skip_if_unchanged && current == initial_active_session_id)
+                || current == guard.binding.active_session_id
+            {
+                guard.pending_load_active_session_id = None;
+                return;
+            }
+            let attach_in_flight = guard
+                .pending_rehost_attach
+                .get(&current)
+                .is_some_and(|rx| !*rx.borrow());
+            if attach_in_flight {
+                Some(current)
+            } else {
+                guard.pending_load_active_session_id = None;
+                drop(guard);
+                detach_daemon_session(link, &current).await;
+                return;
+            }
+        };
+        if let Some(target) = wait_target {
+            wait_for_rehost_attach(state, &target).await;
         }
     }
 }
