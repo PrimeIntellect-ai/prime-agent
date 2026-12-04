@@ -145,8 +145,9 @@ pub fn is_superseded_attempt_row(entry: &ChatEntry) -> bool {
     )
 }
 
-/// Decode a failed assistant message's error row (TS `createErrorComponent`
-/// inputs); `None` for settled messages.
+/// Decode a failed or output-budget-truncated empty assistant message's
+/// diagnostic row (TS `createErrorComponent` inputs); `None` for settled
+/// messages that produced visible text or tool calls.
 pub fn assistant_error_row(
     message: &Value,
     tool_calls: &[(String, String, Value)],
@@ -173,6 +174,37 @@ pub fn assistant_error_row(
             ),
             aborted: false,
         }),
+        Some("length") if tool_calls.is_empty() => {
+            let (blocks, _) = assistant_message_parts(message);
+            let has_text = blocks
+                .iter()
+                .any(|block| matches!(block, MessageBlock::Text(text) if !text.trim().is_empty()));
+            if has_text {
+                return None;
+            }
+            let has_thinking = blocks.iter().any(
+                |block| matches!(block, MessageBlock::Thinking(text) if !text.trim().is_empty()),
+            );
+            let output_tokens = message
+                .get("usage")
+                .and_then(|usage| usage.get("output"))
+                .and_then(Value::as_u64)
+                .filter(|tokens| *tokens > 0);
+            let text = match (has_thinking, output_tokens) {
+                (true, Some(tokens)) => format!(
+                    "Response truncated at the output token limit after {tokens} output tokens of reasoning with no visible reply. Lower thinking effort or continue in a follow-up."
+                ),
+                (true, None) => "Response truncated at the output token limit during reasoning with no visible reply. Lower thinking effort or continue in a follow-up.".to_string(),
+                (false, Some(tokens)) => format!(
+                    "Response truncated at the output token limit ({tokens} output tokens) with no visible reply or completed tool call. Compact or continue in a follow-up."
+                ),
+                (false, None) => "Response truncated at the output token limit with no visible reply or completed tool call. Compact or continue in a follow-up.".to_string(),
+            };
+            Some(AssistantErrorRow {
+                text,
+                aborted: false,
+            })
+        }
         _ => None,
     }
 }
