@@ -64,13 +64,33 @@ elif args[0] == 'api' and '--method' in args and args[args.index('--method') + 1
     sha = next(a.removeprefix('sha=') for a in args if a.startswith('sha='))
     pathlib.Path('nightly-tag').write_text(sha)
     print(json.dumps({'object': {'sha': sha}}))
+elif args[0] == 'api' and '--method' in args and args[args.index('--method') + 1] == 'DELETE':
+    assert '/releases/assets/' in args[-1], args
+    assert not pathlib.Path('published').exists(), 'prune must run before upload'
+    if os.environ.get('FAIL_PRUNE') == '1': sys.exit(1)
 elif args[0] == 'api':
     if '--include' in args:
         status = '404 Not Found' if mode == 'absent' else '503 Service Unavailable'
         if mode == 'view-error': status = '200 OK'
         print('HTTP/2.0 ' + status + '\n\n{}')
         sys.exit(0 if mode == 'view-error' else 1)
-    if '/git/ref/' in args[1]: print(json.dumps({'object': {'type': 'commit', 'sha': 'tag'}}))
+    if args[1].endswith('/releases/tags/nightly'):
+        print(json.dumps({'id': 999}))
+    elif '/releases/999/assets?' in args[1]:
+        from urllib.parse import parse_qs, urlparse
+        query = parse_qs(urlparse(args[1]).query)
+        per_page = int(query.get('per_page', ['100'])[0])
+        page = int(query.get('page', ['1'])[0])
+        assets_file = os.environ.get('PRUNE_ASSETS_FILE')
+        if assets_file:
+            items = json.loads(pathlib.Path(assets_file).read_text())
+        elif mode == 'empty':
+            items = []
+        else:
+            items = [{'id': 1, 'name': 'beta.json'}]
+        start = (page - 1) * per_page
+        print(json.dumps(items[start : start + per_page]))
+    elif '/git/ref/' in args[1]: print(json.dumps({'object': {'type': 'commit', 'sha': 'tag'}}))
     elif '/git/commits/' in args[1]: print('built')
     elif '/commits/main' in args[1]: print('newer')
     else: sys.exit(2)
@@ -92,6 +112,7 @@ class PublicationTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        (self.root / 'scripts').symlink_to(REPO / 'scripts')
         self.bin = self.root / 'bin'
         self.bin.mkdir()
         for name, script in [('gh', FAKE_GH), ('aws', FAKE_AWS), ('sleep', '#!/bin/sh\nexit 0\n')]:
@@ -292,6 +313,45 @@ class PublicationTests(unittest.TestCase):
         result = self.run_step('Publish the R2 channel (the channel serves no GitHub URL)', FAIL_ARCHIVE='1')
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.root / 'calls.jsonl').exists())
+
+    def test_prunes_old_versioned_assets_before_upload(self):
+        assets = [
+            {'id': 1, 'name': 'beta.json'},
+            {'id': 2, 'name': 'manifest.json'},
+            {'id': 3, 'name': 'SHA256SUMS'},
+            {'id': 10, 'name': 'prime-agent-0.9.9-beta.17-linux-x64.tar.gz'},
+            {'id': 11, 'name': 'sbom-spdx-0.9.9-beta.17-x86_64-unknown-linux-gnu.json'},
+            {'id': 20, 'name': 'prime-agent-0.10.1-beta.7-linux-x64.tar.gz'},
+            {'id': 30, 'name': 'prime-agent-0.10.1-beta.8-linux-x64.tar.gz'},
+            {'id': 40, 'name': 'prime-agent-0.10.1-beta.9-linux-x64.tar.gz'},
+        ]
+        assets_file = self.root / 'existing-assets.json'
+        assets_file.write_text(json.dumps(assets))
+        result = self.refresh(PRUNE_ASSETS_FILE=str(assets_file))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = list(map(json.loads, (self.root / 'calls.jsonl').read_text().splitlines()))
+        deletes = [i for i, a in enumerate(calls) if a[0] == 'api' and 'DELETE' in a]
+        upload = next(i for i, a in enumerate(calls) if a[:2] == ['release', 'upload'])
+        self.assertTrue(deletes)
+        self.assertTrue(all(i < upload for i in deletes))
+        deleted_ids = [int(calls[i][-1].rsplit('/', 1)[1]) for i in deletes]
+        # Keeps target (beta.10), current (beta.9), and beta.8 (top 3); deletes beta.7 and 0.9.9-beta.17.
+        self.assertEqual(deleted_ids, [10, 11, 20])
+
+    def test_prune_failure_stops_upload_and_metadata(self):
+        assets = [
+            {'id': 1, 'name': 'beta.json'},
+            {'id': 10, 'name': 'prime-agent-0.9.9-beta.17-linux-x64.tar.gz'},
+            {'id': 30, 'name': 'prime-agent-0.10.1-beta.8-linux-x64.tar.gz'},
+            {'id': 40, 'name': 'prime-agent-0.10.1-beta.9-linux-x64.tar.gz'},
+        ]
+        assets_file = self.root / 'existing-assets.json'
+        assets_file.write_text(json.dumps(assets))
+        result = self.refresh(PRUNE_ASSETS_FILE=str(assets_file), FAIL_PRUNE='1')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.mutations(), [])
+        self.assertFalse((self.root / 'nightly-tag').exists())
+        self.assertFalse((self.root / 'release-notes').exists())
 
 
 if __name__ == '__main__':

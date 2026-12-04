@@ -425,12 +425,12 @@ async fn prime_inference_cache_is_scope_keyed_and_isolated() {
     assert_eq!(stored["scope"], expected_scope, "scope fingerprint on disk");
 }
 
-/// The scoped snapshot is the private-route authorization: a normal
-/// response without a private route revokes it, while an empty or thin
-/// authenticated response fails the public coverage gate and keeps the
-/// last-good snapshot, so it can never wipe the public routes.
+/// The scoped snapshot is the private-route authorization: a normal public
+/// response without a private route revokes it, while empty, malformed,
+/// private-only (zero public routes), or failed fetches fail validation and
+/// keep the last-good snapshot, so they can never wipe the public routes.
 #[tokio::test]
-async fn private_routes_revoke_through_normal_responses_but_public_routes_survive_thin_ones() {
+async fn private_routes_revoke_through_normal_responses_but_public_routes_survive_invalid_ones() {
     let dir = tempfile::tempdir().unwrap();
     let compiled = pa_models::transports::prime_inference_offline_entries();
     let entry = |id: &str| {
@@ -450,10 +450,16 @@ async fn private_routes_revoke_through_normal_responses_but_public_routes_surviv
     let server = common::MockServer::start(vec![
         common::ok_json(json!({"data": entitled}).to_string(), None),
         common::ok_json(json!({"data": []}).to_string(), None),
+        common::ok_json("{not valid json", None),
         common::ok_json(
-            json!({"data": [entry(&compiled[0].id), entry("internal/entitled")]}).to_string(),
+            json!({"data": [{"id": "bad/no-pricing"}]}).to_string(),
             None,
         ),
+        common::ok_json(
+            json!({"data": [entry("internal/entitled")]}).to_string(),
+            None,
+        ),
+        common::status(503, "Service Unavailable"),
         common::ok_json(json!({"data": public}).to_string(), None),
     ])
     .await;
@@ -470,13 +476,19 @@ async fn private_routes_revoke_through_normal_responses_but_public_routes_surviv
     let entitled = catalog.refresh(&creds, true).await.expect("entitled fetch");
     assert!(has(&entitled, "internal/entitled"));
 
-    for thin in ["empty", "thin"] {
+    for bad in [
+        "empty",
+        "malformed-json",
+        "all-malformed",
+        "private-only",
+        "http-503",
+    ] {
         let _ = catalog.refresh(&creds, true).await;
         let kept = catalog.get(&creds).expect("last-good snapshot kept");
         assert_eq!(
             kept.len(),
             compiled.len() + 1,
-            "{thin} response kept every route"
+            "{bad} response kept every route"
         );
     }
 
@@ -894,4 +906,137 @@ async fn prime_inference_not_modified_refresh_reparses_when_provider_catalog_upd
         "second request used stored ETag: {}",
         server.recorded_requests()[1]
     );
+}
+
+fn pi_roster_payload(bundled_count: usize, null_spec_extra: usize, prefix: &str) -> String {
+    let compiled = pa_models::transports::prime_inference_offline_entries();
+    let mut data: Vec<Value> = compiled
+        .iter()
+        .take(bundled_count)
+        .map(|model| {
+            json!({
+                "id": model.id,
+                "display_name": model.name,
+                "pricing": {"input_usd_per_mtok": 1.0, "output_usd_per_mtok": 2.0},
+                "specs": {
+                    "context_window": 200_000,
+                    "max_output_tokens": 32_768,
+                    "supports_reasoning": true,
+                    "modalities": {"input": ["text"], "output": ["text"]},
+                },
+            })
+        })
+        .collect();
+    if bundled_count > 0 {
+        data.push(json!({
+            "id": "google/gemini-4-neon",
+            "display_name": "Gemini 4 Neon",
+            "pricing": {"input_usd_per_mtok": 1.25, "output_usd_per_mtok": 10.0},
+            "specs": null,
+        }));
+        data.push(json!({
+            "id": "anthropic/claude-opus-5.5",
+            "display_name": "Claude Opus 5.5",
+            "pricing": {"input_usd_per_mtok": 5.0, "output_usd_per_mtok": 25.0},
+        }));
+    }
+    for i in 0..null_spec_extra {
+        data.push(json!({
+            "id": format!("{prefix}/model-{i}"),
+            "pricing": {"input_usd_per_mtok": 1.0, "output_usd_per_mtok": 2.0},
+            "specs": null,
+        }));
+    }
+    json!({"data": data}).to_string()
+}
+
+#[tokio::test]
+async fn prime_inference_small_valid_roster_with_null_specs_caches_and_invalid_responses_keep_last_good(
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let server = common::MockServer::start(vec![
+        common::ok_json(pi_roster_payload(3, 0, "small"), None),
+        common::ok_json(pi_roster_payload(20, 28, "newvendor"), None),
+        common::ok_json("{not valid json", None),
+        common::ok_json(json!({"data": []}).to_string(), None),
+        common::ok_json(
+            json!({"data": [{"id": "bad/missing-pricing"}]}).to_string(),
+            None,
+        ),
+        common::ok_json(
+            json!({"data": [{
+                "id": "internal/private-only",
+                "pricing": {"input_usd_per_mtok": 1.0, "output_usd_per_mtok": 2.0}
+            }]})
+            .to_string(),
+            None,
+        ),
+        common::status(503, "Service Unavailable"),
+        common::ok_json(pi_roster_payload(0, 60, "zerooverlap"), None),
+    ])
+    .await;
+
+    let catalog = PrimeInferenceCatalog::with_base_url(
+        Some(dir.path().to_path_buf()),
+        &server.url("/api/v1"),
+    );
+    let creds = PrimeInferenceCredentials {
+        api_key: "key-small-roster".into(),
+        team_id: Some("team-small".into()),
+    };
+
+    let small = catalog
+        .refresh(&creds, true)
+        .await
+        .expect("small valid roster returned");
+    assert_eq!(small.len(), 5);
+    for id in ["google/gemini-4-neon", "anthropic/claude-opus-5.5"] {
+        let model = small
+            .iter()
+            .find(|m| m.id == id)
+            .expect("served row present");
+        assert_eq!((model.context_window, model.max_tokens), (131_072, 32_768));
+    }
+    assert!(dir
+        .path()
+        .join("prime-inference-models-cache.json")
+        .exists());
+    let reloaded = PrimeInferenceCatalog::with_base_url(
+        Some(dir.path().to_path_buf()),
+        &server.url("/api/v1"),
+    );
+    assert_eq!(reloaded.get(&creds).expect("reloaded from disk").len(), 5);
+
+    let fifty = catalog
+        .refresh(&creds, true)
+        .await
+        .expect("50-row roster returned");
+    assert_eq!(fifty.len(), 50);
+
+    for label in [
+        "malformed-json",
+        "empty-data",
+        "all-malformed-rows",
+        "private-only",
+        "http-503",
+    ] {
+        let res = catalog.refresh(&creds, true).await;
+        assert_eq!(
+            res.as_ref().map(Vec::len),
+            Some(50),
+            "{label} keeps last-good result"
+        );
+        assert_eq!(
+            catalog.get(&creds).as_ref().map(Vec::len),
+            Some(50),
+            "{label} keeps cache"
+        );
+    }
+
+    let sixty = catalog
+        .refresh(&creds, true)
+        .await
+        .expect("60 zero-overlap rows returned");
+    assert_eq!(sixty.len(), 60);
+    assert_eq!(catalog.get(&creds).expect("60 rows cached").len(), 60);
 }

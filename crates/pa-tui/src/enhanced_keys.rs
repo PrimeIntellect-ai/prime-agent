@@ -216,6 +216,11 @@ struct TerminalEnvironment<'a> {
 }
 
 fn keyboard_capability(env: &TerminalEnvironment<'_>) -> KeyboardCapability {
+    // The Windows reader consumes console INPUT_RECORDs, not Kitty sequences.
+    // A terminal marker cannot grant protocol support to that input backend.
+    if !cfg!(unix) {
+        return KeyboardCapability::Unsupported;
+    }
     let term = env.term.unwrap_or_default();
     if env.tmux.is_some()
         || env.sty.is_some()
@@ -663,6 +668,16 @@ mod tests {
 
     #[test]
     fn only_direct_terminal_markers_skip_the_probe() {
+        let expected_supported = if cfg!(unix) {
+            KeyboardCapability::Supported
+        } else {
+            KeyboardCapability::Unsupported
+        };
+        let expected_unknown = if cfg!(unix) {
+            KeyboardCapability::Unknown
+        } else {
+            KeyboardCapability::Unsupported
+        };
         for env in [
             TerminalEnvironment {
                 kitty_window_id: Some("42"),
@@ -681,7 +696,7 @@ mod tests {
                 ..Default::default()
             },
         ] {
-            assert_eq!(keyboard_capability(&env), KeyboardCapability::Supported);
+            assert_eq!(keyboard_capability(&env), expected_supported);
         }
         for env in [
             TerminalEnvironment {
@@ -726,7 +741,7 @@ mod tests {
                 ..Default::default()
             },
         ] {
-            assert_eq!(keyboard_capability(&env), KeyboardCapability::Unknown);
+            assert_eq!(keyboard_capability(&env), expected_unknown);
         }
     }
 

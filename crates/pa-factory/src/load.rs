@@ -6,7 +6,7 @@
 //! so one `factory validate` run lists everything to fix.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -155,6 +155,21 @@ struct RawRule {
     default: String,
 }
 
+#[derive(Clone, Copy)]
+enum FileSource<'a> {
+    Disk(&'a Path),
+    Memory(&'a BTreeMap<&'a str, &'a str>),
+}
+
+impl FileSource<'_> {
+    fn machine_dir(self) -> PathBuf {
+        match self {
+            Self::Disk(dir) => dir.to_path_buf(),
+            Self::Memory(_) => PathBuf::new(),
+        }
+    }
+}
+
 /// Load and check one machine directory.
 ///
 /// # Errors
@@ -167,7 +182,7 @@ pub fn load_machine_dir(dir: &Path) -> Result<Machine, Vec<Diagnostic>> {
             format!("cannot read {}: {error}", dir.join(MACHINE_FILE).display()),
         )]
     })?;
-    let machine = parse_machine(dir, &text)?;
+    let machine = parse_machine(FileSource::Disk(dir), &text)?;
     let problems = crate::graph::check(&machine);
     if problems.is_empty() {
         Ok(machine)
@@ -176,7 +191,31 @@ pub fn load_machine_dir(dir: &Path) -> Result<Machine, Vec<Diagnostic>> {
     }
 }
 
-fn parse_machine(dir: &Path, text: &str) -> Result<Machine, Vec<Diagnostic>> {
+/// Load and check an in-memory converted machine directory before writing it.
+pub(crate) fn load_machine_files(
+    files: &[crate::convert::DirFile],
+) -> Result<Machine, Vec<Diagnostic>> {
+    let map: BTreeMap<&str, &str> = files
+        .iter()
+        .map(|file| (file.path.as_str(), file.content.as_str()))
+        .collect();
+    let text = map.get(MACHINE_FILE).copied().ok_or_else(|| {
+        vec![Diagnostic::new(
+            MACHINE_FILE,
+            "",
+            format!("missing {MACHINE_FILE}"),
+        )]
+    })?;
+    let machine = parse_machine(FileSource::Memory(&map), text)?;
+    let problems = crate::graph::check(&machine);
+    if problems.is_empty() {
+        Ok(machine)
+    } else {
+        Err(problems)
+    }
+}
+
+fn parse_machine(source: FileSource<'_>, text: &str) -> Result<Machine, Vec<Diagnostic>> {
     let syntax = |error: toml::de::Error| {
         vec![Diagnostic::new(
             MACHINE_FILE,
@@ -213,7 +252,7 @@ fn parse_machine(dir: &Path, text: &str) -> Result<Machine, Vec<Diagnostic>> {
     }
     let raw: RawMachine = toml::from_str(text).map_err(syntax)?;
     let mut problems = Vec::new();
-    let machine = build_machine(dir, raw, &mut problems);
+    let machine = build_machine(source, raw, &mut problems);
     if problems.is_empty() {
         Ok(machine)
     } else {
@@ -228,7 +267,11 @@ fn line_suffix(text: &str, span: Option<std::ops::Range<usize>>) -> String {
     })
 }
 
-fn build_machine(dir: &Path, raw: RawMachine, problems: &mut Vec<Diagnostic>) -> Machine {
+fn build_machine(
+    source: FileSource<'_>,
+    raw: RawMachine,
+    problems: &mut Vec<Diagnostic>,
+) -> Machine {
     let mut report =
         |at: &str, message: String| problems.push(Diagnostic::new(MACHINE_FILE, at, message));
     if !is_machine_name(&raw.name) {
@@ -258,7 +301,7 @@ fn build_machine(dir: &Path, raw: RawMachine, problems: &mut Vec<Diagnostic>) ->
     let params = build_params(raw.params, &records, problems);
     let run = build_run(raw.run, problems);
     let roles = raw.roles;
-    let context = read_text_file(dir, CONTEXT_FILE, "", problems, Presence::Optional);
+    let context = read_text_file(source, CONTEXT_FILE, "", problems, Presence::Optional);
 
     let mut states = Vec::new();
     let raw_states = in_file_order(raw.states);
@@ -277,12 +320,12 @@ fn build_machine(dir: &Path, raw: RawMachine, problems: &mut Vec<Diagnostic>) ->
         ));
     }
     for (id, raw_state) in raw_states {
-        if let Some(state) = build_state(dir, &id, raw_state, &roles, &records, problems) {
+        if let Some(state) = build_state(source, &id, raw_state, &roles, &records, problems) {
             states.push(state);
         }
     }
     Machine {
-        dir: dir.to_path_buf(),
+        dir: source.machine_dir(),
         name: raw.name,
         version,
         description: raw.description,
@@ -567,7 +610,7 @@ enum Presence {
 
 /// Read a UTF-8 file the machine names. The path stays inside the dir.
 fn read_text_file(
-    dir: &Path,
+    source: FileSource<'_>,
     relative: &str,
     at: &str,
     problems: &mut Vec<Diagnostic>,
@@ -586,6 +629,27 @@ fn read_text_file(
         ));
         return None;
     }
+    let dir = match source {
+        FileSource::Disk(dir) => dir,
+        FileSource::Memory(files) => {
+            return match files.get(relative).copied() {
+                Some(text) if text.trim().is_empty() => {
+                    problems.push(Diagnostic::new(relative, "", "the file is empty"));
+                    None
+                }
+                Some(text) => Some(text.to_string()),
+                None if presence == Presence::Optional => None,
+                None => {
+                    problems.push(Diagnostic::new(
+                        MACHINE_FILE,
+                        at,
+                        format!("cannot read {relative}: file not found"),
+                    ));
+                    None
+                }
+            };
+        }
+    };
     let full = dir.join(path);
     // A relative in-dir path can still leave the dir through a symlink
     // (`prompts/a.md -> /tmp/secret`), which would put outside content into
@@ -636,7 +700,7 @@ fn read_text_file(
     reason = "one pass over a state's keys in declaration order; each arm is a few lines"
 )]
 fn build_state(
-    dir: &Path,
+    source: FileSource<'_>,
     id: &str,
     raw: RawState,
     roles: &BTreeMap<String, RawRole>,
@@ -663,9 +727,11 @@ fn build_state(
     }
 
     let work = match (raw.kind.as_deref(), raw.agent, raw.run) {
-        (None, Some(agent), None) => build_agent(dir, &at, agent, roles, problems).map(Work::Agent),
+        (None, Some(agent), None) => {
+            build_agent(source, &at, agent, roles, problems).map(Work::Agent)
+        }
         (Some("python"), None, Some(target)) => {
-            build_python(dir, &at, &target, problems).map(Work::Python)
+            build_python(source, &at, &target, problems).map(Work::Python)
         }
         (Some("python"), Some(_), _) => {
             problems.push(Diagnostic::new(
@@ -829,7 +895,7 @@ fn build_state(
 }
 
 fn build_agent(
-    dir: &Path,
+    source: FileSource<'_>,
     at: &str,
     raw: RawAgent,
     roles: &BTreeMap<String, RawRole>,
@@ -913,7 +979,7 @@ fn build_agent(
         ));
     }
     let prompt = read_text_file(
-        dir,
+        source,
         &raw.prompt,
         &format!("{at}.agent.prompt"),
         problems,
@@ -922,7 +988,7 @@ fn build_agent(
     let rubric = raw
         .rubric
         .as_deref()
-        .and_then(|file| load_rubric(dir, file, &format!("{at}.agent.rubric"), problems));
+        .and_then(|file| load_rubric(source, file, &format!("{at}.agent.rubric"), problems));
     let prompt = prompt?;
     (problems.len() == start).then_some(Agent {
         prompt_file: raw.prompt,
@@ -935,8 +1001,13 @@ fn build_agent(
     })
 }
 
-fn load_rubric(dir: &Path, file: &str, at: &str, problems: &mut Vec<Diagnostic>) -> Option<Rubric> {
-    let text = read_text_file(dir, file, at, problems, Presence::Required)?;
+fn load_rubric(
+    source: FileSource<'_>,
+    file: &str,
+    at: &str,
+    problems: &mut Vec<Diagnostic>,
+) -> Option<Rubric> {
+    let text = read_text_file(source, file, at, problems, Presence::Required)?;
     let raw: RawRubric = match toml::from_str(&text) {
         Ok(raw) => raw,
         Err(error) => {
@@ -1011,7 +1082,7 @@ fn load_rubric(dir: &Path, file: &str, at: &str, problems: &mut Vec<Diagnostic>)
 }
 
 fn build_python(
-    dir: &Path,
+    source: FileSource<'_>,
     at: &str,
     target: &str,
     problems: &mut Vec<Diagnostic>,
@@ -1045,7 +1116,7 @@ fn build_python(
         ));
         return None;
     }
-    let source = read_text_file(dir, file, &key, problems, Presence::Required)?;
+    let source = read_text_file(source, file, &key, problems, Presence::Required)?;
     let defines = source.lines().any(|line| {
         let line = line.strip_prefix("async ").unwrap_or(line);
         line.strip_prefix("def ")

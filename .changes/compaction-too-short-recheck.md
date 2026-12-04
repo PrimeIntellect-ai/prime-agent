@@ -1,0 +1,1 @@
+- Kept in-run auto-compaction threshold checks armed after a `TooShort` skip so later transcript growth in the same run retries compaction, while suppressing duplicate checks on unchanged history.

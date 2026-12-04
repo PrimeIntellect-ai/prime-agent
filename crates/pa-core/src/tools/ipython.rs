@@ -197,16 +197,14 @@ pub fn kernel_restart_notice() -> &'static str {
 
 // Tool definition
 
-/// The image-mime attachments of one settled cell, in order: the
-/// background completion notice turns them into content blocks (the
-/// foreground tool result does the same for its image blocks).
+/// Turn supported kernel media attachments into content blocks (images then
+/// videos), shared by both the foreground tool result and the background
+/// completion notice so the two lanes stay in lockstep.
 #[must_use]
-pub fn image_attachments(result: &ExecuteResult) -> Vec<&KernelAttachment> {
-    result
-        .attachments
-        .iter()
-        .filter(|a| IMAGE_MIME_TYPES.contains(&a.mime_type.as_str()))
-        .collect()
+pub fn media_blocks_from_attachments(attachments: &[KernelAttachment]) -> Vec<ToolContentBlock> {
+    let mut blocks = image_blocks_from_attachments(attachments);
+    blocks.extend(video_blocks_from_attachments(attachments));
+    blocks
 }
 
 /// Turn kernel image attachments into image blocks; non-images are dropped.
@@ -498,11 +496,8 @@ pub async fn execute_ipython(
         let _ = write!(text, "{separator}turn ended");
     }
 
-    let image_blocks = image_blocks_from_attachments(&r.attachments);
-    let video_blocks = video_blocks_from_attachments(&r.attachments);
     let mut content = vec![ToolContentBlock::text(text)];
-    content.extend(image_blocks);
-    content.extend(video_blocks);
+    content.extend(media_blocks_from_attachments(&r.attachments));
 
     let status = match r.status {
         ExecuteStatus::Ok => "ok",

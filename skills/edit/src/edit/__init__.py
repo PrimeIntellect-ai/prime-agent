@@ -23,11 +23,14 @@ async def run(path: str, old_str: str, new_str: str) -> str:
 
     Raises:
         FileNotFoundError: If ``path`` does not exist.
+        RuntimeError: In a REPL session, if ``path`` has not been read yet or
+            changed on disk since it was last read.
         ValueError: If ``old_str`` is absent or matches more than once.
     """
     filepath = Path(path).expanduser()
     if not filepath.exists():
         raise FileNotFoundError(f"{path} not found")
+    _check_before_edit(filepath, path)
     content = filepath.read_text(encoding="utf-8")
     count = content.count(old_str)
     if count == 0:
@@ -40,9 +43,28 @@ async def run(path: str, old_str: str, new_str: str) -> str:
     match_index = content.index(old_str)
     start_line = content.count("\n", 0, match_index) + 1
     filepath.write_text(content.replace(old_str, new_str, 1), encoding="utf-8")
+    _record_written(filepath)
     resolved_path = str(filepath.resolve())
     _emit_diff(resolved_path, old_str, new_str, start_line)
     return f"Edited {resolved_path}"
+
+
+def _check_before_edit(filepath: Path, display_path: str) -> None:
+    """Enforce read-before-edit and external-change guard inside the REPL."""
+    try:
+        from rlm.file_guard import check_before_edit
+    except ImportError:
+        return
+    check_before_edit(filepath, display_path=display_path)
+
+
+def _record_written(filepath: Path) -> None:
+    """Refresh the REPL read snapshot after a successful edit."""
+    try:
+        from rlm.file_guard import record_written
+    except ImportError:
+        return
+    record_written(filepath)
 
 
 # Keep in sync with DIFF_DISPLAY_MIME in src/core/kernel/index.ts.

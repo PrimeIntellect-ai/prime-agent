@@ -240,7 +240,7 @@ pub fn create_async_bash_completion_message(
 /// `[cell-done id:<id> status:<status> duration:<d>]` plus a bounded tail of
 /// the cell's output (the one settled-output composition the foreground
 /// tool result shares, so a host stop's cause rides the model-visible
-/// text). Rich completions (image attachments) ride content blocks beside
+/// text). Rich completions (image/video attachments) ride content blocks beside
 /// the text header — the inbox's text-only route declines block content,
 /// so those rows deliver through the full-row lane while text-only
 /// completions stay in the inbox. The details keep the row's identity
@@ -252,9 +252,11 @@ pub fn create_background_cell_completion_message(
     duration_ms: u64,
     reason: &str,
     output: &str,
-    images: &[crate::kernel::shared::KernelAttachment],
+    attachments: &[crate::tools::tool_definition::ToolContentBlock],
     timestamp: u64,
 ) -> pa_types::session::CustomMessage {
+    use crate::tools::tool_definition::ToolContentBlock;
+
     const OUTPUT_TAIL_CAP: usize = 2_000;
     let header_id = sanitize_message_header_value(cell_id);
     let seconds = duration_ms / 1000;
@@ -277,20 +279,26 @@ pub fn create_background_cell_completion_message(
         text.push_str("\n\n");
         text.push_str(tail);
     }
-    let content = if images.is_empty() {
+    let content = if attachments.is_empty() {
         UserContent::Text(text)
     } else {
-        let mut blocks = vec![UserContentBlock::Text(pa_types::ai::TextContent {
-            text,
-            text_signature: None,
-            rest: serde_json::Map::default(),
-        })];
-        blocks.extend(images.iter().map(|image| {
-            UserContentBlock::Image(pa_types::ai::ImageContent {
-                data: image.data.clone(),
-                mime_type: image.mime_type.clone(),
-                rest: serde_json::Map::default(),
-            })
+        let mut blocks = vec![text_block(text)];
+        blocks.extend(attachments.iter().map(|attachment| match attachment {
+            ToolContentBlock::Text { text } => text_block(text.clone()),
+            ToolContentBlock::Image { data, mime_type } => {
+                UserContentBlock::Image(pa_types::ai::ImageContent {
+                    data: data.clone(),
+                    mime_type: mime_type.clone(),
+                    rest: serde_json::Map::default(),
+                })
+            }
+            ToolContentBlock::Video { data, mime_type } => {
+                UserContentBlock::Video(pa_types::ai::VideoContent {
+                    data: data.clone(),
+                    mime_type: mime_type.clone(),
+                    rest: serde_json::Map::default(),
+                })
+            }
         }));
         UserContent::Blocks(blocks)
     };
@@ -746,6 +754,81 @@ state
             }
             _ => panic!("expected user message"),
         }
+    }
+
+    #[test]
+    fn background_cell_videos_survive_loop_and_provider_conversion() {
+        use crate::tools::tool_definition::ToolContentBlock;
+
+        let attachments = [
+            ToolContentBlock::Video {
+                data: "bXA0".to_string(),
+                mime_type: "video/mp4".to_string(),
+            },
+            ToolContentBlock::Video {
+                data: "d2VibQ==".to_string(),
+                mime_type: "video/webm".to_string(),
+            },
+        ];
+        let row = create_background_cell_completion_message(
+            "cell-video",
+            "ok",
+            1_234,
+            "wait-budget:200",
+            "finished",
+            &attachments,
+            42,
+        );
+        let loop_row: pa_agent::types::AgentMessage =
+            serde_json::from_value(serde_json::to_value(AgentMessage::Custom(row)).unwrap())
+                .unwrap();
+        let converted = loop_convert_to_llm(vec![loop_row]);
+        let [pa_agent::types::Message::User(user)] = converted.as_slice() else {
+            panic!("the rich completion must reach the loop: {converted:?}");
+        };
+        assert_eq!(user.timestamp, 42);
+        assert_eq!(
+            user.content,
+            pa_agent::types::UserContent::Parts(vec![
+                pa_agent::types::UserPart::Text(pa_agent::types::TextContent {
+                    text: "[cell-done id:cell-video status:ok duration:1.2s]\n\nfinished"
+                        .to_string(),
+                    text_signature: None,
+                }),
+                pa_agent::types::UserPart::Video(pa_agent::types::VideoContent {
+                    data: "bXA0".to_string(),
+                    mime_type: "video/mp4".to_string(),
+                }),
+                pa_agent::types::UserPart::Video(pa_agent::types::VideoContent {
+                    data: "d2VibQ==".to_string(),
+                    mime_type: "video/webm".to_string(),
+                }),
+            ])
+        );
+        let provider: pa_types::ai::Message =
+            serde_json::from_value(serde_json::to_value(&converted[0]).unwrap()).unwrap();
+        let pa_types::ai::Message::User(provider) = provider else {
+            panic!("expected provider user message");
+        };
+        assert_eq!(provider.timestamp, 42);
+        assert_eq!(
+            provider.content,
+            UserContent::Blocks(vec![
+                text_block(
+                    "[cell-done id:cell-video status:ok duration:1.2s]\n\nfinished".to_string(),
+                ),
+                UserContentBlock::Video(pa_types::ai::VideoContent {
+                    data: "bXA0".to_string(),
+                    mime_type: "video/mp4".to_string(),
+                    rest: serde_json::Map::default(),
+                }),
+                UserContentBlock::Video(pa_types::ai::VideoContent {
+                    data: "d2VibQ==".to_string(),
+                    mime_type: "video/webm".to_string(),
+                    rest: serde_json::Map::default(),
+                }),
+            ])
+        );
     }
 
     #[test]

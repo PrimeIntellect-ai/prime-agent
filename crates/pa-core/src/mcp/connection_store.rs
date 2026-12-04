@@ -137,10 +137,43 @@ impl McpConnectionStore {
     /// Insert or update one record (locked read-modify-write: the on-disk state wins
     /// for every OTHER id first).
     #[cfg(test)]
-    pub fn upsert(&mut self, record: &McpConnectionRecord) -> Result<(), anyhow::Error> {
+    pub(crate) fn upsert(&mut self, record: &McpConnectionRecord) -> Result<(), anyhow::Error> {
         self.with_disk_state(|records| {
             records.insert(record.connection_id.clone(), record.clone());
         })
+    }
+
+    /// Insert or update one record only when `should_commit` holds under the
+    /// connection-store lock, so a superseded or disconnected login never
+    /// resurrects a removed connection record.
+    pub(crate) fn upsert_if(
+        &mut self,
+        record: &McpConnectionRecord,
+        should_commit: impl FnOnce() -> bool,
+    ) -> Result<bool, anyhow::Error> {
+        if self.path.as_os_str().is_empty() {
+            if !should_commit() {
+                return Ok(false);
+            }
+            self.records
+                .insert(record.connection_id.clone(), record.clone());
+            return Ok(true);
+        }
+        let lock = crate::platform::lock_dir::LockDir::acquire(
+            &self.path,
+            std::time::Duration::from_secs(10),
+        )
+        .map_err(|error| anyhow::anyhow!("connection store lock: {error}"))?;
+        if !should_commit() {
+            drop(lock);
+            return Ok(false);
+        }
+        let mut records = read_records(&self.path);
+        records.insert(record.connection_id.clone(), record.clone());
+        write_records(&self.path, &records)?;
+        drop(lock);
+        self.records = records;
+        Ok(true)
     }
 
     /// Remove one record entirely (disconnect keeps nothing behind).

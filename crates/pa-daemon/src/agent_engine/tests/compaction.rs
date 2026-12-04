@@ -1097,12 +1097,20 @@ fn threshold_crossing_inside_one_run_compacts_before_the_next_model_turn() {
 #[test]
 fn failed_mid_run_compaction_resumes_without_retrying_each_tool_round() {
     let tool_turn = json!({"content":[{"type":"text","text":"x".repeat(80_000)}, {"type":"toolCall","id":"synthetic-call","name":"synthetic_missing_tool","arguments":{}}]});
+    // Split-turn compaction runs history + turn-prefix summaries concurrently
+    // via `tokio::try_join!(history_call, turn_prefix_call)`. Put the `Ok`
+    // response first and the synthetic error second: `try_join!` always polls
+    // `history_call` first, so an `Ok` first call guarantees `turn_prefix_call`
+    // is always polled too and consumes its queued response deterministically
+    // under any scheduler order (an error-first script can short-circuit before
+    // `turn_prefix_call` pops its response, leaving it for the resumed turn).
     let (engine, _dir) = faux_engine_with_settings(
         &json!({
             "responses": [
                 {"text":"seed reply"}, tool_turn,
+                {"text":"history summary"},
                 {"text":"", "stopReason":"error", "errorMessage":"synthetic summary failure"},
-                {"text":"prefix summary"}, tool_turn,
+                tool_turn,
                 {"text":"task finished"}
             ]
         }),
@@ -1159,8 +1167,151 @@ fn a_not_due_recheck_keeps_threshold_checks_armed() {
         "a committed summary keeps checking"
     );
     assert!(
+        AutoCompactionRun::TooShort.continues_threshold_checks(),
+        "a recoverable TooShort skip keeps checking once history grows"
+    );
+    assert!(
         !AutoCompactionRun::Ran.continues_threshold_checks(),
-        "a failed or skipped summary suppresses the rest of the run"
+        "a failed summary suppresses the rest of the run"
+    );
+}
+
+#[test]
+fn too_short_mid_run_compaction_retries_after_history_grows() {
+    let _faux = FAUX_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tool_turn = || {
+        json!({
+            "content": [
+                {"type":"text", "text":"x".repeat(80_000)},
+                {"type":"toolCall", "id":"synthetic-call", "name":"synthetic_missing_tool", "arguments":{}}
+            ]
+        })
+    };
+    let (engine, dir) = faux_engine_with_settings(
+        &json!({
+            "responses": [
+                {"text":"seed reply"},
+                tool_turn(),
+                tool_turn(),
+                {"text":"history summary"},
+                {"text":"prefix summary"},
+                {"text":"task finished"},
+                {"text":"follow-up history summary"},
+                {"text":"follow-up prefix summary"}
+            ]
+        }),
+        128_000 - FAUX_REQUEST_BUDGET - 20_000,
+    );
+    std::fs::write(
+        dir.path().join("agent/settings.json"),
+        json!({"compaction": {
+            "enabled": true,
+            "reserveTokens": 128_000 - FAUX_REQUEST_BUDGET - 20_000,
+            "keepRecentTokens": 30_000
+        }})
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut events = Vec::new();
+    admit(&engine, "seed".into(), &mut events);
+    events.clear();
+    admit(&engine, "continue task".into(), &mut events);
+
+    let too_short_message =
+        "Auto-compaction skipped: Session is too short to compact — try again once it grows";
+    let (skip_index, _) = outcome_row_and_end_event(
+        &events,
+        "threshold",
+        "skipped",
+        too_short_message,
+        "warning",
+    );
+    let compaction_starts: Vec<_> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| {
+            matches!(event, EngineEvent::CompactionStart { event } if event["reason"] == "threshold")
+                .then_some(index)
+        })
+        .collect();
+    assert_eq!(
+        compaction_starts.len(),
+        3,
+        "first TooShort retries after tool growth, then final assistant growth checks at settle"
+    );
+    assert!(skip_index > compaction_starts[0] && skip_index < compaction_starts[1]);
+    let assistant_indices: Vec<_> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| {
+            matches!(event, EngineEvent::AssistantMessage(_)).then_some(index)
+        })
+        .collect();
+    assert_eq!(assistant_indices.len(), 3);
+    assert!(compaction_starts[2] > assistant_indices[2]);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, EngineEvent::Compaction { event, .. } if event["result"].is_object()))
+            .count(),
+        2,
+        "both post-growth retries commit"
+    );
+    assert_eq!(
+        assistant_texts(&events).last().map(String::as_str),
+        Some("task finished")
+    );
+}
+
+#[test]
+fn too_short_skip_does_not_retry_when_history_is_unchanged() {
+    let _faux = FAUX_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (engine, dir) = faux_engine_with_settings(
+        &json!({
+            "responses": [
+                {"text":"seed reply"},
+                {"text":"x".repeat(80_000)}
+            ]
+        }),
+        128_000 - FAUX_REQUEST_BUDGET - 20_000,
+    );
+    std::fs::write(
+        dir.path().join("agent/settings.json"),
+        json!({"compaction": {
+            "enabled": true,
+            "reserveTokens": 128_000 - FAUX_REQUEST_BUDGET - 20_000,
+            "keepRecentTokens": 30_000
+        }})
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut events = Vec::new();
+    admit(&engine, "seed".into(), &mut events);
+    events.clear();
+    admit(&engine, "one oversized turn".into(), &mut events);
+
+    let starts_after_turn = events
+        .iter()
+        .filter(|event| matches!(event, EngineEvent::CompactionStart { .. }))
+        .count();
+    assert_eq!(starts_after_turn, 1, "first settle attempt skips TooShort");
+
+    // Re-running run_auto_compaction without any transcript growth must be a silent no-op.
+    let mut recheck_events = Vec::new();
+    let recheck = engine.run_auto_compaction(&mut |event| {
+        recheck_events.push(event);
+        true
+    });
+    assert_eq!(recheck, crate::auto_compaction::AutoCompactionRun::NotDue);
+    assert!(
+        recheck_events.is_empty(),
+        "unchanged history must not re-emit compaction events"
     );
 }
 

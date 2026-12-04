@@ -115,6 +115,109 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(tail.endswith("AAAAAAAA"), tail[-60:])
         self.assertLessEqual(len(json.dumps({"tail": tail})), 16_384)
 
+    def test_activity_list_cap_bounded_dumps_and_preserves_running_rows(self):
+        # 200 activity handles: running rows scattered at start/middle/end +
+        # finished rows filling ~75 KiB. Finished rows must drop oldest-first
+        # before any running row, and json.dumps calls must be O(log N).
+        fake_handles = {}
+        live_indices = {0, 50, 199}
+        for i in range(200):
+            is_live = i in live_indices
+            fake_handles[f"act-{i:03d}"] = SimpleNamespace(
+                command=f"echo task-{i:03d} " + "a" * 200,
+                _pid=1000 + i,
+                _started_at="2026-12-02T20:00:00Z",
+                _started=time.monotonic() - 1.0,
+                _reaped=not is_live,
+                _result=None if is_live else SimpleNamespace(duration=0.5, exit_code=0),
+            )
+
+        real_dumps = json.dumps
+        dumps_calls = 0
+
+        def counting_dumps(*args, **kwargs):
+            nonlocal dumps_calls
+            dumps_calls += 1
+            return real_dumps(*args, **kwargs)
+
+        with (
+            mock.patch.dict(bash_module._activity_handles, fake_handles, clear=True),
+            mock.patch.object(bash_module.json, "dumps", side_effect=counting_dumps),
+        ):
+            result = bash_module.activity_request("list")
+
+        rows = result["activities"]
+        self.assertLessEqual(len(real_dumps({"activities": rows})), 16_384)
+        self.assertGreater(len(rows), len(live_indices))
+        row_ids = [row["id"] for row in rows]
+        for live_idx in live_indices:
+            self.assertIn(f"act-{live_idx:03d}", row_ids)
+        # Surviving finished rows must be the newest ones (oldest dropped first).
+        finished_ids = [row["id"] for row in rows if row["status"] != "running"]
+        expected_finished = [
+            f"act-{i:03d}" for i in range(200) if i not in live_indices
+        ][-len(finished_ids) :]
+        self.assertEqual(finished_ids, expected_finished)
+        self.assertLessEqual(
+            dumps_calls,
+            20,
+            f"expected O(log N) json.dumps calls on 200-row bash list, got {dumps_calls}",
+        )
+
+    def test_activity_list_cap_drops_oldest_running_when_all_rows_running(self):
+        fake_handles = {
+            f"run-{i:03d}": SimpleNamespace(
+                command=f"sleep {i} " + "b" * 200,
+                _pid=2000 + i,
+                _started_at="2026-12-02T20:00:00Z",
+                _started=time.monotonic() - 1.0,
+                _reaped=False,
+                _result=None,
+            )
+            for i in range(200)
+        }
+        real_dumps = json.dumps
+        dumps_calls = 0
+
+        def counting_dumps(*args, **kwargs):
+            nonlocal dumps_calls
+            dumps_calls += 1
+            return real_dumps(*args, **kwargs)
+
+        with (
+            mock.patch.dict(bash_module._activity_handles, fake_handles, clear=True),
+            mock.patch.object(bash_module.json, "dumps", side_effect=counting_dumps),
+        ):
+            rows = bash_module.activity_request("list")["activities"]
+
+        self.assertLessEqual(len(real_dumps({"activities": rows})), 16_384)
+        self.assertGreater(len(rows), 1)
+        expected_ids = [f"run-{i:03d}" for i in range(200)][-len(rows) :]
+        self.assertEqual([row["id"] for row in rows], expected_ids)
+        self.assertLessEqual(dumps_calls, 20)
+
+    def test_activity_tail_cap_uses_bounded_dumps_for_2x_escaped_text(self):
+        fake_handle = SimpleNamespace(
+            _buffer=SimpleNamespace(text=lambda: ('"' * 16_000) + "NEWEST"),
+        )
+        real_dumps = json.dumps
+        dumps_calls = 0
+
+        def counting_dumps(*args, **kwargs):
+            nonlocal dumps_calls
+            dumps_calls += 1
+            return real_dumps(*args, **kwargs)
+
+        with (
+            mock.patch.dict(bash_module._activity_handles, {"act-tail": fake_handle}, clear=True),
+            mock.patch.object(bash_module.json, "dumps", side_effect=counting_dumps),
+        ):
+            tail = bash_module.activity_request("tail", "act-tail", 50)["tail"]
+
+        self.assertTrue(tail.endswith("NEWEST"))
+        self.assertLessEqual(len(real_dumps({"tail": tail})), 16_384)
+        self.assertLessEqual(dumps_calls, 20)
+
     async def test_await_returns_result(self):
         result = await bash("echo hi")
         self.assertEqual(result.exit_code, 0)

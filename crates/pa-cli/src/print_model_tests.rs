@@ -317,9 +317,15 @@ async fn print_model_provider_flag_never_picks_live_prime_inference_model() {
     assert_eq!(scoped.id, "claude-opus-4-7");
 
     // (b) Without `--provider`, the live Prime Inference preference still wins
-    // when the compiled default (glm-5.3) is unserved and the live model is in available.
+    // when the compiled default (glm-5.3) is unserved, while skipping
+    // `claude-fable-*` even when it sorts first in the live catalog.
     config.provider = None;
+    let expected_live = live
+        .iter()
+        .find(|model| !model.id.to_ascii_lowercase().contains("claude-fable-"))
+        .expect("fixture includes at least one non-Fable live Prime Inference model");
     let unscoped = select_model(&mut registry, &config, None).await.unwrap();
     assert_eq!(unscoped.provider, "prime-inference");
-    assert_eq!(unscoped.id, live[0].id);
+    assert!(!unscoped.id.to_ascii_lowercase().contains("claude-fable-"));
+    assert_eq!(unscoped.id, expected_live.id);
 }

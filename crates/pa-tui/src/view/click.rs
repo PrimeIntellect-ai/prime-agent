@@ -290,9 +290,8 @@ impl AgentView {
     /// (agent message, shell completion, compaction summary,
     /// refinement outcome, skill invocation, injected prompt) toggles
     /// that row's own expansion; a python card's edit summary and diff
-    /// rows toggle only its diff rows; an inbox-notice row toggles its
-    /// whole run's. Other rows (user, assistant, status, slash, panels) are not
-    /// clickable.
+    /// rows toggle only its diff rows. Other rows (user, assistant,
+    /// status, slash, panels) are not clickable.
     fn transcript_click_target(&self, window_row: usize) -> Option<ClickAction> {
         let section = self
             .click
@@ -300,11 +299,6 @@ impl AgentView {
             .iter()
             .find(|section| window_row >= section.from && window_row < section.to)?;
         let entry = self.chat.get(section.entry)?;
-        if matches!(entry, ChatEntry::InboxNotice(_)) {
-            return Some(ClickAction::ToggleCardExpansion(
-                self.inbox_run_head(section.entry),
-            ));
-        }
         if let ChatEntry::Tool(card) = entry {
             let row = section.first + window_row - section.from;
             if self.edit_diff_rows(section.entry, card).contains(&row) {

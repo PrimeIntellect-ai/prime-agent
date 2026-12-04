@@ -155,6 +155,10 @@ pub struct AgentSessionEngine {
     /// The worker's post-drain inbox seam (see `set_inbox_read_hook`).
     pub(crate) inbox_read_hook:
         std::sync::Mutex<Option<pa_core::session_engine::inbox::InboxReadHook>>,
+    /// Wakes `run_turn_once` when `abort_in_flight_turn` fires so aborts
+    /// arriving during `<pickup, AgentStart>` or silent provider waits are
+    /// never dropped even before `Agent::inner.run` is installed.
+    pub(crate) turn_abort_notify: std::sync::Arc<tokio::sync::Notify>,
     pub(crate) quota_park: std::sync::Arc<std::sync::Mutex<Option<QuotaParkState>>>,
     /// Whether the settled turn parked: the park's pause, not the goal's death.
     pub(crate) quota_parked_this_run: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -197,6 +201,10 @@ pub struct AgentSessionEngine {
     core_state: std::sync::Mutex<core_state::CoreSessionState>,
     threshold_yielded: Arc<std::sync::atomic::AtomicBool>,
     threshold_checks_enabled: Arc<std::sync::atomic::AtomicBool>,
+    /// Snapshot `(leaf_id, live_message_count)` recorded when an automatic
+    /// threshold check skipped as `TooShort`; suppresses duplicate checks while
+    /// history is unchanged and clears automatically once the transcript grows.
+    pub(crate) too_short_skip_snapshot: std::sync::Mutex<Option<(Option<String>, usize)>>,
     /// The build gate: at most one `build_session` in flight; the eager build
     /// and the first demand seam meet at one build.
     pub(crate) session_build: tokio::sync::Mutex<()>,
@@ -316,10 +324,16 @@ pub struct AgentSessionEngine {
     /// every model-turn attempt so retries keep serving it; cleared when the
     /// episode settles.
     pub(crate) image_route: std::sync::Mutex<Option<ImageRoute>>,
-    /// The provider-slot writers' fence (`set_model`, the build, the
-    /// failover switch and restore, the image-route apply/clear): the
-    /// last writer leaves the newest target standing.
-    pub(crate) reload_lock: std::sync::Mutex<()>,
+    /// The model-state writers' fence (`set_model`, the build, the
+    /// failover switch and restore, the image-route apply/clear): serializes
+    /// `model_switch_generation` checks with `provider_target`, live agent
+    /// model/thinking, turn-boundary model facts, and in-memory persistence
+    /// writes so the last writer leaves the newest target standing.
+    pub(crate) reload_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// Monotonic counter bumped on every explicit `switch_model` call:
+    /// provider-failover restore skips when a mid-turn user switch moved
+    /// the session model after the failover snapshot.
+    pub(crate) model_switch_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
 
     /// Turn-boundary runs and the prompt-route `/compact` register their controller here;
     /// [`SessionEngine::abort_auto_compaction`] aborts whatever holds it.
