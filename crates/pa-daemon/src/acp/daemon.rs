@@ -1714,6 +1714,27 @@ pub(crate) async fn admit_session(
             && current_bound.active_session_id != live_active_session_id
         {
             leave_daemon_session(link, state, &current_bound).await;
+        } else {
+            // Same-session reload skips `leave_daemon_session` so we do not
+            // detach or complete the reloaded worker, but any close-held input
+            // pause must still be cleared and released so later prompts run.
+            let closed_pause = {
+                let mut guard = state.lock().await;
+                guard.closed_input_pause_key = None;
+                guard.closed_input_pause_id.take()
+            };
+            if let Some(pause_id) = closed_pause {
+                let target = active_daemon_session_id(state, &binding).await;
+                let _ = release_session_input_pause(link, &target, &pause_id).await;
+                if current_bound.active_session_id != target {
+                    let _ = release_session_input_pause(
+                        link,
+                        &current_bound.active_session_id,
+                        &pause_id,
+                    )
+                    .await;
+                }
+            }
         }
         let mut guard = state.lock().await;
         let mut rebound = binding.clone();
@@ -4490,5 +4511,300 @@ mod tests {
         let ok = rx.try_recv().expect("rename response");
         assert_eq!(ok["id"], 2);
         assert_eq!(ok["result"], json!({ "title": "My Bench Task" }));
+    }
+
+    #[tokio::test]
+    async fn open_saved_session_attach_error_after_rehost_avoids_deadlock_and_protects_bound_worker(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let session_path = dir.path().join("saved-session.jsonl");
+        std::fs::write(&session_path, "{\"type\":\"session\",\"id\":\"saved-1\"}\n").unwrap();
+        let params = types::NewSessionParams::parse(&json!({
+            "cwd": dir.path().display().to_string(),
+            "mcpServers": []
+        }));
+        let catalog_row = json!({
+            "sessions": [{
+                "id": "saved-1",
+                "path": session_path.display().to_string(),
+                "cwd": dir.path().display().to_string(),
+                "rlmDepth": 0,
+                "messageCount": 1
+            }]
+        });
+
+        // Case 1: attach fails AFTER pending_load_active_session_id moved to a
+        // distinct replacement worker -> must NOT deadlock on `state` and must
+        // detach the replacement worker.
+        let mut st1 = state(None);
+        st1.binding = DaemonBinding {
+            active_session_id: "daemon-bound".to_string(),
+            session_id: "bound-1".to_string(),
+            cwd: dir.path().to_path_buf(),
+            client_owned: true,
+            mcp_owner_id: "owner-1".to_string(),
+        };
+        let state1 = Arc::new(Mutex::new(st1));
+        let mut fake1 = fake_link();
+        let params1 = params.clone();
+        let task1 = tokio::spawn({
+            let link = Arc::clone(&fake1.link);
+            let state = Arc::clone(&state1);
+            async move {
+                let opts = DaemonAcpOptions {
+                    socket_path: PathBuf::from("/tmp/acp-test.sock"),
+                    actual_cwd: PathBuf::from("/tmp"),
+                    product_version: "0.0.0-test".to_string(),
+                    create: serde_json::from_value(json!({ "type": "create", "config": {} }))
+                        .unwrap(),
+                };
+                crate::acp::sessions::open_saved_session(
+                    &json!(1),
+                    "saved-1",
+                    &params1,
+                    &link,
+                    &state,
+                    &opts,
+                )
+                .await
+            }
+        });
+        let cat1 = catalog_row.clone();
+        let _ = fake1
+            .expect(move |cmd| {
+                assert!(matches!(cmd, DaemonCommand::ListSavedSessions { .. }));
+                Some(daemon_response("list_saved_sessions", Some(cat1.clone())))
+            })
+            .await;
+        let _ = fake1
+            .expect(|cmd| {
+                assert!(matches!(cmd, DaemonCommand::Create { .. }));
+                Some(daemon_response(
+                    "create",
+                    Some(json!({
+                        "activeSessionId": "daemon-load-1",
+                        "sessionId": "saved-1",
+                        "cwd": dir.path().display().to_string()
+                    })),
+                ))
+            })
+            .await;
+        let state1_rehost = Arc::clone(&state1);
+        let _ = fake1
+            .expect(move |cmd| {
+                assert!(matches!(cmd, DaemonCommand::Attach { .. }));
+                state1_rehost
+                    .try_lock()
+                    .expect("state free during attach")
+                    .pending_load_active_session_id = Some("daemon-load-rehosted".to_string());
+                Some(DaemonResponse {
+                    id: None,
+                    command: "attach".to_string(),
+                    success: false,
+                    data: None,
+                    error: Some("superseded".to_string()),
+                    error_info: None,
+                })
+            })
+            .await;
+        let detach_cmd = fake1
+            .expect(|cmd| {
+                assert!(matches!(
+                    cmd,
+                    DaemonCommand::Detach { active_session_id: Some(id), .. }
+                        if id == "daemon-load-rehosted"
+                ));
+                Some(daemon_response("detach", None))
+            })
+            .await;
+        assert!(matches!(detach_cmd, DaemonCommand::Detach { .. }));
+        let res1 = tokio::time::timeout(std::time::Duration::from_secs(2), task1)
+            .await
+            .expect("must not deadlock when state mutex was taken before wait_for_rehost_attach")
+            .unwrap();
+        assert!(res1.is_err());
+
+        // Case 2: supersede moves pending_load_active_session_id onto the
+        // connection's ALREADY-BOUND worker -> must NOT detach `"daemon-bound"`.
+        let mut st2 = state(None);
+        st2.binding = DaemonBinding {
+            active_session_id: "daemon-bound".to_string(),
+            session_id: "bound-1".to_string(),
+            cwd: dir.path().to_path_buf(),
+            client_owned: true,
+            mcp_owner_id: "owner-1".to_string(),
+        };
+        let state2 = Arc::new(Mutex::new(st2));
+        let mut fake2 = fake_link();
+        let task2 = tokio::spawn({
+            let link = Arc::clone(&fake2.link);
+            let state = Arc::clone(&state2);
+            async move {
+                let opts = DaemonAcpOptions {
+                    socket_path: PathBuf::from("/tmp/acp-test.sock"),
+                    actual_cwd: PathBuf::from("/tmp"),
+                    product_version: "0.0.0-test".to_string(),
+                    create: serde_json::from_value(json!({ "type": "create", "config": {} }))
+                        .unwrap(),
+                };
+                crate::acp::sessions::open_saved_session(
+                    &json!(2),
+                    "saved-1",
+                    &params,
+                    &link,
+                    &state,
+                    &opts,
+                )
+                .await
+            }
+        });
+        let _ = fake2
+            .expect(move |cmd| {
+                assert!(matches!(cmd, DaemonCommand::ListSavedSessions { .. }));
+                Some(daemon_response(
+                    "list_saved_sessions",
+                    Some(catalog_row.clone()),
+                ))
+            })
+            .await;
+        let _ = fake2
+            .expect(|_| {
+                Some(daemon_response(
+                    "create",
+                    Some(json!({
+                        "activeSessionId": "daemon-load-2",
+                        "sessionId": "saved-1",
+                        "cwd": dir.path().display().to_string()
+                    })),
+                ))
+            })
+            .await;
+        let state2_rehost = Arc::clone(&state2);
+        let _ = fake2
+            .expect(move |cmd| {
+                assert!(matches!(cmd, DaemonCommand::Attach { .. }));
+                state2_rehost
+                    .try_lock()
+                    .expect("state free during attach")
+                    .pending_load_active_session_id = Some("daemon-bound".to_string());
+                Some(DaemonResponse {
+                    id: None,
+                    command: "attach".to_string(),
+                    success: false,
+                    data: None,
+                    error: Some("superseded onto bound".to_string()),
+                    error_info: None,
+                })
+            })
+            .await;
+        let res2 = tokio::time::timeout(std::time::Duration::from_secs(2), task2)
+            .await
+            .expect("must settle without detaching bound worker")
+            .unwrap();
+        assert!(res2.is_err());
+        assert!(
+            fake2.commands.try_recv().is_err(),
+            "must NOT send Detach for the connection's already-bound live worker"
+        );
+    }
+
+    #[tokio::test]
+    async fn same_session_reload_after_worker_replacement_releases_closed_input_pause() {
+        let mut st = state(None);
+        st.closed_input_pause_id = Some("pause-77".to_string());
+        st.closed_input_pause_key = Some("key-77".to_string());
+        st.pending_load_active_session_id = Some("daemon-new".to_string());
+        st.binding = DaemonBinding {
+            active_session_id: "daemon-old".to_string(),
+            session_id: "session-same".to_string(),
+            cwd: PathBuf::from("/tmp"),
+            client_owned: true,
+            mcp_owner_id: "owner-1".to_string(),
+        };
+        let state = Arc::new(Mutex::new(st));
+        let mut fake = fake_link();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let replacement = DaemonBinding {
+            active_session_id: "daemon-new".to_string(),
+            session_id: "session-same".to_string(),
+            cwd: PathBuf::from("/tmp"),
+            client_owned: false,
+            mcp_owner_id: "owner-1".to_string(),
+        };
+
+        let task = tokio::spawn({
+            let link = Arc::clone(&fake.link);
+            let state = Arc::clone(&state);
+            async move {
+                let params = types::NewSessionParams::parse(&json!({ "mcpServers": [] }));
+                admit_session(
+                    json!(99),
+                    params,
+                    replacement,
+                    Some(Vec::new()),
+                    &link,
+                    &state,
+                    tx,
+                )
+                .await;
+            }
+        });
+
+        let _ = fake
+            .expect(|_| Some(daemon_response("get_connection_state", Some(json!({})))))
+            .await;
+        let _ = fake
+            .expect(|_| {
+                Some(daemon_response(
+                    "get_available_models",
+                    Some(json!({ "models": [] })),
+                ))
+            })
+            .await;
+        let _ = fake
+            .expect(|_| {
+                Some(daemon_response(
+                    "get_rlm_children",
+                    Some(json!({ "children": [] })),
+                ))
+            })
+            .await;
+
+        let mut released_targets = Vec::new();
+        for _ in 0..2 {
+            let cmd = fake
+                .expect(|cmd| {
+                    assert!(
+                        !matches!(
+                            cmd,
+                            DaemonCommand::Detach { .. }
+                                | DaemonCommand::CompleteOwnedSession { .. }
+                        ),
+                        "same-session reload must not detach or complete the reloaded worker: {cmd:?}"
+                    );
+                    Some(daemon_response("release_session_input_pause", None))
+                })
+                .await;
+            if let DaemonCommand::ReleaseSessionInputPause {
+                active_session_id,
+                pause_id,
+                ..
+            } = cmd
+            {
+                assert_eq!(pause_id, "pause-77");
+                released_targets.push(active_session_id);
+            }
+        }
+        assert!(released_targets.contains(&"daemon-new".to_string()));
+        assert!(released_targets.contains(&"daemon-old".to_string()));
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("same-session reload settles")
+            .unwrap();
+        let reply = rx.try_recv().expect("session/load response");
+        assert_eq!(reply["id"], 99);
+        assert!(state.lock().await.closed_input_pause_id.is_none());
+        assert!(state.lock().await.closed_input_pause_key.is_none());
     }
 }

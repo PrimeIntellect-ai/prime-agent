@@ -147,7 +147,7 @@ pub(super) async fn handle_session_load(
 /// already serving the file), attach it, and read its stored conversation.
 /// Returns the session's binding; `admit_session` rebinds the connection
 /// once the admission succeeded. `Err` is the request's error response.
-async fn open_saved_session(
+pub(super) async fn open_saved_session(
     id: &Value,
     session_id: &str,
     params: &types::NewSessionParams,
@@ -211,13 +211,16 @@ async fn open_saved_session(
     };
     state.lock().await.pending_load_active_session_id = Some(loaded.active_session_id.clone());
     if let Err(error) = attach_daemon_session(link, &loaded.active_session_id).await {
-        if let Some(live_id) = state
-            .lock()
-            .await
-            .pending_load_active_session_id
-            .take()
-            .filter(|id| id != &loaded.active_session_id)
-        {
+        // Extract before awaiting so the state mutex guard is dropped before
+        // `wait_for_rehost_attach`, and never detach a replacement that points
+        // at the connection's already-bound live worker.
+        let detach_target = {
+            let mut guard = state.lock().await;
+            guard.pending_load_active_session_id.take().filter(|id| {
+                id != &loaded.active_session_id && id != &guard.binding.active_session_id
+            })
+        };
+        if let Some(live_id) = detach_target {
             wait_for_rehost_attach(state, &live_id).await;
             detach_daemon_session(link, &live_id).await;
         }
@@ -237,14 +240,18 @@ async fn open_saved_session(
             Ok((loaded, history))
         }
         Err(error) => {
-            let detach_target = state
-                .lock()
-                .await
-                .pending_load_active_session_id
-                .take()
-                .unwrap_or(loaded.active_session_id);
-            wait_for_rehost_attach(state, &detach_target).await;
-            detach_daemon_session(link, &detach_target).await;
+            let detach_target = {
+                let mut guard = state.lock().await;
+                let target = guard
+                    .pending_load_active_session_id
+                    .take()
+                    .unwrap_or(loaded.active_session_id);
+                (target != guard.binding.active_session_id).then_some(target)
+            };
+            if let Some(detach_target) = detach_target {
+                wait_for_rehost_attach(state, &detach_target).await;
+                detach_daemon_session(link, &detach_target).await;
+            }
             Err(internal(error))
         }
     }
