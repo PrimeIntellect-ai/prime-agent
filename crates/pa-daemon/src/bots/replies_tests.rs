@@ -8,12 +8,13 @@ use pa_types::daemon::DaemonCommand;
 use serde_json::{json, Value};
 
 use super::{
-    boot_follows, follows, pause_verdict, sync_deliveries, Follow, GuestCommands, PauseVerdict,
+    boot_follows, follows, pause_verdict, sync_deliveries, GuestCommands, PauseVerdict,
     MAX_ANSWER_PARTS, MAX_OUTBOX_BYTES, MAX_OUTBOX_PAGES, PAUSE_GRACE,
 };
 use crate::bots::ledger::{recover_all, BotLedger, DeliveryState};
 use crate::bots::remote_parent::READ_PAGE_LINES;
 use crate::bots::BotStatus;
+use crate::supervisor::{Supervisor, SupervisorOptions};
 use pa_core::session_engine::agent_messaging::DEFAULT_AGENT_MESSAGE_MAX_CHARS;
 
 /// The guest's bot session: its transcript rows and its owner outbox.
@@ -475,20 +476,36 @@ async fn a_settled_answer_delivers_while_background_work_holds_the_pause() {
     assert_eq!(pause, PauseVerdict::Pause);
 }
 
-#[test]
-fn a_send_during_a_boot_catch_up_waits_the_full_grace() {
-    follows().lock().unwrap().insert(
-        "bot-boot".to_string(),
-        Follow {
-            running: true,
-            again: false,
-            grace: std::time::Duration::ZERO,
-            pause_at: None,
-            held: false,
-        },
+/// Boot reconcile ends by following every running bot it caught up, and
+/// that follow starts at the full [`PAUSE_GRACE`], never a zero-second
+/// pause: a daemon restart or upgrade must not pause a running standing
+/// bot at once, before its connectors and due heartbeats settle. A send
+/// during the catch-up tells the follower to sync again, not to pause
+/// sooner.
+#[tokio::test(start_paused = true)]
+async fn the_boot_follower_waits_the_full_pause_grace() {
+    let (dir, _platform, manager) = crate::bots::tests::setup();
+    manager
+        .spawn(&crate::bots::tests::spec("bot-boot-grace"))
+        .await
+        .unwrap();
+    let supervisor = Arc::new(
+        Supervisor::new(SupervisorOptions {
+            socket_path: dir.path().join("daemon.sock"),
+            agent_dir: dir.path().to_path_buf(),
+        })
+        .expect("supervisor"),
     );
-    crate::supervisor::Supervisor::touch_bot("bot-boot");
+    supervisor.follow_running_bots(&manager);
+    {
+        let follows = follows().lock().unwrap();
+        let follow = &follows["bot-boot-grace"];
+        assert!(follow.running);
+        assert_eq!(follow.grace, PAUSE_GRACE, "boot must not zero the grace");
+        assert_eq!(follow.pause_at, None);
+    }
+    Supervisor::touch_bot("bot-boot-grace");
     let follows = follows().lock().unwrap();
-    let follow = &follows["bot-boot"];
+    let follow = &follows["bot-boot-grace"];
     assert_eq!((follow.again, follow.grace), (true, PAUSE_GRACE));
 }

@@ -492,12 +492,6 @@ fn boot_follows(manager: &BotManager, record: &BotRecord) -> bool {
 }
 
 impl Supervisor {
-    /// Follow one bot after an owner → bot send: deliver its settled answer
-    /// and outbox lines, then pause it after [`PAUSE_GRACE`] with no new work.
-    pub fn follow_bot(self: &Arc<Self>, bot_id: &str) {
-        self.follow_bot_then_pause(bot_id, PAUSE_GRACE);
-    }
-
     /// Note a send to the bot before it starts: a running follower then
     /// syncs again and waits the full grace instead of pausing.
     pub(crate) fn touch_bot(bot_id: &str) {
@@ -529,26 +523,42 @@ impl Supervisor {
             eprintln!("pa-daemon: bots: boot reconcile failed: {error:#}");
             return;
         }
+        self.follow_running_bots(&manager);
+    }
+
+    /// Follow every running bot this daemon manages, as boot reconcile
+    /// ends. Each follow starts at the full [`PAUSE_GRACE`]: a daemon
+    /// restart or upgrade must not pause a running standing bot at once,
+    /// before its connectors and due heartbeats settle.
+    fn follow_running_bots(self: &Arc<Self>, manager: &BotManager) {
         for record in manager.list() {
-            if boot_follows(&manager, &record) {
-                self.follow_bot_then_pause(&record.bot_id, Duration::ZERO);
+            if boot_follows(manager, &record) {
+                self.follow_bot(&record.bot_id);
             }
         }
     }
 
-    fn follow_bot_then_pause(self: &Arc<Self>, bot_id: &str, grace: Duration) {
+    /// Follow one bot: deliver its settled answer and outbox lines, then
+    /// pause it after [`PAUSE_GRACE`] with no new work. An owner → bot
+    /// send enters here, and so does boot reconcile for the running bots
+    /// it caught up.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the follow-state mutex is poisoned.
+    pub fn follow_bot(self: &Arc<Self>, bot_id: &str) {
         {
             let mut follows = follows().lock().unwrap();
             let follow = follows.entry(bot_id.to_string()).or_default();
             if follow.running {
                 follow.again = true;
-                follow.grace = follow.grace.max(grace);
+                follow.grace = follow.grace.max(PAUSE_GRACE);
                 return;
             }
             *follow = Follow {
                 running: true,
                 again: false,
-                grace,
+                grace: PAUSE_GRACE,
                 pause_at: None,
                 held: false,
             };
