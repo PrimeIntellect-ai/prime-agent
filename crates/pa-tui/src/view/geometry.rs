@@ -389,15 +389,22 @@ mod tests {
             1 => (injected_kind(), prop::option::of(markdown_text())).prop_map(|(kind, body)| {
                 ChatEntry::InjectedPrompt(Box::new(InjectedPromptRow { kind, body }))
             }),
-            1 => (markdown_text(), any::<bool>(), markdown_text()).prop_map(
-                |(label, failed, content)| {
+            1 => (
+                markdown_text(),
+                prop::sample::select(vec![
+                    ShellCompletionOutcome::Finished,
+                    ShellCompletionOutcome::Stopped,
+                    ShellCompletionOutcome::Failed,
+                ]),
+                markdown_text(),
+            )
+                .prop_map(|(label, outcome, content)| {
                     ChatEntry::ShellCompletion(Box::new(ShellCompletionRow {
                         label,
-                        failed,
+                        outcome,
                         content,
                     }))
-                }
-            ),
+                }),
             1 => (markdown_text(), markdown_text()).prop_map(|(summary, meta)| {
                 ChatEntry::RefinementOutcome(Box::new(RefinementOutcomeRow {
                     header: "Refined".to_string(),
