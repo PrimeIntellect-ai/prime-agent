@@ -61,6 +61,10 @@ pub(crate) struct FakeState {
     pub checkpoint_origins: HashMap<String, (String, String)>,
     /// The checkpoint list fails with a transport error.
     pub fail_checkpoint_list: bool,
+    /// The next N checkpoint listings fail without a retry, then
+    /// succeed: the status observation's and the promotion's listings
+    /// fail while the candidate listing works.
+    pub fail_checkpoint_lists: u32,
     /// A create restoring this checkpoint fails without a retry.
     pub fail_create_from: Option<String>,
     /// The exit code of the next guest installs (0 = they succeed).
@@ -436,7 +440,11 @@ impl BotPlatform for FakePlatform {
         label: &'a str,
     ) -> BoxFuture<'a, PlatformResult<Vec<BotCheckpoint>>> {
         async move {
-            let state = self.state();
+            let mut state = self.state();
+            if state.fail_checkpoint_lists > 0 {
+                state.fail_checkpoint_lists -= 1;
+                return Err(PlatformError::Other("the listing was refused".into()));
+            }
             if state.fail_checkpoint_list {
                 return Err(PlatformError::Transient("checkpoint list is down".into()));
             }
@@ -3159,6 +3167,55 @@ async fn a_retained_stuck_restore_is_capped_and_replaced() {
         platform.state().sandboxes[&retained].status,
         BotStatus::Stopped,
         "the retained stuck restore is deleted after the cap"
+    );
+    assert_eq!(
+        manager.get(&bot).unwrap().generation,
+        2,
+        "one bump for the lost sandbox, one for the abandoned restore, no more"
+    );
+}
+
+/// A recorded head the listing proves older than a listed durable
+/// checkpoint is tried at its chronological place, not first: a
+/// promotion whose own listing failed must not roll the bot back past a
+/// newer durable checkpoint.
+#[tokio::test]
+async fn a_stale_recorded_head_does_not_jump_the_restore_queue() {
+    let (_dir, platform, mut manager) = setup();
+    // A runtime id, so no test fixture string reads as a key.
+    let bot = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    manager.set_restore_timeouts(Duration::from_millis(50), Duration::from_millis(50));
+    manager.spawn(&spec(&bot)).await.unwrap();
+    let stale = manager.pause(&bot).await.unwrap().checkpoint_id.unwrap();
+    manager.ensure_running(&bot).await.unwrap();
+    let sandbox_id = manager.get(&bot).unwrap().sandbox_id.unwrap();
+    // Outside this daemon, the relay's self-pause freezes a newer durable
+    // checkpoint.
+    let newer = platform.external_checkpoint(&sandbox_id, true);
+    platform
+        .state()
+        .sandboxes
+        .get_mut(&sandbox_id)
+        .unwrap()
+        .status = BotStatus::Stopped;
+    // The wake's first two listings fail without a retry — the
+    // running-interval observation's and the promotion's — so the record
+    // keeps its stale head; the candidate listing then succeeds.
+    platform.state().fail_checkpoint_lists = 2;
+
+    let woken = manager.ensure_running(&bot).await.unwrap();
+
+    let creates = platform.state().creates.clone();
+    assert_eq!(
+        creates.last().unwrap().checkpoint_id.as_deref(),
+        Some(newer.as_str()),
+        "the newer durable checkpoint restores, not the stale recorded head"
+    );
+    assert_eq!(woken.status, BotStatus::Running);
+    assert_eq!(
+        manager.get(&bot).unwrap().checkpoint_id.as_deref(),
+        Some(stale.as_str()),
+        "the record keeps its head; only the queue order changed"
     );
 }
 

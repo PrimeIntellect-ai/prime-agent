@@ -2444,7 +2444,22 @@ impl BotManager {
         durable.sort_by_key(|checkpoint| std::cmp::Reverse(checkpoint_millis(checkpoint)));
         let mut candidates: Vec<RestoreCandidate> = Vec::new();
         if let Some(head) = &record.checkpoint_id {
-            push_candidate(&mut candidates, head, listed_millis(&listed, head));
+            // The head keeps the first slot only while its age is unknown
+            // or it is not older than the listing's newest durable
+            // checkpoint: a head this listing proves older — a promotion
+            // that did not land, or a listing that changed between the
+            // two calls — must not jump the queue and roll the bot back
+            // past a newer durable checkpoint. Held back, the durable
+            // loop below inserts it at its chronological place.
+            let head_millis = listed_millis(&listed, head);
+            let older_than_newest = head_millis.is_some_and(|millis| {
+                durable
+                    .first()
+                    .is_some_and(|newest| millis < checkpoint_millis(newest))
+            });
+            if !older_than_newest {
+                push_candidate(&mut candidates, head, head_millis);
+            }
         }
         for checkpoint in durable {
             push_candidate(
@@ -4003,6 +4018,13 @@ fn copy_lifecycle(from: &BotRecord, to: &mut BotRecord) {
 
 /// The sandbox is gone: the next create must use a new idempotency key.
 fn lose_sandbox(record: &mut BotRecord) {
+    // Nothing to lose when an abandon path already lost it: bumping the
+    // generation again would desync the record from the idempotency key
+    // a pre-crash create already used, so its replay would mint a second
+    // sandbox instead.
+    if record.sandbox_id.is_none() {
+        return;
+    }
     record.sandbox_id = None;
     record.status = BotStatus::Stopped;
     record.generation += 1;
