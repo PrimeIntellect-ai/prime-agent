@@ -342,7 +342,7 @@ fn all_string_literals(text: &str) -> Vec<String> {
 /// Kernel-bound REPL names from the real bootstrap code (`rlm`, `bash`,
 /// `mcp`), derived from `build_rlm_bootstrap_code`.
 fn kernel_bound_names() -> BTreeSet<String> {
-    let code = pa_core::kernel::bootstrap::build_rlm_bootstrap_code(&[], false);
+    let code = pa_core::kernel::bootstrap::build_rlm_bootstrap_code(&[]);
     let mut names = BTreeSet::new();
     for line in code.lines() {
         let line = line.trim_start();
@@ -612,10 +612,10 @@ fn every_shipped_skill_is_discoverable() {
     );
 }
 
-/// The bounded-await contract renders wherever the Python REPL does: every session kind, daemon
-/// or daemonless, registers the bash completion notice the degrade relies on.
+/// The bash await contract renders wherever the Python REPL does: `await bash(cmd)` waits until
+/// completion and omitting `await` runs in the background.
 #[test]
-fn bounded_await_contract_renders_in_daemon_and_daemonless_sessions() {
+fn bash_await_contract_renders_in_daemon_and_daemonless_sessions() {
     let skills = sorted_bundled_skills();
     let settings = default_settings();
     let resources = LoadedResources::default();
@@ -624,9 +624,9 @@ fn bounded_await_contract_renders_in_daemon_and_daemonless_sessions() {
         options.daemonless = daemonless;
         let prompt = system_prompt_breakdown(&options).assembled;
         assert!(
-            prompt.contains("`r.running` is True")
-                && prompt.contains("`r.exit_code` is None"),
-            "daemonless={daemonless}: the prompt must carry the bounded-await result contract: {prompt}"
+            prompt.contains("`await bash(cmd)` waits until the command finishes")
+                && !prompt.contains("waits at most 1 second"),
+            "daemonless={daemonless}: the prompt must describe the blocking await contract: {prompt}"
         );
     }
 }

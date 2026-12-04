@@ -589,23 +589,19 @@ class ReplTest(unittest.TestCase):
             time.sleep(1.6)
             self.assertFalse(os.path.exists(marker))
 
-    def test_interrupted_await_inside_bounded_window_still_kills(self):
-        # The bounded wait observes an interrupt instead of abandoning on it:
-        # inside the window the owned await keeps its kill-on-cancel contract.
+    def test_interrupted_await_kills_owned_command(self):
         with tempfile.TemporaryDirectory() as tmp:
             marker = os.path.join(tmp, "marker")
             code = "\n".join(
                 [
-                    "import rlm",
-                    "rlm._set_completion_notices_wired(True)",
                     "from rlm import bash",
                     f"r = await bash('sleep 1.5 && touch {marker}')",
                 ]
             )
-            self.repl.send({"type": "execute", "id": "ibash-bounded", "code": code})
+            self.repl.send({"type": "execute", "id": "ibash-owned", "code": code})
             time.sleep(0.4)
             self.repl.send({"type": "interrupt"})
-            events = self.repl.until_done("ibash-bounded")
+            events = self.repl.until_done("ibash-owned")
             self.assertEqual(one(events, "error")["ename"], "KeyboardInterrupt")
             self.assertEqual(one(events, "done")["status"], "error")
             time.sleep(1.6)
@@ -1310,72 +1306,6 @@ class ReplTest(unittest.TestCase):
         reply_ok(self.repl, request)
         inspected = self.repl.execute("bash-inspect", "handle.poll().output")
         self.assertIn("detached", one(inspected, "result")["text"])
-
-    def test_degraded_await_in_creating_cell_still_sends_bash_completion(self):
-        # A bounded await that degrades inside the creating cell must count as
-        # neither awaited nor consumed, or the [bash-done] notice (the only
-        # wake-up) would never fire.
-        code = "\n".join(
-            [
-                "import rlm",
-                "rlm._set_completion_notices_wired(True)",
-                "from rlm import bash",
-                "handle = bash('sleep 1.5; printf degraded')",
-                "await handle",
-                "handle.pid",
-            ]
-        )
-        events = self.repl.execute("bash-degrade", code)
-        pid = int(one(events, "result")["text"])
-        request = wait_for_host_request(self.repl, events)
-        self.assertEqual(
-            request["data"],
-            {
-                "type": "bash.completed",
-                "pid": pid,
-                "command": "sleep 1.5; printf degraded",
-                "exitCode": 0,
-                "outputTail": "degraded",
-            },
-        )
-        reply_ok(self.repl, request)
-
-    def test_degraded_await_of_a_persistent_shell_keeps_it_running_to_its_notice(self):
-        # The yield window and persistent= compose: the persistent handle's await
-        # degrades like any handle's, and the shell (never owned by an await)
-        # runs on to its [bash-done] notice.
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        repl = ReplProcess(
-            env={"PRIME_AGENT_CODING_AGENT_DIR": temp.name, "RLM_SESSION_ID": "own-session"}
-        )
-        self.addCleanup(repl.close)
-        repl.ready()
-        code = "\n".join(
-            [
-                "import rlm",
-                "rlm._set_completion_notices_wired(True)",
-                "from rlm import bash",
-                "handle = bash('sleep 1.5; printf persisted', persistent=True)",
-                "snapshot = await handle",
-                "(snapshot.running, snapshot.handle is handle, handle.pid)",
-            ]
-        )
-        events = repl.execute("persistent-degrade", code)
-        running, same, pid = one(events, "result")["text"].strip("()").split(", ")
-        self.assertEqual((running, same), ("True", "True"))
-        request = wait_for_host_request(repl, events)
-        self.assertEqual(
-            request["data"],
-            {
-                "type": "bash.completed",
-                "pid": int(pid),
-                "command": "sleep 1.5; printf persisted",
-                "exitCode": 0,
-                "outputTail": "persisted",
-            },
-        )
-        reply_ok(repl, request)
 
     def test_result_read_after_notice_requests_one_withdrawal(self):
         reads = (
@@ -2291,17 +2221,6 @@ class ConcurrentCellTest(unittest.TestCase):
         interrupted = next(e for e in events if e.get("event") == "error" and e.get("id") == "slow")
         self.assertEqual(interrupted["ename"], "KeyboardInterrupt")
         self.assertIn("next ran", stream_text(events, "stdout"))
-
-    def test_a_cells_degraded_await_writes_its_note_beside_a_newer_cell(self):
-        # The note belongs to the calling cell, not the newest running one.
-        events: list[dict] = []
-        self.repl.send({"type": "execute", "id": "slow", "code": "import rlm\nrlm._set_completion_notices_wired(True)\nh = rlm.bash('sleep 3')\nprint('started')\nawait h"})
-        self.until_started("slow", events)
-        self.repl.send({"type": "execute", "id": "next", "code": "import asyncio\nawait asyncio.sleep(2)"})
-        self.until_both_done(events)
-        notes = "".join(e["text"] for e in events if e.get("event") == "stderr" and e.get("id") == "slow")
-        self.assertIn("do not await it again this turn", notes)
-
 
 class EofFinalFlushTest(unittest.TestCase):
     """In-process check of the EOF shutdown's second final flush."""
