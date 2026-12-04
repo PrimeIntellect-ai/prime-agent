@@ -365,7 +365,7 @@ fn drain_run_script(request: usize) -> Vec<String> {
                         "id": "call-drain-1",
                         "type": "function",
                         "function": python_cell(
-                            "from rlm import bash\nh1 = bash('sleep 2; echo DRAIN_E2E_ONE')\nprint('handle started')"
+                            "from rlm import bash, inbox\nh1 = bash('sleep 2; echo DRAIN_E2E_ONE')\nprint('handle started')"
                         )
                     }]
                 }),
@@ -1266,14 +1266,45 @@ fn agent_messages_route_into_the_inbox_and_targeted_reads_pull_them_back() {
     );
     let rows = client.messages(&active_id);
     let notice_candidates = delivered_rows(&rows);
-    let notices: Vec<&(String, Value)> = notice_candidates
+    let all_notices: Vec<&(String, Value)> = notice_candidates
         .iter()
         .filter(|(text, _)| text.starts_with("[inbox "))
+        .collect();
+    let notices: Vec<&(String, Value)> = all_notices
+        .iter()
+        .copied()
+        .filter(|(_, row)| {
+            row.get("details")
+                .and_then(|d| d.get("wakesCell"))
+                .and_then(Value::as_bool)
+                != Some(false)
+        })
         .collect();
     assert_eq!(
         notices.len(),
         1,
         "one coalesced notice steers: {notice_candidates:?}"
+    );
+    // If the auto-backgrounded busy-wait cell (`call-am-1b`) settled after
+    // `call-am-2`'s `inbox.read()`, its own non-waking `cell-done` notice may
+    // land as one extra inbox row — never a second waking bash/agent notice.
+    assert!(
+        all_notices.len() <= 2
+            && all_notices
+                .iter()
+                .filter(|(_, row)| {
+                    row.get("details")
+                        .and_then(|d| d.get("wakesCell"))
+                        .and_then(Value::as_bool)
+                        == Some(false)
+                })
+                .all(|(_, row)| {
+                    row.get("details")
+                        .and_then(|d| d.get("coversCellDone"))
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                }),
+        "any extra inbox notice must be solely the backgrounded busy-wait cell's cell-done: {notice_candidates:?}"
     );
     let notice_text = notices[0].0.clone();
     // The notice's arrival count and total float with the wake cell's own
