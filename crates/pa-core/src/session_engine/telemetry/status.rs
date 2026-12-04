@@ -65,14 +65,8 @@ pub fn telemetry_switch(settings: &SettingsManager) -> TelemetrySwitch {
 /// Never consults `settings.json`, so settings-only opt-out stays dynamic.
 #[must_use]
 pub fn env_telemetry_disabled() -> bool {
-    env_telemetry_disabled_from(|var| std::env::var(var).ok())
-}
-
-/// Pure env-lookup form of [`env_telemetry_disabled`] for unit tests.
-#[must_use]
-pub fn env_telemetry_disabled_from(env: impl Fn(&str) -> Option<String>) -> bool {
     matches!(
-        switch_from(env, None),
+        switch_from(|var| std::env::var(var).ok(), None),
         TelemetrySwitch::Env { enabled: false, .. }
     )
 }
