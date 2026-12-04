@@ -485,8 +485,11 @@ async fn a_settled_answer_delivers_while_background_work_holds_the_pause() {
 #[tokio::test(start_paused = true)]
 async fn the_boot_follower_waits_the_full_pause_grace() {
     let (dir, _platform, manager) = crate::bots::tests::setup();
+    // A runtime id, like every spawned bot's, so the global follow map
+    // never carries this test's row into another test.
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
     manager
-        .spawn(&crate::bots::tests::spec("bot-boot-grace"))
+        .spawn(&crate::bots::tests::spec(&bot_id))
         .await
         .unwrap();
     let supervisor = Arc::new(
@@ -499,13 +502,18 @@ async fn the_boot_follower_waits_the_full_pause_grace() {
     supervisor.follow_running_bots(&manager);
     {
         let follows = follows().lock().unwrap();
-        let follow = &follows["bot-boot-grace"];
+        let follow = &follows[bot_id.as_str()];
         assert!(follow.running);
         assert_eq!(follow.grace, PAUSE_GRACE, "boot must not zero the grace");
         assert_eq!(follow.pause_at, None);
     }
-    Supervisor::touch_bot("bot-boot-grace");
-    let follows = follows().lock().unwrap();
-    let follow = &follows["bot-boot-grace"];
-    assert_eq!((follow.again, follow.grace), (true, PAUSE_GRACE));
+    Supervisor::touch_bot(&bot_id);
+    {
+        let follows = follows().lock().unwrap();
+        let follow = &follows[bot_id.as_str()];
+        assert_eq!((follow.again, follow.grace), (true, PAUSE_GRACE));
+    }
+    // The follow task never polls (the test never awaits after arming
+    // it), so the map row is the only state left: take it back out.
+    assert!(follows().lock().unwrap().remove(bot_id.as_str()).is_some());
 }

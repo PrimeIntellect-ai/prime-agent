@@ -552,7 +552,6 @@ impl Supervisor {
             let follow = follows.entry(bot_id.to_string()).or_default();
             if follow.running {
                 follow.again = true;
-                follow.grace = follow.grace.max(PAUSE_GRACE);
                 return;
             }
             *follow = Follow {
@@ -613,10 +612,8 @@ impl Supervisor {
                     }
                 };
                 if round_again {
-                    // Later rounds wait the full grace (a boot catch-up starts at zero).
-                    if let Some(follow) = follows().lock().unwrap().get_mut(&bot_id) {
-                        follow.grace = follow.grace.max(PAUSE_GRACE);
-                    }
+                    // The pause step kept the bot running (new work, a
+                    // backlog, or an attach): watch another round.
                     continue;
                 }
                 let mut follows = follows().lock().unwrap();
