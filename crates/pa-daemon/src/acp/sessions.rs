@@ -133,7 +133,10 @@ pub(super) async fn handle_session_load(
             admit_session(id, params, binding, Some(history), link, state, tx).await;
         }
         Err(error_response) => {
-            state.lock().await.session_new_in_flight = false;
+            let mut guard = state.lock().await;
+            guard.pending_load_active_session_id = None;
+            guard.session_new_in_flight = false;
+            drop(guard);
             let _ = tx.send(error_response);
         }
     }
@@ -199,20 +202,39 @@ async fn open_saved_session(
             .map_err(internal)?;
         return Ok((bound, history));
     }
-    let loaded = DaemonBinding {
+    let mut loaded = DaemonBinding {
         active_session_id,
         session_id: summary_str(&summary, "sessionId"),
         cwd: PathBuf::from(summary_str(&summary, "cwd")),
         client_owned: false,
         mcp_owner_id: bound.mcp_owner_id.clone(),
     };
-    attach_daemon_session(link, &loaded.active_session_id)
+    state.lock().await.pending_load_active_session_id = Some(loaded.active_session_id.clone());
+    if let Err(error) = attach_daemon_session(link, &loaded.active_session_id).await {
+        state.lock().await.pending_load_active_session_id = None;
+        return Err(internal(error));
+    }
+    let live_loaded_id = state
+        .lock()
         .await
-        .map_err(internal)?;
-    match fetch_history(link, &loaded.active_session_id).await {
-        Ok(history) => Ok((loaded, history)),
+        .pending_load_active_session_id
+        .clone()
+        .unwrap_or_else(|| loaded.active_session_id.clone());
+    match fetch_history(link, &live_loaded_id).await {
+        Ok(history) => {
+            if let Some(current) = state.lock().await.pending_load_active_session_id.clone() {
+                loaded.active_session_id = current;
+            }
+            Ok((loaded, history))
+        }
         Err(error) => {
-            detach_daemon_session(link, &loaded.active_session_id).await;
+            let detach_target = state
+                .lock()
+                .await
+                .pending_load_active_session_id
+                .take()
+                .unwrap_or(loaded.active_session_id);
+            detach_daemon_session(link, &detach_target).await;
             Err(internal(error))
         }
     }
