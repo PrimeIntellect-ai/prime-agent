@@ -7,7 +7,7 @@
 //! references and Python modules imported from the session's directory,
 //! which a shareable directory cannot carry.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use serde_json::{Map, Value};
@@ -121,7 +121,6 @@ fn attach_transitions(transitions: &[Value], order: &mut [StateOut], problems: &
         .enumerate()
         .map(|(i, state)| (state.id.clone(), i))
         .collect();
-    let mut plain_targets: BTreeSet<String> = BTreeSet::new();
     for transition in transitions {
         let to = transition
             .get("to")
@@ -150,10 +149,7 @@ fn attach_transitions(transitions: &[Value], order: &mut [StateOut], problems: &
         }
         match transition.get("from") {
             Some(Value::String(from)) => match index.get(from) {
-                Some(&at) => {
-                    plain_targets.insert(to.clone());
-                    order[at].next.push(to);
-                }
+                Some(&at) => order[at].next.push(to),
                 None => problems.push(format!("a transition starts at unknown state {from:?}")),
             },
             Some(Value::Array(members)) => {
@@ -162,10 +158,8 @@ fn attach_transitions(transitions: &[Value], order: &mut [StateOut], problems: &
                     .filter_map(Value::as_str)
                     .map(str::to_string)
                     .collect();
-                if members.len() < 2 {
-                    problems.push(format!(
-                        "a join ending at state {to:?} needs at least two members"
-                    ));
+                if members.is_empty() {
+                    problems.push(format!("the join ending at state {to:?} has no members"));
                     continue;
                 }
                 for member in &members {
@@ -184,14 +178,6 @@ fn attach_transitions(transitions: &[Value], order: &mut [StateOut], problems: &
                 }
             }
             _ => problems.push(format!("the transition to {to} has no from")),
-        }
-    }
-    for state in order.iter() {
-        if !state.join.is_empty() && plain_targets.contains(&state.id) {
-            problems.push(format!(
-                "state {:?} is reached by both a join and a plain transition, which machine.toml cannot express",
-                state.id
-            ));
         }
     }
 }
