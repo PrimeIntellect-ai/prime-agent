@@ -2407,9 +2407,11 @@ impl BotManager {
     /// already deleted; the metadata query skips them). The recorded
     /// head keeps the first slot even while pending: it may hold state
     /// newer than every durable checkpoint, and the restore skips it
-    /// through its metadata query without losing its place. Capped, so
-    /// a pathological run cannot spend the whole budget walking
-    /// candidates.
+    /// through its metadata query without losing its place. A head the
+    /// listing proves older than the newest durable checkpoint keeps no
+    /// first slot: it re-enters at its chronological place, pending or
+    /// not. Capped, so a pathological run cannot spend the whole budget
+    /// walking candidates.
     ///
     /// Also returns every listed checkpoint's creation time by id, from
     /// the full listing rather than the capped candidate list: a
@@ -2443,14 +2445,16 @@ impl BotManager {
         // recorded ones.
         durable.sort_by_key(|checkpoint| std::cmp::Reverse(checkpoint_millis(checkpoint)));
         let mut candidates: Vec<RestoreCandidate> = Vec::new();
+        // A head held back below, to re-enter at its chronological place.
+        let mut held_back_head: Option<(&str, u64)> = None;
         if let Some(head) = &record.checkpoint_id {
             // The head keeps the first slot only while its age is unknown
             // or it is not older than the listing's newest durable
             // checkpoint: a head this listing proves older — a promotion
             // that did not land, or a listing that changed between the
             // two calls — must not jump the queue and roll the bot back
-            // past a newer durable checkpoint. Held back, the durable
-            // loop below inserts it at its chronological place.
+            // past a newer durable checkpoint. Held back, it re-enters
+            // below at its chronological place.
             let head_millis = listed_millis(&listed, head);
             let older_than_newest = head_millis.is_some_and(|millis| {
                 durable
@@ -2459,6 +2463,8 @@ impl BotManager {
             });
             if !older_than_newest {
                 push_candidate(&mut candidates, head, head_millis);
+            } else if let Some(millis) = head_millis {
+                held_back_head = Some((head, millis));
             }
         }
         for checkpoint in durable {
@@ -2467,6 +2473,27 @@ impl BotManager {
                 &checkpoint.id,
                 Some(checkpoint_millis(checkpoint)),
             );
+        }
+        // The loop above re-enters a held-back head only when the head
+        // itself is durable; a pending one — a snapshot the listing
+        // dates but never finished uploading — would leave the walk for
+        // good, and a failed newer restore would roll the bot back past
+        // it. It goes back at its chronological place; the walk's
+        // metadata query skips it while it stays pending.
+        if let Some((head, millis)) = held_back_head {
+            if !candidates.iter().any(|candidate| candidate.id == head) {
+                let position = candidates
+                    .iter()
+                    .position(|candidate| candidate.millis.is_some_and(|found| found < millis))
+                    .unwrap_or(candidates.len());
+                candidates.insert(
+                    position,
+                    RestoreCandidate {
+                        id: head.to_string(),
+                        millis: Some(millis),
+                    },
+                );
+            }
         }
         for id in record.older_checkpoint_ids.iter().rev() {
             push_candidate(&mut candidates, id, listed_millis(&listed, id));

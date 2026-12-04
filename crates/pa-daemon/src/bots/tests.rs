@@ -43,6 +43,10 @@ pub(crate) struct FakeState {
     pub pause_checkpoints_pending: bool,
     /// Checkpoints that exist but are not durable yet.
     pub pending_checkpoints: std::collections::HashSet<String>,
+    /// Checkpoints whose upload finishes the moment their metadata is
+    /// queried: the listing still reports them pending, the metadata
+    /// query durable — the race between the two calls.
+    pub durable_on_query: std::collections::HashSet<String>,
     /// Checkpoints a pause froze with the sandbox's memory: like the
     /// platform, only a `restore_memory` create restores them.
     pub memory_checkpoints: std::collections::HashSet<String>,
@@ -511,6 +515,10 @@ impl BotPlatform for FakePlatform {
                         sandbox.status = BotStatus::Running;
                     }
                 }
+            }
+            // The upload finishes between the listing and this query.
+            if state.durable_on_query.remove(checkpoint_id) {
+                state.pending_checkpoints.remove(checkpoint_id);
             }
             let durable = state.checkpoints.contains_key(checkpoint_id)
                 && !state.pending_checkpoints.contains(checkpoint_id);
@@ -3216,6 +3224,57 @@ async fn a_stale_recorded_head_does_not_jump_the_restore_queue() {
         manager.get(&bot).unwrap().checkpoint_id.as_deref(),
         Some(stale.as_str()),
         "the record keeps its head; only the queue order changed"
+    );
+}
+
+/// A head the listing proves older than the newest durable checkpoint
+/// still re-enters the walk at its chronological place when it is
+/// pending: only a durable head re-enters through the durable loop, so
+/// one dropped there would let a failed newer restore roll the bot back
+/// past it.
+#[tokio::test]
+async fn a_held_back_pending_head_keeps_its_restore_place() {
+    let (_dir, platform, mut manager) = setup();
+    // A runtime id, so no test fixture string reads as a key.
+    let bot = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    manager.set_restore_timeouts(Duration::from_millis(50), Duration::from_millis(50));
+    manager.spawn(&spec(&bot)).await.unwrap();
+    let stale = manager.pause(&bot).await.unwrap().checkpoint_id.unwrap();
+    manager.ensure_running(&bot).await.unwrap();
+    let sandbox_id = manager.get(&bot).unwrap().sandbox_id.unwrap();
+    // The daemon's own pause freezes a head that never finishes
+    // uploading, then the relay's self-pause freezes a newer durable
+    // checkpoint: the listing proves the pending head older than it.
+    platform.state().pause_checkpoints_pending = true;
+    let pending = manager.pause(&bot).await.unwrap().checkpoint_id.unwrap();
+    let newer = platform.external_checkpoint(&sandbox_id, true);
+    platform
+        .state()
+        .sandboxes
+        .get_mut(&sandbox_id)
+        .unwrap()
+        .status = BotStatus::Stopped;
+    // The wake's promotion listing fails without a retry — the record
+    // was paused, not running, so no running-interval observation runs —
+    // and the record keeps its pending head; the candidate listing then
+    // succeeds.
+    platform.state().fail_checkpoint_lists = 1;
+    // The newer durable checkpoint's restore is refused, and the pending
+    // head's upload finishes between the listing and its metadata query.
+    platform.state().fail_create_from = Some(newer.clone());
+    platform.state().durable_on_query.insert(pending.clone());
+
+    manager.ensure_running(&bot).await.unwrap();
+
+    let creates = platform.state().creates.clone();
+    assert_eq!(
+        creates.last().unwrap().checkpoint_id.as_deref(),
+        Some(pending.as_str()),
+        "the walk falls back to the held-back head, not past it"
+    );
+    assert!(
+        !platform.state().checkpoints.contains_key(&stale),
+        "the checkpoint the head supersedes stops billing"
     );
 }
 
