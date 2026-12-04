@@ -2126,6 +2126,17 @@ impl BotManager {
              restore from {checkpoint}",
             record.name
         );
+        // The resume may have finished while the checkpoint was verified:
+        // a sandbox that reached Running is the wake's answer, not
+        // something to trade away — deleting it would restore an older
+        // checkpoint and discard the work the resume just did.
+        match self.platform.get(&sandbox.id).await {
+            Ok(current) if current.status == BotStatus::Running => return Ok(Some(current)),
+            Ok(_) | Err(PlatformError::NotFound(_)) => {}
+            Err(error) => {
+                return Err(error).context("check the sandbox before the checkpoint fallback")
+            }
+        }
         // The checkpoint outlives the sandbox, so the stuck one can go; a
         // missing one already did. A delete that still fails keeps the
         // sandbox and fails the wake: a second live sandbox beside the
@@ -2354,7 +2365,15 @@ impl BotManager {
     /// through its metadata query without losing its place. Capped, so
     /// a pathological run cannot spend the whole budget walking
     /// candidates.
-    async fn restore_candidates(&self, record: &BotRecord) -> Vec<RestoreCandidate> {
+    ///
+    /// Also returns every listed checkpoint's creation time by id, from
+    /// the full listing rather than the capped candidate list: a
+    /// successful restore prunes the recorded checkpoints older than
+    /// it, and the cap must not hide a recorded one's age.
+    async fn restore_candidates(
+        &self,
+        record: &BotRecord,
+    ) -> (Vec<RestoreCandidate>, HashMap<String, u64>) {
         let label = bot_label(&record.bot_id);
         let listed = match retry(|| self.platform.list_checkpoints(&label)).await {
             Ok(listed) => listed,
@@ -2366,6 +2385,10 @@ impl BotManager {
                 Vec::new()
             }
         };
+        let millis: HashMap<String, u64> = listed
+            .iter()
+            .map(|checkpoint| (checkpoint.id.clone(), checkpoint_millis(checkpoint)))
+            .collect();
         let mut durable: Vec<&BotCheckpoint> = listed
             .iter()
             .filter(|checkpoint| checkpoint.durable)
@@ -2389,7 +2412,7 @@ impl BotManager {
             push_candidate(&mut candidates, id, listed_millis(&listed, id));
         }
         candidates.truncate(MAX_RESTORE_CANDIDATES);
-        candidates
+        (candidates, millis)
     }
 
     /// A new sandbox: restored from the newest durable checkpoint the
@@ -2401,8 +2424,17 @@ impl BotManager {
     /// next-older candidate tried in the same wake.
     async fn acquire_new(&self, record: &mut BotRecord, deadline: Instant) -> Result<BotSandbox> {
         self.prefer_platform_checkpoint(record).await;
-        let candidates = self.restore_candidates(record).await;
+        let (candidates, millis) = self.restore_candidates(record).await;
         for candidate in &candidates {
+            // A candidate created with the budget already spent would be
+            // deleted as timed out before it could finish booting: stop
+            // instead, and let the next wake restore from the head.
+            if Instant::now() >= deadline {
+                bail!(
+                    "bot {} exhausted the operation budget before restoring a checkpoint",
+                    record.name
+                );
+            }
             // The checkpoint's own metadata sets the restore mode: one a
             // pause froze holds memory and restores only with it.
             let Some(meta) = self.platform.durable_checkpoint(&candidate.id).await? else {
@@ -2415,7 +2447,7 @@ impl BotManager {
                     // because the restore may fall back past the newest
                     // durable one; a bot paused only by its guest never
                     // prunes on its own.
-                    if let Err(error) = self.prune_before(record, candidate, &candidates).await {
+                    if let Err(error) = self.prune_before(record, candidate, &millis).await {
                         eprintln!(
                             "pa-daemon: bot {}: checkpoint prune failed: {error:#}",
                             record.bot_id
@@ -2593,7 +2625,15 @@ impl BotManager {
                         return Ok(current);
                     }
                     Ok(current) => current.status,
-                    Err(_) => created.status,
+                    // A sandbox the platform no longer lists cannot have
+                    // started: the abandon path's delete treats its
+                    // `NotFound` as success.
+                    Err(PlatformError::NotFound(_)) => BotStatus::Stopped,
+                    // A failed lookup cannot tell a stuck restore from one
+                    // that just started: keep the sandbox recorded and fail
+                    // the wake, so the next wake looks again instead of
+                    // deleting a live one.
+                    Err(error) => return Err(error.into()),
                 };
                 let elapsed = attempt_started.elapsed().as_secs_f32();
                 eprintln!(
@@ -3460,7 +3500,7 @@ impl BotManager {
         &self,
         record: &mut BotRecord,
         restored: &RestoreCandidate,
-        candidates: &[RestoreCandidate],
+        millis: &HashMap<String, u64>,
     ) -> Result<()> {
         let order: Vec<String> = record
             .older_checkpoint_ids
@@ -3488,8 +3528,9 @@ impl BotManager {
             .older_checkpoint_ids
             .iter()
             .filter(|id| {
-                candidate_millis(candidates, id.as_str())
-                    .is_some_and(|millis| millis < restored_millis)
+                millis
+                    .get(id.as_str())
+                    .is_some_and(|found| *found < restored_millis)
             })
             .cloned()
             .collect();
@@ -4187,14 +4228,6 @@ fn listed_millis(listed: &[BotCheckpoint], id: &str) -> Option<u64> {
         .iter()
         .find(|checkpoint| checkpoint.id == id)
         .map(checkpoint_millis)
-}
-
-/// A restore candidate's creation time by id.
-fn candidate_millis(candidates: &[RestoreCandidate], id: &str) -> Option<u64> {
-    candidates
-        .iter()
-        .find(|candidate| candidate.id == id)
-        .and_then(|candidate| candidate.millis)
 }
 
 /// Poll tightly during short boot and resume windows, then ease off (orbs `_fast_poll_delay`).

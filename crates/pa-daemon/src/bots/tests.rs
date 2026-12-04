@@ -133,6 +133,12 @@ pub(crate) struct FakeState {
     /// Creates restoring these checkpoints are accepted but the sandbox
     /// never leaves `Creating`: a restore the platform cannot finish.
     pub stuck_restore_checkpoints: std::collections::HashSet<String>,
+    /// `get` answers a transport error for sandboxes still `Creating`:
+    /// neither the poll nor the restore's final lookup can see it.
+    pub fail_get_when_creating: bool,
+    /// `durable_checkpoint` finishes a stuck resume first: the sandbox
+    /// reaches `Running` while the fallback verifies the checkpoint.
+    pub resume_finishes_during_fallback: bool,
     /// Every delete is refused: the node holding the sandbox is gone.
     pub fail_delete: bool,
 }
@@ -301,6 +307,9 @@ impl BotPlatform for FakePlatform {
         async move {
             let mut state = self.state();
             let mut sandbox = state.sandbox(sandbox_id)?.clone();
+            if state.fail_get_when_creating && sandbox.status == BotStatus::Creating {
+                return Err(PlatformError::Transient("connection reset".into()));
+            }
             // A resume the platform accepted but cannot finish leaves the
             // sandbox paused with the failure's message.
             if sandbox.status == BotStatus::Paused {
@@ -473,7 +482,16 @@ impl BotPlatform for FakePlatform {
         checkpoint_id: &'a str,
     ) -> BoxFuture<'a, PlatformResult<Option<BotCheckpoint>>> {
         async move {
-            let state = self.state();
+            let mut state = self.state();
+            if state.resume_finishes_during_fallback {
+                // The stuck resume finishes while the checkpoint is
+                // verified.
+                for sandbox in state.sandboxes.values_mut() {
+                    if sandbox.status == BotStatus::Paused {
+                        sandbox.status = BotStatus::Running;
+                    }
+                }
+            }
             let durable = state.checkpoints.contains_key(checkpoint_id)
                 && !state.pending_checkpoints.contains(checkpoint_id);
             if !durable {
@@ -2659,12 +2677,14 @@ async fn a_failed_delete_of_the_stuck_sandbox_fails_the_wake() {
 #[tokio::test]
 async fn a_stuck_checkpoint_restore_times_out_and_falls_back() {
     let (_dir, platform, mut manager) = setup();
+    // A runtime id, so no test fixture string reads as a key.
+    let bot = format!("bot-{}", uuid::Uuid::new_v4().simple());
     // Both caps shrunk: this wake exercises the restore one.
     manager.set_restore_timeouts(Duration::from_millis(50), Duration::from_millis(50));
-    manager.spawn(&spec("bot-a")).await.unwrap();
-    let older = manager.pause("bot-a").await.unwrap().checkpoint_id.unwrap();
-    manager.ensure_running("bot-a").await.unwrap();
-    let sandbox_id = manager.get("bot-a").unwrap().sandbox_id.unwrap();
+    manager.spawn(&spec(&bot)).await.unwrap();
+    let older = manager.pause(&bot).await.unwrap().checkpoint_id.unwrap();
+    manager.ensure_running(&bot).await.unwrap();
+    let sandbox_id = manager.get(&bot).unwrap().sandbox_id.unwrap();
     // Outside this daemon, the relay's self-pause freezes a newer durable
     // checkpoint, and its restore then hangs. The paused sandbox ends:
     // only a checkpoint restore can bring the bot back.
@@ -2680,7 +2700,7 @@ async fn a_stuck_checkpoint_restore_times_out_and_falls_back() {
         .unwrap()
         .status = BotStatus::Stopped;
 
-    let woken = manager.ensure_running("bot-a").await.unwrap();
+    let woken = manager.ensure_running(&bot).await.unwrap();
 
     let creates = platform.state().creates.clone();
     assert_eq!(
@@ -2700,7 +2720,7 @@ async fn a_stuck_checkpoint_restore_times_out_and_falls_back() {
         1,
         "the stuck restore's sandbox is deleted, not leaked"
     );
-    let record = manager.get("bot-a").unwrap();
+    let record = manager.get(&bot).unwrap();
     assert_eq!(record.sandbox_id.as_deref(), woken.sandbox_id.as_deref());
     assert_eq!(
         record.checkpoint_id.as_deref(),
@@ -2715,11 +2735,13 @@ async fn a_stuck_checkpoint_restore_times_out_and_falls_back() {
 #[tokio::test]
 async fn a_failed_delete_of_a_stuck_restore_fails_the_wake() {
     let (_dir, platform, mut manager) = setup();
+    // A runtime id, so no test fixture string reads as a key.
+    let bot = format!("bot-{}", uuid::Uuid::new_v4().simple());
     manager.set_restore_timeouts(Duration::from_millis(50), Duration::from_millis(50));
-    manager.spawn(&spec("bot-a")).await.unwrap();
-    let older = manager.pause("bot-a").await.unwrap().checkpoint_id.unwrap();
-    manager.ensure_running("bot-a").await.unwrap();
-    let sandbox_id = manager.get("bot-a").unwrap().sandbox_id.unwrap();
+    manager.spawn(&spec(&bot)).await.unwrap();
+    let older = manager.pause(&bot).await.unwrap().checkpoint_id.unwrap();
+    manager.ensure_running(&bot).await.unwrap();
+    let sandbox_id = manager.get(&bot).unwrap().sandbox_id.unwrap();
     // Outside this daemon, the relay's self-pause freezes a newer durable
     // checkpoint, and its restore then hangs.
     let newest = platform.external_checkpoint(&sandbox_id, true);
@@ -2735,14 +2757,14 @@ async fn a_failed_delete_of_a_stuck_restore_fails_the_wake() {
         .status = BotStatus::Stopped;
     platform.state().fail_delete = true;
 
-    let error = manager.ensure_running("bot-a").await.unwrap_err();
+    let error = manager.ensure_running(&bot).await.unwrap_err();
 
     let error = format!("{error:#}");
     assert!(
         error.contains("delete the sandbox stuck restoring a checkpoint"),
         "{error}"
     );
-    let record = manager.get("bot-a").unwrap();
+    let record = manager.get(&bot).unwrap();
     let stuck_id = record.sandbox_id.unwrap();
     assert_eq!(
         platform.state().sandboxes[&stuck_id].status,
@@ -2772,16 +2794,18 @@ async fn a_failed_delete_of_a_stuck_restore_fails_the_wake() {
 #[tokio::test]
 async fn a_stuck_paused_resume_times_out_and_falls_back() {
     let (_dir, platform, mut manager) = setup();
+    // A runtime id, so no test fixture string reads as a key.
+    let bot = format!("bot-{}", uuid::Uuid::new_v4().simple());
     manager.set_restore_timeouts(Duration::from_millis(50), Duration::from_millis(50));
-    manager.spawn(&spec("bot-a")).await.unwrap();
-    let paused = manager.pause("bot-a").await.unwrap();
+    manager.spawn(&spec(&bot)).await.unwrap();
+    let paused = manager.pause(&bot).await.unwrap();
     let sandbox_id = paused.sandbox_id.clone().unwrap();
     let checkpoint = paused.checkpoint_id.clone().unwrap();
     // The resume is accepted, but the sandbox never leaves Paused and
     // reports no failure.
     platform.state().stuck_resume_paused = true;
 
-    let resumed = manager.ensure_running("bot-a").await.unwrap();
+    let resumed = manager.ensure_running(&bot).await.unwrap();
 
     assert_eq!(
         platform.state().sandboxes[&sandbox_id].status,
@@ -2805,16 +2829,18 @@ async fn a_stuck_paused_resume_times_out_and_falls_back() {
 #[tokio::test]
 async fn a_stuck_paused_resume_without_a_durable_checkpoint_keeps_the_sandbox() {
     let (_dir, platform, mut manager) = setup();
+    // A runtime id, so no test fixture string reads as a key.
+    let bot = format!("bot-{}", uuid::Uuid::new_v4().simple());
     manager.set_restore_timeouts(Duration::from_millis(50), Duration::from_millis(50));
-    manager.spawn(&spec("bot-a")).await.unwrap();
+    manager.spawn(&spec(&bot)).await.unwrap();
     // The pause's checkpoint never finishes uploading.
     platform.state().pause_checkpoints_pending = true;
-    let paused = manager.pause("bot-a").await.unwrap();
+    let paused = manager.pause(&bot).await.unwrap();
     let sandbox_id = paused.sandbox_id.clone().unwrap();
     let pending = paused.checkpoint_id.clone().unwrap();
     platform.state().stuck_resume_paused = true;
 
-    let error = manager.ensure_running("bot-a").await.unwrap_err();
+    let error = manager.ensure_running(&bot).await.unwrap_err();
 
     let error = format!("{error:#}");
     assert!(
@@ -2827,7 +2853,7 @@ async fn a_stuck_paused_resume_without_a_durable_checkpoint_keeps_the_sandbox() 
         "the paused sandbox is never deleted"
     );
     assert_eq!(platform.state().creates.len(), 1);
-    let record = manager.get("bot-a").unwrap();
+    let record = manager.get(&bot).unwrap();
     assert_eq!(record.sandbox_id.as_deref(), Some(sandbox_id.as_str()));
     assert_eq!(record.status, BotStatus::Paused);
     assert_eq!(record.checkpoint_id.as_deref(), Some(pending.as_str()));
@@ -2842,13 +2868,15 @@ async fn a_stuck_paused_resume_without_a_durable_checkpoint_keeps_the_sandbox() 
 #[tokio::test]
 async fn a_restore_falls_back_to_an_intermediate_platform_checkpoint() {
     let (_dir, platform, mut manager) = setup();
+    // A runtime id, so no test fixture string reads as a key.
+    let bot = format!("bot-{}", uuid::Uuid::new_v4().simple());
     manager.set_restore_timeouts(Duration::from_millis(50), Duration::from_millis(50));
-    manager.spawn(&spec("bot-a")).await.unwrap();
+    manager.spawn(&spec(&bot)).await.unwrap();
     // The daemon's own pause: recorded, and much older than the outside
     // ones below.
-    let recorded = manager.pause("bot-a").await.unwrap().checkpoint_id.unwrap();
-    manager.ensure_running("bot-a").await.unwrap();
-    let sandbox_id = manager.get("bot-a").unwrap().sandbox_id.unwrap();
+    let recorded = manager.pause(&bot).await.unwrap().checkpoint_id.unwrap();
+    manager.ensure_running(&bot).await.unwrap();
+    let sandbox_id = manager.get(&bot).unwrap().sandbox_id.unwrap();
     // Outside this daemon, the relay's self-pause freezes two durable
     // checkpoints; the newest one's restore then hangs.
     let intermediate = platform.external_checkpoint(&sandbox_id, true);
@@ -2864,7 +2892,7 @@ async fn a_restore_falls_back_to_an_intermediate_platform_checkpoint() {
         .unwrap()
         .status = BotStatus::Stopped;
 
-    let woken = manager.ensure_running("bot-a").await.unwrap();
+    let woken = manager.ensure_running(&bot).await.unwrap();
 
     let creates = platform.state().creates.clone();
     assert_eq!(
@@ -2876,12 +2904,166 @@ async fn a_restore_falls_back_to_an_intermediate_platform_checkpoint() {
     assert_eq!(woken.status, BotStatus::Running);
     // The hung newest checkpoint stays recorded and on the platform.
     assert!(platform.state().checkpoints.contains_key(&newest));
-    let record = manager.get("bot-a").unwrap();
+    let record = manager.get(&bot).unwrap();
     assert_eq!(record.checkpoint_id.as_deref(), Some(newest.as_str()));
     // The recorded checkpoint the intermediate restore superseded is
     // pruned; the hung newer one is not.
     assert!(!record.older_checkpoint_ids.contains(&recorded));
     assert!(!platform.state().checkpoints.contains_key(&recorded));
+}
+
+/// A failed lookup of a stuck restore keeps the sandbox and fails the
+/// wake: the lookup cannot tell a stuck one from a restore that just
+/// started, so nothing is deleted and the next wake looks again.
+#[tokio::test]
+async fn a_failed_lookup_of_a_stuck_restore_keeps_the_sandbox() {
+    let (_dir, platform, mut manager) = setup();
+    // A runtime id, so no test fixture string reads as a key.
+    let bot = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    manager.set_restore_timeouts(Duration::from_millis(50), Duration::from_millis(50));
+    manager.spawn(&spec(&bot)).await.unwrap();
+    let older = manager.pause(&bot).await.unwrap().checkpoint_id.unwrap();
+    manager.ensure_running(&bot).await.unwrap();
+    let sandbox_id = manager.get(&bot).unwrap().sandbox_id.unwrap();
+    // Outside this daemon, the relay's self-pause freezes a newer durable
+    // checkpoint, and its restore then hangs.
+    let newest = platform.external_checkpoint(&sandbox_id, true);
+    platform
+        .state()
+        .stuck_restore_checkpoints
+        .insert(newest.clone());
+    platform
+        .state()
+        .sandboxes
+        .get_mut(&sandbox_id)
+        .unwrap()
+        .status = BotStatus::Stopped;
+    // Every lookup of the stuck restore fails: the wake cannot know
+    // whether it runs.
+    platform.state().fail_get_when_creating = true;
+
+    let error = manager.ensure_running(&bot).await.unwrap_err();
+
+    let error = format!("{error:#}");
+    assert!(
+        error.contains("connection reset"),
+        "the lookup error surfaces: {error}"
+    );
+    let record = manager.get(&bot).unwrap();
+    let stuck_id = record.sandbox_id.unwrap();
+    assert_eq!(
+        platform.state().sandboxes[&stuck_id].status,
+        BotStatus::Creating,
+        "the stuck sandbox is never deleted on a failed lookup"
+    );
+    assert_eq!(
+        platform.live().len(),
+        1,
+        "no duplicate sandbox beside the unknown one"
+    );
+    assert_eq!(
+        platform.state().creates.len(),
+        2,
+        "no fallback restore beside the unknown one"
+    );
+    assert!(
+        platform.state().checkpoints.contains_key(&older),
+        "the fallback checkpoint is untouched"
+    );
+}
+
+/// A resume that finishes while the fallback verifies the checkpoint is
+/// returned, not traded away: the sandbox keeps the work the resume just
+/// did, and no restore runs beside it.
+#[tokio::test]
+async fn a_resume_that_finishes_during_the_fallback_keeps_the_sandbox() {
+    let (_dir, platform, mut manager) = setup();
+    // A runtime id, so no test fixture string reads as a key.
+    let bot = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    manager.set_restore_timeouts(Duration::from_millis(50), Duration::from_millis(50));
+    manager.spawn(&spec(&bot)).await.unwrap();
+    let paused = manager.pause(&bot).await.unwrap();
+    let sandbox_id = paused.sandbox_id.clone().unwrap();
+    assert!(
+        paused.checkpoint_id.is_some(),
+        "a durable checkpoint exists"
+    );
+    // The resume is accepted but never finishes, and it completes exactly
+    // while the fallback verifies the checkpoint.
+    platform.state().stuck_resume_paused = true;
+    platform.state().resume_finishes_during_fallback = true;
+
+    let resumed = manager.ensure_running(&bot).await.unwrap();
+
+    assert_eq!(
+        resumed.sandbox_id.as_deref(),
+        Some(sandbox_id.as_str()),
+        "the resumed sandbox is kept, not traded for the checkpoint"
+    );
+    assert_eq!(resumed.status, BotStatus::Running);
+    assert_eq!(
+        platform.state().sandboxes[&sandbox_id].status,
+        BotStatus::Running,
+        "the sandbox is not deleted"
+    );
+    assert_eq!(
+        platform.state().creates.len(),
+        1,
+        "no restore beside the running sandbox"
+    );
+}
+
+/// The candidate cap must not hide a recorded checkpoint's age from the
+/// prune: a restore from an unrecorded checkpoint still deletes the
+/// recorded ones older than it, using the full listing's timestamps.
+#[tokio::test]
+async fn a_capped_candidate_list_still_prunes_the_recorded_checkpoints() {
+    let (_dir, platform, mut manager) = setup();
+    // A runtime id, so no test fixture string reads as a key.
+    let bot = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    manager.set_restore_timeouts(Duration::from_millis(50), Duration::from_millis(50));
+    manager.spawn(&spec(&bot)).await.unwrap();
+    let recorded = manager.pause(&bot).await.unwrap().checkpoint_id.unwrap();
+    manager.ensure_running(&bot).await.unwrap();
+    let sandbox_id = manager.get(&bot).unwrap().sandbox_id.unwrap();
+    // Ten outside durable checkpoints fill the capped candidate list, so
+    // the recorded one falls outside it; the newest restore hangs.
+    let mut externals = Vec::new();
+    for _ in 0..10 {
+        externals.push(platform.external_checkpoint(&sandbox_id, true));
+    }
+    let newest = externals.last().unwrap().clone();
+    platform
+        .state()
+        .stuck_restore_checkpoints
+        .insert(newest.clone());
+    platform
+        .state()
+        .sandboxes
+        .get_mut(&sandbox_id)
+        .unwrap()
+        .status = BotStatus::Stopped;
+
+    let woken = manager.ensure_running(&bot).await.unwrap();
+
+    let creates = platform.state().creates.clone();
+    assert_eq!(
+        creates.last().unwrap().checkpoint_id.as_deref(),
+        Some(externals[8].as_str()),
+        "the newest durable checkpoint that runs restores"
+    );
+    assert_eq!(woken.status, BotStatus::Running);
+    assert!(
+        !platform.state().checkpoints.contains_key(&recorded),
+        "the recorded checkpoint older than the restore is pruned"
+    );
+    let record = manager.get(&bot).unwrap();
+    assert!(!record.older_checkpoint_ids.contains(&recorded));
+    assert_eq!(
+        record.checkpoint_id.as_deref(),
+        Some(newest.as_str()),
+        "the hung newest checkpoint stays the head"
+    );
 }
 
 #[tokio::test(start_paused = true)]
