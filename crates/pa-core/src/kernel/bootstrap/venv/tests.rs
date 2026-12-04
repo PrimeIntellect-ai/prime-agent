@@ -1403,12 +1403,13 @@ async fn unwritable_venv_disables_uncovered_skills_instead_of_failing() {
     let rlm = venv.join("lib/python3.11/site-packages/rlm");
     std::fs::create_dir_all(&rlm).unwrap();
     std::fs::write(rlm.join("__init__.py"), "x = 1\n").unwrap();
-    // The fake interpreter passes the runtime and dill probes; only the skill import fails.
+    // The fake interpreter passes the runtime and dill probes; only the skill probe
+    // (`-P -s -c <loader> edit <package_path>`) fails.
     let python = venv.join("bin/python");
     std::fs::create_dir_all(python.parent().unwrap()).unwrap();
     std::fs::write(
         &python,
-        "#!/bin/sh\nif [ \"$4\" = \"import edit\" ]; then exit 1; fi\nexit 0\n",
+        "#!/bin/sh\nif [ \"$5\" = \"edit\" ]; then exit 1; fi\nexit 0\n",
     )
     .unwrap();
     set_mode(&python, 0o755);
