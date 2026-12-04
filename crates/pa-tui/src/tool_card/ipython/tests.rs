@@ -824,3 +824,39 @@ fn an_aborted_cell_freezes_its_duration_from_card_timestamps() {
     );
     assert!(text_of(&first[0]).contains("3.0s"), "got: {first:?}");
 }
+
+#[test]
+fn edit_diff_rows_excludes_blank_spacer_below_code() {
+    let card = edit_cell_card();
+    let lines = render(
+        &card,
+        0,
+        Detail::All,
+        Detail::Overview,
+        false,
+        &theme(),
+        60,
+        true,
+    );
+    let diff_rows = edit_diff_rows(
+        &card,
+        0,
+        Detail::All,
+        Detail::Overview,
+        false,
+        &theme(),
+        60,
+        true,
+    );
+    assert!(!diff_rows.is_empty());
+    assert!(
+        text_of(&lines[diff_rows.start]).contains("╰─ src/app.py"),
+        "diff_rows must begin on the edit summary row, got {:?}",
+        text_of(&lines[diff_rows.start])
+    );
+    assert!(
+        text_of(&lines[diff_rows.start - 1]).trim().is_empty(),
+        "the blank spacer row before the summary must sit outside diff_rows, got {:?}",
+        text_of(&lines[diff_rows.start - 1])
+    );
+}
