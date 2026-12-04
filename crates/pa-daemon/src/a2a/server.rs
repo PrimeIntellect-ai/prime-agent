@@ -1546,7 +1546,11 @@ fn write_persisted_contexts(
     persisted: &PersistedContexts,
 ) -> anyhow::Result<()> {
     let serialized = format!("{}\n", serde_json::to_string_pretty(persisted)?);
-    write_private_file_atomic(path, &serialized)
+    pa_core::settings::atomic_write_with(
+        path,
+        &serialized,
+        pa_core::settings::AtomicWriteOptions { fsync: true },
+    )
 }
 
 /// Write `token` to an owner-only file (created private, never widened).
@@ -1561,45 +1565,6 @@ fn write_private_file(path: &std::path::Path, token: &str) -> anyhow::Result<()>
     let mut file = options.open(path)?;
     pa_core::platform::perms::restrict_open_file(&file)?;
     file.write_all(format!("{token}\n").as_bytes())?;
-    Ok(())
-}
-
-/// Atomically write `content` to an owner-only file via a sibling temp file
-/// (`0600` on Unix) and rename.
-fn write_private_file_atomic(path: &std::path::Path, content: &str) -> anyhow::Result<()> {
-    use std::io::Write;
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
-    pa_core::platform::perms::create_dir_all_private(parent)?;
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(CONTEXTS_FILE_NAME);
-    let temp = parent.join(format!(
-        ".{file_name}.{}.{}.tmp",
-        std::process::id(),
-        uuid::Uuid::new_v4().simple()
-    ));
-    let written = (|| -> anyhow::Result<()> {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        pa_core::platform::perms::set_private_mode(&mut options);
-        let mut file = options.open(&temp)?;
-        pa_core::platform::perms::restrict_open_file(&file)?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(error) = written {
-        let _ = std::fs::remove_file(&temp);
-        return Err(error);
-    }
-    if let Err(error) = pa_core::platform::rename_onto(&temp, path) {
-        let _ = std::fs::remove_file(&temp);
-        return Err(error.into());
-    }
     Ok(())
 }
 
