@@ -1,0 +1,1 @@
+- Rendered inline LaTeX math (`$...$`) as Unicode in TUI markdown instead of showing raw LaTeX delimiters and commands, while preserving currency amounts, shell variables, escapes, and code spans.
