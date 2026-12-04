@@ -2528,4 +2528,30 @@ fn empty_and_reasoning_only_length_stop_surface_truncation_diagnostic() {
         &[("tc-1".into(), "python_repl".into(), json!({}))]
     )
     .is_none());
+
+    // 4. Empty length truncation diagnostic is never collapsed as a superseded retry attempt.
+    assert!(
+        !is_superseded_attempt_row(&entries[0]),
+        "length truncation diagnostic must not match is_superseded_attempt_row"
+    );
+    let user = json!({ "role": "user", "content": "hi" });
+    let retry_outcome = json!({
+        "role": "custom",
+        "customType": crate::custom_message::PROVIDER_RETRY_OUTCOME_CUSTOM_TYPE,
+        "content": "Recovered after 1 retry (429 Too many requests)",
+        "display": true,
+    });
+    let replayed = transcript_to_entries(&[user, empty_msg, retry_outcome]);
+    assert_eq!(replayed.len(), 3, "replayed: {replayed:?}");
+    assert!(
+        matches!(
+            &replayed[1],
+            ChatEntry::Assistant(assistant)
+                if assistant
+                    .error
+                    .as_deref()
+                    .is_some_and(|text| text.contains("output token limit"))
+        ),
+        "length diagnostic must survive a subsequent retry outcome: {replayed:?}"
+    );
 }
