@@ -484,9 +484,26 @@ jobs:
       # whose dev builds stay dynamic; cargo's unit fingerprints carry
       # RUSTFLAGS, so a cache restored from the dynamic-link era rebuilds
       # instead of reusing a dynamically linked tree.
+      - name: Exclude build paths from Windows Defender
+        shell: pwsh
+        run: |
+          $paths = @(
+            "${{ github.workspace }}",
+            "${{ github.workspace }}\target",
+            "$env:USERPROFILE\.cargo"
+          )
+          foreach ($p in $paths) {
+            try {
+              Add-MpPreference -ExclusionPath $p -ErrorAction Stop
+              Write-Host "Excluded from Defender: $p"
+            } catch {
+              Write-Warning "Skipping Defender exclusion for ${p}: $_"
+            }
+          }
       - name: Build (release, locked)
         env:
           RUSTFLAGS: -C target-feature=+crt-static
+          CARGO_PROFILE_RELEASE_DEBUG: "0"
         run: cargo build --release --locked --target ${{ matrix.target }} -j 4 -p pa-cli --bin prime-agent
       - name: "Livecheck gate: --version prints the tag version"
         shell: bash
