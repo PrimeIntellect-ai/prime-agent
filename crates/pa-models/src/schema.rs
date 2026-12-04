@@ -32,9 +32,10 @@ pub(crate) struct SkippedCatalogEntries {
 }
 
 impl SkippedCatalogEntries {
-    /// Format the one-line daemon-log summary for a freshly fetched catalog
-    /// payload that dropped invalid entries. Unit-tested in isolation; the
-    /// refresh site prints it with `eprintln!` (stderr feeds the daemon log).
+    /// Format the one-line warning summary for a freshly fetched catalog
+    /// payload that dropped invalid entries. Routed through the catalog's
+    /// warning sink (the supervisor appends to the rotating daemon log; callers
+    /// without a sink fall back to `eprintln!`).
     #[must_use]
     pub(crate) fn log_line(&self) -> String {
         format!(
