@@ -1,0 +1,1 @@
+- Exposed `queuedInputSuspended` on daemon session state (`get_state`, `get_connection_state`, and `session_action_update`) after abort or manual `/compact`, and rendered a visible TUI resume hint explaining how to resume with `followUp`.

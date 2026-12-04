@@ -120,6 +120,7 @@ impl Worker {
             leaf_id: store.and_then(|s| s.leaf_id().map(str::to_string)),
             auto_compaction_enabled: core.auto_compaction_enabled,
             message_count: store.map_or(0, crate::session_store::SessionFile::message_count) as u32,
+            queued_input_suspended: core.queued_input_suspended.then_some(true),
             session_actions: session_snapshot(core),
             compaction_count: store.map_or(0, |store| store.compaction_count() as u32),
             goal: inputs.goal,
@@ -594,6 +595,7 @@ pub(crate) fn session_summary(core: &SessionCore, inputs: SummaryInputs) -> Sess
         has_running_subagents: inputs.subagents_running,
         attached_clients: core.attached_client_ids.len() as u32,
         message_count: store.map_or(0, crate::session_store::SessionFile::message_count) as u32,
+        queued_input_suspended: core.queued_input_suspended.then_some(true),
         session_actions: session_snapshot(core),
         streaming_message: None,
         created: store.map(|s| s.header.timestamp.clone()),
@@ -676,6 +678,7 @@ pub(crate) fn session_snapshot(core: &SessionCore) -> SessionActionSnapshot {
             follow_up: inbox_notice(&core.follow_up),
         },
         active: core.active_action.clone(),
+        queued_input_suspended: core.queued_input_suspended.then_some(true),
     }
 }
 

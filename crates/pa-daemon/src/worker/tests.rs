@@ -439,3 +439,64 @@ async fn child_wait_holds_while_a_background_completion_is_owed() {
     );
     drop(pause);
 }
+
+#[tokio::test]
+async fn get_state_and_connection_state_expose_queued_input_suspended_and_clear_on_follow_up() {
+    let worker = created_dispatch_worker().await;
+
+    let initial_state = worker.dispatch("get_state", &json!({})).await;
+    assert!(initial_state.success);
+    let data = initial_state.data.as_ref().unwrap();
+    assert!(data.get("queuedInputSuspended").is_none(), "{data}");
+    assert!(
+        data["sessionActions"].get("queuedInputSuspended").is_none(),
+        "{data}"
+    );
+    let initial_conn = worker.dispatch("get_connection_state", &json!({})).await;
+    assert!(initial_conn.success);
+    assert!(initial_conn
+        .data
+        .as_ref()
+        .unwrap()
+        .get("queuedInputSuspended")
+        .is_none());
+
+    let aborted = worker.dispatch("abort", &json!({})).await;
+    assert!(aborted.success);
+    let suspended_state = worker.dispatch("get_state", &json!({})).await;
+    let s_data = suspended_state.data.as_ref().unwrap();
+    assert_eq!(s_data["queuedInputSuspended"], true, "{s_data}");
+    assert_eq!(
+        s_data["sessionActions"]["queuedInputSuspended"], true,
+        "{s_data}"
+    );
+    let suspended_conn = worker.dispatch("get_connection_state", &json!({})).await;
+    let c_data = suspended_conn.data.as_ref().unwrap();
+    assert_eq!(c_data["queuedInputSuspended"], true, "{c_data}");
+    assert_eq!(
+        c_data["sessionActions"]["queuedInputSuspended"], true,
+        "{c_data}"
+    );
+
+    let rejected = worker
+        .dispatch("prompt", &json!({ "message": "plain prompt" }))
+        .await;
+    assert!(!rejected.success);
+
+    let resumed = worker
+        .dispatch(
+            "prompt",
+            &json!({ "message": "resume", "streamingBehavior": "followUp" }),
+        )
+        .await;
+    assert!(resumed.success, "{resumed:?}");
+    let after_state = worker.dispatch("get_state", &json!({})).await;
+    let a_data = after_state.data.as_ref().unwrap();
+    assert!(a_data.get("queuedInputSuspended").is_none(), "{a_data}");
+    assert!(
+        a_data["sessionActions"]
+            .get("queuedInputSuspended")
+            .is_none(),
+        "{a_data}"
+    );
+}

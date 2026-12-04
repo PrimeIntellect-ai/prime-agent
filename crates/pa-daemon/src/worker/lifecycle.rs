@@ -491,6 +491,7 @@ impl Worker {
             let mut core = self.core.lock().unwrap();
             core.queued_input_suspended = true;
         }
+        let _ = crate::worker::summary::emit_action_update_fresh(&self.core, &self.events);
         let outcome = self
             .compaction
             .run(custom_instructions, &self.idle_notify)

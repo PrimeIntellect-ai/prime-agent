@@ -190,6 +190,9 @@ pub struct QueuedMessages {
     /// Which parked items are engine-minted internal prompts, by lane index (the second wire-typed
     /// provenance rider); folded into the condensed count.
     pub injected_prompts: QueueLaneIndices,
+    /// True while queued-input admission is suspended after abort or manual
+    /// `/compact` (plain `prompt` is blocked until resumed via `followUp`).
+    pub suspended: bool,
 }
 
 impl QueuedMessages {
@@ -267,7 +270,21 @@ pub fn render_queue(
     browse_key: &str,
     width: usize,
 ) -> Vec<Line> {
-    if queue.is_empty() && queue.starting.is_none() {
+    let default_follow_up = crate::keybindings::format_key_text("alt+enter");
+    render_queue_with_follow_up(theme, queue, browse_key, &default_follow_up, width)
+}
+
+/// Render the queued-message strip with explicit `browse_key` and `follow_up_key`
+/// labels (the follow-up key explains how to resume when queued input is suspended).
+#[must_use]
+pub fn render_queue_with_follow_up(
+    theme: &Theme,
+    queue: &QueuedMessages,
+    browse_key: &str,
+    follow_up_key: &str,
+    width: usize,
+) -> Vec<Line> {
+    if queue.is_empty() && queue.starting.is_none() && !queue.suspended {
         return Vec::new();
     }
     let mut rows = vec![Vec::new()];
@@ -287,8 +304,21 @@ pub fn render_queue(
     if let Some(counts) = condensed_counts(queue) {
         rows.push(condensed_row(theme, &counts, width));
     }
+    if queue.suspended {
+        let note = format!(
+            "\u{26a0} Queued input suspended · send a follow-up ({follow_up_key}) to resume"
+        );
+        let line: crate::Line = vec![
+            crate::Span::raw(" ".repeat(width.min(1))),
+            crate::Span::styled(note, theme.fg_style(ThemeColor::Warning)),
+        ];
+        rows.push(pad_line(
+            truncate_line(&line, width.saturating_sub(1), "..."),
+            width,
+        ));
+    }
     if user_items.is_empty() {
-        // A starting row or internal prompts alone carry no user-typed messages to browse.
+        // A starting row, suspension notice, or internal prompts alone carry no user-typed messages to browse.
         return rows;
     }
     let hint = format!("\u{2570}\u{2500} {browse_key} to browse and edit queued messages");
