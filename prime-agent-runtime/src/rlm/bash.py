@@ -53,6 +53,24 @@ _COMPLETION_NOTICE_TAIL_CAP = 400
 # Display MIME the host aggregates into a per-cell summary of the bash()
 # commands the cell ran (first capped command, count, line total).
 _BASH_COMMAND_MIME = "application/vnd.prime-agent.bash-command+json"
+# Signals whose POSIX default disposition does not terminate the target
+# (job-control and ignored informational signals); delivering them via kill()
+# must not mark a subsequent nonzero exit as an explicit stop.
+_NON_TERMINATING_SIGNALS = frozenset(
+    sig
+    for name in (
+        "SIGCONT",
+        "SIGSTOP",
+        "SIGTSTP",
+        "SIGTTIN",
+        "SIGTTOU",
+        "SIGCHLD",
+        "SIGURG",
+        "SIGWINCH",
+        "SIGINFO",
+    )
+    if (sig := getattr(signal, name, None)) is not None
+)
 _ASYNCIO_WRAPPER_CALLBACKS = {
     ("asyncio.tasks", "gather.<locals>._done_callback"),
     ("asyncio.tasks", "shield.<locals>._inner_done_callback"),
@@ -406,6 +424,9 @@ class BashHandle:
         self._status: int | None = None
         self._status_known = threading.Event()
         self._reaped = False
+        self._stop_requested = False
+        self._stop_signals: set[int] = set()
+        self._stopped = False
         self._result: BashResult | None = None
         self._callbacks: list[Callable[[], None]] = []
         self._reap_callback: Callable[[], None] | None = None
@@ -558,24 +579,78 @@ class BashHandle:
             with self._kill_lock:
                 if self._reaped:  # re-check: _watch may have reaped while we waited
                     return
+                # Check liveness before terminating so a late kill() racing with
+                # natural exit does not relabel an already-exited command as stopped.
+                already_exited = self._done.is_set()
+                if not already_exited:
+                    try:
+                        already_exited = self._proc.poll() is not None
+                    except OSError:
+                        already_exited = True
                 if self._job is not None and _winjob.terminate(self._job):
+                    if not already_exited:
+                        with self._callback_lock:
+                            if not self._done.is_set():
+                                self._stop_requested = True
                     return
                 # TerminateJobObject failed or reap raced: taskkill fallback.
-                if not _taskkill_tree(self._pid):
-                    try:
-                        self._proc.kill()
-                    except OSError:
-                        pass
+                # _watch() acquires _kill_lock before finalizing on Windows, so
+                # _stop_requested can wait until termination is confirmed.
+                killed = _taskkill_tree(self._pid)
+                if not killed:
+                    still_alive = not self._done.is_set()
+                    if still_alive:
+                        try:
+                            still_alive = self._proc.poll() is None
+                        except OSError:
+                            still_alive = False
+                    if still_alive:
+                        try:
+                            # JobProcess.kill() returns True only when
+                            # TerminateProcess terminated a live process;
+                            # Popen.kill() returns None.
+                            killed = self._proc.kill() is not False
+                        except OSError:
+                            pass
+                if killed and not already_exited:
+                    with self._callback_lock:
+                        if not self._done.is_set():
+                            self._stop_requested = True
             return
-        _signal_group(self._pid, sig)
+        already_exited = self._proc is not None and self._proc.returncode is not None
+        if isinstance(self, PersistentBashHandle) and not already_exited:
+            already_exited = os.path.exists(self._rc_path)
+        with self._callback_lock:
+            if self._reaped:
+                return
+            delivered = _deliver_signal_group(self._pid, sig)
+            if (
+                delivered
+                and sig != 0
+                and sig not in _NON_TERMINATING_SIGNALS
+                and not already_exited
+                and not self._done.is_set()
+                and self._status is None
+            ):
+                self._stop_signals.add(int(sig))
         if sig == signal.SIGTERM:
             timer = threading.Timer(grace, self._force_kill)
             timer.daemon = True
             timer.start()
 
     def _force_kill(self) -> None:
-        if not self._reaped:
-            _signal_group(self._pid, signal.SIGKILL)
+        already_exited = self._proc is not None and self._proc.returncode is not None
+        with self._callback_lock:
+            if self._reaped:
+                return
+            delivered = _deliver_signal_group(self._pid, signal.SIGKILL)
+            if (
+                delivered
+                and not already_exited
+                and not self._done.is_set()
+                and self._status is None
+            ):
+                self._stop_signals.add(int(signal.SIGKILL))
 
     def _pump(self) -> None:
         stdout = self._proc.stdout
@@ -690,7 +765,16 @@ class BashHandle:
         if delivered is None and not self._done.is_set():
             self._abandon_completion()
             self._drain_grace()
-            self._finalize(exit_code)
+            if not _IS_POSIX:
+                # Serialize finalization with any in-flight Windows kill() so
+                # _stop_requested reflects confirmed termination before _stopped
+                # freezes, without holding _kill_lock across done callbacks.
+                with self._kill_lock:
+                    callbacks = self._finalize_locked(exit_code)
+                for callback in callbacks:
+                    callback()
+            else:
+                self._finalize(exit_code)
         with self._kill_lock:
             delivered = self._reap_group()
             self._reaped = True
@@ -788,10 +872,32 @@ class BashHandle:
             return False
         return pending > 0
 
-    def _finalize(self, exit_code: int, output: str | None = None) -> None:
+    def _finalize_locked(
+        self,
+        exit_code: int,
+        output: str | None = None,
+        *,
+        killed_without_rc: bool = False,
+    ) -> list[Callable[[], None]]:
         with self._callback_lock:
             if self._done.is_set():
-                return
+                return []
+            # Freeze explicit-stop provenance when the foreground result settles:
+            # exit 0 always remains a normal finish, later descendant cleanup
+            # kills cannot retroactively relabel an already-settled result, and
+            # POSIX requires observed signal termination matching a signal we
+            # delivered (so ignored signals followed by a natural nonzero exit
+            # are not misclassified as stopped).
+            if exit_code == 0:
+                self._stopped = False
+            elif not _IS_POSIX:
+                self._stopped = self._stop_requested
+            else:
+                self._stopped = (
+                    (exit_code < 0 and -exit_code in self._stop_signals)
+                    or (exit_code > 128 and (exit_code - 128) in self._stop_signals)
+                    or (killed_without_rc and bool(self._stop_signals))
+                )
             self._result = BashResult(
                 exit_code=exit_code,
                 output=self._buffer.text() if output is None else output,
@@ -800,7 +906,18 @@ class BashHandle:
             self._done.set()
             callbacks = self._callbacks
             self._callbacks = []
-        for callback in callbacks:
+        return callbacks
+
+    def _finalize(
+        self,
+        exit_code: int,
+        output: str | None = None,
+        *,
+        killed_without_rc: bool = False,
+    ) -> None:
+        for callback in self._finalize_locked(
+            exit_code, output, killed_without_rc=killed_without_rc
+        ):
             callback()
 
     def _add_done_callback(self, callback: Callable[[], None]) -> None:
@@ -882,15 +999,16 @@ class BashHandle:
             if self._awaited_by_creating_cell or not repl.is_active() or not self._claim_notice():
                 return
             command = _capped(self.command)
-            reply = await repl.host_request(
-                {
-                    "type": "bash.completed",
-                    "pid": self._pid,
-                    "command": command,
-                    "exitCode": result.exit_code,
-                    "outputTail": result.output[-_COMPLETION_NOTICE_TAIL_CAP:],
-                }
-            )
+            payload: dict[str, Any] = {
+                "type": "bash.completed",
+                "pid": self._pid,
+                "command": command,
+                "exitCode": result.exit_code,
+                "outputTail": result.output[-_COMPLETION_NOTICE_TAIL_CAP:],
+            }
+            if self._stopped:
+                payload["stopped"] = True
+            reply = await repl.host_request(payload)
             if isinstance(reply, dict) and reply.get("status") == "ok":
                 # Notice accepted by the host; later reads must ask it to withdraw.
                 self._arm_consumed_notice(command)
@@ -1243,6 +1361,10 @@ class PersistentBashHandle(BashHandle):
         self._buffer = _OutputFile(_persistent_file(home, shell_id, "out"))  # type: ignore[assignment]
         self._rc_path = _persistent_file(home, shell_id, "rc")
         self._done = threading.Event()
+        self._status: int | None = None
+        self._stop_requested = False
+        self._stop_signals: set[int] = set()
+        self._stopped = False
         self._result: BashResult | None = None
         self._completion_error: OSError | ValueError | None = None
         self._callbacks: list[Callable[[], None]] = []
@@ -1275,8 +1397,25 @@ class PersistentBashHandle(BashHandle):
 
     def _force_kill(self) -> None:
         with self._kill_lock:
-            if not self._reaped:
-                _reap_persistent_group(self._pid, self._start_id)
+            if self._reaped:
+                return
+            if _shell_identity(self._pid, self._start_id) is True:
+                already_exited = (
+                    (self._proc is not None and self._proc.returncode is not None)
+                    or os.path.exists(self._rc_path)
+                )
+                with self._callback_lock:
+                    if not self._reaped:
+                        delivered = _deliver_signal_group(self._pid, signal.SIGKILL)
+                        if (
+                            delivered
+                            and not already_exited
+                            and not self._done.is_set()
+                            and self._status is None
+                        ):
+                            self._stop_signals.add(int(signal.SIGKILL))
+                        return
+            _reap_persistent_group(self._pid, self._start_id)
 
     def _watch(self, running: bool) -> None:
         # running=False: the shell finished while no kernel ran; its pid may
@@ -1289,9 +1428,11 @@ class PersistentBashHandle(BashHandle):
             # pid identity (completion lags by up to _PERSISTENT_POLL seconds).
             while not os.path.exists(self._rc_path) and _shell_identity(self._pid, self._start_id) is not False:
                 time.sleep(_PERSISTENT_POLL)
+        rc_recorded = False
         try:
             with open(self._rc_path) as f:
                 exit_code = int(f.read())
+                rc_recorded = True
         except FileNotFoundError:
             pass  # killed before the wrapper recorded a status
         except (OSError, ValueError) as error:
@@ -1310,7 +1451,11 @@ class PersistentBashHandle(BashHandle):
         if self._completion_error is None and reaped:
             _remove_shell_files(self._home, self._activity_id)
         # Failed I/O must settle waiters too, without losing the recoverable files.
-        self._finalize(exit_code, "" if self._completion_error is not None else None)
+        self._finalize(
+            exit_code,
+            "" if self._completion_error is not None else None,
+            killed_without_rc=(self._proc is None and not rc_recorded and exit_code == -1),
+        )
         with self._callback_lock:
             callback, self._reap_callback = self._reap_callback, None
         if callback is not None:
@@ -1352,15 +1497,16 @@ class PersistentBashHandle(BashHandle):
             if self._awaited_by_creating_cell or not repl.is_active() or not self._claim_notice():
                 return
             command = _capped(self.command)
-            reply = await repl.host_request(
-                {
-                    "type": "bash.completed",
-                    "pid": self._pid,
-                    "command": command,
-                    "exitCode": result.exit_code,
-                    "outputTail": result.output[-_COMPLETION_NOTICE_TAIL_CAP:],
-                }
-            )
+            payload: dict[str, Any] = {
+                "type": "bash.completed",
+                "pid": self._pid,
+                "command": command,
+                "exitCode": result.exit_code,
+                "outputTail": result.output[-_COMPLETION_NOTICE_TAIL_CAP:],
+            }
+            if self._stopped:
+                payload["stopped"] = True
+            reply = await repl.host_request(payload)
             if isinstance(reply, dict) and reply.get("status") == "ok":
                 self._arm_consumed_notice(command)
         except (OSError, RuntimeError):
@@ -1537,6 +1683,15 @@ def _child_env() -> dict[str, str]:
         "GIT_PAGER": "cat",
         "DEBIAN_FRONTEND": "noninteractive",
     }
+
+
+def _deliver_signal_group(pid: int, sig: int) -> bool:
+    """True only when the signal was delivered to a live process group."""
+    try:
+        os.killpg(pid, sig)
+    except OSError:
+        return False
+    return True
 
 
 def _signal_group(pid: int, sig: int) -> bool:

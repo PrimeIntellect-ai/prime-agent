@@ -484,9 +484,26 @@ jobs:
       # whose dev builds stay dynamic; cargo's unit fingerprints carry
       # RUSTFLAGS, so a cache restored from the dynamic-link era rebuilds
       # instead of reusing a dynamically linked tree.
+      - name: Exclude build paths from Windows Defender
+        shell: pwsh
+        run: |
+          $paths = @(
+            "${{ github.workspace }}",
+            "${{ github.workspace }}\target",
+            "$env:USERPROFILE\.cargo"
+          )
+          foreach ($p in $paths) {
+            try {
+              Add-MpPreference -ExclusionPath $p -ErrorAction Stop
+              Write-Host "Excluded from Defender: $p"
+            } catch {
+              Write-Warning "Skipping Defender exclusion for ${p}: $_"
+            }
+          }
       - name: Build (release, locked)
         env:
           RUSTFLAGS: -C target-feature=+crt-static
+          CARGO_PROFILE_RELEASE_DEBUG: "0"
         run: cargo build --release --locked --target ${{ matrix.target }} -j 4 -p pa-cli --bin prime-agent
       - name: "Livecheck gate: --version prints the tag version"
         shell: bash
@@ -819,7 +836,8 @@ jobs:
           case "$RELEASE_VERSION" in *-beta*) channel=beta ;; esac
           # Keep a working TS fallback when an existing npm installation
           # cannot run the native target. The packer verifies its pinned hash.
-          curl --fail --location --silent --show-error --retry 3 \
+          curl --fail --location --silent --show-error \
+            --retry 5 --retry-delay 2 --retry-all-errors \
             https://pub-728493de92a943e2a9b2d17b4719f318.r2.dev/releases/v0.9.8/prime-agent-0.9.8.tgz \
             --output /tmp/prime-agent-typescript-fallback.tgz
           python3 verification-source/scripts/release/npm_bridge.py \
@@ -927,7 +945,7 @@ jobs:
           print(f"channel manifest {out.name}: {document['version']}, {len(rows)} artifacts")
           PY
       - name: Install syft
-        uses: anchore/sbom-action/download-syft@3ad7283483fc7af8ff2b4ea19663c2d5ca935e26 # v0.24.2
+        uses: ./verification-source/.github/actions/install-syft
       - name: Generate SPDX SBOM per target (unpacked artifact tree)
         run: |
           set -euo pipefail

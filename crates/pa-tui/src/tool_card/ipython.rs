@@ -268,9 +268,7 @@ fn layout(
     // messages render no receipt rows: messaging stays out of the terminal.
     let expanded = detail.tool_output_expanded();
     let has_code = expanded && render_code(lines, code, theme, width);
-    let diffs_start = lines.len();
-    render_diffs(lines, &details.diffs, has_code, edit_diffs, theme, width);
-    let diff_rows = diffs_start..lines.len();
+    let diff_rows = render_diffs(lines, &details.diffs, has_code, edit_diffs, theme, width);
     render_inbox_messages(lines, &details, level, theme, width);
     render_transcript_reads(lines, &details, expanded, theme, width);
     if !expanded {

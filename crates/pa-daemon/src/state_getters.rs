@@ -54,6 +54,18 @@ impl Worker {
         )
     }
 
+    /// `get_semantic_edges`: the session tree's folded Verifiers semantic-edge
+    /// set (root + descendant child ledgers, including in-memory `--no-session`
+    /// runs).
+    pub(crate) async fn handle_get_semantic_edges(&self) -> DaemonResponse {
+        if let Err(response) = self.require_created("get_semantic_edges") {
+            return response;
+        }
+        let edge_set = self.engine.semantic_edges_export().await;
+        let value = serde_json::to_value(&edge_set).unwrap_or_else(|_| json!({ "edges": [] }));
+        response_success(None, "get_semantic_edges", Some(value))
+    }
+
     /// `get_context_tree`: the root is the session itself (usage totals over
     /// the persisted branch, ghost-parent gaps bridged); the children are the
     /// live RLM roster plus every persisted child dir (tombstoned ids stay

@@ -341,6 +341,14 @@ impl SessionEngine for AgentSessionEngine {
         Box::pin(async move { AgentSessionEngine::apply_pending_refine_outcome(self).await })
     }
 
+    fn refine_outcome_owed(&self) -> bool {
+        AgentSessionEngine::refine_outcome_owed(self)
+    }
+
+    fn clear_refine_outcome_owed(&self) {
+        AgentSessionEngine::clear_refine_outcome_owed(self);
+    }
+
     /// The worker's live session summary, rendered into the sender identity block.
     fn set_session_summary(&self, summary: Value) {
         *self
@@ -1111,6 +1119,61 @@ impl SessionEngine for AgentSessionEngine {
         })
     }
 
+    fn semantic_edges_export(
+        &self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = pa_core::session_engine::semantic_edges::SemanticEdgeSet,
+                > + Send
+                + '_,
+        >,
+    > {
+        let children = self.children.clone();
+        let (fallback_session_id, fallback_ledger_path) = {
+            let guard = self
+                .semantic_identity
+                .lock()
+                .expect("semantic identity lock");
+            (
+                guard.as_ref().map(|identity| identity.session_id.clone()),
+                guard
+                    .as_ref()
+                    .and_then(|identity| identity.ledger_path.clone()),
+            )
+        };
+        let artifacts_root =
+            crate::context_tree_children::session_artifacts_dir(&self.config.agent_dir);
+        Box::pin(async move {
+            let root_recorder = {
+                let guard = self.session.lock().await;
+                guard
+                    .as_deref()
+                    .and_then(|engine| engine.session.semantic_edges())
+            };
+            let root_session_id = root_recorder
+                .as_ref()
+                .map(|recorder| recorder.session_id().to_string())
+                .or(fallback_session_id);
+            let root_events = root_recorder.map(|recorder| recorder.events());
+            let child_roots = match children {
+                Some(children) => children.semantic_edge_child_roots().await,
+                None => Vec::new(),
+            };
+            tokio::task::spawn_blocking(move || {
+                collect_and_fold_semantic_edges(
+                    root_events,
+                    fallback_ledger_path.as_deref(),
+                    root_session_id,
+                    &artifacts_root,
+                    child_roots,
+                )
+            })
+            .await
+            .unwrap_or_default()
+        })
+    }
+
     fn connection_commands(
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<Value>> + Send + '_>> {
@@ -1603,4 +1666,424 @@ pub(crate) fn injected_custom_parse_failed_log_line(
          agent_message_id={agent_message_id:?} session_file={session_file:?} \
          customType={custom_type:?} keys={keys:?} bytes={bytes}"
     )
+}
+
+/// Collect the root session's ledger and every descendant child/grandchild
+/// ledger (including deleted children and multi-level descendants stored under
+/// `session-artifacts/<parent_session_id>/<child_id>`), then fold into a
+/// Verifiers [`pa_core::session_engine::semantic_edges::SemanticEdgeSet`].
+fn collect_and_fold_semantic_edges(
+    root_events: Option<Vec<pa_core::session_engine::semantic_edges::SemanticEdgeLedgerEvent>>,
+    fallback_ledger_path: Option<&std::path::Path>,
+    root_session_id: Option<String>,
+    artifacts_root: &std::path::Path,
+    child_roots: Vec<(std::path::PathBuf, Option<String>)>,
+) -> pa_core::session_engine::semantic_edges::SemanticEdgeSet {
+    use std::collections::{HashSet, VecDeque};
+    use std::path::{Component, Path, PathBuf};
+
+    use pa_core::session_engine::semantic_edges::{
+        fold_semantic_edges, read_ledger_events, semantic_edge_ledger_path,
+        SemanticEdgeLedgerEvent, SEMANTIC_EDGES_LEDGER_FILENAME,
+    };
+
+    fn canonical_or_raw(path: &Path) -> PathBuf {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    }
+
+    fn is_single_normal_component(segment: &str) -> bool {
+        let mut components = Path::new(segment).components();
+        matches!(
+            (components.next(), components.next()),
+            (Some(Component::Normal(_)), None)
+        )
+    }
+
+    fn enqueue_registered_session_ids(
+        events: &[SemanticEdgeLedgerEvent],
+        pending_session_ids: &mut VecDeque<String>,
+    ) {
+        for event in events {
+            if let SemanticEdgeLedgerEvent::SessionRegistered { session_id, .. } = event {
+                pending_session_ids.push_back(session_id.clone());
+            }
+        }
+    }
+
+    let mut ledgers = Vec::new();
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    let mut visited_session_ids: HashSet<String> = HashSet::new();
+    let mut pending_session_ids: VecDeque<String> = VecDeque::new();
+    let mut pending_dirs: VecDeque<PathBuf> = VecDeque::new();
+
+    if let Some(path) = fallback_ledger_path {
+        seen_paths.insert(canonical_or_raw(path));
+    }
+    if let Some(events) = root_events {
+        enqueue_registered_session_ids(&events, &mut pending_session_ids);
+        if !events.is_empty() {
+            ledgers.push(events);
+        }
+    } else if let Some(path) = fallback_ledger_path {
+        let events = read_ledger_events(path);
+        enqueue_registered_session_ids(&events, &mut pending_session_ids);
+        if !events.is_empty() {
+            ledgers.push(events);
+        }
+    }
+    if let Some(session_id) = root_session_id {
+        pending_session_ids.push_back(session_id);
+    }
+
+    for (dir, session_id) in child_roots {
+        pending_dirs.push_back(dir);
+        if let Some(session_id) = session_id {
+            pending_session_ids.push_back(session_id);
+        }
+    }
+
+    while !pending_dirs.is_empty() || !pending_session_ids.is_empty() {
+        while let Some(dir) = pending_dirs.pop_front() {
+            if let Some(ledger_path) = semantic_edge_ledger_path(Some(&dir), None) {
+                if seen_paths.insert(canonical_or_raw(&ledger_path)) {
+                    let events = read_ledger_events(&ledger_path);
+                    if !events.is_empty() {
+                        enqueue_registered_session_ids(&events, &mut pending_session_ids);
+                        ledgers.push(events);
+                    }
+                }
+            }
+        }
+        while let Some(session_id) = pending_session_ids.pop_front() {
+            if !is_single_normal_component(&session_id)
+                || !visited_session_ids.insert(session_id.clone())
+            {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(artifacts_root.join(&session_id)) else {
+                continue;
+            };
+            let mut discovered: Vec<PathBuf> = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.is_dir() && path.join(SEMANTIC_EDGES_LEDGER_FILENAME).is_file())
+                .collect();
+            discovered.sort();
+            pending_dirs.extend(discovered);
+        }
+    }
+
+    fold_semantic_edges(&ledgers)
+}
+
+#[cfg(test)]
+mod semantic_edges_export_tests {
+    use super::collect_and_fold_semantic_edges;
+    use pa_core::session_engine::semantic_edges::{
+        ChildCancelledReason, SemanticEdge, SemanticEdgeLedgerEvent, SEMANTIC_EDGES_LEDGER_FILENAME,
+    };
+
+    fn write_ledger(dir: &std::path::Path, events: &[SemanticEdgeLedgerEvent]) {
+        std::fs::create_dir_all(dir).expect("create ledger dir");
+        let body = events
+            .iter()
+            .map(|event| serde_json::to_string(event).expect("serialize ledger event"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(
+            dir.join(SEMANTIC_EDGES_LEDGER_FILENAME),
+            format!("{body}\n"),
+        )
+        .expect("write ledger");
+    }
+
+    #[test]
+    fn export_walks_grandchildren_under_session_artifacts_and_retains_deleted_children() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let artifacts_root = tmp.path().join("session-artifacts");
+        let root_dir = artifacts_root.join("root-sess");
+        let child_live_dir = artifacts_root.join("root-sess").join("sub-live");
+        let child_deleted_dir = artifacts_root.join("root-sess").join("sub-deleted");
+        let grandchild_dir = artifacts_root
+            .join("child-live-sess")
+            .join("sub-grandchild");
+        let great_grandchild_dir = artifacts_root
+            .join("grandchild-sess")
+            .join("sub-great-grandchild");
+        // Non-child sibling artifact directory must be ignored cleanly.
+        std::fs::create_dir_all(root_dir.join("harness")).expect("harness dir");
+
+        let root_events = vec![
+            SemanticEdgeLedgerEvent::SessionRegistered {
+                session_id: "root-sess".to_string(),
+                parent_session_id: None,
+                spawned_by_request_id: None,
+            },
+            SemanticEdgeLedgerEvent::RequestStarted {
+                request_id: "r1".to_string(),
+                session_id: "root-sess".to_string(),
+                compaction_id: None,
+            },
+            SemanticEdgeLedgerEvent::RequestFinished {
+                request_id: "r1".to_string(),
+            },
+            SemanticEdgeLedgerEvent::RequestStarted {
+                request_id: "r2".to_string(),
+                session_id: "root-sess".to_string(),
+                compaction_id: None,
+            },
+            SemanticEdgeLedgerEvent::RequestFinished {
+                request_id: "r2".to_string(),
+            },
+            SemanticEdgeLedgerEvent::ChildCancelled {
+                session_id: "root-sess".to_string(),
+                child_session_id: "child-deleted-sess".to_string(),
+                request_id: "r2".to_string(),
+                reason: ChildCancelledReason::ParentDelete,
+            },
+        ];
+        write_ledger(&root_dir, &root_events);
+
+        write_ledger(
+            &child_live_dir,
+            &[
+                SemanticEdgeLedgerEvent::SessionRegistered {
+                    session_id: "child-live-sess".to_string(),
+                    parent_session_id: Some("root-sess".to_string()),
+                    spawned_by_request_id: Some("r1".to_string()),
+                },
+                SemanticEdgeLedgerEvent::RequestStarted {
+                    request_id: "c1".to_string(),
+                    session_id: "child-live-sess".to_string(),
+                    compaction_id: None,
+                },
+                SemanticEdgeLedgerEvent::RequestFinished {
+                    request_id: "c1".to_string(),
+                },
+            ],
+        );
+
+        write_ledger(
+            &child_deleted_dir,
+            &[
+                SemanticEdgeLedgerEvent::SessionRegistered {
+                    session_id: "child-deleted-sess".to_string(),
+                    parent_session_id: Some("root-sess".to_string()),
+                    spawned_by_request_id: Some("r1".to_string()),
+                },
+                SemanticEdgeLedgerEvent::RequestStarted {
+                    request_id: "d1".to_string(),
+                    session_id: "child-deleted-sess".to_string(),
+                    compaction_id: None,
+                },
+                SemanticEdgeLedgerEvent::RequestFinished {
+                    request_id: "d1".to_string(),
+                },
+                SemanticEdgeLedgerEvent::RequestStarted {
+                    request_id: "d2".to_string(),
+                    session_id: "child-deleted-sess".to_string(),
+                    compaction_id: None,
+                },
+                SemanticEdgeLedgerEvent::RequestFinished {
+                    request_id: "d2".to_string(),
+                },
+            ],
+        );
+
+        write_ledger(
+            &grandchild_dir,
+            &[
+                SemanticEdgeLedgerEvent::SessionRegistered {
+                    session_id: "grandchild-sess".to_string(),
+                    parent_session_id: Some("child-live-sess".to_string()),
+                    spawned_by_request_id: Some("c1".to_string()),
+                },
+                SemanticEdgeLedgerEvent::RequestStarted {
+                    request_id: "g1".to_string(),
+                    session_id: "grandchild-sess".to_string(),
+                    compaction_id: None,
+                },
+                SemanticEdgeLedgerEvent::RequestFinished {
+                    request_id: "g1".to_string(),
+                },
+            ],
+        );
+
+        write_ledger(
+            &great_grandchild_dir,
+            &[
+                SemanticEdgeLedgerEvent::SessionRegistered {
+                    session_id: "great-grandchild-sess".to_string(),
+                    parent_session_id: Some("grandchild-sess".to_string()),
+                    spawned_by_request_id: Some("g1".to_string()),
+                },
+                SemanticEdgeLedgerEvent::RequestStarted {
+                    request_id: "gg1".to_string(),
+                    session_id: "great-grandchild-sess".to_string(),
+                    compaction_id: None,
+                },
+                SemanticEdgeLedgerEvent::RequestFinished {
+                    request_id: "gg1".to_string(),
+                },
+            ],
+        );
+
+        // Pass only the live child via `child_roots` to prove both deleted
+        // sibling discovery and multi-level grandchild discovery via
+        // `session-artifacts/<session_id>/<child_id>`.
+        let root_ledger = root_dir.join(SEMANTIC_EDGES_LEDGER_FILENAME);
+        let edge_set = collect_and_fold_semantic_edges(
+            Some(root_events),
+            Some(root_ledger.as_path()),
+            Some("root-sess".to_string()),
+            &artifacts_root,
+            vec![(child_live_dir, Some("child-live-sess".to_string()))],
+        );
+
+        for expected in [
+            SemanticEdge {
+                source_request_id: "r1".to_string(),
+                target_request_id: "r2".to_string(),
+                edge_type: "continuation".to_string(),
+            },
+            SemanticEdge {
+                source_request_id: "r1".to_string(),
+                target_request_id: "c1".to_string(),
+                edge_type: "subagent_call".to_string(),
+            },
+            SemanticEdge {
+                source_request_id: "r1".to_string(),
+                target_request_id: "d1".to_string(),
+                edge_type: "subagent_call".to_string(),
+            },
+            SemanticEdge {
+                source_request_id: "d1".to_string(),
+                target_request_id: "d2".to_string(),
+                edge_type: "continuation".to_string(),
+            },
+            SemanticEdge {
+                source_request_id: "r2".to_string(),
+                target_request_id: "d2".to_string(),
+                edge_type: "subagent_cancel".to_string(),
+            },
+            SemanticEdge {
+                source_request_id: "c1".to_string(),
+                target_request_id: "g1".to_string(),
+                edge_type: "subagent_call".to_string(),
+            },
+            SemanticEdge {
+                source_request_id: "g1".to_string(),
+                target_request_id: "gg1".to_string(),
+                edge_type: "subagent_call".to_string(),
+            },
+        ] {
+            assert!(
+                edge_set.edges.contains(&expected),
+                "missing expected edge {expected:?} in {:?}",
+                edge_set.edges
+            );
+        }
+    }
+
+    #[test]
+    fn export_retains_deleted_no_session_temp_child_and_its_grandchildren() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let artifacts_root = tmp.path().join("session-artifacts");
+        // In `--no-session` mode, a direct child lives outside `session-artifacts/<root>`
+        // (e.g. a temp dir) and is only reachable via `child_roots` (live + deleted).
+        let deleted_temp_child_dir = tmp.path().join("prime-agent-rlm-sub-temp");
+        let grandchild_dir = artifacts_root.join("temp-child-sess").join("sub-gc");
+
+        let root_events = vec![
+            SemanticEdgeLedgerEvent::SessionRegistered {
+                session_id: "ephemeral-root".to_string(),
+                parent_session_id: None,
+                spawned_by_request_id: None,
+            },
+            SemanticEdgeLedgerEvent::RequestStarted {
+                request_id: "r1".to_string(),
+                session_id: "ephemeral-root".to_string(),
+                compaction_id: None,
+            },
+            SemanticEdgeLedgerEvent::RequestFinished {
+                request_id: "r1".to_string(),
+            },
+            SemanticEdgeLedgerEvent::ChildCancelled {
+                session_id: "ephemeral-root".to_string(),
+                child_session_id: "temp-child-sess".to_string(),
+                request_id: "r1".to_string(),
+                reason: ChildCancelledReason::ParentDelete,
+            },
+        ];
+
+        write_ledger(
+            &deleted_temp_child_dir,
+            &[
+                SemanticEdgeLedgerEvent::SessionRegistered {
+                    session_id: "temp-child-sess".to_string(),
+                    parent_session_id: Some("ephemeral-root".to_string()),
+                    spawned_by_request_id: Some("r1".to_string()),
+                },
+                SemanticEdgeLedgerEvent::RequestStarted {
+                    request_id: "tc1".to_string(),
+                    session_id: "temp-child-sess".to_string(),
+                    compaction_id: None,
+                },
+                SemanticEdgeLedgerEvent::RequestFinished {
+                    request_id: "tc1".to_string(),
+                },
+            ],
+        );
+
+        write_ledger(
+            &grandchild_dir,
+            &[
+                SemanticEdgeLedgerEvent::SessionRegistered {
+                    session_id: "gc-sess".to_string(),
+                    parent_session_id: Some("temp-child-sess".to_string()),
+                    spawned_by_request_id: Some("tc1".to_string()),
+                },
+                SemanticEdgeLedgerEvent::RequestStarted {
+                    request_id: "gc1".to_string(),
+                    session_id: "gc-sess".to_string(),
+                    compaction_id: None,
+                },
+                SemanticEdgeLedgerEvent::RequestFinished {
+                    request_id: "gc1".to_string(),
+                },
+            ],
+        );
+
+        let edge_set = collect_and_fold_semantic_edges(
+            Some(root_events),
+            None,
+            Some("ephemeral-root".to_string()),
+            &artifacts_root,
+            vec![(deleted_temp_child_dir, Some("temp-child-sess".to_string()))],
+        );
+
+        for expected in [
+            SemanticEdge {
+                source_request_id: "r1".to_string(),
+                target_request_id: "tc1".to_string(),
+                edge_type: "subagent_call".to_string(),
+            },
+            SemanticEdge {
+                source_request_id: "r1".to_string(),
+                target_request_id: "tc1".to_string(),
+                edge_type: "subagent_cancel".to_string(),
+            },
+            SemanticEdge {
+                source_request_id: "tc1".to_string(),
+                target_request_id: "gc1".to_string(),
+                edge_type: "subagent_call".to_string(),
+            },
+        ] {
+            assert!(
+                edge_set.edges.contains(&expected),
+                "missing expected edge {expected:?} in {:?}",
+                edge_set.edges
+            );
+        }
+    }
 }

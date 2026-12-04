@@ -254,6 +254,16 @@ pub struct AgentSessionEngine {
     /// never interleaves with a running turn's rows.
     pub(crate) pending_refine_outcomes:
         std::sync::Mutex<Vec<crate::refine_children::PendingRefineOutcome>>,
+    /// Count of settled refinement outcomes still owed to the session (parked
+    /// or currently applying/emitting). Incremented when a child parks its
+    /// outcome and decremented only after the runner emits its rows and event
+    /// (or when `abandon_refine_children` drops parked outcomes). The worker's
+    /// idle and quiescence barriers hold while non-zero so a headless run
+    /// never finishes with an unapplied refinement outcome.
+    pub(crate) refine_outcomes_owed: std::sync::atomic::AtomicUsize,
+    /// Worker idle notifier wired alongside `work_notify` so abandoning parked
+    /// refine outcomes wakes quiescence waiters waiting on `refine_outcome_owed`.
+    pub(crate) refine_idle_notify: std::sync::Mutex<Option<std::sync::Arc<tokio::sync::Notify>>>,
     /// Orders refinement-child admissions (prepare, spawn, flight record,
     /// prompt release) against an abandon.
     pub(crate) refine_spawn_lock: tokio::sync::Mutex<()>,

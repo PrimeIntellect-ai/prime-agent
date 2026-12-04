@@ -18,6 +18,7 @@
 //! and the tests live in `semantic_edges/tests.rs`.
 
 mod compaction;
+mod fold;
 mod ledger;
 mod stream;
 
@@ -31,12 +32,17 @@ use std::sync::{Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 
 pub(crate) use compaction::{summary_slice_call, SemanticCompaction};
+pub use fold::{fold_semantic_edges, is_valid_acp_id, SemanticEdge, SemanticEdgeSet};
 pub(crate) use stream::wrap_stream_fn;
 
 /// The outbound request-id header (TS `MODEL_REQUEST_ID_HEADER`).
 pub const MODEL_REQUEST_ID_HEADER: &str = "X-ACP-Model-Request-ID";
+/// The outbound agent-session-id header (`verifiers.v1.semantic.ACP_AGENT_SESSION_ID_HEADER`).
+pub const AGENT_SESSION_ID_HEADER: &str = "X-ACP-Agent-Session-ID";
 /// The idempotency header carrying the same id (TS `IDEMPOTENCY_KEY_HEADER`).
 pub const IDEMPOTENCY_KEY_HEADER: &str = "Idempotency-Key";
+/// The ACP `_meta` key for exported semantic edges (`verifiers.v1.semantic.ACP_SEMANTIC_EDGES_METADATA_KEY`).
+pub const ACP_SEMANTIC_EDGES_METADATA_KEY: &str = "ai.prime.acp/semantic-edges-v1";
 /// The ledger's file name inside its owning directory (TS
 /// `SEMANTIC_EDGES_LEDGER_FILENAME`).
 pub const SEMANTIC_EDGES_LEDGER_FILENAME: &str = "semantic-edges.jsonl";
@@ -162,18 +168,21 @@ fn mint_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
-/// The two id-carrying headers one request sends (TS `modelRequestHeaders`).
+/// The id-carrying headers one request sends (`X-ACP-Model-Request-ID`,
+/// `Idempotency-Key`, and `X-ACP-Agent-Session-ID` when the session id
+/// satisfies the ACP id pattern).
 #[must_use]
 pub(crate) fn model_request_headers(
     request_id: &str,
+    agent_session_id: Option<&str>,
 ) -> std::collections::BTreeMap<String, String> {
-    [
-        (MODEL_REQUEST_ID_HEADER, request_id),
-        (IDEMPOTENCY_KEY_HEADER, request_id),
-    ]
-    .into_iter()
-    .map(|(header, id)| (header.to_string(), id.to_string()))
-    .collect()
+    let mut headers = std::collections::BTreeMap::new();
+    headers.insert(MODEL_REQUEST_ID_HEADER.to_string(), request_id.to_string());
+    headers.insert(IDEMPOTENCY_KEY_HEADER.to_string(), request_id.to_string());
+    if let Some(session_id) = agent_session_id.filter(|id| is_valid_acp_id(id)) {
+        headers.insert(AGENT_SESSION_ID_HEADER.to_string(), session_id.to_string());
+    }
+    headers
 }
 
 /// The in-flight turn a parked retry may reuse (TS `_lastTurn`): the id,
@@ -197,6 +206,10 @@ struct RecorderState {
     /// nano-rlm #202's at-most-once `cancel_recorded` flag): a replay
     /// rebuilds it from the ledger's `child_cancelled` lines.
     cancelled_children: HashSet<String>,
+    /// Recorded ledger events in arrival order (populated on replay and on
+    /// every append), enabling in-memory semantic-edge export even in
+    /// `--no-session` mode where `ledger_path` is `None`.
+    events: Vec<SemanticEdgeLedgerEvent>,
 }
 
 /// Append-only semantic-edge recorder for one session (TS
@@ -269,6 +282,19 @@ impl SemanticEdgeRecorder {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// This session's durable id (carried in `X-ACP-Agent-Session-ID`).
+    #[must_use]
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// Snapshot of all ledger events recorded by (or replayed into) this
+    /// recorder, including in-memory `--no-session` runs.
+    #[must_use]
+    pub fn events(&self) -> Vec<SemanticEdgeLedgerEvent> {
+        self.state().events.clone()
     }
 
     /// Durable append first, in-memory state second (TS `_append`): a
@@ -430,6 +456,16 @@ impl SemanticEdgeRecorder {
 /// `child.semanticEdges.lastCommittedRequestId`), through the same parser
 /// the recorder replays with. A missing ledger, a torn final line, or a
 /// corrupt read yields `None` — an absent edge beats a wrong one.
+/// Read every committed ledger event from disk. Missing, torn, or corrupt
+/// files degrade to an empty list rather than breaking export.
+#[must_use]
+pub fn read_ledger_events(ledger_path: &Path) -> Vec<SemanticEdgeLedgerEvent> {
+    match ledger::read_events(ledger_path) {
+        Ok(Some(events)) => events,
+        Ok(None) | Err(_) => Vec::new(),
+    }
+}
+
 #[must_use]
 pub fn last_committed_request_id(ledger_path: &Path) -> Option<String> {
     match ledger::read_events(ledger_path) {
@@ -464,8 +500,10 @@ fn append_locked(
 }
 
 /// Fold one event back into the in-memory state (TS `_replay`): restores
-/// turn attribution and compaction epochs after a resume.
+/// turn attribution and compaction epochs after a resume, and retains the
+/// event stream for in-memory edge export.
 fn replay_event(state: &mut RecorderState, session_id: &str, event: &SemanticEdgeLedgerEvent) {
+    state.events.push(event.clone());
     match event {
         // Restores spawn attribution after resume; the fingerprint is
         // unknowable on disk, so a replayed turn is never reused as a

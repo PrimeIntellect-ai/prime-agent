@@ -618,17 +618,18 @@ impl Supervisor {
     /// The plain kill's stop aftermath, run on every route outcome: TS's root-kill block wraps
     /// the forward in a `finally`, so a hung worker still completes the stop. The stop's only
     /// `Err` is the tombstone persist, so the worker stays untouched and the kill retryable.
+    /// Returns `true` once the worker is stopped, retired from the registry, and finalized.
     pub(super) async fn finish_plain_kill_stop(
         self: &Arc<Self>,
         resident: &Arc<ResidentWorker>,
         rest: &Map<String, Value>,
-    ) {
+    ) -> bool {
         if let Err(error) = self.stop_worker(resident).await {
             self.log_line(&format!(
                 "session worker {} stop after kill failed: {error:#}; the stop never durably started and stays retryable",
                 resident.worker_id
             ));
-            return;
+            return false;
         }
         // The archived-stop finalize (the plain kill's durable half): the killed tree's
         // scheduled jobs cancel durably and the root file carries the `archived` state, so
@@ -640,7 +641,7 @@ impl Supervisor {
             .and_then(crate::rlm_ledger::RlmLedgerDeleteReason::from_wire)
             .map(|_| crate::stop_cleanup::DeletedChild);
         self.finalize_worker_stop(resident, deleted_child.as_ref())
-            .await;
+            .await
     }
 
     /// The worker-driven idle passivation (TS's `idleEvictionMinutes`

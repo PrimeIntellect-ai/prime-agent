@@ -183,6 +183,8 @@ impl AgentSessionEngine {
             children,
             refine_flights: std::sync::Mutex::default(),
             pending_refine_outcomes: std::sync::Mutex::default(),
+            refine_outcomes_owed: std::sync::atomic::AtomicUsize::new(0),
+            refine_idle_notify: std::sync::Mutex::new(None),
             refine_spawn_lock: tokio::sync::Mutex::new(()),
             usage_store: std::sync::Mutex::new(None),
             quota_park: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -643,15 +645,25 @@ impl AgentSessionEngine {
         // A missing wake job is rebuilt and recorded for the next restart;
         // a user-cancelled one is honored by leaving the session unparked.
         let job_id = match &persisted.job_id {
-            Some(job_id) if self.quota_wake_job_active(job_id) => persisted.job_id.clone(),
-            Some(job_id)
-                if self.cron_wiring().is_some_and(|wiring| {
-                    wiring.store.list().iter().any(|job| &job.id == job_id)
-                }) =>
-            {
-                return;
-            }
-            Some(_) | None => self.create_quota_resume_job(persisted.resume_at_ms).await,
+            Some(job_id) => match self.cron_wiring() {
+                Some(wiring) => match wiring.store.try_list() {
+                    Ok(jobs) => match jobs.iter().find(|job| &job.id == job_id) {
+                        Some(job) if job.status == pa_core::cron::JobStatus::Active => {
+                            persisted.job_id.clone()
+                        }
+                        Some(_) => return,
+                        None => self.create_quota_resume_job(persisted.resume_at_ms).await,
+                    },
+                    Err(error) => {
+                        eprintln!(
+                            "pa-daemon: failed to read cron store during quota park restore; keeping persisted wake job: {error}"
+                        );
+                        persisted.job_id.clone()
+                    }
+                },
+                None => self.create_quota_resume_job(persisted.resume_at_ms).await,
+            },
+            None => self.create_quota_resume_job(persisted.resume_at_ms).await,
         };
         if job_id != persisted.job_id {
             // Write through the BUILT session (the installed slot is

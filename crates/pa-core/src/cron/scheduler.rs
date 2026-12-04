@@ -204,18 +204,29 @@ impl<H: AgentCronSchedulerHooks + 'static> SchedulerCore<H> {
         end_dispatch: Option<Box<dyn FnOnce() + Send>>,
     ) -> Option<&'static str> {
         let outcome = async {
-            let Some(job) = self.store.get_claimed_job(&dispatch.job.id) else {
-                if let Err(error) = self.store.record_dispatch_result(
-                    &dispatch.id,
-                    &DispatchResultOptions {
-                        now: Some(self.hooks.now()),
-                        outcome: "skipped",
-                        error: None,
-                    },
-                ) {
-                    tracing::warn!(%error, "cron dispatch result not saved");
+            let job = match self.store.try_get_claimed_job(&dispatch.job.id) {
+                Ok(Some(job)) => job,
+                Ok(None) => {
+                    if let Err(error) = self.store.record_dispatch_result(
+                        &dispatch.id,
+                        &DispatchResultOptions {
+                            now: Some(self.hooks.now()),
+                            outcome: "skipped",
+                            error: None,
+                        },
+                    ) {
+                        tracing::warn!(%error, "cron dispatch result not saved");
+                    }
+                    return Some("skipped");
                 }
-                return Some("skipped");
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        job_id = %dispatch.job.id,
+                        "failed to read claimed cron job; skipping dispatch"
+                    );
+                    return Some("skipped");
+                }
             };
             let mut run_error: Option<String> = None;
             let run_result = match self.hooks.run_job(&job).await {
@@ -301,19 +312,42 @@ impl<H: AgentCronSchedulerHooks + 'static> AgentCronScheduler<H> {
         timer.take();
         let core = self.core.clone();
         let handle = tokio::spawn(async move {
+            const ERROR_BACKOFF_MIN_MS: u64 = 5_000;
+            const ERROR_BACKOFF_MAX_MS: u64 = 60_000;
+            let mut error_backoff_ms = ERROR_BACKOFF_MIN_MS;
             loop {
                 // The wake is registered before the store read, so a notify landing between the
                 // read and the wait is captured.
                 let notified = core.wake.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                let Some(next) = core.store.next_active_run_at() else {
-                    // Nothing to fire: park until a mutation re-arms.
-                    if core.stopped.load(Ordering::SeqCst) {
-                        return;
+                let next = match core.store.try_next_active_run_at() {
+                    Ok(Some(next)) => next,
+                    Ok(None) => {
+                        error_backoff_ms = ERROR_BACKOFF_MIN_MS;
+                        // Nothing to fire: park until a mutation re-arms.
+                        if core.stopped.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        notified.await;
+                        continue;
                     }
-                    notified.await;
-                    continue;
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            backoff_ms = error_backoff_ms,
+                            "cron scheduler failed to read store; backing off before retry"
+                        );
+                        if core.stopped.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        tokio::select! {
+                            () = tokio::time::sleep(tokio::time::Duration::from_millis(error_backoff_ms)) => {}
+                            () = &mut notified => {}
+                        }
+                        error_backoff_ms = (error_backoff_ms * 2).min(ERROR_BACKOFF_MAX_MS);
+                        continue;
+                    }
                 };
                 let now = core.hooks.now();
                 let delay = tokio::time::Duration::from_millis(
@@ -326,7 +360,28 @@ impl<H: AgentCronSchedulerHooks + 'static> AgentCronScheduler<H> {
                 if core.stopped.load(Ordering::SeqCst) {
                     return;
                 }
-                core.run_due_at(core.hooks.now()).await.ok();
+                // Register wake waiter before `run_due_at` so a mutation or stop
+                // arriving mid-run is captured instead of sitting through backoff.
+                let retry_notified = core.wake.notified();
+                tokio::pin!(retry_notified);
+                retry_notified.as_mut().enable();
+                if let Err(error) = core.run_due_at(core.hooks.now()).await {
+                    tracing::warn!(
+                        %error,
+                        backoff_ms = error_backoff_ms,
+                        "cron scheduler run_due_at failed; backing off before retry"
+                    );
+                    if core.stopped.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    tokio::select! {
+                        () = tokio::time::sleep(tokio::time::Duration::from_millis(error_backoff_ms)) => {}
+                        () = &mut retry_notified => {}
+                    }
+                    error_backoff_ms = (error_backoff_ms * 2).min(ERROR_BACKOFF_MAX_MS);
+                } else {
+                    error_backoff_ms = ERROR_BACKOFF_MIN_MS;
+                }
             }
         });
         timer.replace(handle);
@@ -753,5 +808,29 @@ mod tests {
         fn now(&self) -> u64 {
             *self.now.lock().unwrap()
         }
+    }
+
+    #[tokio::test]
+    async fn corrupt_store_fails_closed_on_next_active_run_at_and_stops_cleanly() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let jobs_file = dir.path().join("scheduled-jobs.json");
+        let store = Arc::new(AgentCronJobStore::new(jobs_file.clone()));
+        std::fs::write(&jobs_file, b"{corrupt").unwrap();
+        assert!(
+            store.try_next_active_run_at().is_err(),
+            "corrupt store must fail closed on try_next_active_run_at"
+        );
+        let runs = Arc::new(AtomicUsize::new(0));
+        let scheduler = AgentCronScheduler::new(
+            Arc::clone(&store),
+            Arc::new(CountingHooks {
+                runs: Arc::clone(&runs),
+                outcomes: Mutex::new(Vec::new()),
+            }),
+        );
+        scheduler.start().await;
+        tokio::time::sleep(tokio::time::Duration::from_millis(30)).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        scheduler.stop().await;
     }
 }

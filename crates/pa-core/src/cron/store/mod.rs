@@ -38,7 +38,9 @@ pub(crate) struct AgentCronDispatchRecord {
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub(crate) struct CronJobsState {
+    #[serde(default)]
     pub(crate) jobs: Vec<AgentCronJob>,
+    #[serde(default)]
     pub(crate) dispatches: Vec<AgentCronDispatchRecord>,
 }
 

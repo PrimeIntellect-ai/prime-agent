@@ -28,7 +28,10 @@ pub(crate) fn wrap_stream_fn(recorder: Arc<SemanticEdgeRecorder>, inner: StreamF
                 return inner(model, context, options).await;
             };
             let headers = options.headers.get_or_insert_with(BTreeMap::new);
-            headers.extend(model_request_headers(&request_id));
+            headers.extend(model_request_headers(
+                &request_id,
+                Some(recorder.session_id()),
+            ));
             // The inner call can park past a poll — the live-auth seam
             // resolves auth off the executor — and the agent loop races it
             // with an unbiased abort select that DROPS this future before
