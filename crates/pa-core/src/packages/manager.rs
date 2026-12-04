@@ -92,16 +92,10 @@ pub struct PackageManager {
     agent_dir: PathBuf,
     settings: SettingsManager,
     progress: Option<ProgressCallback>,
-    global_npm_root: std::sync::Mutex<Option<CachedNpmRoot>>,
+    global_npm_root: Option<PathBuf>,
     /// `None` disables built-in skills entirely.
     bundled_skills_dir: Option<PathBuf>,
     extra_builtin_skill_overrides: Vec<String>,
-}
-
-struct CachedNpmRoot {
-    program: String,
-    args: Vec<String>,
-    root: PathBuf,
 }
 
 impl PackageManager {
@@ -131,7 +125,7 @@ impl PackageManager {
             agent_dir: options.agent_dir,
             settings: options.settings,
             progress: None,
-            global_npm_root: std::sync::Mutex::new(None),
+            global_npm_root: None,
             bundled_skills_dir,
             extra_builtin_skill_overrides: options.extra_builtin_skill_overrides,
         }
@@ -148,12 +142,7 @@ impl PackageManager {
     ///
     /// Returns an error when the settings storage cannot be reloaded.
     pub fn reload_settings(&mut self) -> Result<()> {
-        self.settings.reload()?;
-        *self
-            .global_npm_root
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        Ok(())
+        self.settings.reload()
     }
 
     pub(super) fn cwd(&self) -> &std::path::Path {
@@ -529,26 +518,11 @@ impl PackageManager {
     }
 
     pub(super) fn global_npm_root(&self) -> Result<PathBuf> {
-        let (program, args) = npm::npm_command(self.settings.settings().npm_command.as_ref());
-        if let Some(cached) = self
-            .global_npm_root
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-        {
-            if cached.program == program && cached.args == args {
-                return Ok(cached.root.clone());
-            }
+        if let Some(root) = &self.global_npm_root {
+            return Ok(root.clone());
         }
+        let (program, args) = npm::npm_command(self.settings.settings().npm_command.as_ref());
         let root = npm::discover_global_npm_root(&program, &args)?;
-        *self
-            .global_npm_root
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(CachedNpmRoot {
-            program,
-            args,
-            root: root.clone(),
-        });
         Ok(root)
     }
 
@@ -929,21 +903,5 @@ mod tests {
         assert_eq!(events[0].1, ProgressAction::Install);
         assert_eq!(events[0].3.as_deref(), Some("Installing ./no-such-pkg..."));
         assert_eq!(events[1].0, ProgressEventKind::Error);
-    }
-
-    #[test]
-    fn reload_settings_clears_cached_global_npm_root() {
-        let (_dir, mut manager) = setup();
-        *manager.global_npm_root.lock().unwrap() = Some(CachedNpmRoot {
-            program: "npm".to_string(),
-            args: Vec::new(),
-            root: PathBuf::from("/stale/node_modules"),
-        });
-        assert_eq!(
-            manager.global_npm_root().unwrap(),
-            PathBuf::from("/stale/node_modules")
-        );
-        manager.reload_settings().expect("reload settings");
-        assert!(manager.global_npm_root.lock().unwrap().is_none());
     }
 }
