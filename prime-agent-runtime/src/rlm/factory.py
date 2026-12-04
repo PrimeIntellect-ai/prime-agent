@@ -5245,14 +5245,17 @@ class FactoryExecutor:
                 failed_instance.provisional = True
                 failed_instance.capture_failed = True
             for failed_instance in failed_instances:
+                if failed_instance.status != "error":
+                    continue
                 await self._apply_instance_failure(
                     run, state, entry, failed_instance, capture_failure, retry=True
                 )
                 if run.loop_generation != generation or run.state in (
                     RunState.STOPPING,
                     RunState.STOPPED,
+                    RunState.FAILED,
                 ):
-                    return  # resume() or stop() claimed the run; this list is stale
+                    return  # resume(), stop(), or fail_fast claimed the run; this list is stale
                 # Once one instance spent its retries and failed the
                 # entry, the other omitted instances still settle as
                 # errors under the same failure.

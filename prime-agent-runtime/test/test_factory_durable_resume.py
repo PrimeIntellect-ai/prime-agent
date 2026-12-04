@@ -1407,6 +1407,73 @@ class DeadChildRecoveryT0175Test(_DurableResumeBase):
         self.assertEqual(len(self.host.spawn_calls("produce")), 2)
         self.assertEqual(len(self.host.spawn_calls("finish")), 1)
 
+    @async_test
+    async def test_complete_entry_fail_fast_does_not_overwrite_cancelled_busy_sibling(self) -> None:
+        self.store_machine(
+            {
+                "states": [
+                    {
+                        "id": "plan",
+                        "entry": True,
+                        "subagent": "worker",
+                        "outputs": [{"name": "items", "type": "json"}],
+                    },
+                    {
+                        "id": "fan",
+                        "subagent": "worker",
+                        "inputs": [{"name": "items", "type": "json", "from": "plan.items"}],
+                        "foreach": {"over": "items", "max": 2},
+                        "retries": 0,
+                        "failure_policy": "fail_fast",
+                        "outputs": [{"name": "result", "type": "json"}],
+                    },
+                ],
+                "transitions": [{"from": "plan", "to": "fan"}],
+            },
+            spec_id="fail_fast_capture_busy",
+        )
+        self.host.outcomes["plan"] = {
+            "status": "done",
+            "answer": '```json\n{"items": ["a", "b"]}\n```',
+            "factory_task_busy": False,
+        }
+        self.host.outcomes["fan"] = {
+            "status": "done",
+            "answer": "no json block here",
+            "factory_task_busy": False,
+        }
+        orig_capture = self.executor._capture_outputs
+        stopped_once = False
+
+        async def stop_mid_capture(run, state, entry):
+            nonlocal stopped_once
+            if not stopped_once and state.state_id == "fan":
+                stopped_once = True
+                await rlm_module.rlm.factory.stop(run.run_id)
+            return await orig_capture(run, state, entry)
+
+        with patch.object(self.executor, "_capture_outputs", side_effect=stop_mid_capture):
+            started = await self.start("fail_fast_capture_busy")
+            stopped = await self.settle(started)
+        self.assertTrue(stopped_once)
+        self.assertEqual(stopped["state"], "stopped")
+
+        run = self.executor._runs[started["run_id"]]
+        entry = run.states["fan"].entries[0]
+        self.assertEqual(len(entry.instances), 2)
+        # Re-open both done instances; mark the second sibling busy with an active child
+        # so fail_fast cancels and deletes it when the first instance fails capture.
+        entry.status = "running"
+        for inst in entry.instances:
+            inst.status = "done"
+        entry.instances[1].factory_task_activity = "busy"
+        run.state = factory_module.RunState.RUNNING
+
+        await self.executor._complete_entry(run, run.states["fan"], entry, list(entry.instances))
+        self.assertEqual(run.state, factory_module.RunState.FAILED)
+        self.assertEqual(entry.instances[0].status, "error")
+        self.assertEqual(entry.instances[1].status, "cancelled")
+
 
 if __name__ == "__main__":
     unittest.main()
