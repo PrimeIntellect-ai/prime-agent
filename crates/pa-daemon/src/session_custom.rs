@@ -472,9 +472,6 @@ impl Worker {
         let catalog_report = registry.force_refresh_catalog().await;
         let after_available: Vec<_> = registry.get_available().into_iter().cloned().collect();
         let after_payload = crate::model_catalog::catalog_payload(&registry, &after_available);
-        if let Some(engine) = &self.agent_engine {
-            engine.replace_rlm_model_registry(std::sync::Arc::new(registry));
-        }
         if after_payload != before_payload {
             self.events
                 .send(crate::worker::OutboundFrame::model_catalog_changed());
