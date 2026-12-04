@@ -48,38 +48,12 @@ impl KernelNotice {
         exit_code: i64,
         stopped: bool,
     ) -> Self {
-        Self::bash_completion_with_provenance_and_output(pid, command, exit_code, stopped, None)
-    }
-
-    /// The completion notice for one finished detached command, carrying
-    /// optional captured output.
-    #[must_use]
-    pub fn bash_completion_with_output(
-        pid: u32,
-        command: &str,
-        exit_code: i64,
-        output: Option<&str>,
-    ) -> Self {
-        Self::bash_completion_with_provenance_and_output(pid, command, exit_code, false, output)
-    }
-
-    /// The completion notice for one finished detached command, carrying
-    /// explicit-stop provenance and optional captured output.
-    #[must_use]
-    pub fn bash_completion_with_provenance_and_output(
-        pid: u32,
-        command: &str,
-        exit_code: i64,
-        stopped: bool,
-        output: Option<&str>,
-    ) -> Self {
         Self {
-            row: messages::create_async_bash_completion_message_with_provenance_and_output(
+            row: messages::create_async_bash_completion_message_with_provenance(
                 pid,
                 command,
                 exit_code,
                 stopped,
-                output,
                 crate::autonomous::now_millis(),
             ),
             preview_label: ASYNC_BASH_COMPLETION_PREVIEW_LABEL,
@@ -214,13 +188,11 @@ fn validate_completion(data: &Value) -> anyhow::Result<KernelNotice> {
         Some(Value::Bool(stopped)) => *stopped,
         Some(_) => anyhow::bail!("bash.completed stopped must be a boolean"),
     };
-    let output = data.get("output").and_then(Value::as_str);
-    let mut notice = KernelNotice::bash_completion_with_provenance_and_output(
+    let mut notice = KernelNotice::bash_completion_with_provenance(
         consumed.pid,
         &consumed.command,
         exit_code,
         stopped,
-        output,
     );
     if let (Some(details), Some(tail)) = (
         notice.row.details.as_mut(),

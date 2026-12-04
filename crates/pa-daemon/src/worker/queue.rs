@@ -521,33 +521,11 @@ pub(crate) fn admit_goal_follow_up(
 /// milestone): the row queues on the steering lane (busy sessions keep a
 /// visible steer row, idle sessions wake into it); a crash before the
 /// delivery revives with the row replaying.
-#[cfg(test)]
 pub(crate) fn admit_kernel_notice(
     recovery: &std::sync::Mutex<Option<WorkerRecoveryJournal>>,
     core: &Arc<Mutex<SessionCore>>,
     work_notify: &Arc<super::WorkNotify>,
     notice: crate::engine::KernelNotice,
-    session_is_closed: impl Fn() -> bool,
-) {
-    admit_kernel_notice_with_wake_delay(
-        recovery,
-        core,
-        work_notify,
-        notice,
-        None,
-        session_is_closed,
-    );
-}
-
-/// [`admit_kernel_notice`] with an optional idle wake hold (`successHoldMs` /
-/// `idleDebounceMs`) so inline-mode notices honor the same wake-hold policy
-/// while `agentInbox.enabled: false` keeps immediate steering (`None`).
-pub(crate) fn admit_kernel_notice_with_wake_delay(
-    recovery: &std::sync::Mutex<Option<WorkerRecoveryJournal>>,
-    core: &Arc<Mutex<SessionCore>>,
-    work_notify: &Arc<super::WorkNotify>,
-    notice: crate::engine::KernelNotice,
-    wake_delay: Option<Duration>,
     session_is_closed: impl Fn() -> bool,
 ) {
     let crate::engine::KernelNotice { row, preview_label } = notice;
@@ -567,17 +545,6 @@ pub(crate) fn admit_kernel_notice_with_wake_delay(
     } else {
         (TurnPolicy::Injected, false)
     };
-    if let Some(delay) = wake_delay {
-        let had_queued = !core_guard.steering.is_empty() || !core_guard.follow_up.is_empty();
-        let due = tokio::time::Instant::now() + delay;
-        core_guard.inbox_wake_due = match (had_queued, core_guard.inbox_wake_due) {
-            (true, Some(earlier)) => Some(earlier.min(due)),
-            (true, None) => None,
-            (false, _) => Some(due),
-        };
-    } else {
-        core_guard.inbox_wake_due = None;
-    }
     {
         core_guard.steering.push_back(QueuedItem {
             priority: QueuePriority::Background,
@@ -747,15 +714,12 @@ pub(crate) fn admit_inbox_notice_locked_with_route(
             arrivals.clear();
         }
         // Rules 2 and 4: the row's due time is the earliest of its
-        // arrivals' own, so a waking arrival flushes held successes, and an
-        // already-queued immediate item is never re-armed with a fresh hold.
-        let had_queued = !core_guard.steering.is_empty() || !core_guard.follow_up.is_empty();
+        // arrivals' own, so a waking arrival flushes held successes.
         let due = tokio::time::Instant::now() + wake_delay;
-        core_guard.inbox_wake_due = match (had_queued, core_guard.inbox_wake_due) {
-            (true, Some(earlier)) => Some(earlier.min(due)),
-            (true, None) => None,
-            (false, _) => Some(due),
-        };
+        core_guard.inbox_wake_due = Some(match core_guard.inbox_wake_due {
+            Some(earlier) if coalescing => earlier.min(due),
+            _ => due,
+        });
         arrivals.push(message);
         // The wake eligibility and the cell-delivery bit, derived once at
         // the row render: only a batch that contains something besides

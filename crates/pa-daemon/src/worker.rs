@@ -25,11 +25,13 @@ mod inbox_router;
 mod queue;
 
 pub(crate) use queue::admit_inbox_notice_locked_with_route;
+#[cfg(test)]
+pub(crate) use queue::deliver_inbox_arrival_row_locked;
 pub use queue::Lane;
 pub use queue::QueuePriority;
 pub(crate) use queue::{
     admit_autonomous_follow_up, admit_goal_follow_up, admit_inbox_notice, admit_inbox_reminder,
-    admit_kernel_notice_with_wake_delay, checkpoint_queue_recovery, clear_withdrawn_progress_note,
+    admit_kernel_notice, checkpoint_queue_recovery, clear_withdrawn_progress_note,
     consume_shown_inbox_items_locked, continues_session_work,
     deliver_inbox_arrival_row_for_route_locked, enqueue_priority, gather_delivery_batch,
     parse_custom_message, parse_prompt_images, queue_lanes, queued_bash_completion_notices,
@@ -40,8 +42,6 @@ pub(crate) use queue::{
     PROMPT_ABORTED_BEFORE_DELIVERY, QUEUED_INPUT_SUSPENDED, QUEUED_PROMPT_DELETED,
     SIDE_QUESTION_SETTLE_TIMEOUT,
 };
-#[cfg(test)]
-pub(crate) use queue::{admit_kernel_notice, deliver_inbox_arrival_row_locked};
 
 mod create;
 mod turn;
@@ -703,9 +703,10 @@ impl Worker {
                 // The kernel-notice wake seam (TS `_promptInjectedMessage`
                 // for `bash.completed` and `factory.progress`): the handlers
                 // validate, the sinks admit/withdraw through the queue lanes.
-                // Under frequency-based `auto` routing, low-volume notices
-                // deliver inline directly while bursts or large swarms route
-                // into the durable pull-mode inbox.
+                // With the agent inbox enabled (default), the notice's message
+                // lands in the session's durable inbox and ONE coalesced wake
+                // row announces it (inlining 1-2 items when quiet, or summary-only
+                // under bursts/swarms/`mode: "pull"`).
                 let notice_engine = std::sync::Arc::downgrade(concrete);
                 let notice_core = Arc::clone(&core);
                 let notice_notify = Arc::clone(&work_notify);
@@ -744,13 +745,11 @@ impl Worker {
                     // Revalidated inside the admission's lock section: the
                     // close paths mark the session BEFORE clearing the lanes.
                     let closed = || engine.session_is_closed();
-                    let (use_inbox_store, routing_cfg) =
-                        crate::agent_inbox::should_use_inbox_store(&engine, &notice_agent_dir);
-                    let notice_fields =
-                        pa_core::session_engine::inbox::inbox_notice_fields(&notice);
-                    if use_inbox_store {
-                        if let (Some(inbox), Some(fields)) = (engine.inbox(), notice_fields.clone())
-                        {
+                    if crate::agent_inbox::inbox_enabled(&engine.cwd(), &notice_agent_dir) {
+                        if let (Some(inbox), Some(fields)) = (
+                            engine.inbox(),
+                            pa_core::session_engine::inbox::inbox_notice_fields(&notice),
+                        ) {
                             let admitted = admit_inbox_notice(
                                 &notice_recovery,
                                 &notice_core,
@@ -768,46 +767,14 @@ impl Worker {
                             // The store moved on between the capture and
                             // the identity-checked push (a replacement
                             // retired it): the notice must never vanish —
-                            // steer the full row like the inline lane.
+                            // steer the full row like the inbox-off lane.
                         }
                     }
-                    // Direct inline route (`mode: "inline"` or `agentInbox.enabled: false`):
-                    // when inbox routing is enabled, truncate long machine notices cleanly
-                    // to head + tail + spill file and honor the configured wake hold
-                    // (`successHoldMs` / `idleDebounceMs`). When the kill switch
-                    // (`agentInbox.enabled: false`) is off, deliver verbatim immediately.
-                    let inline_wake_delay = if routing_cfg.enabled {
-                        let spill_dir = engine.inline_notice_spill_dir();
-                        let lookup_hint = if notice.row.custom_type
-                            == pa_types::inbox_notice::ASYNC_BASH_COMPLETION_CUSTOM_TYPE
-                        {
-                            crate::agent_inbox::bash_lookup_hint(notice.row.details.as_ref())
-                        } else {
-                            None
-                        };
-                        let prefix = pa_types::inbox_notice::inbox_class_for_custom_type(
-                            &notice.row.custom_type,
-                        )
-                        .unwrap_or("notice");
-                        pa_core::session_engine::inbox::truncate_custom_message_for_inline(
-                            &mut notice.row,
-                            routing_cfg.inline_max_chars,
-                            spill_dir.as_deref(),
-                            prefix,
-                            lookup_hint.as_deref(),
-                        );
-                        notice_fields
-                            .as_ref()
-                            .map(|fields| inbox_router::wake_delay(fields, Some(engine.as_ref())))
-                    } else {
-                        None
-                    };
-                    admit_kernel_notice_with_wake_delay(
+                    admit_kernel_notice(
                         &notice_recovery,
                         &notice_core,
                         &notice_notify,
                         notice,
-                        inline_wake_delay,
                         closed,
                     );
                 });

@@ -288,29 +288,30 @@ pub struct FactorySettings {
     pub enabled: Option<bool>,
 }
 
-/// Routing mode for `agentInbox`:
-/// - `auto` (default): deliver notices inline when concurrency and arrival
-///   rate are low, switching to pull-mode coalesced inbox (`rlm.inbox.read()`)
-///   under large swarms (`>= swarmAgentThreshold`) or rapid bursts.
-/// - `pull`: always buffer notices in the pull-mode inbox.
-/// - `inline`: always deliver notices inline directly.
+/// Wake-row routing mode for `agentInbox`:
+/// - `auto` (default): buffer notices in the held, coalescing inbox store,
+///   showing 1–2 items inline in the wake row (and marking them read) when
+///   concurrency and arrival rate are low, and keeping wake rows summary-only
+///   (`rlm.inbox.read()`) under large swarms (`>= swarmAgentThreshold`) or
+///   rapid bursts (`>= burstThreshold` within `burstWindowMs`).
+/// - `pull`: always keep wake rows summary-only so every notice waits for
+///   `rlm.inbox.read()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AgentInboxMode {
     #[default]
     Auto,
     Pull,
-    Inline,
 }
 
 /// `agentInbox` (the machine-notification inbox): enabled by default in
 /// frequency-based `auto` mode. `enabled: false` is the kill switch that
-/// always delivers notices inline verbatim. `reminderIntervalMs` (default
-/// 10 minutes, `0` disables) repeats the waiting count while the pull-mode
-/// inbox stays unread. `idleDebounceMs` (default 5 s) is the window an idle
-/// agent's pull-mode wake waits to cover every notice that arrives in it.
-/// `successHoldMs` (default 30 s) is how long a wake caused only by
-/// successful bash completions is held before it delivers.
+/// restores direct notice-row steering. `reminderIntervalMs` (default
+/// 10 minutes, `0` disables) repeats the waiting count while the inbox stays
+/// unread. `idleDebounceMs` (default 5 s) is the window an idle agent's wake
+/// waits to cover every notice that arrives in it. `successHoldMs` (default
+/// 30 s) is how long a wake caused only by successful bash completions is held
+/// before it delivers.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentInboxSettings {
@@ -322,7 +323,6 @@ pub struct AgentInboxSettings {
     pub swarm_agent_threshold: Option<usize>,
     pub burst_threshold: Option<usize>,
     pub burst_window_ms: Option<u64>,
-    pub inline_max_chars: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -357,10 +357,6 @@ pub const DEFAULT_AGENT_INBOX_BURST_THRESHOLD: usize = 4;
 
 /// Sliding window (ms) for burst detection in `agentInbox` auto mode.
 pub const DEFAULT_AGENT_INBOX_BURST_WINDOW_MS: u64 = 5_000;
-
-/// Maximum character length delivered verbatim inline before truncating to
-/// head + tail + full-content lookup path/handle.
-pub const DEFAULT_AGENT_INBOX_INLINE_MAX_CHARS: usize = 4_000;
 
 /// The settings document: every known field optional; unknown keys preserved.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

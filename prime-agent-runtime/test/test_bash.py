@@ -1769,6 +1769,49 @@ class BoundedAwaitTest(unittest.IsolatedAsyncioTestCase):
             bg.kill(signal.SIGKILL)
             await asyncio.wait_for(bg, timeout=5)
 
+    async def test_query_host_active_subagent_count_awaits_directly_and_does_not_swallow_errors(self):
+        import rlm as rlm_module
+        from rlm import repl as repl_module
+
+        # Closed or unstarted host returns 0 without sending a request.
+        with (
+            mock.patch.object(repl_module, "_loop", None),
+            mock.patch.object(repl_module, "_host_closed", False),
+        ):
+            self.assertEqual(await bash_module._query_host_active_subagent_count(), 0)
+
+        loop = asyncio.get_running_loop()
+        with (
+            mock.patch.object(repl_module, "_loop", loop),
+            mock.patch.object(repl_module, "_host_closed", True),
+        ):
+            self.assertEqual(await bash_module._query_host_active_subagent_count(), 0)
+
+        # Slow replies (> 0.1s) are awaited directly and returned verbatim.
+        async def slow_reply(req_type: str) -> dict[str, int]:
+            self.assertEqual(req_type, "rlm.active_subagent_count")
+            await asyncio.sleep(0.15)
+            return {"count": 18}
+
+        with (
+            mock.patch.object(repl_module, "_loop", loop),
+            mock.patch.object(repl_module, "_host_closed", False),
+            mock.patch.object(rlm_module, "host_request", side_effect=slow_reply),
+        ):
+            self.assertEqual(await bash_module._query_host_active_subagent_count(), 18)
+
+        # Host errors propagate instead of silently falling back to 0.
+        async def failing_reply(req_type: str) -> dict[str, int]:
+            raise RuntimeError("daemon unavailable")
+
+        with (
+            mock.patch.object(repl_module, "_loop", loop),
+            mock.patch.object(repl_module, "_host_closed", False),
+            mock.patch.object(rlm_module, "host_request", side_effect=failing_reply),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "daemon unavailable"):
+                await bash_module._query_host_active_subagent_count()
+
 
 async def _poll_group_dead(pgid: int, timeout: float = 5.0) -> None:
     deadline = asyncio.get_running_loop().time() + timeout

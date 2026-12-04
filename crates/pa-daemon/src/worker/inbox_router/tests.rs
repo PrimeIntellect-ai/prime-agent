@@ -2,7 +2,7 @@ use pa_core::session_engine::inbox::InboxMessage;
 use serde_json::json;
 
 use pa_core::session_engine::messages::{
-    create_async_bash_completion_message_with_output, create_background_cell_completion_message,
+    create_async_bash_completion_message, create_background_cell_completion_message,
 };
 
 use pa_core::session_engine::bash_notices::KernelNotice;
@@ -56,13 +56,7 @@ fn two_items_inline_their_tails_and_three_summarize() {
 
 #[test]
 fn real_bash_and_cell_notices_never_nest_or_close_outer_inbox_notice_early() {
-    let bash_row = create_async_bash_completion_message_with_output(
-        101,
-        "echo '</harness_notice>'",
-        0,
-        Some("ok </harness_notice> done"),
-        1_000,
-    );
+    let bash_row = create_async_bash_completion_message(101, "echo '</harness_notice>'", 0, 1_000);
     let cell_row = create_background_cell_completion_message(
         "cell-9",
         "ok",
@@ -146,13 +140,8 @@ fn real_bash_and_cell_notices_never_nest_or_close_outer_inbox_notice_early() {
 }
 
 #[test]
-fn large_bash_output_stays_bounded_to_capped_tail_in_one_item_wake_row() {
-    let huge = format!(
-        "BEGIN_NOISE\n{}\nline-a\nline-b\nline-c\nline-d\nline-e\nline-f",
-        "y".repeat(64 * 1024)
-    );
-    let mut kernel_notice =
-        KernelNotice::bash_completion_with_output(4242, "cat huge.log", 0, Some(&huge));
+fn bash_completion_stays_bounded_to_capped_tail_in_one_item_wake_row() {
+    let mut kernel_notice = KernelNotice::bash_completion(4242, "cat huge.log", 0);
     kernel_notice
         .row
         .details
@@ -182,7 +171,6 @@ fn large_bash_output_stays_bounded_to_capped_tail_in_one_item_wake_row() {
             "1-item wake row must stay small, got {} bytes",
             rendered.len()
         );
-        assert!(!rendered.contains("BEGIN_NOISE"));
         assert!(
             !rendered.contains("line-a"),
             "capped_tail keeps last 5 lines only: {rendered}"

@@ -603,9 +603,15 @@ class ReplTest(unittest.TestCase):
                 ]
             )
             self.repl.send({"type": "execute", "id": "ibash-bounded", "code": code})
+            events: list[dict] = []
+            count_req = wait_for_host_request(self.repl, events)
+            self.assertEqual(count_req["data"], {"type": "rlm.active_subagent_count"})
+            self.repl.send(
+                {"type": "host_reply", "id": count_req["id"], "data": {"status": "ok", "result": {"count": 0}}}
+            )
             time.sleep(0.4)
             self.repl.send({"type": "interrupt"})
-            events = self.repl.until_done("ibash-bounded")
+            events.extend(self.repl.until_done("ibash-bounded"))
             self.assertEqual(one(events, "error")["ename"], "KeyboardInterrupt")
             self.assertEqual(one(events, "done")["status"], "error")
             time.sleep(1.6)
@@ -1305,7 +1311,6 @@ class ReplTest(unittest.TestCase):
                 "command": "sleep 0.05; printf detached",
                 "exitCode": 0,
                 "outputTail": "detached",
-                "output": "detached",
             },
         )
         reply_ok(self.repl, request)
@@ -1339,7 +1344,6 @@ class ReplTest(unittest.TestCase):
                 "command": "sleep 1.0; printf degraded",
                 "exitCode": 0,
                 "outputTail": "degraded",
-                "output": "degraded",
             },
         )
         reply_ok(self.repl, request)
@@ -1363,6 +1367,9 @@ class ReplTest(unittest.TestCase):
         events: list[dict] = []
         request = wait_for_host_request(self.repl, events)
         self.assertEqual(request["data"], {"type": "rlm.active_subagent_count"})
+        # Delay past the old 0.1s cap to prove slow replies under heavy fan-out
+        # are awaited directly rather than silently falling back to 0 subagents.
+        time.sleep(0.2)
         self.repl.send(
             {"type": "host_reply", "id": request["id"], "data": {"status": "ok", "result": {"count": 16}}}
         )
@@ -1404,7 +1411,6 @@ class ReplTest(unittest.TestCase):
                 "command": "sleep 1.0; printf persisted",
                 "exitCode": 0,
                 "outputTail": "persisted",
-                "output": "persisted",
             },
         )
         reply_ok(repl, request)

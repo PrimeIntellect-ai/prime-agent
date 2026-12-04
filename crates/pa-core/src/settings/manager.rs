@@ -685,8 +685,8 @@ impl SettingsManager {
     }
 
     /// The agent-inbox kill switch (`agentInbox.enabled`, default on):
-    /// `false` restores direct inline notice-row steering without truncation.
-    /// Global scope only, so a project cannot flip the daemon's delivery route.
+    /// `false` restores direct notice-row steering. Global scope only, so a
+    /// project cannot flip the daemon's delivery route.
     #[must_use]
     pub fn get_agent_inbox_enabled(&self) -> bool {
         self.global
@@ -776,19 +776,6 @@ impl SettingsManager {
             .and_then(|inbox| inbox.burst_window_ms)
             .filter(|ms| *ms > 0)
             .unwrap_or(crate::settings::types::DEFAULT_AGENT_INBOX_BURST_WINDOW_MS)
-    }
-
-    /// Maximum character count delivered verbatim inline before truncating to
-    /// head + tail + full-content lookup path (`agentInbox.inlineMaxChars`,
-    /// default 4000). Global scope only.
-    #[must_use]
-    pub fn get_agent_inbox_inline_max_chars(&self) -> usize {
-        self.global
-            .agent_inbox
-            .as_ref()
-            .and_then(|inbox| inbox.inline_max_chars)
-            .filter(|n| *n >= 256)
-            .unwrap_or(crate::settings::types::DEFAULT_AGENT_INBOX_INLINE_MAX_CHARS)
     }
 
     /// The steering queue's delivery mode: `all` co-delivers every queued message at
@@ -1246,11 +1233,10 @@ mod tests {
         assert_eq!(manager.get_agent_inbox_swarm_agent_threshold(), 16);
         assert_eq!(manager.get_agent_inbox_burst_threshold(), 4);
         assert_eq!(manager.get_agent_inbox_burst_window_ms(), 5_000);
-        assert_eq!(manager.get_agent_inbox_inline_max_chars(), 4_000);
         assert_eq!(manager.get_bash_await_timeout_ms(), None);
         std::fs::write(
             agent_dir.join("settings.json"),
-            r#"{"bashAwaitTimeoutMs": 2500, "agentInbox": {"enabled": false, "reminderIntervalMs": 0, "idleDebounceMs": 250, "successHoldMs": 900, "mode": "pull", "swarmAgentThreshold": 24, "burstThreshold": 6, "burstWindowMs": 10000, "inlineMaxChars": 2048}}"#,
+            r#"{"bashAwaitTimeoutMs": 2500, "agentInbox": {"enabled": false, "reminderIntervalMs": 0, "idleDebounceMs": 250, "successHoldMs": 900, "mode": "pull", "swarmAgentThreshold": 24, "burstThreshold": 6, "burstWindowMs": 10000}}"#,
         )
         .unwrap();
         let manager = SettingsManager::create(dir.path(), agent_dir);
@@ -1265,7 +1251,6 @@ mod tests {
         assert_eq!(manager.get_agent_inbox_swarm_agent_threshold(), 24);
         assert_eq!(manager.get_agent_inbox_burst_threshold(), 6);
         assert_eq!(manager.get_agent_inbox_burst_window_ms(), 10_000);
-        assert_eq!(manager.get_agent_inbox_inline_max_chars(), 2048);
         assert_eq!(manager.get_bash_await_timeout_ms(), Some(2500));
     }
 

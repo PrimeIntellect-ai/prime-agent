@@ -218,7 +218,6 @@ impl TurnRunner {
         inbox: Option<&std::sync::Arc<pa_core::session_engine::inbox::SessionInbox>>,
         allow_inline: bool,
     ) -> Vec<QueuedItem> {
-        core.inbox_wake_due = None;
         let mut items = gather_delivery_batch(core, lane);
         if let Some(inbox) = inbox {
             for item in items

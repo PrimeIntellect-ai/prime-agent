@@ -143,29 +143,12 @@ impl SessionCore {
         &self,
         now: tokio::time::Instant,
     ) -> Option<tokio::time::Instant> {
-        if self.run_cut_at_tool_boundary {
-            return None;
-        }
         let mut queued = self.steering.iter().chain(self.follow_up.iter());
-        let first = queued.next()?;
-        let holdable = |item: &QueuedItem| {
-            item.queue_key.as_deref() == Some(super::INBOX_ARRIVAL_QUEUE_KEY)
-                || (item.queue_key.is_none()
-                    && item.admission_id.is_none()
-                    && item.agent_message.is_none()
-                    && item.custom_message.as_ref().is_some_and(|msg| {
-                        msg.get("content").is_some_and(serde_json::Value::is_string)
-                            && matches!(
-                                msg.get("customType").and_then(serde_json::Value::as_str),
-                                Some(
-                                    pa_types::inbox_notice::ASYNC_BASH_COMPLETION_CUSTOM_TYPE
-                                        | pa_types::inbox_notice::FACTORY_PROGRESS_NOTICE_CUSTOM_TYPE
-                                        | pa_types::inbox_notice::ASYNC_BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE
-                                )
-                            )
-                    }))
-        };
-        if !holdable(first) || !queued.all(holdable) {
+        let only_the_arrival_row = matches!(
+            (queued.next(), queued.next()),
+            (Some(item), None) if item.queue_key.as_deref() == Some(super::INBOX_ARRIVAL_QUEUE_KEY)
+        );
+        if !only_the_arrival_row || self.run_cut_at_tool_boundary {
             return None;
         }
         self.inbox_wake_due.filter(|due| *due > now)

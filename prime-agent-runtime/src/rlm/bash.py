@@ -89,8 +89,6 @@ _ASYNCIO_WRAPPER_CALLBACKS = {
 _completion_notices_wired = False
 _YIELD_AFTER_SECONDS = 30.0
 _BASH_AWAIT_TIMEOUT_MS_ENV = "PRIME_AGENT_BASH_AWAIT_TIMEOUT_MS"
-_COMPLETION_NOTICE_OUTPUT_WIRE_CAP = 128 * 1024
-_ACTIVE_SUBAGENT_QUERY_TIMEOUT_S = 0.1
 
 
 def _set_completion_notices_wired(wired: bool) -> None:
@@ -123,13 +121,7 @@ async def _query_host_active_subagent_count() -> int:
 
     if _repl._loop is None or _repl._host_closed:
         return 0
-    try:
-        reply = await asyncio.wait_for(
-            _host_request("rlm.active_subagent_count"),
-            timeout=_ACTIVE_SUBAGENT_QUERY_TIMEOUT_S,
-        )
-    except Exception:
-        return 0
+    reply = await _host_request("rlm.active_subagent_count")
     count = reply.get("count") if isinstance(reply, dict) else None
     return int(count) if isinstance(count, int) and not isinstance(count, bool) and count > 0 else 0
 
@@ -193,17 +185,6 @@ async def _effective_yield_after_seconds(exclude: "BashHandle | None" = None) ->
         await _active_background_concurrency(exclude=exclude),
         base_seconds=_YIELD_AFTER_SECONDS,
     )
-
-
-def _wire_completion_output(output: str) -> str | None:
-    """Bound completion notice output carried over the kernel host-request pipe."""
-    if not output:
-        return None
-    if len(output) <= _COMPLETION_NOTICE_OUTPUT_WIRE_CAP:
-        return output
-    half = _COMPLETION_NOTICE_OUTPUT_WIRE_CAP // 2
-    omitted = len(output) - (2 * half)
-    return f"{output[:half]}\n\n... [{omitted} chars omitted on wire; inspect handle.output()] ...\n\n{output[-half:]}"
 
 
 # The machine-facing directive every degraded await carries: the command is
@@ -1115,9 +1096,6 @@ class BashHandle:
             }
             if self._stopped:
                 payload["stopped"] = True
-            wire_output = _wire_completion_output(result.output)
-            if wire_output is not None:
-                payload["output"] = wire_output
             reply = await repl.host_request(payload)
             if isinstance(reply, dict) and reply.get("status") == "ok":
                 # Notice accepted by the host; later reads must ask it to withdraw.
@@ -1629,9 +1607,6 @@ class PersistentBashHandle(BashHandle):
             }
             if self._stopped:
                 payload["stopped"] = True
-            wire_output = _wire_completion_output(result.output)
-            if wire_output is not None:
-                payload["output"] = wire_output
             reply = await repl.host_request(payload)
             if isinstance(reply, dict) and reply.get("status") == "ok":
                 self._arm_consumed_notice(command)

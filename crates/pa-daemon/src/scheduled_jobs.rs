@@ -21,7 +21,7 @@ use pa_core::cron::{
 };
 
 use crate::protocol::{response_failure, response_success, DaemonResponse};
-use crate::worker::{Lane, QueuedItem, SessionCore, Worker};
+use crate::worker::{admit_inbox_notice_locked_with_route, Lane, QueuedItem, SessionCore, Worker};
 
 /// How long a fire waits for its turn to settle before answering the scheduler with a skip (a stuck
 /// turn must not pin the dispatch lane forever).
@@ -124,14 +124,8 @@ impl QueueHooks {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()?;
         let engine = seam.engine.upgrade()?;
-        let (use_inbox_store, routing_cfg) =
-            crate::agent_inbox::should_use_inbox_store(&engine, &seam.agent_dir);
-        if !use_inbox_store {
-            return Some(RoutedFire::Inline {
-                truncate: routing_cfg.enabled,
-                inline_max_chars: routing_cfg.inline_max_chars,
-                spill_dir: engine.inline_notice_spill_dir(),
-            });
+        if !crate::agent_inbox::inbox_enabled(&engine.cwd(), &seam.agent_dir) {
+            return None;
         }
         let allow_inline = crate::agent_inbox::record_arrival_allow_inline(&engine);
         let inbox = engine.inbox()?;
@@ -172,14 +166,6 @@ impl QueueHooks {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .retain(|message| withdrawn.iter().all(|gone| gone.id != message.id));
             }
-            // Remove any older direct inline fire (`heartbeat:<id>`) waiting on
-            // either lane under this admission lock so switching Inline -> Pull
-            // replaces the queued fire instead of executing both.
-            let queue_key = format!("heartbeat:{}", live.id);
-            core.steering
-                .retain(|item| item.queue_key.as_deref() != Some(queue_key.as_str()));
-            core.follow_up
-                .retain(|item| item.queue_key.as_deref() != Some(queue_key.as_str()));
             // TS cron fires resume the suspension before admission
             // (`resumeIfIdle: true`): a fire on a post-abort/post-compact
             // session is a resume site (the runner refuses suspended lanes).
@@ -191,7 +177,7 @@ impl QueueHooks {
                 Lane::Steering
             };
             // A fired heartbeat is a scheduled turn: it wakes at once.
-            crate::worker::admit_inbox_notice_locked_with_route(
+            admit_inbox_notice_locked_with_route(
                 &mut core,
                 &inbox,
                 &seam.arrivals,
@@ -223,12 +209,6 @@ enum RoutedFire {
     Ran,
     /// The session or the live job no longer takes the fire.
     Skipped,
-    /// Frequency-based routing chose direct inline delivery for this fire.
-    Inline {
-        truncate: bool,
-        inline_max_chars: usize,
-        spill_dir: Option<std::path::PathBuf>,
-    },
 }
 
 impl AgentCronSchedulerHooks for QueueHooks {
@@ -249,83 +229,27 @@ impl AgentCronSchedulerHooks for QueueHooks {
         // instruction is durable at admission, so the fire counts as ran.
         // The direct queue below serves a disabled inbox, an engine
         // without a store, and plain (non-heartbeat) cron jobs.
-        let mut inline_truncation: Option<(usize, Option<std::path::PathBuf>)> = None;
-        let mut revalidate_live_claim = false;
         if is_heartbeat_cron_job(job) {
             match self.route_heartbeat_fire(job) {
                 Some(RoutedFire::Ran) => return Ok(None),
                 Some(RoutedFire::Skipped) => return Ok(Some("skipped")),
-                Some(RoutedFire::Inline {
-                    truncate,
-                    inline_max_chars,
-                    spill_dir,
-                }) => {
-                    revalidate_live_claim = true;
-                    if truncate {
-                        inline_truncation = Some((inline_max_chars, spill_dir));
-                    }
-                }
                 None => {}
             }
         }
         let (done_tx, done_rx) = oneshot::channel();
         let heartbeat = is_heartbeat_cron_job(job);
         let queue_key = heartbeat.then(|| format!("heartbeat:{}", job.id));
-        let rides_steering = {
+        // A heartbeat rides its delivery-mode lane; a plain cron job queues on the follow-up lane.
+        let rides_steering =
+            heartbeat && !matches!(job.delivery_mode, Some(DeliveryMode::FollowUp));
+        {
             let mut core = self
                 .core
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !core.created || core.shutdown_requested {
+            if !core.created || core.shutdown_requested || job.status != JobStatus::Active {
                 return Ok(Some("skipped"));
             }
-            // For inline-routed heartbeats, revalidate the live claimed job
-            // under the admission lock (just like the pull-mode inbox route):
-            // pause, stop, delete, and rewrite update the store before taking
-            // `core`, so a stale pre-mutation snapshot never enqueues.
-            let live_job = if revalidate_live_claim {
-                let Some(live) = self.store.get_claimed_job(&job.id) else {
-                    return Ok(Some("skipped"));
-                };
-                std::borrow::Cow::Owned(live)
-            } else {
-                std::borrow::Cow::Borrowed(job)
-            };
-            if live_job.status != JobStatus::Active {
-                return Ok(Some("skipped"));
-            }
-            // Withdraw any prior Pull-routed durable inbox entry for this heartbeat
-            // and refresh wake rows under this admission lock so switching Pull -> Inline
-            // replaces the older fire instead of executing both.
-            if revalidate_live_claim {
-                let seam = self
-                    .inbox_seam
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone();
-                if let Some(seam) = seam {
-                    if let Some(engine) = seam.engine.upgrade() {
-                        if let Some(inbox) = engine.inbox() {
-                            if let Some(withdrawn) =
-                                engine.withdraw_heartbeat_from_live_inbox(&inbox, &live_job.id)
-                            {
-                                if !withdrawn.is_empty() {
-                                    crate::worker::refresh_inbox_wake_rows_locked(
-                                        &mut core,
-                                        &seam.arrivals,
-                                        &inbox,
-                                    );
-                                }
-                            } else {
-                                return Ok(Some("skipped"));
-                            }
-                        }
-                    }
-                }
-            }
-            // A heartbeat rides its live delivery-mode lane; a plain cron job queues on follow-up.
-            let rides_steering =
-                heartbeat && !matches!(live_job.delivery_mode, Some(DeliveryMode::FollowUp));
             // TS cron fires resume the suspension before admission (`resumeIfIdle: true`): a
             // fire on a post-abort/post-compact session is a resume site.
             core.queued_input_suspended = false;
@@ -345,19 +269,10 @@ impl AgentCronSchedulerHooks for QueueHooks {
             // A heartbeat fire delivers through `promptHeartbeat`: the turn IS
             // the injected `heartbeat_prompt` custom row, a plain cron job a regular prompt.
             let (message, preview, custom_message) = if heartbeat {
-                let mut row = pa_core::session_engine::messages::create_heartbeat_prompt_message(
-                    &live_job,
+                let row = pa_core::session_engine::messages::create_heartbeat_prompt_message(
+                    job,
                     crate::util::now_ms(),
                 );
-                if let Some((inline_max_chars, spill_dir)) = inline_truncation.as_ref() {
-                    pa_core::session_engine::inbox::truncate_custom_message_for_inline(
-                        &mut row,
-                        *inline_max_chars,
-                        spill_dir.as_deref(),
-                        "heartbeat",
-                        None,
-                    );
-                }
                 let content = row.content.text();
                 // The parked row reads `Heartbeat prompt: <content>`, while the
                 // active-action label keeps the raw content.
@@ -371,7 +286,7 @@ impl AgentCronSchedulerHooks for QueueHooks {
                     Some(crate::session_commands::custom_message_value(&row)),
                 )
             } else {
-                (live_job.prompt.clone(), None, None)
+                (job.prompt.clone(), None, None)
             };
             crate::worker::enqueue_priority(
                 lane,
@@ -390,8 +305,7 @@ impl AgentCronSchedulerHooks for QueueHooks {
                     forced_batch: false,
                 },
             );
-            rides_steering
-        };
+        }
         // The fire checkpoint (busy=true): a scheduled prompt runs unattended —
         // a crash mid-fire must revive the worker.
         crate::worker::checkpoint_queue_recovery(

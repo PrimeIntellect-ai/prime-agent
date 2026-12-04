@@ -167,17 +167,10 @@ impl AgentSessionEngine {
             .as_ref()
             .map_or(0, |children| children.active_child_count())
     }
-
-    /// Session artifact directory where overflow files for long inline notices
-    /// are saved (beside `inbox.jsonl`).
-    pub(crate) fn inline_notice_spill_dir(&self) -> Option<std::path::PathBuf> {
-        self.inbox()
-            .and_then(|inbox| inbox.journal_dir().map(Path::to_path_buf))
-    }
 }
 
 /// `agentInbox.enabled` (default on): the kill switch that restores
-/// direct inline notice-row steering.
+/// direct notice-row steering.
 pub(crate) fn inbox_enabled(cwd: &Path, agent_dir: &Path) -> bool {
     pa_core::settings::SettingsManager::create(cwd, agent_dir).get_agent_inbox_enabled()
 }
@@ -200,21 +193,7 @@ pub(crate) fn routing_config(
         swarm_agent_threshold: settings.get_agent_inbox_swarm_agent_threshold(),
         burst_threshold: settings.get_agent_inbox_burst_threshold(),
         burst_window_ms: settings.get_agent_inbox_burst_window_ms(),
-        inline_max_chars: settings.get_agent_inbox_inline_max_chars(),
     }
-}
-
-/// Whether incoming notices for `engine` route through the held, coalescing
-/// `SessionInbox` store (`Auto` and `Pull` modes when `agentInbox.enabled` is
-/// true) vs direct lane delivery (explicit `mode: "inline"` or the kill switch
-/// `agentInbox.enabled: false`).
-pub(crate) fn should_use_inbox_store(
-    engine: &AgentSessionEngine,
-    agent_dir: &Path,
-) -> (bool, pa_core::session_engine::inbox::InboxRoutingConfig) {
-    let config = routing_config(&engine.cwd(), agent_dir);
-    let use_store = config.enabled && config.mode != pa_core::settings::AgentInboxMode::Inline;
-    (use_store, config)
 }
 
 /// Record one inbox arrival in `engine.inbox_router` and report whether the
@@ -240,12 +219,6 @@ pub(crate) fn allow_inline_delivery(engine: &AgentSessionEngine) -> bool {
     engine
         .inbox_router
         .allow_inline(now_ms, engine.active_agent_count(), &config)
-}
-
-/// Build an inline lookup hint for a bash completion row (handle pid).
-pub(crate) fn bash_lookup_hint(details: Option<&serde_json::Value>) -> Option<String> {
-    let pid = details?.get("pid").and_then(serde_json::Value::as_u64)?;
-    Some(format!("inspect handle via handle.output() (pid:{pid})"))
 }
 
 /// The periodic unread reminder: while the session's inbox stays
