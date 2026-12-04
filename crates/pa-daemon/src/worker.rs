@@ -849,6 +849,9 @@ impl Worker {
             .and_then(|engine| engine.children.as_ref())
         {
             crate::roster_activity::spawn_running_children_watch(children, roster_pushes.clone());
+            if let Some(registration) = registration.as_ref() {
+                crate::roster_activity::spawn_child_outcome_republish_watch(registration, children);
+            }
         }
         // The turn runner drives the engine's queued prompts; every engine
         // needs it — a refinement or decision child without a runner never

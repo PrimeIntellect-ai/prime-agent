@@ -1810,7 +1810,6 @@ async fn a_decision_child_keeps_its_display_running_through_the_watcher_settle()
         last_emitted_status: None,
         last_published_outcome: None,
         outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
-        outcome_retry_scheduled: false,
         rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
     }));
     sessions
@@ -3677,7 +3676,6 @@ fn an_already_settled_child_never_re_scores_as_an_unreachable_error() {
         last_emitted_status: None,
         last_published_outcome: None,
         outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
-        outcome_retry_scheduled: false,
         rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
     };
     // A running child that goes unreachable is the error class.
@@ -3756,7 +3754,6 @@ async fn the_unreachable_give_up_skips_the_exit_capture_when_a_capture_stands() 
         last_emitted_status: None,
         last_published_outcome: None,
         outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
-        outcome_retry_scheduled: false,
         rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
     }));
     let claimed = sessions
@@ -3828,7 +3825,6 @@ async fn semantic_edge_child_roots_include_live_and_deleted_children() {
         last_emitted_status: None,
         last_published_outcome: None,
         outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
-        outcome_retry_scheduled: false,
         rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
     }));
     let deleted = Arc::new(tokio::sync::Mutex::new(ChildRecord {
@@ -3859,7 +3855,6 @@ async fn semantic_edge_child_roots_include_live_and_deleted_children() {
         last_emitted_status: None,
         last_published_outcome: None,
         outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
-        outcome_retry_scheduled: false,
         rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
     }));
     {
@@ -3904,6 +3899,7 @@ async fn semantic_edge_child_roots_include_live_and_deleted_children() {
 #[cfg(unix)]
 #[tokio::test]
 async fn publish_child_outcome_retries_after_failure_and_serializes_concurrent_updates() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
 
@@ -3950,60 +3946,104 @@ async fn publish_child_outcome_retries_after_failure_and_serializes_concurrent_u
         last_emitted_status: None,
         last_published_outcome: None,
         outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
-        outcome_retry_scheduled: false,
         rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
     }));
 
-    // 1. Before any supervisor listens, the publish fails and MUST NOT poison
-    //    `last_published_outcome`, so a later publish of the same state retries.
-    sessions.inner.publish_child_outcome(&record).await;
+    // 1. Seed a prior cached acknowledgement, then publish before any supervisor
+    //    listens: the failed RPC must clear `last_published_outcome` so a retry
+    //    or rollback to a prior state still delivers (and must not spawn any
+    //    background sleep-retry task).
+    record.lock().await.last_published_outcome = Some(PublishedChildOutcome {
+        epoch: 0,
+        active_session_id: "a-order".to_string(),
+        session_file: Some(dir.path().join("child.jsonl").to_string_lossy().to_string()),
+        session_id: Some("s-order".to_string()),
+        outcome: pa_types::daemon::agent_roster::ChildOutcomeSummary {
+            task_state: "cancelled".to_string(),
+            replied_since_task: false,
+            answer_preview: None,
+            error: None,
+        },
+    });
+    assert!(!sessions.inner.publish_child_outcome_once(&record).await);
     assert!(
         record.lock().await.last_published_outcome.is_none(),
-        "failed publish must leave last_published_outcome unset for retry"
+        "failed publish must clear cached acknowledgement for retry/rollback"
     );
 
-    // 2. Start a mock supervisor that holds the first RPC open while a second
-    //    publish starts after the child transitions to `completed`, proving
-    //    per-child serialization prevents out-of-order overwrites.
+    // 2. Start a concurrent mock supervisor that spawns a handler per accepted
+    //    connection so a second connection is accepted immediately even while
+    //    the first RPC is held open on `release_first_rx`. Without
+    //    `outcome_publish_lock`, the concurrent `completed` publish connects
+    //    and is recorded immediately, driving `received.len()` and
+    //    `max_in_flight` to 2.
     let listener = UnixListener::bind(&socket_path).unwrap();
     let (first_seen_tx, first_seen_rx) = tokio::sync::oneshot::channel::<()>();
     let (release_first_tx, release_first_rx) = tokio::sync::oneshot::channel::<()>();
+    let (all_done_tx, all_done_rx) = tokio::sync::oneshot::channel::<()>();
     let received: Arc<std::sync::Mutex<Vec<Value>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let received_srv = Arc::clone(&received);
-    let server = tokio::spawn(async move {
-        let mut first_seen_tx = Some(first_seen_tx);
-        let mut release_first_rx = Some(release_first_rx);
-        for req_idx in 0..2 {
-            let (stream, _) = listener.accept().await.unwrap();
-            let (read_half, mut write_half) = stream.into_split();
-            write_half
-                .write_all(b"{\"type\":\"daemon_hello\",\"version\":1}\n")
-                .await
-                .unwrap();
-            let mut reader = BufReader::new(read_half);
-            let mut frame = String::new();
-            reader.read_line(&mut frame).await.unwrap();
-            let msg: Value = serde_json::from_str(frame.trim()).unwrap();
-            received_srv.lock().unwrap().push(msg.clone());
-            if req_idx == 0 {
-                if let Some(tx) = first_seen_tx.take() {
-                    let _ = tx.send(());
-                }
-                if let Some(rx) = release_first_rx.take() {
-                    let _ = rx.await;
-                }
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let server = tokio::spawn({
+        let received = Arc::clone(&received);
+        let in_flight = Arc::clone(&in_flight);
+        let max_in_flight = Arc::clone(&max_in_flight);
+        async move {
+            let mut first_seen_tx = Some(first_seen_tx);
+            let mut release_first_rx = Some(release_first_rx);
+            let mut handlers = Vec::new();
+            for req_idx in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let received = Arc::clone(&received);
+                let in_flight = Arc::clone(&in_flight);
+                let max_in_flight = Arc::clone(&max_in_flight);
+                let seen_tx = if req_idx == 0 {
+                    first_seen_tx.take()
+                } else {
+                    None
+                };
+                let release_rx = if req_idx == 0 {
+                    release_first_rx.take()
+                } else {
+                    None
+                };
+                handlers.push(tokio::spawn(async move {
+                    let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_in_flight.fetch_max(current, Ordering::SeqCst);
+                    let (read_half, mut write_half) = stream.into_split();
+                    write_half
+                        .write_all(b"{\"type\":\"daemon_hello\",\"version\":1}\n")
+                        .await
+                        .unwrap();
+                    let mut reader = BufReader::new(read_half);
+                    let mut frame = String::new();
+                    reader.read_line(&mut frame).await.unwrap();
+                    let msg: Value = serde_json::from_str(frame.trim()).unwrap();
+                    received.lock().unwrap().push(msg.clone());
+                    if let Some(tx) = seen_tx {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release_rx {
+                        let _ = rx.await;
+                    }
+                    let id = msg.get("id").and_then(Value::as_str).unwrap_or("1");
+                    let reply = json!({
+                        "type": "response",
+                        "id": id,
+                        "command": "worker_child_outcome",
+                        "success": true,
+                    });
+                    write_half
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .unwrap();
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                }));
             }
-            let id = msg.get("id").and_then(Value::as_str).unwrap_or("1");
-            let reply = json!({
-                "type": "response",
-                "id": id,
-                "command": "worker_child_outcome",
-                "success": true,
-            });
-            write_half
-                .write_all(format!("{reply}\n").as_bytes())
-                .await
-                .unwrap();
+            for handler in handlers {
+                handler.await.unwrap();
+            }
+            let _ = all_done_tx.send(());
         }
     });
 
@@ -4012,13 +4052,14 @@ async fn publish_child_outcome_retries_after_failure_and_serializes_concurrent_u
         let inner = Arc::clone(&sessions.inner);
         let record = Arc::clone(&record);
         async move {
-            inner.publish_child_outcome(&record).await;
+            assert!(inner.publish_child_outcome_once(&record).await);
         }
     });
     first_seen_rx.await.unwrap();
 
-    // While the "running" RPC is still in flight, transition to "completed" and
-    // launch a concurrent publish.
+    // While the "running" RPC is held open (and the concurrent accept loop is
+    // free to accept connection #2), transition to "completed" and launch a
+    // concurrent publish.
     {
         let mut guard = record.lock().await;
         guard.run.apply(RunEvent::IdleRead {
@@ -4029,21 +4070,31 @@ async fn publish_child_outcome_retries_after_failure_and_serializes_concurrent_u
         let inner = Arc::clone(&sessions.inner);
         let record = Arc::clone(&record);
         async move {
-            inner.publish_child_outcome(&record).await;
+            assert!(inner.publish_child_outcome_once(&record).await);
         }
     });
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(
         received.lock().unwrap().len(),
         1,
-        "second publish must wait behind the first publish lock"
+        "second publish must block on outcome_publish_lock while first RPC is in flight"
+    );
+    assert_eq!(
+        max_in_flight.load(Ordering::SeqCst),
+        1,
+        "server must never observe overlapping publishes for the same child"
     );
 
     let _ = release_first_tx.send(());
     p1.await.unwrap();
     p2.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), all_done_rx)
+        .await
+        .expect("both serialized publishes handled")
+        .unwrap();
     server.await.unwrap();
 
+    assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
     let messages = received.lock().unwrap();
     let states: Vec<&str> = messages
         .iter()
@@ -4059,17 +4110,21 @@ async fn publish_child_outcome_retries_after_failure_and_serializes_concurrent_u
 
 #[cfg(unix)]
 #[tokio::test]
-async fn failed_settlement_outcome_publish_retries_automatically_without_further_transitions() {
+async fn republish_outcomes_after_registration_replays_settled_child_via_background_queue() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
 
     let dir = tempfile::tempdir().unwrap();
-    let socket_path = dir.path().join("mock-supervisor-retry.sock");
+    let socket_path = dir.path().join("mock-supervisor-republish.sock");
     let listener = UnixListener::bind(&socket_path).unwrap();
+    let (first_seen_tx, first_seen_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_first_tx, release_first_rx) = tokio::sync::oneshot::channel::<()>();
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Vec<Value>>();
     let server = tokio::spawn(async move {
         let mut received = Vec::new();
-        for attempt in 0..2 {
+        let mut first_seen_tx = Some(first_seen_tx);
+        let mut release_first_rx = Some(release_first_rx);
+        for req_idx in 0..2 {
             let (stream, _) = listener.accept().await.unwrap();
             let (read_half, mut write_half) = stream.into_split();
             write_half
@@ -4086,22 +4141,20 @@ async fn failed_settlement_outcome_publish_retries_automatically_without_further
                 .unwrap_or("1")
                 .to_string();
             received.push(msg);
-            let reply = if attempt == 0 {
-                json!({
-                    "type": "response",
-                    "id": id,
-                    "command": "worker_child_outcome",
-                    "success": false,
-                    "error": "transient failure",
-                })
-            } else {
-                json!({
-                    "type": "response",
-                    "id": id,
-                    "command": "worker_child_outcome",
-                    "success": true,
-                })
-            };
+            if req_idx == 0 {
+                if let Some(tx) = first_seen_tx.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_first_rx.take() {
+                    let _ = rx.await;
+                }
+            }
+            let reply = json!({
+                "type": "response",
+                "id": id,
+                "command": "worker_child_outcome",
+                "success": true,
+            });
             write_half
                 .write_all(format!("{reply}\n").as_bytes())
                 .await
@@ -4114,32 +4167,32 @@ async fn failed_settlement_outcome_publish_retries_automatically_without_further
     let sessions = SupervisorChildSessions::new(
         link,
         dir.path().join("agent"),
-        "parent-retry".to_string(),
+        "parent-repub".to_string(),
         Arc::new(crate::model_allowlist::ModelRefusalTelemetry::new(
             dir.path().join("agent"),
             true,
         )),
-        "tok-retry".to_string(),
+        "tok-repub".to_string(),
     );
     let mut run = RunState::admitted();
     run.apply(RunEvent::IdleRead {
         final_turn_error: None,
     });
     let record = Arc::new(Mutex::new(ChildRecord {
-        rlm_child_id: "c-retry".to_string(),
-        session_name: "retried".to_string(),
-        active_session_id: "a-retry".to_string(),
-        session_id: Some("s-retry".to_string()),
+        rlm_child_id: "c-repub".to_string(),
+        session_name: "repub".to_string(),
+        active_session_id: "a-repub".to_string(),
+        session_id: Some("s-repub".to_string()),
         session_dir: dir.path().to_string_lossy().to_string(),
         model: "p/m".to_string(),
-        label: "retried".to_string(),
+        label: "repub".to_string(),
         started_at_ms: 0,
         run,
         decision_child: false,
         answer_preview: Some("done".to_string()),
         answer_text: None,
         answer_captured: false,
-        replied_since_task: false,
+        replied_since_task: true,
         progress_note: None,
         tool_use_count: None,
         live_observation: None,
@@ -4149,40 +4202,59 @@ async fn failed_settlement_outcome_publish_retries_automatically_without_further
         factory_task_busy: None,
         refine_child: false,
         retirement: Retirement::live(),
-        session_file: Some(dir.path().join("retry.jsonl").to_string_lossy().to_string()),
+        session_file: Some(dir.path().join("repub.jsonl").to_string_lossy().to_string()),
         last_emitted_status: None,
         last_published_outcome: None,
         outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
-        outcome_retry_scheduled: false,
         rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
     }));
+    sessions
+        .inner
+        .children
+        .lock()
+        .await
+        .push(Arc::clone(&record));
 
-    // Single settlement publish: first RPC fails, background retry delivers the
-    // terminal `completed` outcome without any further child transitions.
-    // Seed a prior acknowledged outcome so we also prove an RPC failure clears
-    // the cached acknowledgement (allowing rollbacks to a prior state to ship).
-    record.lock().await.last_published_outcome = Some(PublishedChildOutcome {
-        active_session_id: "a-retry".to_string(),
-        session_file: Some(dir.path().join("retry.jsonl").to_string_lossy().to_string()),
-        session_id: Some("s-retry".to_string()),
-        outcome: pa_types::daemon::agent_roster::ChildOutcomeSummary {
-            task_state: "running".to_string(),
-            replied_since_task: false,
-            answer_preview: None,
-            error: None,
-        },
-    });
-    sessions.inner.publish_child_outcome(&record).await;
-    assert!(
-        record.lock().await.last_published_outcome.is_none(),
-        "failed RPC must clear prior cached acknowledgement"
+    // `emit_child_update` enqueues onto the background consumer and returns
+    // immediately even while the supervisor holds the first RPC open.
+    tokio::time::timeout(
+        Duration::from_millis(200),
+        sessions.inner.emit_child_update(&record),
+    )
+    .await
+    .expect("emit_child_update must not block on supervisor RPC");
+    first_seen_rx.await.unwrap();
+    let _ = release_first_tx.send(());
+
+    // Wait for the first delivery to commit its epoch-0 acknowledgement.
+    for _ in 0..100 {
+        if record.lock().await.last_published_outcome.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        record
+            .lock()
+            .await
+            .last_published_outcome
+            .as_ref()
+            .map(|p| p.epoch),
+        Some(0)
     );
+
+    // Simulating worker (re-)registration bumps the epoch and replays the
+    // settled outcome even though the child record itself did not change.
+    sessions.republish_outcomes_after_registration();
+
     let received = tokio::time::timeout(Duration::from_secs(3), done_rx)
         .await
-        .expect("automatic retry delivered within 3s")
+        .expect("republish delivered within 3s")
         .unwrap();
     server.await.unwrap();
     assert_eq!(received.len(), 2);
+    assert_eq!(received[0]["command"]["outcome"]["taskState"], "completed");
     assert_eq!(received[1]["command"]["outcome"]["taskState"], "completed");
     assert_eq!(received[1]["command"]["outcome"]["answerPreview"], "done");
+    assert_eq!(received[1]["command"]["outcome"]["repliedSinceTask"], true);
 }

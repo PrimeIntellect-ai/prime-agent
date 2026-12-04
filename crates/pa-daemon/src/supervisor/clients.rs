@@ -72,7 +72,7 @@ pub(crate) fn client_command_payload(
 impl Supervisor {
     /// Register the connection, serve it, then deregister and arm the
     /// owner-disconnect cleanup (TS socket `cleanup`) on every exit path.
-    pub(super) async fn handle_client(
+    pub(crate) async fn handle_client(
         self: Arc<Self>,
         stream: Box<dyn TransportStream>,
     ) -> Result<()> {
