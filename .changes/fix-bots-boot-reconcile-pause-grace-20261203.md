@@ -1,0 +1,1 @@
+- Bots: boot reconcile no longer pauses a running bot the moment the daemon catches it up after a restart or upgrade. The boot follower now waits the normal 2-minute pause grace, so connectors and due heartbeats settle before an idle bot pauses.
