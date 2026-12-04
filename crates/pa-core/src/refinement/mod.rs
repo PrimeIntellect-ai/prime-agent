@@ -607,6 +607,7 @@ fn scope_prefix(scope: HarnessScope, id: &str) -> String {
 pub mod executor;
 pub mod planner;
 pub mod ranking;
+pub mod wake_sleep;
 
 // Export the compact-text helper for the digest formatter.
 pub(crate) use compact_text as compact_harness_text;

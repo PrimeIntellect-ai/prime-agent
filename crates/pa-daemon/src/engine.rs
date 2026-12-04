@@ -5,6 +5,16 @@
 
 use std::sync::Arc;
 
+/// Outcome of admitting a refinement child on the engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefineChildAdmission {
+    /// One refinement child was admitted and its prompt released.
+    Spawned(String),
+    /// Admission was refused atomically under `refine_spawn_lock` because
+    /// conflicting work is already in flight.
+    Busy(String),
+}
+
 /// One parked refinement outcome's idle-boundary apply, with who
 /// triggered the refinement (`None` when the engine has nothing parked).
 pub type PendingRefineApply<'a> = std::pin::Pin<
@@ -525,6 +535,21 @@ pub trait SessionEngine: Send + Sync {
         source: pa_core::session_engine::refine::RefinementSource,
     ) -> Result<String> {
         let _ = (options, source);
+        anyhow::bail!("This session does not support refinement")
+    }
+
+    /// Atomically check that no conflicting child or refinement is running
+    /// and admit one wake-sleep refinement child.
+    ///
+    /// # Errors
+    ///
+    /// Errors when the engine does not support refinement, the session
+    /// build, or the spawn admission fails.
+    fn spawn_wake_sleep_refinement_child(
+        &self,
+        options: pa_core::session_engine::refine::RefineOptions,
+    ) -> Result<RefineChildAdmission> {
+        let _ = options;
         anyhow::bail!("This session does not support refinement")
     }
 

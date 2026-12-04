@@ -1,0 +1,1 @@
+- Added the wake-sleep refinement trigger: a pass starts on trajectory volume (1000 turns / 6 sessions / 8 MB, a 2 h floor, quiet-hours deferral, a 3 day idle floor), measured from the session logs, with an opt-in timer that is off by default (`wakeSleep.enabled` in the global settings).
