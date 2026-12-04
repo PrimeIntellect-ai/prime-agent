@@ -245,8 +245,10 @@ async fn cleanup_failed_pending_load(
     initial_active_session_id: &str,
     skip_if_unchanged: bool,
 ) {
-    loop {
-        let wait_target = {
+    // Bounded so even pathological continuous re-hosting terminates cleanly.
+    const MAX_REHOST_CLEANUP_STEPS: usize = 16;
+    for _ in 0..MAX_REHOST_CLEANUP_STEPS {
+        let action = {
             let mut guard = state.lock().await;
             let current = guard
                 .pending_load_active_session_id
@@ -263,18 +265,31 @@ async fn cleanup_failed_pending_load(
                 .get(&current)
                 .is_some_and(|rx| !*rx.borrow());
             if attach_in_flight {
-                Some(current)
+                (true, current)
             } else {
-                guard.pending_load_active_session_id = None;
-                drop(guard);
-                detach_daemon_session(link, &current).await;
-                return;
+                // Keep `pending_load_active_session_id` tracked across `detach`
+                // so any concurrent supersede (`B -> C`) while detaching is
+                // observed on re-check rather than dropped.
+                (false, current)
             }
         };
-        if let Some(target) = wait_target {
-            wait_for_rehost_attach(state, &target).await;
+        if action.0 {
+            wait_for_rehost_attach(state, &action.1).await;
+            continue;
+        }
+        let detached = action.1;
+        detach_daemon_session(link, &detached).await;
+        let mut guard = state.lock().await;
+        let unchanged = guard
+            .pending_load_active_session_id
+            .as_deref()
+            .is_none_or(|id| id == detached);
+        if unchanged {
+            guard.pending_load_active_session_id = None;
+            return;
         }
     }
+    state.lock().await.pending_load_active_session_id = None;
 }
 
 /// The session's stored conversation (`get_messages`).

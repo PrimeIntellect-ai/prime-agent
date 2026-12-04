@@ -4890,7 +4890,9 @@ mod tests {
         let _ = fake.expect(|_| Some(daemon_response("attach", None))).await;
 
         // Before `get_messages` fails, worker A re-hosts to B with an in-flight
-        // re-host attach watch.
+        // re-host attach watch. Once `expect` returns and drops the closure's
+        // captured receiver, `receiver_count()` is 1 (map entry only) until
+        // `wait_for_rehost_attach` clones it and blocks on B (`>= 2`).
         let state_for_b = Arc::clone(&state_arc);
         let _ = fake
             .expect(move |cmd| {
@@ -4913,9 +4915,16 @@ mod tests {
             })
             .await;
 
-        // While cleanup is waiting on B's re-host attach, a chained re-host
-        // moves `pending_load_active_session_id` from B -> C before B settles.
-        tokio::task::yield_now().await;
+        // Wait deterministically until `wait_for_rehost_attach` has cloned B's
+        // watch receiver (receiver_count jumps from 1 -> 2), proving cleanup is
+        // actively blocked on B before the chained B -> C supersede arrives.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while rehost_b_tx.receiver_count() < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("cleanup enters wait_for_rehost_attach on B");
         {
             let mut guard = state_arc.lock().await;
             assert_eq!(
@@ -4928,18 +4937,42 @@ mod tests {
             guard.pending_rehost_attach.remove("daemon-load-b");
         }
 
-        // Cleanup must re-resolve to C and detach C (NOT stale B!).
-        let detach_cmd = fake
-            .expect(|cmd| {
+        // Cleanup must re-resolve to C and detach C (NOT stale B!). Also
+        // verify a supersede arriving *during* detach (`C -> D`) stays tracked
+        // and triggers a follow-up detach for D before clearing the slot.
+        let state_for_d = Arc::clone(&state_arc);
+        let detach_c = fake
+            .expect(move |cmd| {
                 assert!(matches!(
                     cmd,
                     DaemonCommand::Detach { active_session_id: Some(id), .. }
                         if id == "daemon-load-c"
                 ));
+                let mut guard = state_for_d
+                    .try_lock()
+                    .expect("state free while detach is in flight");
+                assert_eq!(
+                    guard.pending_load_active_session_id.as_deref(),
+                    Some("daemon-load-c"),
+                    "pending_load_active_session_id must stay tracked across detach"
+                );
+                guard.pending_load_active_session_id = Some("daemon-load-d".to_string());
                 Some(daemon_response("detach", None))
             })
             .await;
-        assert!(matches!(detach_cmd, DaemonCommand::Detach { .. }));
+        assert!(matches!(detach_c, DaemonCommand::Detach { .. }));
+
+        let detach_d = fake
+            .expect(|cmd| {
+                assert!(matches!(
+                    cmd,
+                    DaemonCommand::Detach { active_session_id: Some(id), .. }
+                        if id == "daemon-load-d"
+                ));
+                Some(daemon_response("detach", None))
+            })
+            .await;
+        assert!(matches!(detach_d, DaemonCommand::Detach { .. }));
 
         let res = tokio::time::timeout(std::time::Duration::from_secs(2), task)
             .await
