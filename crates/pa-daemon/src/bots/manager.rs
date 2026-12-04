@@ -1977,6 +1977,33 @@ impl BotManager {
         match sandbox.status {
             BotStatus::Running => Ok(Some(sandbox)),
             BotStatus::Paused => self.resume_until_running(record, &sandbox, deadline).await,
+            // A restore a previous wake left behind gets the same
+            // per-restore cap as a fresh one, so one stuck retained
+            // restore cannot hold every wake for the whole budget. Only
+            // a bot with a checkpoint lands here: without one, the
+            // `Creating` sandbox below is a cold boot and keeps the full
+            // budget.
+            BotStatus::Creating if record.checkpoint_id.is_some() => {
+                let started = Instant::now();
+                let attempt_deadline = deadline.min(started + self.checkpoint_restore_timeout);
+                match self
+                    .poll_until_running(&sandbox.id, attempt_deadline)
+                    .await?
+                {
+                    PollOutcome::Running(running) => Ok(Some(running)),
+                    PollOutcome::Ended => Ok(None),
+                    PollOutcome::TimedOut => {
+                        let checkpoint = record.checkpoint_id.clone().unwrap_or_default();
+                        match self
+                            .abandon_stuck_restore(record, &sandbox.id, &checkpoint, started)
+                            .await?
+                        {
+                            Some(running) => Ok(Some(running)),
+                            None => Ok(None),
+                        }
+                    }
+                }
+            }
             _ => match self.poll_until_running(&sandbox.id, deadline).await? {
                 PollOutcome::Running(running) => Ok(Some(running)),
                 PollOutcome::Ended => Ok(None),
@@ -2015,6 +2042,18 @@ impl BotManager {
                     | PlatformError::ServiceUnavailable(_)
                     | PlatformError::Conflict(_),
                 ) => {
+                    // A lookup that keeps failing cannot show progress
+                    // either: the stuck-resume cap bounds this arm too,
+                    // and a status that stays unknown never deletes the
+                    // sandbox — the error surfaces and the next wake
+                    // retries.
+                    if Instant::now() >= resume_deadline {
+                        let elapsed = started.elapsed().as_secs_f32();
+                        bail!(
+                            "bot sandbox {} did not answer within {elapsed:.1}s of its resume",
+                            sandbox.id
+                        );
+                    }
                     sleep_poll(started, deadline).await?;
                     continue;
                 }
@@ -2137,6 +2176,12 @@ impl BotManager {
                 return Err(error).context("check the sandbox before the checkpoint fallback")
             }
         }
+        // That look narrows the race to the single call between it and
+        // the delete below. The platform offers no conditional delete,
+        // so a resume finishing exactly inside that window can still be
+        // traded — the same residue every delete-then-restore fallback
+        // here carries; only a platform-side conditional transition can
+        // close it.
         // The checkpoint outlives the sandbox, so the stuck one can go; a
         // missing one already did. A delete that still fails keeps the
         // sandbox and fails the wake: a second live sandbox beside the
@@ -2620,50 +2665,76 @@ impl BotManager {
                 let checkpoint_id = checkpoint
                     .map(|checkpoint| checkpoint.id.clone())
                     .unwrap_or_default();
-                let stuck = match self.platform.get(&created.id).await {
-                    Ok(current) if current.status == BotStatus::Running => {
-                        return Ok(current);
-                    }
-                    Ok(current) => current.status,
-                    // A sandbox the platform no longer lists cannot have
-                    // started: the abandon path's delete treats its
-                    // `NotFound` as success.
-                    Err(PlatformError::NotFound(_)) => BotStatus::Stopped,
-                    // A failed lookup cannot tell a stuck restore from one
-                    // that just started: keep the sandbox recorded and fail
-                    // the wake, so the next wake looks again instead of
-                    // deleting a live one.
-                    Err(error) => return Err(error.into()),
-                };
-                let elapsed = attempt_started.elapsed().as_secs_f32();
-                eprintln!(
-                    "pa-daemon: bot {}: checkpoint {checkpoint_id} restore stuck in {} after \
-                     {elapsed:.1}s; deleting and trying the next-older checkpoint",
-                    record.bot_id,
-                    stuck.as_str()
-                );
-                // A delete that fails keeps the sandbox recorded and
-                // fails the wake: a second live sandbox beside the stuck
-                // one would leak and collide, and the next wake retries.
-                match retry(|| self.platform.delete(&created.id)).await {
-                    Ok(()) | Err(PlatformError::NotFound(_)) => {}
-                    Err(error) => {
-                        return Err(error)
-                            .context("delete the sandbox stuck restoring a checkpoint");
-                    }
+                // The stuck attempt is gone and the error is not
+                // transient: the caller walks on to the next-older
+                // candidate in this same wake.
+                match self
+                    .abandon_stuck_restore(record, &created.id, &checkpoint_id, attempt_started)
+                    .await?
+                {
+                    Some(running) => Ok(running),
+                    None => bail!(
+                        "bot sandbox {} did not finish restoring checkpoint {checkpoint_id} \
+                         within {:.1}s",
+                        created.id,
+                        attempt_started.elapsed().as_secs_f32()
+                    ),
                 }
-                // The stuck attempt is gone, so the record loses it and
-                // the error is not transient: the caller walks on to the
-                // next-older candidate in this same wake.
-                lose_sandbox(record);
-                *record = self.commit(record)?;
-                bail!(
-                    "bot sandbox {} did not finish restoring checkpoint {checkpoint_id} \
-                     within {elapsed:.1}s",
-                    created.id
-                )
             }
         }
+    }
+
+    /// Abandon a restore whose sandbox never ran: one final look — it
+    /// may have just started — then delete (a `NotFound` already did),
+    /// drop its queued guest auth, lose the sandbox, and commit.
+    /// `Ok(Some)` returns a sandbox that reached `Running` after all;
+    /// `Ok(None)` abandoned the attempt, so the caller walks on to the
+    /// next-older candidate; `Err` keeps the sandbox recorded: a failed
+    /// lookup cannot tell a live restore from a stuck one, and a failed
+    /// delete must not leave a second live sandbox beside it.
+    async fn abandon_stuck_restore(
+        &self,
+        record: &mut BotRecord,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        started: Instant,
+    ) -> Result<Option<BotSandbox>> {
+        let stuck = match self.platform.get(sandbox_id).await {
+            Ok(current) if current.status == BotStatus::Running => return Ok(Some(current)),
+            Ok(current) => current.status,
+            // A sandbox the platform no longer lists cannot have
+            // started: the delete below treats its `NotFound` as
+            // success.
+            Err(PlatformError::NotFound(_)) => BotStatus::Stopped,
+            // A failed lookup cannot tell a stuck restore from one that
+            // just started: keep the sandbox recorded and fail the wake,
+            // so the next wake looks again instead of deleting a live
+            // one.
+            Err(error) => return Err(error.into()),
+        };
+        let elapsed = started.elapsed().as_secs_f32();
+        eprintln!(
+            "pa-daemon: bot {}: checkpoint {checkpoint_id} restore stuck in {} after \
+             {elapsed:.1}s; deleting and trying the next-older checkpoint",
+            record.bot_id,
+            stuck.as_str()
+        );
+        // A delete that fails keeps the sandbox recorded and fails the
+        // wake: a second live sandbox beside the stuck one would leak
+        // and collide, and the next wake retries.
+        match retry(|| self.platform.delete(sandbox_id)).await {
+            Ok(()) | Err(PlatformError::NotFound(_)) => {}
+            Err(error) => {
+                return Err(error).context("delete the sandbox stuck restoring a checkpoint");
+            }
+        }
+        // The queued guest auth matched only this sandbox's header rules:
+        // it goes with the sandbox, or a run of abandoned restores grows
+        // the map without bound.
+        lock(&self.guest_auth).remove(sandbox_id);
+        lose_sandbox(record);
+        *record = self.commit(record)?;
+        Ok(None)
     }
 
     /// Install this binary's version when the guest runs another one, then

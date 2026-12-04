@@ -136,6 +136,12 @@ pub(crate) struct FakeState {
     /// `get` answers a transport error for sandboxes still `Creating`:
     /// neither the poll nor the restore's final lookup can see it.
     pub fail_get_when_creating: bool,
+    /// Lookups of a sandbox fail once its resume was accepted but never
+    /// finished: the resume loop cannot see the sandbox at all.
+    pub fail_get_after_stuck_resume: bool,
+    /// The sandboxes whose accepted resume never finished and whose
+    /// lookups now fail.
+    pub unreachable_resumes: std::collections::HashSet<String>,
     /// `durable_checkpoint` finishes a stuck resume first: the sandbox
     /// reaches `Running` while the fallback verifies the checkpoint.
     pub resume_finishes_during_fallback: bool,
@@ -310,6 +316,9 @@ impl BotPlatform for FakePlatform {
             if state.fail_get_when_creating && sandbox.status == BotStatus::Creating {
                 return Err(PlatformError::Transient("connection reset".into()));
             }
+            if state.unreachable_resumes.contains(sandbox_id) {
+                return Err(PlatformError::Transient("connection reset".into()));
+            }
             // A resume the platform accepted but cannot finish leaves the
             // sandbox paused with the failure's message.
             if sandbox.status == BotStatus::Paused {
@@ -403,6 +412,9 @@ impl BotPlatform for FakePlatform {
                 // leaves Paused and reports no failure.
                 let mut sandbox = state.sandbox(sandbox_id)?.clone();
                 sandbox.error_message = None;
+                if state.fail_get_after_stuck_resume {
+                    state.unreachable_resumes.insert(sandbox_id.to_string());
+                }
                 return Ok(sandbox);
             }
             if state.stuck_resume_error.is_some() {
@@ -3063,6 +3075,90 @@ async fn a_capped_candidate_list_still_prunes_the_recorded_checkpoints() {
         record.checkpoint_id.as_deref(),
         Some(newest.as_str()),
         "the hung newest checkpoint stays the head"
+    );
+}
+
+/// Lookups that keep failing during an accepted resume stop at the
+/// stuck-resume cap without deleting the sandbox: a status that stays
+/// unknown is never traded for a checkpoint, and the error surfaces.
+#[tokio::test]
+async fn failed_lookups_during_a_resume_stop_at_the_cap() {
+    let (_dir, platform, mut manager) = setup();
+    // A runtime id, so no test fixture string reads as a key.
+    let bot = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    manager.set_restore_timeouts(Duration::from_millis(50), Duration::from_millis(50));
+    manager.spawn(&spec(&bot)).await.unwrap();
+    let paused = manager.pause(&bot).await.unwrap();
+    let sandbox_id = paused.sandbox_id.clone().unwrap();
+    // The resume is accepted, and every lookup of the sandbox fails
+    // from then on.
+    platform.state().stuck_resume_paused = true;
+    platform.state().fail_get_after_stuck_resume = true;
+
+    let error = manager.ensure_running(&bot).await.unwrap_err();
+
+    let error = format!("{error:#}");
+    assert!(
+        error.contains("did not answer within"),
+        "the lookup error surfaces: {error}"
+    );
+    assert_eq!(
+        platform.state().sandboxes[&sandbox_id].status,
+        BotStatus::Paused,
+        "a status that stays unknown never deletes the sandbox"
+    );
+    assert_eq!(platform.state().creates.len(), 1, "no restore ran");
+    let record = manager.get(&bot).unwrap();
+    assert_eq!(record.sandbox_id.as_deref(), Some(sandbox_id.as_str()));
+    assert_eq!(record.status, BotStatus::Paused);
+}
+
+/// A restore a previous wake left behind — its sandbox sits `Creating`
+/// on the platform — gets the same per-restore cap and
+/// delete-and-fallback as a fresh one, so it cannot hold every wake for
+/// the whole budget.
+#[tokio::test]
+async fn a_retained_stuck_restore_is_capped_and_replaced() {
+    let (_dir, platform, mut manager) = setup();
+    // A runtime id, so no test fixture string reads as a key.
+    let bot = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    manager.set_restore_timeouts(Duration::from_millis(50), Duration::from_millis(50));
+    manager.spawn(&spec(&bot)).await.unwrap();
+    let checkpoint = manager.pause(&bot).await.unwrap().checkpoint_id.unwrap();
+    manager.ensure_running(&bot).await.unwrap();
+    let sandbox_id = manager.get(&bot).unwrap().sandbox_id.unwrap();
+    // The paused sandbox ends, and a previous wake's restore of the
+    // checkpoint crashed mid-boot: its sandbox stays Creating on the
+    // platform, found by label.
+    platform
+        .state()
+        .sandboxes
+        .get_mut(&sandbox_id)
+        .unwrap()
+        .status = BotStatus::Stopped;
+    let labels = vec![BOT_LABEL.to_string(), bot_label(&bot)];
+    let retained = platform.add_sandbox("helper", labels);
+    platform
+        .state()
+        .sandboxes
+        .get_mut(&retained)
+        .unwrap()
+        .status = BotStatus::Creating;
+
+    let woken = manager.ensure_running(&bot).await.unwrap();
+
+    let creates = platform.state().creates.clone();
+    assert_eq!(
+        creates.last().unwrap().checkpoint_id.as_deref(),
+        Some(checkpoint.as_str()),
+        "the checkpoint restores in the same wake"
+    );
+    assert_eq!(woken.status, BotStatus::Running);
+    assert_ne!(woken.sandbox_id.as_deref(), Some(retained.as_str()));
+    assert_eq!(
+        platform.state().sandboxes[&retained].status,
+        BotStatus::Stopped,
+        "the retained stuck restore is deleted after the cap"
     );
 }
 
