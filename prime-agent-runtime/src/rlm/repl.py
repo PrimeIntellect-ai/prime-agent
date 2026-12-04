@@ -651,9 +651,10 @@ def _request_interrupt(target: str | None) -> None:
             return
     # SIGINT must land on the main thread, where cells execute. POSIX sends it
     # via signal.pthread_kill; Windows lacks pthread_kill, so _thread.interrupt_main
-    # trips the same main-thread _sigint_handler (breaking pure-Python sync cells,
-    # Windows time.sleep, and the finishing repr/drain while preserving
-    # _sigint_targets revalidation and snapshot/restore SIGINT parking).
+    # trips the same main-thread _sigint_handler (breaking pure-Python sync cells
+    # and the finishing repr/drain while preserving _sigint_targets revalidation
+    # and snapshot/restore SIGINT parking). It only sets the pending flag, so a
+    # blocking call such as time.sleep breaks only once it returns.
     if hasattr(signal, "pthread_kill"):
         signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
     else:
