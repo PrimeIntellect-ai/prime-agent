@@ -28,13 +28,27 @@ fn suspended_queue_renders_resume_hint_even_when_lanes_are_empty() {
         suspended: true,
         ..QueuedMessages::default()
     };
-    let rows = render_queue_with_follow_up(&theme(), &queue, "Alt+Up", "Alt+Enter", 100);
+    let rows = render_queue_with_follow_up(&theme(), &queue, "Alt+Up", Some("Alt+Enter"), 100);
     assert_eq!(rows.len(), 2, "leading spacer + suspension notice row");
     let text: String = rows[1].iter().map(|s| s.content.as_str()).collect();
     assert!(text.contains("Queued input suspended"), "got: {text}");
     assert!(
         text.contains("follow-up (Alt+Enter) to resume"),
         "got: {text}"
+    );
+
+    // Unbound followUp key must never advertise a disabled default shortcut.
+    let unbound = render_queue_with_follow_up(&theme(), &queue, "Alt+Up", None, 100);
+    assert_eq!(unbound.len(), 2);
+    let unbound_text: String = unbound[1].iter().map(|s| s.content.as_str()).collect();
+    assert!(
+        unbound_text.contains("Queued input suspended · resume queued input to continue"),
+        "got: {unbound_text}"
+    );
+    assert!(!unbound_text.contains("Alt+Enter"), "got: {unbound_text}");
+    assert!(
+        !unbound_text.contains("Option+Enter"),
+        "got: {unbound_text}"
     );
 }
 

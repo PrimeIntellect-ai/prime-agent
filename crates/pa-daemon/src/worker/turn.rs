@@ -127,6 +127,11 @@ impl TurnRunner {
                 // the idle notify, so a waiter never sees a session whose
                 // refinement is still parked.
                 self.apply_parked_refine_replies().await;
+                // Entering the idle park can make a previously-armed
+                // `queued_input_suspended` gate observable (suppressed while
+                // `core.busy` was true so follow-ups are only prompted once
+                // `handle_prompt` can actually resume admission).
+                let _ = crate::worker::summary::emit_action_update_fresh(&self.core, &self.events);
                 self.idle_notify.notify_waiters();
                 // A held inbox row (`SessionCore::inbox_wake_hold`) is not
                 // idle: no activity stamp, no kernel release. It wakes the

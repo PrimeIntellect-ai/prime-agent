@@ -271,17 +271,24 @@ pub fn render_queue(
     width: usize,
 ) -> Vec<Line> {
     let default_follow_up = crate::keybindings::format_key_text("alt+enter");
-    render_queue_with_follow_up(theme, queue, browse_key, &default_follow_up, width)
+    render_queue_with_follow_up(
+        theme,
+        queue,
+        browse_key,
+        Some(default_follow_up.as_str()),
+        width,
+    )
 }
 
-/// Render the queued-message strip with explicit `browse_key` and `follow_up_key`
-/// labels (the follow-up key explains how to resume when queued input is suspended).
+/// Render the queued-message strip with explicit `browse_key` and optional
+/// `follow_up_key` labels (`None` when `app.message.followUp` is unbound so the
+/// suspension hint never advertises a disabled shortcut).
 #[must_use]
 pub fn render_queue_with_follow_up(
     theme: &Theme,
     queue: &QueuedMessages,
     browse_key: &str,
-    follow_up_key: &str,
+    follow_up_key: Option<&str>,
     width: usize,
 ) -> Vec<Line> {
     if queue.is_empty() && queue.starting.is_none() && !queue.suspended {
@@ -305,9 +312,12 @@ pub fn render_queue_with_follow_up(
         rows.push(condensed_row(theme, &counts, width));
     }
     if queue.suspended {
-        let note = format!(
-            "\u{26a0} Queued input suspended · send a follow-up ({follow_up_key}) to resume"
-        );
+        let note = match follow_up_key.filter(|key| !key.is_empty()) {
+            Some(key) => {
+                format!("\u{26a0} Queued input suspended · send a follow-up ({key}) to resume")
+            }
+            None => "\u{26a0} Queued input suspended · resume queued input to continue".to_string(),
+        };
         let line: crate::Line = vec![
             crate::Span::raw(" ".repeat(width.min(1))),
             crate::Span::styled(note, theme.fg_style(ThemeColor::Warning)),
