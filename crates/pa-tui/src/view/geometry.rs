@@ -375,7 +375,6 @@ mod tests {
             6 => tool_card().prop_map(|card| ChatEntry::Tool(Box::new(card))),
             1 => markdown_text().prop_map(|message| {
                 ChatEntry::AgentMessage(Box::new(AgentMessageRow {
-                    direction: AgentMessageDirection::Received,
                     counterpart: "lane".to_string(),
                     message,
                 }))
