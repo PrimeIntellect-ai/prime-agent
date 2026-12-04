@@ -43,6 +43,18 @@ const RETRY_ATTEMPTS: u32 = 10;
 /// How many bots the boot reconcile settles at once: the per-bot platform
 /// calls run with small bounded concurrency instead of one at a time.
 const BOOT_RECONCILE_BOTS_AT_ONCE: usize = 4;
+/// How long one checkpoint restore may sit `Creating` (pending or
+/// provisioning) before the sandbox is deleted and the next-older durable
+/// checkpoint is tried: a single hung restore must not burn the whole wake
+/// budget on one candidate. A cold image boot is never capped this short.
+const CHECKPOINT_RESTORE_TIMEOUT: Duration = Duration::from_mins(3);
+/// How long a resume the platform accepted but never finished may sit
+/// `Paused` before the sandbox is traded for its verified durable
+/// checkpoint, exactly like a resume the platform refused.
+const RESUME_STUCK_TIMEOUT: Duration = Duration::from_mins(3);
+/// How many checkpoints one wake tries to restore, newest first: the
+/// per-restore timeout bounds the time, this bounds the platform calls.
+const MAX_RESTORE_CANDIDATES: usize = 10;
 
 /// The guest settings merge, run by the bootstrap script through the
 /// `BOT_SETTINGS_PY` environment variable. It writes the owner's
@@ -435,6 +447,12 @@ pub struct BotManager {
     /// One client for the relay's registration and delete endpoints,
     /// built once (a per-call client buys nothing).
     relay_client: Option<reqwest::Client>,
+    /// One checkpoint restore's poll cap ([`CHECKPOINT_RESTORE_TIMEOUT`]);
+    /// tests shrink it so the timeout path runs in milliseconds.
+    checkpoint_restore_timeout: Duration,
+    /// A stuck resume's poll cap ([`RESUME_STUCK_TIMEOUT`]); tests shrink
+    /// it likewise.
+    resume_stuck_timeout: Duration,
 }
 
 impl BotManager {
@@ -476,7 +494,21 @@ impl BotManager {
                     error
                 })
                 .ok(),
+            checkpoint_restore_timeout: CHECKPOINT_RESTORE_TIMEOUT,
+            resume_stuck_timeout: RESUME_STUCK_TIMEOUT,
         })
+    }
+
+    /// Shrink the restore and stuck-resume timeouts so tests exercise the
+    /// timeout paths in milliseconds instead of minutes.
+    #[cfg(test)]
+    pub(crate) fn set_restore_timeouts(
+        &mut self,
+        checkpoint_restore: Duration,
+        resume_stuck: Duration,
+    ) {
+        self.checkpoint_restore_timeout = checkpoint_restore;
+        self.resume_stuck_timeout = resume_stuck;
     }
 
     /// Every known bot.
@@ -1181,9 +1213,15 @@ impl BotManager {
         let mut record = self.record(bot_id)?;
         let mut sandbox = self.resolve_existing(&mut record).await?;
         if let Some(found) = sandbox.take_if(|found| found.status == BotStatus::Creating) {
-            sandbox = self.poll_until_running(&found.id, deadline).await?;
-            if sandbox.is_none() {
-                lose_sandbox(&mut record);
+            match self.poll_until_running(&found.id, deadline).await? {
+                PollOutcome::Running(running) => sandbox = Some(running),
+                PollOutcome::Ended => lose_sandbox(&mut record),
+                PollOutcome::TimedOut => {
+                    return Err(anyhow!(
+                        "bot sandbox {} did not run within the operation budget",
+                        found.id
+                    ))
+                }
             }
         }
         let Some(sandbox) = sandbox else {
@@ -1939,7 +1977,14 @@ impl BotManager {
         match sandbox.status {
             BotStatus::Running => Ok(Some(sandbox)),
             BotStatus::Paused => self.resume_until_running(record, &sandbox, deadline).await,
-            _ => self.poll_until_running(&sandbox.id, deadline).await,
+            _ => match self.poll_until_running(&sandbox.id, deadline).await? {
+                PollOutcome::Running(running) => Ok(Some(running)),
+                PollOutcome::Ended => Ok(None),
+                PollOutcome::TimedOut => Err(anyhow!(
+                    "bot sandbox {} did not run within the operation budget",
+                    sandbox.id
+                )),
+            },
         }
     }
 
@@ -1956,6 +2001,11 @@ impl BotManager {
         };
         let mut retried = false;
         let started = Instant::now();
+        // A resume the platform accepted but never finishes must not hold
+        // the wake until the whole budget expires: past this cap the
+        // paused sandbox is traded for its verified durable checkpoint,
+        // exactly like a resume the platform refused.
+        let resume_deadline = deadline.min(started + self.resume_stuck_timeout);
         loop {
             let current = match self.platform.get(&sandbox.id).await {
                 Ok(current) => current,
@@ -2005,6 +2055,28 @@ impl BotManager {
                     baseline = again.error_message;
                 }
                 _ => {}
+            }
+            // The sandbox sits in a non-terminal state the resume never
+            // finishes (`Paused` with no failure, the accepted 202 that
+            // goes nowhere): past the cap it gets the same trade a
+            // refused resume gets. [`fall_back_to_durable_checkpoint`]
+            // deletes it only once the newest checkpoint is verified
+            // durable, so a still-uploading one keeps the sandbox.
+            if Instant::now() >= resume_deadline {
+                let elapsed = started.elapsed().as_secs_f32();
+                eprintln!(
+                    "pa-daemon: bot {}: resume stuck in {} after {elapsed:.1}s; checking durable \
+                     checkpoint fallback",
+                    record.bot_id,
+                    current.status.as_str()
+                );
+                let error = anyhow!(
+                    "bot sandbox {} did not resume within {elapsed:.1}s",
+                    sandbox.id
+                );
+                return self
+                    .fall_back_to_durable_checkpoint(record, sandbox, error)
+                    .await;
             }
             sleep_poll(started, deadline).await?;
         }
@@ -2116,17 +2188,15 @@ impl BotManager {
         Some(newest.id.clone())
     }
 
-    async fn poll_until_running(
-        &self,
-        sandbox_id: &str,
-        deadline: Instant,
-    ) -> Result<Option<BotSandbox>> {
+    async fn poll_until_running(&self, sandbox_id: &str, deadline: Instant) -> Result<PollOutcome> {
         let started = Instant::now();
         loop {
             match self.platform.get(sandbox_id).await {
-                Ok(current) if current.status == BotStatus::Running => return Ok(Some(current)),
-                Ok(current) if current.status.is_terminal() => return Ok(None),
-                Err(PlatformError::NotFound(_)) => return Ok(None),
+                Ok(current) if current.status == BotStatus::Running => {
+                    return Ok(PollOutcome::Running(current))
+                }
+                Ok(current) if current.status.is_terminal() => return Ok(PollOutcome::Ended),
+                Err(PlatformError::NotFound(_)) => return Ok(PollOutcome::Ended),
                 Ok(_)
                 | Err(
                     PlatformError::Transient(_)
@@ -2134,6 +2204,13 @@ impl BotManager {
                     | PlatformError::Conflict(_),
                 ) => {}
                 Err(error) => return Err(error.into()),
+            }
+            // The deadline expiring is an outcome, not an error: a
+            // restore stuck past its own cap wants the caller's
+            // delete-and-fall-back path, which a poll error cannot ask
+            // for without looking like a platform fault.
+            if Instant::now() >= deadline {
+                return Ok(PollOutcome::TimedOut);
             }
             sleep_poll(started, deadline).await?;
         }
@@ -2267,23 +2344,68 @@ impl BotManager {
         }
     }
 
+    /// The checkpoints a restore tries, newest first: every durable one
+    /// the platform lists for the bot — the relay's self-pause freezes
+    /// some this daemon never records, and they are newer than the
+    /// recorded ones — then the recorded ones the listing missed (likely
+    /// already deleted; the metadata query skips them). The recorded
+    /// head keeps the first slot even while pending: it may hold state
+    /// newer than every durable checkpoint, and the restore skips it
+    /// through its metadata query without losing its place. Capped, so
+    /// a pathological run cannot spend the whole budget walking
+    /// candidates.
+    async fn restore_candidates(&self, record: &BotRecord) -> Vec<RestoreCandidate> {
+        let label = bot_label(&record.bot_id);
+        let listed = match retry(|| self.platform.list_checkpoints(&label)).await {
+            Ok(listed) => listed,
+            Err(error) => {
+                eprintln!(
+                    "pa-daemon: bot {}: checkpoint list failed ({error}); using the recorded ones",
+                    record.bot_id
+                );
+                Vec::new()
+            }
+        };
+        let mut durable: Vec<&BotCheckpoint> = listed
+            .iter()
+            .filter(|checkpoint| checkpoint.durable)
+            .collect();
+        // Newest first, the listing's own order breaking ties, so an
+        // intermediate outside pause is tried before the much older
+        // recorded ones.
+        durable.sort_by_key(|checkpoint| std::cmp::Reverse(checkpoint_millis(checkpoint)));
+        let mut candidates: Vec<RestoreCandidate> = Vec::new();
+        if let Some(head) = &record.checkpoint_id {
+            push_candidate(&mut candidates, head, listed_millis(&listed, head));
+        }
+        for checkpoint in durable {
+            push_candidate(
+                &mut candidates,
+                &checkpoint.id,
+                Some(checkpoint_millis(checkpoint)),
+            );
+        }
+        for id in record.older_checkpoint_ids.iter().rev() {
+            push_candidate(&mut candidates, id, listed_millis(&listed, id));
+        }
+        candidates.truncate(MAX_RESTORE_CANDIDATES);
+        candidates
+    }
+
     /// A new sandbox: restored from the newest durable checkpoint the
-    /// platform reports for the bot (an outside pause may have frozen one
-    /// this daemon never recorded), else from the recorded ones, else
-    /// booted from the image. A restore that may still be booting keeps
-    /// the checkpoint and fails, so the next wake finds that sandbox.
+    /// platform reports for the bot (an outside pause may have frozen
+    /// some this daemon never recorded), else from the recorded ones,
+    /// else booted from the image. A restore that may still be booting
+    /// keeps the checkpoint and fails, so the next wake finds that
+    /// sandbox; one stuck past its own cap is deleted and the
+    /// next-older candidate tried in the same wake.
     async fn acquire_new(&self, record: &mut BotRecord, deadline: Instant) -> Result<BotSandbox> {
         self.prefer_platform_checkpoint(record).await;
-        let candidates: Vec<String> = record
-            .checkpoint_id
-            .iter()
-            .chain(record.older_checkpoint_ids.iter().rev())
-            .cloned()
-            .collect();
-        for checkpoint in candidates {
+        let candidates = self.restore_candidates(record).await;
+        for candidate in &candidates {
             // The checkpoint's own metadata sets the restore mode: one a
             // pause froze holds memory and restores only with it.
-            let Some(meta) = self.platform.durable_checkpoint(&checkpoint).await? else {
+            let Some(meta) = self.platform.durable_checkpoint(&candidate.id).await? else {
                 continue;
             };
             match self.create(record, Some(&meta), deadline).await {
@@ -2293,7 +2415,7 @@ impl BotManager {
                     // because the restore may fall back past the newest
                     // durable one; a bot paused only by its guest never
                     // prunes on its own.
-                    if let Err(error) = self.prune_before(record, &checkpoint).await {
+                    if let Err(error) = self.prune_before(record, candidate, &candidates).await {
                         eprintln!(
                             "pa-daemon: bot {}: checkpoint prune failed: {error:#}",
                             record.bot_id
@@ -2429,13 +2551,79 @@ impl BotManager {
         if created.status == BotStatus::Running {
             return Ok(created);
         }
-        if let Some(running) = self.poll_until_running(&created.id, deadline).await? {
-            return Ok(running);
+        // One checkpoint restore gets its own cap, inside the wake's
+        // budget: a restore stuck `Creating` past it is deleted and the
+        // next-older durable checkpoint tried, instead of burning the
+        // whole budget on one hang. A cold image boot keeps the full
+        // budget: it has no checkpoint to fall back to.
+        let attempt_started = Instant::now();
+        let attempt_deadline = if checkpoint.is_some() {
+            deadline.min(attempt_started + self.checkpoint_restore_timeout)
+        } else {
+            deadline
+        };
+        let outcome = self
+            .poll_until_running(&created.id, attempt_deadline)
+            .await?;
+        match outcome {
+            PollOutcome::Running(running) => Ok(running),
+            // A cold image boot has nothing to fall back to: the ended
+            // sandbox is deleted and the wake fails, and a timeout
+            // surfaces like any other budget expiry.
+            PollOutcome::Ended if checkpoint.is_none() => {
+                retry(|| self.platform.delete(&created.id)).await?;
+                lose_sandbox(record);
+                *record = self.commit(record)?;
+                bail!("bot sandbox {} ended before it ran", created.id)
+            }
+            PollOutcome::TimedOut if checkpoint.is_none() => bail!(
+                "bot sandbox {} did not run within the operation budget",
+                created.id
+            ),
+            // A checkpoint restore whose sandbox died, or one that sat
+            // `Creating` past its cap: one more look before the attempt
+            // is abandoned, in case it reached `Running` between the
+            // poll's last look and its verdict.
+            PollOutcome::Ended | PollOutcome::TimedOut => {
+                let checkpoint_id = checkpoint
+                    .map(|checkpoint| checkpoint.id.clone())
+                    .unwrap_or_default();
+                let stuck = match self.platform.get(&created.id).await {
+                    Ok(current) if current.status == BotStatus::Running => {
+                        return Ok(current);
+                    }
+                    Ok(current) => current.status,
+                    Err(_) => created.status,
+                };
+                let elapsed = attempt_started.elapsed().as_secs_f32();
+                eprintln!(
+                    "pa-daemon: bot {}: checkpoint {checkpoint_id} restore stuck in {} after \
+                     {elapsed:.1}s; deleting and trying the next-older checkpoint",
+                    record.bot_id,
+                    stuck.as_str()
+                );
+                // A delete that fails keeps the sandbox recorded and
+                // fails the wake: a second live sandbox beside the stuck
+                // one would leak and collide, and the next wake retries.
+                match retry(|| self.platform.delete(&created.id)).await {
+                    Ok(()) | Err(PlatformError::NotFound(_)) => {}
+                    Err(error) => {
+                        return Err(error)
+                            .context("delete the sandbox stuck restoring a checkpoint");
+                    }
+                }
+                // The stuck attempt is gone, so the record loses it and
+                // the error is not transient: the caller walks on to the
+                // next-older candidate in this same wake.
+                lose_sandbox(record);
+                *record = self.commit(record)?;
+                bail!(
+                    "bot sandbox {} did not finish restoring checkpoint {checkpoint_id} \
+                     within {elapsed:.1}s",
+                    created.id
+                )
+            }
         }
-        retry(|| self.platform.delete(&created.id)).await?;
-        lose_sandbox(record);
-        *record = self.commit(record)?;
-        bail!("bot sandbox {} ended before it ran", created.id)
     }
 
     /// Install this binary's version when the guest runs another one, then
@@ -3262,21 +3450,53 @@ impl BotManager {
 
     /// Delete the recorded checkpoints older than `restored`, the one the
     /// bot now runs from. Anything newer stays: it may still be uploading
-    /// or may have refused to restore.
-    async fn prune_before(&self, record: &mut BotRecord, restored: &str) -> Result<()> {
+    /// or may have refused to restore. A restored candidate the record
+    /// knows keeps the position-based prune (the recorded list is
+    /// chronological); one only the platform listed (an outside pause's,
+    /// never recorded) prunes by creation time instead, because the
+    /// record's own order says nothing about where it sits. A candidate
+    /// of unknown age prunes nothing.
+    async fn prune_before(
+        &self,
+        record: &mut BotRecord,
+        restored: &RestoreCandidate,
+        candidates: &[RestoreCandidate],
+    ) -> Result<()> {
         let order: Vec<String> = record
             .older_checkpoint_ids
             .iter()
             .chain(record.checkpoint_id.iter())
             .cloned()
             .collect();
-        let Some(index) = order.iter().position(|id| id == restored) else {
+        if let Some(index) = order.iter().position(|id| id == &restored.id) {
+            if index == 0 {
+                return Ok(());
+            }
+            let stale: Vec<String> = record.older_checkpoint_ids.drain(..index).collect();
+            lock(&self.registry).add_orphans(&stale)?;
+            *record = self.commit(record)?;
+            return self.delete_orphans(stale).await;
+        }
+        let Some(restored_millis) = restored.millis else {
             return Ok(());
         };
-        if index == 0 {
+        // Only the head's older list is pruned, never the head itself:
+        // the head is the recorded newest (or a pending head newer than
+        // every durable checkpoint), and both outrank a platform-only
+        // restore.
+        let stale: Vec<String> = record
+            .older_checkpoint_ids
+            .iter()
+            .filter(|id| {
+                candidate_millis(candidates, id.as_str())
+                    .is_some_and(|millis| millis < restored_millis)
+            })
+            .cloned()
+            .collect();
+        if stale.is_empty() {
             return Ok(());
         }
-        let stale: Vec<String> = record.older_checkpoint_ids.drain(..index).collect();
+        record.older_checkpoint_ids.retain(|id| !stale.contains(id));
         lock(&self.registry).add_orphans(&stale)?;
         *record = self.commit(record)?;
         self.delete_orphans(stale).await
@@ -3930,6 +4150,51 @@ where
             result => return result,
         }
     }
+}
+
+/// What polling a sandbox for `Running` found. The deadline expiring is
+/// its own outcome — not an error — so a restore stuck past its cap can
+/// be told apart from a platform fault and get the delete-and-fall-back
+/// path.
+enum PollOutcome {
+    Running(BotSandbox),
+    Ended,
+    TimedOut,
+}
+
+/// One checkpoint a restore can try: its id, and its creation time in
+/// epoch milliseconds when the platform's listing reported it. `None`
+/// marks a recorded id the listing no longer returns — probably already
+/// deleted — which is never pruned against, since its age is unknown.
+struct RestoreCandidate {
+    id: String,
+    millis: Option<u64>,
+}
+
+/// Add `id` to `candidates` unless it is already there.
+fn push_candidate(candidates: &mut Vec<RestoreCandidate>, id: &str, millis: Option<u64>) {
+    if !candidates.iter().any(|candidate| candidate.id == id) {
+        candidates.push(RestoreCandidate {
+            id: id.to_string(),
+            millis,
+        });
+    }
+}
+
+/// A listed checkpoint's creation time by id.
+fn listed_millis(listed: &[BotCheckpoint], id: &str) -> Option<u64> {
+    listed
+        .iter()
+        .find(|checkpoint| checkpoint.id == id)
+        .map(checkpoint_millis)
+}
+
+/// A restore candidate's creation time by id.
+fn candidate_millis(candidates: &[RestoreCandidate], id: &str) -> Option<u64> {
+    candidates
+        .iter()
+        .find(|candidate| candidate.id == id)
+        .and_then(|candidate| candidate.millis)
 }
 
 /// Poll tightly during short boot and resume windows, then ease off (orbs `_fast_poll_delay`).
