@@ -654,6 +654,48 @@ impl SupervisorChildSessions {
         snapshots
     }
 
+    /// Session directories and optional durable session ids for every tracked
+    /// child — both live and deleted — so cumulative semantic-edge exports
+    /// retain retired children's ledgers and resolve `subagent_cancel` edges.
+    pub async fn semantic_edge_child_roots(&self) -> Vec<(PathBuf, Option<String>)> {
+        let mut seen = std::collections::HashSet::new();
+        let mut roots = Vec::new();
+        {
+            let children = self.inner.children.lock().await;
+            for record in children.iter() {
+                let record = record.lock().await;
+                if !record.session_dir.is_empty() {
+                    let dir = PathBuf::from(&record.session_dir);
+                    if seen.insert(dir.clone()) {
+                        roots.push((dir, record.session_id.clone()));
+                    }
+                }
+            }
+        }
+        let mut deleted: Vec<(String, PathBuf, Option<String>)> = self
+            .inner
+            .deleted_children
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter(|child| !child.session_dir.is_empty())
+            .map(|child| {
+                (
+                    child.rlm_child_id.clone(),
+                    PathBuf::from(&child.session_dir),
+                    child.session_id.clone(),
+                )
+            })
+            .collect();
+        deleted.sort_by(|left, right| left.0.cmp(&right.0));
+        for (_, dir, session_id) in deleted {
+            if seen.insert(dir.clone()) {
+                roots.push((dir, session_id));
+            }
+        }
+        roots
+    }
+
     /// Registry snapshot for the `agent_message` family view: no
     /// per-child worker refresh, so addressing never blocks.
     pub async fn child_identities(&self) -> Vec<RlmChildIdentity> {

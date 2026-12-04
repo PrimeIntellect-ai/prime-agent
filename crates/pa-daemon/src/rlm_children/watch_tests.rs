@@ -3775,3 +3775,113 @@ fn a_close_takes_over_a_delete_interrupted_before_its_kill_outcome() {
     assert!(retirement.apply(RetirementEvent::BeginClose));
     assert!(retirement.closed_by_parent());
 }
+
+#[tokio::test]
+async fn semantic_edge_child_roots_include_live_and_deleted_children() {
+    use super::retirement::{RetirementEvent, RetirementIntent};
+
+    let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
+    let child_subagents = Arc::new(FakeChildSubagents::default());
+    let (sessions, _kill_rx) = sessions_with_fake_child_subagents(
+        follow_up_tx,
+        0,
+        FakeKill::Success,
+        FakeChild::Unreachable,
+        child_subagents,
+    )
+    .await;
+
+    let live = Arc::new(tokio::sync::Mutex::new(ChildRecord {
+        rlm_child_id: "sub-live".to_string(),
+        session_name: "live".to_string(),
+        active_session_id: "active-live".to_string(),
+        session_id: Some("sess-live".to_string()),
+        session_dir: "/tmp/semantic-edges-live".to_string(),
+        model: String::new(),
+        label: "live".to_string(),
+        started_at_ms: 0,
+        run: RunState::admitted(),
+        decision_child: false,
+        answer_preview: None,
+        answer_text: None,
+        answer_captured: false,
+        replied_since_task: false,
+        progress_note: None,
+        tool_use_count: None,
+        live_observation: None,
+        direct_observation: Arc::new(Mutex::new(())),
+        notice_delivered: false,
+        factory: false,
+        factory_task_busy: None,
+        refine_child: false,
+        retirement: Retirement::live(),
+        session_file: None,
+        last_emitted_status: None,
+        rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+    }));
+    let deleted = Arc::new(tokio::sync::Mutex::new(ChildRecord {
+        rlm_child_id: "sub-deleted".to_string(),
+        session_name: "deleted".to_string(),
+        active_session_id: "active-deleted".to_string(),
+        session_id: Some("sess-deleted".to_string()),
+        session_dir: "/tmp/semantic-edges-deleted".to_string(),
+        model: String::new(),
+        label: "deleted".to_string(),
+        started_at_ms: 0,
+        run: RunState::admitted(),
+        decision_child: false,
+        answer_preview: None,
+        answer_text: None,
+        answer_captured: false,
+        replied_since_task: false,
+        progress_note: None,
+        tool_use_count: None,
+        live_observation: None,
+        direct_observation: Arc::new(Mutex::new(())),
+        notice_delivered: false,
+        factory: false,
+        factory_task_busy: None,
+        refine_child: false,
+        retirement: Retirement::live(),
+        session_file: None,
+        last_emitted_status: None,
+        rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+    }));
+    {
+        let mut children = sessions.inner.children.lock().await;
+        children.push(Arc::clone(&live));
+        children.push(Arc::clone(&deleted));
+    }
+
+    // Retire `deleted` through `finish_retirement`: it leaves `child_snapshots()`
+    // but must remain visible to `semantic_edge_child_roots()`.
+    {
+        let mut row = deleted.lock().await;
+        assert!(row.retirement.apply(RetirementEvent::BeginDelete));
+        assert!(row
+            .retirement
+            .apply(RetirementEvent::KillConfirmed(RetirementIntent::Delete {
+                was_running: true,
+            })));
+    }
+    sessions.inner.finish_retirement(&deleted).await;
+
+    let snapshots = sessions.child_snapshots().await;
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0]["id"], json!("sub-live"));
+
+    let roots = sessions.semantic_edge_child_roots().await;
+    assert_eq!(
+        roots,
+        vec![
+            (
+                PathBuf::from("/tmp/semantic-edges-live"),
+                Some("sess-live".to_string()),
+            ),
+            (
+                PathBuf::from("/tmp/semantic-edges-deleted"),
+                Some("sess-deleted".to_string()),
+            ),
+        ]
+    );
+}

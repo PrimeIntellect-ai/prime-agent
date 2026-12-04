@@ -448,6 +448,21 @@ pub trait SessionEngine: Send + Sync {
         Box::pin(async { Vec::new() })
     }
 
+    /// Fold this session's semantic-edge ledger (and any descendant child
+    /// ledgers) into a Verifiers `SemanticEdgeSet`.
+    fn semantic_edges_export(
+        &self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = pa_core::session_engine::semantic_edges::SemanticEdgeSet,
+                > + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async { pa_core::session_engine::semantic_edges::SemanticEdgeSet::default() })
+    }
+
     /// The connection-surface command catalog: prompt templates, then
     /// skills. Engines without a resource surface report none.
     fn connection_commands(

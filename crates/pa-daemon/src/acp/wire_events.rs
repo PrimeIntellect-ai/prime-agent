@@ -11,19 +11,29 @@ use serde::Deserialize as _;
 use serde_json::{json, Value};
 
 use super::meta::{prime_agent_meta, PrimeAgentCompactionMeta, PrimeAgentSessionMeta};
-use super::types::{AcpSessionUpdate, AcpToolKind, AcpToolStatus, TextBlock};
+use super::types::{AcpCost, AcpSessionUpdate, AcpToolKind, AcpToolStatus, TextBlock};
 
 /// Correlates streamed chunks with their owning assistant message (the
-/// daemon stream carries the delta on `assistantMessageEvent`) and bash
-/// output chunks with the run that produced them.
+/// daemon stream carries the delta on `assistantMessageEvent`), bash
+/// output chunks with the run that produced them, and session-level
+/// context-window / cumulative cost accounting for `usage_update` frames.
 #[derive(Debug, Default)]
 pub struct WireMappingState {
     next_assistant_message_sequence: u64,
     active_assistant_message_id: Option<String>,
     active_bash_run_id: Option<String>,
+    context_window: u64,
+    cumulative_cost_usd: f64,
+    has_cost: bool,
 }
 
 impl WireMappingState {
+    /// Update the live model context window used as `size` in `usage_update`
+    /// notifications.
+    pub fn set_context_window(&mut self, context_window: u64) {
+        self.context_window = context_window;
+    }
+
     fn start_assistant_message(&mut self) -> String {
         self.next_assistant_message_sequence += 1;
         let id = format!(
@@ -62,6 +72,38 @@ pub fn assistant_stop(event: &Value) -> Option<AssistantStop> {
         stop_reason: message
             .get("stopReason")
             .and_then(|value| pa_types::ai::StopReason::deserialize(value).ok()),
+    })
+}
+
+/// Token usage from one settled assistant `message_end` event.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AssistantUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_read_tokens: Option<u64>,
+    pub cached_write_tokens: Option<u64>,
+    pub total_tokens: u64,
+}
+
+/// Extract token usage from a valid assistant `message_end` event
+/// (skipping aborted and error stops, matching `pa_types::usage`).
+pub fn assistant_usage(event: &Value) -> Option<AssistantUsage> {
+    if event.get("type").and_then(Value::as_str) != Some("message_end") {
+        return None;
+    }
+    let message = event.get("message")?;
+    let usage = pa_types::usage::valid_assistant_usage(message)?;
+    let input_tokens = usage.get("input").and_then(Value::as_u64).unwrap_or(0);
+    let output_tokens = usage.get("output").and_then(Value::as_u64).unwrap_or(0);
+    let cached_read_tokens = usage.get("cacheRead").and_then(Value::as_u64);
+    let cached_write_tokens = usage.get("cacheWrite").and_then(Value::as_u64);
+    let total_tokens = pa_types::usage::calculate_context_tokens(&usage);
+    Some(AssistantUsage {
+        input_tokens,
+        output_tokens,
+        cached_read_tokens,
+        cached_write_tokens,
+        total_tokens,
     })
 }
 
@@ -117,15 +159,34 @@ pub fn wire_updates(event: &Value, state: &mut WireMappingState) -> Vec<AcpSessi
             }
         }
         "message_end" => {
-            if event
-                .get("message")
-                .and_then(|message| message.get("role"))
-                .and_then(Value::as_str)
-                == Some("assistant")
-            {
-                state.active_assistant_message_id = None;
+            let mut updates = Vec::new();
+            if let Some(message) = event.get("message") {
+                if message.get("role").and_then(Value::as_str) == Some("assistant") {
+                    state.active_assistant_message_id = None;
+                    if let Some(usage) = pa_types::usage::valid_assistant_usage(message) {
+                        let used = pa_types::usage::calculate_context_tokens(&usage);
+                        let cost_delta = usage
+                            .get("cost")
+                            .and_then(|cost| cost.get("total"))
+                            .and_then(Value::as_f64)
+                            .filter(|amount| amount.is_finite() && *amount >= 0.0);
+                        if let Some(delta) = cost_delta {
+                            state.cumulative_cost_usd += delta;
+                            state.has_cost = true;
+                        }
+                        let cost = state.has_cost.then(|| AcpCost {
+                            amount: state.cumulative_cost_usd,
+                            currency: "USD".to_string(),
+                        });
+                        updates.push(AcpSessionUpdate::UsageUpdate {
+                            used,
+                            size: state.context_window,
+                            cost,
+                        });
+                    }
+                }
             }
-            Vec::new()
+            updates
         }
         "tool_execution_start" => {
             let tool_call_id = event
@@ -851,5 +912,86 @@ mod tests {
                 "deliveryStatus": "queued",
             })
         );
+    }
+
+    #[test]
+    fn assistant_message_end_emits_usage_update_and_accumulates_cost() {
+        let mut state = WireMappingState::default();
+        state.set_context_window(128_000);
+        let first = json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "stopReason": "toolUse",
+                "usage": {
+                    "input": 100,
+                    "output": 40,
+                    "cacheRead": 20,
+                    "cacheWrite": 10,
+                    "totalTokens": 170,
+                    "cost": { "total": 0.0025 },
+                },
+            },
+        });
+        let updates = wire_updates(&first, &mut state);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(
+            updates[0].to_bare_value(),
+            json!({
+                "sessionUpdate": "usage_update",
+                "used": 170,
+                "size": 128_000,
+                "cost": { "amount": 0.0025, "currency": "USD" },
+            })
+        );
+        assert_eq!(
+            assistant_usage(&first),
+            Some(AssistantUsage {
+                input_tokens: 100,
+                output_tokens: 40,
+                cached_read_tokens: Some(20),
+                cached_write_tokens: Some(10),
+                total_tokens: 170,
+            })
+        );
+
+        let second = json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "stopReason": "stop",
+                "usage": {
+                    "input": 200,
+                    "output": 50,
+                    "cacheRead": 0,
+                    "cacheWrite": 0,
+                    "totalTokens": 250,
+                    "cost": { "total": 0.005 },
+                },
+            },
+        });
+        let updates = wire_updates(&second, &mut state);
+        assert_eq!(updates.len(), 1);
+        let value = updates[0].to_bare_value();
+        assert_eq!(value["sessionUpdate"], "usage_update");
+        assert_eq!(value["used"], 250);
+        assert_eq!(value["size"], 128_000);
+        let amount = value["cost"]["amount"].as_f64().unwrap();
+        assert!((amount - 0.0075).abs() < 1e-12, "cumulative cost: {amount}");
+        assert_eq!(value["cost"]["currency"], "USD");
+
+        // Error and aborted stops emit no usage_update and return no usage.
+        for stop_reason in ["error", "aborted"] {
+            let skipped = json!({
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "stopReason": stop_reason,
+                    "usage": { "input": 10, "output": 5, "totalTokens": 15, "cost": { "total": 1.0 } },
+                },
+            });
+            assert!(wire_updates(&skipped, &mut state).is_empty());
+            assert_eq!(assistant_usage(&skipped), None);
+        }
     }
 }
