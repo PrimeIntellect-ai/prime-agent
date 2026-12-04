@@ -819,7 +819,8 @@ jobs:
           case "$RELEASE_VERSION" in *-beta*) channel=beta ;; esac
           # Keep a working TS fallback when an existing npm installation
           # cannot run the native target. The packer verifies its pinned hash.
-          curl --fail --location --silent --show-error --retry 3 \
+          curl --fail --location --silent --show-error \
+            --retry 5 --retry-delay 2 --retry-all-errors \
             https://pub-728493de92a943e2a9b2d17b4719f318.r2.dev/releases/v0.9.8/prime-agent-0.9.8.tgz \
             --output /tmp/prime-agent-typescript-fallback.tgz
           python3 verification-source/scripts/release/npm_bridge.py \
@@ -927,7 +928,7 @@ jobs:
           print(f"channel manifest {out.name}: {document['version']}, {len(rows)} artifacts")
           PY
       - name: Install syft
-        uses: anchore/sbom-action/download-syft@3ad7283483fc7af8ff2b4ea19663c2d5ca935e26 # v0.24.2
+        uses: ./verification-source/.github/actions/install-syft
       - name: Generate SPDX SBOM per target (unpacked artifact tree)
         run: |
           set -euo pipefail
