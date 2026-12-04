@@ -553,6 +553,7 @@ class AdmissionTimeRoleModelResolutionTest(_DurableResumeBase):
         started = await self.executor.run_machine(
             mf,
             machine_path=machine_dir,
+            machine_compile_target={"path": str(machine_dir)},
             machine_params={"task": "ship it"},
         )
         run_id = started["run_id"]
@@ -601,7 +602,7 @@ class AdmissionTimeRoleModelResolutionTest(_DurableResumeBase):
             ],
             "transitions": [{"from": "plan", "to": "implement"}],
         }
-        self.host.compiled[str(machine_md)] = {
+        self.host.compiled["md-fallback"] = {
             "name": "md-fallback",
             "version": 1,
             "description": "Test MACHINE.md fallback",
@@ -617,12 +618,16 @@ class AdmissionTimeRoleModelResolutionTest(_DurableResumeBase):
             spec=initial_spec,
         )
         self.host.outcomes["plan"] = {"status": "running"}
-        started = await self.executor.run_machine(mf, machine_path=machine_md)
+        started = await self.executor.run_machine(
+            mf,
+            machine_path=machine_md,
+            machine_compile_target={"name": "md-fallback"},
+        )
         await self.wait_until(lambda: len(self.host.spawn_calls("plan")) == 1)
 
         # Simulate a half-saved editor buffer / compile error on factory.compile:
         # admission falls back to the cached model/thinking without failing the run.
-        del self.host.compiled[str(machine_md)]
+        del self.host.compiled["md-fallback"]
         self.host.outcomes["plan"] = {"status": "done", "answer": "plan ok"}
         final = await self.settle(started)
         self.assertEqual(final["state"], "done", final)
@@ -653,7 +658,7 @@ class AdmissionTimeRoleModelResolutionTest(_DurableResumeBase):
             ],
             "transitions": [{"from": "plan", "to": "implement"}],
         }
-        self.host.compiled[str(machine_md)] = {
+        self.host.compiled["md-ref-swap"] = {
             "name": "md-ref-swap",
             "version": 1,
             "description": "Test MACHINE.md subagent ref swap",
@@ -669,12 +674,16 @@ class AdmissionTimeRoleModelResolutionTest(_DurableResumeBase):
             spec=initial_spec,
         )
         self.host.outcomes["plan"] = {"status": "running"}
-        started = await self.executor.run_machine(mf, machine_path=machine_md)
+        started = await self.executor.run_machine(
+            mf,
+            machine_path=machine_md,
+            machine_compile_target={"name": "md-ref-swap"},
+        )
         await self.wait_until(lambda: len(self.host.spawn_calls("plan")) == 1)
         self.assertEqual(self.host.spawn_calls("plan")[0]["kwargs"]["model"], "provider/v1")
 
         # Update compiled MACHINE.md so "implement" points to a different harness subagent entry.
-        self.host.compiled[str(machine_md)]["spec"] = {
+        self.host.compiled["md-ref-swap"]["spec"] = {
             "run": {"max_parallel": 1},
             "states": [
                 {"id": "plan", "entry": True, "subagent": "worker_v1"},
@@ -687,6 +696,9 @@ class AdmissionTimeRoleModelResolutionTest(_DurableResumeBase):
         self.assertEqual(final["state"], "done", final)
         self.assertEqual(self.host.spawn_calls("implement")[0]["kwargs"]["model"], "provider/v2")
         self.assertEqual(self.host.spawn_calls("implement")[0]["kwargs"]["thinking"], "high")
+        compile_calls = self.host.calls_of("factory.compile")
+        self.assertGreaterEqual(len(compile_calls), 2)
+        self.assertEqual(compile_calls[-1], {"name": "md-ref-swap", "params": {}})
 
 class DeadChildRecoveryT0175Test(_DurableResumeBase):
     TRIAGE_EMIT = {"outputs": [{"name": "verdict", "type": "text"}], "records": {}}

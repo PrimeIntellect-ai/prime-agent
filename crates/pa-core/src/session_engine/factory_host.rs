@@ -628,19 +628,7 @@ fn compile_machine(data: &Value, levels: &[pa_factory::Level]) -> anyhow::Result
             .filter(|text| !text.trim().is_empty())
     };
     let (dir, kind) = match (text("path"), text("name")) {
-        (Some(path), _) => {
-            let path_buf = PathBuf::from(path);
-            let kind = if path_buf.is_dir() {
-                pa_factory::MachineKind::Directory
-            } else if path_buf.file_name().and_then(|name| name.to_str()) == Some("MACHINE.md")
-                || path_buf.is_file()
-            {
-                pa_factory::MachineKind::File
-            } else {
-                pa_factory::MachineKind::Directory
-            };
-            (path_buf, kind)
-        }
+        (Some(path), _) => (PathBuf::from(path), pa_factory::MachineKind::Directory),
         (None, Some(name)) => {
             let library = pa_factory::scan_library(levels);
             let machine = library.resolve(name).map_err(|error| anyhow!(error))?;

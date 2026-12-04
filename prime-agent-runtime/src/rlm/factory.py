@@ -1260,7 +1260,6 @@ class FactoryRun:
     machine: "dict[str, Any]" = field(default_factory=dict)
     state: RunState = RunState.RUNNING
     stopped_from_terminal: bool = False
-    machine_path: str | None = None
     machine_compile_target: "dict[str, Any] | None" = None
     machine_params: "dict[str, Any] | None" = None
     started_at: float = 0.0
@@ -1614,7 +1613,6 @@ def _run_json(run: FactoryRun, clock: dict[str, float] | None = None) -> dict[st
         "spec_id": run.spec_id,
         "name": run.name,
         "machine": run.machine,
-        "machine_path": run.machine_path,
         "machine_compile_target": run.machine_compile_target,
         "machine_params": run.machine_params,
         "state": RunState(run.state).value,
@@ -1668,7 +1666,6 @@ def _run_from_json(data: dict[str, Any]) -> FactoryRun:
         spec_id=data["spec_id"],
         name=data.get("name"),
         machine=data["machine"],
-        machine_path=data.get("machine_path") if isinstance(data.get("machine_path"), str) else None,
         machine_compile_target=(
             dict(data["machine_compile_target"])
             if isinstance(data.get("machine_compile_target"), dict)
@@ -2684,7 +2681,6 @@ class FactoryExecutor:
             canonical,
             resolved,
             name=name,
-            machine_path=str(machine_path) if machine_path is not None else None,
             machine_compile_target=(
                 dict(machine_compile_target) if machine_compile_target is not None else None
             ),
@@ -3185,31 +3181,9 @@ class FactoryExecutor:
                     continue
                 if not self._loop_alive(run, generation):
                     return
-                entry.answer = self._entry_answer(entry)
-                if "emit" in state.spec:
-                    await self._settle_emitted(run, state, entry)
-                    continue
-                capture_failure = await self._capture_outputs(run, state, entry)
-                if entry.status != "running" or not self._loop_alive(run, generation):
-                    continue
-                if capture_failure is not None:
-                    for inst in entry.instances:
-                        inst.status = "error"
-                        inst.provisional = True
-                        inst.capture_failed = True
-                    for inst in entry.instances:
-                        if not self._loop_alive(run, generation):
-                            return
-                        await self._apply_instance_failure(
-                            run, state, entry, inst, capture_failure, retry=True
-                        )
-                        if not self._loop_alive(run, generation):
-                            return
-                        if entry.status not in ("running", "error"):
-                            break
-                    continue
-                entry.status = "done"
-                self._queue_settle(run, state, entry)
+                await self._complete_entry(run, state, entry, list(entry.instances))
+                if not self._loop_alive(run, generation):
+                    return
 
     # -- graph, watch, host activity ------------------------------------------
 
@@ -3923,15 +3897,10 @@ class FactoryExecutor:
         """
         harness = self._resolve_harness()
         state_spec = state.spec
-        if run.machine_compile_target is not None or run.machine_path is not None:
+        if run.machine_compile_target is not None:
             from . import host_request
 
-            compile_target = (
-                dict(run.machine_compile_target)
-                if run.machine_compile_target is not None
-                else {"path": run.machine_path}
-            )
-            payload = {**compile_target, "params": dict(run.machine_params or {})}
+            payload = {**run.machine_compile_target, "params": dict(run.machine_params or {})}
             try:
                 compiled = await host_request("factory.compile", payload)
                 canonical = canonicalize_factory_spec(compiled["spec"])
@@ -4025,7 +3994,6 @@ class FactoryExecutor:
         resolved: dict[str, tuple[str, str | None, str | None, str | None]],
         *,
         name: str | None,
-        machine_path: str | None = None,
         machine_compile_target: dict[str, Any] | None = None,
         machine_params: dict[str, Any] | None = None,
     ) -> FactoryRun:
@@ -4035,7 +4003,6 @@ class FactoryExecutor:
             spec_id=spec_id,
             name=name,
             machine=canonical,
-            machine_path=machine_path,
             machine_compile_target=machine_compile_target,
             machine_params=machine_params,
             started_at=self._now_fn(),
@@ -5239,45 +5206,61 @@ class FactoryExecutor:
                 stage="arrived",
             )
         if entry.status == "running" and entry.instances and all(i.status == "done" for i in entry.instances):
-            entry.answer = self._entry_answer(entry)
-            if "emit" in state.spec:
-                await self._settle_emitted(run, state, entry)
-                return
-            capture_failure = await self._capture_outputs(run, state, entry)
-            failed = [instance]
-            if entry.status != "running":
-                return  # a stop()/fail_fast pass claimed the entry mid-capture
-            if capture_failure is not None:
-                # A declared output that never bound after the capture
-                # retry is the producing entry's task failure, not a silent
-                # valueless settle: no settle is queued (a dependent never
-                # enters on an unbound required input), retries then
-                # failure_policy apply, and the answer stays provisional
-                # for needs_verify if the entry fails permanently. A
-                # foreach entry retries each instance that omitted a
-                # required port, not only the last one to settle.
-                # Every omitted instance is error before the first failure
-                # can publish an escalate pause: a resume() during that
-                # pause notice re-admits all of them, not only the first.
-                for failed_instance in failed:
-                    failed_instance.status = "error"
-                    failed_instance.provisional = True
-                    failed_instance.capture_failed = True
-                generation = run.loop_generation
-                for failed_instance in failed:
-                    await self._apply_instance_failure(
-                        run, state, entry, failed_instance, capture_failure, retry=True
-                    )
-                    if run.loop_generation != generation:
-                        return  # resume() re-admitted the entry; this list is stale
-                    # Once one instance spent its retries and failed the
-                    # entry, the other omitted instances still settle as
-                    # errors under the same failure.
-                    if entry.status not in ("running", "error"):
-                        return
-                return
-            entry.status = "done"
-            self._queue_settle(run, state, entry)
+            await self._complete_entry(run, state, entry, [instance])
+
+    async def _complete_entry(
+        self,
+        run: FactoryRun,
+        state: _StateRun,
+        entry: _StateEntry,
+        failed_instances: list[_NodeInstance],
+    ) -> None:
+        """Complete capture and settle queueing for an entry whose instances are all done."""
+        entry.answer = self._entry_answer(entry)
+        if "emit" in state.spec:
+            await self._settle_emitted(run, state, entry)
+            return
+        generation = run.loop_generation
+        capture_failure = await self._capture_outputs(run, state, entry)
+        if (
+            entry.status != "running"
+            or run.loop_generation != generation
+            or run.state in (RunState.STOPPING, RunState.STOPPED)
+        ):
+            return  # a stop()/fail_fast/resume pass claimed the entry mid-capture
+        if capture_failure is not None:
+            # A declared output that never bound after the capture
+            # retry is the producing entry's task failure, not a silent
+            # valueless settle: no settle is queued (a dependent never
+            # enters on an unbound required input), retries then
+            # failure_policy apply, and the answer stays provisional
+            # for needs_verify if the entry fails permanently. A
+            # foreach entry retries each instance that omitted a
+            # required port, not only the last one to settle.
+            # Every omitted instance is error before the first failure
+            # can publish an escalate pause: a resume() during that
+            # pause notice re-admits all of them, not only the first.
+            for failed_instance in failed_instances:
+                failed_instance.status = "error"
+                failed_instance.provisional = True
+                failed_instance.capture_failed = True
+            for failed_instance in failed_instances:
+                await self._apply_instance_failure(
+                    run, state, entry, failed_instance, capture_failure, retry=True
+                )
+                if run.loop_generation != generation or run.state in (
+                    RunState.STOPPING,
+                    RunState.STOPPED,
+                ):
+                    return  # resume() or stop() claimed the run; this list is stale
+                # Once one instance spent its retries and failed the
+                # entry, the other omitted instances still settle as
+                # errors under the same failure.
+                if entry.status not in ("running", "error"):
+                    return
+            return
+        entry.status = "done"
+        self._queue_settle(run, state, entry)
 
     async def _recheck_infra_death(self, instance: _NodeInstance, result: Any) -> Any:
         """Liveness-verify one infra-flavoured error settle before it is
