@@ -131,14 +131,18 @@ pub struct AssistantErrorRow {
 }
 
 /// The failed-attempt error row a retry supersedes (SANCTIONED
-/// DIVERGENCE, operator ruling 2026-09-23): an error-only assistant
-/// entry, no blocks, no tool calls, not an abort.
+/// DIVERGENCE, operator ruling 2026-09-23): a provider-error-only assistant
+/// entry (`Error: ...`), no blocks, no tool calls, not an abort and not an
+/// output-budget `stopReason: "length"` truncation diagnostic.
 #[must_use]
 pub fn is_superseded_attempt_row(entry: &ChatEntry) -> bool {
     matches!(
         entry,
         ChatEntry::Assistant(assistant)
-            if assistant.error.is_some()
+            if assistant
+                .error
+                .as_deref()
+                .is_some_and(|text| text.starts_with("Error: "))
                 && !assistant.aborted
                 && assistant.blocks.is_empty()
                 && !assistant.has_tool_calls
