@@ -763,9 +763,12 @@ async fn handle_session_binding_frame(
 }
 
 /// Wait for any in-flight re-host `attach` targeting `active_session_id` to
-/// finish before sending a session request that expects live `session_event`
-/// frames from the replacement worker.
-async fn wait_for_rehost_attach(state: &Arc<Mutex<DaemonAcpState>>, active_session_id: &str) {
+/// finish before sending a command that expects subscription ordering
+/// (including `detach` on a failed `session/load`).
+pub(crate) async fn wait_for_rehost_attach(
+    state: &Arc<Mutex<DaemonAcpState>>,
+    active_session_id: &str,
+) {
     let pending = {
         let guard = state.lock().await;
         guard
@@ -775,6 +778,37 @@ async fn wait_for_rehost_attach(state: &Arc<Mutex<DaemonAcpState>>, active_sessi
             .cloned()
     };
     if let Some(mut rx) = pending {
+        let _ = rx.wait_for(|done| *done).await;
+    }
+}
+
+/// Resolve the connection's live `activeSessionId` and loop until any
+/// in-flight re-host `attach` for that live ID (including chained supersedes
+/// arriving during the wait) has finished.
+async fn live_attached_daemon_session_id(
+    state: &Arc<Mutex<DaemonAcpState>>,
+    binding: &DaemonBinding,
+) -> String {
+    loop {
+        let (id, pending) = {
+            let guard = state.lock().await;
+            let id = if let Some(hosted) = guard.session.as_ref() {
+                hosted.daemon_active_session_id.clone()
+            } else if !guard.binding.active_session_id.is_empty() {
+                guard.binding.active_session_id.clone()
+            } else {
+                binding.active_session_id.clone()
+            };
+            let pending = guard
+                .pending_rehost_attach
+                .get(&id)
+                .filter(|rx| !*rx.borrow())
+                .cloned();
+            (id, pending)
+        };
+        let Some(mut rx) = pending else {
+            return id;
+        };
         let _ = rx.wait_for(|done| *done).await;
     }
 }
@@ -1653,8 +1687,8 @@ pub(crate) async fn admit_session(
             .filter(|_| attached.is_none());
         (inherited, live_active_session_id)
     };
-    wait_for_rehost_attach(state, &live_active_session_id).await;
-    let live_active_session_id = active_daemon_session_id(state, &binding).await;
+    let _ = live_active_session_id;
+    let live_active_session_id = live_attached_daemon_session_id(state, &binding).await;
     let children = match fetch_rlm_children(link, &live_active_session_id).await {
         Ok(children) => children,
         Err(error) => {
@@ -1676,7 +1710,11 @@ pub(crate) async fn admit_session(
     };
     if attached.is_some() {
         let current_bound = state.lock().await.binding.clone();
-        leave_daemon_session(link, state, &current_bound).await;
+        if current_bound.session_id != binding.session_id
+            && current_bound.active_session_id != live_active_session_id
+        {
+            leave_daemon_session(link, state, &current_bound).await;
+        }
         let mut guard = state.lock().await;
         let mut rebound = binding.clone();
         if let Some(current) = guard.session.as_ref() {
@@ -1759,6 +1797,7 @@ async fn fail_admission(
 ) {
     let live_attached = state.lock().await.pending_load_active_session_id.take();
     if let Some(active_session_id) = live_attached.as_deref().or(attached) {
+        wait_for_rehost_attach(state, active_session_id).await;
         detach_daemon_session(link, active_session_id).await;
     }
     state.lock().await.session_new_in_flight = false;
@@ -1976,22 +2015,39 @@ async fn handle_session_steering(
         let _ = tx.send(reply);
         return;
     }
-    let daemon_session_id = {
-        let guard = state.lock().await;
-        guard
-            .session
-            .as_ref()
-            .filter(|hosted| {
-                hosted.acp_session_id == request.session_id
-                    && guard.session_close_done.is_none()
-                    && hosted.turn.as_ref().is_some_and(|turn| !turn.cancelled)
-            })
-            .map(|hosted| hosted.daemon_active_session_id.clone())
+    let daemon_session_id = loop {
+        let resolved = {
+            let guard = state.lock().await;
+            guard
+                .session
+                .as_ref()
+                .filter(|hosted| {
+                    hosted.acp_session_id == request.session_id
+                        && guard.session_close_done.is_none()
+                        && hosted.turn.as_ref().is_some_and(|turn| !turn.cancelled)
+                })
+                .map(|hosted| {
+                    (
+                        hosted.daemon_active_session_id.clone(),
+                        guard
+                            .pending_rehost_attach
+                            .get(&hosted.daemon_active_session_id)
+                            .filter(|rx| !*rx.borrow())
+                            .cloned(),
+                    )
+                })
+        };
+        match resolved {
+            None => break None,
+            Some((id, None)) => break Some(id),
+            Some((_, Some(mut rx))) => {
+                let _ = rx.wait_for(|done| *done).await;
+            }
+        }
     };
     let queued = match daemon_session_id {
         None => false,
         Some(daemon_session_id) => {
-            wait_for_rehost_attach(state, &daemon_session_id).await;
             match steer_running_turn(link, daemon_session_id, &request.text).await {
                 Ok(queued) => queued,
                 Err(error) => {

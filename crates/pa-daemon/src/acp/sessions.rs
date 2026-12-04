@@ -11,8 +11,8 @@ use tokio::sync::Mutex;
 
 use super::daemon::{
     admit_session, attach_daemon_session, create_daemon_session, detach_daemon_session,
-    reserve_session_slot, resolve_session_mcp_servers, summary_str, DaemonAcpOptions,
-    DaemonAcpState, DaemonBinding, DaemonLink,
+    reserve_session_slot, resolve_session_mcp_servers, summary_str, wait_for_rehost_attach,
+    DaemonAcpOptions, DaemonAcpState, DaemonBinding, DaemonLink,
 };
 use super::jsonrpc;
 use super::producer::FrameSink;
@@ -211,7 +211,16 @@ async fn open_saved_session(
     };
     state.lock().await.pending_load_active_session_id = Some(loaded.active_session_id.clone());
     if let Err(error) = attach_daemon_session(link, &loaded.active_session_id).await {
-        state.lock().await.pending_load_active_session_id = None;
+        if let Some(live_id) = state
+            .lock()
+            .await
+            .pending_load_active_session_id
+            .take()
+            .filter(|id| id != &loaded.active_session_id)
+        {
+            wait_for_rehost_attach(state, &live_id).await;
+            detach_daemon_session(link, &live_id).await;
+        }
         return Err(internal(error));
     }
     let live_loaded_id = state
@@ -234,6 +243,7 @@ async fn open_saved_session(
                 .pending_load_active_session_id
                 .take()
                 .unwrap_or(loaded.active_session_id);
+            wait_for_rehost_attach(state, &detach_target).await;
             detach_daemon_session(link, &detach_target).await;
             Err(internal(error))
         }
