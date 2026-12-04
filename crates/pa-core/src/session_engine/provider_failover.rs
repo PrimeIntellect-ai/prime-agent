@@ -132,7 +132,9 @@ where
         .await;
     }
     let mut total_retries = 0u32;
+    let mut total_auth_retries = 0u32;
     let mut retries_on_provider = 0u32;
+    let mut auth_retries_on_provider = 0u32;
     let mut candidate_index = 0usize;
     let mut switched = false;
     // Track every (provider, model_id) that already served a failed attempt in
@@ -141,6 +143,7 @@ where
     let mut failed_routes: std::collections::HashSet<(String, String)> =
         std::collections::HashSet::new();
     loop {
+        let total_attempts = total_retries + total_auth_retries;
         let message = attempt().await?;
         if message.stop_reason != StopReason::Error {
             if switched {
@@ -148,16 +151,16 @@ where
                 emit(AutoRetryEvent::End {
                     aborted: message.stop_reason == StopReason::Aborted,
                     success: true,
-                    attempt: total_retries,
+                    attempt: total_attempts,
                     final_error: None,
                     restored_model,
                 })
                 .await?;
-            } else if total_retries > 0 {
+            } else if total_attempts > 0 {
                 emit(AutoRetryEvent::End {
                     aborted: message.stop_reason == StopReason::Aborted,
                     success: true,
-                    attempt: total_retries,
+                    attempt: total_attempts,
                     final_error: None,
                     restored_model: None,
                 })
@@ -172,13 +175,15 @@ where
             emit(AutoRetryEvent::End {
                 aborted: true,
                 success: false,
-                attempt: total_retries,
+                attempt: total_attempts,
                 final_error: Some("Retry cancelled".to_string()),
                 restored_model: None,
             })
             .await?;
             return Ok(with_stop_reason_aborted(message));
         }
+        let failure_kind = provider_stream_failure_kind(&message);
+        let is_auth_failure = failure_kind.as_deref() == Some("auth");
         // Permanent and deterministic failures never walk the chain: a
         // rejected request fails the same way on every provider.
         let non_retryable = is_agent_lifecycle_failure(&message)
@@ -187,8 +192,12 @@ where
             || is_context_overflow_failure(&message, context_window)
             || is_unsupported_tool_failure(&message)
             || is_permanent_provider_failure_kind(
-                provider_stream_failure_kind(&message).as_deref(),
-                total_retries,
+                failure_kind.as_deref(),
+                if is_auth_failure {
+                    auth_retries_on_provider
+                } else {
+                    total_retries
+                },
                 provider_stream_failure_status(&message),
             );
         if non_retryable {
@@ -199,14 +208,14 @@ where
             // a first-attempt provider failure still discloses at
             // attempt 0; the self-managed arms (overflow recovery,
             // lifecycle) stay silent.
-            if total_retries > 0
+            if total_attempts > 0
                 || (has_provider_stream_failure(&message)
                     && !is_context_overflow_failure(&message, context_window))
             {
                 emit(AutoRetryEvent::End {
                     aborted: false,
                     success: false,
-                    attempt: total_retries,
+                    attempt: total_attempts,
                     final_error: Some(final_error_of(&message)),
                     restored_model: None,
                 })
@@ -215,79 +224,96 @@ where
             return Ok(message);
         }
         if let Some(message) = end_turn_on_auth_rejection(&message, auth_recovery.as_mut()).await {
-            emit(AutoRetryEvent::End {
-                aborted: false,
-                success: false,
-                attempt: total_retries,
-                final_error: Some(final_error_of(&message)),
-                restored_model: None,
-            })
-            .await?;
-            return Ok(message);
-        }
-        failed_routes.insert((message.provider.clone(), message.model.clone()));
-        total_retries += 1;
-        retries_on_provider += 1;
-        // The whole-episode ceiling binds first: a long candidate chain
-        // gives up here instead of stacking per-provider budgets.
-        if total_retries > MAX_TOTAL_PROVIDER_RETRIES {
             if switched {
                 let _ = restore().await?;
             }
             emit(AutoRetryEvent::End {
                 aborted: false,
                 success: false,
-                attempt: total_retries - 1,
+                attempt: total_attempts,
                 final_error: Some(final_error_of(&message)),
                 restored_model: None,
             })
             .await?;
             return Ok(message);
         }
-        if retries_on_provider > failover.max_retries {
-            let mut next = None;
-            while let Some(candidate) = candidates.get(candidate_index) {
-                candidate_index += 1;
-                let same_model = message.model.is_empty() || candidate.id == message.model;
-                let already_failed = failed_routes
-                    .iter()
-                    .any(|(provider, id)| provider == &candidate.provider && id == &candidate.id);
-                if same_model && !already_failed {
-                    next = Some(candidate);
-                    break;
-                }
-            }
-            let Some(next) = next else {
+        // Auth recovery retries the current provider once under its own
+        // counter so a `failover.max_retries = 0` budget does not skip the
+        // refreshed credential and jump straight to a backup candidate.
+        let delay_attempt = if is_auth_failure {
+            total_auth_retries += 1;
+            auth_retries_on_provider += 1;
+            auth_retries_on_provider
+        } else {
+            failed_routes.insert((message.provider.clone(), message.model.clone()));
+            total_retries += 1;
+            retries_on_provider += 1;
+            // The whole-episode ceiling binds first: a long candidate chain
+            // gives up here instead of stacking per-provider budgets.
+            if total_retries > MAX_TOTAL_PROVIDER_RETRIES {
                 if switched {
                     let _ = restore().await?;
                 }
                 emit(AutoRetryEvent::End {
                     aborted: false,
                     success: false,
-                    attempt: total_retries,
+                    attempt: total_attempts,
                     final_error: Some(final_error_of(&message)),
                     restored_model: None,
                 })
                 .await?;
                 return Ok(message);
-            };
-            retries_on_provider = 0;
-            let backup_model = format!("{}/{}", next.provider, next.id);
-            switch(next).await?;
-            switched = true;
-            // The TS backup-model retry re-issues immediately (`delayMs: 0`).
-            emit(AutoRetryEvent::Start {
-                attempt: total_retries,
-                max_attempts: failover.max_retries,
-                delay_ms: 0,
-                error_message: final_error_of(&message),
-                reason: RetryStartReason::Backup { backup_model },
-            })
-            .await?;
-            continue;
-        }
+            }
+            if retries_on_provider > failover.max_retries {
+                let next_total_attempts = total_retries + total_auth_retries;
+                let mut next = None;
+                while let Some(candidate) = candidates.get(candidate_index) {
+                    candidate_index += 1;
+                    let same_model = message.model.is_empty() || candidate.id == message.model;
+                    let already_failed = failed_routes.iter().any(|(provider, id)| {
+                        provider == &candidate.provider && id == &candidate.id
+                    });
+                    if same_model && !already_failed {
+                        next = Some(candidate);
+                        break;
+                    }
+                }
+                let Some(next) = next else {
+                    if switched {
+                        let _ = restore().await?;
+                    }
+                    emit(AutoRetryEvent::End {
+                        aborted: false,
+                        success: false,
+                        attempt: next_total_attempts,
+                        final_error: Some(final_error_of(&message)),
+                        restored_model: None,
+                    })
+                    .await?;
+                    return Ok(message);
+                };
+                retries_on_provider = 0;
+                auth_retries_on_provider = 0;
+                let backup_model = format!("{}/{}", next.provider, next.id);
+                switch(next).await?;
+                switched = true;
+                // The TS backup-model retry re-issues immediately (`delayMs: 0`).
+                emit(AutoRetryEvent::Start {
+                    attempt: next_total_attempts,
+                    max_attempts: failover.max_retries,
+                    delay_ms: 0,
+                    error_message: final_error_of(&message),
+                    reason: RetryStartReason::Backup { backup_model },
+                })
+                .await?;
+                continue;
+            }
+            retries_on_provider
+        };
+        let next_total_attempts = total_retries + total_auth_retries;
+        let attempts_on_provider = retries_on_provider + auth_retries_on_provider;
         let delay = failover_retry_delay(
-            retries_on_provider,
+            delay_attempt,
             provider_stream_failure_retry_after_ms(&message),
             failover,
             quick_policy.max_retry_delay_ms,
@@ -332,7 +358,7 @@ where
                 emit(AutoRetryEvent::End {
                     aborted: false,
                     success: false,
-                    attempt: total_retries - 1,
+                    attempt: total_attempts,
                     final_error: Some(final_error),
                     restored_model: None,
                 })
@@ -341,8 +367,8 @@ where
             }
         };
         emit(AutoRetryEvent::Start {
-            attempt: retries_on_provider,
-            max_attempts: failover.max_retries,
+            attempt: attempts_on_provider,
+            max_attempts: failover.max_retries.max(attempts_on_provider),
             delay_ms,
             error_message: final_error_of(&message),
             reason: RetryStartReason::Quick,
@@ -355,7 +381,7 @@ where
             emit(AutoRetryEvent::End {
                 aborted: true,
                 success: false,
-                attempt: total_retries,
+                attempt: next_total_attempts,
                 final_error: Some("Retry cancelled".to_string()),
                 restored_model: None,
             })
@@ -1105,5 +1131,347 @@ mod tests {
             "stale candidates for old model id must not run: {:?}",
             harness.switches
         );
+    }
+
+    #[tokio::test]
+    async fn auth_401_after_transient_retry_refreshes_and_recovers_on_same_provider() {
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let recoveries = std::sync::atomic::AtomicUsize::new(0);
+        let switches = std::sync::atomic::AtomicUsize::new(0);
+        let events: Mutex<Vec<AutoRetryEvent>> = Mutex::new(Vec::new());
+        let mut recovery = |_: &AssistantMessage| {
+            recoveries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { super::super::auto_retry::AuthRecovery::Retry })
+                as super::super::auto_retry::AuthRecoveryFuture
+        };
+        let message = run_turn_with_provider_failover(
+            &quick_policy(),
+            &fast_failover(),
+            &[model("backup-a")],
+            0,
+            None,
+            || {
+                let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    match attempt {
+                        0 => Ok(error_message(Some("server_error"), Some(503), "down")),
+                        1 => Ok(error_message(Some("auth"), Some(401), "expired token")),
+                        _ => Ok(ok_message("recovered")),
+                    }
+                }
+            },
+            |event| {
+                events.lock().unwrap().push(event);
+                async { Ok(()) }
+            },
+            |_| async { true },
+            |_: &Model| {
+                switches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Ok(()) }
+            },
+            || async { Ok(None) },
+            None,
+            Some(&mut recovery),
+        )
+        .await
+        .unwrap();
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(recoveries.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(switches.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(message.stop_reason, StopReason::Stop);
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 3, "expected 2 starts + 1 end: {events:?}");
+        assert!(matches!(
+            &events[0],
+            AutoRetryEvent::Start {
+                attempt: 1,
+                max_attempts: 2,
+                reason: RetryStartReason::Quick,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &events[1],
+            AutoRetryEvent::Start {
+                attempt: 2,
+                max_attempts: 2,
+                reason: RetryStartReason::Quick,
+                ..
+            }
+        ));
+        assert_eq!(
+            events[2],
+            AutoRetryEvent::End {
+                aborted: false,
+                success: true,
+                attempt: 2,
+                final_error: None,
+                restored_model: None,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn auth_401_with_zero_failover_retries_refreshes_same_provider_before_failing_over() {
+        let zero_failover = ProviderFailoverPolicy {
+            max_retries: 0,
+            ..fast_failover()
+        };
+
+        // First 401 refreshes and retries primary instead of jumping to backup-a.
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let recoveries = std::sync::atomic::AtomicUsize::new(0);
+        let switches = std::sync::atomic::AtomicUsize::new(0);
+        let events: Mutex<Vec<AutoRetryEvent>> = Mutex::new(Vec::new());
+        let mut recovery = |_: &AssistantMessage| {
+            recoveries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { super::super::auto_retry::AuthRecovery::Retry })
+                as super::super::auto_retry::AuthRecoveryFuture
+        };
+        let message = run_turn_with_provider_failover(
+            &quick_policy(),
+            &zero_failover,
+            &[model("backup-a")],
+            0,
+            None,
+            || {
+                let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    if attempt == 0 {
+                        Ok(error_message(Some("auth"), Some(401), "expired token"))
+                    } else {
+                        Ok(ok_message("recovered"))
+                    }
+                }
+            },
+            |event| {
+                events.lock().unwrap().push(event);
+                async { Ok(()) }
+            },
+            |_| async { true },
+            |_: &Model| {
+                switches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Ok(()) }
+            },
+            || async { Ok(None) },
+            None,
+            Some(&mut recovery),
+        )
+        .await
+        .unwrap();
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(recoveries.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(switches.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(message.stop_reason, StopReason::Stop);
+        {
+            let events = events.lock().unwrap();
+            assert_eq!(events.len(), 2, "expected 1 start + 1 end: {events:?}");
+            assert!(matches!(
+                &events[0],
+                AutoRetryEvent::Start {
+                    attempt: 1,
+                    max_attempts: 1,
+                    reason: RetryStartReason::Quick,
+                    ..
+                }
+            ));
+            assert_eq!(
+                events[1],
+                AutoRetryEvent::End {
+                    aborted: false,
+                    success: true,
+                    attempt: 1,
+                    final_error: None,
+                    restored_model: None,
+                }
+            );
+        }
+
+        // Second consecutive 401 fails permanently without looping or switching,
+        // and reports End(1) matching Start(1).
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let recoveries = std::sync::atomic::AtomicUsize::new(0);
+        let switches = std::sync::atomic::AtomicUsize::new(0);
+        let events: Mutex<Vec<AutoRetryEvent>> = Mutex::new(Vec::new());
+        let mut recovery = |_: &AssistantMessage| {
+            recoveries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { super::super::auto_retry::AuthRecovery::Retry })
+                as super::super::auto_retry::AuthRecoveryFuture
+        };
+        let message = run_turn_with_provider_failover(
+            &quick_policy(),
+            &zero_failover,
+            &[model("backup-a")],
+            0,
+            None,
+            || {
+                attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Ok(error_message(Some("auth"), Some(401), "invalid token")) }
+            },
+            |event| {
+                events.lock().unwrap().push(event);
+                async { Ok(()) }
+            },
+            |_| async { true },
+            |_: &Model| {
+                switches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Ok(()) }
+            },
+            || async { Ok(None) },
+            None,
+            Some(&mut recovery),
+        )
+        .await
+        .unwrap();
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(recoveries.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(switches.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(message.stop_reason, StopReason::Error);
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 2, "expected 1 start + 1 end: {events:?}");
+        assert!(matches!(
+            &events[0],
+            AutoRetryEvent::Start {
+                attempt: 1,
+                max_attempts: 1,
+                reason: RetryStartReason::Quick,
+                ..
+            }
+        ));
+        assert_eq!(
+            events[1],
+            AutoRetryEvent::End {
+                aborted: false,
+                success: false,
+                attempt: 1,
+                final_error: Some("invalid token".to_string()),
+                restored_model: None,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn auth_401_on_backup_provider_refreshes_once_and_restores_primary_on_end_turn() {
+        let zero_failover = ProviderFailoverPolicy {
+            max_retries: 0,
+            ..fast_failover()
+        };
+
+        // Primary 503 -> failover to backup-a -> backup-a 401 -> refresh -> succeeds and restores primary.
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let recoveries = std::sync::atomic::AtomicUsize::new(0);
+        let switches = std::sync::atomic::AtomicUsize::new(0);
+        let restores = std::sync::atomic::AtomicUsize::new(0);
+        let events: Mutex<Vec<AutoRetryEvent>> = Mutex::new(Vec::new());
+        let mut recovery = |_: &AssistantMessage| {
+            recoveries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { super::super::auto_retry::AuthRecovery::Retry })
+                as super::super::auto_retry::AuthRecoveryFuture
+        };
+        let message = run_turn_with_provider_failover(
+            &quick_policy(),
+            &zero_failover,
+            &[model("backup-a")],
+            0,
+            None,
+            || {
+                let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    match attempt {
+                        0 => Ok(error_message(Some("server_error"), Some(503), "down")),
+                        1 => Ok(error_message(
+                            Some("auth"),
+                            Some(401),
+                            "expired backup token",
+                        )),
+                        _ => Ok(ok_message("recovered on backup")),
+                    }
+                }
+            },
+            |event| {
+                events.lock().unwrap().push(event);
+                async { Ok(()) }
+            },
+            |_| async { true },
+            |_: &Model| {
+                switches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Ok(()) }
+            },
+            || {
+                restores.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Ok(Some("primary/glm-5.3".to_string())) }
+            },
+            None,
+            Some(&mut recovery),
+        )
+        .await
+        .unwrap();
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(recoveries.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(switches.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(restores.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(message.stop_reason, StopReason::Stop);
+        assert_eq!(
+            events.lock().unwrap().last(),
+            Some(&AutoRetryEvent::End {
+                aborted: false,
+                success: true,
+                attempt: 2,
+                final_error: None,
+                restored_model: Some("primary/glm-5.3".to_string()),
+            })
+        );
+
+        // Primary 503 -> failover to backup-a -> backup-a 401 -> EndTurn restores primary.
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let recoveries = std::sync::atomic::AtomicUsize::new(0);
+        let switches = std::sync::atomic::AtomicUsize::new(0);
+        let restores = std::sync::atomic::AtomicUsize::new(0);
+        let mut recovery = |_: &AssistantMessage| {
+            recoveries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async {
+                super::super::auto_retry::AuthRecovery::EndTurn("sign in again".to_string())
+            }) as super::super::auto_retry::AuthRecoveryFuture
+        };
+        let message = run_turn_with_provider_failover(
+            &quick_policy(),
+            &zero_failover,
+            &[model("backup-a")],
+            0,
+            None,
+            || {
+                let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    if attempt == 0 {
+                        Ok(error_message(Some("server_error"), Some(503), "down"))
+                    } else {
+                        Ok(error_message(
+                            Some("auth"),
+                            Some(401),
+                            "invalid backup token",
+                        ))
+                    }
+                }
+            },
+            |_| async { Ok(()) },
+            |_| async { true },
+            |_: &Model| {
+                switches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Ok(()) }
+            },
+            || {
+                restores.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Ok(Some("primary/glm-5.3".to_string())) }
+            },
+            None,
+            Some(&mut recovery),
+        )
+        .await
+        .unwrap();
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(recoveries.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(switches.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(restores.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(message.error_message.as_deref(), Some("sign in again"));
     }
 }

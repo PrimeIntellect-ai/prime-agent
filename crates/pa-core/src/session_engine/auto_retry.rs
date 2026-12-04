@@ -114,14 +114,16 @@ where
     WF: Future<Output = bool>,
 {
     let mut retries_performed = 0u32;
+    let mut auth_retries = 0u32;
     loop {
+        let total_retries = retries_performed + auth_retries;
         let message = attempt().await?;
         if message.stop_reason != StopReason::Error {
-            if retries_performed > 0 {
+            if total_retries > 0 {
                 emit(AutoRetryEvent::End {
                     aborted: message.stop_reason == StopReason::Aborted,
                     success: true,
-                    attempt: retries_performed,
+                    attempt: total_retries,
                     final_error: None,
                     restored_model: None,
                 })
@@ -133,13 +135,15 @@ where
             emit(AutoRetryEvent::End {
                 aborted: true,
                 success: false,
-                attempt: retries_performed,
+                attempt: total_retries,
                 final_error: Some("Retry cancelled".to_string()),
                 restored_model: None,
             })
             .await?;
             return Ok(with_stop_reason_aborted(message));
         }
+        let failure_kind = provider_stream_failure_kind(&message);
+        let is_auth_failure = failure_kind.as_deref() == Some("auth");
         // Non-retryable failures never enter the retry bookkeeping: a
         // permanent failure only closes the active retry.
         let non_retryable = is_agent_lifecycle_failure(&message)
@@ -148,8 +152,12 @@ where
             || is_context_overflow_failure(&message, context_window)
             || is_unsupported_tool_failure(&message)
             || is_permanent_provider_failure_kind(
-                provider_stream_failure_kind(&message).as_deref(),
-                retries_performed,
+                failure_kind.as_deref(),
+                if is_auth_failure {
+                    auth_retries
+                } else {
+                    retries_performed
+                },
                 provider_stream_failure_status(&message),
             );
         if !policy.enabled || non_retryable {
@@ -157,14 +165,14 @@ where
             // outcome row is FAILURE-scoped, not episode-scoped. TS emits retry
             // events only once a retry was attempted; here a provider failure
             // discloses at attempt 0, the self-managed arms stay silent.
-            if retries_performed > 0
+            if total_retries > 0
                 || (has_provider_stream_failure(&message)
                     && !is_context_overflow_failure(&message, context_window))
             {
                 emit(AutoRetryEvent::End {
                     aborted: false,
                     success: false,
-                    attempt: retries_performed,
+                    attempt: total_retries,
                     final_error: Some(final_error_of(&message)),
                     restored_model: None,
                 })
@@ -176,18 +184,27 @@ where
             emit(AutoRetryEvent::End {
                 aborted: false,
                 success: false,
-                attempt: retries_performed,
+                attempt: total_retries,
                 final_error: Some(final_error_of(&message)),
                 restored_model: None,
             })
             .await?;
             return Ok(message);
         }
-        // The attempt counter bumps before deciding, so the exhaustion
-        // check compares past `max_retries`.
-        retries_performed += 1;
+        // Auth recovery uses its own single-attempt counter so an ordinary
+        // `max_retries = 0` budget does not discard a refreshed credential.
+        let delay_attempt = if is_auth_failure {
+            auth_retries += 1;
+            auth_retries
+        } else {
+            // The attempt counter bumps before deciding, so the exhaustion
+            // check compares past `max_retries`.
+            retries_performed += 1;
+            retries_performed
+        };
+        let next_total_retries = retries_performed + auth_retries;
         let delay = provider_retry_delay(
-            retries_performed,
+            delay_attempt,
             provider_stream_failure_retry_after_ms(&message),
             policy,
         );
@@ -198,11 +215,11 @@ where
             ProviderRetryDelay::Wait { delay_ms } => {
                 // The server-requested-wait arm runs BEFORE the quick-retry
                 // exhaustion check: a quota-blocked final retry still parks.
-                if retries_performed > policy.max_retries {
+                if !is_auth_failure && retries_performed > policy.max_retries {
                     emit(AutoRetryEvent::End {
                         aborted: false,
                         success: false,
-                        attempt: retries_performed - 1,
+                        attempt: total_retries,
                         final_error: Some(final_error_of(&message)),
                         restored_model: None,
                     })
@@ -241,7 +258,7 @@ where
                 emit(AutoRetryEvent::End {
                     aborted: false,
                     success: false,
-                    attempt: retries_performed - 1,
+                    attempt: total_retries,
                     restored_model: None,
                     final_error: Some(final_error),
                 })
@@ -250,8 +267,8 @@ where
             }
         };
         emit(AutoRetryEvent::Start {
-            attempt: retries_performed,
-            max_attempts: policy.max_retries,
+            attempt: next_total_retries,
+            max_attempts: policy.max_retries.max(next_total_retries),
             delay_ms,
             error_message: final_error_of(&message),
             reason: RetryStartReason::Quick,
@@ -261,7 +278,7 @@ where
             emit(AutoRetryEvent::End {
                 aborted: true,
                 success: false,
-                attempt: retries_performed,
+                attempt: next_total_retries,
                 final_error: Some("Retry cancelled".to_string()),
                 restored_model: None,
             })
