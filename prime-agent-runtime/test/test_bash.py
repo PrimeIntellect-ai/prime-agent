@@ -2646,6 +2646,28 @@ class StopProvenanceNoticeTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(payload["exitCode"], (-int(signal.SIGTERM), 128 + int(signal.SIGTERM)))
         self.assertNotIn("stopped", payload)
 
+    async def test_yield_query_error_does_not_drop_bash_completion_notice(self):
+        # If `_effective_yield_after_seconds` raises a non-cancellation error
+        # (such as a failed `rlm.active_subagent_count` host query) while the
+        # command is still running, the error propagates without setting
+        # `_awaited_by_creating_cell`, so the watcher still emits `bash.completed`.
+        orig_wired = bash_module._completion_notices_wired
+        bash_module._set_completion_notices_wired(True)
+        try:
+            handle = bash("sleep 0.05; echo still_announced")
+            with unittest.mock.patch.object(
+                bash_module,
+                "_effective_yield_after_seconds",
+                side_effect=RuntimeError("daemon unavailable"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "daemon unavailable"):
+                    await handle
+            self.assertFalse(handle._awaited_by_creating_cell)
+            payload = await self._collect_notice(handle)
+            self.assertEqual(payload["exitCode"], 0)
+        finally:
+            bash_module._set_completion_notices_wired(orig_wired)
+
 
 if __name__ == "__main__":
     unittest.main()

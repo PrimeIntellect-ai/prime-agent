@@ -712,7 +712,12 @@ pub(crate) fn admit_inbox_notice_locked_with_route(
             .any(|item| item.queue_key.as_deref() == Some(INBOX_ARRIVAL_QUEUE_KEY));
         if !coalescing {
             arrivals.clear();
+            core_guard.inbox_batch_allow_inline = true;
         }
+        if !allow_inline {
+            core_guard.inbox_batch_allow_inline = false;
+        }
+        let batch_allow_inline = allow_inline && core_guard.inbox_batch_allow_inline;
         // Rules 2 and 4: the row's due time is the earliest of its
         // arrivals' own, so a waking arrival flushes held successes.
         let due = tokio::time::Instant::now() + wake_delay;
@@ -731,7 +736,7 @@ pub(crate) fn admit_inbox_notice_locked_with_route(
         let wakes_cell = batch_wakes_a_cell(&arrivals);
         let covers_cell_done = batch_covers_cell_done(&arrivals);
         let (count, _, _) = inbox.count();
-        let (preview, text) = notice_text_for_route(&arrivals, count, allow_inline);
+        let (preview, text) = notice_text_for_route(&arrivals, count, batch_allow_inline);
         // A follow-up arrival never demotes a queued steering notice: the
         // batch keeps the most urgent lane it has already ridden.
         let queued_steering = core_guard
@@ -908,19 +913,25 @@ pub(crate) fn deliver_inbox_arrival_row_for_route_locked(
     inbox: &std::sync::Arc<pa_core::session_engine::inbox::SessionInbox>,
     allow_inline: bool,
 ) {
+    let effective_allow_inline = allow_inline && core_guard.inbox_batch_allow_inline;
     core_guard.inbox_wake_due = None;
+    core_guard.inbox_batch_allow_inline = true;
     let mut batch = arrivals.lock().unwrap();
     let waiting = inbox.waiting_ids();
     batch.retain(|message| waiting.contains(&message.id));
     if batch.is_empty() {
         return;
     }
-    let shown: std::collections::BTreeSet<String> = shown_items_for_route(&batch, allow_inline)
-        .into_iter()
-        .map(|message| message.id.clone())
-        .collect();
-    let (preview, text) =
-        delivered_notice_text_for_route(&batch, waiting.len() - shown.len(), allow_inline);
+    let shown: std::collections::BTreeSet<String> =
+        shown_items_for_route(&batch, effective_allow_inline)
+            .into_iter()
+            .map(|message| message.id.clone())
+            .collect();
+    let (preview, text) = delivered_notice_text_for_route(
+        &batch,
+        waiting.len() - shown.len(),
+        effective_allow_inline,
+    );
     rerender_inbox_notice(
         item,
         &inbox.with_persistence_error_clause(text),

@@ -3279,3 +3279,71 @@ async fn agent_inbox_disabled_kill_switch_delivers_long_message_verbatim() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Burst pull-mode routing decided during arrival must survive a longer
+/// `successHoldMs` wait even if the shorter `burstWindowMs` ages out before
+/// wake delivery (`allow_inline` flips back to `true`).
+#[tokio::test]
+async fn burst_pull_routing_survives_success_hold_after_burst_window_expires() {
+    let (worker, inbox, arrivals, _notify) = routing_state();
+    worker.dispatch("clear_queue", &json!({})).await;
+
+    let n1 = pa_core::session_engine::inbox::InboxNotice {
+        class: pa_types::inbox_notice::INBOX_CLASS_BASH_DONE,
+        sender: None,
+        text: "first ok output".to_string(),
+        meta: json!({ "command": "echo one", "exitCode": 0 }),
+    };
+    let n2 = pa_core::session_engine::inbox::InboxNotice {
+        class: pa_types::inbox_notice::INBOX_CLASS_BASH_DONE,
+        sender: None,
+        text: "second ok output".to_string(),
+        meta: json!({ "command": "echo two", "exitCode": 0 }),
+    };
+    let mut core = worker.core.lock().unwrap();
+    admit_inbox_notice_locked_with_route(
+        &mut core,
+        &inbox,
+        &arrivals,
+        n1,
+        std::time::Duration::from_secs(30),
+        true,
+        Lane::Steering,
+        || false,
+        None,
+    )
+    .expect("admit first notice");
+    admit_inbox_notice_locked_with_route(
+        &mut core,
+        &inbox,
+        &arrivals,
+        n2,
+        std::time::Duration::from_secs(30),
+        false,
+        Lane::Steering,
+        || false,
+        None,
+    )
+    .expect("admit burst notice");
+    let mut row = core.steering.pop_front().expect("queued arrival row");
+    deliver_inbox_arrival_row_for_route_locked(&mut core, &mut row, &arrivals, &inbox, true);
+    assert!(
+        core.inbox_shown_unaccepted.is_empty(),
+        "burst batch must not auto-mark bash completions read on delivery"
+    );
+    assert!(
+        row.message.contains("rlm.inbox.read()"),
+        "expected pull-mode summary notice, got: {}",
+        row.message
+    );
+    assert!(
+        core.inbox_batch_allow_inline,
+        "batch latch resets after delivery"
+    );
+    drop(core);
+    assert_eq!(
+        inbox.count().0,
+        2,
+        "both burst bash completions remain unread in inbox"
+    );
+}

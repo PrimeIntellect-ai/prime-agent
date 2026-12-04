@@ -344,6 +344,7 @@ impl Worker {
             pending_next_turn: Vec::new(),
             active_action: None,
             inbox_wake_due: None,
+            inbox_batch_allow_inline: true,
             inbox_shown_unaccepted: std::collections::BTreeSet::new(),
             run_cut_at_tool_boundary: false,
             running_tool_calls: std::collections::HashSet::new(),

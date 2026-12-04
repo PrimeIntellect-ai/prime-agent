@@ -1329,6 +1329,7 @@ class BashHandle:
         self._released = True
         completed = False
         degraded = False
+        cancelled = False
         self._begin_await()
         try:
             if _completion_notices_wired and self._result is None:
@@ -1337,23 +1338,29 @@ class BashHandle:
                         exclude=self
                     ).__await__()
                 except asyncio.CancelledError:
+                    cancelled = True
                     if owned:
                         yield from self._terminate_owned_on_cancel().__await__()
                     raise
             else:
                 bound = None
             wait = self._wait_owned() if owned else self._wait()
-            result = yield from _bounded_wait(wait, bound).__await__()
+            try:
+                result = yield from _bounded_wait(wait, bound).__await__()
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
             if result is None:
                 degraded = True
             else:
                 completed = True
         finally:
-            # A degraded await never completed: the [bash-done] notice must
-            # still fire, so it counts as neither awaited nor consumed.
+            # A degraded await — or one aborted by a non-cancellation error that
+            # left the process running — never completed or killed the command,
+            # so [bash-done] must still fire.
             if (
                 not degraded
-                and (completed or owned)
+                and (completed or (owned and cancelled))
                 and (
                     creating_cell_waited
                     or _creating_cell_waits_for(self._creating_cell_task, current_task)
