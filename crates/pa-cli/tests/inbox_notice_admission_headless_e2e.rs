@@ -179,7 +179,7 @@ fn serve(mut stream: TcpStream) -> std::io::Result<()> {
         .unwrap_or_default();
     let content = last["content"].to_string();
     let data = match last["tool_call_id"].as_str() {
-        None if !content.contains("[inbox ") => [
+        None if !content.contains("kind=\\\"inbox") => [
             chunk(
                 &json!({
                     "role": "assistant",
@@ -204,14 +204,14 @@ fn serve(mut stream: TcpStream) -> std::io::Result<()> {
             ),
             chunk(&json!({}), Some("stop")),
         ],
-        None if !content.contains("[inbox reminder]") => [
+        None if !content.contains("kind=\\\"inbox_reminder\\\"") => [
             chunk(
                 &json!({"role": "assistant", "content": "woken by the arrival notice"}),
                 None,
             ),
             chunk(&json!({}), Some("stop")),
         ],
-        None if content.contains("[inbox reminder] 3 messages") => [
+        None if content.contains("kind=\\\"inbox_reminder\\\">3 messages") => [
             chunk(
                 &json!({
                     "role": "assistant",
@@ -447,7 +447,8 @@ async fn admitted_notices_wake_the_session_but_render_no_rows() {
     // the REAL admission and delivery.
     std::fs::write(
         agent_dir.join("settings.json"),
-        json!({ "agentInbox": { "enabled": true, "reminderIntervalMs": 300 } }).to_string(),
+        json!({ "agentInbox": { "enabled": true, "mode": "pull", "reminderIntervalMs": 300 } })
+            .to_string(),
     )
     .expect("write settings.json");
     let url = spawn_mock();
@@ -530,11 +531,11 @@ async fn admitted_notices_wake_the_session_but_render_no_rows() {
     let (arrival_text, arrival_row) = notice_row(&delivered, INBOX_NOTICE_CLASS_ARRIVAL);
     let (reminder_text, reminder_row) = notice_row(&delivered, INBOX_NOTICE_CLASS_REMINDER);
     assert!(
-        arrival_text.starts_with("[inbox ") && !arrival_text.starts_with("[inbox reminder]"),
+        arrival_text.starts_with("<harness_notice kind=\"inbox\" "),
         "the arrival notice row's text: {arrival_text}"
     );
     assert!(
-        reminder_text.starts_with("[inbox reminder] 3 messages"),
+        reminder_text.starts_with("<harness_notice kind=\"inbox_reminder\">3 messages"),
         "the reminder notice row's text: {reminder_text}"
     );
     for (row, class) in [
@@ -615,7 +616,11 @@ async fn admitted_notices_wake_the_session_but_render_no_rows() {
     // Every painted frame, at every detail level: no notice row class and no
     // guttered notice body.
     for frame in &outcome.frames {
-        for hidden in ["\u{2709} Agent inbox", "[inbox"] {
+        for hidden in [
+            "\u{2709} Agent inbox",
+            "[inbox",
+            "<harness_notice kind=\"inbox",
+        ] {
             assert!(
                 !frame.contains(hidden),
                 "the inbox notices render no rows ({hidden}): {frame}"

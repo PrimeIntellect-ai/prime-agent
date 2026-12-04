@@ -677,9 +677,16 @@ impl SettingsManager {
             .unwrap_or(crate::settings::types::DEFAULT_PYTHON_CELL_TIMEOUT_MS)
     }
 
+    /// Explicit override for `await bash(cmd)` inline wait timeout in
+    /// milliseconds (`bashAwaitTimeoutMs`). `None` uses dynamic scaling.
+    #[must_use]
+    pub fn get_bash_await_timeout_ms(&self) -> Option<u64> {
+        self.merged.bash_await_timeout_ms.filter(|ms| *ms > 0)
+    }
+
     /// The agent-inbox kill switch (`agentInbox.enabled`, default on):
-    /// `false` restores direct notice-row steering. Global scope only, so a
-    /// project cannot flip the daemon's delivery route.
+    /// `false` restores direct inline notice-row steering without truncation.
+    /// Global scope only, so a project cannot flip the daemon's delivery route.
     #[must_use]
     pub fn get_agent_inbox_enabled(&self) -> bool {
         self.global
@@ -723,6 +730,65 @@ impl SettingsManager {
             .as_ref()
             .and_then(|inbox| inbox.success_hold_ms)
             .unwrap_or(crate::settings::types::DEFAULT_AGENT_INBOX_SUCCESS_HOLD_MS)
+    }
+
+    /// The inbox routing mode (`agentInbox.mode`, default `auto`). Global scope only.
+    #[must_use]
+    pub fn get_agent_inbox_mode(&self) -> crate::settings::types::AgentInboxMode {
+        self.global
+            .agent_inbox
+            .as_ref()
+            .and_then(|inbox| inbox.mode)
+            .unwrap_or_default()
+    }
+
+    /// Active-agent count at or above which `auto` mode switches to pull-mode
+    /// inbox (`agentInbox.swarmAgentThreshold`, default 16). Global scope only.
+    #[must_use]
+    pub fn get_agent_inbox_swarm_agent_threshold(&self) -> usize {
+        self.global
+            .agent_inbox
+            .as_ref()
+            .and_then(|inbox| inbox.swarm_agent_threshold)
+            .filter(|n| *n > 0)
+            .unwrap_or(crate::settings::types::DEFAULT_AGENT_INBOX_SWARM_AGENT_THRESHOLD)
+    }
+
+    /// Burst notice arrival count within `burstWindowMs` that switches `auto`
+    /// mode to pull-mode inbox (`agentInbox.burstThreshold`, default 4). Global scope only.
+    #[must_use]
+    pub fn get_agent_inbox_burst_threshold(&self) -> usize {
+        self.global
+            .agent_inbox
+            .as_ref()
+            .and_then(|inbox| inbox.burst_threshold)
+            .filter(|n| *n > 0)
+            .unwrap_or(crate::settings::types::DEFAULT_AGENT_INBOX_BURST_THRESHOLD)
+    }
+
+    /// Sliding window in milliseconds for burst detection
+    /// (`agentInbox.burstWindowMs`, default 5000). Global scope only.
+    #[must_use]
+    pub fn get_agent_inbox_burst_window_ms(&self) -> u64 {
+        self.global
+            .agent_inbox
+            .as_ref()
+            .and_then(|inbox| inbox.burst_window_ms)
+            .filter(|ms| *ms > 0)
+            .unwrap_or(crate::settings::types::DEFAULT_AGENT_INBOX_BURST_WINDOW_MS)
+    }
+
+    /// Maximum character count delivered verbatim inline before truncating to
+    /// head + tail + full-content lookup path (`agentInbox.inlineMaxChars`,
+    /// default 4000). Global scope only.
+    #[must_use]
+    pub fn get_agent_inbox_inline_max_chars(&self) -> usize {
+        self.global
+            .agent_inbox
+            .as_ref()
+            .and_then(|inbox| inbox.inline_max_chars)
+            .filter(|n| *n >= 256)
+            .unwrap_or(crate::settings::types::DEFAULT_AGENT_INBOX_INLINE_MAX_CHARS)
     }
 
     /// The steering queue's delivery mode: `all` co-delivers every queued message at
@@ -1173,9 +1239,18 @@ mod tests {
             manager.get_agent_inbox_reminder_interval_ms(),
             crate::settings::types::DEFAULT_AGENT_INBOX_REMINDER_INTERVAL_MS
         );
+        assert_eq!(
+            manager.get_agent_inbox_mode(),
+            crate::settings::types::AgentInboxMode::Auto
+        );
+        assert_eq!(manager.get_agent_inbox_swarm_agent_threshold(), 16);
+        assert_eq!(manager.get_agent_inbox_burst_threshold(), 4);
+        assert_eq!(manager.get_agent_inbox_burst_window_ms(), 5_000);
+        assert_eq!(manager.get_agent_inbox_inline_max_chars(), 4_000);
+        assert_eq!(manager.get_bash_await_timeout_ms(), None);
         std::fs::write(
             agent_dir.join("settings.json"),
-            r#"{"agentInbox": {"enabled": false, "reminderIntervalMs": 0, "idleDebounceMs": 250, "successHoldMs": 900}}"#,
+            r#"{"bashAwaitTimeoutMs": 2500, "agentInbox": {"enabled": false, "reminderIntervalMs": 0, "idleDebounceMs": 250, "successHoldMs": 900, "mode": "pull", "swarmAgentThreshold": 24, "burstThreshold": 6, "burstWindowMs": 10000, "inlineMaxChars": 2048}}"#,
         )
         .unwrap();
         let manager = SettingsManager::create(dir.path(), agent_dir);
@@ -1183,11 +1258,20 @@ mod tests {
         assert_eq!(manager.get_agent_inbox_reminder_interval_ms(), 0);
         assert_eq!(manager.get_agent_inbox_idle_debounce_ms(), 250);
         assert_eq!(manager.get_agent_inbox_success_hold_ms(), 900);
+        assert_eq!(
+            manager.get_agent_inbox_mode(),
+            crate::settings::types::AgentInboxMode::Pull
+        );
+        assert_eq!(manager.get_agent_inbox_swarm_agent_threshold(), 24);
+        assert_eq!(manager.get_agent_inbox_burst_threshold(), 6);
+        assert_eq!(manager.get_agent_inbox_burst_window_ms(), 10_000);
+        assert_eq!(manager.get_agent_inbox_inline_max_chars(), 2048);
+        assert_eq!(manager.get_bash_await_timeout_ms(), Some(2500));
     }
 
-    /// Both `agentInbox` keys read the GLOBAL scope only: a cloned repo's
+    /// `agentInbox` keys read the GLOBAL scope only: a cloned repo's
     /// project settings can neither flip the route nor set the reminder
-    /// interval.
+    /// interval or routing thresholds.
     #[test]
     fn agent_inbox_settings_read_the_global_scope_only() {
         let dir = tempfile::tempdir().unwrap();
@@ -1197,7 +1281,7 @@ mod tests {
         std::fs::create_dir_all(&agent_dir).unwrap();
         std::fs::write(
             cwd.join(".prime/agent/settings.json"),
-            r#"{"agentInbox": {"enabled": false, "reminderIntervalMs": 1}}"#,
+            r#"{"agentInbox": {"enabled": false, "reminderIntervalMs": 1, "mode": "pull", "swarmAgentThreshold": 2}}"#,
         )
         .unwrap();
 
@@ -1206,6 +1290,14 @@ mod tests {
         assert_eq!(
             manager.get_agent_inbox_reminder_interval_ms(),
             crate::settings::types::DEFAULT_AGENT_INBOX_REMINDER_INTERVAL_MS
+        );
+        assert_eq!(
+            manager.get_agent_inbox_mode(),
+            crate::settings::types::AgentInboxMode::Auto
+        );
+        assert_eq!(
+            manager.get_agent_inbox_swarm_agent_threshold(),
+            crate::settings::types::DEFAULT_AGENT_INBOX_SWARM_AGENT_THRESHOLD
         );
     }
 

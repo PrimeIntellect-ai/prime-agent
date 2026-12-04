@@ -355,6 +355,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // Captured before `settings` moves into the resource loader: the
     // default cell time limit (default 60s, `0` disables).
     let python_cell_timeout_ms = settings.get_python_cell_timeout_ms();
+    let bash_await_timeout_ms = settings.get_bash_await_timeout_ms();
     let web_search_provider = settings.get_web_search_provider();
     let (mcp_skill_overrides, generic_mcp_servers, built_manager) =
         mcp_gating(&settings, config.agent_dir.clone()).await?;
@@ -591,6 +592,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         websearch_env,
         session_artifact_dir,
         cell_timeout_ms,
+        bash_await_timeout_ms,
         cell_wake,
         config.on_background_cell.clone(),
         on_restore,

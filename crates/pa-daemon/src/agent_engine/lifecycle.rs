@@ -140,6 +140,9 @@ impl AgentSessionEngine {
             bash_consumed_sink: std::sync::Mutex::new(None),
             inbox: std::sync::Mutex::new(None),
             inbox_read_hook: std::sync::Mutex::new(None),
+            inbox_router: std::sync::Arc::new(
+                pa_core::session_engine::inbox::InboxRouter::default(),
+            ),
             goal_queue_purge: std::sync::Mutex::new(None),
             background_skip_wake_armed: std::sync::atomic::AtomicBool::new(false),
             stale_goal_terminal_pending: std::sync::Mutex::new(None),

@@ -115,7 +115,8 @@ async fn an_idle_arrival_queues_one_short_notice_and_keeps_the_message() {
     assert_eq!(rows.len(), 1, "exactly one notice row: {rows:?}");
     let (message, preview, visible) = &rows[0];
     assert!(
-        message.starts_with("[inbox ") && message.contains("1 new message (bash-done)"),
+        message.starts_with("<harness_notice kind=\"inbox\" ")
+            && message.contains("1 new message (bash-done)"),
         "the short notice steers: {message}"
     );
     assert!(message.contains("rlm.inbox.read()"));
@@ -323,7 +324,7 @@ async fn the_reminder_repeats_while_the_inbox_stays_unread() {
     assert_eq!(rows.len(), 1, "one reminder row, replaced: {rows:?}");
     let (message, _, _) = &rows[0];
     assert!(
-        message.starts_with("[inbox reminder] 1 message still waiting"),
+        message.starts_with("<harness_notice kind=\"inbox_reminder\">1 message still waiting"),
         "the reminder repeats the waiting count: {message}"
     );
     assert!(message.contains("rlm.inbox.read()"));
@@ -561,7 +562,7 @@ async fn a_refill_inside_the_drain_window_rerenders_the_queued_reminder() {
         assert!(
             reminder
                 .message
-                .starts_with("[inbox reminder] 1 message still waiting"),
+                .starts_with("<harness_notice kind=\"inbox_reminder\">1 message still waiting"),
             "the reminder re-rendered over the live count: {reminder:?}"
         );
         // THE TWIN-SYNC (the stale-twin trap): the re-render rewrote the
@@ -606,7 +607,7 @@ async fn a_refill_inside_the_drain_window_rerenders_the_queued_reminder() {
     assert!(
         steering.iter().chain(follow_up.iter()).any(|record| record
             .message
-            .starts_with("[inbox reminder] 1 message still waiting")),
+            .starts_with("<harness_notice kind=\"inbox_reminder\">1 message still waiting")),
         "the durable snapshot carries the re-rendered reminder: {steering:?} {follow_up:?}"
     );
     let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
@@ -931,7 +932,7 @@ async fn a_withdrawal_inside_a_covered_batch_rerenders_the_queued_rows() {
     assert!(
         rows[1]
             .0
-            .starts_with("[inbox reminder] 1 message still waiting"),
+            .starts_with("<harness_notice kind=\"inbox_reminder\">1 message still waiting"),
         "the reminder re-rendered with the live count: {rows:?}"
     );
     // THE TWIN-SYNC PIN (the stale-twin trap): the re-render rewrote the
@@ -1361,7 +1362,7 @@ async fn a_journal_failure_marks_the_notice_memory_only() {
     assert!(
         rows[0]
             .0
-            .ends_with(pa_core::session_engine::inbox::INBOX_PERSISTENCE_ERROR_CLAUSE),
+            .contains(pa_core::session_engine::inbox::INBOX_PERSISTENCE_ERROR_CLAUSE),
         "the arrival notice carries the clause: {rows:?}"
     );
     // The reminder wakes with the clause too.
@@ -1382,7 +1383,7 @@ async fn a_journal_failure_marks_the_notice_memory_only() {
     assert!(
         rows[1]
             .0
-            .ends_with(pa_core::session_engine::inbox::INBOX_PERSISTENCE_ERROR_CLAUSE),
+            .contains(pa_core::session_engine::inbox::INBOX_PERSISTENCE_ERROR_CLAUSE),
         "the reminder carries the clause: {rows:?}"
     );
     // A healed journal keeps the clause: the failed records were never
@@ -1511,12 +1512,12 @@ async fn a_withdrawals_rerender_keeps_the_persistence_error_clause() {
     assert!(
         rows[1]
             .0
-            .starts_with("[inbox reminder] 1 message still waiting"),
+            .starts_with("<harness_notice kind=\"inbox_reminder\">1 message still waiting"),
         "the reminder re-rendered with the live count: {rows:?}"
     );
     for (message, _, _) in &rows {
         assert!(
-            message.ends_with(pa_core::session_engine::inbox::INBOX_PERSISTENCE_ERROR_CLAUSE),
+            message.contains(pa_core::session_engine::inbox::INBOX_PERSISTENCE_ERROR_CLAUSE),
             "the re-rendered rows keep the memory-only clause: {rows:?}"
         );
     }
@@ -1861,7 +1862,10 @@ async fn a_reminder_row_moved_to_follow_up_still_coalesces() {
     );
     let steering = steering_rows(&worker);
     assert!(
-        steering.len() == 1 && steering[0].0.starts_with("[inbox reminder]"),
+        steering.len() == 1
+            && steering[0]
+                .0
+                .starts_with("<harness_notice kind=\"inbox_reminder\">"),
         "the fresh reminder row steers: {steering:?}"
     );
     let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
@@ -2145,16 +2149,22 @@ async fn a_retired_session_leaves_no_inbox_for_the_rebuild() {
 /// A worker over the faux engine (so the agent-message route has an
 /// engine and a store) with its inbox attached; `created` is set
 /// directly so no demand-seam build races the store install.
-fn faux_worker_with_inbox() -> (Arc<Worker>, Arc<SessionInbox>, std::path::PathBuf) {
+fn faux_worker_with_inbox_settings(
+    settings_json: Option<serde_json::Value>,
+) -> (Arc<Worker>, Arc<SessionInbox>, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("pa-worker-inbox-faux-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let agent_dir = dir.join("agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    if let Some(settings) = settings_json {
+        std::fs::write(agent_dir.join("settings.json"), settings.to_string()).unwrap();
+    }
     let config = WorkerConfig {
         socket_path: dir.join("worker.sock"),
         supervisor_socket_path: PathBuf::new(),
         token: "token".to_string(),
         worker_instance_id: String::new(),
         active_session_id: "target-session".to_string(),
-        agent_dir: dir.join("agent"),
+        agent_dir,
         recovery_journal_path: dir.join("recovery.jsonl"),
         telemetry_disabled: None,
         script: Some(json!({ "engine": "faux", "responses": ["ack"] })),
@@ -2170,6 +2180,10 @@ fn faux_worker_with_inbox() -> (Arc<Worker>, Arc<SessionInbox>, std::path::PathB
         .expect("the faux engine")
         .set_inbox(std::sync::Arc::clone(&inbox));
     (worker, inbox, dir)
+}
+
+fn faux_worker_with_inbox() -> (Arc<Worker>, Arc<SessionInbox>, std::path::PathBuf) {
+    faux_worker_with_inbox_settings(None)
 }
 
 /// The wrapped wire row of one child-status notice (the daemon's
@@ -2681,8 +2695,10 @@ async fn a_replace_of_an_arrival_row_is_refused_and_the_next_arrival_coalesces()
         "the next arrival coalesces into the one daemon-authored row: {rows:?}"
     );
     assert!(
-        rows.iter().all(|(text, _, _)| text.starts_with("[inbox ")
-            && text.contains("2 new messages (1 bash-done, 1 factory-progress)")),
+        rows.iter().all(
+            |(text, _, _)| text.starts_with("<harness_notice kind=\"inbox\" ")
+                && text.contains("2 new messages (1 bash-done, 1 factory-progress)")
+        ),
         "the row stays the coalesced notice, never a user instruction: {rows:?}"
     );
     let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
@@ -2796,8 +2812,8 @@ async fn the_wake_row_refresh_follows_the_live_store() {
         "the twin re-rendered its content and kept its admission identity"
     );
     assert!(
-        rows.iter()
-            .any(|(text, _, _)| text.starts_with("[inbox reminder] 1 message still waiting")),
+        rows.iter().any(|(text, _, _)| text
+            .starts_with("<harness_notice kind=\"inbox_reminder\">1 message still waiting")),
         "the reminder re-rendered with the live count: {rows:?}"
     );
     // A restart restores the row without its batch: the refresh rebuilds
@@ -3147,4 +3163,380 @@ fn the_wake_predicate_classifies_the_queued_rows() {
         .unwrap()
         .remove("wakesCell");
     assert!(row_wakes_a_cell(&item(Some(restored))));
+}
+
+/// Default `auto` routing uses the held, coalescing inbox path: quiet 1-2 item
+/// arrivals keep full verbatim agent messages inline in the wake row (including
+/// reports over `inlineMaxChars`), honor `idleDebounceMs`, and switch to
+/// pull-only summary rows once rapid arrivals cross `burstThreshold`.
+#[tokio::test]
+async fn auto_routing_coalesces_with_hold_keeps_agent_messages_verbatim_and_switches_to_pull_on_burst(
+) {
+    let (worker, inbox, dir) = faux_worker_with_inbox_settings(Some(json!({
+        "agentInbox": { "inlineMaxChars": 500, "burstThreshold": 4 }
+    })));
+    worker.dispatch("clear_queue", &json!({})).await;
+    worker.core.lock().unwrap().busy = true;
+
+    // 1st delivery (long agent message > inlineMaxChars): enters durable inbox,
+    // coalesces into one wake row, and stays verbatim without truncation/spill.
+    let long_body = format!("START_LINE\n{}\nEND_LINE", "z".repeat(4_500));
+    assert!(deliver_agent_message(&worker, &long_body).await.success);
+    assert_eq!(inbox.count().0, 1);
+    assert_eq!(arrival_rows(&worker), 1);
+    let rows = steering_rows(&worker);
+    assert!(rows[0].0.contains("START_LINE"));
+    assert!(rows[0].0.contains(&long_body));
+    assert!(!rows[0].0.contains("chars omitted"));
+    assert!(!rows[0].0.contains("full output saved at "));
+
+    // 2nd delivery coalesces into the same wake row (still <= 2 items, quiet).
+    assert!(deliver_agent_message(&worker, "second ping").await.success);
+    assert_eq!(inbox.count().0, 2);
+    assert_eq!(arrival_rows(&worker), 1, "arrivals coalesce into one wake");
+
+    // Crossing `burstThreshold` (4 in burst window) forces pull-only summary
+    // even if only 1-2 items remain after a drain.
+    assert!(deliver_agent_message(&worker, "third ping").await.success);
+    assert!(deliver_agent_message(&worker, "burst four").await.success);
+    assert_eq!(inbox.count().0, 4);
+    assert_eq!(arrival_rows(&worker), 1);
+    let rows = steering_rows(&worker);
+    let arrival_msg = rows.last().expect("arrival row").0.as_str();
+    assert!(
+        arrival_msg.starts_with("<harness_notice kind=\"inbox\" "),
+        "pull-mode notice uses closed harness_notice tag: {arrival_msg}"
+    );
+    assert!(
+        !arrival_msg.contains("[inbox"),
+        "pull-mode notice must not emit bracket header: {arrival_msg}"
+    );
+    assert!(
+        !arrival_msg.contains("burst four"),
+        "burst arrival row must stay summary-only: {arrival_msg}"
+    );
+    assert!(arrival_msg.contains("rlm.inbox.read()"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Explicit `mode: "inline"` still delivers agent messages over `inlineMaxChars`
+/// verbatim without truncating or spilling them to disk, and inline kernel
+/// notices honor the configured wake-hold window when idle.
+#[tokio::test(start_paused = true)]
+async fn inline_mode_keeps_long_agent_messages_verbatim_and_honors_kernel_wake_hold() {
+    let (worker, inbox, dir) = faux_worker_with_inbox_settings(Some(json!({
+        "agentInbox": { "mode": "inline", "inlineMaxChars": 500, "successHoldMs": 30_000 }
+    })));
+    worker.dispatch("clear_queue", &json!({})).await;
+    worker.core.lock().unwrap().busy = true;
+
+    let long_body = format!("REPORT_BEGIN\n{}\nREPORT_END", "r".repeat(4_500));
+    assert!(deliver_agent_message(&worker, &long_body).await.success);
+    assert_eq!(inbox.count().0, 0);
+    let rows = steering_rows(&worker);
+    assert_eq!(rows.len(), 1);
+    assert!(
+        rows[0].0.contains(&long_body),
+        "inline agent message must stay verbatim"
+    );
+    assert!(!rows[0].0.contains("chars omitted"));
+
+    // Clear queue and test wake hold on an idle inline kernel notice.
+    worker.dispatch("clear_queue", &json!({})).await;
+    worker.core.lock().unwrap().busy = false;
+    let start = tokio::time::Instant::now();
+    let notice =
+        pa_core::session_engine::bash_notices::KernelNotice::bash_completion(77, "true", 0);
+    admit_kernel_notice_with_wake_delay(
+        &worker.recovery,
+        &worker.core,
+        &worker.work_notify,
+        notice,
+        Some(Duration::from_secs(30)),
+        || false,
+    );
+    assert_eq!(
+        worker
+            .core
+            .lock()
+            .unwrap()
+            .inbox_wake_hold(tokio::time::Instant::now()),
+        Some(start + Duration::from_secs(30)),
+        "inline kernel notice must honor wake hold when idle"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The `agentInbox.enabled: false` kill switch restores direct verbatim
+/// delivery without inline truncation or spilling to `inline-notices/`.
+#[tokio::test]
+async fn agent_inbox_disabled_kill_switch_delivers_long_message_verbatim() {
+    let (worker, inbox, dir) = faux_worker_with_inbox_settings(Some(json!({
+        "agentInbox": { "enabled": false, "inlineMaxChars": 256 }
+    })));
+    worker.dispatch("clear_queue", &json!({})).await;
+    worker.core.lock().unwrap().busy = true;
+
+    let long_body = format!("BEGIN_{}_END", "x".repeat(2_000));
+    assert!(deliver_agent_message(&worker, &long_body).await.success);
+    assert_eq!(inbox.count().0, 0);
+    let rows = steering_rows(&worker);
+    assert_eq!(rows.len(), 1);
+    assert!(
+        rows[0].0.contains(&long_body),
+        "kill switch keeps full body"
+    );
+    assert!(
+        !rows[0].0.contains("chars omitted"),
+        "kill switch must not truncate: {}",
+        rows[0].0
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn inline_agent_message_delivery_rejects_closed_or_shutting_down_session_under_core_lock() {
+    let (worker, _inbox, dir) = faux_worker_with_inbox_settings(Some(json!({
+        "agentInbox": { "mode": "inline" }
+    })));
+    worker.dispatch("clear_queue", &json!({})).await;
+    worker.core.lock().unwrap().busy = true;
+
+    // 1. Shutdown requested rejects inline delivery without enqueueing.
+    worker.core.lock().unwrap().shutdown_requested = true;
+    let resp = deliver_agent_message(&worker, "after shutdown").await;
+    assert!(
+        !resp.success,
+        "shutdown session must reject inline delivery"
+    );
+    assert!(steering_rows(&worker).is_empty());
+
+    // 2. Closed engine rejects inline delivery even when `agentInbox.enabled: false`.
+    worker.core.lock().unwrap().shutdown_requested = false;
+    std::fs::write(
+        dir.join("agent/settings.json"),
+        json!({ "agentInbox": { "enabled": false } }).to_string(),
+    )
+    .unwrap();
+    worker
+        .agent_engine
+        .as_ref()
+        .expect("faux worker has engine")
+        .mark_session_closed();
+    let resp = deliver_agent_message(&worker, "after close").await;
+    assert!(!resp.success, "closed engine must reject inline delivery");
+    assert_eq!(resp.error.as_deref(), Some("Target session is closed"));
+    assert!(steering_rows(&worker).is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn inline_mode_wake_hold_flushes_for_peer_messages_child_notices_and_unheld_kernel_notices() {
+    let (worker, _inbox, dir) = faux_worker_with_inbox_settings(Some(json!({
+        "agentInbox": { "mode": "inline", "successHoldMs": 30_000, "idleDebounceMs": 300 }
+    })));
+
+    // Helper: reset queue to idle with one held successful inline bash notice.
+    let seed_held_bash = || {
+        let start = tokio::time::Instant::now();
+        {
+            let mut core = worker.core.lock().unwrap();
+            core.steering.clear();
+            core.follow_up.clear();
+            core.busy = false;
+            core.inbox_wake_due = None;
+        }
+        let notice =
+            pa_core::session_engine::bash_notices::KernelNotice::bash_completion(77, "true", 0);
+        admit_kernel_notice_with_wake_delay(
+            &worker.recovery,
+            &worker.core,
+            &worker.work_notify,
+            notice,
+            Some(Duration::from_secs(30)),
+            || false,
+        );
+        assert_eq!(
+            worker
+                .core
+                .lock()
+                .unwrap()
+                .inbox_wake_hold(tokio::time::Instant::now()),
+            Some(start + Duration::from_secs(30)),
+            "held inline bash success must arm the 30s wake hold"
+        );
+        start
+    };
+
+    // 1. A direct peer agent_message flushes the wake hold immediately.
+    seed_held_bash();
+    assert!(deliver_agent_message(&worker, "peer ping").await.success);
+    assert_eq!(
+        worker
+            .core
+            .lock()
+            .unwrap()
+            .inbox_wake_hold(tokio::time::Instant::now()),
+        None,
+        "direct peer agent_message must flush an inline bash success hold"
+    );
+
+    // 2. A child terminal notice (custom_message without queue_key) flushes the hold.
+    seed_held_bash();
+    let nonce = crate::child_status_notices::mint();
+    let child_wire = json!({
+        "role": "custom",
+        "customType": pa_types::inbox_notice::RLM_CHILD_TERMINAL_NOTICE_CUSTOM_TYPE,
+        "content": "child finished",
+        "display": true,
+        "details": { "sessionName": "worker-1" },
+        "timestamp": 1
+    });
+    let follow_up_resp = worker
+        .dispatch(
+            "follow_up",
+            &json!({
+                "message": "child finished",
+                "customMessage": child_wire,
+                "rlmNoticeNonce": nonce,
+            }),
+        )
+        .await;
+    assert!(follow_up_resp.success);
+    assert_eq!(
+        worker
+            .core
+            .lock()
+            .unwrap()
+            .inbox_wake_hold(tokio::time::Instant::now()),
+        None,
+        "inline child status notice must flush an inline bash success hold"
+    );
+
+    // 3. An unheld kernel notice (`wake_delay: None`, e.g. rich cell completion
+    // or kill-switch flip) clears the wake hold immediately, and a later
+    // delayed bash completion must not re-arm the hold while it waits queued.
+    seed_held_bash();
+    let unheld =
+        pa_core::session_engine::bash_notices::KernelNotice::bash_completion(78, "false", 1);
+    admit_kernel_notice_with_wake_delay(
+        &worker.recovery,
+        &worker.core,
+        &worker.work_notify,
+        unheld,
+        None,
+        || false,
+    );
+    assert_eq!(
+        worker
+            .core
+            .lock()
+            .unwrap()
+            .inbox_wake_hold(tokio::time::Instant::now()),
+        None,
+        "unheld kernel notice must clear a pending inline bash success hold"
+    );
+    let follow_on_success =
+        pa_core::session_engine::bash_notices::KernelNotice::bash_completion(80, "true", 0);
+    admit_kernel_notice_with_wake_delay(
+        &worker.recovery,
+        &worker.core,
+        &worker.work_notify,
+        follow_on_success,
+        Some(Duration::from_secs(30)),
+        || false,
+    );
+    assert_eq!(
+        worker
+            .core
+            .lock()
+            .unwrap()
+            .inbox_wake_hold(tokio::time::Instant::now()),
+        None,
+        "delayed notice arriving behind an already-immediate queued notice must not re-arm hold"
+    );
+
+    // 3b. Rich block cell completions (`UserContent::Blocks`) are never holdable
+    // even when followed by a delayed notice.
+    {
+        let mut core = worker.core.lock().unwrap();
+        core.steering.clear();
+        core.follow_up.clear();
+        core.busy = false;
+        core.inbox_wake_due = None;
+    }
+    let rich_cell = pa_core::session_engine::bash_notices::KernelNotice {
+        row: pa_types::session::CustomMessage {
+            custom_type: pa_types::inbox_notice::ASYNC_BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE
+                .to_string(),
+            content: pa_types::ai::UserContent::Blocks(vec![pa_types::ai::UserContentBlock::Text(
+                pa_types::ai::TextContent {
+                    text: "rich cell output".to_string(),
+                    text_signature: None,
+                    rest: serde_json::Map::new(),
+                },
+            )]),
+            display: true,
+            details: Some(json!({ "cellId": "cell-rich" })),
+            timestamp: 1,
+            rest: serde_json::Map::new(),
+        },
+        preview_label: "Background cell completed",
+    };
+    admit_kernel_notice_with_wake_delay(
+        &worker.recovery,
+        &worker.core,
+        &worker.work_notify,
+        rich_cell,
+        None,
+        || false,
+    );
+    let late_success =
+        pa_core::session_engine::bash_notices::KernelNotice::bash_completion(81, "true", 0);
+    admit_kernel_notice_with_wake_delay(
+        &worker.recovery,
+        &worker.core,
+        &worker.work_notify,
+        late_success,
+        Some(Duration::from_secs(30)),
+        || false,
+    );
+    assert_eq!(
+        worker
+            .core
+            .lock()
+            .unwrap()
+            .inbox_wake_hold(tokio::time::Instant::now()),
+        None,
+        "rich block cell completion must stay immediately deliverable"
+    );
+
+    // 4. A second held inline kernel notice (failed bash, 300ms debounce) keeps
+    // the hold active and tightens its due time to 300ms.
+    let start = seed_held_bash();
+    let failed =
+        pa_core::session_engine::bash_notices::KernelNotice::bash_completion(79, "false", 1);
+    admit_kernel_notice_with_wake_delay(
+        &worker.recovery,
+        &worker.core,
+        &worker.work_notify,
+        failed,
+        Some(Duration::from_millis(300)),
+        || false,
+    );
+    assert_eq!(
+        worker
+            .core
+            .lock()
+            .unwrap()
+            .inbox_wake_hold(tokio::time::Instant::now()),
+        Some(start + Duration::from_millis(300)),
+        "second held kernel notice must tighten the inline wake hold to its shorter delay"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

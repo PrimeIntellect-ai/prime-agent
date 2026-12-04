@@ -9,8 +9,9 @@
 //! message (`bash.consumed`), so a collected job leaves nothing
 //! waiting.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
@@ -141,8 +142,11 @@ pub fn inbox_notice_fields(notice: &KernelNotice) -> Option<InboxNotice> {
     let mut meta = notice.row.details.clone().unwrap_or(Value::Null);
     // The bash event's exit class rides beside the raw code: the handle
     // identity (pid + command) plus one word a targeted read can act on
-    // without decoding the code.
-    if class == INBOX_CLASS_BASH_DONE && meta.is_object() {
+    // without decoding the code. Also keep full command output (up to 128 KiB)
+    // out of the inbox message text: the durable inbox journal and pull wake
+    // rows carry only the header plus `meta.outputTail` (full output stays on
+    // `handle.output()`).
+    let text = if class == INBOX_CLASS_BASH_DONE && meta.is_object() {
         if let Some(exit_class) = meta.get("exitCode").and_then(Value::as_i64).map(|code| {
             if code == 0 {
                 "success"
@@ -152,7 +156,23 @@ pub fn inbox_notice_fields(notice: &KernelNotice) -> Option<InboxNotice> {
         }) {
             meta["exitClass"] = json!(exit_class);
         }
-    }
+        match (
+            meta.get("pid")
+                .and_then(Value::as_u64)
+                .and_then(|pid| u32::try_from(pid).ok()),
+            meta.get("command").and_then(Value::as_str),
+            meta.get("exitCode").and_then(Value::as_i64),
+        ) {
+            (Some(pid), Some(command), Some(exit_code)) => {
+                super::messages::create_async_bash_completion_message(pid, command, exit_code, 0)
+                    .content
+                    .text()
+            }
+            _ => text,
+        }
+    } else {
+        text
+    };
     let sender = match class {
         INBOX_CLASS_BASH_DONE => meta.get("command").and_then(Value::as_str),
         INBOX_CLASS_FACTORY_PROGRESS => meta.get("runId").and_then(Value::as_str),
@@ -375,6 +395,14 @@ impl SessionInbox {
         }
     }
 
+    /// The session artifact directory containing this inbox's journal, if
+    /// durable storage is configured. Inline notice overflow files live
+    /// under `<dir>/inline-notices/`.
+    #[must_use]
+    pub fn journal_dir(&self) -> Option<&Path> {
+        self.journal.as_deref().and_then(Path::parent)
+    }
+
     /// The journal's last write failure, while the inbox is memory-only:
     /// the notice texts carry the [`INBOX_PERSISTENCE_ERROR_CLAUSE`]
     /// until a write succeeds again.
@@ -393,7 +421,11 @@ impl SessionInbox {
     #[must_use]
     pub fn with_persistence_error_clause(&self, text: String) -> String {
         if self.persistence_error().is_some() {
-            format!("{text} {INBOX_PERSISTENCE_ERROR_CLAUSE}")
+            if let Some(prefix) = text.strip_suffix("</harness_notice>") {
+                format!("{prefix} {INBOX_PERSISTENCE_ERROR_CLAUSE}</harness_notice>")
+            } else {
+                format!("{text} {INBOX_PERSISTENCE_ERROR_CLAUSE}")
+            }
         } else {
             text
         }
@@ -786,9 +818,259 @@ pub fn utc_hh_mm(ms: u64) -> String {
     )
 }
 
+/// Frequency-based routing configuration resolved from `agentInbox` settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InboxRoutingConfig {
+    pub enabled: bool,
+    pub mode: crate::settings::types::AgentInboxMode,
+    pub swarm_agent_threshold: usize,
+    pub burst_threshold: usize,
+    pub burst_window_ms: u64,
+    pub inline_max_chars: usize,
+}
+
+impl Default for InboxRoutingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            mode: crate::settings::types::AgentInboxMode::Auto,
+            swarm_agent_threshold:
+                crate::settings::types::DEFAULT_AGENT_INBOX_SWARM_AGENT_THRESHOLD,
+            burst_threshold: crate::settings::types::DEFAULT_AGENT_INBOX_BURST_THRESHOLD,
+            burst_window_ms: crate::settings::types::DEFAULT_AGENT_INBOX_BURST_WINDOW_MS,
+            inline_max_chars: crate::settings::types::DEFAULT_AGENT_INBOX_INLINE_MAX_CHARS,
+        }
+    }
+}
+
+/// Per-session sliding-window router choosing whether an inbox wake row may
+/// inline 1-2 items under quiet / small-family conditions
+/// (`< swarm_agent_threshold` active agents and low arrival rate) or stay
+/// summary-only pull-mode under large swarms or rapid bursts.
+#[derive(Debug, Default)]
+pub struct InboxRouter {
+    recent_arrivals_ms: Mutex<VecDeque<u64>>,
+}
+
+impl InboxRouter {
+    /// Record one arrival timestamp in the sliding burst window and return the
+    /// number of arrivals observed within `burst_window_ms`.
+    pub fn record_arrival(&self, now_ms: u64, burst_window_ms: u64) -> usize {
+        let mut window = self
+            .recent_arrivals_ms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cutoff = now_ms.saturating_sub(burst_window_ms);
+        while window.front().is_some_and(|&ts| ts < cutoff) {
+            window.pop_front();
+        }
+        window.push_back(now_ms);
+        window.len()
+    }
+
+    /// Whether an inbox wake row may show 1-2 items inline at `now_ms` without
+    /// modifying the sliding window: returns `false` under explicit `pull`
+    /// mode, large swarms (`>= swarm_agent_threshold`), or arrival bursts
+    /// (`>= burst_threshold` in `burst_window_ms`).
+    #[must_use]
+    pub fn allow_inline(
+        &self,
+        now_ms: u64,
+        active_agents: usize,
+        config: &InboxRoutingConfig,
+    ) -> bool {
+        if !config.enabled || config.mode == crate::settings::types::AgentInboxMode::Inline {
+            return true;
+        }
+        if config.mode == crate::settings::types::AgentInboxMode::Pull {
+            return false;
+        }
+        if active_agents >= config.swarm_agent_threshold {
+            return false;
+        }
+        let recent_count = {
+            let mut window = self
+                .recent_arrivals_ms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cutoff = now_ms.saturating_sub(config.burst_window_ms);
+            while window.front().is_some_and(|&ts| ts < cutoff) {
+                window.pop_front();
+            }
+            window.len()
+        };
+        recent_count < config.burst_threshold.max(1)
+    }
+}
+
+/// Spill directory name under a session's artifact dir for truncated inline
+/// notices so the full payload remains retrievable without flooding context.
+pub const INLINE_NOTICE_SPILL_DIR: &str = "inline-notices";
+
+static INLINE_SPILL_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Truncate a long inline notice cleanly to `head + omission marker + tail`,
+/// preserving UTF-8 boundaries and preferring nearby newline boundaries.
+/// Short texts (`<= max_chars`) are returned verbatim.
+#[must_use]
+pub fn format_inline_notice_text(
+    text: &str,
+    max_chars: usize,
+    lookup_hint: Option<&str>,
+) -> String {
+    let total_chars = text.chars().count();
+    if max_chars == 0 || total_chars <= max_chars {
+        return text.to_string();
+    }
+    let half = (max_chars.saturating_mul(45) / 100)
+        .max(64)
+        .min(max_chars / 2);
+    let head_end = char_offset_to_byte(text, half);
+    let head_slice = snap_head_newline(&text[..head_end]);
+    let tail_start = char_offset_to_byte(text, total_chars.saturating_sub(half));
+    let tail_slice = snap_tail_newline(&text[tail_start..]);
+    let kept_chars = head_slice.chars().count() + tail_slice.chars().count();
+    let omitted_chars = total_chars.saturating_sub(kept_chars);
+    let hint = lookup_hint
+        .filter(|h| !h.trim().is_empty())
+        .map(|h| format!("; {h}"))
+        .unwrap_or_default();
+    format!("{head_slice}\n\n... [{omitted_chars} chars omitted{hint}] ...\n\n{tail_slice}")
+}
+
+/// Spill full content to `<spill_dir>/inline-notices/<prefix>-<ts>-<seq>.txt`
+/// when `text` exceeds `max_chars`, returning the verbatim text if short or
+/// head + tail + lookup path/hint if truncated.
+#[must_use]
+pub fn spill_and_format_inline_notice(
+    text: &str,
+    max_chars: usize,
+    spill_dir: Option<&Path>,
+    prefix: &str,
+    extra_lookup_hint: Option<&str>,
+) -> String {
+    let total_chars = text.chars().count();
+    if max_chars == 0 || total_chars <= max_chars {
+        return text.to_string();
+    }
+    let saved_path = spill_dir.and_then(|dir| {
+        let folder = dir.join(INLINE_NOTICE_SPILL_DIR);
+        std::fs::create_dir_all(&folder).ok()?;
+        let seq = INLINE_SPILL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let ts = crate::autonomous::now_millis();
+        let safe_prefix: String = prefix
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let path = folder.join(format!("{safe_prefix}-{ts}-{seq}.txt"));
+        std::fs::write(&path, text).ok()?;
+        Some(path)
+    });
+    let mut hints = Vec::new();
+    if let Some(path) = saved_path {
+        hints.push(format!("full output saved at {}", path.display()));
+    }
+    if let Some(extra) = extra_lookup_hint.filter(|h| !h.trim().is_empty()) {
+        hints.push(extra.to_string());
+    }
+    if hints.is_empty() {
+        return text.to_string();
+    }
+    let combined = hints.join("; ");
+    format_inline_notice_text(text, max_chars, Some(&combined))
+}
+
+/// Apply inline head+tail+lookup truncation to a typed [`CustomMessage`].
+pub fn truncate_custom_message_for_inline(
+    row: &mut CustomMessage,
+    max_chars: usize,
+    spill_dir: Option<&Path>,
+    prefix: &str,
+    extra_lookup_hint: Option<&str>,
+) {
+    match &mut row.content {
+        UserContent::Text(text) => {
+            if text.chars().count() > max_chars {
+                *text = spill_and_format_inline_notice(
+                    text,
+                    max_chars,
+                    spill_dir,
+                    prefix,
+                    extra_lookup_hint,
+                );
+            }
+        }
+        UserContent::Blocks(blocks) => {
+            for block in blocks.iter_mut() {
+                if let pa_types::ai::UserContentBlock::Text(text_block) = block {
+                    if text_block.text.chars().count() > max_chars {
+                        text_block.text = spill_and_format_inline_notice(
+                            &text_block.text,
+                            max_chars,
+                            spill_dir,
+                            prefix,
+                            extra_lookup_hint,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Apply inline head+tail+lookup truncation to a JSON custom-row `Value`
+/// (e.g. daemon-authored child-status rows). Returns the updated text content
+/// if it was a string.
+pub fn truncate_custom_row_value_for_inline(
+    row: &mut Value,
+    max_chars: usize,
+    spill_dir: Option<&Path>,
+    prefix: &str,
+    extra_lookup_hint: Option<&str>,
+) -> Option<String> {
+    let text = row.get("content").and_then(Value::as_str)?;
+    if text.chars().count() <= max_chars {
+        return Some(text.to_string());
+    }
+    let truncated =
+        spill_and_format_inline_notice(text, max_chars, spill_dir, prefix, extra_lookup_hint);
+    row["content"] = Value::String(truncated.clone());
+    Some(truncated)
+}
+
+fn char_offset_to_byte(text: &str, char_index: usize) -> usize {
+    text.char_indices()
+        .nth(char_index)
+        .map_or(text.len(), |(byte_idx, _)| byte_idx)
+}
+
+fn snap_head_newline(slice: &str) -> &str {
+    let min_keep = slice.len() * 8 / 10;
+    match slice.rfind('\n') {
+        Some(pos) if pos >= min_keep => &slice[..pos],
+        _ => slice.trim_end(),
+    }
+}
+
+fn snap_tail_newline(slice: &str) -> &str {
+    let max_skip = slice.len() * 2 / 10;
+    match slice.find('\n') {
+        Some(pos) if pos <= max_skip => &slice[pos + 1..],
+        _ => slice.trim_start(),
+    }
+}
+
 /// The arrival notice for one batch of messages: the short steering row
-/// that replaces the notices' full rows (see [`arrival_summary`] for the
-/// count wording), then the waiting count and the read instruction.
+/// that replaces the notices' full rows in pull mode (see [`arrival_summary`]
+/// for the count wording), wrapped in closed `<harness_notice ...>...</harness_notice>`
+/// tags (never bare `[inbox ...]` bracket headers) so models do not
+/// self-continue fake user/inbox turns.
 #[must_use]
 pub fn arrival_notice(batch: &[InboxMessage], total_waiting: usize) -> (String, String) {
     let Some((window, summary)) = arrival_summary(batch) else {
@@ -797,7 +1079,7 @@ pub fn arrival_notice(batch: &[InboxMessage], total_waiting: usize) -> (String, 
     (
         format!("Inbox: {summary}"),
         format!(
-            "[inbox {window} UTC] {summary}; total waiting: {total_waiting}. Read them with msgs = await rlm.inbox.read()."
+            "<harness_notice kind=\"inbox\" time=\"{window} UTC\">{summary}; total waiting: {total_waiting}. Call `await rlm.inbox.read()` to drain waiting messages.</harness_notice>"
         ),
     )
 }
@@ -843,12 +1125,15 @@ pub fn arrival_summary(batch: &[InboxMessage]) -> Option<(String, String)> {
     Some((window, summary))
 }
 
-/// The periodic reminder text while the inbox stays unread: a minimal
-/// count-only nudge (the oldest-wait detail stays on `count()`).
+/// The periodic reminder text while the pull-mode inbox stays unread: a
+/// minimal count-only nudge wrapped in closed `<harness_notice>` tags (the
+/// oldest-wait detail stays on `count()`).
 #[must_use]
 pub fn reminder_notice(count: usize) -> String {
     let noun = if count == 1 { "message" } else { "messages" };
-    format!("[inbox reminder] {count} {noun} still waiting. Read them with msgs = await rlm.inbox.read().")
+    format!(
+        "<harness_notice kind=\"inbox_reminder\">{count} {noun} still waiting. Call `await rlm.inbox.read()` to drain them.</harness_notice>"
+    )
 }
 
 // The notice rows' wire vocabulary — the customType, the notice-class
@@ -1553,7 +1838,10 @@ mod tests {
         let fields = inbox_notice_fields(&bash).expect("the completion routes");
         assert_eq!(fields.class, INBOX_CLASS_BASH_DONE);
         assert_eq!(fields.sender.as_deref(), Some("sleep 1"));
-        assert!(fields.text.contains("[bash-done pid:4321 exit:7]"));
+        assert!(fields
+            .text
+            .contains("kind=\"bash_completed\" pid=\"4321\" exit_code=\"7\""));
+        assert!(!fields.text.contains("[bash-done"));
         assert_eq!(
             fields.meta,
             json!({"pid": 4321, "command": "sleep 1", "exitCode": 7, "exitClass": "failure"})
@@ -1574,7 +1862,8 @@ mod tests {
         assert!(fields.text.contains("budget-exceeded"));
     }
 
-    /// The arrival notice: one count row per batch. One message names
+    /// The arrival notice: one count row per batch wrapped in closed
+    /// `<harness_notice>` tags without `[inbox ...]`. One message names
     /// its class and the total waiting; a same-class burst its count; a
     /// mixed burst the window and the per-class breakdown.
     #[test]
@@ -1586,8 +1875,9 @@ mod tests {
         assert_eq!(preview, "Inbox: 1 new message (bash-done)");
         assert_eq!(
             text,
-            "[inbox 14:03 UTC] 1 new message (bash-done); total waiting: 3. Read them with msgs = await rlm.inbox.read()."
+            "<harness_notice kind=\"inbox\" time=\"14:03 UTC\">1 new message (bash-done); total waiting: 3. Call `await rlm.inbox.read()` to drain waiting messages.</harness_notice>"
         );
+        assert!(!text.contains("[inbox"));
         let same_class = [
             message("inbox-1", INBOX_CLASS_BASH_DONE, at - 60_000, "a"),
             message("inbox-2", INBOX_CLASS_BASH_DONE, at, "b"),
@@ -1596,8 +1886,9 @@ mod tests {
         assert_eq!(preview, "Inbox: 2 new bash-done messages");
         assert_eq!(
             text,
-            "[inbox 14:02-14:03 UTC] 2 new bash-done messages; total waiting: 2. Read them with msgs = await rlm.inbox.read()."
+            "<harness_notice kind=\"inbox\" time=\"14:02-14:03 UTC\">2 new bash-done messages; total waiting: 2. Call `await rlm.inbox.read()` to drain waiting messages.</harness_notice>"
         );
+        assert!(!text.contains("[inbox"));
         let batch = [
             message("inbox-1", INBOX_CLASS_BASH_DONE, at - 60_000, "a"),
             message("inbox-2", INBOX_CLASS_FACTORY_PROGRESS, at - 30_000, "b"),
@@ -1610,7 +1901,7 @@ mod tests {
         );
         assert_eq!(
             text,
-            "[inbox 14:02-14:03 UTC] 3 new messages (2 bash-done, 1 factory-progress); total waiting: 3. Read them with msgs = await rlm.inbox.read()."
+            "<harness_notice kind=\"inbox\" time=\"14:02-14:03 UTC\">3 new messages (2 bash-done, 1 factory-progress); total waiting: 3. Call `await rlm.inbox.read()` to drain waiting messages.</harness_notice>"
         );
     }
 
@@ -1717,17 +2008,21 @@ mod tests {
     }
 
     /// The reminder names the waiting count only (a minimal nudge, no
-    /// content and no oldest-wait detail).
+    /// content and no oldest-wait detail) without bracket tags.
     #[test]
     fn reminder_notice_names_the_wait() {
+        let many = reminder_notice(3);
         assert_eq!(
-            reminder_notice(3),
-            "[inbox reminder] 3 messages still waiting. Read them with msgs = await rlm.inbox.read()."
+            many,
+            "<harness_notice kind=\"inbox_reminder\">3 messages still waiting. Call `await rlm.inbox.read()` to drain them.</harness_notice>"
         );
+        assert!(!many.contains("[inbox"));
+        let one = reminder_notice(1);
         assert_eq!(
-            reminder_notice(1),
-            "[inbox reminder] 1 message still waiting. Read them with msgs = await rlm.inbox.read()."
+            one,
+            "<harness_notice kind=\"inbox_reminder\">1 message still waiting. Call `await rlm.inbox.read()` to drain them.</harness_notice>"
         );
+        assert!(!one.contains("[inbox"));
     }
 
     /// A targeted read takes exactly the messages the filter matches
@@ -1832,6 +2127,142 @@ mod tests {
         assert_eq!(drained[0].text, "after the fragment");
     }
 
+    #[test]
+    fn router_switches_between_inline_and_pull_by_swarm_size_burst_and_overrides() {
+        let router = InboxRouter::default();
+        let cfg = InboxRoutingConfig::default();
+
+        // Low volume & small family (< 16 active agents): inline wake rows allowed.
+        assert_eq!(router.record_arrival(1_000, cfg.burst_window_ms), 1);
+        assert!(router.allow_inline(1_000, 0, &cfg));
+        assert_eq!(router.record_arrival(2_000, cfg.burst_window_ms), 2);
+        assert!(router.allow_inline(2_000, 4, &cfg));
+        assert_eq!(router.record_arrival(3_000, cfg.burst_window_ms), 3);
+        assert!(router.allow_inline(3_000, 15, &cfg));
+
+        // 4th arrival inside the 5s window triggers pull-mode burst routing.
+        assert_eq!(router.record_arrival(4_000, cfg.burst_window_ms), 4);
+        assert!(!router.allow_inline(4_000, 2, &cfg));
+
+        // Once the burst window expires, inline wake rows resume without mutating state.
+        assert!(router.allow_inline(20_000, 2, &cfg));
+        assert_eq!(router.record_arrival(20_000, cfg.burst_window_ms), 1);
+        assert!(router.allow_inline(20_000, 2, &cfg));
+
+        // Large swarm (>= 16 active agents) routes directly to pull-mode.
+        assert!(!router.allow_inline(30_000, 16, &cfg));
+
+        // Kill switch (`enabled: false`) forces inline even for large swarms.
+        let disabled = InboxRoutingConfig {
+            enabled: false,
+            ..cfg
+        };
+        assert!(router.allow_inline(50_000, 32, &disabled));
+
+        // Explicit `mode: Pull` forces pull even when completely quiet.
+        let forced_pull = InboxRoutingConfig {
+            mode: crate::settings::types::AgentInboxMode::Pull,
+            ..cfg
+        };
+        assert!(!router.allow_inline(60_000, 0, &forced_pull));
+
+        // Explicit `mode: Inline` forces inline even under swarm load.
+        let forced_inline = InboxRoutingConfig {
+            mode: crate::settings::types::AgentInboxMode::Inline,
+            ..cfg
+        };
+        assert!(router.allow_inline(70_000, 32, &forced_inline));
+    }
+
+    #[test]
+    fn inline_truncation_keeps_short_verbatim_and_spills_long_with_head_tail_and_path() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let short = "short output line";
+        let kept =
+            spill_and_format_inline_notice(short, 4_000, Some(dir.path()), "bash-done", None);
+        assert_eq!(kept, short);
+        assert!(!dir.path().join(INLINE_NOTICE_SPILL_DIR).exists());
+
+        let head_marker = "HEAD_START_MARKER\n";
+        let tail_marker = "\nTAIL_END_MARKER";
+        let middle = "x".repeat(6_000);
+        let long = format!("{head_marker}{middle}{tail_marker}");
+        let formatted = spill_and_format_inline_notice(
+            &long,
+            1_000,
+            Some(dir.path()),
+            "bash-done",
+            Some("inspect live handle via handle.output() (pid:42)"),
+        );
+        assert!(formatted.contains("HEAD_START_MARKER"));
+        assert!(formatted.contains("TAIL_END_MARKER"));
+        assert!(formatted.contains("chars omitted"));
+        assert!(formatted.contains("full output saved at "));
+        assert!(formatted.contains("inspect live handle via handle.output() (pid:42)"));
+        assert!(formatted.len() < long.len());
+
+        // Verify the spill file holds the complete untruncated payload.
+        let spill_files: Vec<_> = std::fs::read_dir(dir.path().join(INLINE_NOTICE_SPILL_DIR))
+            .expect("spill dir")
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(spill_files.len(), 1);
+        assert_eq!(std::fs::read_to_string(&spill_files[0]).unwrap(), long);
+    }
+
+    #[test]
+    fn inline_truncation_avoids_overlap_on_short_inputs_and_preserves_text_without_lookup_hint() {
+        // Short input (< 128 chars) exceeding a small max_chars must not duplicate
+        // overlapping head/tail slices or claim 0 chars omitted.
+        let short_over: String = (0..100)
+            .map(|i| char::from(b'a' + (i % 26) as u8))
+            .collect();
+        let formatted = format_inline_notice_text(&short_over, 40, Some("see file"));
+        assert!(
+            formatted.contains("... [60 chars omitted; see file] ..."),
+            "{formatted}"
+        );
+        assert!(formatted.starts_with(&short_over[..20]), "{formatted}");
+        assert!(formatted.ends_with(&short_over[80..]), "{formatted}");
+
+        // Also check max_chars just below total_chars (< 128).
+        let text_80 = "0123456789".repeat(8);
+        let formatted_80 = format_inline_notice_text(&text_80, 70, None);
+        assert!(
+            formatted_80.contains("... [10 chars omitted] ..."),
+            "{formatted_80}"
+        );
+
+        // When spilling is unavailable or fails AND no extra lookup hint exists,
+        // return the original text verbatim instead of losing omitted content.
+        let long = "z".repeat(500);
+        assert_eq!(
+            spill_and_format_inline_notice(&long, 100, None, "agent-message", None),
+            long
+        );
+        // Simulate spill failure by passing a regular file as the spill directory.
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let not_a_dir = dir.path().join("blocker");
+        std::fs::write(&not_a_dir, "file").expect("blocker file");
+        assert_eq!(
+            spill_and_format_inline_notice(&long, 100, Some(&not_a_dir), "agent-message", None),
+            long
+        );
+        // With an explicit extra lookup hint, truncation still proceeds even if spilling fails.
+        let with_hint = spill_and_format_inline_notice(
+            &long,
+            100,
+            Some(&not_a_dir),
+            "bash-done",
+            Some("inspect handle.output()"),
+        );
+        assert!(
+            with_hint.contains("chars omitted; inspect handle.output()"),
+            "{with_hint}"
+        );
+    }
+
     /// The notice row: `content` is the notice text byte-identical (the
     /// persistence clause included), the details carry the inbox-system
     /// sender and the notice class, and the row parses as the engine's
@@ -1840,9 +2271,11 @@ mod tests {
     #[test]
     fn inbox_notice_row_carries_the_text_and_the_sender_identity() {
         let arrival = format!(
-            "[inbox 14:03 UTC] 1 new message (bash-done); total waiting: 3. Read them with msgs = await rlm.inbox.read(). {INBOX_PERSISTENCE_ERROR_CLAUSE}"
+            "<harness_notice kind=\"inbox\" time=\"14:03 UTC\">1 new message (bash-done); total waiting: 3. Call `await rlm.inbox.read()` to drain waiting messages. {INBOX_PERSISTENCE_ERROR_CLAUSE}</harness_notice>"
         );
-        let reminder = format!("{} {INBOX_PERSISTENCE_ERROR_CLAUSE}", reminder_notice(3));
+        let reminder = format!(
+            "<harness_notice kind=\"inbox_reminder\">3 messages still waiting. Call `await rlm.inbox.read()` to drain them. {INBOX_PERSISTENCE_ERROR_CLAUSE}</harness_notice>"
+        );
         for (class, count, text, covers_cell_done) in [
             (INBOX_NOTICE_CLASS_ARRIVAL, 1, arrival, true),
             (INBOX_NOTICE_CLASS_REMINDER, 3, reminder, false),
@@ -2154,5 +2587,32 @@ mod tests {
             2,
             "every successful read ran the drain hook; the refused one did not"
         );
+    }
+
+    #[test]
+    fn inbox_notice_fields_omits_large_bash_output_and_keeps_output_tail() {
+        let large_output = format!("HEAD_NOISE\n{}\nTAIL_MARKER", "x".repeat(64 * 1024));
+        let mut notice =
+            KernelNotice::bash_completion_with_output(999, "printf big", 0, Some(&large_output));
+        notice
+            .row
+            .details
+            .as_mut()
+            .expect("details")
+            .as_object_mut()
+            .expect("object")
+            .insert("outputTail".to_string(), json!("TAIL_MARKER"));
+
+        let fields = inbox_notice_fields(&notice).expect("bash-done routes to inbox");
+        assert!(
+            fields.text.len() < 512,
+            "inbox notice text must not embed 64 KiB command output: {} bytes",
+            fields.text.len()
+        );
+        assert!(!fields.text.contains("HEAD_NOISE"));
+        assert!(fields
+            .text
+            .contains("kind=\"bash_completed\" pid=\"999\" exit_code=\"0\""));
+        assert_eq!(fields.meta["outputTail"], json!("TAIL_MARKER"));
     }
 }
