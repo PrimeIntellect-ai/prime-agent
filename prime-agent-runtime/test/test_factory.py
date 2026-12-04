@@ -8087,14 +8087,20 @@ class FactoryFrameCapTest(unittest.TestCase):
             "event": "done",
             "id": "r",
             "status": "ok",
-            "result": {"runs": [dict(run, run_id=f"r{i}") for i in range(40)]},
+            "result": {
+                "runs": [
+                    dict(run, run_id=f"r{i}", events=list(run["events"])) for i in range(40)
+                ]
+            },
         }
         factory_module._cap_factory_frame(frame)
         self.assertEqual(frame["status"], "ok")
         rows = frame["result"]["runs"]
         self.assertEqual(len(rows), 40)
         self.assertEqual(rows[-1]["run_id"], "r39")
-        self.assertTrue(all(len(row["events"]) == 1 for row in rows))
+        self.assertEqual(len(rows[0]["events"]), 1)
+        self.assertTrue(all(row["events"] for row in rows))
+        self.assertLessEqual(len(json.dumps(frame)), factory_module.FACTORY_FRAME_CAP)
 
     def test_the_cap_drops_terminal_rows_before_live_ones(self) -> None:
         # The live-exactness contract under the wire cap: the oldest row

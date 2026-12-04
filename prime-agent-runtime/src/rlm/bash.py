@@ -1930,7 +1930,6 @@ def _cap_tail_text(
     tail: str,
     *,
     cap: int = _BASH_ACTIVITY_WIRE_CAP,
-    min_keep: int = 0,
 ) -> str:
     """Trim ``tail`` from the oldest end via binary search so ``frame`` fits under ``cap``."""
     size = len(json.dumps(frame))
@@ -1939,15 +1938,11 @@ def _cap_tail_text(
     overhead = size - len(json.dumps(tail))
     max_encoded_tail = cap - overhead
     if max_encoded_tail < 2:
-        return "" if min_keep == 0 else tail[-min_keep:]
-    lo = min(min_keep, len(tail))
-    hi = len(tail)
-    if lo > 0 and len(json.dumps(tail[-lo:])) > max_encoded_tail:
-        return tail[-lo:]
+        return ""
+    lo, hi = 0, len(tail)
     while lo < hi:
         mid = (lo + hi + 1) // 2
-        candidate = tail[-mid:] if mid else ""
-        if len(json.dumps(candidate)) <= max_encoded_tail:
+        if len(json.dumps(tail[-mid:])) <= max_encoded_tail:
             lo = mid
         else:
             hi = mid - 1
@@ -1977,25 +1972,16 @@ def activity_request(action: str, activity_id: str | None = None, lines: int = 5
             }
             for key, handle in handles
         ]
-        # The serialized list frame stays under the same 16 KiB cap as the
-        # tail: long commands are truncated per row first, then rows drop
-        # until the response fits - finished rows drop before running ones,
-        # so live processes never fall off the activity list while they
-        # are still the ones the user can act on.
-        frame = {"activities": rows}
-        _cap_activity_rows(frame, rows)
-        return frame
+        # Long commands are truncated per row here; the repl handler caps
+        # the complete response frame (`_cap_bash_activity_frame`).
+        return {"activities": rows}
     if action == "tail":
         if isinstance(lines, bool) or not isinstance(lines, int) or not 1 <= lines <= 200:
             raise ValueError("lines must be an integer between 1 and 200")
-        # Each retained buffer is bounded, and the response has a further byte cap.
+        # Each retained buffer is bounded; the repl handler caps the
+        # serialized response frame (`_cap_bash_activity_frame`).
         tail = "\n".join(handle._buffer.text().splitlines()[-lines:])
         payload = tail.encode("utf-8")[-_BASH_ACTIVITY_WIRE_CAP:].decode("utf-8", errors="replace")
-        # json escaping can expand one character to six bytes, so a
-        # byte-slice of the decoded text cannot bound the serialized size
-        # alone. Trim the wrapped payload from the oldest end; the repl
-        # handler enforces the same cap on the complete response frame.
-        payload = _cap_tail_text({"tail": payload}, payload, min_keep=1)
         return {"activityId": activity_id, "tail": payload}
     if action == "kill":
         if handle._reaped:

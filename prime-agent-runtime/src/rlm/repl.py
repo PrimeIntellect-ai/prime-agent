@@ -1725,7 +1725,7 @@ def _cap_bash_activity_frame(frame: dict[str, Any]) -> None:
 
     tail = frame.get("tail")
     if isinstance(tail, str):
-        frame["tail"] = _cap_tail_text(frame, tail, min_keep=0)
+        frame["tail"] = _cap_tail_text(frame, tail)
         return
     rows = frame.get("activities")
     if isinstance(rows, list):
