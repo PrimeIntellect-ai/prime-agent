@@ -120,6 +120,15 @@ pub(crate) fn resolve_writable_kernel_venv_dir() -> anyhow::Result<PathBuf> {
     Ok(fallback)
 }
 
+/// Where the bootstrap installs the managed Python the kernel venv links to:
+/// beside the venv, so a venv that is readable by other users can also run
+/// its interpreter. uv's default sits in the installing user's home.
+pub(crate) fn kernel_python_install_dir(venv: &Path) -> PathBuf {
+    venv.parent()
+        .unwrap_or(Path::new("/"))
+        .join("kernel-python")
+}
+
 /// Path of the venv's python interpreter.
 #[must_use]
 pub fn kernel_venv_python(venv: &Path) -> PathBuf {
