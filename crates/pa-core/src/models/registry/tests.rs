@@ -865,3 +865,181 @@ fn prime_inference_null_and_missing_specs_models_enrich_from_provider_catalog_in
         ]
     );
 }
+
+#[test]
+fn models_json_stub_inherits_built_in_limits_thinking_map_and_compat() {
+    let mut built_in = model("gpt-5.4", "openai");
+    built_in.context_window = 400_000;
+    built_in.max_tokens = 128_000;
+    built_in.thinking_level_map =
+        Some(std::iter::once((ModelThinkingLevel::High, Some("high".to_string()))).collect());
+    built_in.compat = Some(
+        serde_json::from_value(serde_json::json!({
+            "supportsDeveloperRole": false,
+            "maxTokensField": "max_completion_tokens"
+        }))
+        .unwrap(),
+    );
+
+    // Stub entry matching verifiers' `{id, reasoning, input}` shape (omits
+    // contextWindow, maxTokens, thinkingLevelMap, compat) plus a new model.
+    let parsed = load_custom_models(
+        r#"{ "providers": { "openai": {
+            "baseUrl": "http://127.0.0.1:8080/v1",
+            "apiKey": "sk-test",
+            "api": "openai-completions",
+            "models": [
+                { "id": "gpt-5.4", "reasoning": true, "input": ["text"] },
+                { "id": "custom-local-model", "reasoning": false, "input": ["text"] }
+            ]
+        } } }"#,
+        &|p| p == "openai",
+        &|_| {
+            Some((
+                "openai-responses".into(),
+                "https://api.openai.com/v1".into(),
+            ))
+        },
+    );
+    assert!(parsed.error.is_none());
+
+    let merged = ModelRegistry::merge_custom_models(
+        vec![built_in.clone()],
+        parsed.models,
+        &parsed.explicit_fields,
+    );
+
+    let stub = merged
+        .iter()
+        .find(|m| m.provider == "openai" && m.id == "gpt-5.4")
+        .expect("stubbed built-in model present");
+    assert_eq!(stub.base_url, "http://127.0.0.1:8080/v1");
+    assert!(stub.reasoning);
+    assert_eq!(stub.context_window, 400_000);
+    assert_eq!(stub.max_tokens, 128_000);
+    assert!(!stub.max_tokens_explicit);
+    assert_eq!(stub.thinking_level_map, built_in.thinking_level_map);
+    assert_eq!(stub.compat, built_in.compat);
+
+    let custom_only = merged
+        .iter()
+        .find(|m| m.provider == "openai" && m.id == "custom-local-model")
+        .expect("standalone custom model present");
+    assert_eq!(custom_only.context_window, 128_000);
+    assert_eq!(custom_only.max_tokens, 16_384);
+    assert!(!custom_only.max_tokens_explicit);
+}
+
+#[test]
+fn models_json_explicit_limits_and_compat_override_built_in() {
+    let mut built_in = model("gpt-5.4", "openai");
+    built_in.context_window = 400_000;
+    built_in.max_tokens = 128_000;
+    built_in.thinking_level_map =
+        Some(std::iter::once((ModelThinkingLevel::High, Some("high".to_string()))).collect());
+    built_in.compat = Some(
+        serde_json::from_value(serde_json::json!({
+            "supportsDeveloperRole": false,
+            "supportsStore": true
+        }))
+        .unwrap(),
+    );
+
+    // Explicitly configuring 128_000 / 16_384 (matching the standalone default
+    // values) must still override the built-in entry, and model compat must
+    // merge on top of built-in compat.
+    let parsed = load_custom_models(
+        r#"{ "providers": { "openai": {
+            "baseUrl": "http://127.0.0.1:8080/v1",
+            "apiKey": "sk-test",
+            "api": "openai-completions",
+            "models": [
+                {
+                    "id": "gpt-5.4",
+                    "contextWindow": 128000,
+                    "maxTokens": 16384,
+                    "thinkingLevelMap": { "off": null },
+                    "compat": { "supportsStore": false }
+                }
+            ]
+        } } }"#,
+        &|p| p == "openai",
+        &|_| None,
+    );
+    assert!(parsed.error.is_none());
+
+    let merged =
+        ModelRegistry::merge_custom_models(vec![built_in], parsed.models, &parsed.explicit_fields);
+    let entry = &merged[0];
+    assert_eq!(entry.context_window, 128_000);
+    assert_eq!(entry.max_tokens, 16_384);
+    assert!(entry.max_tokens_explicit);
+    assert_eq!(
+        entry
+            .thinking_level_map
+            .as_ref()
+            .and_then(|map| map.get(&ModelThinkingLevel::Off)),
+        Some(&None)
+    );
+    let compat = entry.compat.as_ref().expect("merged compat");
+    assert_eq!(
+        compat.raw.get("supportsDeveloperRole"),
+        Some(&serde_json::json!(false))
+    );
+    assert_eq!(
+        compat.raw.get("supportsStore"),
+        Some(&serde_json::json!(false))
+    );
+}
+
+#[test]
+fn models_json_file_stub_inherits_catalog_limits_end_to_end() {
+    let baseline = ModelRegistry::in_memory(auth_without_env(&serde_json::json!({})));
+    let catalog_model = baseline
+        .get_all()
+        .iter()
+        .find(|m| m.context_window > 128_000 && m.max_tokens > 16_384)
+        .expect("catalog contains a model with >128K context and >16K maxTokens")
+        .clone();
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let models_json = dir.path().join("models.json");
+    std::fs::write(
+        &models_json,
+        serde_json::json!({
+            "providers": {
+                &catalog_model.provider: {
+                    "baseUrl": "http://127.0.0.1:9999/v1",
+                    "apiKey": "sk-test",
+                    "api": &catalog_model.api,
+                    "models": [
+                        {
+                            "id": &catalog_model.id,
+                            "reasoning": true,
+                            "input": ["text"]
+                        }
+                    ]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let registry = ModelRegistry::new(auth_without_env(&serde_json::json!({})), Some(models_json));
+    assert!(registry.get_error().is_none(), "{:?}", registry.get_error());
+    let resolved = registry
+        .get_all()
+        .iter()
+        .find(|m| m.provider == catalog_model.provider && m.id == catalog_model.id)
+        .expect("stubbed catalog model resolves");
+    assert_eq!(resolved.base_url, "http://127.0.0.1:9999/v1");
+    assert_eq!(resolved.context_window, catalog_model.context_window);
+    assert_eq!(resolved.max_tokens, catalog_model.max_tokens);
+    assert!(!resolved.max_tokens_explicit);
+    assert_eq!(
+        resolved.thinking_level_map,
+        catalog_model.thinking_level_map
+    );
+    assert_eq!(resolved.compat, catalog_model.compat);
+}

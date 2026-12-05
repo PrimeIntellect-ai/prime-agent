@@ -2157,17 +2157,17 @@ fn acp_autonomous_disabled_reports_end_turn_without_accounting() {
 }
 
 #[test]
-fn acp_truncated_final_response_retries_then_fails_the_turn() {
-    // A final reply cut off at the provider's output-token cap never ends
-    // the turn as its answer: it is retried once, and a second cut-off
-    // fails the prompt with an error instead of a stop reason. The stop
-    // reason stays per-turn: the following /compact prompt runs no model
-    // call and resolves end_turn.
+fn acp_truncated_final_response_maps_to_max_tokens_stop_reason() {
+    // Issue #3363: a turn whose final assistant message stopped at the
+    // provider's output-token cap settles in one model call (no retry, no
+    // -32603 error) and resolves with max_tokens, not end_turn; and the
+    // stop reason is per-turn — the following /compact prompt runs no model
+    // call (the faux session is short, so it skips), so it must not inherit
+    // the truncated turn's length.
     let script = json!({
         "engine": "faux",
         "responses": [
             { "text": "half an answer", "stopReason": "length" },
-            { "text": "half an answer again", "stopReason": "length" },
             { "text": "never reached" },
         ],
     });
@@ -2185,14 +2185,17 @@ fn acp_truncated_final_response_retries_then_fails_the_turn() {
         "session/prompt",
         &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "write a long essay" }] }),
     );
-    let (prompt_response, _) = client.wait_response(prompt, TIMEOUT);
+    let (prompt_response, updates) = client.wait_response(prompt, TIMEOUT);
     assert_eq!(
-        prompt_response["error"]["code"], -32603,
+        prompt_response["result"]["stopReason"], "max_tokens",
         "the turn's response envelope: {prompt_response}"
     );
-    assert!(prompt_response["error"]["data"]["details"]
-        .as_str()
-        .is_some_and(|details| details.contains("cut off at its output limit")));
+    let streamed: String = updates
+        .iter()
+        .filter(|update| update["params"]["update"]["sessionUpdate"] == "agent_message_chunk")
+        .filter_map(|update| update["params"]["update"]["content"]["text"].as_str())
+        .collect();
+    assert_eq!(streamed, "half an answer");
 
     let slash = client.request(
         "session/prompt",

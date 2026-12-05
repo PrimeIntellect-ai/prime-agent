@@ -12,7 +12,10 @@ use crate::auth::manager::AuthStorage;
 use crate::auth::types::{AuthCredential, PRIME_INFERENCE_PROVIDER_ID};
 
 use super::catalog_chain;
-use super::custom::{apply_model_override, load_custom_models, merge_compat, CustomModelsResult};
+use super::custom::{
+    apply_model_override, load_custom_models, merge_compat, CustomModelExplicitFields,
+    CustomModelsResult,
+};
 
 /// Request-auth bits a provider can configure in models.json.
 #[derive(Debug, Clone, Default)]
@@ -341,7 +344,7 @@ impl ModelRegistry {
         }
         let credentials = self.prime_credentials();
         let built_in = self.load_built_in_models(&result, credentials.as_ref());
-        self.models = Self::merge_custom_models(built_in, result.models);
+        self.models = Self::merge_custom_models(built_in, result.models, &result.explicit_fields);
         self.apply_subscription_model_adaptations();
     }
 
@@ -525,13 +528,39 @@ impl ModelRegistry {
             .collect()
     }
 
-    /// Custom models win on provider+id conflicts.
-    fn merge_custom_models(mut built_in: Vec<Model>, custom: Vec<Model>) -> Vec<Model> {
-        for custom_model in custom {
+    /// Custom models win on provider+id conflicts; fields omitted from a
+    /// `models.json` stub (`contextWindow`, `maxTokens`, `thinkingLevelMap`,
+    /// `compat`) inherit from the matching built-in entry instead of falling
+    /// back to the 128K/16K standalone defaults.
+    fn merge_custom_models(
+        mut built_in: Vec<Model>,
+        custom: Vec<Model>,
+        explicit_fields: &HashMap<(String, String), CustomModelExplicitFields>,
+    ) -> Vec<Model> {
+        for mut custom_model in custom {
+            let key = (custom_model.provider.clone(), custom_model.id.clone());
             match built_in.iter().position(|model| {
                 model.provider == custom_model.provider && model.id == custom_model.id
             }) {
-                Some(index) => built_in[index] = custom_model,
+                Some(index) => {
+                    let existing = &built_in[index];
+                    let explicit = explicit_fields.get(&key).copied().unwrap_or_default();
+                    if !explicit.context_window {
+                        custom_model.context_window = existing.context_window;
+                    }
+                    if !explicit.max_tokens {
+                        custom_model.max_tokens = existing.max_tokens;
+                        custom_model.max_tokens_explicit = existing.max_tokens_explicit;
+                    }
+                    if !explicit.thinking_level_map {
+                        custom_model
+                            .thinking_level_map
+                            .clone_from(&existing.thinking_level_map);
+                    }
+                    custom_model.compat =
+                        merge_compat(existing.compat.as_ref(), custom_model.compat);
+                    built_in[index] = custom_model;
+                }
                 None => built_in.push(custom_model),
             }
         }

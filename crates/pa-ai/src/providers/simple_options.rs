@@ -14,6 +14,10 @@ pub const REQUEST_MAX_TOKENS_CAP: u64 = 32_000;
 /// `minOutputTokens`).
 pub const MIN_OUTPUT_TOKENS: u64 = 1_024;
 
+/// The smallest thinking budget accepted by budget-based thinking providers
+/// (Anthropic, Bedrock).
+pub const MIN_THINKING_TOKENS: u64 = 1_024;
+
 /// The default per-request output budget for a model (TS `resolveMaxTokens`):
 /// an explicitly configured `maxTokens` passes through unchanged; a catalog
 /// value is capped at [`REQUEST_MAX_TOKENS_CAP`]; `None` when the model
@@ -113,7 +117,7 @@ pub fn adjust_max_tokens_for_thinking(
         None => default_budgets,
     };
     let min_output_tokens = MIN_OUTPUT_TOKENS;
-    let min_thinking_tokens = 1024u64;
+    let min_thinking_tokens = MIN_THINKING_TOKENS;
     let level = clamp_reasoning(reasoning_level);
     let level_budget = match level {
         ModelThinkingLevel::Minimal => budgets.minimal,
@@ -157,10 +161,12 @@ pub fn effective_request_max_tokens(model: &Model, reasoning: ModelThinkingLevel
         return base;
     }
     let budget_folds = match model.api.as_str() {
-        "anthropic" => !crate::providers::anthropic::supports_adaptive_thinking(&model.id),
+        crate::providers::anthropic::API_ANTHROPIC_MESSAGES => {
+            !crate::providers::anthropic::supports_adaptive_thinking(&model.id)
+        }
         // The Bedrock fold runs only on Claude models without adaptive thinking
         // (`streamSimpleBedrock`'s own gate).
-        "bedrock" => {
+        crate::providers::bedrock::API_BEDROCK_CONVERSE_STREAM => {
             crate::providers::bedrock::is_anthropic_claude_model(model)
                 && !crate::providers::bedrock::supports_adaptive_thinking(
                     &model.id,
@@ -245,7 +251,9 @@ mod tests {
         // must reserve the LARGER explicit budget, or a request can claim
         // input + 131072 > contextWindow while the trigger says "not due".
         // The thinking fold still caps at the model's declared max output.
-        let explicit = explicit_model("anthropic", "claude-sonnet-4-5", 131_072);
+        use crate::providers::anthropic::API_ANTHROPIC_MESSAGES;
+
+        let explicit = explicit_model(API_ANTHROPIC_MESSAGES, "claude-sonnet-4-5", 131_072);
         assert_eq!(
             effective_request_max_tokens(&explicit, ModelThinkingLevel::Off),
             131_072
@@ -257,7 +265,7 @@ mod tests {
         // The fold itself still caps at the model's declared max output:
         // an explicit base IS the model's max (the flag rides the same
         // value), so the thinking fold cannot exceed it.
-        let roomy = explicit_model("anthropic", "claude-sonnet-4-5", 96_000);
+        let roomy = explicit_model(API_ANTHROPIC_MESSAGES, "claude-sonnet-4-5", 96_000);
         assert_eq!(
             effective_request_max_tokens(&roomy, ModelThinkingLevel::Medium),
             96_000
@@ -269,7 +277,9 @@ mod tests {
         // An explicitly configured maxTokens may be any nonzero u64, so the
         // thinking fold's base + budget addition must saturate before the
         // model-max clamp.
-        let huge = explicit_model("anthropic", "claude-sonnet-4-5", u64::MAX);
+        use crate::providers::anthropic::API_ANTHROPIC_MESSAGES;
+
+        let huge = explicit_model(API_ANTHROPIC_MESSAGES, "claude-sonnet-4-5", u64::MAX);
         assert_eq!(
             effective_request_max_tokens(&huge, ModelThinkingLevel::High),
             u64::MAX
@@ -288,9 +298,12 @@ mod tests {
 
     #[test]
     fn budget_folding_providers_add_the_thinking_budget_on_top() {
+        use crate::providers::anthropic::API_ANTHROPIC_MESSAGES;
+        use crate::providers::bedrock::API_BEDROCK_CONVERSE_STREAM;
+
         // A non-adaptive Anthropic model: `high` folds 16_384 thinking tokens onto the 32_000 base
         // budget (adjustMaxTokensForThinking).
-        let anthropic = model("anthropic", "claude-sonnet-4-5", 65_536);
+        let anthropic = model(API_ANTHROPIC_MESSAGES, "claude-sonnet-4-5", 65_536);
         assert_eq!(
             effective_request_max_tokens(&anthropic, ModelThinkingLevel::Off),
             32_000
@@ -303,14 +316,46 @@ mod tests {
             effective_request_max_tokens(&anthropic, ModelThinkingLevel::High),
             32_000 + 16_384
         );
-        // Adaptive-thinking Anthropic models use effort, not budgets; OpenAI-style reasoning
-        // consumes the budget from within; the model's own ceiling binds before the sum; a model
-        // without a declared max output has no budget to fold.
+        // Non-adaptive Bedrock Claude models fold the same way; non-Claude Bedrock models do not.
+        let bedrock_claude = model(
+            API_BEDROCK_CONVERSE_STREAM,
+            "anthropic.claude-sonnet-4-5-20250929-v1:0",
+            65_536,
+        );
+        assert_eq!(
+            effective_request_max_tokens(&bedrock_claude, ModelThinkingLevel::Medium),
+            32_000 + 8_192
+        );
+        assert_eq!(
+            effective_request_max_tokens(&bedrock_claude, ModelThinkingLevel::High),
+            32_000 + 16_384
+        );
+        // Adaptive-thinking Anthropic/Bedrock models use effort, not budgets; OpenAI-style
+        // reasoning consumes the budget from within; the model's own ceiling binds before the sum;
+        // a model without a declared max output has no budget to fold.
         for (entry, expected) in [
-            (model("anthropic", "claude-opus-4-6", 65_536), 32_000),
+            (
+                model(API_ANTHROPIC_MESSAGES, "claude-opus-4-6", 65_536),
+                32_000,
+            ),
+            (
+                model(
+                    API_BEDROCK_CONVERSE_STREAM,
+                    "anthropic.claude-opus-4-6-v1",
+                    65_536,
+                ),
+                32_000,
+            ),
+            (
+                model(API_BEDROCK_CONVERSE_STREAM, "amazon.nova-pro-v1:0", 65_536),
+                32_000,
+            ),
             (model("openai-completions", "gpt-x", 65_536), 32_000),
-            (model("anthropic", "claude-sonnet-4-5", 36_000), 36_000),
-            (model("anthropic", "claude-sonnet-4-5", 0), 0),
+            (
+                model(API_ANTHROPIC_MESSAGES, "claude-sonnet-4-5", 36_000),
+                36_000,
+            ),
+            (model(API_ANTHROPIC_MESSAGES, "claude-sonnet-4-5", 0), 0),
         ] {
             assert_eq!(
                 effective_request_max_tokens(&entry, ModelThinkingLevel::High),

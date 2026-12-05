@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::event_stream::AssistantMessageEventStream;
-use crate::providers::simple_options::default_request_max_tokens;
+use crate::providers::simple_options::{default_request_max_tokens, MIN_THINKING_TOKENS};
 use crate::registry::{ensure_builtins, get_api_provider};
 use crate::types::{AssistantMessage, Context, Model, SimpleStreamOptions, StreamOptions};
 use crate::utils_inner::ProviderError;
@@ -144,13 +144,28 @@ fn user_content_block_chars(blocks: &[crate::types::UserOrToolContent]) -> u64 {
         .sum()
 }
 
+/// Remaining output room in `model.context_window` after
+/// `budgeted_input_tokens(model, context)`, or `None` when the model's combined
+/// ceiling is unknown (`context_window == 0`).
+#[must_use]
+fn available_output_room(model: &Model, context: &Context) -> Option<u64> {
+    if model.context_window == 0 {
+        return None;
+    }
+    Some(
+        model
+            .context_window
+            .saturating_sub(budgeted_input_tokens(model, context)),
+    )
+}
+
 /// The requested output budget clamped against the model's advertised
 /// `maxTokens` ceiling (discussion #4104: a provider rejects a request
 /// whose output budget exceeds the advertised ceiling outright) and its
 /// combined input+output ceiling: a provider enforcing
 /// `input + max_tokens <= contextWindow` rejects an unsatisfiable request
 /// outright, so the facade shrinks the output budget to whatever room the
-/// estimated input leaves. Zero room means the input alone fills the
+/// budgeted input leaves. Zero room means the input alone fills the
 /// window — no budget can save the request, so it stays as sent for the
 /// overflow recovery arm.
 ///
@@ -158,12 +173,9 @@ fn user_content_block_chars(blocks: &[crate::types::UserOrToolContent]) -> u64 {
 #[must_use]
 pub fn clamped_request_max_tokens(model: &Model, context: &Context, requested: u64) -> u64 {
     let requested = crate::providers::simple_options::clamp_to_model_max_tokens(model, requested);
-    if model.context_window == 0 {
+    let Some(available) = available_output_room(model, context) else {
         return requested; // combined ceiling unknown — leave the request alone
-    }
-    let available = model
-        .context_window
-        .saturating_sub(budgeted_input_tokens(model, context));
+    };
     if requested > available && available > 0 {
         available
     } else {
@@ -171,11 +183,38 @@ pub fn clamped_request_max_tokens(model: &Model, context: &Context, requested: u
     }
 }
 
+/// The combined `max_tokens` ceiling for budget-folding thinking providers
+/// (Anthropic, Bedrock) against `context`: `model.max_tokens` clamped to
+/// whatever room [`available_output_room`] leaves in `model.context_window`,
+/// so adding `thinking_budget` on top of the base output budget never
+/// overflows the context window.
+///
+/// When `model.context_window == 0` (combined ceiling unknown) or when the
+/// estimated remaining room cannot hold even a minimum valid thinking request
+/// (`available <= MIN_THINKING_TOKENS`), the ceiling stays at
+/// `model.max_tokens` so the request reaches the provider's overflow recovery
+/// arm instead of failing locally with a non-overflow error.
+#[must_use]
+pub(crate) fn thinking_max_tokens_ceiling(model: &Model, context: &Context) -> u64 {
+    if model.max_tokens == 0 {
+        return 0;
+    }
+    let Some(available) = available_output_room(model, context) else {
+        return model.max_tokens;
+    };
+    if available > MIN_THINKING_TOKENS {
+        model.max_tokens.min(available)
+    } else {
+        model.max_tokens
+    }
+}
+
 /// Clamp the requested output budget against the model's combined
 /// input+output ceiling (the facade guard over
 /// [`clamped_request_max_tokens`]). Budget-folding thinking providers
-/// (Anthropic, Bedrock) add their budget after this clamp and cap it at
-/// `model.max_tokens`.
+/// (Anthropic, Bedrock) fold their thinking budget under
+/// [`thinking_max_tokens_ceiling`], so the combined `max_tokens` also
+/// respects the remaining context window.
 fn clamp_output_budget(model: &Model, context: &Context, options: Option<&mut StreamOptions>) {
     let Some(options) = options else {
         return;
@@ -351,6 +390,35 @@ mod tests {
                 "{role}: {output}"
             );
         }
+    }
+
+    #[test]
+    fn thinking_max_tokens_ceiling_clamps_to_available_room_and_keeps_overflow_arm() {
+        let context = text_context(20_000); // ~5_000 estimated input tokens
+                                            // Room exceeds MIN_THINKING_TOKENS and is tighter than max_tokens -> clamps to room.
+        assert_eq!(
+            thinking_max_tokens_ceiling(&test_model(10_000, 65_536), &context),
+            5_000
+        );
+        // Room exceeds max_tokens -> keeps max_tokens.
+        assert_eq!(
+            thinking_max_tokens_ceiling(&test_model(100_000, 16_384), &context),
+            16_384
+        );
+        // Room <= MIN_THINKING_TOKENS -> stays at max_tokens so overflow recovery runs.
+        assert_eq!(
+            thinking_max_tokens_ceiling(&test_model(5_500, 65_536), &context),
+            65_536
+        );
+        // Unknown combined ceiling or zero max_tokens -> stays at model.max_tokens.
+        assert_eq!(
+            thinking_max_tokens_ceiling(&test_model(0, 65_536), &context),
+            65_536
+        );
+        assert_eq!(
+            thinking_max_tokens_ceiling(&test_model(10_000, 0), &context),
+            0
+        );
     }
 
     #[test]

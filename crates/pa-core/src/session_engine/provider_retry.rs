@@ -153,9 +153,11 @@ pub fn is_permanent_provider_failure_kind(
 pub const INCOMPLETE_REPLY_KIND: &str = "incomplete_reply";
 
 /// Why a final reply cannot end its turn, if it cannot. The agent loop ends
-/// a turn on any reply without a tool call, so a reply cut off at the output
-/// limit, or a clean stop with no visible text, would otherwise end the turn
-/// as if it were the answer. A turn that owes no answer (`owes_answer` false:
+/// a turn on any reply without a tool call, so a clean stop with no visible
+/// text would otherwise end the turn as if it were an answer. A reply that
+/// hit the output-token cap (`StopReason::Length`) settles cleanly with its
+/// own stop reason (so ACP maps it to `max_tokens` instead of retrying or
+/// failing the turn). A turn that owes no answer (`owes_answer` false:
 /// harness notices and agent messages) may end silently. A silent context
 /// overflow stays with the overflow recovery.
 #[must_use]
@@ -177,9 +179,6 @@ pub fn incomplete_reply_reason(
         .iter()
         .any(|block| matches!(block, AssistantContent::Text(text) if !text.text.trim().is_empty()));
     match message.stop_reason {
-        StopReason::Length => {
-            Some("The model's reply was cut off at its output limit before it finished")
-        }
         StopReason::Stop if owes_answer && !has_visible_text => {
             Some("The model ended its reply with no visible answer")
         }
@@ -590,11 +589,15 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_cut_off_at_the_output_limit_never_ends_a_turn() {
-        for content in [vec![thinking("still thinking")], vec![text("Half of the")]] {
+    fn a_reply_cut_off_at_the_output_limit_settles_with_length_stop_reason() {
+        for content in [
+            vec![thinking("still thinking")],
+            vec![text("Half of the")],
+            Vec::new(),
+        ] {
             let message = reply(StopReason::Length, content);
-            assert!(incomplete_reply_reason(&message, true, WINDOW).is_some());
-            assert!(incomplete_reply_reason(&message, false, WINDOW).is_some());
+            assert_eq!(incomplete_reply_reason(&message, true, WINDOW), None);
+            assert_eq!(incomplete_reply_reason(&message, false, WINDOW), None);
         }
     }
 
@@ -626,7 +629,7 @@ mod tests {
 
     #[test]
     fn an_incomplete_reply_failure_is_a_retryable_non_overflow_failure() {
-        let message = reply(StopReason::Length, vec![thinking("t")]);
+        let message = reply(StopReason::Stop, vec![thinking("t")]);
         let reason = incomplete_reply_reason(&message, true, WINDOW).expect("incomplete");
         let failure = incomplete_reply_failure(message, reason);
         assert_eq!(failure.stop_reason, StopReason::Error);
