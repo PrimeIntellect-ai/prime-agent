@@ -360,10 +360,10 @@ async fn release_detaches_without_signaling_or_reattaching() {
 }
 
 #[tokio::test]
-async fn start_reissues_identical_bytes_after_a_fault_before_the_start_event() {
-    // A 503 before the start event is a recoverable fault: the pump
-    // re-issues Start with byte-identical request bytes (the
-    // create-or-attach contract), then succeeds.
+async fn a_fault_before_the_start_event_fails_the_start() {
+    // A 503 before the start event fails the Start without a re-issue:
+    // the Start may have spawned the process, so only the caller's retry
+    // under the same key (an attach it knows about) may follow.
     let server = MockServer::start(Vec::new()).await;
     server.push_raw(json_response(
         503,
@@ -372,37 +372,18 @@ async fn start_reissues_identical_bytes_after_a_fault_before_the_start_event() {
     ));
     server.push(connect_stream(vec![start_frame(9), end_frame()]));
     let client = client_for(auth(server.url(""), TOKEN));
-    let mut stream = client
+    let error = client
         .start(&start_request(), StartOptions::default())
         .await
-        .unwrap();
-    assert_eq!(stream.pid(), 9);
-    let requests = server.recorded_requests();
-    assert_eq!(requests.len(), 2, "{requests:?}");
-    for request in &requests {
-        assert!(
-            request.starts_with(
-                "POST /ns_user1/job_abc/command_session.CommandSession/Start HTTP/1.1"
-            ),
-            "{request}"
-        );
-    }
+        .unwrap_err();
+    assert!(error.is_recoverable_stream_fault(), "{error:?}");
+    assert_eq!(server.request_count(), 1, "no re-Start");
     let bodies = server.recorded_request_bytes();
     assert_eq!(
         request_body(&bodies[0]),
-        request_body(&bodies[1]),
-        "the re-Start must be byte-identical (create-or-attach)"
-    );
-    assert_eq!(
-        request_body(&bodies[0]),
         golden_start_body(),
-        "both Start bodies match the documented proto shape"
+        "the Start body matches the documented proto shape"
     );
-    match stream.next_event().await.unwrap().unwrap() {
-        CommandSessionEvent::End(_) => {}
-        other => panic!("expected end, got {other:?}"),
-    }
-    assert!(stream.next_event().await.is_none());
 }
 
 #[tokio::test]
@@ -630,9 +611,8 @@ async fn unary_retries_transient_faults_with_identical_bytes() {
 }
 
 #[tokio::test]
-async fn a_definitive_stream_error_is_not_reissued() {
-    // An end-of-stream not_found is definitive: the pump faults
-    // immediately instead of burning the re-issue budget.
+async fn a_definitive_stream_error_keeps_its_code() {
+    // An end-of-stream not_found surfaces as its typed code.
     let server = MockServer::start(Vec::new()).await;
     server.push(connect_stream(vec![eos_error_frame(
         "not_found",

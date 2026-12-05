@@ -39,13 +39,12 @@
 //! RPCs resend byte-identical requests across retries, and input and
 //! signal UUIDs make duplicates at-most-once on the server.
 //!
-//! The stream half — the live event pump, its pre-start re-issue, and
-//! the release path — lives in [`crate::vm_stream`]; the pure wire
+//! The stream half — the live event pump and the release path — lives in [`crate::vm_stream`]; the pure wire
 //! helpers live in [`crate::vm_wire`]. A reviewed deviation from the TS
 //! module: [`CommandSessionClient::start`] resolves once the start event
 //! arrives (the pid is on the stream) and the consumer never re-receives
-//! that event (see `vm_stream` for the rationale). A fault after the
-//! start event ends the stream instead of reattaching: output produced
+//! that event (see `vm_stream` for the rationale). A fault ends the
+//! stream instead of re-issuing the Start or reattaching: output produced
 //! in between would be lost without a signal, so the caller decides.
 
 use std::future::Future;
@@ -89,14 +88,6 @@ pub const DEFAULT_UNARY_ATTEMPTS: u32 = 3;
 /// Default exponential retry backoff base (TS
 /// `DEFAULT_UNARY_RETRY_BASE_DELAY_MS`).
 pub const DEFAULT_UNARY_RETRY_BASE_DELAY: Duration = Duration::from_millis(500);
-
-/// How often a Start whose stream faults before its start event is
-/// re-issued (TS `DEFAULT_MAX_RECONNECTS`).
-pub const DEFAULT_MAX_RECONNECTS: u32 = 5;
-
-/// Re-issue backoff base: `base * 2^(n-1)` (TS
-/// `DEFAULT_RECONNECT_BASE_DELAY_MS`).
-pub const DEFAULT_RECONNECT_BASE_DELAY: Duration = Duration::from_millis(500);
 
 /// In-memory event backlog bound (TS `DEFAULT_MAX_PENDING_EVENTS`); the
 /// stream stops reading the wire when the consumer is this many events
@@ -208,17 +199,17 @@ where
     /// Start (or attach to) a process. Resolves once the start event
     /// confirms the session, making it the resident-launch primitive:
     /// call [`CommandSessionStream::release`] right after to leave the
-    /// process running. A Start whose stream faults before its start
-    /// event is re-issued with identical bytes (create-or-attach); a
-    /// fault after it ends the stream. The wait for the start event has
-    /// no deadline of its own: callers bound the call.
+    /// process running. A fault ends the stream, before the start event
+    /// too: a faulted Start may have spawned the process, so a retry is
+    /// the caller's (the same session key attaches). The wait for the
+    /// start event has no deadline of its own: callers bound the call.
     ///
     /// # Errors
     ///
     /// Returns [`CommandSessionErrorCode::InvalidRequest`] for an invalid
     /// request; the typed fault when the first start event never arrives
-    /// (re-issue budget exhausted, stream released, or a definitive
-    /// protocol answer).
+    /// (a stream fault, the stream released, or a definitive protocol
+    /// answer).
     pub async fn start(
         &self,
         request: &StartRequest,
