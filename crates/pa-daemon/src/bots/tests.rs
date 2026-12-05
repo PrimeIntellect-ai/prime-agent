@@ -2696,7 +2696,7 @@ async fn a_replacement_sandbox_whose_install_failed_installs_on_the_next_wake() 
     platform.state().install_exit_code = 0;
     let installs = platform.state().installs;
     let woken = manager.ensure_running("bot-a").await.unwrap();
-    let sandbox_id = woken.sandbox_id.clone().unwrap();
+    let sandbox_id = woken.sandbox_id.unwrap();
     assert_ne!(sandbox_id, lost);
     assert_eq!(platform.state().installs, installs + 1);
     assert_eq!(
