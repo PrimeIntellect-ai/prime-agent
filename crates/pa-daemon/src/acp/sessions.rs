@@ -11,8 +11,8 @@ use tokio::sync::Mutex;
 
 use super::daemon::{
     admit_session, attach_daemon_session, create_daemon_session, detach_daemon_session,
-    reserve_session_slot, resolve_session_mcp_servers, summary_str, wait_for_rehost_attach,
-    DaemonAcpOptions, DaemonAcpState, DaemonBinding, DaemonLink,
+    reserve_session_slot, resolve_attached_daemon_session, resolve_session_mcp_servers,
+    summary_str, DaemonAcpOptions, DaemonAcpState, DaemonBinding, DaemonLink,
 };
 use super::jsonrpc;
 use super::producer::FrameSink;
@@ -239,17 +239,14 @@ pub(super) async fn open_saved_session(
 /// so concurrent `session_binding` frames keep updating it, then clear the slot
 /// and detach the settled worker unless it is the connection's live bound
 /// worker (or, when `skip_if_unchanged`, the initial unattached worker).
-async fn cleanup_failed_pending_load(
+pub(super) async fn cleanup_failed_pending_load(
     link: &Arc<DaemonLink>,
     state: &Arc<Mutex<DaemonAcpState>>,
     initial_active_session_id: &str,
     skip_if_unchanged: bool,
 ) {
-    // Bounded so even pathological continuous re-hosting terminates cleanly.
-    const MAX_REHOST_CLEANUP_STEPS: usize = 16;
-    for _ in 0..MAX_REHOST_CLEANUP_STEPS {
-        let action = {
-            let mut guard = state.lock().await;
+    loop {
+        let Some((detached, ())) = resolve_attached_daemon_session(state, |guard| {
             let current = guard
                 .pending_load_active_session_id
                 .clone()
@@ -258,26 +255,17 @@ async fn cleanup_failed_pending_load(
                 || current == guard.binding.active_session_id
             {
                 guard.pending_load_active_session_id = None;
-                return;
+                return None;
             }
-            let attach_in_flight = guard
-                .pending_rehost_attach
-                .get(&current)
-                .is_some_and(|rx| !*rx.borrow());
-            if attach_in_flight {
-                (true, current)
-            } else {
-                // Keep `pending_load_active_session_id` tracked across `detach`
-                // so any concurrent supersede (`B -> C`) while detaching is
-                // observed on re-check rather than dropped.
-                (false, current)
-            }
+            // Keep `pending_load_active_session_id` tracked across `detach`
+            // so any concurrent supersede (`B -> C`) while detaching is
+            // observed on re-check rather than dropped.
+            Some((current, ()))
+        })
+        .await
+        else {
+            return;
         };
-        if action.0 {
-            wait_for_rehost_attach(state, &action.1).await;
-            continue;
-        }
-        let detached = action.1;
         detach_daemon_session(link, &detached).await;
         let mut guard = state.lock().await;
         let unchanged = guard
@@ -289,7 +277,6 @@ async fn cleanup_failed_pending_load(
             return;
         }
     }
-    state.lock().await.pending_load_active_session_id = None;
 }
 
 /// The session's stored conversation (`get_messages`).
