@@ -928,10 +928,9 @@ impl Supervisor {
     }
 }
 
-/// Serializes the `/secrets` changes.
+/// Serializes the `/secrets` changes and the rules refresh passes they
+/// start.
 static SECRETS_CHANGE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-/// Serializes the rules refresh passes.
-static RULES_REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// The newest refresh run: an older run stops retrying once a newer one starts.
 static RULES_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// The bots that kept old header rules after the last refresh, with why.
@@ -952,7 +951,7 @@ fn lock_failures() -> std::sync::MutexGuard<'static, Vec<String>> {
 /// Send every bot its new header rules; while some bot kept its old ones,
 /// retry in the background. The first pass runs before the change
 /// answers, so the answer reports it. The bots still failing after the
-/// retries are listed by `/secrets`. A retry waits without the refresh
+/// retries are listed by `/secrets`. A retry waits without the change
 /// lock, and a newer change ends the older run's retries, so a new change
 /// reaches the bots at once.
 async fn refresh_bot_rules(agent_dir: &Path) {
@@ -973,6 +972,10 @@ async fn refresh_bot_rules(agent_dir: &Path) {
         for (retry, delay) in RULES_RETRY_DELAYS.into_iter().enumerate() {
             tokio::time::sleep(delay).await;
             let last = retry + 1 == RULES_RETRY_DELAYS.len();
+            // Like the first pass, under the change lock: a change cannot
+            // write new settings while this pass deletes the secrets they
+            // leave unused.
+            let _change = SECRETS_CHANGE.lock().await;
             if refresh_pass(&manager, &agent_dir, generation, last).await {
                 return;
             }
@@ -982,10 +985,10 @@ async fn refresh_bot_rules(agent_dir: &Path) {
 
 /// One pass of the refresh run `generation`. True when the run is over:
 /// every bot got its rules (then no bot names a replaced or turned-off
-/// custom secret, so those are deleted), or a newer run started.
+/// custom secret, so those are deleted), or a newer run started. Runs
+/// under [`SECRETS_CHANGE`], so the settings stay the ones it applied.
 async fn refresh_pass(manager: &BotManager, agent_dir: &Path, generation: u64, last: bool) -> bool {
     use std::sync::atomic::Ordering;
-    let _refresh = RULES_REFRESH.lock().await;
     if RULES_GENERATION.load(Ordering::SeqCst) != generation {
         return true;
     }
