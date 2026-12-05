@@ -117,12 +117,12 @@ pub struct CompactRun {
     pub ipython_state: Option<pa_types::session::CustomMessage>,
 }
 
-/// What `/compact` did. `Skipped` carries the skip message; the caller
+/// What `/compact` did. `Skipped` carries the skip reason; the caller
 /// treats a skip as a silent no-op.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CompactOutcome {
     Ran(Box<CompactRun>),
-    Skipped(&'static str),
+    Skipped(CompactSkip),
 }
 
 pub(crate) struct CompactionAttempt {

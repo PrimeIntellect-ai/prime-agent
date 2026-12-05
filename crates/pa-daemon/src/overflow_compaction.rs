@@ -354,11 +354,11 @@ impl AgentSessionEngine {
             }
             // A skipped overflow recovery does not re-issue (TS excludes
             // overflow from `resumeAfterFailure`).
-            Ok(CompactOutcome::Skipped(message)) => {
+            Ok(CompactOutcome::Skipped(skip)) => {
                 if !self.emit_unsuccessful_compaction(
                     CompactionOutcomeReason::Overflow,
                     CompactionOutcomeKind::Skipped,
-                    &format!("Auto-compaction skipped: {message}"),
+                    &format!("Auto-compaction skipped: {}", skip.user_message()),
                     custom_instructions.as_deref(),
                     emit,
                 ) {

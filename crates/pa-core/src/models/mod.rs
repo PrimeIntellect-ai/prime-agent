@@ -28,7 +28,8 @@ pub use custom::{
     ProviderOverride,
 };
 pub use image_model_routing::{
-    resolve_image_model_override, ImageModelRoutingInputs, ResolvedImageModel,
+    image_route_service_tier, resolve_image_model_override, ImageModelRoutingInputs,
+    ResolvedImageModel,
 };
 pub use prime_inference::{
     is_private_prime_inference_model, is_private_prime_inference_model_id,

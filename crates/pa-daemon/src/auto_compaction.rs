@@ -212,11 +212,11 @@ impl AgentSessionEngine {
             }
             // A skip consumed the check (TS `CompactionSkippedError`): the disclosure row
             // goes out with its message pair, then the end event carries the warning.
-            Ok(CompactOutcome::Skipped(message)) => {
+            Ok(CompactOutcome::Skipped(skip)) => {
                 if !self.emit_unsuccessful_compaction(
                     CompactionOutcomeReason::Threshold,
                     CompactionOutcomeKind::Skipped,
-                    &format!("Auto-compaction skipped: {message}"),
+                    &format!("Auto-compaction skipped: {}", skip.user_message()),
                     None,
                     emit,
                 ) {
@@ -259,9 +259,7 @@ impl AgentSessionEngine {
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                 AutoCompactionRun::Compacted
             }
-            Ok(CompactOutcome::Skipped(message))
-                if message == CompactSkip::TooShort.user_message() =>
-            {
+            Ok(CompactOutcome::Skipped(CompactSkip::TooShort)) => {
                 let post_skip_snapshot = self.compaction_transcript_snapshot();
                 *self
                     .too_short_skip_snapshot
