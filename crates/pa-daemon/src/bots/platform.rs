@@ -398,17 +398,24 @@ impl PrimePlatform {
             // retry re-issues the same Start.
             Err(error) => return Err(PlatformError::Transient(error.to_string())),
         };
-        for chunk in stdin.unwrap_or_default().chunks(MAX_PROCESS_INPUT_BYTES) {
-            if let Err(error) = sessions
-                .send_input(&request.session_uuid, chunk, SendInputOptions::default())
-                .await
-            {
-                // An attached command may have ended before it got input:
-                // its stream's end reruns it under a fresh key below.
-                if !attached {
-                    return Err(PlatformError::Other(error.to_string()));
-                }
-                break;
+        if attached && stdin.is_some() {
+            // An attached command may hold part of its input already, and
+            // resending it would duplicate it: end the command instead (a
+            // failure means it ended), and its stream's end reruns it under
+            // a fresh key below.
+            let _ = sessions
+                .send_signal(
+                    &request.session_uuid,
+                    VmSignal::Terminate,
+                    SendSignalOptions::default(),
+                )
+                .await;
+        } else {
+            for chunk in stdin.unwrap_or_default().chunks(MAX_PROCESS_INPUT_BYTES) {
+                sessions
+                    .send_input(&request.session_uuid, chunk, SendInputOptions::default())
+                    .await
+                    .map_err(|error| PlatformError::Other(error.to_string()))?;
             }
         }
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
