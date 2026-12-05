@@ -251,48 +251,69 @@ pub fn context_contains_images(context: &Context) -> bool {
 /// serving model does not accept image/multimodal input (for example when
 /// catalog or `models.json` metadata advertises `image` input against a
 /// text-only backend checkpoint).
+fn text_indicates_text_only_model_rejection(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    // Explicit model-capability rejection phrases across vLLM, SGLang, llama.cpp,
+    // OpenAI, OpenRouter, LiteLLM, Anthropic, Google, and Prime Inference.
+    // Deliberately excludes generic format/size/dimension/detail image errors
+    // so real vision models are never downgraded to text-only.
+    [
+        "not a multimodal model",
+        "does not support image",
+        "does not support vision",
+        "does not support multimodal",
+        "image input is not supported",
+        "image inputs are not supported",
+        "images are not supported",
+        "image_url is only supported by certain models",
+        "image_url is not supported",
+        "unsupported content type: image_url",
+        "content type 'image_url' is not supported",
+        r#"content type "image_url" is not supported"#,
+        "multimodal input is not supported",
+        "multimodal is not supported",
+        "multimodal is not enabled",
+        "multimodal is disabled",
+        "vision is not supported",
+        "vision input is not supported",
+        "cannot read images",
+        "cannot process images",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase))
+}
+
 #[must_use]
 pub fn is_unsupported_image_input_error(message: &AssistantMessage) -> bool {
     if message.stop_reason != StopReason::Error {
         return false;
     }
-    let status = message.diagnostics.as_ref().and_then(|diagnostics| {
+    let failure_diag = message.diagnostics.as_ref().and_then(|diagnostics| {
         diagnostics
             .iter()
             .find(|diagnostic| diagnostic.type_ == "provider_stream_failure")
-            .and_then(|diagnostic| diagnostic.details.as_ref())
-            .and_then(|details| details.get("status"))
-            .and_then(serde_json::Value::as_u64)
     });
+    let status = failure_diag
+        .and_then(|diagnostic| diagnostic.details.as_ref())
+        .and_then(|details| details.get("status"))
+        .and_then(serde_json::Value::as_u64);
     if let Some(code) = status {
         if code != 400 && code != 422 {
             return false;
         }
     }
-    let Some(raw) = message.error_message.as_deref() else {
-        return false;
-    };
-    let lower = raw.to_ascii_lowercase();
-    if lower.contains("not a multimodal model")
-        || lower.contains("does not support image")
-        || lower.contains("does not support vision")
-        || lower.contains("cannot read images")
-        || lower.contains("images are not supported")
-        || lower.contains("unsupported image")
-    {
-        return true;
-    }
-    let unsupported = lower.contains("not support")
-        || lower.contains("unsupported")
-        || lower.contains("only supported")
-        || lower.contains("not enabled")
-        || lower.contains("disabled");
-    unsupported
-        && (lower.contains("image_url")
-            || lower.contains("image input")
-            || lower.contains("image inputs")
-            || lower.contains("multimodal")
-            || lower.contains("vision"))
+    // Check both the user-facing `error_message` AND the raw preserved error
+    // inside `provider_stream_failure.error.message` (providers like Google
+    // rewrite `error_message` into a generic rejection while preserving the
+    // upstream body in the diagnostic).
+    let raw_diag_message = failure_diag
+        .and_then(|diagnostic| diagnostic.error.as_ref())
+        .map(|err| err.message.as_str());
+    message
+        .error_message
+        .as_deref()
+        .is_some_and(text_indicates_text_only_model_rejection)
+        || raw_diag_message.is_some_and(text_indicates_text_only_model_rejection)
 }
 
 fn model_without_image_input(model: &Model) -> Model {
@@ -303,6 +324,17 @@ fn model_without_image_input(model: &Model) -> Model {
     downgraded
 }
 
+fn context_without_images(context: &Context, text_only_model: &Model) -> Context {
+    Context {
+        system_prompt: context.system_prompt.clone(),
+        messages: crate::providers::transform_messages::downgrade_unsupported_images(
+            &context.messages,
+            text_only_model,
+        ),
+        tools: context.tools.clone(),
+    }
+}
+
 fn stream_with_image_fallback<F>(
     model: &Model,
     context: &Context,
@@ -311,14 +343,14 @@ fn stream_with_image_fallback<F>(
     start: F,
 ) -> AssistantMessageEventStream
 where
-    F: Fn(&Model, &Context) -> AssistantMessageEventStream + Send + 'static,
+    F: Fn(&Model, &Context, bool) -> AssistantMessageEventStream + Send + 'static,
 {
     if !model.supports_image_input() || !context_contains_images(context) {
-        return start(model, context);
+        return start(model, context, false);
     }
-    let primary = start(model, context);
+    let primary = start(model, context, false);
     let text_only_model = model_without_image_input(model);
-    let retry_context = context.clone();
+    let retry_context = context_without_images(context, &text_only_model);
     let (writer, reader) = AssistantMessageEventStream::new();
     tokio::spawn(async move {
         let mut primary = primary;
@@ -332,7 +364,7 @@ where
                 if let Some(hook) = on_image_downgrade {
                     hook();
                 }
-                let mut fallback = start(&text_only_model, &retry_context);
+                let mut fallback = start(&text_only_model, &retry_context, true);
                 while let Some(event) = fallback.next_event().await {
                     writer.push(event);
                 }
@@ -367,16 +399,20 @@ pub fn stream(
     options: Option<StreamOptions>,
 ) -> Result<AssistantMessageEventStream, ProviderError> {
     let provider = resolve_provider(&model.api)?;
-    let mut options = options;
-    clamp_output_budget(model, context, options.as_mut());
-    declare_session_identity(options.as_mut());
     let signal = options.as_ref().and_then(|opt| opt.signal.clone());
+    // Compute `clamp_output_budget` per attempt so a text-only fallback retry
+    // is never shrunk by the primary attempt's 4,800-char/image estimate.
     Ok(stream_with_image_fallback(
         model,
         context,
         signal,
         None,
-        move |m, ctx| provider.stream(m, ctx, options.as_ref()),
+        move |m, ctx, _is_retry| {
+            let mut attempt_options = options.clone();
+            clamp_output_budget(m, ctx, attempt_options.as_mut());
+            declare_session_identity(attempt_options.as_mut());
+            provider.stream(m, ctx, attempt_options.as_ref())
+        },
     ))
 }
 
@@ -421,22 +457,22 @@ pub fn stream_simple_with_image_downgrade_hook(
     on_image_downgrade: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> Result<AssistantMessageEventStream, ProviderError> {
     let provider = resolve_provider(&model.api)?;
-    let mut options = options;
-    // A `None` caller still gets the default output budget downstream
-    // (`build_base_options` fills the per-model default: an explicit
-    // `maxTokens` unchanged, a catalog value `min(model.maxTokens, 32000)`),
-    // so materialize the options to clamp that default too. The
-    // materialized default builds the same request otherwise.
-    let simple = options.get_or_insert_with(SimpleStreamOptions::default);
-    clamp_output_budget(model, context, Some(&mut simple.base));
-    declare_session_identity(Some(&mut simple.base));
     let signal = options.as_ref().and_then(|opt| opt.base.signal.clone());
+    // Materialize and clamp per attempt so the text-only fallback retry uses
+    // the image-stripped context instead of inheriting the primary attempt's
+    // image-inflated token clamp.
     Ok(stream_with_image_fallback(
         model,
         context,
         signal,
         on_image_downgrade,
-        move |m, ctx| provider.stream_simple(m, ctx, options.as_ref()),
+        move |m, ctx, _is_retry| {
+            let mut attempt_options = options.clone();
+            let simple = attempt_options.get_or_insert_with(SimpleStreamOptions::default);
+            clamp_output_budget(m, ctx, Some(&mut simple.base));
+            declare_session_identity(Some(&mut simple.base));
+            provider.stream_simple(m, ctx, attempt_options.as_ref())
+        },
     ))
 }
 
@@ -942,15 +978,22 @@ mod tests {
         assert_eq!(clamped_for_test(&model, &ctx_compacted, 4_096), 4_096);
     }
 
-    fn error_assistant_with_status(status: Option<u64>, error_message: &str) -> AssistantMessage {
+    fn error_assistant_with_status(
+        status: Option<u64>,
+        error_message: &str,
+        raw_diag_error: Option<&str>,
+    ) -> AssistantMessage {
         let diagnostics = status.map(|code| {
-            vec![serde_json::from_value(json!({
+            let mut diag = json!({
                 "type": "provider_stream_failure",
                 "message": error_message,
                 "timestamp": 0,
                 "details": { "status": code, "kind": "http_error" }
-            }))
-            .expect("diagnostic")]
+            });
+            if let Some(raw) = raw_diag_error {
+                diag["error"] = json!({ "name": "Error", "message": raw });
+            }
+            vec![serde_json::from_value(diag).expect("diagnostic")]
         });
         AssistantMessage {
             content: Vec::new(),
@@ -969,98 +1012,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn unsupported_image_input_classifier_matches_multimodal_rejections_only() {
-        for msg in [
-            "400 INTELLECT-4-RL-v2-860-bf16 is not a multimodal model",
-            "Bad Request: This model does not support image input.",
-            "Invalid content type. image_url is only supported by certain models.",
-            "Vision is not supported by this checkpoint",
-            "Cannot read images on a text-only deployment",
-        ] {
-            assert!(
-                is_unsupported_image_input_error(&error_assistant_with_status(Some(400), msg)),
-                "expected match for: {msg}"
-            );
-        }
-        assert!(!is_unsupported_image_input_error(
-            &error_assistant_with_status(Some(400), "maximum context length exceeded")
-        ));
-        assert!(!is_unsupported_image_input_error(
-            &error_assistant_with_status(Some(500), "not a multimodal model")
-        ));
-        assert!(!is_unsupported_image_input_error(
-            &error_assistant_with_status(Some(429), "does not support image input")
-        ));
-    }
-
-    async fn read_http_request_body(stream: &mut tokio::net::TcpStream) -> String {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-        let mut reader = BufReader::new(stream);
-        let mut content_length = 0usize;
-        loop {
-            let mut line = String::new();
-            let n = reader.read_line(&mut line).await.expect("read header line");
-            if n == 0 || line == "\r\n" || line == "\n" {
-                break;
-            }
-            if let Some((k, v)) = line.split_once(':') {
-                if k.eq_ignore_ascii_case("content-length") {
-                    content_length = v.trim().parse().unwrap_or(0);
-                }
-            }
-        }
-        let mut body = vec![0u8; content_length];
-        reader.read_exact(&mut body).await.expect("read body");
-        String::from_utf8_lossy(&body).to_string()
-    }
-
-    #[tokio::test]
-    #[allow(clippy::too_many_lines)]
-    async fn stream_simple_recovers_from_multimodal_400_by_retrying_without_images() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::io::AsyncWriteExt;
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind loopback");
-        let addr = listener.local_addr().expect("local addr");
-        let request_count = Arc::new(AtomicUsize::new(0));
-        let seen_bodies: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
-
-        let server_count = Arc::clone(&request_count);
-        let server_bodies = Arc::clone(&seen_bodies);
-        let server = tokio::spawn(async move {
-            for _ in 0..2 {
-                let (mut socket, _) = listener.accept().await.expect("accept");
-                let body = read_http_request_body(&mut socket).await;
-                let idx = server_count.fetch_add(1, Ordering::SeqCst);
-                server_bodies.lock().unwrap().push(body);
-                if idx == 0 {
-                    let err_body = r#"{"error":{"message":"INTELLECT-4-RL-v2-860-bf16 is not a multimodal model"}}"#;
-                    let resp = format!(
-                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
-                        err_body.len()
-                    );
-                    socket.write_all(resp.as_bytes()).await.expect("write 400");
-                } else {
-                    let sse = concat!(
-                        r#"data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"INTELLECT-4-RL-v2-860-bf16","choices":[{"index":0,"delta":{"role":"assistant","content":"recovered without image"},"finish_reason":null}]}"#,
-                        "\n\n",
-                        r#"data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"INTELLECT-4-RL-v2-860-bf16","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
-                        "\n\n",
-                        "data: [DONE]\n\n"
-                    );
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
-                        sse.len()
-                    );
-                    socket.write_all(resp.as_bytes()).await.expect("write 200");
-                }
-            }
-        });
-
-        let model: Model = serde_json::from_value(json!({
+    fn vision_loopback_model(
+        addr: std::net::SocketAddr,
+        context_window: u64,
+        max_tokens: u64,
+    ) -> Model {
+        serde_json::from_value(json!({
             "id": "INTELLECT-4-RL-v2-860-bf16",
             "name": "INTELLECT 4",
             "api": "openai-completions",
@@ -1069,12 +1026,14 @@ mod tests {
             "reasoning": false,
             "input": ["text", "image"],
             "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
-            "contextWindow": 128_000,
-            "maxTokens": 4096,
+            "contextWindow": context_window,
+            "maxTokens": max_tokens,
         }))
-        .expect("vision-claiming model");
+        .expect("vision-claiming model")
+    }
 
-        let context = Context {
+    fn tool_result_image_context() -> Context {
+        Context {
             system_prompt: None,
             messages: vec![
                 crate::types::Message::User(UserMessage {
@@ -1125,12 +1084,148 @@ mod tests {
                 }),
             ],
             tools: None,
-        };
+        }
+    }
+
+    #[test]
+    fn unsupported_image_input_classifier_matches_multimodal_rejections_only() {
+        for msg in [
+            "400 INTELLECT-4-RL-v2-860-bf16 is not a multimodal model",
+            "Bad Request: This model does not support image input.",
+            "Invalid content type. image_url is only supported by certain models.",
+            "Vision is not supported by this checkpoint",
+            "Cannot read images on a text-only deployment",
+            "Cannot process images for this model",
+        ] {
+            assert!(
+                is_unsupported_image_input_error(&error_assistant_with_status(
+                    Some(400),
+                    msg,
+                    None
+                )),
+                "expected match for: {msg}"
+            );
+        }
+        // Rewritten error_message (e.g. Google) still matches via preserved
+        // `provider_stream_failure.error.message`.
+        assert!(is_unsupported_image_input_error(
+            &error_assistant_with_status(
+                Some(400),
+                "Request rejected by provider",
+                Some("400 INVALID_ARGUMENT: model does not support image input"),
+            )
+        ));
+        // Format/size/dimension/detail image errors on real vision models must
+        // NEVER trigger model-level downgrade.
+        for non_match in [
+            "maximum context length exceeded",
+            "unsupported image format: image/bmp",
+            "image dimensions are not supported (max 8192px)",
+            "unsupported image detail parameter: ultra",
+            "image_url scheme ftp is not supported",
+            "image size exceeds 20MB limit",
+        ] {
+            assert!(
+                !is_unsupported_image_input_error(&error_assistant_with_status(
+                    Some(400),
+                    non_match,
+                    None
+                )),
+                "must NOT downgrade vision model on: {non_match}"
+            );
+        }
+        assert!(!is_unsupported_image_input_error(
+            &error_assistant_with_status(Some(500), "not a multimodal model", None)
+        ));
+        assert!(!is_unsupported_image_input_error(
+            &error_assistant_with_status(Some(429), "does not support image input", None)
+        ));
+    }
+
+    async fn read_http_request_body(stream: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+        let mut reader = BufReader::new(stream);
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).await.expect("read header line");
+            if n == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                if k.eq_ignore_ascii_case("content-length") {
+                    content_length = v.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        let mut body = vec![0u8; content_length];
+        reader.read_exact(&mut body).await.expect("read body");
+        String::from_utf8_lossy(&body).to_string()
+    }
+
+    fn ok_sse_response(text: &str) -> String {
+        let sse = format!(
+            concat!(
+                r#"data: {{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"INTELLECT-4-RL-v2-860-bf16","choices":[{{"index":0,"delta":{{"role":"assistant","content":"{text}"}},"finish_reason":null}}]}}"#,
+                "\n\n",
+                r#"data: {{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"INTELLECT-4-RL-v2-860-bf16","choices":[{{"index":0,"delta":{{}},"finish_reason":"stop"}}]}}"#,
+                "\n\n",
+                "data: [DONE]\n\n"
+            ),
+            text = text
+        );
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+            sse.len()
+        )
+    }
+
+    #[tokio::test]
+    async fn stream_simple_recovers_from_multimodal_400_by_retrying_without_images() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let seen_bodies: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+
+        let server_count = Arc::clone(&request_count);
+        let server_bodies = Arc::clone(&seen_bodies);
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let body = read_http_request_body(&mut socket).await;
+                let idx = server_count.fetch_add(1, Ordering::SeqCst);
+                server_bodies.lock().unwrap().push(body);
+                if idx == 0 {
+                    let err_body = r#"{"error":{"message":"INTELLECT-4-RL-v2-860-bf16 is not a multimodal model"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
+                        err_body.len()
+                    );
+                    socket.write_all(resp.as_bytes()).await.expect("write 400");
+                } else {
+                    let resp = ok_sse_response("recovered without image");
+                    socket.write_all(resp.as_bytes()).await.expect("write 200");
+                }
+            }
+        });
+
+        // Tight 2,000-token window with 1,500 max_tokens: primary request with
+        // 1 image (1,200 estimated tokens) gets clamped below 1,500, while the
+        // text-only fallback recomputes on the image-stripped context and keeps
+        // the full 1,500 max_tokens!
+        let model = vision_loopback_model(addr, 2_000, 1_500);
+        let context = tool_result_image_context();
 
         let downgraded = Arc::new(AtomicUsize::new(0));
         let hook_count = Arc::clone(&downgraded);
         let mut opts = SimpleStreamOptions::default();
         opts.base.api_key = Some("sk-test".to_string());
+        opts.base.max_tokens = Some(1_500);
         let stream = stream_simple_with_image_downgrade_hook(
             &model,
             &context,
@@ -1157,15 +1252,26 @@ mod tests {
         assert_eq!(downgraded.load(Ordering::SeqCst), 1);
 
         let bodies = seen_bodies.lock().unwrap();
+        let req0: serde_json::Value = serde_json::from_str(&bodies[0]).expect("req0 json");
+        let req1: serde_json::Value = serde_json::from_str(&bodies[1]).expect("req1 json");
         assert!(
             bodies[0].contains("image_url"),
             "first request sent image: {}",
             bodies[0]
         );
         assert!(
+            req0["max_tokens"].as_u64().unwrap_or(0) < 1_500,
+            "primary request with image was clamped: {req0}"
+        );
+        assert!(
             !bodies[1].contains("image_url"),
             "fallback request must strip image_url: {}",
             bodies[1]
+        );
+        assert_eq!(
+            req1["max_tokens"].as_u64(),
+            Some(1_500),
+            "text-only retry must recompute full text-only max_tokens without image inflation: {req1}"
         );
         assert!(
             bodies[1].contains("(tool image omitted: model does not support images)"),
@@ -1197,20 +1303,7 @@ mod tests {
             socket.write_all(resp.as_bytes()).await.expect("write 400");
         });
 
-        let model: Model = serde_json::from_value(json!({
-            "id": "vision-model",
-            "name": "Vision",
-            "api": "openai-completions",
-            "provider": "prime-inference",
-            "baseUrl": format!("http://{addr}/v1"),
-            "reasoning": false,
-            "input": ["text", "image"],
-            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
-            "contextWindow": 128_000,
-            "maxTokens": 4096,
-        }))
-        .expect("model");
-
+        let model = vision_loopback_model(addr, 128_000, 4_096);
         let context = Context {
             system_prompt: None,
             messages: vec![crate::types::Message::User(UserMessage {

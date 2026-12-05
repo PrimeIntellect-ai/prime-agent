@@ -111,23 +111,7 @@ pub fn switchable_stream_fn(target: Arc<std::sync::RwLock<Option<ProviderTarget>
                 .expect("provider target lock")
                 .clone()
                 .expect("provider target set before the first stream");
-            let downgrade_target = Arc::clone(&target);
-            let downgrade_provider = model.provider.clone();
-            let downgrade_model_id = model.id.clone();
-            let on_image_downgrade: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                if let Ok(mut slot) = downgrade_target.write() {
-                    if let Some(current) = slot.as_mut() {
-                        if current.model.provider == downgrade_provider
-                            && current.model.id == downgrade_model_id
-                        {
-                            current
-                                .model
-                                .input
-                                .retain(|mode| !matches!(mode, pa_types::ai::ModelInput::Image));
-                        }
-                    }
-                }
-            });
+            let on_image_downgrade = image_downgrade_hook(&target, &model);
             Box::pin(async move {
                 stream_once_with_image_downgrade_hook(
                     &model,
@@ -235,7 +219,16 @@ pub fn switchable_stream_fn_with_live_auth(
                     service_tier,
                     headers,
                 } = target_value;
-                stream_once(&model, api_key, service_tier, headers, context, options)
+                let on_image_downgrade = image_downgrade_hook(&target, &model);
+                stream_once_with_image_downgrade_hook(
+                    &model,
+                    api_key,
+                    service_tier,
+                    headers,
+                    context,
+                    options,
+                    Some(on_image_downgrade),
+                )
             })
         },
     )
@@ -268,7 +261,39 @@ pub fn stream_once(
     )
 }
 
-fn stream_once_with_image_downgrade_hook(
+/// Build a downgrade callback that strips `ModelInput::Image` from `target`
+/// when the live slot still points at `(model.provider, model.id)`.
+#[must_use]
+pub fn image_downgrade_hook(
+    target: &Arc<std::sync::RwLock<Option<ProviderTarget>>>,
+    model: &Model,
+) -> Arc<dyn Fn() + Send + Sync> {
+    let downgrade_target = Arc::clone(target);
+    let downgrade_provider = model.provider.clone();
+    let downgrade_model_id = model.id.clone();
+    Arc::new(move || {
+        if let Ok(mut slot) = downgrade_target.write() {
+            if let Some(current) = slot.as_mut() {
+                if current.model.provider == downgrade_provider
+                    && current.model.id == downgrade_model_id
+                {
+                    current
+                        .model
+                        .input
+                        .retain(|mode| !matches!(mode, pa_types::ai::ModelInput::Image));
+                }
+            }
+        }
+    })
+}
+
+/// Like [`stream_once`], invoking `on_image_downgrade` if an upstream
+/// unsupported-multimodal rejection falls back once to text-only placeholders.
+///
+/// # Errors
+///
+/// Returns the provider stream's error when the request fails.
+pub fn stream_once_with_image_downgrade_hook(
     model: &Model,
     api_key: Option<String>,
     service_tier: Option<pa_types::ai::ServiceTier>,
@@ -1674,6 +1699,148 @@ mod tests {
         .expect("turn 2 start");
         let r2 = s2.result().await.expect("turn 2 settled");
         assert_eq!(r2.stop_reason, pa_agent::types::StopReason::Stop);
+
+        server.await.expect("server done");
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+    }
+
+    /// Root/daemon live-auth streams (`switchable_stream_fn_with_live_auth`)
+    /// also persist `ModelInput::Image` removal on the live `ProviderTarget`
+    /// after an upstream multimodal HTTP 400 rejection so later turns avoid
+    /// paying another HTTP 400.
+    #[tokio::test]
+    async fn switchable_stream_fn_with_live_auth_downgrades_target_after_multimodal_400() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server_hits = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            for expected_idx in 0..3 {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let mut reader = BufReader::new(&mut socket);
+                let mut content_length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    let n = reader.read_line(&mut line).await.expect("header");
+                    if n == 0 || line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            content_length = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut buf = vec![0u8; content_length];
+                reader.read_exact(&mut buf).await.expect("body");
+                let body = String::from_utf8_lossy(&buf).to_string();
+                let idx = server_hits.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(idx, expected_idx);
+                if idx == 0 {
+                    assert!(body.contains("image_url"));
+                    let err_body = r#"{"error":{"message":"not a multimodal model"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
+                        err_body.len()
+                    );
+                    socket.write_all(resp.as_bytes()).await.expect("write 400");
+                } else {
+                    assert!(!body.contains("image_url"), "req {idx}: {body}");
+                    let sse = concat!(
+                        r#"data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":null}]}"#,
+                        "\n\n",
+                        r#"data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+                        "\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                        sse.len()
+                    );
+                    socket.write_all(resp.as_bytes()).await.expect("write 200");
+                }
+            }
+        });
+
+        let model: Model = serde_json::from_value(serde_json::json!({
+            "id": "INTELLECT-4-RL-v2-860-bf16",
+            "name": "INTELLECT 4",
+            "api": "openai-completions",
+            "provider": "prime-inference",
+            "baseUrl": format!("http://{addr}/v1"),
+            "reasoning": false,
+            "input": ["text", "image"],
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+            "contextWindow": 128_000,
+            "maxTokens": 4_096,
+        }))
+        .expect("model");
+        let target = Arc::new(std::sync::RwLock::new(Some(ProviderTarget {
+            api_key: Some("sk-test".to_string()),
+            model,
+            service_tier: None,
+            headers: None,
+        })));
+        let live_auth: LiveAuthResolver = Arc::new(|_model| crate::models::ResolvedRequestAuth {
+            ok: true,
+            api_key: Some("sk-live".to_string()),
+            headers: None,
+            request_model: None,
+            error: None,
+        });
+        let stream_fn = switchable_stream_fn_with_live_auth(Arc::clone(&target), live_auth);
+
+        let user_msg: pa_agent::types::Message = serde_json::from_value(serde_json::json!({
+            "role": "user",
+            "content": [{ "type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png" }],
+            "timestamp": 1
+        }))
+        .expect("user image message");
+        let image_context = LlmContext {
+            system_prompt: None,
+            messages: vec![user_msg],
+            tools: Vec::new(),
+        };
+
+        let mut s1 = stream_fn(
+            pa_agent::types::Model::unknown(),
+            image_context.clone(),
+            StreamRequestOptions::default(),
+        )
+        .await
+        .expect("turn 1 start");
+        assert_eq!(
+            s1.result().await.expect("turn 1 settled").stop_reason,
+            pa_agent::types::StopReason::Stop
+        );
+        assert!(
+            !target
+                .read()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .model
+                .input
+                .contains(&pa_types::ai::ModelInput::Image),
+            "live-auth ProviderTarget must strip ModelInput::Image after downgrade"
+        );
+
+        let mut s2 = stream_fn(
+            pa_agent::types::Model::unknown(),
+            image_context,
+            StreamRequestOptions::default(),
+        )
+        .await
+        .expect("turn 2 start");
+        assert_eq!(
+            s2.result().await.expect("turn 2 settled").stop_reason,
+            pa_agent::types::StopReason::Stop
+        );
 
         server.await.expect("server done");
         assert_eq!(hits.load(Ordering::SeqCst), 3);

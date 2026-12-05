@@ -15,7 +15,8 @@ use crate::mode::{AppMode, MissingSubsystem, RunOptions};
 use pa_agent::stream::{LlmContext, StreamFn, StreamRequestOptions};
 use pa_core::session_engine::goal_continuation::{ContinuationTrigger, GoalContinuationDecision};
 use pa_core::session_engine::provider_adapter::{
-    json_round_trip, map_thinking_level, stream_once, switchable_stream_fn, ProviderTarget,
+    image_downgrade_hook, json_round_trip, map_thinking_level,
+    stream_once_with_image_downgrade_hook, switchable_stream_fn, ProviderTarget,
 };
 use pa_core::session_engine::session_events::agent_event_json;
 
@@ -1032,6 +1033,7 @@ fn route_authoritative_stream_fn(
                 .lock()
                 .expect("armed image target lock")
                 .clone();
+            let used_armed = armed.is_some();
             let target = armed
                 .or_else(|| {
                     provider_target
@@ -1046,8 +1048,36 @@ fn route_authoritative_stream_fn(
                 service_tier,
                 headers,
             } = target;
+            let on_image_downgrade = if used_armed {
+                let armed_slot = std::sync::Arc::clone(&armed_target);
+                let downgrade_provider = model.provider.clone();
+                let downgrade_model_id = model.id.clone();
+                Some(std::sync::Arc::new(move || {
+                    if let Ok(mut slot) = armed_slot.lock() {
+                        if let Some(current) = slot.as_mut() {
+                            if current.model.provider == downgrade_provider
+                                && current.model.id == downgrade_model_id
+                            {
+                                current.model.input.retain(|mode| {
+                                    !matches!(mode, pa_types::ai::ModelInput::Image)
+                                });
+                            }
+                        }
+                    }
+                }) as std::sync::Arc<dyn Fn() + Send + Sync>)
+            } else {
+                Some(image_downgrade_hook(&provider_target, &model))
+            };
             Box::pin(async move {
-                stream_once(&model, api_key, service_tier, headers, context, options)
+                stream_once_with_image_downgrade_hook(
+                    &model,
+                    api_key,
+                    service_tier,
+                    headers,
+                    context,
+                    options,
+                    on_image_downgrade,
+                )
             })
         },
     )
