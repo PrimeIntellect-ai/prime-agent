@@ -1735,7 +1735,9 @@ pub(crate) async fn admit_session(
                         &pause_id,
                     )
                     .await;
-                    release_result = release_result.and(prev_result);
+                    // The close-held lease lives on one of the two workers; if
+                    // either release acknowledges it, the pause is cleared.
+                    release_result = release_result.or(prev_result);
                 }
                 let mut guard = state.lock().await;
                 match release_result {
@@ -1746,7 +1748,10 @@ pub(crate) async fn admit_session(
                         }
                     }
                     Err(error) => {
-                        if let Some(hosted) = guard.session.as_mut() {
+                        if let Some(hosted) = guard.session.as_mut().filter(|hosted| {
+                            hosted.input_pause_id.is_none()
+                                || hosted.input_pause_id.as_deref() == Some(&pause_id)
+                        }) {
                             hosted.input_pause_id = Some(pause_id);
                             hosted.input_pause_key = lease_key;
                             hosted.stop_failure = Some(error.to_string());
@@ -5129,34 +5134,26 @@ mod tests {
             })
             .await;
 
-        // First release (`daemon-new`) fails; second (`daemon-old`) succeeds.
-        let _ = fake
-            .expect(|cmd| {
-                assert!(matches!(
-                    cmd,
-                    DaemonCommand::ReleaseSessionInputPause { active_session_id, pause_id, .. }
-                        if active_session_id == "daemon-new" && pause_id == "pause-88"
-                ));
-                Some(DaemonResponse {
-                    id: None,
-                    command: "release_session_input_pause".to_string(),
-                    success: false,
-                    data: None,
-                    error: Some("pause release rejected".to_string()),
-                    error_info: None,
+        // Both `daemon-new` and `daemon-old` fail to release the pause.
+        for expected_worker in ["daemon-new", "daemon-old"] {
+            let _ = fake
+                .expect(move |cmd| {
+                    assert!(matches!(
+                        cmd,
+                        DaemonCommand::ReleaseSessionInputPause { active_session_id, pause_id, .. }
+                            if active_session_id == expected_worker && pause_id == "pause-88"
+                    ));
+                    Some(DaemonResponse {
+                        id: None,
+                        command: "release_session_input_pause".to_string(),
+                        success: false,
+                        data: None,
+                        error: Some("pause release rejected".to_string()),
+                        error_info: None,
+                    })
                 })
-            })
-            .await;
-        let _ = fake
-            .expect(|cmd| {
-                assert!(matches!(
-                    cmd,
-                    DaemonCommand::ReleaseSessionInputPause { active_session_id, pause_id, .. }
-                        if active_session_id == "daemon-old" && pause_id == "pause-88"
-                ));
-                Some(daemon_response("release_session_input_pause", None))
-            })
-            .await;
+                .await;
+        }
 
         tokio::time::timeout(std::time::Duration::from_secs(2), task)
             .await
@@ -5183,5 +5180,197 @@ mod tests {
             "hosted session must record stop_failure: {:?}",
             hosted.stop_failure
         );
+    }
+
+    #[tokio::test]
+    async fn same_session_reload_clears_pause_when_fallback_release_succeeds_and_never_clobbers_live_pause(
+    ) {
+        // Case 1: release fails on replacement worker (`daemon-new`) but succeeds
+        // on the previous worker (`daemon-old`) -> pause is cleared with no stop_failure.
+        let mut st = state(None);
+        st.closed_input_pause_id = Some("pause-91".to_string());
+        st.closed_input_pause_key = Some("key-91".to_string());
+        st.pending_load_active_session_id = Some("daemon-new".to_string());
+        st.binding = DaemonBinding {
+            active_session_id: "daemon-old".to_string(),
+            session_id: "session-same".to_string(),
+            cwd: PathBuf::from("/tmp"),
+            client_owned: true,
+            mcp_owner_id: "owner-1".to_string(),
+        };
+        let state_arc = Arc::new(Mutex::new(st));
+        let mut fake = fake_link();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let replacement = DaemonBinding {
+            active_session_id: "daemon-new".to_string(),
+            session_id: "session-same".to_string(),
+            cwd: PathBuf::from("/tmp"),
+            client_owned: false,
+            mcp_owner_id: "owner-1".to_string(),
+        };
+        let task = tokio::spawn({
+            let link = Arc::clone(&fake.link);
+            let state = Arc::clone(&state_arc);
+            async move {
+                let params = types::NewSessionParams::parse(&json!({ "mcpServers": [] }));
+                admit_session(
+                    json!(102),
+                    params,
+                    replacement,
+                    Some(Vec::new()),
+                    &link,
+                    &state,
+                    tx,
+                )
+                .await;
+            }
+        });
+        let _ = fake
+            .expect(|_| Some(daemon_response("get_connection_state", Some(json!({})))))
+            .await;
+        let _ = fake
+            .expect(|_| {
+                Some(daemon_response(
+                    "get_available_models",
+                    Some(json!({ "models": [] })),
+                ))
+            })
+            .await;
+        let _ = fake
+            .expect(|_| {
+                Some(daemon_response(
+                    "get_rlm_children",
+                    Some(json!({ "children": [] })),
+                ))
+            })
+            .await;
+        let _ = fake
+            .expect(|_| {
+                Some(DaemonResponse {
+                    id: None,
+                    command: "release_session_input_pause".to_string(),
+                    success: false,
+                    data: None,
+                    error: Some("unknown pause on replacement".to_string()),
+                    error_info: None,
+                })
+            })
+            .await;
+        let _ = fake
+            .expect(|_| Some(daemon_response("release_session_input_pause", None)))
+            .await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("fallback success settles")
+            .unwrap();
+        assert_eq!(rx.try_recv().unwrap()["id"], 102);
+        {
+            let guard = state_arc.lock().await;
+            assert!(guard.closed_input_pause_id.is_none());
+            assert!(guard.session.as_ref().unwrap().stop_failure.is_none());
+        }
+
+        // Case 2: both releases fail while a concurrent cancel already installed
+        // a newer live pause (`live-cancel-99`) on `hosted` -> must NOT clobber it.
+        let mut st2 = state(None);
+        st2.closed_input_pause_id = Some("pause-92".to_string());
+        st2.closed_input_pause_key = Some("key-92".to_string());
+        st2.pending_load_active_session_id = Some("daemon-new".to_string());
+        st2.binding = DaemonBinding {
+            active_session_id: "daemon-old".to_string(),
+            session_id: "session-same".to_string(),
+            cwd: PathBuf::from("/tmp"),
+            client_owned: true,
+            mcp_owner_id: "owner-1".to_string(),
+        };
+        let state2 = Arc::new(Mutex::new(st2));
+        let mut fake2 = fake_link();
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let replacement2 = DaemonBinding {
+            active_session_id: "daemon-new".to_string(),
+            session_id: "session-same".to_string(),
+            cwd: PathBuf::from("/tmp"),
+            client_owned: false,
+            mcp_owner_id: "owner-1".to_string(),
+        };
+        let task2 = tokio::spawn({
+            let link = Arc::clone(&fake2.link);
+            let state = Arc::clone(&state2);
+            async move {
+                let params = types::NewSessionParams::parse(&json!({ "mcpServers": [] }));
+                admit_session(
+                    json!(103),
+                    params,
+                    replacement2,
+                    Some(Vec::new()),
+                    &link,
+                    &state,
+                    tx2,
+                )
+                .await;
+            }
+        });
+        let _ = fake2
+            .expect(|_| Some(daemon_response("get_connection_state", Some(json!({})))))
+            .await;
+        let _ = fake2
+            .expect(|_| {
+                Some(daemon_response(
+                    "get_available_models",
+                    Some(json!({ "models": [] })),
+                ))
+            })
+            .await;
+        let _ = fake2
+            .expect(|_| {
+                Some(daemon_response(
+                    "get_rlm_children",
+                    Some(json!({ "children": [] })),
+                ))
+            })
+            .await;
+        let state2_cancel = Arc::clone(&state2);
+        let _ = fake2
+            .expect(move |_| {
+                let mut guard = state2_cancel.try_lock().expect("state free during release");
+                let hosted = guard.session.as_mut().expect("hosted installed");
+                hosted.input_pause_id = Some("live-cancel-99".to_string());
+                hosted.input_pause_key = Some("live-key-99".to_string());
+                Some(DaemonResponse {
+                    id: None,
+                    command: "release_session_input_pause".to_string(),
+                    success: false,
+                    data: None,
+                    error: Some("stale release failed".to_string()),
+                    error_info: None,
+                })
+            })
+            .await;
+        let _ = fake2
+            .expect(|_| {
+                Some(DaemonResponse {
+                    id: None,
+                    command: "release_session_input_pause".to_string(),
+                    success: false,
+                    data: None,
+                    error: Some("stale release failed".to_string()),
+                    error_info: None,
+                })
+            })
+            .await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), task2)
+            .await
+            .expect("concurrent live pause settles")
+            .unwrap();
+        assert_eq!(rx2.try_recv().unwrap()["id"], 103);
+        let guard2 = state2.lock().await;
+        let hosted2 = guard2.session.as_ref().unwrap();
+        assert_eq!(
+            hosted2.input_pause_id.as_deref(),
+            Some("live-cancel-99"),
+            "must NOT clobber newer concurrent live pause"
+        );
+        assert_eq!(hosted2.input_pause_key.as_deref(), Some("live-key-99"));
+        assert!(hosted2.stop_failure.is_none());
     }
 }
