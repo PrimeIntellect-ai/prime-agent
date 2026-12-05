@@ -173,7 +173,7 @@ with open(path, "w") as file:
         "idleMinutes": int(os.environ.get("BOT_SELF_PAUSE_MINUTES", "10")),
     }, file)
 PY
-if [ -n "${BOT_AUTH_JSON:-}" ] && { [ -n "${BOT_AUTH_OVERWRITE:-}" ] || [ ! -s "$HOME/.prime/agent/auth.json" ]; }; then
+if [ -n "${BOT_AUTH_JSON:-}" ]; then
   (umask 077; printf '%s' "$BOT_AUTH_JSON" >"$HOME/.prime/agent/auth.json")
 fi
 python3 -c "$BOT_SETTINGS_PY"
@@ -389,9 +389,6 @@ pub struct BotManager {
     pub(super) logins: Arc<Logins>,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     attached: Arc<Mutex<HashMap<String, usize>>>,
-    /// The guest auth for a sandbox created with matching header rules,
-    /// until its bootstrap writes it. Keyed by sandbox id.
-    guest_auth: Mutex<HashMap<String, GuestCredentials>>,
     image: String,
     /// The owner's agent dir: its `factory.enabled` carries into the bot.
     pub(super) agent_dir: PathBuf,
@@ -425,7 +422,6 @@ impl BotManager {
             logins: Arc::new(logins),
             locks: Mutex::new(HashMap::new()),
             attached: Arc::new(Mutex::new(HashMap::new())),
-            guest_auth: Mutex::new(HashMap::new()),
             image: resolve_bot_image(std::env::var(BOT_IMAGE_ENV).ok().as_deref()),
             agent_dir: agent_dir.to_path_buf(),
             // The relay calls are best effort, so a client that cannot be
@@ -838,6 +834,7 @@ impl BotManager {
             pause_held: false,
             cpu: spec.cpu,
             memory_gb: spec.memory_gb,
+            pending_guest: None,
         })?;
         if spec.bots {
             let mut spawns = read_spawns_marker(&self.agent_dir);
@@ -1576,6 +1573,8 @@ impl BotManager {
         let relay_host = self.relay_settings().await.rule_host();
         self.ensure_pause_token(&mut record, relay_host.as_deref())
             .await?;
+        // A resumed bot must find fresh tokens: refresh before the wake.
+        self.refresh_logins(&record).await;
         let woken = match self.resolve_existing(&mut record).await? {
             Some(sandbox) => {
                 let woken = self.wake(sandbox, deadline).await?;
@@ -1612,8 +1611,9 @@ impl BotManager {
                 );
             }
         }
-        // A resumed bot gets a fresh token before its first request.
-        self.refresh_logins(&record).await;
+        if !record.logins.is_empty() {
+            self.watch_logins();
+        }
         self.install_and_bootstrap(&mut record, deadline).await?;
         self.commit(&record)
     }
@@ -2102,7 +2102,7 @@ impl BotManager {
             }
             Err(error) => return Err(error.into()),
         };
-        lock(&self.guest_auth).insert(created.id.clone(), credentials);
+        record.pending_guest = Some(credentials);
         record.sandbox_id = Some(created.id.clone());
         record.status = created.status;
         *record = self.commit(record)?;
@@ -2233,40 +2233,24 @@ impl BotManager {
             "BOT_FACTORY_ENABLED".to_string(),
             factory_enabled.to_string(),
         );
-        // A sandbox created by this process gets the auth that matches its
-        // header rules. Any other sandbox keeps its auth.json, and gets one
-        // only when it has none (its create ran before a restart).
-        let created_here = lock(&self.guest_auth).get(&sandbox_id).cloned();
-        let guest = match created_here {
-            Some(guest) => {
-                env.insert("BOT_AUTH_OVERWRITE".to_string(), "1".to_string());
-                // Only a sandbox created with these header rules gets the
-                // matching MCP entries; another one keeps its old ones.
-                if let Some(servers) = &guest.mcp_servers {
-                    env.insert("BOT_MCP_SERVERS".to_string(), servers.to_string());
-                }
-                if let Some(connections) = &guest.mcp_connections {
-                    env.insert("BOT_MCP_CONNECTIONS".to_string(), connections.to_string());
-                }
-                Some(guest)
+        // A new sandbox gets the auth, MCP entries, and nested context that
+        // match its create's header rules, once: the record keeps them until
+        // a bootstrap writes them, across a daemon restart. A resumed or
+        // reused sandbox keeps what its guest disk holds.
+        if let Some(guest) = record.pending_guest.as_ref() {
+            if let Some(auth) = &guest.auth_json {
+                env.insert("BOT_AUTH_JSON".to_string(), auth.to_string());
             }
-            // Best effort: the sandbox's rules are already set. The bot's
-            // own GitHub flag decides its rules, so a reused bot's nested
-            // context keeps the GitHub rules its children inherit.
-            None => self
-                .guest_credentials(record, record.github)
-                .await
-                .ok()
-                .map(|(credentials, _, _)| credentials),
-        };
-        if let Some(auth) = guest.as_ref().and_then(|guest| guest.auth_json.as_ref()) {
-            env.insert("BOT_AUTH_JSON".to_string(), auth.to_string());
-        }
-        if record.bots {
+            if let Some(servers) = &guest.mcp_servers {
+                env.insert("BOT_MCP_SERVERS".to_string(), servers.to_string());
+            }
+            if let Some(connections) = &guest.mcp_connections {
+                env.insert("BOT_MCP_CONNECTIONS".to_string(), connections.to_string());
+            }
             // The nested-spawn context: the guest writes it next to its
             // registry, so its daemon can hand it to spawns and
             // `bots allow-spawns` can add it to a running bot.
-            if let Some(guest) = guest.as_ref() {
+            if record.bots {
                 let context = super::nested::NestedContext {
                     bot_id: record.bot_id.clone(),
                     owner_session_id: record.owner_session_id.clone(),
@@ -2311,7 +2295,7 @@ impl BotManager {
             .exec_ready(&sandbox_id, BOOTSTRAP_SCRIPT, &env, None, deadline)
             .await?;
         check_exit("start the bot daemon", &output)?;
-        lock(&self.guest_auth).remove(&sandbox_id);
+        record.pending_guest = None;
         let ids: Value = output
             .stdout
             .lines()
@@ -2870,13 +2854,9 @@ impl BotManager {
         let Some(index) = order.iter().position(|id| id == restored) else {
             return Ok(());
         };
-        if index == 0 {
-            return Ok(());
-        }
-        let stale: Vec<String> = record.older_checkpoint_ids.drain(..index).collect();
-        lock(&self.registry).add_orphans(&stale)?;
-        *record = self.commit(record)?;
-        self.delete_orphans(stale).await
+        let mut stale = self.unrecorded_before(record, restored).await;
+        stale.extend(record.older_checkpoint_ids.drain(..index));
+        self.prune(record, stale).await
     }
 
     /// Delete every checkpoint older than the newest durable one.
@@ -2895,10 +2875,55 @@ impl BotManager {
                 break;
             }
         }
-        let Some(index) = newest_durable.filter(|index| *index > 0) else {
+        let Some(index) = newest_durable else {
             return Ok(());
         };
-        let stale: Vec<String> = record.older_checkpoint_ids.drain(..index).collect();
+        let mut stale = self.unrecorded_before(record, &oldest_first[index]).await;
+        stale.extend(record.older_checkpoint_ids.drain(..index));
+        self.prune(record, stale).await
+    }
+
+    /// The bot's durable checkpoints on the platform that are older than
+    /// `kept` and not in the record: the ones an outside pause froze (a
+    /// guest self-pause, or a pause the owner then resumed). Empty when the
+    /// list fails or does not hold `kept` yet.
+    async fn unrecorded_before(&self, record: &BotRecord, kept: &str) -> Vec<String> {
+        let label = bot_label(&record.bot_id);
+        let listed = match retry(|| self.platform.list_checkpoints(&label)).await {
+            Ok(listed) => listed,
+            Err(error) => {
+                eprintln!(
+                    "pa-daemon: bot {}: checkpoint list failed ({error}); pruning the recorded ones",
+                    record.bot_id
+                );
+                return Vec::new();
+            }
+        };
+        let Some(kept) = listed
+            .iter()
+            .find(|checkpoint| checkpoint.id == kept)
+            .map(checkpoint_millis)
+        else {
+            return Vec::new();
+        };
+        listed
+            .into_iter()
+            .filter(|checkpoint| {
+                checkpoint.durable
+                    && checkpoint_millis(checkpoint) < kept
+                    && record.checkpoint_id.as_ref() != Some(&checkpoint.id)
+                    && !record.older_checkpoint_ids.contains(&checkpoint.id)
+            })
+            .map(|checkpoint| checkpoint.id)
+            .collect()
+    }
+
+    /// Delete `stale` checkpoints, tracked as orphans until each delete
+    /// succeeds.
+    async fn prune(&self, record: &mut BotRecord, stale: Vec<String>) -> Result<()> {
+        if stale.is_empty() {
+            return Ok(());
+        }
         lock(&self.registry).add_orphans(&stale)?;
         *record = self.commit(record)?;
         self.delete_orphans(stale).await
@@ -2996,6 +3021,20 @@ impl BotManager {
                 .map(|checkpoint| checkpoint.id)
                 .collect();
             checkpoints.retain(|id| owned.contains(id));
+        } else {
+            // Outside pauses freeze checkpoints the record never holds.
+            match retry(|| self.platform.list_checkpoints(&label)).await {
+                Ok(listed) => {
+                    for checkpoint in listed {
+                        if !checkpoints.contains(&checkpoint.id) {
+                            checkpoints.push(checkpoint.id);
+                        }
+                    }
+                }
+                Err(error) => eprintln!(
+                    "pa-daemon: bot {bot_id}: checkpoint list failed ({error}); deleting the recorded ones"
+                ),
+            }
         }
         {
             let mut registry = lock(&self.registry);
@@ -3007,6 +3046,7 @@ impl BotManager {
             let _ = write_spawns_marker(&self.agent_dir, &spawns);
         }
         super::harness_sync::remove_base(&self.agent_dir, bot_id);
+        super::ledger::BotLedger::new(&self.agent_dir, bot_id).delete();
         self.delete_orphans(checkpoints).await
     }
 }
@@ -3247,6 +3287,7 @@ fn copy_lifecycle(from: &BotRecord, to: &mut BotRecord) {
     to.pause_token.clone_from(&from.pause_token);
     to.pause_rule_host.clone_from(&from.pause_rule_host);
     to.bots = from.bots;
+    to.pending_guest.clone_from(&from.pending_guest);
 }
 
 /// The sandbox is gone: the next create must use a new idempotency key.
@@ -3341,6 +3382,7 @@ fn child_record(
             .as_u64()
             .and_then(|memory_gb| u32::try_from(memory_gb).ok())
             .or(existing.memory_gb),
+        pending_guest: None,
     })
 }
 
@@ -3392,6 +3434,7 @@ fn rebuilt_record(bot_id: &str, sandbox: &BotSandbox) -> BotRecord {
         cpu: label_value(&sandbox.labels, super::CPU_LABEL_PREFIX).and_then(|cpu| cpu.parse().ok()),
         memory_gb: label_value(&sandbox.labels, super::MEMORY_LABEL_PREFIX)
             .and_then(|memory_gb| memory_gb.parse().ok()),
+        pending_guest: None,
     }
 }
 

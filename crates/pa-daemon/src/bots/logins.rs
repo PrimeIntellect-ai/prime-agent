@@ -28,6 +28,7 @@ use serde_json::Value;
 
 use super::credentials::{key_fingerprint, GUEST_API_KEY_PLACEHOLDER};
 use super::platform::BotPlatform;
+use super::secrets::MAX_SECRET_BYTES;
 
 /// The subscription logins a bot can use.
 pub const LOGIN_PROVIDERS: [&str; 4] = [
@@ -43,8 +44,6 @@ const REFRESH_MARGIN_MS: i64 = 10 * 60 * 1000;
 pub const REFRESH_TICK: Duration = Duration::from_secs(60);
 /// The guest's expiry (2100-01-01): the guest never refreshes.
 const GUEST_EXPIRES_MS: i64 = 4_102_444_800_000;
-/// The platform's limit on one secret value.
-const MAX_SECRET_BYTES: usize = 16 * 1024;
 /// The auth storage prefix of MCP server logins.
 pub const MCP_PREFIX: &str = "mcp:";
 
@@ -1306,6 +1305,41 @@ mod tests {
             "the owner's anthropic login expired; log in again on the Mac"
         );
         assert_eq!(platform.state().secret_puts, 1);
+    }
+
+    #[tokio::test]
+    async fn a_resumed_bot_finds_its_refreshed_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let platform = Arc::new(FakePlatform::default());
+        let refresh = Arc::new(ScriptedRefresh::default());
+        write_auth(
+            dir.path(),
+            "anthropic",
+            &login("a-1", "r-1", now_ms() + 480 * MINUTE),
+        );
+        let manager = BotManager::with_logins(
+            dir.path(),
+            Arc::clone(&platform) as Arc<dyn BotPlatform>,
+            logins(dir.path(), &platform, &refresh),
+        )
+        .unwrap();
+        let mut bot = spec("bot-resume");
+        bot.model = Some("anthropic/claude-sonnet-4-5".into());
+        let record = manager.spawn(&bot).await.unwrap();
+        manager.pause(&record.bot_id).await.unwrap();
+
+        // The token is due when the bot wakes.
+        write_auth(
+            dir.path(),
+            "anthropic",
+            &login("a-1", "r-1", now_ms() + 5 * MINUTE),
+        );
+        *refresh.0.lock().unwrap() = Some(login("a-2", "r-2", now_ms() + 480 * MINUTE));
+        manager.ensure_running(&record.bot_id).await.unwrap();
+        let state = platform.state();
+        let name = secret_name("anthropic", "OWNER");
+        assert_eq!(state.secrets_at_resume.len(), 1);
+        assert_eq!(state.secrets_at_resume[0][&name], "a-2");
     }
 
     #[tokio::test]

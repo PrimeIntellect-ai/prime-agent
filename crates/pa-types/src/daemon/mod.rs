@@ -15,6 +15,8 @@ pub const DAEMON_PROTOCOL_VERSION: u64 = 7;
 /// usage ledger) on session rows and drops revision 30's `deletedDescendantUsage`.
 pub const DAEMON_SCHEMA_REVISION: u64 = 31;
 pub const DAEMON_SCHEMA_ID: &str = "protocol-7-schema-31-8a8a7105aeeb";
+/// The longest JSON line a client reads from a bot's guest daemon.
+pub const MAX_BOT_FRAME_BYTES: u64 = 16 * 1024 * 1024;
 
 pub type DaemonClientId = String;
 pub type DaemonCommandId = String;

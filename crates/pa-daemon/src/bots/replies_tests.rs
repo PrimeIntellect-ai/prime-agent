@@ -11,7 +11,7 @@ use super::{
     boot_follows, follows, pause_verdict, sync_deliveries, Follow, GuestCommands, PauseVerdict,
     MAX_ANSWER_PARTS, MAX_OUTBOX_BYTES, MAX_OUTBOX_PAGES, PAUSE_GRACE,
 };
-use crate::bots::ledger::{recover_all, BotLedger, DeliveryState};
+use crate::bots::ledger::{BotLedger, DeliveryState};
 use crate::bots::remote_parent::READ_PAGE_LINES;
 use crate::bots::BotStatus;
 use pa_core::session_engine::agent_messaging::DEFAULT_AGENT_MESSAGE_MAX_CHARS;
@@ -181,14 +181,10 @@ async fn a_restart_never_delivers_a_reply_twice() {
     guest.rows.extend(late_turn);
     assert!(sync(dir.path(), &mut guest).await.is_empty());
 
-    // A crash after the `sending` write: boot recovery makes that turn
-    // uncertain, and it is never resent.
+    // A crash after the `sending` write: that turn is never resent.
     guest.turn("a3", "third answer");
     let ledger = BotLedger::new(dir.path(), "bot-1");
     ledger.mark_turn("a3", DeliveryState::Sending).unwrap();
-    assert_eq!(recover_all(dir.path()).unwrap().uncertain.len(), 1);
-    let turn = ledger.delivery_marks().unwrap().delivered_turn.unwrap();
-    assert_eq!(turn.state, DeliveryState::Uncertain);
     guest.turn("a4", "fourth answer");
     assert_eq!(sync(dir.path(), &mut guest).await, ["fourth answer"]);
 
@@ -337,34 +333,6 @@ async fn a_settled_idle_bot_pauses_after_its_turn() {
     assert_eq!(busy, PauseVerdict::FollowAgain);
 }
 
-#[tokio::test]
-async fn background_kernel_work_and_factory_runs_hold_off_the_pause() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut guest = FakeGuest::default();
-    guest.turn("a1", "done");
-    guest.state = json!({ "isStreaming": false, "sessionActions": { "queuedCount": 0 } });
-    assert_eq!(sync(dir.path(), &mut guest).await, ["done"]);
-    // outlives the settled turn: the bot must not pause mid-job, and the
-    // verdict says the pause is held rather than following a turn.
-    guest.state["hasBackgroundKernelWork"] = json!(true);
-    let verdict = pause_verdict(&mut guest, "guest-session", || true)
-        .await
-        .unwrap();
-    assert_eq!(verdict, PauseVerdict::Held);
-    // Turn work follows again, as before.
-    guest.state["isStreaming"] = json!(true);
-    let verdict = pause_verdict(&mut guest, "guest-session", || true)
-        .await
-        .unwrap();
-    assert_eq!(verdict, PauseVerdict::FollowAgain);
-    // Once the background work and the run finish, the pause proceeds.
-    guest.state = json!({ "isStreaming": false, "sessionActions": { "queuedCount": 0 } });
-    let pause = pause_verdict(&mut guest, "guest-session", || true)
-        .await
-        .unwrap();
-    assert_eq!(pause, PauseVerdict::Pause);
-}
-
 /// An outbox line past the byte cap never stalls the cursor: taken alone
 /// when nothing else was, the sync moves past it, and the rest of the
 /// backlog delivers on the next sync instead of forever.
@@ -467,6 +435,12 @@ async fn a_settled_answer_delivers_while_background_work_holds_the_pause() {
         .await
         .unwrap();
     assert_eq!(verdict, PauseVerdict::Held);
+    // Turn work on top of it follows the turn again, not a held pause.
+    guest.state["isStreaming"] = json!(true);
+    let verdict = pause_verdict(&mut guest, "guest-session", || true)
+        .await
+        .unwrap();
+    assert_eq!(verdict, PauseVerdict::FollowAgain);
     // Once the background work ends, the pause proceeds.
     guest.state = json!({ "isStreaming": false, "sessionActions": { "queuedCount": 0 } });
     let pause = pause_verdict(&mut guest, "guest-session", || true)

@@ -826,23 +826,33 @@ impl RlmSubagentHost for SupervisorChildSessions {
             // A bot has no completion event: re-read the selected bots after
             // the local waits, and poll the running ones inside the budget.
             if timeout_ms > 0 && !bots.is_empty() {
+                let mut poll = BOT_COLLECT_POLL_MIN;
                 loop {
-                    let fresh = owned_bots(&this, &identity).await;
-                    for bot in &mut bots {
-                        match fresh
-                            .iter()
-                            .find(|row| row.get("botId") == bot.get("botId"))
-                        {
-                            Some(row) => bot.clone_from(row),
-                            // A bot deleted meanwhile settles from its tombstone.
-                            None => bot["status"] = json!("deleted"),
+                    // A failed read keeps the last snapshots.
+                    if let Ok(fresh) = crate::agent_messaging::read_owned_bot_rows(
+                        &this.link,
+                        identity.session_id.as_deref(),
+                    )
+                    .await
+                    {
+                        for bot in &mut bots {
+                            match fresh
+                                .iter()
+                                .find(|row| row.get("botId") == bot.get("botId"))
+                            {
+                                Some(row) => bot.clone_from(row),
+                                // A bot gone from a successful read was deleted:
+                                // here, or by the TUI, the CLI, or another session.
+                                None => bot["status"] = json!("deleted"),
+                            }
                         }
                     }
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() || bots.iter().all(|bot| bot_result(bot).settled) {
                         break;
                     }
-                    tokio::time::sleep(remaining.min(BOT_COLLECT_POLL)).await;
+                    tokio::time::sleep(remaining.min(poll)).await;
+                    poll = (poll * 2).min(BOT_COLLECT_POLL_MAX);
                 }
             }
             // Live entries first, the deleted generations' envelopes after,
@@ -1026,8 +1036,10 @@ fn session_file_carries_spawn_kickoff(session_file: Option<&str>, spawn_row_id: 
         })
 }
 
-/// How often a waiting `rlm.collect` re-reads a running bot.
-const BOT_COLLECT_POLL: Duration = Duration::from_secs(1);
+/// A waiting `rlm.collect` re-reads a running bot after this, doubling up
+/// to [`BOT_COLLECT_POLL_MAX`].
+const BOT_COLLECT_POLL_MIN: Duration = Duration::from_secs(1);
+const BOT_COLLECT_POLL_MAX: Duration = Duration::from_secs(10);
 /// Budget for `spawn_bot` and `delete_bot`, past the supervisor's own
 /// deadline, so the worker never gives up first.
 const BOT_COMMAND_TIMEOUT: Duration = Duration::from_mins(15);
@@ -1318,6 +1330,8 @@ fn bot_entry(bot: &Value) -> RlmSubagentEntry {
             Some("creating" | "running") => "running",
             Some("paused") => "paused",
             Some("error") => "error",
+            // Like a deleted local child's tombstone.
+            Some("deleted") => "cancelled",
             _ => "completed",
         },
         activity: None,
@@ -1338,6 +1352,7 @@ fn bot_result(bot: &Value) -> RlmChildResult {
     let (status, settled) = match entry.status {
         "running" => ("running", false),
         "error" => ("error", true),
+        "cancelled" => ("cancelled", true),
         _ => ("done", true),
     };
     RlmChildResult {
