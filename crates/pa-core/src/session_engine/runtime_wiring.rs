@@ -437,12 +437,25 @@ impl KernelExecutor for KernelManagerExecutor {
     fn execute(
         &self,
         code: &str,
-        options: KernelExecuteOptions<'_>,
+        options: KernelExecuteOptions,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<crate::tools::ipython::ExecuteResult>> + Send>>
     {
         let manager = self.manager.clone();
         let code = code.to_string();
         let signal = options.signal;
+        let on_stream: Option<crate::kernel::shared::StreamCallback> =
+            options.on_stream.map(|cb| {
+                let forwarded: crate::kernel::shared::StreamCallback = Arc::new(
+                    move |chunk: &str, stream: crate::kernel::shared::StreamName| {
+                        let name = match stream {
+                            crate::kernel::shared::StreamName::Stdout => "stdout",
+                            crate::kernel::shared::StreamName::Stderr => "stderr",
+                        };
+                        cb(chunk, name);
+                    },
+                );
+                forwarded
+            });
         let on_late_sent_agent_message = options.on_late_sent_agent_message;
         // The session decides whether cells are budgeted at all; the model's
         // per-call `timeout` only replaces the default budget.
@@ -458,6 +471,7 @@ impl KernelExecutor for KernelManagerExecutor {
                     &code,
                     crate::kernel::shared::ExecuteOptions {
                         signal: signal.map(crate::kernel::cancellation::AbortSignal::from_token),
+                        on_stream,
                         on_late_sent_agent_message,
                         cell_timeout_ms,
                         wake: cell_wake,
@@ -520,6 +534,7 @@ pub(crate) fn convert_execute_result(
             .map(|attachment| KernelAttachment {
                 mime_type: attachment.mime_type,
                 data: attachment.data,
+                path: attachment.path,
             })
             .collect(),
         diffs: result.diffs.unwrap_or_default(),

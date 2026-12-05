@@ -3912,3 +3912,169 @@ fn acp_http_interception_headers_usage_and_semantic_edges_correlate() {
     drop(client);
     let _ = server_thread.join();
 }
+
+#[test]
+fn acp_goal_continuation_failure_errors_the_prompt_instead_of_end_turn() {
+    let script = json!({
+        "engine": "faux",
+        "repeatLastResponse": true,
+        "responses": [
+            "GOAL-PROGRESS",
+            { "stopReason": "error", "errorMessage": "401 unauthorized" },
+        ]
+    });
+    let mut client = AcpChild::spawn(&["--mode", "acp", "--no-session"], &script);
+    let session_id = initialize_and_new_session(&mut client);
+
+    let prompt = client.request(
+        "session/prompt",
+        &json!({
+            "sessionId": session_id,
+            "prompt": [{ "type": "text", "text": "/goal --budget 5 reply with exactly: GOAL-PROGRESS" }],
+        }),
+    );
+    let (prompt_response, updates) = client.wait_response(prompt, TIMEOUT);
+    assert_eq!(
+        prompt_response["error"]["code"], -32603,
+        "continuation failure must error the prompt instead of end_turn: {prompt_response}"
+    );
+    assert_eq!(
+        prompt_response["error"]["data"]["kind"], "authentication",
+        "continuation failure preserves error classification: {prompt_response}"
+    );
+    assert!(
+        prompt_response["error"]["data"]["details"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("401 unauthorized"),
+        "continuation failure details carry error text: {prompt_response}"
+    );
+    let mut error_boundaries = 0;
+    for update in &updates {
+        let meta = update_meta(update);
+        assert_ne!(
+            meta["phase"], "terminalQuiescence",
+            "failed continuation publishes no terminal quiescence frame: {updates:?}"
+        );
+        if meta["phase"] == "responseBoundary" {
+            error_boundaries += 1;
+            assert_eq!(meta["outcome"], "error");
+            assert_eq!(meta["terminalQuiescenceExpected"], false);
+        }
+    }
+    assert_eq!(
+        error_boundaries, 1,
+        "failed continuation published one correlated error boundary: {updates:?}"
+    );
+    drop(client);
+}
+
+#[test]
+fn acp_python_repl_streams_live_tool_call_updates() {
+    let Some(kernel_python) = kernel_python() else {
+        return;
+    };
+    let script = json!({
+        "engine": "faux",
+        "responses": [
+            {
+                "content": [{
+                    "type": "toolCall",
+                    "id": "py-stream-1",
+                    "name": "python_repl",
+                    "arguments": {
+                        "code": "import time\nprint('live-chunk-1', flush=True)\ntime.sleep(0.15)\nprint('live-chunk-2', flush=True)\n"
+                    }
+                }]
+            },
+            "streamed ok",
+        ]
+    });
+    let mut client =
+        AcpChild::spawn_with_kernel(&["--mode", "acp", "--no-session"], &script, &kernel_python);
+    let session_id = initialize_and_new_session(&mut client);
+
+    let prompt = client.request(
+        "session/prompt",
+        &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "stream" }] }),
+    );
+    let (prompt_response, updates) = client.wait_response(prompt, TIMEOUT);
+    assert_end_turn(&prompt_response);
+
+    let tool_updates: Vec<&Value> = updates
+        .iter()
+        .map(|frame| &frame["params"]["update"])
+        .filter(|update| {
+            update["sessionUpdate"] == "tool_call_update" && update["toolCallId"] == "py-stream-1"
+        })
+        .collect();
+    let in_progress_texts: Vec<&str> = tool_updates
+        .iter()
+        .filter(|update| update["status"] == "in_progress")
+        .filter_map(|update| update["content"][0]["content"]["text"].as_str())
+        .collect();
+    assert!(
+        in_progress_texts
+            .iter()
+            .any(|text| text.contains("live-chunk-1")),
+        "expected live in_progress stdout chunk before completion; saw updates: {tool_updates:?}"
+    );
+    let last_in_progress = in_progress_texts
+        .last()
+        .copied()
+        .expect("at least one in_progress update");
+    assert!(
+        last_in_progress.contains("live-chunk-1") && last_in_progress.contains("live-chunk-2"),
+        "latest in_progress snapshot must accumulate both chunks; saw updates: {tool_updates:?}"
+    );
+    let completed = tool_updates
+        .last()
+        .expect("final completed tool_call_update");
+    assert_eq!(completed["status"], "completed");
+    let completed_text = completed["content"][0]["content"]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        completed_text.contains("live-chunk-1") && completed_text.contains("live-chunk-2"),
+        "completed tool result carries full stdout: {completed}"
+    );
+    drop(client);
+}
+
+#[test]
+fn acp_session_rename_extension_updates_daemon_session_name() {
+    let mut client = AcpChild::spawn(
+        &["--mode", "acp", "--no-session"],
+        &json!({ "engine": "faux", "responses": ["ok"] }),
+    );
+    let socket = client.socket.clone();
+    let session_id = initialize_and_new_session(&mut client);
+
+    let bad = client.request(
+        "_session/rename",
+        &json!({ "sessionId": session_id, "title": "   " }),
+    );
+    let (bad_response, _) = client.wait_response(bad, TIMEOUT);
+    assert_eq!(
+        bad_response["error"]["code"], -32602,
+        "blank title is invalid params: {bad_response}"
+    );
+
+    let rename = client.request(
+        "_session/rename",
+        &json!({ "sessionId": session_id, "title": "Renamed ACP Title" }),
+    );
+    let (rename_response, _) = client.wait_response(rename, TIMEOUT);
+    assert_eq!(
+        rename_response["result"],
+        json!({ "title": "Renamed ACP Title" }),
+        "_session/rename answers the applied title: {rename_response}"
+    );
+
+    let sessions = live_sessions(&socket);
+    assert_eq!(
+        sessions[0]["sessionName"], "Renamed ACP Title",
+        "daemon session reflects renamed title: {sessions:?}"
+    );
+    drop(client);
+}

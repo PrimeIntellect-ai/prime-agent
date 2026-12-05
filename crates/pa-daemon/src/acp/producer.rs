@@ -69,7 +69,7 @@ impl UpdateProducer {
         state.active_prompt_turn_id
     }
 
-    /// The turn every non-child update currently belongs to.
+    /// The active prompt turn id (`0` when no prompt turn is active).
     pub async fn active_prompt_turn(&self) -> u64 {
         self.state.lock().await.active_prompt_turn_id
     }
@@ -94,7 +94,10 @@ impl UpdateProducer {
         state.admission.mode = AdmissionMode::Open;
         let held = std::mem::take(&mut state.admission.held);
         for frame in held {
-            self.send(frame);
+            if !self.send(frame) {
+                state.admission.mode = AdmissionMode::Closed;
+                break;
+            }
         }
     }
 
@@ -123,12 +126,21 @@ impl UpdateProducer {
         let frame = self.correlate(update, turn_id, phase, outcome, state.event_sequence);
         match state.admission.mode {
             AdmissionMode::Buffering => {
+                if self.sink.is_closed() {
+                    state.admission.mode = AdmissionMode::Closed;
+                    state.admission.held.clear();
+                    return false;
+                }
                 state.admission.held.push(frame);
                 true
             }
             AdmissionMode::Open => {
-                self.send(frame);
-                true
+                if self.send(frame) {
+                    true
+                } else {
+                    state.admission.mode = AdmissionMode::Closed;
+                    false
+                }
             }
             AdmissionMode::Closed => false,
         }
@@ -177,7 +189,46 @@ impl UpdateProducer {
         )
     }
 
-    fn send(&self, frame: Value) {
-        let _ = self.sink.send(frame);
+    fn send(&self, frame: Value) -> bool {
+        self.sink.send(frame).is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn publish_returns_false_when_stdout_sink_is_closed() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let producer = UpdateProducer::new("acp-1", tx);
+        producer.commit_session_new_response().await;
+        drop(rx);
+
+        let update = AcpSessionUpdate::SessionInfoUpdate {
+            meta: prime_agent_meta(&PrimeAgentSessionMeta::default()),
+        };
+        let ok = producer
+            .publish(&update, 1, PrimeAgentEventPhase::Event, None)
+            .await;
+        assert!(!ok, "closed stdout sink must report publish failure");
+    }
+
+    #[tokio::test]
+    async fn prompt_turns_reset_to_zero_after_finish_and_advance_on_next_turn() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let producer = UpdateProducer::new("acp-1", tx);
+
+        assert_eq!(producer.active_prompt_turn().await, 0);
+        let turn1 = producer.begin_prompt().await;
+        assert_eq!(turn1, 1);
+        assert_eq!(producer.active_prompt_turn().await, 1);
+
+        producer.finish_prompt(turn1).await;
+        assert_eq!(producer.active_prompt_turn().await, 0);
+
+        let turn2 = producer.begin_prompt().await;
+        assert_eq!(turn2, 2);
+        assert_eq!(producer.active_prompt_turn().await, 2);
     }
 }
