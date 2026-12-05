@@ -319,13 +319,17 @@ fn login_candidates(
 /// [`candidates`].
 #[must_use]
 pub fn view_plan(agent_dir: &Path, owner: &str) -> Vec<Planned> {
-    let mut auth = AuthStorage::create(agent_dir);
+    view_plan_from(&mut AuthStorage::create(agent_dir), agent_dir, owner)
+}
+
+/// [`view_plan`] from an auth storage the caller read.
+fn view_plan_from(auth: &mut AuthStorage, agent_dir: &Path, owner: &str) -> Vec<Planned> {
     let settings = SettingsManager::create(agent_dir, agent_dir);
     let (user_servers, records) = logins::mcp_rule_inputs(agent_dir);
     let services = logins::connection_services(&records);
-    let mut all = login_candidates(&auth, owner, false, &user_servers, &services);
+    let mut all = login_candidates(auth, owner, false, &user_servers, &services);
     all.extend(candidates(
-        &mut auth,
+        auth,
         &settings,
         agent_dir,
         owner,
@@ -333,7 +337,7 @@ pub fn view_plan(agent_dir: &Path, owner: &str) -> Vec<Planned> {
         settings.get_bots_github(),
     ));
     all.extend(login_candidates(
-        &auth,
+        auth,
         owner,
         true,
         &user_servers,
@@ -568,7 +572,7 @@ pub async fn delete_unused(agent_dir: &Path) -> Result<()> {
         .collect();
     let (dir, names) = (agent_dir.to_path_buf(), listed.keys().cloned().collect());
     let unused =
-        tokio::task::spawn_blocking(move || unused_custom_secrets(&dir, &owner, names)).await?;
+        tokio::task::spawn_blocking(move || unused_custom_secrets(&dir, &owner, names)).await??;
     for name in unused {
         client.delete_secret(&listed[&name]).await?;
     }
@@ -580,19 +584,29 @@ pub async fn delete_unused(agent_dir: &Path) -> Result<()> {
 /// secret, and a secret turned off for bots (off holds for every bot's
 /// plan). A teammate's secrets in a shared team scope never match.
 /// Blocking.
-fn unused_custom_secrets(agent_dir: &Path, owner: &str, listed: Vec<String>) -> Vec<String> {
+fn unused_custom_secrets(
+    agent_dir: &Path,
+    owner: &str,
+    listed: Vec<String>,
+) -> Result<Vec<String>> {
+    // An unreadable auth storage holds no values, which would leave every
+    // custom secret unused.
+    let mut auth = AuthStorage::create(agent_dir);
+    if let Some(error) = auth.load_error() {
+        bail!("the auth storage could not be read: {error}");
+    }
     let names: Vec<String> = SettingsManager::create(agent_dir, agent_dir)
         .get_bots_secrets()
         .into_keys()
         .collect();
-    let in_use: BTreeSet<String> = view_plan(agent_dir, owner)
+    let in_use: BTreeSet<String> = view_plan_from(&mut auth, agent_dir, owner)
         .into_iter()
         .filter(|entry| {
             entry.candidate.kind == SecretKind::Custom && entry.status != SecretStatus::Off
         })
         .flat_map(|entry| entry.candidate.secrets.into_iter().map(|(name, _)| name))
         .collect();
-    listed
+    Ok(listed
         .into_iter()
         .filter(|secret| {
             !in_use.contains(secret)
@@ -600,7 +614,7 @@ fn unused_custom_secrets(agent_dir: &Path, owner: &str, listed: Vec<String>) -> 
                     .iter()
                     .any(|name| is_custom_secret_of(secret, name, owner))
         })
-        .collect()
+        .collect())
 }
 
 /// A new custom secret, as the `/secrets` view sends it.
@@ -848,12 +862,16 @@ mod tests {
             "PRIME_AGENT_LOGIN_ANTHROPIC_OWNER".to_string(),
         ];
         assert_eq!(
-            unused_custom_secrets(dir.path(), "OWNER", listed),
+            unused_custom_secrets(dir.path(), "OWNER", listed.clone()).unwrap(),
             vec![
                 custom_secret_name("ci", "OWNER", "v1"),
                 custom_secret_name("off", "OWNER", "x"),
             ]
         );
+
+        // An unreadable auth storage holds no values: nothing is unused.
+        std::fs::write(dir.path().join("auth.json"), "{ not json").unwrap();
+        assert!(unused_custom_secrets(dir.path(), "OWNER", listed).is_err());
     }
 
     #[test]
