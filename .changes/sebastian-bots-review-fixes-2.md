@@ -1,0 +1,1 @@
+- Bots: a waiting `rlm.collect` settles a bot deleted elsewhere (the TUI, the CLI, another session) as cancelled instead of waiting out its timeout.
