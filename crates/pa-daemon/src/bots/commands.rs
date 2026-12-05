@@ -1000,14 +1000,17 @@ async fn refresh_pass(manager: &BotManager, agent_dir: &Path, generation: u64, l
         }
     }
     *lock_failures() = failures;
-    // A bot's child bot keeps the rules its parent gave it, which this
-    // refresh does not reach: the old secrets stay while one runs or is
-    // paused.
-    if done
-        && !manager.list().iter().any(|bot| {
-            !manager.manages(bot) && matches!(bot.status, BotStatus::Running | BotStatus::Paused)
-        })
-    {
+    // Rules this refresh did not reach keep naming the old secrets, so
+    // those stay while such rules are live: a child bot keeps the rules
+    // its parent gave it, and a paused bot that spawns bots keeps the
+    // nested context its next children inherit (rewritten only while it
+    // runs).
+    let unreached = manager.list().iter().any(|bot| match bot.status {
+        BotStatus::Running => !manager.manages(bot),
+        BotStatus::Paused => !manager.manages(bot) || bot.bots,
+        _ => false,
+    });
+    if done && !unreached {
         delete_unused_secrets(agent_dir).await;
     }
     done
