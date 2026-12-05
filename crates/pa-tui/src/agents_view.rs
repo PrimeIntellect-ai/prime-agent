@@ -41,6 +41,7 @@ mod render;
 use render::cell;
 use render::Renderer;
 
+mod child_state;
 mod content_search;
 mod delete;
 mod heartbeats;

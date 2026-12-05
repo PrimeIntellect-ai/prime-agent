@@ -249,6 +249,22 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
+    /// Worker -> supervisor: the parent child registry's projected outcome for
+    /// one spawned child, stamped onto that child's roster summary.
+    WorkerChildOutcome {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        worker_token: String,
+        #[serde(default)]
+        child_active_session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        child_session_file: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        child_session_id: Option<String>,
+        outcome: super::agent_roster::ChildOutcomeSummary,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
     RosterUnsubscribe {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
