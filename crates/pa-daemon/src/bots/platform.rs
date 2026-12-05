@@ -399,17 +399,17 @@ impl PrimePlatform {
             Err(error) => return Err(PlatformError::Transient(error.to_string())),
         };
         for chunk in stdin.unwrap_or_default().chunks(MAX_PROCESS_INPUT_BYTES) {
-            sessions
+            if let Err(error) = sessions
                 .send_input(&request.session_uuid, chunk, SendInputOptions::default())
                 .await
-                .map_err(|error| {
-                    // An attached command may have ended before it got input.
-                    if attached {
-                        PlatformError::Transient(error.to_string())
-                    } else {
-                        PlatformError::Other(error.to_string())
-                    }
-                })?;
+            {
+                // An attached command may have ended before it got input:
+                // its stream's end reruns it under a fresh key below.
+                if !attached {
+                    return Err(PlatformError::Other(error.to_string()));
+                }
+                break;
+            }
         }
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         while let Some(event) = stream.next_event().await {
