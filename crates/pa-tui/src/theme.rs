@@ -194,15 +194,14 @@ fn parse_theme_background(
 
 fn hex_to_color(s: &str) -> Option<Color> {
     let hex = s.strip_prefix('#')?;
-    if hex.len() == 3 {
-        let rgb: Vec<u8> = hex
-            .chars()
-            .filter_map(|c| u8::from_str_radix(&c.to_string(), 16).ok().map(|v| v * 17))
-            .collect();
-        if rgb.len() == 3 {
-            return Some(Color::Rgb(rgb[0], rgb[1], rgb[2]));
-        }
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
+    }
+    if hex.len() == 3 {
+        let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+        let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+        let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+        return Some(Color::Rgb(r, g, b));
     }
     if hex.len() != 6 {
         return None;
@@ -800,6 +799,149 @@ pub fn load_theme_from_path(path: &std::path::Path, mode: ColorMode) -> Result<T
     Ok(Theme::from_json(&json, mode))
 }
 
+/// Resolved custom TUI theme paths (files or directories) ordered
+/// highest-to-lowest precedence (first match wins on duplicate theme names).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ThemeLoadContext {
+    pub paths: Vec<std::path::PathBuf>,
+}
+
+impl ThemeLoadContext {
+    #[must_use]
+    pub fn from_paths(paths: Vec<std::path::PathBuf>) -> Self {
+        Self { paths }
+    }
+}
+
+/// Resolved theme plus an optional user-facing warning when a configured theme
+/// was missing or invalid and fell back to `prime`.
+#[derive(Debug, Clone)]
+pub struct LoadedTheme {
+    pub theme: Theme,
+    pub warning: Option<String>,
+}
+
+fn theme_name_from_file(path: &std::path::Path) -> Option<String> {
+    if let Ok(raw) = std::fs::read_to_string(path) {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(name) = value
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            {
+                return Some(name.to_string());
+            }
+        }
+    }
+    path.file_stem()
+        .and_then(std::ffi::OsStr::to_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+}
+
+fn collect_theme_files(
+    path: &std::path::Path,
+    out: &mut std::collections::BTreeMap<String, std::path::PathBuf>,
+) {
+    if path.is_file() {
+        if path.extension().and_then(std::ffi::OsStr::to_str) == Some("json") {
+            if let Some(name) = theme_name_from_file(path) {
+                out.entry(name).or_insert_with(|| path.to_path_buf());
+            }
+        }
+        return;
+    }
+    if path.is_dir() {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return;
+        };
+        let mut children: Vec<std::path::PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|child| {
+                child.is_file()
+                    && child.extension().and_then(std::ffi::OsStr::to_str) == Some("json")
+            })
+            .collect();
+        children.sort();
+        for child in children {
+            if let Some(name) = theme_name_from_file(&child) {
+                out.entry(name).or_insert(child);
+            }
+        }
+    }
+}
+
+/// Discover custom theme JSON files from `ctx.paths` (highest-precedence first;
+/// first match wins on duplicate names, matching `PackageManager::resolve()`).
+#[must_use]
+fn discover_custom_themes(
+    ctx: &ThemeLoadContext,
+) -> std::collections::BTreeMap<String, std::path::PathBuf> {
+    let mut found = std::collections::BTreeMap::new();
+    for path in &ctx.paths {
+        collect_theme_files(path, &mut found);
+    }
+    found
+}
+
+/// All selectable theme names: built-ins followed by discovered custom themes.
+#[must_use]
+pub fn available_theme_names(ctx: &ThemeLoadContext) -> Vec<String> {
+    let mut names: Vec<String> = pa_types::themes::BUILTIN_THEME_NAMES
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    for custom in discover_custom_themes(ctx).into_keys() {
+        if !names.iter().any(|existing| existing == &custom) {
+            names.push(custom);
+        }
+    }
+    names
+}
+
+/// Resolve `name` against built-in themes and discovered custom themes.
+/// Unknown or unreadable theme names fall back to `"prime"` with a warning.
+#[must_use]
+pub fn load_theme_with_context(name: &str, mode: ColorMode, ctx: &ThemeLoadContext) -> LoadedTheme {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return LoadedTheme {
+            theme: Theme::builtin("prime", mode),
+            warning: None,
+        };
+    }
+    if pa_types::themes::BUILTIN_THEME_NAMES.contains(&trimmed) {
+        return LoadedTheme {
+            theme: Theme::builtin(trimmed, mode),
+            warning: None,
+        };
+    }
+    let custom = discover_custom_themes(ctx);
+    if let Some(path) = custom.get(trimmed) {
+        return match load_theme_from_path(path, mode) {
+            Ok(theme) => LoadedTheme {
+                theme,
+                warning: None,
+            },
+            Err(error) => LoadedTheme {
+                theme: Theme::builtin("prime", mode),
+                warning: Some(format!(
+                    r#"Failed to load theme "{trimmed}" ({error:#}); falling back to "prime"."#
+                )),
+            },
+        };
+    }
+    LoadedTheme {
+        theme: Theme::builtin("prime", mode),
+        warning: Some(format!(
+            r#"Unknown theme "{trimmed}"; falling back to "prime"."#
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1092,5 +1234,119 @@ mod tests {
         line.iter()
             .map(|s| crate::width::str_width(&s.content))
             .collect()
+    }
+
+    #[test]
+    fn custom_theme_loads_from_resolved_paths_first_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let user_dir = dir.path().join("user");
+        let proj_dir = dir.path().join("project");
+        let cli_file = dir.path().join("cli-theme.json");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::create_dir_all(&proj_dir).unwrap();
+
+        let make_theme = |name: &str, accent: &str| {
+            let mut doc: serde_json::Value =
+                serde_json::from_str(pa_types::themes::builtin_theme_json("light").unwrap())
+                    .unwrap();
+            doc["name"] = serde_json::json!(name);
+            doc["colors"]["accent"] = serde_json::json!(accent);
+            doc.to_string()
+        };
+
+        let user_theme = user_dir.join("light2.json");
+        let proj_theme = proj_dir.join("proj.json");
+        std::fs::write(&user_theme, make_theme("light2", "#112233")).unwrap();
+        std::fs::write(&proj_theme, make_theme("proj", "#445566")).unwrap();
+        std::fs::write(&cli_file, make_theme("light2", "#778899")).unwrap();
+
+        // 1. Default (empty) context resolves only built-ins.
+        let empty = ThemeLoadContext::default();
+        assert!(
+            load_theme_with_context("light2", ColorMode::TrueColor, &empty)
+                .warning
+                .is_some()
+        );
+
+        // 2. Discovered files & directories appear in available_theme_names and load cleanly.
+        let ctx_resolved = ThemeLoadContext::from_paths(vec![proj_theme, user_dir]);
+        let loaded = load_theme_with_context("light2", ColorMode::TrueColor, &ctx_resolved);
+        assert!(loaded.warning.is_none());
+        assert_eq!(
+            loaded.theme.fg_style(ThemeColor::Accent).fg,
+            Some(Color::Rgb(0x11, 0x22, 0x33))
+        );
+        let available = available_theme_names(&ctx_resolved);
+        assert!(available.contains(&"light2".to_string()));
+        assert!(available.contains(&"proj".to_string()));
+
+        // 3. Earlier (higher-precedence) path wins on duplicate names.
+        let ctx_override = ThemeLoadContext::from_paths(vec![cli_file, user_theme]);
+        let loaded_override =
+            load_theme_with_context("light2", ColorMode::TrueColor, &ctx_override);
+        assert!(loaded_override.warning.is_none());
+        assert_eq!(
+            loaded_override.theme.fg_style(ThemeColor::Accent).fg,
+            Some(Color::Rgb(0x77, 0x88, 0x99))
+        );
+        let missing_proj = load_theme_with_context("proj", ColorMode::TrueColor, &ctx_override);
+        assert!(missing_proj
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains(r#"Unknown theme "proj""#)));
+    }
+
+    #[test]
+    fn unknown_and_corrupt_themes_warn_and_fall_back_to_prime() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_file = dir.path().join("broken.json");
+        std::fs::write(&bad_file, "{not valid json").unwrap();
+
+        let ctx = ThemeLoadContext::from_paths(vec![bad_file]);
+        let unknown = load_theme_with_context("doesnotexist", ColorMode::TrueColor, &ctx);
+        assert!(unknown
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains(r#"Unknown theme "doesnotexist""#)));
+        assert_eq!(
+            unknown.theme.fg_style(ThemeColor::Accent).fg,
+            Theme::builtin("prime", ColorMode::TrueColor)
+                .fg_style(ThemeColor::Accent)
+                .fg
+        );
+
+        let corrupt = load_theme_with_context("broken", ColorMode::TrueColor, &ctx);
+        assert!(corrupt
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains(r#"Failed to load theme "broken""#)));
+    }
+
+    #[test]
+    fn non_ascii_hex_color_does_not_panic_when_loading_custom_theme() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("non-ascii.json");
+        std::fs::write(
+            &file,
+            r##"{
+                "name": "non-ascii",
+                "colors": {
+                    "accent": "#a€bc",
+                    "muted": "#€",
+                    "text": "#112233"
+                }
+            }"##,
+        )
+        .unwrap();
+
+        let ctx = ThemeLoadContext::from_paths(vec![file]);
+        let loaded = load_theme_with_context("non-ascii", ColorMode::TrueColor, &ctx);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.theme.fg_style(ThemeColor::Accent).fg, None);
+        assert_eq!(loaded.theme.fg_style(ThemeColor::Muted).fg, None);
+        assert_eq!(
+            loaded.theme.fg_style(ThemeColor::Text).fg,
+            Some(Color::Rgb(0x11, 0x22, 0x33))
+        );
     }
 }

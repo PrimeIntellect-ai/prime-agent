@@ -119,6 +119,7 @@ fn mode_with_mixed_children() -> AgentsViewMode {
         cwd: PathBuf::from("/tmp"),
         session_dir: None,
         theme: "prime".to_string(),
+        theme_context: crate::theme::ThemeLoadContext::default(),
         version: "0.0.0".to_string(),
         anchor_session_id: None,
         scope: None,

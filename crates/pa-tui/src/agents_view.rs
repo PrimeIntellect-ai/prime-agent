@@ -70,6 +70,7 @@ pub struct AgentsViewOptions {
     pub cwd: PathBuf,
     pub session_dir: Option<PathBuf>,
     pub theme: String,
+    pub theme_context: crate::theme::ThemeLoadContext,
     pub version: String,
     /// The session the view was opened from: anchors the entry selection on its row.
     pub anchor_session_id: Option<String>,
@@ -523,16 +524,23 @@ enum Composer {
 
 impl AgentsViewMode {
     fn new(mut options: AgentsViewOptions) -> Self {
-        let theme = crate::app::load_theme(&options.theme);
+        let loaded_theme =
+            crate::app::load_theme_with_warning(&options.theme, &options.theme_context);
+        let theme = loaded_theme.theme;
         let query = options.query.clone().unwrap_or_default();
         // A multi-line notice renders as the dismissible panel; a single line keeps the hint-line
         // status.
-        let (status, notice) = match options.status_message.clone() {
+        let (mut status, notice) = match options.status_message.clone() {
             Some(message) if message.contains('\n') => (None, Some(message)),
             // The carried line seeds the run's status with the default tone rule
             // and the timer, exactly like any later line.
             status => (status.as_deref().map(Status::transient), None),
         };
+        if status.is_none() {
+            if let Some(warning) = loaded_theme.warning {
+                status = Some(Status::with_tone(&warning, StatusTone::Warning));
+            }
+        }
         let pending_ancestors =
             (!options.expanded_ancestors.is_empty()).then(|| options.expanded_ancestors.clone());
         let selected_identity = options.selected_row_identity.clone();

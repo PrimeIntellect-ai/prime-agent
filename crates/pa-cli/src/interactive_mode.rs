@@ -312,11 +312,24 @@ async fn run_agents_view_flow(
                 handoff = Some((requester, outcome));
             }
         }
+        let theme_name = base
+            .client_settings
+            .as_ref()
+            .and_then(|settings| settings.theme())
+            .unwrap_or_else(|| base.theme.clone());
+        let theme_context = if let Some(settings) = base.client_settings.clone() {
+            tokio::task::spawn_blocking(move || settings.theme_context())
+                .await
+                .unwrap_or_default()
+        } else {
+            pa_tui::theme::ThemeLoadContext::default()
+        };
         let view_options = pa_tui::agents_view::AgentsViewOptions {
             socket_path: base.socket_path.clone(),
             cwd: base.cwd.clone(),
             session_dir: base.session_dir.clone(),
-            theme: base.theme.clone(),
+            theme: theme_name,
+            theme_context,
             version: base.version.clone(),
             anchor_session_id: anchor.clone(),
             scope: frames.last().map(|(scope, _)| scope.clone()),
@@ -507,9 +520,11 @@ fn build_tui_options(
         theme: settings.get_theme().map(str::to_string).unwrap_or_default(),
         // The client-settings seam the interactive commands persist
         // through (`/settings`).
-        client_settings: Some(crate::client_settings::CliClientSettings::new(
+        client_settings: Some(crate::client_settings::CliClientSettings::new_with_themes(
             config.cwd.clone(),
             config.agent_dir.clone(),
+            config.themes.clone(),
+            config.no_themes,
         )),
         version: crate::config::version().to_string(),
         onboarding,

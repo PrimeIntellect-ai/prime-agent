@@ -1096,6 +1096,7 @@ pub(crate) fn view_options(socket: PathBuf, anchor: Option<String>) -> AgentsVie
         cwd: PathBuf::from("/tmp"),
         session_dir: None,
         theme: "prime".to_string(),
+        theme_context: pa_tui::theme::ThemeLoadContext::default(),
         version: "0.0.0".to_string(),
         anchor_session_id: anchor,
         scope: None,

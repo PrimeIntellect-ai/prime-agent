@@ -178,6 +178,7 @@ fn view_options(socket: &Path, session_dir: &Path, config: serde_json::Value) ->
         cwd: std::env::temp_dir(),
         session_dir: Some(session_dir.to_path_buf()),
         theme: "prime".to_string(),
+        theme_context: pa_tui::theme::ThemeLoadContext::default(),
         version: "0.0.0".to_string(),
         anchor_session_id: None,
         scope: None,

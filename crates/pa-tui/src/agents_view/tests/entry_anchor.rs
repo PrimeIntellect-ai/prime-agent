@@ -274,6 +274,7 @@ fn a_scoped_reopen_expands_a_nested_anchor_outside_the_carried_branch() {
         cwd: PathBuf::from("/tmp"),
         session_dir: None,
         theme: "prime".to_string(),
+        theme_context: crate::theme::ThemeLoadContext::default(),
         version: "0.0.0".to_string(),
         anchor_session_id: Some("g".to_string()),
         scope: Some(AgentsViewScope {
@@ -314,6 +315,7 @@ fn returning_mode(
         cwd: PathBuf::from("/tmp"),
         session_dir: None,
         theme: "prime".to_string(),
+        theme_context: crate::theme::ThemeLoadContext::default(),
         version: "0.0.0".to_string(),
         anchor_session_id: Some(anchor.to_string()),
         scope: None,
