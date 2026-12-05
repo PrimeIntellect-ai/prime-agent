@@ -82,12 +82,6 @@ _MAX_TOOL_SEARCH_SERVERS = 8
 # entries. Never applied to live tool schemas or results — argument names there
 # are server-defined and legitimately credential-like.
 _SECRET_KEY_PATTERN = re.compile(r"token|secret|password|credential|authorization|api[_-]?key|private[_-]?key", re.I)
-# Fallback matcher for legacy Streamable HTTP transports that do not accept an httpx2 client hook.
-_SESSION_EXPIRED_MESSAGE = re.compile(
-    r"\bsession(?:\s+id)?\s+(?:not\s+found|terminated|has\s+been\s+terminated|expired|has\s+expired|is\s+invalid|invalid|unknown)\b"
-    r"|\b(?:invalid|expired|unknown|terminated)(?:\s+or\s+(?:invalid|expired|unknown|terminated))*\s+session(?:\s+id)?\b",
-    re.I,
-)
 
 
 class McpStartupError(RuntimeError):
@@ -179,7 +173,6 @@ class _Generation:
         self.tools: dict[str, dict[str, Any]] = {}
         self.closed = False
         self.session_expired = False
-        self._tracks_http_responses = False
         self._call_lock = asyncio.Lock()
         self._stderr: _StderrTail | None = None
         self._stderr_secrets: tuple[str, ...] = ()
@@ -309,7 +302,6 @@ class _Generation:
                 ):
                     self.session_expired = True
 
-            self._tracks_http_responses = True
             # SDK-factory timeouts (30s ops / 300s SSE reads); reads must also outlast the session-enforced call timeout.
             # No redirects: a redirecting endpoint must not receive configured secret headers.
             client = await self.stack.enter_async_context(
@@ -408,11 +400,9 @@ class _Generation:
         return not (isinstance(disabled, list) and tool in disabled)
 
     def is_session_expired_error(self, exc: BaseException) -> bool:
-        if self.config.get("type") != "http" or not _is_mcp_error(exc):
-            return False
-        if self._tracks_http_responses:
-            return self.session_expired
-        return self.session_expired or _is_session_expired_mcp_error(exc)
+        from mcp.shared.exceptions import MCPError
+
+        return self.session_expired and isinstance(exc, MCPError)
 
     async def call(self, tool: str, arguments: dict[str, Any]) -> Any:
         if not self.allows(tool):
@@ -550,14 +540,12 @@ class _Registry:
                 except Exception as exc:
                     if not generation.is_session_expired_error(exc):
                         raise
-                    generation.session_expired = True
                     await self._discard_locked(server, generation)
                     generation = await self._get_locked(server)
                     try:
                         return await generation.call(tool, arguments)
                     except Exception as retry_exc:
                         if generation.is_session_expired_error(retry_exc):
-                            generation.session_expired = True
                             await self._discard_locked(server, generation)
                         raise
 
@@ -1058,28 +1046,6 @@ def _stdio_env(config: dict[str, Any]) -> dict[str, str]:
             raise ValueError(f"MCP stdio environment reference for '{key}' is unavailable")
         env[key] = os.environ[source]
     return env
-
-
-def _is_mcp_error(exc: BaseException) -> bool:
-    from mcp.shared import exceptions as mcp_exceptions
-
-    error_types = tuple(
-        cls
-        for name in ("MCPError", "McpError")
-        if isinstance((cls := getattr(mcp_exceptions, name, None)), type)
-    )
-    return bool(error_types) and isinstance(exc, error_types)
-
-
-def _is_session_expired_mcp_error(exc: BaseException) -> bool:
-    error = getattr(exc, "error", None)
-    code = getattr(error, "code", getattr(exc, "code", None))
-    if code in (-32700, -32601, -32602):
-        return False
-    message = getattr(error, "message", getattr(exc, "message", None))
-    if not isinstance(message, str):
-        message = str(exc)
-    return bool(_SESSION_EXPIRED_MESSAGE.search(message))
 
 
 def _is_exception_group(exc: BaseException) -> bool:

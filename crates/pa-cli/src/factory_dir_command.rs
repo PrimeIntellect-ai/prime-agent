@@ -103,8 +103,7 @@ fn parse_params(
     Ok(given)
 }
 
-/// `factory convert`: write a v1 machine as a machine directory at `out`,
-/// then load it back.
+/// `factory convert`: write a v1 machine as a machine directory at `out`.
 pub(crate) fn run_convert(machine: &pa_factory::MachineMd, out: &Path, json: bool) -> i32 {
     let meta = pa_factory::MachineMeta {
         name: machine.name.clone(),
@@ -143,14 +142,6 @@ pub(crate) fn run_convert(machine: &pa_factory::MachineMd, out: &Path, json: boo
             eprintln!("Error: cannot write {}: {error}", path.display());
             return 1;
         }
-    }
-    if let Err(problems) = pa_factory::load_machine_dir(out) {
-        eprintln!(
-            "Converted {} to {}, but the result does not load:",
-            meta.name,
-            out.display()
-        );
-        return print_problems(out, &problems, false);
     }
     if json {
         let paths: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();

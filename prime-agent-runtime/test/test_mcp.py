@@ -1624,51 +1624,6 @@ class McpDiscoveryInventoryTest(unittest.TestCase):
         self.assertEqual(state["init_count"], 2)
         self.assertEqual(len(state["tool_calls"]), 1)
 
-    def test_fallback_session_expired_detection_and_stdio_isolation(self):
-        opened = []
-        errors = [
-            MCPError(-32001, "Session not found"),
-            MCPError(-32600, "Session terminated"),
-        ]
-
-        async def config(_server):
-            return {"type": "http", "url": "https://example.test/mcp"}
-
-        async def open_generation(generation):
-            opened.append(generation)
-            generation.stack = FakeStack()
-            index = len(opened)
-
-            class _Session:
-                async def call_tool(self, name, arguments):
-                    if errors and index in (1, 2):
-                        raise errors.pop(0)
-                    return CallToolResult(content=[TextContent(type="text", text=f"ok-{index}")])
-
-            generation.session = _Session()
-            generation.tools = {"echo": {"name": "echo", "description": "", "inputSchema": {}}}
-
-        async def scenario():
-            with mock.patch.object(mcp, "_config", config), mock.patch.object(mcp._Generation, "open", open_generation):
-                with self.assertRaises(MCPError):
-                    # First attempt raises -32001, retry raises -32600 -> bounded to 1 retry.
-                    await mcp.call_tool("svc", "echo", {})
-                # Next call opens gen 3 cleanly and succeeds.
-                return await mcp.call_tool("svc", "echo", {})
-
-        result = run(scenario())
-        self.assertEqual(result, "ok-3")
-        self.assertEqual(len(opened), 3)
-        self.assertTrue(opened[0].closed)
-        self.assertTrue(opened[1].closed)
-
-        # Non-session errors on HTTP fallback and any MCPError on stdio must not retry.
-        http_gen = self.generation({"type": "http", "url": "https://example.test/mcp"}, [])
-        self.assertFalse(http_gen.is_session_expired_error(MCPError(-32001, "Request timed out")))
-        self.assertFalse(http_gen.is_session_expired_error(MCPError(-32602, "Invalid parameter: session is required")))
-        stdio_gen = self.generation({"type": "stdio", "command": "x"}, [])
-        self.assertFalse(stdio_gen.is_session_expired_error(MCPError(-32001, "Session not found")))
-
 
 if __name__ == "__main__":
     unittest.main()
