@@ -3876,6 +3876,23 @@ class BashActivityFrameCapTest(unittest.TestCase):
         repl_module._cap_bash_activity_frame(huge_meta)
         self.assertEqual(huge_meta["tail"], "")
 
+    def test_cap_bash_activity_frame_drops_oldest_running_when_all_rows_running(self):
+        if SRC not in sys.path:
+            sys.path.insert(0, SRC)
+        from rlm import repl as repl_module
+
+        rows = [
+            {"id": f"run-{i:03d}", "command": "b" * 200, "status": "running"}
+            for i in range(200)
+        ]
+        frame = {"event": "done", "id": "b2", "status": "ok", "activities": list(rows)}
+        repl_module._cap_bash_activity_frame(frame)
+
+        kept = frame["activities"]
+        self.assertLessEqual(len(json.dumps(frame)), 16_384)
+        self.assertGreater(len(kept), 1)
+        self.assertEqual(kept, rows[-len(kept) :])
+
 
 if __name__ == "__main__":
     unittest.main()
