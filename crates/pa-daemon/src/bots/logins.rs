@@ -420,26 +420,33 @@ pub fn refresh_due(expires: i64, obtained: i64, now: i64) -> bool {
 /// Read `provider`'s login, refreshing it first when it is due. The refresh
 /// runs through the auth storage's own refresh, under its single-flight gate
 /// and file lock, like a local session's refresh.
+///
+/// # Errors
+/// Returns an error when the auth storage could not be read: a failed read
+/// is not a logout.
 pub fn read_login(
     auth: &mut AuthStorage,
     provider: &str,
     obtained: Option<i64>,
     now: i64,
-) -> Login {
+) -> Result<Login> {
+    if let Some(error) = auth.load_error() {
+        bail!("the auth storage could not be read: {error}");
+    }
     let credential = auth.get_all().credential(provider);
     if let Some(token @ AuthCredential::McpStaticToken { .. }) = credential {
-        return Login::Fresh(token);
+        return Ok(Login::Fresh(token));
     }
     let Some(credential @ AuthCredential::Oauth { expires, .. }) = credential else {
-        return Login::Expired;
+        return Ok(Login::Expired);
     };
     let obtained = obtained.unwrap_or(now);
     if !refresh_due(expires, obtained, now) {
-        return Login::Fresh(credential);
+        return Ok(Login::Fresh(credential));
     }
     // Due from here on: the refresh runs when the token expires before then.
     let due_at = now + REFRESH_MARGIN_MS.max((expires - obtained) / 4);
-    match auth.refresh_oauth_ahead(provider, due_at) {
+    Ok(match auth.refresh_oauth_ahead(provider, due_at) {
         // A token valid now is fresh, even when it expires before the
         // next due date: the refresh ran, and reading it as stale would
         // keep publishing the older token it just replaced.
@@ -448,7 +455,7 @@ pub fn read_login(
         }
         _ if now < expires => Login::Stale(credential),
         _ => Login::Expired,
-    }
+    })
 }
 
 fn now_ms() -> i64 {
@@ -900,7 +907,7 @@ impl Logins {
         let login = tokio::task::spawn_blocking(move || {
             read_login(&mut auth(&owned), &owned, obtained, now)
         })
-        .await?;
+        .await??;
         let credential = match login {
             Login::Fresh(credential) => {
                 let mut state = lock(&self.state);
@@ -1130,6 +1137,30 @@ mod tests {
         );
     }
 
+    /// An auth storage that cannot be read is not a logout: the login
+    /// secrets stay on the platform.
+    #[tokio::test]
+    async fn an_unreadable_auth_storage_keeps_the_login_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let platform = Arc::new(FakePlatform::default());
+        let refresh = Arc::new(ScriptedRefresh::default());
+        write_auth(
+            dir.path(),
+            "anthropic",
+            &login("a-1", "r-1", now_ms() + 480 * MINUTE),
+        );
+        let logins = logins(dir.path(), &platform, &refresh);
+        let providers = BTreeSet::from(["anthropic".to_string()]);
+        logins.tick(&providers).await;
+        let name = secret_name("anthropic", "OWNER");
+        assert_eq!(platform.state().secrets[&name], "a-1");
+
+        std::fs::write(dir.path().join("auth.json"), "{ not json").unwrap();
+        logins.tick(&providers).await;
+        assert_eq!(platform.state().secrets[&name], "a-1");
+        assert_eq!(logins.expired("anthropic"), None);
+    }
+
     #[tokio::test]
     async fn a_due_login_refreshes_on_the_mac_and_updates_the_same_secret() {
         let dir = tempfile::tempdir().unwrap();
@@ -1191,7 +1222,7 @@ mod tests {
         let refresh = Arc::new(ScriptedRefresh::default());
         *refresh.0.lock().unwrap() = Some(login("a-2", "r-2", now + 30 * MINUTE));
         let mut auth = AuthStorage::create_with_oauth(dir.path(), Arc::clone(&refresh) as Arc<_>);
-        let read = read_login(&mut auth, "anthropic", Some(now - 470 * MINUTE), now);
+        let read = read_login(&mut auth, "anthropic", Some(now - 470 * MINUTE), now).unwrap();
         assert!(
             matches!(read, Login::Fresh(_)),
             "a token valid now is fresh: {read:?}"
