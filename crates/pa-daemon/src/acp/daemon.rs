@@ -1749,7 +1749,9 @@ pub(crate) async fn admit_session(
                     }
                     Err(error) => {
                         if let Some(hosted) = guard.session.as_mut().filter(|hosted| {
-                            hosted.input_pause_id.is_none()
+                            (hosted.input_pause_id.is_none()
+                                && hosted.input_pause_key.is_none()
+                                && hosted.stop_failure.is_none())
                                 || hosted.input_pause_id.as_deref() == Some(&pause_id)
                         }) {
                             hosted.input_pause_id = Some(pause_id);
@@ -5372,5 +5374,107 @@ mod tests {
         );
         assert_eq!(hosted2.input_pause_key.as_deref(), Some("live-key-99"));
         assert!(hosted2.stop_failure.is_none());
+
+        // Case 3: concurrent cancel in progress has set `input_pause_key` before
+        // `input_pause_id` is assigned -> failed stale release must NOT clobber it.
+        let mut st3 = state(None);
+        st3.closed_input_pause_id = Some("pause-93".to_string());
+        st3.closed_input_pause_key = Some("key-93".to_string());
+        st3.pending_load_active_session_id = Some("daemon-new".to_string());
+        st3.binding = DaemonBinding {
+            active_session_id: "daemon-old".to_string(),
+            session_id: "session-same".to_string(),
+            cwd: PathBuf::from("/tmp"),
+            client_owned: true,
+            mcp_owner_id: "owner-1".to_string(),
+        };
+        let state3 = Arc::new(Mutex::new(st3));
+        let mut fake3 = fake_link();
+        let (tx3, mut rx3) = mpsc::unbounded_channel();
+        let replacement3 = DaemonBinding {
+            active_session_id: "daemon-new".to_string(),
+            session_id: "session-same".to_string(),
+            cwd: PathBuf::from("/tmp"),
+            client_owned: false,
+            mcp_owner_id: "owner-1".to_string(),
+        };
+        let task3 = tokio::spawn({
+            let link = Arc::clone(&fake3.link);
+            let state = Arc::clone(&state3);
+            async move {
+                let params = types::NewSessionParams::parse(&json!({ "mcpServers": [] }));
+                admit_session(
+                    json!(104),
+                    params,
+                    replacement3,
+                    Some(Vec::new()),
+                    &link,
+                    &state,
+                    tx3,
+                )
+                .await;
+            }
+        });
+        let _ = fake3
+            .expect(|_| Some(daemon_response("get_connection_state", Some(json!({})))))
+            .await;
+        let _ = fake3
+            .expect(|_| {
+                Some(daemon_response(
+                    "get_available_models",
+                    Some(json!({ "models": [] })),
+                ))
+            })
+            .await;
+        let _ = fake3
+            .expect(|_| {
+                Some(daemon_response(
+                    "get_rlm_children",
+                    Some(json!({ "children": [] })),
+                ))
+            })
+            .await;
+        let state3_cancel = Arc::clone(&state3);
+        let _ = fake3
+            .expect(move |_| {
+                let mut guard = state3_cancel.try_lock().expect("state free during release");
+                let hosted = guard.session.as_mut().expect("hosted installed");
+                hosted.input_pause_key = Some("in-flight-cancel-key".to_string());
+                Some(DaemonResponse {
+                    id: None,
+                    command: "release_session_input_pause".to_string(),
+                    success: false,
+                    data: None,
+                    error: Some("stale release failed".to_string()),
+                    error_info: None,
+                })
+            })
+            .await;
+        let _ = fake3
+            .expect(|_| {
+                Some(DaemonResponse {
+                    id: None,
+                    command: "release_session_input_pause".to_string(),
+                    success: false,
+                    data: None,
+                    error: Some("stale release failed".to_string()),
+                    error_info: None,
+                })
+            })
+            .await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), task3)
+            .await
+            .expect("in-flight cancel key settles")
+            .unwrap();
+        assert_eq!(rx3.try_recv().unwrap()["id"], 104);
+        let guard3 = state3.lock().await;
+        let hosted3 = guard3.session.as_ref().unwrap();
+        assert!(hosted3.input_pause_id.is_none());
+        assert_eq!(
+            hosted3.input_pause_key.as_deref(),
+            Some("in-flight-cancel-key"),
+            "must NOT clobber in-flight concurrent cancel input_pause_key"
+        );
+        assert!(hosted3.stop_failure.is_none());
     }
 }
