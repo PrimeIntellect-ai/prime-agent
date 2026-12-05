@@ -1148,6 +1148,9 @@ mod run_state;
 #[cfg(test)]
 mod watch_tests;
 
+#[cfg(all(test, unix))]
+mod bot_spawn_tests;
+
 /// A gated fake supervisor parks each `create` until the test answers,
 /// so the reservation's lifecycle is observable.
 #[cfg(test)]

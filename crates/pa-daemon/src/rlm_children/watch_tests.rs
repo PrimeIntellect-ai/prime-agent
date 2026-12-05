@@ -485,6 +485,7 @@ async fn sessions_with_fake_child_subagents(
 async fn spawn_child(sessions: &SupervisorChildSessions) -> RlmSpawnHandle {
     sessions
         .spawn(RlmSpawnRequest {
+            target: pa_core::session_engine::rlm_host::RlmSpawnTarget::default(),
             prompt: "f20 child task".to_string(),
             name: Some("f20-worker".to_string()),
             model: None,
@@ -513,6 +514,7 @@ async fn collect_reports_factory_task_work_separately_from_turn_settlement() {
     .await;
     let handle = sessions
         .spawn(RlmSpawnRequest {
+            target: pa_core::session_engine::rlm_host::RlmSpawnTarget::default(),
             prompt: "f20 child task".to_string(),
             name: Some("f20-worker".to_string()),
             model: None,
@@ -579,6 +581,7 @@ async fn an_idle_read_that_the_recheck_sees_busy_records_factory_task_busy() {
     .await;
     sessions
         .spawn(RlmSpawnRequest {
+            target: pa_core::session_engine::rlm_host::RlmSpawnTarget::default(),
             prompt: "f20 child task".to_string(),
             name: Some("f20-worker".to_string()),
             model: None,
@@ -640,6 +643,7 @@ async fn factory_task_activity_is_written_inside_the_direct_observation() {
     .await;
     let handle = sessions
         .spawn(RlmSpawnRequest {
+            target: pa_core::session_engine::rlm_host::RlmSpawnTarget::default(),
             prompt: "f20 child task".to_string(),
             name: Some("f20-worker".to_string()),
             model: None,
@@ -727,6 +731,7 @@ async fn a_deleted_factory_child_confirms_task_quiescence() {
         sessions_with_fake_supervisor(follow_up_tx, 0, FakeKill::Success, FakeChild::Healthy).await;
     let handle = sessions
         .spawn(RlmSpawnRequest {
+            target: pa_core::session_engine::rlm_host::RlmSpawnTarget::default(),
             prompt: "f20 child task".to_string(),
             name: Some("f20-worker".to_string()),
             model: None,
@@ -763,6 +768,7 @@ async fn a_factory_child_settles_without_a_parent_notice() {
         sessions_with_fake_supervisor(follow_up_tx, 0, FakeKill::Success, FakeChild::Healthy).await;
     sessions
         .spawn(RlmSpawnRequest {
+            target: pa_core::session_engine::rlm_host::RlmSpawnTarget::default(),
             prompt: "f20 child task".to_string(),
             name: Some("f20-worker".to_string()),
             model: None,
@@ -1233,6 +1239,7 @@ async fn a_refine_child_spawns_past_the_recursion_limit_while_an_ordinary_child_
     // The ordinary spawn refuses at the limit.
     let error = sessions
         .spawn(RlmSpawnRequest {
+            target: pa_core::session_engine::rlm_host::RlmSpawnTarget::default(),
             prompt: "depth-2 leaf task".to_string(),
             name: Some("d2-worker".to_string()),
             model: None,
@@ -1279,6 +1286,7 @@ async fn a_refinement_child_refuses_every_spawn() {
     ] {
         let error = sessions
             .spawn(RlmSpawnRequest {
+                target: pa_core::session_engine::rlm_host::RlmSpawnTarget::default(),
                 prompt: "a refinement child's spawn".to_string(),
                 name: None,
                 model: None,
@@ -1748,6 +1756,7 @@ async fn a_decision_spawn_resolves_the_model_from_the_child_cwd() {
             cwd: Some(child_cwd.to_string_lossy().to_string()),
             spawned_by_request_id: None,
             factory: None,
+            target: pa_core::session_engine::rlm_host::RlmSpawnTarget::default(),
         })
         .await
         .expect("the decision spawn resolves through the child cwd");
@@ -1969,6 +1978,7 @@ fn refine_outcomes(
 async fn spawn_refine_child(sessions: &SupervisorChildSessions) -> RlmSpawnHandle {
     let handle = sessions
         .spawn(RlmSpawnRequest {
+            target: pa_core::session_engine::rlm_host::RlmSpawnTarget::default(),
             prompt: "refinement planning pass".to_string(),
             name: None,
             model: None,
