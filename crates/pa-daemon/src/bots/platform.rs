@@ -561,7 +561,14 @@ impl BotPlatform for PrimePlatform {
                 .await
                 .map_err(|error| map_error(&error))
             {
-                Ok(()) | Err(PlatformError::NotFound(_)) => Ok(()),
+                Ok(()) | Err(PlatformError::NotFound(_)) => {
+                    // A deleted sandbox's command sessions are never used again.
+                    self.sessions
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(sandbox_id);
+                    Ok(())
+                }
                 Err(error) => Err(error),
             }
         }
