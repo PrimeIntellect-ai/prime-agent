@@ -70,7 +70,25 @@ impl GuestCommands for FakeGuest {
         command: &DaemonCommand,
     ) -> impl std::future::Future<Output = Result<Value>> + Send {
         std::future::ready(Ok(match command {
-            DaemonCommand::GetSessionMessages { .. } => json!({ "messages": self.rows }),
+            DaemonCommand::GetSessionMessages { start, limit, .. } => {
+                let total = self.rows.len();
+                let start = if *start < 0 {
+                    total.saturating_sub(usize::try_from(start.unsigned_abs()).unwrap())
+                } else {
+                    usize::try_from(*start).unwrap().min(total)
+                };
+                let messages: Vec<Value> = self.rows[start..]
+                    .iter()
+                    .take(usize::try_from(*limit).unwrap())
+                    .enumerate()
+                    .map(|(offset, row)| {
+                        let mut row = row.clone();
+                        row["index"] = json!(start + offset);
+                        row
+                    })
+                    .collect();
+                json!({ "messages": messages, "total": total })
+            }
             DaemonCommand::ReadRemoteParent { after_seq, .. } => {
                 self.outbox_reads += 1;
                 assert!(self.outbox_reads < 50, "the owner keeps reading the outbox");
@@ -194,6 +212,19 @@ async fn a_restart_never_delivers_a_reply_twice() {
     assert!(sync(dir.path(), &mut guest).await.is_empty());
     guest.turn("a6", "sixth answer");
     assert_eq!(sync(dir.path(), &mut guest).await, ["sixth answer"]);
+}
+
+#[tokio::test]
+async fn a_run_longer_than_one_page_delivers_its_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut guest = FakeGuest::default();
+    guest.turn("a1", "first answer");
+    assert_eq!(sync(dir.path(), &mut guest).await, ["first answer"]);
+    for step in 0..600 {
+        guest.turn(&format!("s{step}"), "a step");
+    }
+    guest.turn("a2", "long run answer");
+    assert_eq!(sync(dir.path(), &mut guest).await, ["long run answer"]);
 }
 
 #[tokio::test]

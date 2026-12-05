@@ -40,8 +40,12 @@ const SYNC_ATTEMPTS: u32 = 3;
 const SYNC_RETRY: Duration = Duration::from_secs(10);
 /// How often a sync re-reads a busy bot session.
 const SETTLE_POLL: Duration = Duration::from_secs(2);
-/// The transcript rows one sync reads from the end of the bot session.
+/// The transcript rows one read takes: a sync reads the newest page, then
+/// older pages until it holds the last delivered row.
 const TAIL_ROWS: u64 = 400;
+/// The most transcript rows one sync holds while it reads back to the last
+/// delivered row; a run longer than this has its answer skipped.
+const MAX_RUN_ROWS: usize = 10_000;
 
 /// One settled run after the last delivered row: the id of its last row
 /// (the next run starts after it), the text of its last assistant row with
@@ -73,8 +77,8 @@ fn row_timestamp(row: &Value) -> Option<u64> {
 
 /// The settled run after the last delivered row: one per settled run,
 /// however many owner messages the run answered. `Err` names the newest
-/// row when the last delivered row is outside the page: what
-/// came after it may or may not have been delivered, so nothing is.
+/// row when the last delivered row is not in `rows`: what came after it
+/// may or may not have been delivered, so nothing is.
 pub(crate) fn settled_answer(
     rows: &[Value],
     last_delivered: Option<&str>,
@@ -142,6 +146,62 @@ fn guest_turn_busy_flags(state: &Value) -> bool {
 pub(super) fn guest_pause_busy_flags(state: &Value) -> bool {
     let flag = |name: &str| state[name].as_bool().unwrap_or(false);
     guest_turn_busy_flags(state) || flag("isSessionActive") || flag("hasBackgroundKernelWork")
+}
+
+/// One slice of the bot session's transcript, `rows[start:][:limit]` over
+/// the rows a delivery reads.
+async fn transcript_rows<G: GuestCommands>(
+    guest: &mut G,
+    session: &str,
+    start: i64,
+    limit: u64,
+) -> Result<Vec<Value>> {
+    let page = guest
+        .command(&DaemonCommand::GetSessionMessages {
+            id: None,
+            active_session_id: session.to_string(),
+            start,
+            limit,
+            roles: ["user", "assistant", "custom"].map(str::to_string).to_vec(),
+            session_file: None,
+            rest: Map::default(),
+        })
+        .await?;
+    Ok(page["messages"].as_array().cloned().unwrap_or_default())
+}
+
+/// Put older transcript pages in front of `rows` until they hold the last
+/// delivered row (with none, the session's first row), reach the
+/// session's first row, or hold [`MAX_RUN_ROWS`]: a run longer than one
+/// page still delivers its answer. Earlier rows never change, so they
+/// need no settle check.
+async fn read_back_to<G: GuestCommands>(
+    guest: &mut G,
+    session: &str,
+    rows: &mut Vec<Value>,
+    last_delivered: Option<&str>,
+) -> Result<()> {
+    let holds_last = |rows: &[Value]| {
+        last_delivered.is_some_and(|id| rows.iter().any(|row| row["id"].as_str() == Some(id)))
+    };
+    while rows.len() < MAX_RUN_ROWS && !holds_last(rows) {
+        let first = rows
+            .first()
+            .and_then(|row| row["index"].as_u64())
+            .unwrap_or(0);
+        if first == 0 {
+            break;
+        }
+        let start = first.saturating_sub(TAIL_ROWS);
+        let mut older =
+            transcript_rows(guest, session, i64::try_from(start)?, first - start).await?;
+        if older.is_empty() {
+            break;
+        }
+        older.append(rows);
+        *rows = older;
+    }
+    Ok(())
 }
 
 /// The guest session's live state over the link.
@@ -255,27 +315,17 @@ where
     // Follow the bot session until it settles, like a local child's watcher.
     // A page read while a new run started is read again once that run
     // settles, so a mid-run step is never taken for an answer.
-    let page = loop {
+    let mut rows = loop {
         if guest_turn_busy(guest, session).await? {
             tokio::time::sleep(SETTLE_POLL).await;
             continue;
         }
-        let page = guest
-            .command(&DaemonCommand::GetSessionMessages {
-                id: None,
-                active_session_id: session.to_string(),
-                start: -i64::try_from(TAIL_ROWS)?,
-                limit: TAIL_ROWS,
-                roles: ["user", "assistant", "custom"].map(str::to_string).to_vec(),
-                session_file: None,
-                rest: Map::default(),
-            })
-            .await?;
+        let rows = transcript_rows(guest, session, -i64::try_from(TAIL_ROWS)?, TAIL_ROWS).await?;
         if !guest_turn_busy(guest, session).await? {
-            break page;
+            break rows;
         }
     };
-    let rows = page["messages"].as_array().cloned().unwrap_or_default();
+    read_back_to(guest, session, &mut rows, last_turn.as_deref()).await?;
     // The guest answers one page of outbox lines per read, so a backlog
     // never outgrows one link frame. One sync reads at most
     // [`MAX_OUTBOX_PAGES`] pages and [`MAX_OUTBOX_BYTES`] bytes, and
@@ -360,7 +410,10 @@ where
         }
         Ok(None) => {}
         Err(newest) => {
-            eprintln!("pa-daemon: bots: the last delivered answer left the transcript window; skipping it");
+            eprintln!(
+                "pa-daemon: bots: the last delivered answer is not in the last {MAX_RUN_ROWS} \
+                 transcript rows; skipping this run's answer"
+            );
             ledger.mark_turn(&newest, DeliveryState::Uncertain)?;
         }
     }
