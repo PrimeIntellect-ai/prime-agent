@@ -1680,23 +1680,14 @@ fn collect_and_fold_semantic_edges(
     child_roots: Vec<(std::path::PathBuf, Option<String>)>,
 ) -> pa_core::session_engine::semantic_edges::SemanticEdgeSet {
     use std::collections::{HashSet, VecDeque};
-    use std::path::{Component, Path, PathBuf};
+    use std::path::{Path, PathBuf};
 
     use pa_core::session_engine::semantic_edges::{
-        fold_semantic_edges, read_ledger_events, semantic_edge_ledger_path,
-        SemanticEdgeLedgerEvent, SEMANTIC_EDGES_LEDGER_FILENAME,
+        fold_semantic_edges, read_ledger_events, semantic_edge_ledger_path, SemanticEdgeLedgerEvent,
     };
 
     fn canonical_or_raw(path: &Path) -> PathBuf {
         std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-    }
-
-    fn is_single_normal_component(segment: &str) -> bool {
-        let mut components = Path::new(segment).components();
-        matches!(
-            (components.next(), components.next()),
-            (Some(Component::Normal(_)), None)
-        )
     }
 
     fn enqueue_registered_session_ids(
@@ -1755,21 +1746,11 @@ fn collect_and_fold_semantic_edges(
             }
         }
         while let Some(session_id) = pending_session_ids.pop_front() {
-            if !is_single_normal_component(&session_id)
-                || !visited_session_ids.insert(session_id.clone())
-            {
-                continue;
+            if visited_session_ids.insert(session_id.clone()) {
+                pending_dirs.extend(crate::context_tree_children::child_session_dirs(
+                    &artifacts_root.join(&session_id),
+                ));
             }
-            let Ok(entries) = std::fs::read_dir(artifacts_root.join(&session_id)) else {
-                continue;
-            };
-            let mut discovered: Vec<PathBuf> = entries
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| path.is_dir() && path.join(SEMANTIC_EDGES_LEDGER_FILENAME).is_file())
-                .collect();
-            discovered.sort();
-            pending_dirs.extend(discovered);
         }
     }
 

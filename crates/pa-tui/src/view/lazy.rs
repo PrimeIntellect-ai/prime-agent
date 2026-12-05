@@ -547,14 +547,8 @@ impl AgentView {
             // The entry's visible span feeds the click surface's window
             // map — bounded by the rows on screen.
             if before < rows.len() && section >= 1 && section < last {
-                let edit_diff_rows = self.entry_edit_diff_rows(section - 1);
-                self.click.record_window_section(
-                    section - 1,
-                    from,
-                    before,
-                    rows.len(),
-                    edit_diff_rows,
-                );
+                self.click
+                    .record_window_section(section - 1, from, before, rows.len());
             }
             section += 1;
             row = 0;

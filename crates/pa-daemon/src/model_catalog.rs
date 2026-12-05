@@ -64,7 +64,6 @@ impl Worker {
         }
         let agent_dir = self.config.agent_dir.clone();
         let events = Arc::clone(&self.events);
-        let engine = self.agent_engine.clone();
         tokio::spawn(async move {
             let mut baseline = served;
             let mut trigger = trigger;
@@ -77,9 +76,6 @@ impl Worker {
                     .await;
                 let refreshed = catalog_payload(&registry, &available);
                 if refreshed != baseline {
-                    if let Some(engine) = &engine {
-                        engine.replace_rlm_model_registry(Arc::new(registry));
-                    }
                     events.send(OutboundFrame::model_catalog_changed());
                 }
                 baseline = refreshed;
@@ -1023,22 +1019,16 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
-        // Build the live core session so BuiltHandles mirrors the session's real RlmHostBridge.
-        let engine = worker.agent_engine.as_ref().expect("real faux engine");
-        let model = engine.resolve_model().expect("resolve model");
-        engine
-            .ensure_core_session_async(&model)
-            .await
-            .expect("build live core session");
-        let bridge = engine
-            .built_handles()
-            .expect("built handles")
-            .rlm_bridge
-            .clone();
-        let mut handlers = pa_core::kernel::HostRequestHandlers::default();
-        pa_core::session_engine::rlm_host::register_rlm_host_handlers(&mut handlers, &bridge);
-
-        let find_handler = handlers
+        // The session engine's RLM wiring over the worker's agent dir.
+        let wiring = pa_core::session_engine::runtime_wiring::wire_session_runtime(
+            pa_core::session::manager::SessionManager::in_memory(&dir_path),
+            &agent_dir,
+            pa_core::session_engine::runtime_wiring::RlmWiring::default(),
+            None,
+            None,
+        );
+        let find_handler = wiring
+            .handlers
             .get("rlm.find_models")
             .expect("rlm.find_models handler")
             .clone();

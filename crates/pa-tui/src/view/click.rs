@@ -43,9 +43,6 @@ pub(super) struct WindowSection {
     pub(super) first: usize,
     pub(super) from: usize,
     pub(super) to: usize,
-    /// Cached entry-local `[start, end)` span of a python card's edit summary
-    /// and diff rows (projected once at compose time; `(0, 0)` when absent).
-    pub(super) edit_diff_rows: (usize, usize),
 }
 
 /// The editor content rows' dock geometry, recorded at compose time:
@@ -148,14 +145,12 @@ impl ClickSurface {
         first: usize,
         from: usize,
         to: usize,
-        edit_diff_rows: std::ops::Range<usize>,
     ) {
         self.window_sections.push(WindowSection {
             entry,
             first,
             from,
             to,
-            edit_diff_rows: (edit_diff_rows.start, edit_diff_rows.end),
         });
     }
 
@@ -304,9 +299,9 @@ impl AgentView {
             .iter()
             .find(|section| window_row >= section.from && window_row < section.to)?;
         let entry = self.chat.get(section.entry)?;
-        if matches!(entry, ChatEntry::Tool(_)) {
+        if let ChatEntry::Tool(card) = entry {
             let row = section.first + window_row - section.from;
-            if row >= section.edit_diff_rows.0 && row < section.edit_diff_rows.1 {
+            if self.edit_diff_rows(section.entry, card).contains(&row) {
                 return Some(ClickAction::ToggleEditDiffs(section.entry));
             }
         }
@@ -812,7 +807,7 @@ mod tests {
     }
 
     #[test]
-    fn edit_summary_spacer_row_is_excluded_and_hover_uses_cached_rows() {
+    fn edit_summary_spacer_row_is_excluded_from_the_diff_toggle() {
         let mut view = view();
         let card = ToolCallCard {
             id: "py-edit-1".to_string(),
@@ -862,10 +857,6 @@ mod tests {
             row_text(spacer_row)
         );
 
-        // Reset the test measure counter after frame composition: subsequent
-        // hover sweeps and click hit-tests must not re-measure the card.
-        super::super::geometry::EDIT_DIFF_MEASURES.with(|count| count.set(0));
-
         assert_eq!(
             view.click_target_at(spacer_row, 2),
             Some(ClickAction::ToggleCardExpansion(0)),
@@ -875,17 +866,6 @@ mod tests {
             view.click_target_at(summary_row, 4),
             Some(ClickAction::ToggleEditDiffs(0)),
             "edit summary row itself must toggle edit diffs"
-        );
-        // Sweep hover across the card header, spacer, and summary rows.
-        assert!(view.note_hover(spacer_row, 2));
-        assert!(view.note_hover(summary_row, 4));
-        assert!(!view.note_hover(summary_row, 8));
-        assert!(view.note_hover(spacer_row, 2));
-
-        let measures = super::super::geometry::EDIT_DIFF_MEASURES.with(std::cell::Cell::get);
-        assert_eq!(
-            measures, 0,
-            "hover and click hit-tests must use cached WindowSection edit_diff_rows without re-measuring"
         );
     }
 }

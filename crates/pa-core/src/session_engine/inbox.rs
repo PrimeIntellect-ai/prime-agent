@@ -141,15 +141,17 @@ pub fn inbox_notice_fields(notice: &KernelNotice) -> Option<InboxNotice> {
     let mut meta = notice.row.details.clone().unwrap_or(Value::Null);
     // The bash event's exit class rides beside the raw code: the handle
     // identity (pid + command) plus one word a targeted read can act on
-    // without decoding the code.
+    // without decoding the code. An explicit stop is not a failure.
     if class == INBOX_CLASS_BASH_DONE && meta.is_object() {
-        if let Some(exit_class) = meta.get("exitCode").and_then(Value::as_i64).map(|code| {
-            if code == 0 {
+        let stopped = meta.get("stopped").and_then(Value::as_bool) == Some(true);
+        if let Some(code) = meta.get("exitCode").and_then(Value::as_i64) {
+            let exit_class = if stopped {
+                "stopped"
+            } else if code == 0 {
                 "success"
             } else {
                 "failure"
-            }
-        }) {
+            };
             meta["exitClass"] = json!(exit_class);
         }
     }
@@ -1558,6 +1560,9 @@ mod tests {
             fields.meta,
             json!({"pid": 4321, "command": "sleep 1", "exitCode": 7, "exitClass": "failure"})
         );
+        let stopped = KernelNotice::bash_completion_with_provenance(4321, "sleep 30", -15, true);
+        let fields = inbox_notice_fields(&stopped).expect("the completion routes");
+        assert_eq!(fields.meta["exitClass"], "stopped");
         let progress = KernelNotice {
             row: super::super::messages::create_factory_progress_message(
                 "run-7",

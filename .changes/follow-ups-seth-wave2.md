@@ -1,0 +1,2 @@
+- Fixed ACP `usage_update` cost under-reporting after `session/load` and leaving out subagent and compaction spend: each settled prompt now reports the session's billed total.
+- Inbox notices for background shells stopped with `kill()` now carry `exitClass: "stopped"` instead of `failure`.
