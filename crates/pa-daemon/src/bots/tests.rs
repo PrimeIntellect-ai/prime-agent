@@ -2678,6 +2678,33 @@ async fn a_failed_install_fails_spawn_and_cleans_up() {
     }
 }
 
+/// A replacement sandbox whose install failed installs on the next wake:
+/// the record's version names only a version a probe or install
+/// confirmed in its current sandbox, so the warm path never skips it.
+#[tokio::test(start_paused = true)]
+async fn a_replacement_sandbox_whose_install_failed_installs_on_the_next_wake() {
+    let (_dir, platform, manager) = setup();
+    let spawned = manager.spawn(&spec("bot-a")).await.unwrap();
+    let lost = spawned.sandbox_id.clone().unwrap();
+    platform.state().sandboxes.get_mut(&lost).unwrap().status = BotStatus::Stopped;
+    platform.state().install_exit_code = version::NO_GUEST_EXIT_CODE;
+    manager
+        .ensure_running("bot-a")
+        .await
+        .expect_err("the replacement's install fails");
+
+    platform.state().install_exit_code = 0;
+    let installs = platform.state().installs;
+    let woken = manager.ensure_running("bot-a").await.unwrap();
+    let sandbox_id = woken.sandbox_id.clone().unwrap();
+    assert_ne!(sandbox_id, lost);
+    assert_eq!(platform.state().installs, installs + 1);
+    assert_eq!(
+        platform.state().guest_versions[&sandbox_id],
+        version::local_version()
+    );
+}
+
 /// A local tarball that appears only after the manager was created is
 /// used, and it rides the gateway transfer endpoint. A guest whose gateway
 /// refuses that endpoint still gets the build through the exec stream.

@@ -816,7 +816,8 @@ impl BotManager {
             status: BotStatus::Creating,
             checkpoint_id: None,
             older_checkpoint_ids: Vec::new(),
-            version: version::local_version().to_string(),
+            // Set once a sandbox's install or version probe completes.
+            version: String::new(),
             model: spec.model.clone(),
             thinking: spec.thinking.clone(),
             created_at: now,
@@ -2112,7 +2113,9 @@ impl BotManager {
     /// start the guest daemon and open the bot session. `same_guest` says
     /// the sandbox is the one the record's last bootstrap ran in (running
     /// or resumed, never recreated): when that bootstrap left this version,
-    /// the guest still runs it and the version probe is skipped.
+    /// the guest still runs it and the version probe is skipped. The
+    /// record's version is only ever one a probe or install confirmed in
+    /// its current sandbox: empty at spawn, cleared with a lost sandbox.
     async fn install_and_bootstrap(
         &self,
         record: &mut BotRecord,
@@ -3351,9 +3354,11 @@ fn copy_lifecycle(from: &BotRecord, to: &mut BotRecord) {
     to.pending_guest.clone_from(&from.pending_guest);
 }
 
-/// The sandbox is gone: the next create must use a new idempotency key.
+/// The sandbox is gone: the next create must use a new idempotency key,
+/// and the next sandbox's version is unknown until it is probed.
 fn lose_sandbox(record: &mut BotRecord) {
     record.sandbox_id = None;
+    record.version.clear();
     record.status = BotStatus::Stopped;
     record.generation += 1;
 }
