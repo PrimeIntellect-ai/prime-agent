@@ -298,15 +298,15 @@ pub(crate) const MAX_OUTBOX_PAGES: usize = 4;
 pub(crate) const MAX_OUTBOX_BYTES: usize = 4 * 1024 * 1024;
 
 /// The owner end of one sync. The owner session is resolved (woken when
-/// passivated) once, before the first delivery mark moves: a lookup that
-/// fails leaves every mark where it was, so the next sync delivers.
-struct OwnerRoute<O, D, T> {
+/// passivated) before each delivery's mark moves: a lookup that fails
+/// leaves that mark where it was, so the next sync delivers, and a long
+/// run's later message never reaches a worker passivated meanwhile.
+struct OwnerRoute<O, D> {
     resolve: O,
     deliver: D,
-    target: Option<T>,
 }
 
-impl<O, OF, D, F, T> OwnerRoute<O, D, T>
+impl<O, OF, D, F, T> OwnerRoute<O, D>
 where
     O: FnMut() -> OF + Send,
     OF: std::future::Future<Output = Result<T>> + Send,
@@ -331,13 +331,7 @@ where
         let Some(parts) = parts else {
             return mark(DeliveryState::Replied);
         };
-        let target = if let Some(target) = self.target.clone() {
-            target
-        } else {
-            let target = (self.resolve)().await?;
-            self.target = Some(target.clone());
-            target
-        };
+        let target = (self.resolve)().await?;
         match delivery {
             Delivery::OutboxLine(seq, at_ms) => ledger.begin_remote_parent(*seq, *at_ms)?,
             Delivery::Turn(_) => mark(DeliveryState::Sending)?,
@@ -433,7 +427,7 @@ async fn read_outbox<G: GuestCommands>(
 /// crash interrupted is retried. A run with no answer text delivers
 /// what `no_answer` gives, read once the run settled (the error of an
 /// expired owner login). `resolve_owner` finds the owner session before
-/// the first mark moves, and `deliver` routes one part to it. Returns the
+/// each delivery's mark moves, and `deliver` routes one part to it. Returns the
 /// number of settled runs with an answer (0 or 1) and whether outbox lines
 /// remain past the read caps, so the caller syncs again before pausing.
 pub(crate) async fn sync_deliveries<G, O, OF, D, F, T>(
@@ -459,7 +453,6 @@ where
     let mut owner = OwnerRoute {
         resolve: resolve_owner,
         deliver,
-        target: None,
     };
     let mut poll = SETTLE_POLL;
     // Follow the bot session until it settles, like a local child's watcher.

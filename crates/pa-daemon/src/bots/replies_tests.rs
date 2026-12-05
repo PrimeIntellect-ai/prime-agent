@@ -280,6 +280,45 @@ async fn an_unreachable_owner_keeps_the_answer_for_the_next_sync() {
     );
 }
 
+/// Each delivery resolves the owner afresh: a long run's later message
+/// reaches the owner's current worker, never one passivated meanwhile.
+#[tokio::test]
+async fn each_delivery_resolves_the_owner_afresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut guest = FakeGuest::default();
+    guest.turn("a1", "first answer");
+    guest.outbox.push(("a late note".to_string(), 1));
+    let ledger = BotLedger::new(dir.path(), "bot-1");
+    let resolves = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let delivered = Arc::new(Mutex::new(Vec::new()));
+    sync_deliveries(
+        &mut guest,
+        &ledger,
+        "guest-session",
+        || None,
+        || {
+            let resolves = Arc::clone(&resolves);
+            async move { Ok(resolves.fetch_add(1, std::sync::atomic::Ordering::SeqCst)) }
+        },
+        |worker, text| {
+            let delivered = Arc::clone(&delivered);
+            async move {
+                delivered.lock().unwrap().push((worker, text));
+                Ok(())
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        *delivered.lock().unwrap(),
+        [
+            (0, "first answer".to_string()),
+            (1, "a late note".to_string())
+        ]
+    );
+}
+
 /// A message the bot sends its owner mid-run is delivered while the run
 /// is still busy, and the busy polls back off.
 #[tokio::test(start_paused = true)]
