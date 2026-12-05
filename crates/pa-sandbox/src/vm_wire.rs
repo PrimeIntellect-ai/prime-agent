@@ -7,35 +7,20 @@
 use std::time::Duration;
 
 use crate::error::SandboxError;
-use crate::gateway::{validate_gateway_credentials, GatewayAuth, MAX_ERROR_BODY_BYTES};
+use crate::gateway::{GatewayAuth, MAX_ERROR_BODY_BYTES};
 use crate::proto::{ProtoError, ProtoErrorKind, Reader};
-use crate::transport::{ResponseChunks, SandboxTransport};
+use crate::transport::ResponseChunks;
 use crate::vm_error::{CommandSessionError, CommandSessionErrorCode};
-use crate::vm_process::{ClientInner, GatewayAuthSource};
 
-/// The RPC URL `{gateway}/{ns}/{job}/command_session.CommandSession/{Method}`,
-/// validated first (TS `rpcUrl`).
-pub(crate) fn rpc_url<T, A>(
-    inner: &ClientInner<T, A>,
-    auth: &GatewayAuth,
-    method: &str,
-) -> Result<String, CommandSessionError>
-where
-    T: SandboxTransport,
-    A: GatewayAuthSource,
-{
-    validate_gateway_credentials(
-        &auth.gateway_url,
-        &auth.namespace,
-        &auth.job_id,
-        inner.allow_insecure_localhost,
-    )
-    .map_err(|error| CommandSessionError::invalid_response(error.to_string()))?;
+/// The RPC URL `{gateway}/{ns}/{job}/command_session.CommandSession/{Method}`
+/// (TS `rpcUrl`). The credentials were validated when [`GatewayAuth`] was
+/// read from the platform's answer.
+pub(crate) fn rpc_url(auth: &GatewayAuth, method: &str) -> String {
     let gateway_url = auth.gateway_url.trim_end_matches('/');
-    Ok(format!(
+    format!(
         "{gateway_url}/{}/{}/command_session.CommandSession/{method}",
         auth.namespace, auth.job_id
-    ))
+    )
 }
 
 /// Streaming-RPC headers (TS `streamHeaders`).

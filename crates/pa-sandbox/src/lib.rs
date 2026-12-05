@@ -5,7 +5,7 @@
 //! checkpoints.
 //!
 //! [`CommandSessionClient`] runs processes in a VM sandbox through the
-//! sandbox gateway's `ConnectRPC` `command_session` stream (Start, Connect,
+//! sandbox gateway's `ConnectRPC` `command_session` stream (Start,
 //! `SendInput`, `SendSignal`), and [`PrimeSandboxClient::upload_file`] writes
 //! one file through the gateway's multipart transfer endpoint. [`PlatformGatewayAuthSource`] fetches the
 //! sandbox-bound gateway credentials it needs, and [`secrets`] lists and
@@ -35,8 +35,7 @@ mod wire;
 
 pub use client::{ClientOptions, PrimeSandboxClient, DEFAULT_BASE_URL};
 pub use command_session::{
-    CommandSessionEvent, CommandSpec, EndEvent, InputChannel, OutputChannel, PtySize, StartRequest,
-    VmSignal,
+    CommandSessionEvent, CommandSpec, EndEvent, OutputChannel, StartRequest, VmSignal,
 };
 pub use error::{SandboxError, SandboxErrorCode, MAX_RESPONSE_PREVIEW_CHARS};
 pub use gateway::{
@@ -54,10 +53,9 @@ pub use types::{
 };
 pub use vm_error::{CommandSessionError, CommandSessionErrorCode};
 pub use vm_process::{
-    CommandSessionClient, CommandSessionOptions, ControlOptions, GatewayAuthSource,
-    PlatformGatewayAuthSource, SendInputOptions, SendSignalOptions, StartOptions, StreamOptions,
-    DEFAULT_EVENT_FRAME_MAX_BYTES, DEFAULT_KEEPALIVE_INTERVAL_SECONDS, DEFAULT_MAX_PENDING_EVENTS,
-    DEFAULT_MAX_RECONNECTS, DEFAULT_RECONNECT_BASE_DELAY, DEFAULT_SEND_INPUT_TIMEOUT,
+    CommandSessionClient, ControlOptions, GatewayAuthSource, PlatformGatewayAuthSource,
+    SendInputOptions, SendSignalOptions, StartOptions, DEFAULT_EVENT_FRAME_MAX_BYTES,
+    DEFAULT_KEEPALIVE_INTERVAL_SECONDS, DEFAULT_MAX_PENDING_EVENTS, DEFAULT_SEND_INPUT_TIMEOUT,
     DEFAULT_SEND_SIGNAL_TIMEOUT, DEFAULT_UNARY_ATTEMPTS, DEFAULT_UNARY_RETRY_BASE_DELAY,
     MAX_PROCESS_INPUT_BYTES, MAX_UNARY_BODY_BYTES,
 };

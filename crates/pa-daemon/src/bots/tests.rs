@@ -14,8 +14,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use super::exec_stream::ExecStreamHalves;
 use super::manager::ALLOW_SPAWNS_SCRIPT;
 use super::platform::{
-    BotCheckpoint, BotCreate, BotPlatform, BotSandbox, ExecOutput, GuestCredentials, PlatformError,
-    PlatformResult,
+    BotCheckpoint, BotCreate, BotPlatform, BotSandbox, ExecOutput, ExecRun, GuestCredentials,
+    PlatformError, PlatformResult,
 };
 use super::version::{self, GUEST_VERSION_SCRIPT, INSTALL_SCRIPT};
 use super::{bot_label, owner_label, BotManager, BotSpec, BotStatus, BOT_LABEL};
@@ -439,6 +439,7 @@ impl BotPlatform for FakePlatform {
     fn exec<'a>(
         &'a self,
         sandbox_id: &'a str,
+        _run: &'a mut ExecRun,
         script: &'a str,
         env: &'a BTreeMap<String, String>,
         _stdin: Option<&'a [u8]>,
@@ -768,8 +769,8 @@ impl BotPlatform for FakePlatform {
         .boxed()
     }
 
-    fn secret_present<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<bool>> {
-        async move { Some(self.state().secrets.contains_key(name)) }.boxed()
+    fn secret_names(&self) -> BoxFuture<'_, PlatformResult<Vec<String>>> {
+        async move { Ok(self.state().secrets.keys().cloned().collect()) }.boxed()
     }
 
     fn set_network_rules<'a>(
@@ -885,16 +886,14 @@ async fn a_relay_configured_spawn_arms_the_guest_self_pause() {
         dir.path().join("settings.json"),
         serde_json::json!({
             "bots": {
-                "relay": {
-                    "url": format!("http://{address}"),
-                    "token": "relay-owner-token",
-                },
+                "relay": { "url": format!("http://{address}") },
                 "selfPauseMinutes": 3,
             }
         })
         .to_string(),
     )
     .unwrap();
+    super::manager::store_relay_token(dir.path(), Some("relay-owner-token")).unwrap();
 
     let spawned = manager.spawn(&spec("bot-relay")).await.unwrap();
     let sandbox_id = spawned.sandbox_id.clone().unwrap();
@@ -1052,15 +1051,13 @@ async fn deleting_a_bot_clears_its_relay_wakeups() {
         dir.path().join("settings.json"),
         serde_json::json!({
             "bots": {
-                "relay": {
-                    "url": format!("http://{address}"),
-                    "token": "relay-owner-token",
-                }
+                "relay": { "url": format!("http://{address}") }
             }
         })
         .to_string(),
     )
     .unwrap();
+    super::manager::store_relay_token(dir.path(), Some("relay-owner-token")).unwrap();
     let spawned = manager.spawn(&spec("bot-relay-delete")).await.unwrap();
     let bot_id = spawned.bot_id.clone();
 
@@ -1142,7 +1139,7 @@ async fn a_relay_host_already_in_use_fails_the_spawn() {
         dir.path().join("settings.json"),
         serde_json::json!({
             "bots": {
-                "relay": { "url": "https://key0.example.com", "token": "t" },
+                "relay": { "url": "https://key0.example.com" },
                 "selfPauseMinutes": 3,
             }
         })
@@ -1174,7 +1171,7 @@ async fn a_relay_added_after_the_spawn_reaches_the_existing_sandbox() {
         dir.path().join("settings.json"),
         serde_json::json!({
             "bots": {
-                "relay": { "url": "https://relay.example", "token": "t" },
+                "relay": { "url": "https://relay.example" },
                 "selfPauseMinutes": 3,
             }
         })
@@ -1541,11 +1538,22 @@ async fn spawn_pause_resume_delete() {
     assert_eq!(paused.status, BotStatus::Paused);
     let checkpoint = paused.checkpoint_id.clone().unwrap();
 
-    // Same version: resume reuses the sandbox and the guest session, no reinstall.
+    // Same version: resume reuses the sandbox and the guest session, no
+    // reinstall and no version probe (the record's version is the guest's).
+    let version_probes = |platform: &FakePlatform| {
+        platform
+            .state()
+            .execs
+            .iter()
+            .filter(|(script, _)| script == version::GUEST_VERSION_SCRIPT)
+            .count()
+    };
+    let probes = version_probes(&platform);
     let resumed = manager.ensure_running("bot-a").await.unwrap();
     assert_eq!(resumed.sandbox_id.as_deref(), Some(sandbox_id.as_str()));
     assert_eq!(resumed.guest_session_file, spawned.guest_session_file);
     assert_eq!(platform.state().installs, 1);
+    assert_eq!(version_probes(&platform), probes);
 
     // The Mac upgraded while the bot slept: resume installs the Mac's version.
     manager.pause("bot-a").await.unwrap();
@@ -1557,6 +1565,9 @@ async fn spawn_pause_resume_delete() {
         .state()
         .guest_versions
         .insert(sandbox_id.clone(), "0.0.1".into());
+    manager
+        .update("bot-a", |record| record.version = "0.0.1".into())
+        .unwrap();
     let upgraded = manager.ensure_running("bot-a").await.unwrap();
     assert_eq!(platform.state().installs, 2);
     assert_eq!(
@@ -2667,6 +2678,39 @@ async fn a_failed_install_fails_spawn_and_cleans_up() {
     }
 }
 
+/// A replacement sandbox whose install failed installs on the next wake:
+/// the record's version names only a version a probe or install
+/// confirmed in its current sandbox, so the warm path never skips it.
+#[tokio::test(start_paused = true)]
+async fn a_replacement_sandbox_whose_install_failed_installs_on_the_next_wake() {
+    let (_dir, platform, manager) = setup();
+    manager.spawn(&spec("bot-a")).await.unwrap();
+    // The paused sandbox is lost; its checkpoint holds an older version.
+    let paused = manager.pause("bot-a").await.unwrap();
+    let lost = paused.sandbox_id.unwrap();
+    platform.state().sandboxes.get_mut(&lost).unwrap().status = BotStatus::Stopped;
+    platform
+        .state()
+        .checkpoints
+        .insert(paused.checkpoint_id.unwrap(), "0.0.1".into());
+    platform.state().install_exit_code = version::NO_GUEST_EXIT_CODE;
+    manager
+        .ensure_running("bot-a")
+        .await
+        .expect_err("the replacement's install fails");
+
+    platform.state().install_exit_code = 0;
+    let installs = platform.state().installs;
+    let woken = manager.ensure_running("bot-a").await.unwrap();
+    let sandbox_id = woken.sandbox_id.unwrap();
+    assert_ne!(sandbox_id, lost);
+    assert_eq!(platform.state().installs, installs + 1);
+    assert_eq!(
+        platform.state().guest_versions[&sandbox_id],
+        version::local_version()
+    );
+}
+
 /// A local tarball that appears only after the manager was created is
 /// used, and it rides the gateway transfer endpoint. A guest whose gateway
 /// refuses that endpoint still gets the build through the exec stream.
@@ -3156,7 +3200,8 @@ async fn live_ask(
                 &ledger,
                 &bot.guest_session_id,
                 || Some(NO_ANSWER.to_string()),
-                |text| {
+                || async { anyhow::Ok(()) },
+                |(), text| {
                     reply = text;
                     async { anyhow::Ok(()) }
                 },
@@ -3242,6 +3287,7 @@ async fn github_live_push_and_draft_pr() {
         let guest_files = platform
             .exec(
                 bot.sandbox_id.as_deref().unwrap(),
+                &mut ExecRun::default(),
                 r#"cat "$HOME/.gitconfig" "$HOME/.prime-agent-git-credential""#,
                 &BTreeMap::new(),
                 None,
@@ -3323,11 +3369,12 @@ impl BotPlatform for ThrowawaySecret {
     fn exec<'a>(
         &'a self,
         sandbox_id: &'a str,
+        run: &'a mut ExecRun,
         script: &'a str,
         env: &'a BTreeMap<String, String>,
         stdin: Option<&'a [u8]>,
     ) -> BoxFuture<'a, PlatformResult<ExecOutput>> {
-        self.inner.exec(sandbox_id, script, env, stdin)
+        self.inner.exec(sandbox_id, run, script, env, stdin)
     }
     fn upload<'a>(
         &'a self,
@@ -3388,8 +3435,8 @@ impl BotPlatform for ThrowawaySecret {
     fn delete_secret<'a>(&'a self, name: &'a str) -> BoxFuture<'a, PlatformResult<()>> {
         self.inner.delete_secret(name)
     }
-    fn secret_present<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<bool>> {
-        self.inner.secret_present(name)
+    fn secret_names(&self) -> BoxFuture<'_, PlatformResult<Vec<String>>> {
+        self.inner.secret_names()
     }
     fn set_network_rules<'a>(
         &'a self,
@@ -3624,7 +3671,8 @@ async fn live_ask_long(
                 &ledger,
                 &bot.guest_session_id,
                 || Some(NO_ANSWER.to_string()),
-                |text| {
+                || async { anyhow::Ok(()) },
+                |(), text| {
                     reply = text;
                     async { anyhow::Ok(()) }
                 },
@@ -4064,6 +4112,10 @@ async fn merged_child_rows_upsert_and_vanished_children_go() {
     assert_eq!(merged.parent_bot_id.as_deref(), Some("bot-a"));
     assert_eq!(merged.owner_session_id, "guest-session");
     assert_eq!(merged.status, BotStatus::Running);
+    assert!(
+        manager.runs_child("bot-a"),
+        "the running child holds its parent's pause"
+    );
 
     // A row that never provisioned (no sandbox, no checkpoint) is skipped.
     let phantom = serde_json::json!({
@@ -4103,6 +4155,7 @@ async fn merged_child_rows_upsert_and_vanished_children_go() {
     manager.merge_children("bot-a", &[]).await.unwrap();
     assert!(manager.get("bot-c").is_none());
     assert!(manager.get("bot-a").is_some(), "the parent stays");
+    assert!(!manager.runs_child("bot-a"));
 
     // A vanished row with a LIVE sandbox is not a deletion: an older guest
     // snapshot must not delete a child that still runs.
@@ -4226,7 +4279,8 @@ async fn a_plain_bot_merges_no_guest_child_rows() {
 /// so they are claims, not facts. A forged row may adopt a record, but
 /// the row vanishing deletes only what the platform's labels confirm:
 /// another bot's sandbox and checkpoint survive, while a real child
-/// (the parent label names its sandbox) still goes.
+/// (the parent label names its sandbox) still goes. A row whose id is
+/// not a plain segment (the id names files and a relay URL) is dropped.
 #[tokio::test(start_paused = true)]
 async fn a_forged_child_row_cannot_delete_a_foreign_sandbox() {
     let (dir, platform, manager) = setup();
@@ -4276,10 +4330,15 @@ async fn a_forged_child_row_cannot_delete_a_foreign_sandbox() {
             &[
                 row("bot-evil", &victim_sandbox, &checkpoint),
                 row("bot-real", &child, &child_checkpoint),
+                row("../../registry", &child, &child_checkpoint),
             ],
         )
         .await
         .unwrap();
+    assert!(
+        manager.get("../../registry").is_none(),
+        "an id that is not a plain segment never becomes a record"
+    );
     assert_eq!(
         manager.get("bot-evil").unwrap().sandbox_id.as_deref(),
         Some(victim_sandbox.as_str()),
@@ -4361,10 +4420,10 @@ async fn a_rules_refresh_skips_mirrored_children() {
     );
 }
 
-/// Deleting a bot deletes its descendants first: the registry's children
-/// and the ones only the parent label names.
+/// Deleting a bot deletes its descendants: the registry's children and
+/// the ones only the parent label names.
 #[tokio::test(start_paused = true)]
-async fn deleting_a_bot_deletes_its_children_first() {
+async fn deleting_a_bot_deletes_its_children() {
     let (_dir, platform, manager) = setup();
     manager.spawn(&spec("bot-a")).await.unwrap();
     // A child only the parent label names (no registry record).
@@ -4386,10 +4445,9 @@ async fn deleting_a_bot_deletes_its_children_first() {
     assert!(manager.get("bot-a").is_none());
 }
 
-/// The delete cascade sweeps until a parent-label listing finds nothing
-/// live. Terminated sandboxes stay listed, so the sweep skips them: the
-/// confirming listing comes back empty instead of redoing deletes for
-/// every pass.
+/// The delete cascade stops the parent first, so one parent-label sweep
+/// finds every child. Terminated sandboxes stay listed, so the sweep
+/// skips them instead of redoing their deletes.
 #[tokio::test(start_paused = true)]
 async fn a_delete_cascade_skips_terminated_sandboxes() {
     let (_dir, platform, manager) = setup();
@@ -4427,15 +4485,13 @@ async fn a_delete_cascade_skips_terminated_sandboxes() {
         BotStatus::Stopped,
         "the terminated child stays as it was"
     );
-    // One sweep that finds the live child, one confirming listing that
-    // finds nothing: no third redo pass over the terminated sandbox.
     let sweeps = platform
         .state()
         .label_lists
         .iter()
         .filter(|label| **label == super::parent_label("bot-a"))
         .count();
-    assert_eq!(sweeps, 2, "the sweep lists the parent label twice");
+    assert_eq!(sweeps, 1, "one sweep lists the parent label");
 }
 
 /// `allow_spawns` on a running bot: the merged policy keeps the plan's

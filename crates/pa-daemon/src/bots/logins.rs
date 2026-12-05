@@ -149,6 +149,29 @@ fn mcp_secret_name_without_endpoint(provider: &str, owner: &str) -> String {
     format!("PRIME_AGENT_LOGIN_{id}_{id_hash}_{owner}")
 }
 
+/// Whether the platform secret `name` is one of the login secrets
+/// [`injection`] writes for `provider` and the Prime account `owner`,
+/// whatever account or endpoint named it: the plain name and its legacy
+/// Codex `_ACCOUNT` pair, the account-scoped Codex pair, and an MCP
+/// login's names with or without the endpoint hash.
+fn is_login_secret_of(name: &str, provider: &str, owner: &str) -> bool {
+    if provider.starts_with(MCP_PREFIX) {
+        let unqualified = mcp_secret_name_without_endpoint(provider, owner);
+        let stem = &unqualified[..unqualified.len() - owner.len()];
+        return name == unqualified
+            || name
+                .strip_prefix(stem)
+                .and_then(|rest| rest.strip_suffix(&format!("_{owner}")))
+                .is_some_and(|endpoint_hash| endpoint_hash.len() == 8);
+    }
+    name.strip_prefix(&secret_name(provider, owner))
+        .is_some_and(|rest| {
+            let rest = rest.strip_suffix("_ACCOUNT").unwrap_or(rest);
+            // Empty, or the `_` and 8-character account hash.
+            rest.is_empty() || (rest.len() == 9 && rest.starts_with('_'))
+        })
+}
+
 /// The id part of an MCP secret name, truncated so the whole name fits
 /// the platform's 255-character limit even with the hashes and the
 /// owner fingerprint. Longer ids collide only in their truncation,
@@ -420,26 +443,33 @@ pub fn refresh_due(expires: i64, obtained: i64, now: i64) -> bool {
 /// Read `provider`'s login, refreshing it first when it is due. The refresh
 /// runs through the auth storage's own refresh, under its single-flight gate
 /// and file lock, like a local session's refresh.
+///
+/// # Errors
+/// Returns an error when the auth storage could not be read: a failed read
+/// is not a logout.
 pub fn read_login(
     auth: &mut AuthStorage,
     provider: &str,
     obtained: Option<i64>,
     now: i64,
-) -> Login {
+) -> Result<Login> {
+    if let Some(error) = auth.load_error() {
+        bail!("the auth storage could not be read: {error}");
+    }
     let credential = auth.get_all().credential(provider);
     if let Some(token @ AuthCredential::McpStaticToken { .. }) = credential {
-        return Login::Fresh(token);
+        return Ok(Login::Fresh(token));
     }
     let Some(credential @ AuthCredential::Oauth { expires, .. }) = credential else {
-        return Login::Expired;
+        return Ok(Login::Expired);
     };
     let obtained = obtained.unwrap_or(now);
     if !refresh_due(expires, obtained, now) {
-        return Login::Fresh(credential);
+        return Ok(Login::Fresh(credential));
     }
     // Due from here on: the refresh runs when the token expires before then.
     let due_at = now + REFRESH_MARGIN_MS.max((expires - obtained) / 4);
-    match auth.refresh_oauth_ahead(provider, due_at) {
+    Ok(match auth.refresh_oauth_ahead(provider, due_at) {
         // A token valid now is fresh, even when it expires before the
         // next due date: the refresh ran, and reading it as stale would
         // keep publishing the older token it just replaced.
@@ -448,7 +478,7 @@ pub fn read_login(
         }
         _ if now < expires => Login::Stale(credential),
         _ => Login::Expired,
-    }
+    })
 }
 
 fn now_ms() -> i64 {
@@ -897,7 +927,7 @@ impl Logins {
         let login = tokio::task::spawn_blocking(move || {
             read_login(&mut auth(&owned), &owned, obtained, now)
         })
-        .await?;
+        .await??;
         let credential = match login {
             Login::Fresh(credential) => {
                 let mut state = lock(&self.state);
@@ -914,11 +944,25 @@ impl Logins {
                 credential
             }
             Login::Expired => {
-                let mut state = lock(&self.state);
-                state.stale.insert(provider.to_string());
-                state.expired.insert(provider.to_string());
-                drop(state);
+                {
+                    let mut state = lock(&self.state);
+                    state.stale.insert(provider.to_string());
+                    state.expired.insert(provider.to_string());
+                }
                 self.warn_once(provider, "it expired; log in again on the Mac");
+                // A logged-out login (an MCP static token never expires)
+                // must not stay on the platform for the rules naming it.
+                // The names come from the platform's list, not this
+                // process's memory, so a logout while the daemon was down
+                // is cleaned up too; a failure is retried on the next tick.
+                let names = super::manager::retry(|| self.platform.secret_names()).await?;
+                for name in names
+                    .iter()
+                    .filter(|name| is_login_secret_of(name, provider, self.platform.owner()))
+                {
+                    super::manager::retry(|| self.platform.delete_secret(name)).await?;
+                    lock(&self.state).pushed.remove(name);
+                }
                 return Ok(None);
             }
         };
@@ -1067,6 +1111,115 @@ mod tests {
 
     const MINUTE: i64 = 60_000;
 
+    /// A logout deletes every secret the login put on the platform (an MCP
+    /// static token never expires, so nothing else would end it), also
+    /// after a daemon restart, and a new login puts them back. A
+    /// teammate's login secret stays.
+    #[tokio::test]
+    async fn a_logout_deletes_the_login_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let platform = Arc::new(FakePlatform::default());
+        let refresh = Arc::new(ScriptedRefresh::default());
+        let auth = json!({
+            "anthropic": login("a-1", "r-1", now_ms() + 480 * MINUTE),
+            "mcp:alpha": AuthCredential::McpStaticToken {
+                bearer: "alpha-token".into(),
+                endpoint: Some("https://alpha.example.org/mcp".into()),
+            },
+        });
+        std::fs::write(dir.path().join("auth.json"), auth.to_string()).unwrap();
+        let logins = logins(dir.path(), &platform, &refresh);
+        let providers = BTreeSet::from(["anthropic".to_string(), "mcp:alpha".to_string()]);
+        logins.tick(&providers).await;
+        assert!(platform.state().secrets.len() >= 2);
+        let teammate = secret_name("anthropic", "TEAMMATE");
+        platform
+            .state()
+            .secrets
+            .insert(teammate.clone(), "t-1".to_string());
+
+        // A restarted daemon remembers nothing it wrote.
+        let logins = self::logins(dir.path(), &platform, &refresh);
+        std::fs::write(dir.path().join("auth.json"), "{}").unwrap();
+        logins.tick(&providers).await;
+        assert_eq!(
+            platform.state().secrets.keys().collect::<Vec<_>>(),
+            [&teammate]
+        );
+
+        write_auth(
+            dir.path(),
+            "anthropic",
+            &login("a-1", "r-1", now_ms() + 480 * MINUTE),
+        );
+        logins.tick(&providers).await;
+        assert_eq!(
+            platform.state().secrets[&secret_name("anthropic", "OWNER")],
+            "a-1"
+        );
+    }
+
+    /// Each provider's login secrets, whatever account or endpoint named
+    /// them, and no other provider's or owner's.
+    #[test]
+    fn login_secrets_match_their_provider_and_owner_only() {
+        let codex = OPENAI_CODEX_PROVIDER_ID;
+        let legacy = secret_name(codex, "OWNER");
+        let [token, account] = codex_secret_names(codex, "OWNER", "acct-1");
+        let mcp = "mcp:alpha";
+        for (name, provider) in [
+            (legacy.clone(), codex),
+            (format!("{legacy}_ACCOUNT"), codex),
+            (token, codex),
+            (account, codex),
+            (
+                mcp_secret_name(mcp, "https://alpha.example.org/mcp", "OWNER"),
+                mcp,
+            ),
+            (mcp_secret_name_without_endpoint(mcp, "OWNER"), mcp),
+        ] {
+            assert!(is_login_secret_of(&name, provider, "OWNER"), "{name}");
+        }
+        for (name, provider) in [
+            (secret_name(codex, "TEAMMATE"), codex),
+            (secret_name(ANTHROPIC_PROVIDER_ID, "OWNER"), codex),
+            (
+                mcp_secret_name("mcp:beta", "https://alpha.example.org/mcp", "OWNER"),
+                mcp,
+            ),
+            (
+                mcp_secret_name(mcp, "https://alpha.example.org/mcp", "TEAMMATE"),
+                mcp,
+            ),
+        ] {
+            assert!(!is_login_secret_of(&name, provider, "OWNER"), "{name}");
+        }
+    }
+
+    /// An auth storage that cannot be read is not a logout: the login
+    /// secrets stay on the platform.
+    #[tokio::test]
+    async fn an_unreadable_auth_storage_keeps_the_login_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let platform = Arc::new(FakePlatform::default());
+        let refresh = Arc::new(ScriptedRefresh::default());
+        write_auth(
+            dir.path(),
+            "anthropic",
+            &login("a-1", "r-1", now_ms() + 480 * MINUTE),
+        );
+        let logins = logins(dir.path(), &platform, &refresh);
+        let providers = BTreeSet::from(["anthropic".to_string()]);
+        logins.tick(&providers).await;
+        let name = secret_name("anthropic", "OWNER");
+        assert_eq!(platform.state().secrets[&name], "a-1");
+
+        std::fs::write(dir.path().join("auth.json"), "{ not json").unwrap();
+        logins.tick(&providers).await;
+        assert_eq!(platform.state().secrets[&name], "a-1");
+        assert_eq!(logins.expired("anthropic"), None);
+    }
+
     #[tokio::test]
     async fn a_due_login_refreshes_on_the_mac_and_updates_the_same_secret() {
         let dir = tempfile::tempdir().unwrap();
@@ -1128,7 +1281,7 @@ mod tests {
         let refresh = Arc::new(ScriptedRefresh::default());
         *refresh.0.lock().unwrap() = Some(login("a-2", "r-2", now + 30 * MINUTE));
         let mut auth = AuthStorage::create_with_oauth(dir.path(), Arc::clone(&refresh) as Arc<_>);
-        let read = read_login(&mut auth, "anthropic", Some(now - 470 * MINUTE), now);
+        let read = read_login(&mut auth, "anthropic", Some(now - 470 * MINUTE), now).unwrap();
         assert!(
             matches!(read, Login::Fresh(_)),
             "a token valid now is fresh: {read:?}"

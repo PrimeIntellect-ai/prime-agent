@@ -302,9 +302,8 @@ pub struct FactorySettings {
 /// values stay in the auth storage). `bots.selfPauseMinutes` (default
 /// 10, `0` disables) is how long a bot's guest daemon stays idle before
 /// it asks the relay to pause its sandbox; `bots.relay.url` names that
-/// relay (unset turns the guest-side self-pause off), and
-/// `bots.relay.token` is the credential the daemon registers the bot's
-/// pause token with.
+/// relay (unset turns the guest-side self-pause off). The relay's
+/// registration token lives in the auth storage, not here.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BotsSettings {

@@ -6,11 +6,15 @@
 //! event (replayed for sessions that exited within sandboxd's retention
 //! window). Keepalives are transport liveness only and are not yielded.
 //!
-//! Documented deviation from the TS stream: the first start event is
-//! consumed by the client's `start`/`connect` call (it resolves the pid
-//! and gates the returned stream on it), so the consumer never sees it;
-//! the TS iterator yields it once. The sandboxd contract always sends it
-//! first, so no observable ordering changes.
+//! Documented deviations from the TS stream: the start event is consumed
+//! by the client's `start` call (it resolves the pid and gates the
+//! returned stream on it), so the consumer never sees it; the TS iterator
+//! yields it once. The sandboxd contract always sends it first, so no
+//! observable ordering changes. And a fault ends the stream instead of
+//! re-issuing the Start (the TS stream re-issues before the start event):
+//! a faulted Start may have spawned the process, and a reattach would drop
+//! its output without a signal. The caller's retry under the same session
+//! key knows it attaches.
 //!
 //! Backpressure: the pump forwards events through a bounded channel
 //! (the backlog bound); when the consumer is behind, the pump stops
@@ -33,7 +37,10 @@ use crate::proto::{
 use crate::transport::{SandboxTransport, StreamedResponse, TransportRequest};
 use crate::types::Method;
 use crate::vm_error::{CommandSessionError, CommandSessionErrorCode};
-use crate::vm_process::{with_auth_retry_on, ClientInner, GatewayAuthSource};
+use crate::vm_process::{
+    with_auth_retry_on, ClientInner, GatewayAuthSource, DEFAULT_EVENT_FRAME_MAX_BYTES,
+    DEFAULT_KEEPALIVE_INTERVAL_SECONDS, DEFAULT_MAX_PENDING_EVENTS,
+};
 use crate::vm_wire::{
     error_from_status_body, is_media_type, parse_end_of_stream, proto_fault, read_error_preview,
     rpc_url, stream_headers,
@@ -47,11 +54,10 @@ pub(crate) enum StreamItem {
 }
 
 /// One live command-session stream produced by
-/// [`crate::CommandSessionClient::start`] or
-/// [`crate::CommandSessionClient::connect`].
+/// [`crate::CommandSessionClient::start`].
 ///
 /// Call [`CommandSessionStream::release`] to detach without touching the
-/// process — a later Start/Connect with the same session UUID
+/// process — a later identical Start with the same session UUID
 /// re-attaches. Dropping the handle also releases (the pump observes the
 /// flag or the closed channel at its next await), but `release` is the
 /// prompt, deterministic path.
@@ -70,14 +76,12 @@ impl CommandSessionStream {
         self.pid
     }
 
-    /// True once `release` was called.
-    #[must_use]
-    pub fn is_released(&self) -> bool {
+    fn is_released(&self) -> bool {
         *self.release.borrow()
     }
 
     /// Close the attachment without touching the process: no signal is
-    /// sent and no further reattach is attempted. Buffered events may
+    /// sent and no Start is re-issued. Buffered events may
     /// still drain; the stream ends afterwards. Idempotent.
     pub async fn release(&mut self) {
         self.release.send_replace(true);
@@ -91,8 +95,7 @@ impl CommandSessionStream {
     ///
     /// # Errors
     ///
-    /// Carries the typed fault when the stream failed and the reconnect
-    /// budget was exhausted.
+    /// Carries the typed fault when the stream failed.
     pub async fn next_event(&mut self) -> Option<Result<CommandSessionEvent, CommandSessionError>> {
         match self.receiver.recv().await {
             Some(StreamItem::Event(event)) => Some(Ok(event)),
@@ -106,27 +109,17 @@ impl CommandSessionStream {
 impl Drop for CommandSessionStream {
     fn drop(&mut self) {
         // Dropping the handle releases the attachment: the pump observes
-        // the flag (or the dropped channel) at its next await and stops
-        // reattaching.
+        // the flag (or the dropped channel) at its next await and stops.
         let _ = self.release.send(true);
     }
 }
 
-/// The resolved per-stream tuning the pump carries.
+/// The request one stream's pump opens.
 pub(crate) struct PumpConfig {
-    /// The encoded Start request bytes (create-or-attach re-issue).
+    /// The encoded Start request bytes.
     pub(crate) start_bytes: Vec<u8>,
-    /// The encoded Connect request bytes (reattach selector).
-    pub(crate) connect_bytes: Vec<u8>,
-    /// Route the first open to Connect (the `connect()` entry) instead of
-    /// Start.
-    pub(crate) initial_route_connect: bool,
-    /// Reattach budget for recoverable faults.
-    pub(crate) max_reconnects: u32,
-    /// Reattach backoff base: `base * 2^(n-1)`.
-    pub(crate) reconnect_base_delay: Duration,
     /// `Connect-Timeout-Ms` on Start; also the sandboxd process deadline
-    /// (`Some(0)` disables it; `None` inherits the server default).
+    /// (`None` sends no header: no deadline).
     pub(crate) connect_timeout_ms: Option<u64>,
 }
 
@@ -134,13 +127,12 @@ pub(crate) struct PumpConfig {
 pub(crate) fn spawn_stream<T, A>(
     inner: Arc<ClientInner<T, A>>,
     config: PumpConfig,
-    max_pending_events: usize,
 ) -> CommandSessionStream
 where
     T: SandboxTransport + 'static,
     A: GatewayAuthSource + 'static,
 {
-    let (events_tx, events_rx) = mpsc::channel(max_pending_events);
+    let (events_tx, events_rx) = mpsc::channel(DEFAULT_MAX_PENDING_EVENTS);
     let (release_tx, release_rx) = watch::channel(false);
     let pump = tokio::spawn(pump(inner, config, events_tx, release_rx));
     CommandSessionStream {
@@ -177,7 +169,7 @@ pub(crate) async fn await_started(
 }
 
 // ---------------------------------------------------------------------------
-// The stream pump: open, read, reattach
+// The stream pump: open, read, refresh auth once before the start event
 // ---------------------------------------------------------------------------
 
 /// One open streaming attempt, plus the request context its errors carry.
@@ -196,21 +188,20 @@ enum Attempt {
     Ended(EndEvent),
     /// A typed fault (transport, protocol, or end-of-stream error).
     Fault(CommandSessionError),
-    /// The body ended cleanly without an end event (reattach).
+    /// The body ended cleanly without an end event.
     CleanEof,
     /// `release` fired mid-attempt.
     Released,
 }
 
-/// The pump behind one [`CommandSessionStream`]: opens Start/Connect,
-/// decodes frames, forwards events through a bounded channel (the
-/// backpressure bound), and reattaches on recoverable faults until the
-/// budget is spent. Exactly one start event is forwarded (the first);
-/// keepalives are dropped; the end event closes the stream.
-///
-/// Documented deviation from the TS pump: the first start event is
-/// consumed by the client's `start`/`connect` call (it resolves the pid),
-/// so the consumer never sees it.
+/// The pump behind one [`CommandSessionStream`]: opens Start, decodes
+/// frames, and forwards events through a bounded channel (the
+/// backpressure bound). An `unauthenticated` answer reopens once with
+/// refreshed credentials (sandboxd refused it before any spawn); every
+/// other fault ends the stream. A Start is never re-issued here: one that
+/// faulted may have spawned the process, and only the caller knows to
+/// treat a retry under the same key as an attach. Exactly one start event
+/// is forwarded; keepalives are dropped; the end event closes the stream.
 async fn pump<T, A>(
     inner: Arc<ClientInner<T, A>>,
     config: PumpConfig,
@@ -220,12 +211,7 @@ async fn pump<T, A>(
     T: SandboxTransport + 'static,
     A: GatewayAuthSource + 'static,
 {
-    let mut route_connect = config.initial_route_connect;
     let mut start_emitted = false;
-    let mut reconnects = 0u32;
-    // A stream that reports `unauthenticated` (after its open succeeded)
-    // reopens once with refreshed credentials.
-    let mut auth_refreshed = false;
     let mut refresh_auth = false;
     loop {
         if *release.borrow() {
@@ -235,26 +221,15 @@ async fn pump<T, A>(
             &inner,
             &config,
             refresh_auth,
-            &mut route_connect,
             &mut start_emitted,
             &events,
             &mut release,
         )
         .await;
-        refresh_auth = false;
-        let recoverable = match outcome {
+        let fault = match outcome {
             Attempt::Released => return,
-            Attempt::Fault(fault)
-                if fault.code() == CommandSessionErrorCode::Unauthenticated && !auth_refreshed =>
-            {
-                auth_refreshed = true;
-                refresh_auth = true;
-                continue;
-            }
             Attempt::Ended(end) => {
-                if !send_item(&events, &mut release, StreamItem::End(end)).await {
-                    return;
-                }
+                let _ = send_item(&events, &mut release, StreamItem::End(end)).await;
                 return;
             }
             Attempt::Fault(fault) => fault,
@@ -262,29 +237,24 @@ async fn pump<T, A>(
                 CommandSessionError::network("Process stream ended without an exit event")
             }
         };
-        if !recoverable.is_recoverable_stream_fault() || reconnects >= config.max_reconnects {
-            let _ = send_item(&events, &mut release, StreamItem::Fault(recoverable)).await;
-            return;
+        if !start_emitted
+            && fault.code() == CommandSessionErrorCode::Unauthenticated
+            && !refresh_auth
+        {
+            refresh_auth = true;
+            continue;
         }
-        reconnects += 1;
-        let backoff = config
-            .reconnect_base_delay
-            .saturating_mul(1 << (reconnects - 1).min(30));
-        tokio::select! {
-            _ = release.changed() => return,
-            () = tokio::time::sleep(backoff) => {}
-        }
+        let _ = send_item(&events, &mut release, StreamItem::Fault(fault)).await;
+        return;
     }
 }
 
-/// One attach attempt: open the stream (Start before the first start
-/// event, Connect after), then read frames to its end event, clean
-/// end-of-stream, or fault. `release` aborts at every await.
+/// One attempt: open the Start stream, then read frames to its end
+/// event, clean end-of-stream, or fault. `release` aborts at every await.
 async fn attempt_stream<T, A>(
     inner: &ClientInner<T, A>,
     config: &PumpConfig,
     refresh_auth: bool,
-    route_connect: &mut bool,
     start_emitted: &mut bool,
     events: &mpsc::Sender<StreamItem>,
     release: &mut watch::Receiver<bool>,
@@ -298,8 +268,6 @@ where
         result = open_event_stream(
             inner,
             &config.start_bytes,
-            &config.connect_bytes,
-            *route_connect,
             config.connect_timeout_ms,
             refresh_auth,
         ) => match result {
@@ -313,9 +281,9 @@ where
         url,
         token,
     } = opened;
-    let mut decoder = match ConnectFrameDecoder::new(inner.max_event_frame_bytes) {
+    let mut decoder = match ConnectFrameDecoder::new(DEFAULT_EVENT_FRAME_MAX_BYTES) {
         Ok(decoder) => decoder,
-        // Unreachable: the client validates the bound at construction.
+        // Unreachable: the bound is a positive constant.
         Err(error) => {
             return Attempt::Fault(CommandSessionError::invalid_request(error.to_string()));
         }
@@ -372,7 +340,6 @@ where
             match event {
                 None | Some(CommandSessionEvent::Keepalive) => {}
                 Some(CommandSessionEvent::Start { pid }) => {
-                    *route_connect = true;
                     if !*start_emitted {
                         *start_emitted = true;
                         let item = StreamItem::Event(CommandSessionEvent::Start { pid });
@@ -410,13 +377,11 @@ async fn send_item(
 // Open and unary requests
 // ---------------------------------------------------------------------------
 
-/// Open one streaming attempt: auth, Start-vs-Connect routing, framing,
-/// and the strict content-type check.
+/// Open one Start attempt: auth, framing, and the strict content-type
+/// check.
 async fn open_event_stream<T, A>(
     inner: &ClientInner<T, A>,
     start_bytes: &[u8],
-    connect_bytes: &[u8],
-    route_connect: bool,
     connect_timeout_ms: Option<u64>,
     refresh_auth: bool,
 ) -> Result<OpenedStream, CommandSessionError>
@@ -424,26 +389,20 @@ where
     T: SandboxTransport,
     A: GatewayAuthSource,
 {
-    let method: &'static str = if route_connect { "Connect" } else { "Start" };
+    let method: &'static str = "Start";
     with_auth_retry_on(inner, method, refresh_auth, |auth| async move {
-        let url = rpc_url(inner, &auth, method)?;
-        let payload = if route_connect {
-            connect_bytes
-        } else {
-            start_bytes
-        };
-        // TS parity: `Connect-Timeout-Ms: 0` is an explicit no-deadline for
-        // sandboxd, and zero also disables the local open deadline (the
-        // TS fetch call converts 0 to undefined); any other value bounds
-        // the open locally too.
-        let open_deadline = connect_timeout_ms
-            .filter(|timeout_ms| *timeout_ms != 0)
-            .map(Duration::from_millis);
+        let url = rpc_url(&auth, method);
+        // The process deadline bounds the open locally too.
+        let open_deadline = connect_timeout_ms.map(Duration::from_millis);
         let request = TransportRequest {
             method: Method::Post,
-            headers: stream_headers(&auth, inner.keepalive_interval_seconds, connect_timeout_ms),
+            headers: stream_headers(
+                &auth,
+                DEFAULT_KEEPALIVE_INTERVAL_SECONDS,
+                connect_timeout_ms,
+            ),
             url: url.clone(),
-            body: Some(encode_connect_frame(payload, 0)),
+            body: Some(encode_connect_frame(start_bytes, 0)),
             timeout: open_deadline,
         };
         let response = inner

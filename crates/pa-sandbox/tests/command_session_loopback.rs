@@ -1,10 +1,11 @@
 //! Command-session verifiers: the real reqwest transport against a
 //! scripted loopback HTTP server speaking the Connect protocol — the
-//! exact Start/Connect/SendInput/SendSignal wire (URL, headers,
-//! envelope, hand-built golden proto bytes), the event stream contract,
-//! the platform auth source, 401 refresh, unary retries, the
-//! create-or-attach re-Start with byte-identical bodies, mid-stream
-//! reattach, and the release path (no signal, no reattach). Frames are
+//! exact Start/SendInput/SendSignal wire (URL, headers, envelope,
+//! hand-built golden proto bytes), the event stream contract, the
+//! platform auth source and its cache, 401 refresh, unary retries, the
+//! create-or-attach re-Start with byte-identical bodies, the end of the
+//! stream at a fault after the start event, and the release path (no
+//! signal, no re-Start). Frames are
 //! hand-built from the documented proto shapes, independently of the
 //! crate's encoder. No network leaves loopback; no real Sandbox
 //! credentials are involved.
@@ -28,9 +29,8 @@ use pa_sandbox::proto::encode_connect_frame;
 use pa_sandbox::transport::ReqwestSandboxTransport;
 use pa_sandbox::{
     ClientOptions, CommandSessionClient, CommandSessionError, CommandSessionErrorCode,
-    CommandSessionEvent, CommandSessionOptions, ControlOptions, EndEvent, GatewayAuthSource,
-    InputChannel, PlatformGatewayAuthSource, PrimeSandboxClient, SendInputOptions,
-    SendSignalOptions, StartOptions, StartRequest, StreamOptions, VmSignal,
+    CommandSessionEvent, ControlOptions, EndEvent, GatewayAuthSource, PlatformGatewayAuthSource,
+    PrimeSandboxClient, SendInputOptions, SendSignalOptions, StartOptions, StartRequest, VmSignal,
 };
 
 const UUID: &str = "0198c0de-9a1b-4d3e-8f2a-5c6b7d8e9f01";
@@ -131,17 +131,7 @@ fn auth(gateway_url: String, token: &str) -> GatewayAuth {
 fn client_for(
     auth: GatewayAuth,
 ) -> CommandSessionClient<ReqwestSandboxTransport, StaticAuthSource> {
-    CommandSessionClient::with_transport(
-        ReqwestSandboxTransport::new(),
-        StaticAuthSource { auth },
-        CommandSessionOptions {
-            max_event_frame_bytes: None,
-            keepalive_interval_seconds: Some(90),
-            allow_insecure_localhost: true,
-            unary_retry_base_delay: Some(Duration::from_millis(1)),
-        },
-    )
-    .unwrap()
+    CommandSessionClient::with_transport(ReqwestSandboxTransport::new(), StaticAuthSource { auth })
 }
 
 #[derive(Debug)]
@@ -182,7 +172,6 @@ fn start_request() -> StartRequest {
             envs: BTreeMap::default(),
             cwd: None,
         },
-        pty: None,
         stdin: false,
         session_uuid: UUID.to_string(),
     }
@@ -214,7 +203,7 @@ fn request_body(recorded: &[u8]) -> &[u8] {
 }
 
 #[tokio::test]
-async fn the_platform_auth_source_fetches_credentials_then_starts() {
+async fn the_platform_auth_source_fetches_credentials_once_then_starts() {
     // The production path: the platform auth endpoint hands out the
     // gateway credentials, and Start rides them to the same loopback.
     let server = MockServer::start(Vec::new()).await;
@@ -227,6 +216,7 @@ async fn the_platform_auth_source_fetches_credentials_then_starts() {
     });
     server.push_raw(json_response(200, "OK", &credentials.to_string()));
     server.push(connect_stream(vec![start_frame(5), end_frame()]));
+    server.push(connect_stream(vec![start_frame(6), end_frame()]));
     let platform = PrimeSandboxClient::new(
         "test-key",
         ClientOptions {
@@ -238,17 +228,7 @@ async fn the_platform_auth_source_fetches_credentials_then_starts() {
     )
     .unwrap();
     let source = PlatformGatewayAuthSource::new(Arc::new(platform), "sb-1").unwrap();
-    let client = CommandSessionClient::with_transport(
-        ReqwestSandboxTransport::new(),
-        source,
-        CommandSessionOptions {
-            max_event_frame_bytes: None,
-            keepalive_interval_seconds: Some(90),
-            allow_insecure_localhost: true,
-            unary_retry_base_delay: Some(Duration::from_millis(1)),
-        },
-    )
-    .unwrap();
+    let client = CommandSessionClient::with_transport(ReqwestSandboxTransport::new(), source);
     let mut stream = client
         .start(&start_request(), StartOptions::default())
         .await
@@ -258,7 +238,14 @@ async fn the_platform_auth_source_fetches_credentials_then_starts() {
         stream.next_event().await,
         Some(Ok(CommandSessionEvent::End(_)))
     ));
+    // The second call reuses the cached credentials: no second auth fetch.
+    let stream = client
+        .start(&start_request(), StartOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(stream.pid(), 6);
     let requests = server.recorded_requests();
+    assert_eq!(requests.len(), 3, "{requests:?}");
     assert!(
         requests[0].starts_with("POST /api/v1/sandbox/sb-1/auth HTTP/1.1"),
         "{}",
@@ -290,11 +277,6 @@ async fn start_speaks_the_exact_connect_wire_and_streams_events() {
         .start(
             &start_request(),
             StartOptions {
-                stream: StreamOptions {
-                    max_reconnects: Some(0),
-                    reconnect_base_delay: None,
-                    max_pending_events: None,
-                },
                 connect_timeout_ms: Some(120_000),
             },
         )
@@ -361,21 +343,10 @@ async fn release_detaches_without_signaling_or_reattaching() {
     });
     let client = client_for(auth(server.url(""), TOKEN));
     let mut stream = client
-        .start(
-            &start_request(),
-            StartOptions {
-                stream: StreamOptions {
-                    max_reconnects: Some(5),
-                    reconnect_base_delay: None,
-                    max_pending_events: None,
-                },
-                connect_timeout_ms: None,
-            },
-        )
+        .start(&start_request(), StartOptions::default())
         .await
         .unwrap();
     assert_eq!(stream.pid(), 77);
-    assert!(!stream.is_released());
     // Release must complete promptly even though the server never ends
     // the body.
     tokio::time::timeout(Duration::from_secs(2), stream.release())
@@ -384,15 +355,15 @@ async fn release_detaches_without_signaling_or_reattaching() {
     assert_eq!(
         server.request_count(),
         1,
-        "release never reattaches and never signals"
+        "release never re-issues Start and never signals"
     );
 }
 
 #[tokio::test]
-async fn start_reissues_identical_bytes_after_a_fault_before_the_start_event() {
-    // A 503 before the start event is a recoverable fault: the pump
-    // re-issues Start with byte-identical request bytes (the
-    // create-or-attach contract), then succeeds.
+async fn a_fault_before_the_start_event_fails_the_start() {
+    // A 503 before the start event fails the Start without a re-issue:
+    // the Start may have spawned the process, so only the caller's retry
+    // under the same key (an attach it knows about) may follow.
     let server = MockServer::start(Vec::new()).await;
     server.push_raw(json_response(
         503,
@@ -401,121 +372,49 @@ async fn start_reissues_identical_bytes_after_a_fault_before_the_start_event() {
     ));
     server.push(connect_stream(vec![start_frame(9), end_frame()]));
     let client = client_for(auth(server.url(""), TOKEN));
-    let mut stream = client
-        .start(
-            &start_request(),
-            StartOptions {
-                stream: StreamOptions {
-                    max_reconnects: Some(2),
-                    reconnect_base_delay: Some(Duration::from_millis(1)),
-                    max_pending_events: None,
-                },
-                connect_timeout_ms: None,
-            },
-        )
+    let error = client
+        .start(&start_request(), StartOptions::default())
         .await
-        .unwrap();
-    assert_eq!(stream.pid(), 9);
-    let requests = server.recorded_requests();
-    assert_eq!(requests.len(), 2, "{requests:?}");
-    for request in &requests {
-        assert!(
-            request.starts_with(
-                "POST /ns_user1/job_abc/command_session.CommandSession/Start HTTP/1.1"
-            ),
-            "{request}"
-        );
-    }
+        .unwrap_err();
+    assert!(error.is_recoverable_stream_fault(), "{error:?}");
+    assert_eq!(server.request_count(), 1, "no re-Start");
     let bodies = server.recorded_request_bytes();
     assert_eq!(
         request_body(&bodies[0]),
-        request_body(&bodies[1]),
-        "the re-Start must be byte-identical (create-or-attach)"
-    );
-    assert_eq!(
-        request_body(&bodies[0]),
         golden_start_body(),
-        "both Start bodies match the documented proto shape"
+        "the Start body matches the documented proto shape"
     );
-    match stream.next_event().await.unwrap().unwrap() {
-        CommandSessionEvent::End(_) => {}
-        other => panic!("expected end, got {other:?}"),
-    }
-    assert!(stream.next_event().await.is_none());
 }
 
 #[tokio::test]
-async fn a_fault_after_the_start_event_reattaches_with_connect() {
-    // Clean end-of-stream without an end event after the start event is
-    // recoverable: the pump reattaches through Connect (never Start).
+async fn a_fault_after_the_start_event_ends_the_stream() {
+    // Clean end-of-stream without an end event after the start event
+    // ends the stream with the fault: a reattach would drop the output
+    // produced in between, so nothing is re-issued.
     let server = MockServer::start(Vec::new()).await;
-    server.push(connect_stream(vec![start_frame(11), eos_frame()]));
-    server.push(connect_stream(vec![start_frame(11), end_frame()]));
+    server.push(connect_stream(vec![
+        start_frame(11),
+        stdout_frame(b"a"),
+        eos_frame(),
+    ]));
     let client = client_for(auth(server.url(""), TOKEN));
     let mut stream = client
-        .start(
-            &start_request(),
-            StartOptions {
-                stream: StreamOptions {
-                    max_reconnects: Some(2),
-                    reconnect_base_delay: Some(Duration::from_millis(1)),
-                    max_pending_events: None,
-                },
-                connect_timeout_ms: None,
-            },
-        )
+        .start(&start_request(), StartOptions::default())
         .await
         .unwrap();
     assert_eq!(stream.pid(), 11);
-    // The end event only arrives through the reattach: consuming it waits
-    // for the reconnect to happen before asserting on the wire.
-    match stream.next_event().await.unwrap().unwrap() {
-        CommandSessionEvent::End(_) => {}
-        other => panic!("expected end, got {other:?}"),
-    }
+    assert!(matches!(
+        stream.next_event().await,
+        Some(Ok(CommandSessionEvent::Data { .. }))
+    ));
+    let fault = stream.next_event().await.unwrap().unwrap_err();
+    assert_eq!(fault.code(), CommandSessionErrorCode::Network);
     assert!(stream.next_event().await.is_none());
-    let requests = server.recorded_requests();
-    assert_eq!(requests.len(), 2, "{requests:?}");
-    assert!(
-        requests[0].contains("/command_session.CommandSession/Start"),
-        "{}",
-        requests[0]
+    assert_eq!(
+        server.request_count(),
+        1,
+        "no reattach after the start event"
     );
-    assert!(
-        requests[1].contains("/command_session.CommandSession/Connect"),
-        "{}",
-        requests[1]
-    );
-}
-
-#[tokio::test]
-async fn connect_attaches_by_uuid_and_replays_retained_events() {
-    let server = MockServer::start(Vec::new()).await;
-    server.push(connect_stream(vec![start_frame(31), end_frame()]));
-    let client = client_for(auth(server.url(""), TOKEN));
-    let mut stream = client
-        .connect(
-            UUID,
-            StreamOptions {
-                max_reconnects: Some(0),
-                reconnect_base_delay: None,
-                max_pending_events: None,
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(stream.pid(), 31);
-    let request = &server.recorded_requests()[0];
-    assert!(
-        request
-            .starts_with("POST /ns_user1/job_abc/command_session.CommandSession/Connect HTTP/1.1"),
-        "{request}"
-    );
-    match stream.next_event().await.unwrap().unwrap() {
-        CommandSessionEvent::End(_) => {}
-        other => panic!("expected the replayed end event, got {other:?}"),
-    }
-    assert!(stream.next_event().await.is_none());
 }
 
 #[tokio::test]
@@ -526,7 +425,6 @@ async fn send_input_speaks_the_unary_wire() {
     client
         .send_input(
             UUID,
-            InputChannel::Stdin,
             b"zz",
             SendInputOptions {
                 control: ControlOptions {
@@ -605,21 +503,9 @@ async fn a_401_refreshes_the_gateway_token_exactly_once() {
             primary: auth(server.url(""), "gw-token-1"),
             refreshed: auth(server.url(""), "gw-token-2"),
         },
-        CommandSessionOptions {
-            max_event_frame_bytes: None,
-            keepalive_interval_seconds: Some(90),
-            allow_insecure_localhost: true,
-            unary_retry_base_delay: Some(Duration::from_millis(1)),
-        },
-    )
-    .unwrap();
+    );
     client
-        .send_input(
-            UUID,
-            InputChannel::Stdin,
-            b"zz",
-            SendInputOptions::default(),
-        )
+        .send_input(UUID, b"zz", SendInputOptions::default())
         .await
         .unwrap();
     let requests = server.recorded_requests();
@@ -654,7 +540,6 @@ async fn a_stalled_unary_body_times_out_instead_of_hanging() {
         Duration::from_secs(5),
         client.send_input(
             UUID,
-            InputChannel::Stdin,
             b"zz",
             SendInputOptions {
                 control: ControlOptions {
@@ -671,12 +556,12 @@ async fn a_stalled_unary_body_times_out_instead_of_hanging() {
 }
 
 #[tokio::test]
-async fn an_unauthenticated_stream_reopens_once_with_refreshed_credentials() {
+async fn an_unauthenticated_stream_before_its_start_event_reopens_with_refreshed_credentials() {
     let server = MockServer::start(Vec::new()).await;
-    server.push(connect_stream(vec![
-        start_frame(8),
-        eos_error_frame("unauthenticated", "token expired"),
-    ]));
+    server.push(connect_stream(vec![eos_error_frame(
+        "unauthenticated",
+        "token expired",
+    )]));
     server.push(connect_stream(vec![start_frame(8), end_frame()]));
     let client = CommandSessionClient::with_transport(
         ReqwestSandboxTransport::new(),
@@ -684,14 +569,7 @@ async fn an_unauthenticated_stream_reopens_once_with_refreshed_credentials() {
             primary: auth(server.url(""), "gw-token-1"),
             refreshed: auth(server.url(""), "gw-token-2"),
         },
-        CommandSessionOptions {
-            max_event_frame_bytes: None,
-            keepalive_interval_seconds: Some(90),
-            allow_insecure_localhost: true,
-            unary_retry_base_delay: Some(Duration::from_millis(1)),
-        },
-    )
-    .unwrap();
+    );
     let mut stream = client
         .start(&start_request(), StartOptions::default())
         .await
@@ -720,12 +598,7 @@ async fn unary_retries_transient_faults_with_identical_bytes() {
     server.push_raw(proto_response(200, "OK", b""));
     let client = client_for(auth(server.url(""), TOKEN));
     client
-        .send_input(
-            UUID,
-            InputChannel::Stdin,
-            b"zz",
-            SendInputOptions::default(),
-        )
+        .send_input(UUID, b"zz", SendInputOptions::default())
         .await
         .unwrap();
     let bodies = server.recorded_request_bytes();
@@ -738,9 +611,8 @@ async fn unary_retries_transient_faults_with_identical_bytes() {
 }
 
 #[tokio::test]
-async fn stream_errors_do_not_reconnect_when_the_budget_is_spent() {
-    // An end-of-stream not_found is definitive: with a nonzero budget the
-    // pump still faults immediately instead of burning it.
+async fn a_definitive_stream_error_keeps_its_code() {
+    // An end-of-stream not_found surfaces as its typed code.
     let server = MockServer::start(Vec::new()).await;
     server.push(connect_stream(vec![eos_error_frame(
         "not_found",
@@ -748,24 +620,14 @@ async fn stream_errors_do_not_reconnect_when_the_budget_is_spent() {
     )]));
     let client = client_for(auth(server.url(""), TOKEN));
     let error = client
-        .start(
-            &start_request(),
-            StartOptions {
-                stream: StreamOptions {
-                    max_reconnects: Some(5),
-                    reconnect_base_delay: Some(Duration::from_millis(1)),
-                    max_pending_events: None,
-                },
-                connect_timeout_ms: None,
-            },
-        )
+        .start(&start_request(), StartOptions::default())
         .await
         .unwrap_err();
     assert_eq!(error.code(), CommandSessionErrorCode::NotFound);
     assert_eq!(
         server.request_count(),
         1,
-        "no reattach on a definitive answer"
+        "no re-Start on a definitive answer"
     );
 }
 
@@ -786,17 +648,7 @@ async fn end_of_stream_error_messages_never_carry_the_token() {
     )]));
     let client = client_for(auth(server.url(""), TOKEN));
     let error = client
-        .start(
-            &start_request(),
-            StartOptions {
-                stream: StreamOptions {
-                    max_reconnects: Some(0),
-                    reconnect_base_delay: None,
-                    max_pending_events: None,
-                },
-                connect_timeout_ms: None,
-            },
-        )
+        .start(&start_request(), StartOptions::default())
         .await
         .unwrap_err();
     assert_eq!(error.code(), CommandSessionErrorCode::NotFound);

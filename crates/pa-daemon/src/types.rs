@@ -40,6 +40,16 @@ pub fn message_role(message: &Value) -> Option<&str> {
     message.get("role").and_then(Value::as_str)
 }
 
+/// The answer a run gives when its final model call failed: local RLM
+/// children and bots both report `Error: <errorMessage>`.
+#[must_use]
+pub fn failed_call_answer(error_message: Option<&str>) -> String {
+    let error = error_message
+        .filter(|message| !message.trim().is_empty())
+        .unwrap_or("The final model call failed");
+    format!("Error: {error}")
+}
+
 pub fn message_timestamp_ms(message: &Value) -> Option<u64> {
     message.get("timestamp").and_then(Value::as_u64)
 }

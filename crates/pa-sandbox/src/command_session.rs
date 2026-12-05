@@ -1,13 +1,12 @@
 //! The sandbox `command_session` service message codec: request
-//! validation and encoding, and strict decoding of the
-//! `StartResponse`/`ConnectResponse` event envelope. The wire primitives
+//! validation and encoding, and strict decoding of the `StartResponse`
+//! event envelope. The wire primitives
 //! and the Connect frame envelope live in [`crate::proto`].
 //!
 //! Authoritative shape: the sandboxd guest service's
 //! `command_session.proto`. Only the messages the gateway client needs are
-//! implemented: `StartRequest`, `ConnectRequest`, `SendInputRequest`,
-//! `SendSignalRequest`, and the
-//! `StartResponse`/`ConnectResponse` event envelope.
+//! implemented: `StartRequest`, `SendInputRequest`, `SendSignalRequest`,
+//! and the `StartResponse` event envelope.
 //!
 //! Why hand-rolled instead of generated: the workspace declares no
 //! protobuf codegen dependency, and the `command_session` surface is
@@ -17,7 +16,7 @@
 //! Strictness contract (TS parity):
 //! - decoders reject malformed or truncated input instead of defaulting;
 //! - encoders reject invalid requests (non-UUID idempotency keys, empty
-//!   commands, out-of-range sizes) before any bytes reach the network;
+//!   commands) before any bytes reach the network;
 //! - strings must be valid UTF-8; bools must be exactly 0 or 1; oneof
 //!   members may not repeat; unknown fields are skipped per proto3
 //!   rules;
@@ -37,14 +36,12 @@ use crate::proto::{
     canonical_uuid_key, require_nul_free_string, ProtoError, Reader, Writer, WIRE_LEN, WIRE_VARINT,
 };
 
-/// The signals the `CommandSession` service delivers; values are the
-/// proto enum values (TS `VM_SIGNALS`).
+/// The signals this client delivers; values are the proto enum values
+/// (TS `VM_SIGNALS`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VmSignal {
     /// SIGTERM (proto value 15).
     Terminate,
-    /// SIGKILL (proto value 9).
-    Kill,
 }
 
 impl VmSignal {
@@ -53,7 +50,6 @@ impl VmSignal {
     pub fn value(self) -> u64 {
         match self {
             Self::Terminate => 15,
-            Self::Kill => 9,
         }
     }
 }
@@ -71,32 +67,12 @@ pub struct CommandSpec {
     pub cwd: Option<String>,
 }
 
-/// PTY window size (proto `PTY.Size`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PtySize {
-    /// Columns; 1..=65535 (sandboxd casts to `winsize` cols).
-    pub cols: u16,
-    /// Rows; 1..=65535 (sandboxd casts to `winsize` rows).
-    pub rows: u16,
-}
-
-/// Input write target channel (proto `CommandInput` oneof).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InputChannel {
-    /// Write to the process stdin pipe.
-    Stdin,
-    /// Write to the process PTY.
-    Pty,
-}
-
 /// Raw Start request; `session_uuid` is the create-or-attach idempotency
 /// key (TS `StartRequest`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartRequest {
     /// The command to start.
     pub command: CommandSpec,
-    /// Initial PTY size; presence starts the command under a PTY.
-    pub pty: Option<PtySize>,
     /// Whether the process gets a real stdin pipe. Explicit on the wire:
     /// sandboxd treats an absent field as `true`, so a resident daemon
     /// that wants no stdin must encode `false`, not omit it.
@@ -210,23 +186,8 @@ fn encode_selector(writer: &mut Writer, session_uuid: &str) -> Result<(), ProtoE
     Ok(())
 }
 
-fn encode_pty_size(writer: &mut Writer, size: PtySize, field: &str) -> Result<(), ProtoError> {
-    if size.cols < 1 || size.rows < 1 {
-        return Err(ProtoError::invalid_input(format!(
-            "{field} cols and rows must be integers 1..65535"
-        )));
-    }
-    // PTY { size { cols = 1, rows = 2 } }
-    writer.message_field(1, |size_writer| {
-        size_writer.varint_field(1, u64::from(size.cols));
-        size_writer.varint_field(2, u64::from(size.rows));
-        Ok(())
-    })?;
-    Ok(())
-}
-
-/// Encode a `StartRequest`. Field 3 is reserved on the wire; stdin is
-/// field 4 and always carries explicit presence because sandboxd
+/// Encode a `StartRequest` (no PTY: field 2 stays unset). Field 3 is
+/// reserved on the wire; stdin is field 4 and always carries explicit presence because sandboxd
 /// defaults an absent field to true.
 ///
 /// # Errors
@@ -236,34 +197,18 @@ pub fn encode_start_request(request: &StartRequest) -> Result<Vec<u8>, ProtoErro
     let session_uuid = canonical_uuid_key(&request.session_uuid, "sessionUuid")?;
     let mut writer = Writer::default();
     writer.message_field(1, |spec| encode_command_spec(spec, &request.command))?;
-    if let Some(pty) = request.pty {
-        writer.message_field(2, |pty_writer| encode_pty_size(pty_writer, pty, "pty"))?;
-    }
     writer.bool_field(4, request.stdin);
     writer.string_field(5, &session_uuid);
     Ok(writer.finish())
 }
 
-/// Encode a `ConnectRequest` selecting a session by its UUID.
-///
-/// # Errors
-///
-/// Returns [`ProtoErrorKind::InvalidInput`] for a non-UUID key.
-pub fn encode_connect_request(session_uuid: &str) -> Result<Vec<u8>, ProtoError> {
-    let mut writer = Writer::default();
-    writer.message_field(1, |selector| encode_selector(selector, session_uuid))?;
-    Ok(writer.finish())
-}
-
-/// Encode a `SendInputRequest` writing `data` to the session's stdin or
-/// PTY.
+/// Encode a `SendInputRequest` writing `data` to the session's stdin.
 ///
 /// # Errors
 ///
 /// Returns [`ProtoErrorKind::InvalidInput`] for a non-UUID key.
 pub fn encode_send_input_request(
     session_uuid: &str,
-    channel: InputChannel,
     data: &[u8],
     input_uuid: &str,
 ) -> Result<Vec<u8>, ProtoError> {
@@ -271,20 +216,15 @@ pub fn encode_send_input_request(
     let mut writer = Writer::default();
     writer.message_field(1, |selector| encode_selector(selector, session_uuid))?;
     writer.message_field(2, |input| {
-        // CommandInput oneof: stdin = 1 (bytes), pty = 2 (bytes).
-        let field = match channel {
-            InputChannel::Stdin => 1,
-            InputChannel::Pty => 2,
-        };
-        input.bytes_field(field, data);
+        // CommandInput oneof: stdin = 1 (bytes).
+        input.bytes_field(1, data);
         Ok(())
     })?;
     writer.string_field(3, &input_uuid);
     Ok(writer.finish())
 }
 
-/// Encode a `SendSignalRequest` delivering SIGTERM (`terminate`) or
-/// SIGKILL (`kill`).
+/// Encode a `SendSignalRequest` delivering `signal`.
 ///
 /// # Errors
 ///
@@ -557,10 +497,6 @@ mod tests {
                 envs,
                 cwd: Some("/tmp".to_string()),
             },
-            pty: Some(PtySize {
-                cols: 100,
-                rows: 30,
-            }),
             stdin: false,
             session_uuid: UUID.to_string(),
         };
@@ -574,17 +510,12 @@ mod tests {
             0x12, 0x03, b'v', b'a', b'l', // value = "val"
             0x22, 0x04, b'/', b't', b'm', b'p', // cwd = "/tmp"
         ];
-        // PTY: size { cols (1) = 100, rows (2) = 30 }; stdin (4) = false;
-        // session_uuid (5) = the canonical UUID.
+        // stdin (4) = false; session_uuid (5) = the canonical UUID.
         let spec_len = u8::try_from(spec.len()).expect("spec length fits a byte");
         let expected = [
             &[0x0a, spec_len][..],
             &spec[..],
             &[
-                0x12, 0x06, // pty (6 bytes)
-                0x0a, 0x04, // size
-                0x08, 100, // cols
-                0x10, 30, // rows
                 0x20, 0x00, // stdin = false
             ][..],
             &[
@@ -597,8 +528,8 @@ mod tests {
     }
 
     #[test]
-    fn send_input_requests_encode_the_oneof_channel() {
-        let bytes = encode_send_input_request(UUID, InputChannel::Stdin, b"zz", UUID).unwrap();
+    fn send_input_requests_encode_the_stdin_member() {
+        let bytes = encode_send_input_request(UUID, b"zz", UUID).unwrap();
         let expected = [
             &[
                 0x0a, 38, // selector
@@ -614,9 +545,6 @@ mod tests {
         ]
         .concat();
         assert_eq!(bytes, expected);
-        // The pty channel uses the other oneof member.
-        let bytes = encode_send_input_request(UUID, InputChannel::Pty, b"zz", UUID).unwrap();
-        assert_eq!(bytes[38 + 2 + 2], 0x12);
     }
 
     #[test]
@@ -636,7 +564,6 @@ mod tests {
         ]
         .concat();
         assert_eq!(bytes, expected);
-        assert_eq!(VmSignal::Kill.value(), 9);
     }
 
     #[test]
@@ -649,7 +576,6 @@ mod tests {
         };
         let request = StartRequest {
             command: spec,
-            pty: None,
             stdin: true,
             session_uuid: UUID.to_string(),
         };
@@ -664,22 +590,6 @@ mod tests {
                 envs: BTreeMap::new(),
                 cwd: None,
             },
-            pty: None,
-            stdin: true,
-            session_uuid: UUID.to_string(),
-        };
-        assert_eq!(
-            encode_start_request(&request).unwrap_err().kind(),
-            ProtoErrorKind::InvalidInput
-        );
-        let request = StartRequest {
-            command: CommandSpec {
-                cmd: "echo".to_string(),
-                args: vec![],
-                envs: BTreeMap::new(),
-                cwd: None,
-            },
-            pty: Some(PtySize { cols: 0, rows: 30 }),
             stdin: true,
             session_uuid: UUID.to_string(),
         };
@@ -696,7 +606,6 @@ mod tests {
                 envs,
                 cwd: None,
             },
-            pty: None,
             stdin: true,
             session_uuid: UUID.to_string(),
         };
@@ -704,7 +613,7 @@ mod tests {
             encode_start_request(&request).unwrap_err().kind(),
             ProtoErrorKind::InvalidInput
         );
-        assert!(encode_connect_request("nope").is_err());
+        assert!(encode_send_signal_request("nope", VmSignal::Terminate, UUID).is_err());
     }
 
     /// Wrap one `CommandSessionEvent` oneof member (start = 1, data = 2,
