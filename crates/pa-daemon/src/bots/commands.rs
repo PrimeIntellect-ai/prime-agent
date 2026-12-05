@@ -1282,6 +1282,57 @@ mod tests {
         assert_eq!(platform.state().installs, installs + 1);
     }
 
+    /// A refresh with the relay configured only after the spawn still
+    /// arms the guest's idle self-pause: the token is minted with its
+    /// platform secret, and the sandbox's rules carry the relay pause
+    /// rule, without which every pause request would authenticate with
+    /// the placeholder and fail.
+    #[tokio::test(start_paused = true)]
+    async fn a_refresh_arms_the_relay_pause_rule() {
+        let (dir, platform, manager) = setup();
+        let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+        let spawned = manager.spawn(&spec(&bot_id)).await.unwrap();
+        let sandbox = spawned.sandbox_id.clone().unwrap();
+        assert!(spawned.pause_token.is_none(), "no relay, no token");
+        platform
+            .state()
+            .guest_versions
+            .insert(sandbox.clone(), "0.0.1".into());
+        platform.state().guest_states.insert(
+            sandbox.clone(),
+            serde_json::json!({ "isStreaming": false, "sessionActions": { "queuedCount": 0 } }),
+        );
+        // The relay is configured only now, after the spawn's rules were
+        // set: the refresh must arm what the wake would have.
+        std::fs::write(
+            dir.path().join("settings.json"),
+            serde_json::json!({
+                "bots": { "relay": { "url": "https://relay.example" }, "selfPauseMinutes": 3 }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let BotRefresh::Refreshed(record) = manager.refresh_running(&bot_id).await.unwrap() else {
+            panic!("the idle bot upgrades");
+        };
+        assert!(record.pause_token.is_some(), "the refresh minted a token");
+        let name = format!(
+            "PRIME_AGENT_BOT_PAUSE_{}",
+            super::super::credentials::key_fingerprint(&bot_id)
+        );
+        assert!(platform.state().secrets.contains_key(&name));
+        assert!(
+            platform
+                .state()
+                .rule_updates
+                .iter()
+                .any(|(id, hosts)| id == &sandbox && hosts.contains(&"relay.example".to_string())),
+            "the pause rule reached the sandbox: {:?}",
+            platform.state().rule_updates
+        );
+    }
+
     /// A refresh of a bot the platform answer did not resolve reports
     /// `unknown`, never `stopped`: an empty listing does not prove the
     /// bot is down, and an operator must not read a live bot as one.
