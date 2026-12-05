@@ -371,10 +371,14 @@ pub enum BotRefresh {
 }
 
 /// The install's own busy re-check refused the daemon stop: the guest
-/// started work while the install ran, so it was left exactly as it was
-/// and upgrades on its next wake.
+/// started work while the install ran, so it was left exactly as it
+/// was. The bot keeps its turn — the send or attach that woke it
+/// fails, its follower still delivers the turn's answer and pauses the
+/// bot after it settles — and the next wake upgrades it.
 #[derive(Debug, thiserror::Error)]
-#[error("the bot guest started work while the install ran; it upgrades on its next wake")]
+#[error(
+    "the bot guest was mid-turn while the install ran: it keeps its turn, pauses after it      settles, and upgrades on the next wake"
+)]
 struct InstallBusy;
 
 /// The bot lifecycle for one Prime account. Lives in the supervisor process.
@@ -930,6 +934,23 @@ impl BotManager {
                 return Ok(BotRefresh::Skipped(record, "busy"));
             }
             return Err(error);
+        }
+        // The in-place upgrade skipped the wake path's relay
+        // preparation: the token must exist and the sandbox's rules must
+        // carry the pause rule, or the guest's idle self-pause would
+        // authenticate with the placeholder and fail. Best effort, like
+        // the wake: a failed push leaves the stale marker, so the next
+        // wake retries it.
+        let relay_host = self.relay_settings().await.rule_host();
+        self.ensure_pause_token(&mut record, relay_host.as_deref())
+            .await?;
+        if relay_host.is_some() && record.pause_rule_host != relay_host {
+            if let Err(error) = self.push_relay_rules(&mut record, &sandbox).await {
+                eprintln!(
+                    "pa-daemon: bots: {}: the relay rules push failed: {error:#}",
+                    record.name
+                );
+            }
         }
         let record = self.commit(&record)?;
         Ok(BotRefresh::Refreshed(record))
@@ -1546,59 +1567,12 @@ impl BotManager {
         let deadline = Instant::now() + OPERATION_BUDGET;
         let mut record = self.record(bot_id)?;
         // A relay-configured wake makes sure the bot's pause token is
-        // minted and its platform secret written, once: a fresh mint, or
-        // an existing token whose secret the platform does not hold (a
-        // relay configured only after the token's record). The record
-        // keeps a token only once the write succeeded, and persists just
-        // that field at once, so a spawn that fails below leaves the
-        // registry a token its cleanup can find. A write that fails
-        // against a PROVEN absence drops the token — no rule is armed
-        // for a secret the platform does not hold — while a token the
-        // listing could not rule out stays: the failure may be transient,
-        // and the next wake retries. A relay whose host the sandbox's
-        // rules do not carry gets its rule pushed below.
+        // minted and its secret written before anything else runs; a
+        // relay whose host the sandbox's rules do not carry gets its
+        // rule pushed below.
         let relay_host = self.relay_settings().await.rule_host();
-        if relay_host.is_some() {
-            let name = pause_secret_name(&record.bot_id);
-            let token = record
-                .pause_token
-                .clone()
-                .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
-            // `None` means the listing itself failed: the secret's
-            // presence stays unknown, so the write below decides.
-            let listed = if record.pause_token.is_some() {
-                self.platform.secret_present(&name).await
-            } else {
-                None
-            };
-            if listed != Some(true) {
-                match retry(|| {
-                    self.platform
-                        .put_secret(&name, &token, "Prime Agent bot relay pause token")
-                })
-                .await
-                {
-                    Ok(()) => {
-                        record.pause_token = Some(token);
-                        // Only the token: the stored record may hold
-                        // updates (a turn time, an adopted model) this
-                        // working copy predates.
-                        self.update(&record.bot_id, |stored| {
-                            stored.pause_token.clone_from(&record.pause_token);
-                        })?;
-                    }
-                    Err(error) => {
-                        eprintln!(
-                            "pa-daemon: bots: {}: the relay pause token could not be stored: {error}",
-                            record.name
-                        );
-                        if listed == Some(false) {
-                            record.pause_token = None;
-                        }
-                    }
-                }
-            }
-        }
+        self.ensure_pause_token(&mut record, relay_host.as_deref())
+            .await?;
         // A resumed bot must find fresh tokens: refresh before the wake.
         self.refresh_logins(&record).await;
         let woken = match self.resolve_existing(&mut record).await? {
@@ -1642,6 +1616,67 @@ impl BotManager {
         }
         self.install_and_bootstrap(&mut record, deadline).await?;
         self.commit(&record)
+    }
+
+    /// Make sure the bot's pause token is minted and its platform
+    /// secret written, once: a fresh mint, or an existing token whose
+    /// secret the platform does not hold (a relay configured only after
+    /// the token's record). The record keeps a token only once the
+    /// write succeeded, and persists just that field at once, so a
+    /// spawn that fails below leaves the registry a token its cleanup
+    /// can find. A write that fails against a PROVEN absence drops the
+    /// token — no rule is armed for a secret the platform does not
+    /// hold — while a token the listing could not rule out stays: the
+    /// failure may be transient, and the next wake retries.
+    async fn ensure_pause_token(
+        &self,
+        record: &mut BotRecord,
+        relay_host: Option<&str>,
+    ) -> Result<()> {
+        if relay_host.is_none() {
+            return Ok(());
+        }
+        let name = pause_secret_name(&record.bot_id);
+        let token = record
+            .pause_token
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+        // `None` means the listing itself failed: the secret's presence
+        // stays unknown, so the write below decides.
+        let listed = if record.pause_token.is_some() {
+            self.platform.secret_present(&name).await
+        } else {
+            None
+        };
+        if listed == Some(true) {
+            return Ok(());
+        }
+        match retry(|| {
+            self.platform
+                .put_secret(&name, &token, "Prime Agent bot relay pause token")
+        })
+        .await
+        {
+            Ok(()) => {
+                record.pause_token = Some(token);
+                // Only the token: the stored record may hold updates (a
+                // turn time, an adopted model) this working copy
+                // predates.
+                self.update(&record.bot_id, |stored| {
+                    stored.pause_token.clone_from(&record.pause_token);
+                })?;
+            }
+            Err(error) => {
+                eprintln!(
+                    "pa-daemon: bots: {}: the relay pause token could not be stored: {error}",
+                    record.name
+                );
+                if listed == Some(false) {
+                    record.pause_token = None;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Push `record`'s fresh credentials — the relay pause rule included —
