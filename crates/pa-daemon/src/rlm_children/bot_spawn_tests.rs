@@ -330,7 +330,10 @@ async fn a_bot_deleted_elsewhere_settles_a_waiting_collect() {
             {
                 tokio::task::yield_now().await;
             }
-            commands.lock().unwrap().push(json!({ "type": "delete_bot" }));
+            commands
+                .lock()
+                .unwrap()
+                .push(json!({ "type": "delete_bot" }));
         })
     };
 
