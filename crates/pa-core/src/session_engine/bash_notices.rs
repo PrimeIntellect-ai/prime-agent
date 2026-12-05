@@ -33,13 +33,13 @@ pub struct KernelNotice {
 }
 
 impl KernelNotice {
-    /// The `[bash-done]` notice for one finished detached command.
+    /// The completion notice for one finished detached command.
     #[must_use]
     pub fn bash_completion(pid: u32, command: &str, exit_code: i64) -> Self {
         Self::bash_completion_with_provenance(pid, command, exit_code, false)
     }
 
-    /// The `[bash-done]` notice for one finished detached command, carrying
+    /// The completion notice for one finished detached command, carrying
     /// explicit-stop provenance.
     #[must_use]
     pub fn bash_completion_with_provenance(
@@ -439,7 +439,7 @@ mod tests {
                 .row
                 .content
                 .text()
-                .starts_with("[cell-done id:cell-7 status:ok"),
+                .starts_with("<harness_notice kind=\"cell_completed\" id=\"cell-7\" status=\"ok\""),
             "the blocks keep a readable text preview: {}",
             notice.row.content.text()
         );
@@ -497,7 +497,7 @@ mod tests {
             assert_eq!(
                 serde_json::to_value(&notice.row.content).unwrap(),
                 serde_json::json!([
-                    { "type": "text", "text": "[cell-done id:cell-video status:ok duration:0.2s]\n\ndone" },
+                    { "type": "text", "text": "<harness_notice kind=\"cell_completed\" id=\"cell-video\" status=\"ok\" duration=\"0.2s\">\ndone\n</harness_notice>" },
                     { "type": "video", "data": "bWVkaWE=", "mimeType": mime_type },
                 ])
             );
@@ -536,7 +536,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&notice.row.content).unwrap(),
             serde_json::json!([
-                { "type": "text", "text": "[cell-done id:cell-mixed status:ok duration:1.2s]\n\nstdout\nstderr\nvalue" },
+                { "type": "text", "text": "<harness_notice kind=\"cell_completed\" id=\"cell-mixed\" status=\"ok\" duration=\"1.2s\">\nstdout\nstderr\nvalue\n</harness_notice>" },
                 { "type": "image", "data": "cG5n", "mimeType": "image/png" },
                 { "type": "image", "data": "anBlZw==", "mimeType": "image/jpeg" },
                 { "type": "video", "data": "d2VibQ==", "mimeType": "video/webm" },
@@ -566,7 +566,7 @@ mod tests {
         assert_eq!(
             notice.row.content,
             pa_types::ai::UserContent::Text(
-                "[cell-done id:cell-unsupported status:ok duration:0.0s]\n\ndone".to_string(),
+                "<harness_notice kind=\"cell_completed\" id=\"cell-unsupported\" status=\"ok\" duration=\"0.0s\">\ndone\n</harness_notice>".to_string(),
             )
         );
     }
@@ -589,7 +589,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&notice.row.content).unwrap(),
             serde_json::json!([
-                { "type": "text", "text": format!("[cell-done id:cell-unicode status:ok duration:1.2s]\n\n{tail}") },
+                { "type": "text", "text": format!("<harness_notice kind=\"cell_completed\" id=\"cell-unicode\" status=\"ok\" duration=\"1.2s\">\n{tail}\n</harness_notice>") },
                 { "type": "video", "data": "bWVkaWE=", "mimeType": "video/mp4" },
             ])
         );
@@ -662,7 +662,9 @@ mod tests {
                 .payload
                 .get("content")
                 .and_then(Value::as_str)
-                .is_some_and(|text| text.contains("[bash-done pid:4321 exit:7]")),
+                .is_some_and(
+                    |text| text.contains("kind=\"bash_completed\" pid=\"4321\" exit_code=\"7\"")
+                ),
             "the row carries the notice header: {}",
             custom.payload
         );
@@ -790,7 +792,7 @@ mod tests {
         assert!(matches!(
             &stopped.row.content,
             pa_types::ai::UserContent::Text(text)
-                if text.contains("[bash-done pid:4321 exit:1 stopped:true]")
+                if text.contains("kind=\"bash_completed\" pid=\"4321\" exit_code=\"1\" stopped=\"true\"")
         ));
 
         let natural_nonzero = validate_completion(&completed_payload(4321, "exit 1", 1))

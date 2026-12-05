@@ -260,14 +260,20 @@ impl ChildRecord {
     }
 }
 
-/// Whether any record's settle funnel has not fired yet.
-async fn any_unsettled(children: &[Arc<Mutex<ChildRecord>>]) -> bool {
+/// Count how many tracked child runs have not settled yet.
+async fn count_unsettled(children: &[Arc<Mutex<ChildRecord>>]) -> usize {
+    let mut active = 0;
     for record in children {
         if !record.lock().await.run.funnel_fired() {
-            return true;
+            active += 1;
         }
     }
-    false
+    active
+}
+
+/// Whether any record's settle funnel has not fired yet.
+async fn any_unsettled(children: &[Arc<Mutex<ChildRecord>>]) -> bool {
+    count_unsettled(children).await > 0
 }
 
 /// A deleted child's retained identity (TS `_deletedRlmChildRuns`
@@ -388,6 +394,7 @@ struct SupervisorChildSessionsInner {
     /// worker's session summary, and a change feed the worker turns into
     /// roster pushes.
     running: tokio::sync::watch::Sender<bool>,
+    active_count: std::sync::atomic::AtomicUsize,
     /// The quiescence barrier's wake (TS `waitForRlmQuiescence`,
     /// agent-session.ts): `notify_waiters` fires once per settled child
     /// run - every settle site funnels through the settle hook below -
@@ -447,6 +454,7 @@ impl SupervisorChildSessions {
                 settle_hook: std::sync::Mutex::new(None),
                 refine_terminal_hook: std::sync::Mutex::new(None),
                 running: tokio::sync::watch::Sender::new(false),
+                active_count: std::sync::atomic::AtomicUsize::new(0),
                 settle_notify: tokio::sync::Notify::new(),
                 model_refusal_telemetry,
                 delete_notifier: std::sync::Mutex::new(None),
@@ -563,6 +571,14 @@ impl SupervisorChildSessions {
     #[must_use]
     pub fn has_running_children(&self) -> bool {
         *self.inner.running.borrow()
+    }
+
+    /// Last observed count of active (unsettled) direct children, lock-free.
+    #[must_use]
+    pub fn active_child_count(&self) -> usize {
+        self.inner
+            .active_count
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// A feed that changes whenever [`Self::has_running_children`] flips.
@@ -956,7 +972,10 @@ impl SupervisorChildSessionsInner {
     /// registry after every change that preceded it.
     pub(crate) async fn refresh_running(&self) {
         let children = self.children.lock().await;
-        let running = any_unsettled(&children).await;
+        let active = count_unsettled(&children).await;
+        self.active_count
+            .store(active, std::sync::atomic::Ordering::Relaxed);
+        let running = active > 0;
         self.running.send_if_modified(|current| {
             let changed = *current != running;
             *current = running;

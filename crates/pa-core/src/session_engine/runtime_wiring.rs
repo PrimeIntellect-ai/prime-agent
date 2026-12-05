@@ -259,6 +259,7 @@ pub fn kernel_provisioner(
     websearch_env: Vec<(String, String)>,
     session_artifact_dir: Option<std::path::PathBuf>,
     cell_timeout_ms: Option<u64>,
+    bash_await_timeout_ms: Option<u64>,
     cell_wake: Arc<crate::kernel::cell_wake::CellWake>,
     on_background_cell: Option<crate::kernel::shared::BackgroundCellCallback>,
     on_restore: Option<crate::kernel::provisioner::RestoreCallback>,
@@ -304,6 +305,12 @@ pub fn kernel_provisioner(
         env.insert("RLM_HARNESS_READ_ONLY".to_string(), "1".to_string());
     }
     env.extend(websearch_env);
+    if let Some(bash_await_timeout_ms) = bash_await_timeout_ms.filter(|ms| *ms > 0) {
+        env.insert(
+            "PRIME_AGENT_BASH_AWAIT_TIMEOUT_MS".to_string(),
+            bash_await_timeout_ms.to_string(),
+        );
+    }
     Arc::new(KernelProvisioner::new(
         cwd,
         IpythonKernelProvisionerOptions {

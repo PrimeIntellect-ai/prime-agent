@@ -1054,8 +1054,34 @@ fn compact_session_command_emits_the_result_on_success() {
     assert_eq!(rows[0]["customType"], "session_slash_command");
 }
 
+/// Measure the faux provider's baseline token usage for a single `"seed"` turn
+/// so threshold fixtures place headroom cleanly above the seed turn regardless
+/// of system-prompt or checkout-path length.
+fn probe_seed_baseline(seed_prompt: &str) -> u64 {
+    let (probe, _probe_dir) =
+        faux_engine_with_settings(&json!({ "responses": [{"text": "seed reply"}] }), 1);
+    let mut probe_events = Vec::new();
+    admit(&probe, seed_prompt.to_string(), &mut probe_events);
+    let baseline = probe_events
+        .iter()
+        .find_map(|event| match event {
+            EngineEvent::AssistantMessage(message) => message["usage"]["totalTokens"].as_u64(),
+            _ => None,
+        })
+        .expect("probe turn produced usage");
+    assert!(
+        baseline < 100_000,
+        "the probe baseline is implausibly large: {baseline}"
+    );
+    baseline
+}
+
 #[test]
 fn threshold_crossing_inside_one_run_compacts_before_the_next_model_turn() {
+    // Sit halfway between the baseline seed turn and baseline + the 80k-char
+    // (~20k-token) tool turn so the seed turn stays quiet and the in-run tool
+    // turn crosses the threshold before the next ordinary model call.
+    let headroom = probe_seed_baseline("seed") + 10_000;
     let (engine, _dir) = faux_engine_with_settings(
         &json!({
             "responses": [
@@ -1066,7 +1092,9 @@ fn threshold_crossing_inside_one_run_compacts_before_the_next_model_turn() {
                 {"text":"task finished"}
             ]
         }),
-        128_000 - FAUX_REQUEST_BUDGET - 20_000,
+        128_000u64
+            .saturating_sub(FAUX_REQUEST_BUDGET + headroom)
+            .max(1),
     );
     let mut events = Vec::new();
     admit(&engine, "seed".into(), &mut events);
@@ -1096,6 +1124,7 @@ fn threshold_crossing_inside_one_run_compacts_before_the_next_model_turn() {
 
 #[test]
 fn failed_mid_run_compaction_resumes_without_retrying_each_tool_round() {
+    let headroom = probe_seed_baseline("seed") + 10_000;
     let tool_turn = json!({"content":[{"type":"text","text":"x".repeat(80_000)}, {"type":"toolCall","id":"synthetic-call","name":"synthetic_missing_tool","arguments":{}}]});
     // Split-turn compaction runs history + turn-prefix summaries concurrently
     // via `tokio::try_join!(history_call, turn_prefix_call)`. Put the `Ok`
@@ -1114,7 +1143,9 @@ fn failed_mid_run_compaction_resumes_without_retrying_each_tool_round() {
                 {"text":"task finished"}
             ]
         }),
-        128_000 - FAUX_REQUEST_BUDGET - 20_000,
+        128_000u64
+            .saturating_sub(FAUX_REQUEST_BUDGET + headroom)
+            .max(1),
     );
     let mut events = Vec::new();
     admit(&engine, "seed".into(), &mut events);
