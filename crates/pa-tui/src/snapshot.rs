@@ -391,6 +391,16 @@ pub fn reconstruct(attach: &AttachData) -> Reconstructed {
             .as_ref()
             .map(|actions| queue_lane_indices(actions, "injectedPrompts"))
             .unwrap_or_default(),
+        suspended: actions
+            .as_ref()
+            .and_then(|actions| actions.get("queuedInputSuspended"))
+            .and_then(Value::as_bool)
+            .or_else(|| {
+                state
+                    .and_then(|state| state.get("queuedInputSuspended"))
+                    .and_then(Value::as_bool)
+            })
+            .unwrap_or(false),
     };
 
     let service_tier = state

@@ -15,11 +15,23 @@ impl AgentView {
     pub fn render_dock(&mut self, width: usize) -> Vec<Line> {
         // The queued-input strip sits directly above the prompt dock rows
         // (TS `queuedMessagesContainer` above the editor).
-        let browse_key = {
+        let (browse_key, follow_up_key) = {
             let kb = self.editor.keybindings();
-            crate::keybindings::format_key_text(&kb.get_keys("app.message.navigateOlder").join("/"))
+            let browse = crate::keybindings::format_key_text(
+                &kb.get_keys("app.message.navigateOlder").join("/"),
+            );
+            let follow_up = kb
+                .first_key("app.message.followUp")
+                .map(|key| crate::keybindings::format_key_text(&key));
+            (browse, follow_up)
         };
-        let queue_rows = crate::queued::render_queue(&self.theme, &self.queued, &browse_key, width);
+        let queue_rows = crate::queued::render_queue_with_follow_up(
+            &self.theme,
+            &self.queued,
+            &browse_key,
+            follow_up_key.as_deref(),
+            width,
+        );
         let mut lines = queue_rows;
         lines.extend(render_prompt_context(
             &self.detail_label(),
