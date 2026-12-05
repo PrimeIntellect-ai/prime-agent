@@ -835,26 +835,15 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     )
                     .await
                     {
-                        let deleted_children = this
-                            .deleted_children
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         for bot in &mut bots {
-                            let bot_id =
-                                bot.get("botId").and_then(Value::as_str).unwrap_or_default();
                             match fresh
                                 .iter()
                                 .find(|row| row.get("botId") == bot.get("botId"))
                             {
                                 Some(row) => bot.clone_from(row),
-                                // A bot deleted meanwhile settles once its tombstone exists.
-                                None if deleted_children
-                                    .values()
-                                    .any(|deleted| deleted.matches(bot_id)) =>
-                                {
-                                    bot["status"] = json!("deleted");
-                                }
-                                None => {}
+                                // A bot gone from a successful read was deleted:
+                                // here, or by the TUI, the CLI, or another session.
+                                None => bot["status"] = json!("deleted"),
                             }
                         }
                     }
@@ -1341,6 +1330,8 @@ fn bot_entry(bot: &Value) -> RlmSubagentEntry {
             Some("creating" | "running") => "running",
             Some("paused") => "paused",
             Some("error") => "error",
+            // Like a deleted local child's tombstone.
+            Some("deleted") => "cancelled",
             _ => "completed",
         },
         activity: None,
@@ -1361,6 +1352,7 @@ fn bot_result(bot: &Value) -> RlmChildResult {
     let (status, settled) = match entry.status {
         "running" => ("running", false),
         "error" => ("error", true),
+        "cancelled" => ("cancelled", true),
         _ => ("done", true),
     };
     RlmChildResult {
