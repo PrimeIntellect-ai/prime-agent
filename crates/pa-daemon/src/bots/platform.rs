@@ -217,10 +217,20 @@ pub trait BotPlatform: Send + Sync {
     ) -> BoxFuture<'a, PlatformResult<()>>;
     /// Delete the platform secret `name`; a missing secret is success.
     fn delete_secret<'a>(&'a self, name: &'a str) -> BoxFuture<'a, PlatformResult<()>>;
+    /// The names of the secrets the platform holds.
+    fn secret_names(&self) -> BoxFuture<'_, PlatformResult<Vec<String>>>;
     /// Whether the platform holds the secret `name`: `Some` from a
     /// successful listing, `None` when the listing itself failed (the
     /// secret's presence stays unknown).
-    fn secret_present<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<bool>>;
+    fn secret_present<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<bool>> {
+        async move {
+            self.secret_names()
+                .await
+                .ok()
+                .map(|names| names.iter().any(|have| have == name))
+        }
+        .boxed()
+    }
     /// Replace a running or paused sandbox's header rules (a paused one
     /// gets them on resume).
     fn set_network_rules<'a>(
@@ -868,13 +878,14 @@ impl BotPlatform for PrimePlatform {
         .boxed()
     }
 
-    fn secret_present<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<bool>> {
+    fn secret_names(&self) -> BoxFuture<'_, PlatformResult<Vec<String>>> {
         async move {
-            self.client
+            let secrets = self
+                .client
                 .list_secrets()
                 .await
-                .ok()
-                .map(|secrets| secrets.iter().any(|secret| secret.name == name))
+                .map_err(|error| map_error(&error))?;
+            Ok(secrets.into_iter().map(|secret| secret.name).collect())
         }
         .boxed()
     }

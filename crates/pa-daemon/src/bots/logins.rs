@@ -149,6 +149,29 @@ fn mcp_secret_name_without_endpoint(provider: &str, owner: &str) -> String {
     format!("PRIME_AGENT_LOGIN_{id}_{id_hash}_{owner}")
 }
 
+/// Whether the platform secret `name` is one of the login secrets
+/// [`injection`] writes for `provider` and the Prime account `owner`,
+/// whatever account or endpoint named it: the plain name and its legacy
+/// Codex `_ACCOUNT` pair, the account-scoped Codex pair, and an MCP
+/// login's names with or without the endpoint hash.
+fn is_login_secret_of(name: &str, provider: &str, owner: &str) -> bool {
+    if provider.starts_with(MCP_PREFIX) {
+        let unqualified = mcp_secret_name_without_endpoint(provider, owner);
+        let stem = &unqualified[..unqualified.len() - owner.len()];
+        return name == unqualified
+            || name
+                .strip_prefix(stem)
+                .and_then(|rest| rest.strip_suffix(&format!("_{owner}")))
+                .is_some_and(|endpoint_hash| endpoint_hash.len() == 8);
+    }
+    name.strip_prefix(&secret_name(provider, owner))
+        .is_some_and(|rest| {
+            let rest = rest.strip_suffix("_ACCOUNT").unwrap_or(rest);
+            // Empty, or the `_` and 8-character account hash.
+            rest.is_empty() || (rest.len() == 9 && rest.starts_with('_'))
+        })
+}
+
 /// The id part of an MCP secret name, truncated so the whole name fits
 /// the platform's 255-character limit even with the hashes and the
 /// owner fingerprint. Longer ids collide only in their truncation,
@@ -476,9 +499,6 @@ struct LoginState {
     seen: HashMap<String, (String, i64)>,
     /// Secret name -> fingerprint of the value the platform holds.
     pushed: HashMap<String, String>,
-    /// Provider -> every secret name its injections put on the platform,
-    /// so a logout can delete them.
-    written: HashMap<String, BTreeSet<String>>,
     stale: BTreeSet<String>,
     expired: BTreeSet<String>,
     warned: BTreeSet<String>,
@@ -932,18 +952,16 @@ impl Logins {
                 self.warn_once(provider, "it expired; log in again on the Mac");
                 // A logged-out login (an MCP static token never expires)
                 // must not stay on the platform for the rules naming it.
-                let names = lock(&self.state).written.remove(provider);
-                for name in names.iter().flatten() {
-                    if let Err(error) =
-                        super::manager::retry(|| self.platform.delete_secret(name)).await
-                    {
-                        // Deleting a missing secret succeeds: the next tick
-                        // retries every name.
-                        lock(&self.state)
-                            .written
-                            .insert(provider.to_string(), names.clone().unwrap_or_default());
-                        return Err(error.into());
-                    }
+                // The names come from the platform's list, not this
+                // process's memory, so a logout while the daemon was down
+                // is cleaned up too; a failure is retried on the next tick.
+                let owner = self.platform.owner();
+                let names = super::manager::retry(|| self.platform.secret_names()).await?;
+                for name in names
+                    .iter()
+                    .filter(|name| is_login_secret_of(name, provider, owner))
+                {
+                    super::manager::retry(|| self.platform.delete_secret(name)).await?;
                     lock(&self.state).pushed.remove(name);
                 }
                 return Ok(None);
@@ -981,13 +999,7 @@ impl Logins {
                     .put_secret(name, value, "Prime Agent bot login")
             })
             .await?;
-            let mut state = lock(&self.state);
-            state.pushed.insert(name.clone(), fingerprint);
-            state
-                .written
-                .entry(provider.to_string())
-                .or_default()
-                .insert(name.clone());
+            lock(&self.state).pushed.insert(name.clone(), fingerprint);
         }
         // Warn again only after a full recovery: a fresh login whose upload
         // keeps failing warns once.
@@ -1101,8 +1113,9 @@ mod tests {
     const MINUTE: i64 = 60_000;
 
     /// A logout deletes every secret the login put on the platform (an MCP
-    /// static token never expires, so nothing else would end it), and a new
-    /// login puts them back.
+    /// static token never expires, so nothing else would end it), also
+    /// after a daemon restart, and a new login puts them back. A
+    /// teammate's login secret stays.
     #[tokio::test]
     async fn a_logout_deletes_the_login_secrets() {
         let dir = tempfile::tempdir().unwrap();
@@ -1120,10 +1133,20 @@ mod tests {
         let providers = BTreeSet::from(["anthropic".to_string(), "mcp:alpha".to_string()]);
         logins.tick(&providers).await;
         assert!(platform.state().secrets.len() >= 2);
+        let teammate = secret_name("anthropic", "TEAMMATE");
+        platform
+            .state()
+            .secrets
+            .insert(teammate.clone(), "t-1".to_string());
 
+        // A restarted daemon remembers nothing it wrote.
+        let logins = self::logins(dir.path(), &platform, &refresh);
         std::fs::write(dir.path().join("auth.json"), "{}").unwrap();
         logins.tick(&providers).await;
-        assert!(platform.state().secrets.is_empty());
+        assert_eq!(
+            platform.state().secrets.keys().collect::<Vec<_>>(),
+            [&teammate]
+        );
 
         write_auth(
             dir.path(),
@@ -1135,6 +1158,34 @@ mod tests {
             platform.state().secrets[&secret_name("anthropic", "OWNER")],
             "a-1"
         );
+    }
+
+    /// Each provider's login secrets, whatever account or endpoint named
+    /// them, and no other provider's or owner's.
+    #[test]
+    fn login_secrets_match_their_provider_and_owner_only() {
+        let codex = OPENAI_CODEX_PROVIDER_ID;
+        let legacy = secret_name(codex, "OWNER");
+        let [token, account] = codex_secret_names(codex, "OWNER", "acct-1");
+        let mcp = "mcp:alpha";
+        for (name, provider) in [
+            (legacy.clone(), codex),
+            (format!("{legacy}_ACCOUNT"), codex),
+            (token, codex),
+            (account, codex),
+            (mcp_secret_name(mcp, "https://alpha.example.org/mcp", "OWNER"), mcp),
+            (mcp_secret_name_without_endpoint(mcp, "OWNER"), mcp),
+        ] {
+            assert!(is_login_secret_of(&name, provider, "OWNER"), "{name}");
+        }
+        for (name, provider) in [
+            (secret_name(codex, "TEAMMATE"), codex),
+            (secret_name(ANTHROPIC_PROVIDER_ID, "OWNER"), codex),
+            (mcp_secret_name("mcp:beta", "https://alpha.example.org/mcp", "OWNER"), mcp),
+            (mcp_secret_name(mcp, "https://alpha.example.org/mcp", "TEAMMATE"), mcp),
+        ] {
+            assert!(!is_login_secret_of(&name, provider, "OWNER"), "{name}");
+        }
     }
 
     /// An auth storage that cannot be read is not a logout: the login

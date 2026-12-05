@@ -769,8 +769,8 @@ impl BotPlatform for FakePlatform {
         .boxed()
     }
 
-    fn secret_present<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<bool>> {
-        async move { Some(self.state().secrets.contains_key(name)) }.boxed()
+    fn secret_names(&self) -> BoxFuture<'_, PlatformResult<Vec<String>>> {
+        async move { Ok(self.state().secrets.keys().cloned().collect()) }.boxed()
     }
 
     fn set_network_rules<'a>(
@@ -3429,8 +3429,8 @@ impl BotPlatform for ThrowawaySecret {
     fn delete_secret<'a>(&'a self, name: &'a str) -> BoxFuture<'a, PlatformResult<()>> {
         self.inner.delete_secret(name)
     }
-    fn secret_present<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<bool>> {
-        self.inner.secret_present(name)
+    fn secret_names(&self) -> BoxFuture<'_, PlatformResult<Vec<String>>> {
+        self.inner.secret_names()
     }
     fn set_network_rules<'a>(
         &'a self,
