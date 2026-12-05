@@ -2684,9 +2684,15 @@ async fn a_failed_install_fails_spawn_and_cleans_up() {
 #[tokio::test(start_paused = true)]
 async fn a_replacement_sandbox_whose_install_failed_installs_on_the_next_wake() {
     let (_dir, platform, manager) = setup();
-    let spawned = manager.spawn(&spec("bot-a")).await.unwrap();
-    let lost = spawned.sandbox_id.unwrap();
+    manager.spawn(&spec("bot-a")).await.unwrap();
+    // The paused sandbox is lost; its checkpoint holds an older version.
+    let paused = manager.pause("bot-a").await.unwrap();
+    let lost = paused.sandbox_id.unwrap();
     platform.state().sandboxes.get_mut(&lost).unwrap().status = BotStatus::Stopped;
+    platform
+        .state()
+        .checkpoints
+        .insert(paused.checkpoint_id.unwrap(), "0.0.1".into());
     platform.state().install_exit_code = version::NO_GUEST_EXIT_CODE;
     manager
         .ensure_running("bot-a")
