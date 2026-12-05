@@ -944,8 +944,8 @@ impl Supervisor {
 
     /// Pause a running bot: after an idle verdict, or when its guest did
     /// not answer. Returns whether the follower must keep watching: a TUI
-    /// is attached, or a send arrived during the pause (the bot is then
-    /// resumed).
+    /// is attached, a child bot runs, or a send arrived during the pause
+    /// (the bot is then resumed).
     async fn pause_now(self: &Arc<Self>, bot_id: &str) -> Result<bool> {
         let manager = manager_for(&self.options.agent_dir)?;
         let running = manager
@@ -959,7 +959,9 @@ impl Supervisor {
         if !running || sent {
             return Ok(false);
         }
-        if manager.attached(bot_id) {
+        // A bot whose child bot still runs is held here too, also when its
+        // guest did not answer: its daemon follows and pauses that child.
+        if manager.attached(bot_id) || manager.runs_child(bot_id) {
             return Ok(true);
         }
         manager.pause(bot_id).await?;
