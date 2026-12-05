@@ -319,17 +319,13 @@ fn login_candidates(
 /// [`candidates`].
 #[must_use]
 pub fn view_plan(agent_dir: &Path, owner: &str) -> Vec<Planned> {
-    view_plan_from(&mut AuthStorage::create(agent_dir), agent_dir, owner)
-}
-
-/// [`view_plan`] from an auth storage the caller read.
-fn view_plan_from(auth: &mut AuthStorage, agent_dir: &Path, owner: &str) -> Vec<Planned> {
+    let mut auth = AuthStorage::create(agent_dir);
     let settings = SettingsManager::create(agent_dir, agent_dir);
     let (user_servers, records) = logins::mcp_rule_inputs(agent_dir);
     let services = logins::connection_services(&records);
-    let mut all = login_candidates(auth, owner, false, &user_servers, &services);
+    let mut all = login_candidates(&auth, owner, false, &user_servers, &services);
     all.extend(candidates(
-        auth,
+        &mut auth,
         &settings,
         agent_dir,
         owner,
@@ -337,7 +333,7 @@ fn view_plan_from(auth: &mut AuthStorage, agent_dir: &Path, owner: &str) -> Vec<
         settings.get_bots_github(),
     ));
     all.extend(login_candidates(
-        auth,
+        &auth,
         owner,
         true,
         &user_servers,
@@ -550,73 +546,6 @@ pub async fn remove(agent_dir: &Path, name: &str) -> Result<()> {
     .await?
 }
 
-/// Delete this owner's custom platform secrets that no bot's rules name
-/// any more ([`unused_custom_secrets`]). Run only once every running and
-/// paused bot holds the current rules.
-///
-/// # Errors
-/// Returns an error when listing or a delete fails.
-pub async fn delete_unused(agent_dir: &Path) -> Result<()> {
-    let dir = agent_dir.to_path_buf();
-    // Without a Prime credential no platform secret was ever made.
-    let Some((client, owner)) =
-        tokio::task::spawn_blocking(move || super::prime_client(&dir).ok()).await?
-    else {
-        return Ok(());
-    };
-    let listed: HashMap<String, String> = client
-        .list_secrets()
-        .await?
-        .into_iter()
-        .map(|secret| (secret.name, secret.id))
-        .collect();
-    let (dir, names) = (agent_dir.to_path_buf(), listed.keys().cloned().collect());
-    let unused =
-        tokio::task::spawn_blocking(move || unused_custom_secrets(&dir, &owner, names)).await??;
-    for name in unused {
-        client.delete_secret(&listed[&name]).await?;
-    }
-    Ok(())
-}
-
-/// Among the platform secret names `listed`, the custom secrets of the
-/// Prime account `owner` that no bot's rules name: a replaced value's old
-/// secret, and a secret turned off for bots (off holds for every bot's
-/// plan). A teammate's secrets in a shared team scope never match.
-/// Blocking.
-fn unused_custom_secrets(
-    agent_dir: &Path,
-    owner: &str,
-    listed: Vec<String>,
-) -> Result<Vec<String>> {
-    // An unreadable auth storage holds no values, which would leave every
-    // custom secret unused.
-    let mut auth = AuthStorage::create(agent_dir);
-    if let Some(error) = auth.load_error() {
-        bail!("the auth storage could not be read: {error}");
-    }
-    let names: Vec<String> = SettingsManager::create(agent_dir, agent_dir)
-        .get_bots_secrets()
-        .into_keys()
-        .collect();
-    let in_use: BTreeSet<String> = view_plan_from(&mut auth, agent_dir, owner)
-        .into_iter()
-        .filter(|entry| {
-            entry.candidate.kind == SecretKind::Custom && entry.status != SecretStatus::Off
-        })
-        .flat_map(|entry| entry.candidate.secrets.into_iter().map(|(name, _)| name))
-        .collect();
-    Ok(listed
-        .into_iter()
-        .filter(|secret| {
-            !in_use.contains(secret)
-                && names
-                    .iter()
-                    .any(|name| is_custom_secret_of(secret, name, owner))
-        })
-        .collect())
-}
-
 /// A new custom secret, as the `/secrets` view sends it.
 #[derive(Debug, Clone)]
 pub struct NewSecret {
@@ -827,51 +756,6 @@ mod tests {
             ]
         );
         assert_eq!(host_count(&planned), MAX_RULE_HOSTS);
-    }
-
-    /// After a change, a replaced value's old secret and a secret turned
-    /// off are unused; the current value and a teammate's secret of the
-    /// same name are not.
-    #[test]
-    fn replaced_and_turned_off_custom_secrets_are_unused() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("settings.json"),
-            json!({ "bots": { "github": false } }).to_string(),
-        )
-        .unwrap();
-        let secret = |name: &str, value: &str| NewSecret {
-            name: name.to_string(),
-            host: format!("{name}.example.com"),
-            header: "Authorization".to_string(),
-            scheme: Some("Bearer".to_string()),
-            value: value.to_string(),
-        };
-        add(dir.path(), "OWNER", &secret("ci", "v1")).unwrap();
-        add(dir.path(), "OWNER", &secret("ci", "v2")).unwrap();
-        add(dir.path(), "OWNER", &secret("off", "x")).unwrap();
-        SettingsManager::create(dir.path(), dir.path())
-            .set_bots_inject("off", false)
-            .unwrap();
-
-        let listed = vec![
-            custom_secret_name("ci", "OWNER", "v1"),
-            custom_secret_name("ci", "OWNER", "v2"),
-            custom_secret_name("off", "OWNER", "x"),
-            custom_secret_name("ci", "TEAMMATE", "v1"),
-            "PRIME_AGENT_LOGIN_ANTHROPIC_OWNER".to_string(),
-        ];
-        assert_eq!(
-            unused_custom_secrets(dir.path(), "OWNER", listed.clone()).unwrap(),
-            vec![
-                custom_secret_name("ci", "OWNER", "v1"),
-                custom_secret_name("off", "OWNER", "x"),
-            ]
-        );
-
-        // An unreadable auth storage holds no values: nothing is unused.
-        std::fs::write(dir.path().join("auth.json"), "{ not json").unwrap();
-        assert!(unused_custom_secrets(dir.path(), "OWNER", listed).is_err());
     }
 
     #[test]

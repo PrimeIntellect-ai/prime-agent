@@ -901,12 +901,8 @@ impl Supervisor {
         if let Err(error) = result {
             return response_failure(Some(command_id), type_name, &format!("{error:#}"), None);
         }
-        if changed {
-            if super::registry::BotRegistry::path_in(&agent_dir).exists() {
-                refresh_bot_rules(&agent_dir).await;
-            } else {
-                delete_unused_secrets(&agent_dir).await;
-            }
+        if changed && super::registry::BotRegistry::path_in(&agent_dir).exists() {
+            refresh_bot_rules(&agent_dir).await;
         }
         let dir = agent_dir.clone();
         match blocking(move || {
@@ -928,9 +924,10 @@ impl Supervisor {
     }
 }
 
-/// Serializes the `/secrets` changes and the rules refresh passes they
-/// start.
+/// Serializes the `/secrets` changes.
 static SECRETS_CHANGE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Serializes the rules refresh passes.
+static RULES_REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// The newest refresh run: an older run stops retrying once a newer one starts.
 static RULES_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// The bots that kept old header rules after the last refresh, with why.
@@ -951,7 +948,7 @@ fn lock_failures() -> std::sync::MutexGuard<'static, Vec<String>> {
 /// Send every bot its new header rules; while some bot kept its old ones,
 /// retry in the background. The first pass runs before the change
 /// answers, so the answer reports it. The bots still failing after the
-/// retries are listed by `/secrets`. A retry waits without the change
+/// retries are listed by `/secrets`. A retry waits without the refresh
 /// lock, and a newer change ends the older run's retries, so a new change
 /// reaches the bots at once.
 async fn refresh_bot_rules(agent_dir: &Path) {
@@ -964,19 +961,14 @@ async fn refresh_bot_rules(agent_dir: &Path) {
             return;
         }
     };
-    if refresh_pass(&manager, agent_dir, generation, false).await {
+    if refresh_pass(&manager, generation, false).await {
         return;
     }
-    let agent_dir = agent_dir.to_path_buf();
     tokio::spawn(async move {
         for (retry, delay) in RULES_RETRY_DELAYS.into_iter().enumerate() {
             tokio::time::sleep(delay).await;
             let last = retry + 1 == RULES_RETRY_DELAYS.len();
-            // Like the first pass, under the change lock: a change cannot
-            // write new settings while this pass deletes the secrets they
-            // leave unused.
-            let _change = SECRETS_CHANGE.lock().await;
-            if refresh_pass(&manager, &agent_dir, generation, last).await {
+            if refresh_pass(&manager, generation, last).await {
                 return;
             }
         }
@@ -984,11 +976,10 @@ async fn refresh_bot_rules(agent_dir: &Path) {
 }
 
 /// One pass of the refresh run `generation`. True when the run is over:
-/// every bot got its rules (then no bot names a replaced or turned-off
-/// custom secret, so those are deleted), or a newer run started. Runs
-/// under [`SECRETS_CHANGE`], so the settings stay the ones it applied.
-async fn refresh_pass(manager: &BotManager, agent_dir: &Path, generation: u64, last: bool) -> bool {
+/// every bot got its rules, or a newer run started.
+async fn refresh_pass(manager: &BotManager, generation: u64, last: bool) -> bool {
     use std::sync::atomic::Ordering;
+    let _refresh = RULES_REFRESH.lock().await;
     if RULES_GENERATION.load(Ordering::SeqCst) != generation {
         return true;
     }
@@ -1000,28 +991,7 @@ async fn refresh_pass(manager: &BotManager, agent_dir: &Path, generation: u64, l
         }
     }
     *lock_failures() = failures;
-    // Rules this refresh did not reach keep naming the old secrets, so
-    // those stay while such rules are live: a child bot keeps the rules
-    // its parent gave it, and a paused bot that spawns bots keeps the
-    // nested context its next children inherit (rewritten only while it
-    // runs).
-    let unreached = manager.list().iter().any(|bot| match bot.status {
-        BotStatus::Running => !manager.manages(bot),
-        BotStatus::Paused => !manager.manages(bot) || bot.bots,
-        _ => false,
-    });
-    if done && !unreached {
-        delete_unused_secrets(agent_dir).await;
-    }
     done
-}
-
-/// Delete the custom platform secrets no bot names any more. Best effort:
-/// a failure leaves them for the next change.
-async fn delete_unused_secrets(agent_dir: &Path) {
-    if let Err(error) = super::secrets::delete_unused(agent_dir).await {
-        eprintln!("bot secrets: unused platform secrets were not deleted: {error:#}");
-    }
 }
 
 /// The Prime account fingerprint that names its GitHub secrets; empty
