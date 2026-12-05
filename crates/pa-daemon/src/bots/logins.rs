@@ -955,11 +955,10 @@ impl Logins {
                 // The names come from the platform's list, not this
                 // process's memory, so a logout while the daemon was down
                 // is cleaned up too; a failure is retried on the next tick.
-                let owner = self.platform.owner();
                 let names = super::manager::retry(|| self.platform.secret_names()).await?;
                 for name in names
                     .iter()
-                    .filter(|name| is_login_secret_of(name, provider, owner))
+                    .filter(|name| is_login_secret_of(name, provider, self.platform.owner()))
                 {
                     super::manager::retry(|| self.platform.delete_secret(name)).await?;
                     lock(&self.state).pushed.remove(name);
@@ -1173,7 +1172,10 @@ mod tests {
             (format!("{legacy}_ACCOUNT"), codex),
             (token, codex),
             (account, codex),
-            (mcp_secret_name(mcp, "https://alpha.example.org/mcp", "OWNER"), mcp),
+            (
+                mcp_secret_name(mcp, "https://alpha.example.org/mcp", "OWNER"),
+                mcp,
+            ),
             (mcp_secret_name_without_endpoint(mcp, "OWNER"), mcp),
         ] {
             assert!(is_login_secret_of(&name, provider, "OWNER"), "{name}");
@@ -1181,8 +1183,14 @@ mod tests {
         for (name, provider) in [
             (secret_name(codex, "TEAMMATE"), codex),
             (secret_name(ANTHROPIC_PROVIDER_ID, "OWNER"), codex),
-            (mcp_secret_name("mcp:beta", "https://alpha.example.org/mcp", "OWNER"), mcp),
-            (mcp_secret_name(mcp, "https://alpha.example.org/mcp", "TEAMMATE"), mcp),
+            (
+                mcp_secret_name("mcp:beta", "https://alpha.example.org/mcp", "OWNER"),
+                mcp,
+            ),
+            (
+                mcp_secret_name(mcp, "https://alpha.example.org/mcp", "TEAMMATE"),
+                mcp,
+            ),
         ] {
             assert!(!is_login_secret_of(&name, provider, "OWNER"), "{name}");
         }
