@@ -2,5 +2,5 @@
 - Bots: a dropped exec stream reattaches to the same guest process instead of losing its output, and a retried guest command (install, bootstrap) attaches to the first run instead of starting a second copy.
 - Bots: platform reads during resume, restore, boot reconcile and checkpoint pruning are retried on transient errors; a resume on the same version skips the version probe; status polling starts at 500 ms and backs off to 2 s.
 - Bots: a bot run that ends in an error delivers that error instead of an older step; an answer is no longer lost when waking the owner session fails; messages a bot sends its owner while still working arrive right away; bot messages arrive labeled `bot:<name>` as external content.
-- Bots: a logout or an expired login deletes the bot login secrets it wrote; replaced or turned-off `/secrets` values are deleted from the platform once no bot uses them.
+- Bots: a logout or an expired login deletes the bot login secrets it wrote; replaced or turned-off `/secrets` values are deleted from the platform once no bot uses them (kept while a child bot runs or is paused).
 - Bots: deleting a bot stops its sandbox before removing its child bots; a bot with a running child bot is not paused; child rows with an invalid bot id are ignored.

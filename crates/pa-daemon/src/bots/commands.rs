@@ -1000,7 +1000,14 @@ async fn refresh_pass(manager: &BotManager, agent_dir: &Path, generation: u64, l
         }
     }
     *lock_failures() = failures;
-    if done {
+    // A bot's child bot keeps the rules its parent gave it, which this
+    // refresh does not reach: the old secrets stay while one runs or is
+    // paused.
+    if done
+        && !manager.list().iter().any(|bot| {
+            !manager.manages(bot) && matches!(bot.status, BotStatus::Running | BotStatus::Paused)
+        })
+    {
         delete_unused_secrets(agent_dir).await;
     }
     done
