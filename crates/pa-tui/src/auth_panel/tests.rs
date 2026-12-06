@@ -284,6 +284,80 @@ fn the_masked_field_renders_bullets_never_the_secret() {
 }
 
 #[test]
+fn the_masked_field_draws_the_caret_at_the_cursor() {
+    let mut panel = AuthPanel::new("Connect GitHub");
+    panel.mount_paste(
+        "Paste the token for github:",
+        PastePromptTone::Text,
+        PasteStyle::Masked,
+        false,
+        oneshot::channel().0,
+    );
+    for character in "ghp_secretvalue".chars() {
+        panel.handle_key(character.to_string().as_str(), &kb(), &mut sink());
+    }
+    // Two lefts pull the cursor off the value's end: the caret must ride the cursor, not the
+    // end (a mid-value edit needs a visible caret position).
+    panel.handle_key("left", &kb(), &mut sink());
+    panel.handle_key("left", &kb(), &mut sink());
+    let (before, at) = masked_caret_cell(&mut panel, 90);
+    assert_eq!(
+        (&before, &at),
+        (
+            &format!(" {}", "\u{2022}".repeat(13)),
+            &"\u{2022}".to_string()
+        ),
+        "the caret sits on the fourteenth bullet: {before:?} {at:?}"
+    );
+}
+
+#[test]
+fn the_masked_field_scrolls_the_window_around_the_cursor() {
+    let mut panel = AuthPanel::new("Connect GitHub");
+    panel.mount_paste(
+        "Paste the token for github:",
+        PastePromptTone::Text,
+        PasteStyle::Masked,
+        false,
+        oneshot::channel().0,
+    );
+    let secret: String = "a".repeat(30);
+    for character in secret.chars() {
+        panel.handle_key(character.to_string().as_str(), &kb(), &mut sink());
+    }
+    // Walk the cursor back into the middle: the key is longer than the field, so the window
+    // must scroll to keep the caret (on its own bullet) in view.
+    for _ in 0..20 {
+        panel.handle_key("left", &kb(), &mut sink());
+    }
+    let (before, at) = masked_caret_cell(&mut panel, 20);
+    assert_eq!(
+        (&before, &at),
+        (
+            &format!(" {}", "\u{2022}".repeat(8)),
+            &"\u{2022}".to_string()
+        ),
+        "the window centers the cursor (ten of thirty), caret on its own bullet: {before:?} {at:?}"
+    );
+}
+
+/// The masked field row's caret cell: the span content before the reversed caret and the caret
+/// itself (the row that carries the bullet projection).
+fn masked_caret_cell(panel: &mut AuthPanel, width: usize) -> (String, String) {
+    let is_caret = |span: &Span| span.style.add_modifier.contains(Modifier::REVERSED);
+    let row = panel
+        .render(&theme(), width, &kb())
+        .into_iter()
+        .find(|line| {
+            line.iter().any(|span| span.content.contains('\u{2022}')) && line.iter().any(is_caret)
+        })
+        .expect("the masked field row draws a caret");
+    let at = row.iter().position(is_caret).expect("the caret cell");
+    let before: String = row[..at].iter().map(|span| span.content.as_str()).collect();
+    (before, row[at].content.clone())
+}
+
+#[test]
 fn the_team_picker_renders_the_ts_rows() {
     let (mut panel, _answer) = mount_teams(vec![acme(), beta()], Some("team-beta"));
     let rows = frame_text(&mut panel);
