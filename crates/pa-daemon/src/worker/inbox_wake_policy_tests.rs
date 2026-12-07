@@ -498,3 +498,50 @@ async fn a_sole_follow_up_arrival_waits_out_the_debounce() {
     );
     assert_eq!(hold(&worker), Some(start + DEBOUNCE));
 }
+
+#[tokio::test]
+async fn unaccepted_inlined_agent_message_restores_steering_cut_on_queued_arrival() {
+    let (worker, inbox, arrivals, notify) = routing_state();
+    // 1. Admit an agent message and pick it up inline (marks it shown-unaccepted).
+    admit(
+        &worker,
+        &notify,
+        &inbox,
+        &arrivals,
+        pa_core::session_engine::inbox::InboxNotice {
+            class: pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE,
+            sender: Some("peer".to_string()),
+            text: "urgent".to_string(),
+            meta: json!({}),
+        },
+    );
+    {
+        let mut core = worker.core.lock().unwrap();
+        let mut item = core.steering.pop_front().expect("agent message arrival");
+        deliver_inbox_arrival_row_for_route_locked(&mut core, &mut item, &arrivals, &inbox, true);
+        assert!(!core.inbox_shown_unaccepted.is_empty());
+    }
+    // 2. While the turn is still running (unaccepted), a bash-done arrives and
+    //    queues an arrival row stamped `deliversAgentMessage: false` because
+    //    the waiting agent message is excluded via `inbox_shown_unaccepted`.
+    worker.core.lock().unwrap().busy = true;
+    admit(&worker, &notify, &inbox, &arrivals, bash_done(7, 0));
+    {
+        let core = worker.core.lock().unwrap();
+        assert!(
+            !steering_cuts_run(&core, Some(&inbox)),
+            "while agent message is shown-unaccepted, bash-done row is background wake"
+        );
+    }
+    // 3. The turn aborts before accepting the inlined row -> clearing
+    //    `inbox_shown_unaccepted` must restore `deliversAgentMessage: true` on
+    //    the queued arrival row so it cuts the next busy turn!
+    {
+        let mut core = worker.core.lock().unwrap();
+        crate::worker::queue::clear_unaccepted_shown_inbox_items_locked(&mut core, Some(&inbox));
+        assert!(
+            steering_cuts_run(&core, Some(&inbox)),
+            "queued arrival row must cut a busy turn once unaccepted agent message remains waiting"
+        );
+    }
+}

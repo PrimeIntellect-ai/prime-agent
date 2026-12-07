@@ -1303,7 +1303,15 @@ impl TurnRunner {
                 }
             }
             // An arrival row the turn never accepted leaves its shown items waiting.
-            core.inbox_shown_unaccepted.clear();
+            let inbox_for_clear = self
+                .inbox_engine
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+                .and_then(|engine| engine.inbox());
+            crate::worker::queue::clear_unaccepted_shown_inbox_items_locked(
+                &mut core,
+                inbox_for_clear.as_ref(),
+            );
             let more_queued = !core.steering.is_empty() || !core.follow_up.is_empty();
             // Publish the note clear and idle transition atomically to
             // roster readers, which capture core then the engine note.

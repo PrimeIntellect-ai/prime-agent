@@ -979,10 +979,13 @@ pub(crate) fn refresh_inbox_wake_rows_locked(
             .chain(follow_up.iter_mut())
             .filter(|item| item.queue_key.as_deref() == Some(INBOX_ARRIVAL_QUEUE_KEY))
         {
-            if item.message != text || item.preview.as_deref() != Some(preview.as_str()) {
-                let carried = arrival_delivers_agent_message(item);
-                let delivers_agent_message =
-                    batch_delivers_agent_message(&batch, carried, inbox, &shown);
+            let carried = arrival_delivers_agent_message(item);
+            let delivers_agent_message =
+                batch_delivers_agent_message(&batch, carried, inbox, &shown);
+            if item.message != text
+                || item.preview.as_deref() != Some(preview.as_str())
+                || delivers_agent_message != carried
+            {
                 rerender_inbox_notice(
                     item,
                     &text,
@@ -1084,6 +1087,45 @@ pub(crate) fn deliver_inbox_arrival_row_for_route_locked(
     );
     item.preview = Some(preview);
     core_guard.inbox_shown_unaccepted = shown;
+}
+
+/// Clear `inbox_shown_unaccepted` when a turn settles without accepting an
+/// inlined arrival row; if any cleared id is an agent message still waiting in
+/// the durable inbox, re-enable `deliversAgentMessage` on queued arrival rows
+/// so they are no longer stuck as background wakes.
+pub(crate) fn clear_unaccepted_shown_inbox_items_locked(
+    core_guard: &mut SessionCore,
+    inbox: Option<&std::sync::Arc<pa_core::session_engine::inbox::SessionInbox>>,
+) {
+    let cleared = std::mem::take(&mut core_guard.inbox_shown_unaccepted);
+    if cleared.is_empty() {
+        return;
+    }
+    let Some(inbox) = inbox else {
+        return;
+    };
+    let still_waiting_agent_message = inbox.waiting_messages().iter().any(|message| {
+        message.class == pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE
+            && cleared.contains(&message.id)
+    });
+    if !still_waiting_agent_message {
+        return;
+    }
+    for item in core_guard
+        .steering
+        .iter_mut()
+        .chain(core_guard.follow_up.iter_mut())
+        .filter(|item| item.queue_key.as_deref() == Some(INBOX_ARRIVAL_QUEUE_KEY))
+    {
+        if let Some(details) = item
+            .custom_message
+            .as_mut()
+            .and_then(|row| row.get_mut("details"))
+            .and_then(Value::as_object_mut)
+        {
+            details.insert("deliversAgentMessage".to_string(), json!(true));
+        }
+    }
 }
 
 /// Withdraw the items the delivered arrival row showed, once its
