@@ -795,17 +795,33 @@ impl RlmSubagentHost for SupervisorChildSessions {
             }
             let mut results = Vec::with_capacity(records.len());
             if wait_any && timeout_ms > 0 {
+                // Nothing selected can ever settle: the selected set is
+                // fixed at entry (a later spawn cannot join it), so an
+                // empty selection answers its empty snapshot at once
+                // instead of parking on the settle barrier for the whole
+                // timeout.
+                if records.is_empty() && deleted_results.is_empty() {
+                    return Ok(Vec::new());
+                }
                 // The first settlement wins: a selected target that is
                 // already settled answers at once, and a running one parks
                 // on the settle barrier — waking on the FIRST settlement
                 // notification instead of waiting out every target.
-                for record in &records {
-                    this.refresh_record(record).await;
-                }
                 while !any_selected_settled(&records, deleted_results.len()).await {
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
                         break;
+                    }
+                    // The refresh pass re-reads every selected child, each
+                    // round trip bounded by the collect deadline: a stalled
+                    // worker cannot push the collect past `timeout_ms` while
+                    // another selected child is already settled.
+                    for record in &records {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        let _ = tokio::time::timeout(remaining, this.refresh_record(record)).await;
                     }
                     // The wake registers before the re-check: a settle that
                     // lands between the refresh pass and this registration
@@ -818,9 +834,6 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     }
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     let _ = tokio::time::timeout(remaining, notified.as_mut()).await;
-                    for record in &records {
-                        this.refresh_record(record).await;
-                    }
                 }
                 for record in &records {
                     let result = {

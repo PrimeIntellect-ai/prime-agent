@@ -333,6 +333,33 @@ _SPAWN_MANY_KWARGS = frozenset(
     }
 )
 
+# The thinking levels `spawn` accepts, mirrored from the host's
+# `rlm.run` validation so `spawn_many` can preflight them locally.
+_THINKING_LEVELS = frozenset(
+    {"off", "minimal", "low", "medium", "high", "xhigh", "max"}
+)
+
+
+def _validate_spawn_spec(index: int, spec: Mapping[str, Any]) -> None:
+    """Preflight one ``spawn_many`` spec's optional kwargs.
+
+    Mirrors the locally checkable constraints of the host's ``rlm.run``
+    validation (types and values, nothing that needs the daemon), so an
+    invalid spec fails the whole batch before the first spawn runs.
+    """
+    for kwarg in ("model", "thinking", "cwd"):
+        value = spec.get(kwarg)
+        if value is not None and (not isinstance(value, str) or not value.strip()):
+            raise TypeError(f"specs[{index}] {kwarg} must be a non-empty str")
+    thinking = spec.get("thinking")
+    if thinking is not None and thinking.strip().lower() not in _THINKING_LEVELS:
+        raise TypeError(
+            f"specs[{index}] thinking must be one of: {', '.join(sorted(_THINKING_LEVELS))}"
+        )
+    kind = spec.get("kind")
+    if kind is not None and kind != "decision":
+        raise TypeError(f'specs[{index}] kind must be "decision" when given')
+
 
 async def spawn_many(
     specs: Sequence[Mapping[str, Any]],
@@ -343,10 +370,12 @@ async def spawn_many(
 
     Each spec is a mapping with the required ``prompt`` and ``name`` plus
     any ``spawn`` keyword (``model``, ``thinking``, ``cwd``, ``kind``).
-    Every spec is validated before the first spawn runs. At most
+    Every spec — optional kwargs and name uniqueness within the batch
+    included — is validated before the first spawn runs. At most
     ``max_concurrency`` spawns are in flight at once, the returned handles
     keep the input order, and a failed spawn raises (errors are never
-    swallowed).
+    swallowed) after the still-pending spawns are cancelled, so a failure
+    never admits further children without returned handles.
     """
     if isinstance(specs, (str, bytes)) or not isinstance(specs, Sequence):
         raise TypeError(f"specs must be a sequence of mappings, got {type(specs).__name__}")
@@ -359,6 +388,7 @@ async def spawn_many(
     specs = list(specs)
     if not specs:
         raise ValueError("specs must not be empty")
+    names: set[str] = set()
     for index, spec in enumerate(specs):
         if not isinstance(spec, Mapping):
             raise TypeError(f"specs[{index}] must be a mapping, got {type(spec).__name__}")
@@ -369,15 +399,47 @@ async def spawn_many(
             raise TypeError(f"specs[{index}] prompt must be str")
         if not isinstance(spec.get("name"), str) or not spec["name"]:
             raise TypeError(f"specs[{index}] name must be a non-empty str")
+        _validate_spawn_spec(index, spec)
+        name = spec["name"].strip()
+        if name in names:
+            raise ValueError(
+                f"specs[{index}] duplicates the spawn name {name!r}; names must be unique within the batch"
+            )
+        names.add(name)
     semaphore = asyncio.Semaphore(max_concurrency)
+    failed = False
 
     async def spawn_one(spec: Mapping[str, Any]) -> RLMSpawnHandle:
+        nonlocal failed
+        # The gate reads before and after the semaphore: once one spawn
+        # failed, a coroutine still waiting on a slot must not admit
+        # another child, and one that just acquired it must not either.
+        if failed:
+            raise RuntimeError("spawn_many stopped: an earlier spawn failed")
         async with semaphore:
-            return await spawn(**spec)
+            if failed:
+                raise RuntimeError("spawn_many stopped: an earlier spawn failed")
+            try:
+                return await spawn(**spec)
+            except BaseException:
+                failed = True
+                raise
 
-    # gather keeps the input order and raises the first failure; the
-    # remaining spawns already admitted keep running as ordinary children.
-    return list(await asyncio.gather(*(spawn_one(spec) for spec in specs)))
+    tasks = [asyncio.ensure_future(spawn_one(spec)) for spec in specs]
+    try:
+        # gather keeps the input order and raises the first failure; the
+        # spawns already admitted keep running as ordinary children.
+        return list(await asyncio.gather(*tasks))
+    except BaseException:
+        # The first failure stops the batch: every remaining task —
+        # semaphore waiters included — is cancelled and awaited, so a
+        # failed spawn never leaves later coroutines admitting more
+        # `rlm.run` requests without returned handles.
+        failed = True
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
 
 
 def _model_from_payload(payload: Any) -> RLMModel:

@@ -2196,6 +2196,7 @@ async fn collect_with_a_timeout_waits_for_a_running_grandchild() {
 /// `follow_up`).
 fn sessions_with_independent_children(
     running: Vec<(&'static str, Arc<AtomicBool>)>,
+    stalled: &'static [&'static str],
 ) -> SupervisorChildSessions {
     let socket = std::env::temp_dir().join(format!(
         "pa-rlm-wait-any-{}.sock",
@@ -2240,17 +2241,25 @@ fn sessions_with_independent_children(
                         .find(|(known, _)| known == &target)
                         .map(|(_, flag)| Arc::clone(flag));
                     let response = match command_type {
-                        "get_state" => response_success(
-                            Some(&id),
-                            command_type,
-                            Some(json!({
-                                "isStreaming": flag
-                                    .as_ref()
-                                    .is_some_and(|flag| flag.load(Ordering::SeqCst)),
-                                "hasRunningSubagents": false,
-                                "sessionActions": { "queuedCount": 0 },
-                            })),
-                        ),
+                        "get_state" => {
+                            if stalled.contains(&target.as_str()) {
+                                // A stalled worker: the round trip never
+                                // answers, so a caller that blocks behind it
+                                // hangs until its own timeout.
+                                continue;
+                            }
+                            response_success(
+                                Some(&id),
+                                command_type,
+                                Some(json!({
+                                    "isStreaming": flag
+                                        .as_ref()
+                                        .is_some_and(|flag| flag.load(Ordering::SeqCst)),
+                                    "hasRunningSubagents": false,
+                                    "sessionActions": { "queuedCount": 0 },
+                                })),
+                            )
+                        }
                         "wait_for_idle" => {
                             if let Some(flag) = flag {
                                 while flag.load(Ordering::SeqCst) {
@@ -2316,10 +2325,13 @@ async fn push_flagged_child(sessions: &SupervisorChildSessions, child_id: &str, 
 async fn collect_wait_any_returns_on_the_first_settlement() {
     let running_a = Arc::new(AtomicBool::new(true));
     let running_b = Arc::new(AtomicBool::new(true));
-    let sessions = sessions_with_independent_children(vec![
-        ("wait-a", Arc::clone(&running_a)),
-        ("wait-b", Arc::clone(&running_b)),
-    ]);
+    let sessions = sessions_with_independent_children(
+        vec![
+            ("wait-a", Arc::clone(&running_a)),
+            ("wait-b", Arc::clone(&running_b)),
+        ],
+        &[],
+    );
     push_flagged_child(&sessions, "sub-a", "wait-a").await;
     push_flagged_child(&sessions, "sub-b", "wait-b").await;
 
@@ -2368,10 +2380,13 @@ async fn collect_wait_any_returns_on_the_first_settlement() {
 async fn collect_wait_any_false_waits_for_every_selected_child() {
     let running_a = Arc::new(AtomicBool::new(true));
     let running_b = Arc::new(AtomicBool::new(true));
-    let sessions = sessions_with_independent_children(vec![
-        ("wait-a", Arc::clone(&running_a)),
-        ("wait-b", Arc::clone(&running_b)),
-    ]);
+    let sessions = sessions_with_independent_children(
+        vec![
+            ("wait-a", Arc::clone(&running_a)),
+            ("wait-b", Arc::clone(&running_b)),
+        ],
+        &[],
+    );
     push_flagged_child(&sessions, "sub-a", "wait-a").await;
     push_flagged_child(&sessions, "sub-b", "wait-b").await;
 
@@ -2401,6 +2416,63 @@ async fn collect_wait_any_false_waits_for_every_selected_child() {
         .expect("the last settlement answers the collect")
         .expect("collect wait-for-all");
     assert!(results.iter().all(|row| row.settled));
+}
+
+/// `wait_any=true` with nothing selected answers at once: no live child,
+/// no deleted tombstone — the selected set is fixed at entry, so no later
+/// spawn can settle the wait and the collect must not wait out the
+/// timeout for an empty snapshot.
+#[tokio::test]
+async fn collect_wait_any_without_selected_targets_returns_before_the_timeout() {
+    let sessions = sessions_with_independent_children(vec![], &[]);
+
+    let started = Instant::now();
+    let results = sessions
+        .collect(vec![], 60_000, true)
+        .await
+        .expect("collect wait_any with nothing selected");
+    assert!(results.is_empty());
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "collect(vec![], wait_any=true) waited {:?} with nothing selected",
+        started.elapsed()
+    );
+}
+
+/// `wait_any=true` answers an already-settled child without blocking
+/// behind a stalled sibling worker: the cached settlement check runs
+/// before any refresh, and every refresh inside the wait loop is bounded
+/// by the collect deadline.
+#[tokio::test]
+async fn collect_wait_any_answers_a_settled_child_behind_a_stalled_worker() {
+    let running_a = Arc::new(AtomicBool::new(false));
+    let sessions =
+        sessions_with_independent_children(vec![("wait-a", Arc::clone(&running_a))], &["stall-b"]);
+    push_flagged_child(&sessions, "sub-a", "wait-a").await;
+    push_flagged_child(&sessions, "sub-b", "stall-b").await;
+    // sub-a settled before the collect starts; sub-b's worker never
+    // answers a get_state round trip.
+    sessions.settle_test_child("wait-a").await;
+
+    let started = Instant::now();
+    let results = sessions
+        .collect(vec!["sub-a".to_string(), "sub-b".to_string()], 2_000, true)
+        .await
+        .expect("collect wait_any behind a stalled worker");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "wait_any waited {:?} behind a stalled worker while a selected child was already settled",
+        started.elapsed()
+    );
+    let by_id = |id: &str| {
+        results
+            .iter()
+            .find(|row| row.rlm_child_id == id)
+            .unwrap_or_else(|| panic!("missing {id} in {results:?}"))
+    };
+    assert_eq!(by_id("sub-a").status, "done");
+    assert!(by_id("sub-a").settled);
+    assert_eq!(by_id("sub-b").status, "running");
 }
 
 /// Wait until the settle watcher parks in the child's subtree idle wait.

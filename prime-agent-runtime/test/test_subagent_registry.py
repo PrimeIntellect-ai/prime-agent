@@ -727,3 +727,63 @@ class RlmSpawnManyTest(unittest.TestCase):
                         ]
                     )
                 )
+
+    def test_preflights_optional_kwargs_before_any_spawn_runs(self) -> None:
+        # With max_concurrency=1 an invalid later spec must fail the whole
+        # batch before the earlier child is ever admitted.
+        bad_specs = [
+            [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "worker-1", "cwd": 123}],
+            [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "worker-1", "cwd": "  "}],
+            [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "worker-1", "model": 7}],
+            [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "worker-1", "model": " "}],
+            [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "worker-1", "thinking": 3}],
+            [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "worker-1", "thinking": "sideways"}],
+            [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "worker-1", "kind": "worker"}],
+        ]
+        for specs in bad_specs:
+            with self.subTest(specs=specs):
+                host_request = AsyncMock()
+                with patch.object(rlm_module, "host_request", host_request):
+                    with self.assertRaisesRegex(TypeError, r"specs\[1\]"):
+                        asyncio.run(rlm_module.spawn_many(specs, max_concurrency=1))
+                host_request.assert_not_awaited()
+
+    def test_rejects_duplicate_names_before_any_spawn_runs(self) -> None:
+        host_request = AsyncMock()
+        specs = [
+            {"prompt": "task 0", "name": "worker-0"},
+            {"prompt": "task 1", "name": "worker-0"},
+        ]
+
+        with patch.object(rlm_module, "host_request", host_request):
+            with self.assertRaisesRegex(ValueError, "duplicates the spawn name"):
+                asyncio.run(rlm_module.spawn_many(specs, max_concurrency=1))
+
+        host_request.assert_not_awaited()
+
+    def test_cancels_waiting_spawns_after_a_failure(self) -> None:
+        # max_concurrency=1 keeps the order deterministic: worker-0 is
+        # admitted, worker-1 fails, and the semaphore-waiting worker-2
+        # must never issue another rlm.run request.
+        calls: list[str] = []
+
+        async def host_request(request_type: str, payload: dict | None = None) -> dict:
+            name = payload["kwargs"]["name"]
+            calls.append(name)
+            if name == "worker-1":
+                raise RuntimeError("spawn refused")
+            await asyncio.sleep(0.01)
+            return self._handle(payload["kwargs"])
+
+        async def scenario() -> list[str]:
+            specs = [{"prompt": f"task {index}", "name": f"worker-{index}"} for index in range(4)]
+            with patch.object(rlm_module, "host_request", host_request):
+                with self.assertRaisesRegex(RuntimeError, "spawn refused"):
+                    await rlm_module.spawn_many(specs, max_concurrency=1)
+            # Give any surviving coroutine a chance to (wrongly) admit
+            # another child after the failure surfaced.
+            await asyncio.sleep(0.05)
+            return list(calls)
+
+        observed = asyncio.run(scenario())
+        self.assertEqual(observed, ["worker-0", "worker-1"])
