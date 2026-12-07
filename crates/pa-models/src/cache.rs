@@ -20,6 +20,19 @@ pub const PUBLIC_SCOPE: &str = "public";
 /// Parser turning a fetched payload into the cache's value type.
 pub type CatalogParse<T> = Arc<dyn Fn(&serde_json::Value, &str) -> Result<T, String> + Send + Sync>;
 
+/// Why the cache is invoking its parser: callers that emit one-shot fetch
+/// diagnostics log only on [`ParseOrigin::FreshFetch`], never on disk reloads
+/// or in-memory reparses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParseOrigin {
+    Disk,
+    Reparse,
+    FreshFetch,
+}
+
+pub(crate) type OriginCatalogParse<T> =
+    Arc<dyn Fn(&serde_json::Value, &str, ParseOrigin) -> Result<T, String> + Send + Sync>;
+
 #[derive(Clone)]
 struct Snapshot<T> {
     scope: String,
@@ -111,7 +124,7 @@ pub struct CatalogCache<T> {
     url: Arc<str>,
     cache_path: Option<PathBuf>,
     fetcher: Arc<CatalogFetcher>,
-    parse: CatalogParse<T>,
+    parse: OriginCatalogParse<T>,
     state: Mutex<CacheState<T>>,
 }
 
@@ -131,6 +144,20 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
         cache_path: Option<PathBuf>,
         fetcher: Arc<CatalogFetcher>,
         parse: CatalogParse<T>,
+    ) -> Self {
+        Self::with_origin_parse(
+            url,
+            cache_path,
+            fetcher,
+            Arc::new(move |payload, scope, _origin| parse(payload, scope)),
+        )
+    }
+
+    pub(crate) fn with_origin_parse(
+        url: &str,
+        cache_path: Option<PathBuf>,
+        fetcher: Arc<CatalogFetcher>,
+        parse: OriginCatalogParse<T>,
     ) -> Self {
         Self {
             url: Arc::from(url),
@@ -210,7 +237,7 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
                 state.snapshot_generation,
             )
         };
-        let Ok(models) = (self.parse)(&payload, &scope) else {
+        let Ok(models) = (self.parse)(&payload, &scope, ParseOrigin::Reparse) else {
             return;
         };
         let mut state = self.state.lock().unwrap();
@@ -401,7 +428,7 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
                         );
                     }
                 };
-                let models = match (self.parse)(&payload, scope) {
+                let models = match (self.parse)(&payload, scope, ParseOrigin::FreshFetch) {
                     Ok(models) => models,
                     Err(error) => {
                         return RefreshResult::err(
@@ -490,7 +517,7 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
         if stored.url.as_str() != self.url.as_ref() || stored.scope != scope {
             return Err("catalog cache belongs to another source or scope".into());
         }
-        let models = (self.parse)(&stored.payload, scope)?;
+        let models = (self.parse)(&stored.payload, scope, ParseOrigin::Disk)?;
         Ok(Snapshot {
             scope: stored.scope,
             fetched_at: stored.fetched_at,
@@ -632,6 +659,93 @@ mod tests {
         assert!(
             leftovers.is_empty(),
             "temp files left behind: {leftovers:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn origin_parse_marks_only_fresh_fetches_not_disk_304_or_reparse() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let body = r#"{"items":[1]}"#;
+            let ok_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let not_mod_resp = "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string();
+            let responses = [ok_resp, not_mod_resp];
+            for response in responses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                stream.write_all(response.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("catalog.json");
+        let url = format!("http://{addr}/catalog");
+        let origins: Arc<Mutex<Vec<ParseOrigin>>> = Arc::new(Mutex::new(Vec::new()));
+        let make_cache = |origins: Arc<Mutex<Vec<ParseOrigin>>>| {
+            let parse: OriginCatalogParse<Vec<u64>> = Arc::new(move |payload, _scope, origin| {
+                origins.lock().unwrap().push(origin);
+                let items = payload
+                    .get("items")
+                    .and_then(serde_json::Value::as_array)
+                    .ok_or_else(|| "missing items".to_string())?;
+                Ok(items.iter().filter_map(serde_json::Value::as_u64).collect())
+            });
+            CatalogCache::with_origin_parse(
+                &url,
+                Some(cache_path.clone()),
+                Arc::new(CatalogFetcher::new()),
+                parse,
+            )
+        };
+
+        let cache = make_cache(Arc::clone(&origins));
+        let fresh = cache
+            .refresh(
+                PUBLIC_SCOPE,
+                RefreshOptions {
+                    force: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("200 fresh");
+        assert_eq!(fresh, vec![1]);
+
+        let not_modified = cache
+            .refresh(
+                PUBLIC_SCOPE,
+                RefreshOptions {
+                    force: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("304 keeps snapshot");
+        assert_eq!(not_modified, vec![1]);
+
+        cache.reparse();
+
+        let reloaded = make_cache(Arc::clone(&origins));
+        assert_eq!(reloaded.get(PUBLIC_SCOPE), Some(vec![1]));
+        server.await.unwrap();
+
+        assert_eq!(
+            *origins.lock().unwrap(),
+            vec![
+                ParseOrigin::FreshFetch,
+                ParseOrigin::Reparse,
+                ParseOrigin::Disk,
+            ]
         );
     }
 }
