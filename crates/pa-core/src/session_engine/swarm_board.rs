@@ -7,10 +7,12 @@
 //! upserts in place with a fresh `seq`), expiring claims (one owner per
 //! key, atomic under the exclusive file lock), and one vote per session
 //! per proposal with tallies.
-//! Every mutation runs under a [`LockDir`] on the board file and persists
-//! through [`atomic_write_with`](crate::settings::storage::atomic_write_with),
-//! so concurrent processes never lose updates; read paths take the same lock
-//! but never write.
+//! Every mutation runs under an exclusive OS advisory lock on a sidecar of
+//! the board file and persists through
+//! [`atomic_write_with`](crate::settings::storage::atomic_write_with), so
+//! concurrent processes never lose updates; read paths take the same lock
+//! but never write. The OS releases the lock on process death, so no
+//! stale-lock reclamation exists to race a live holder.
 //!
 //! The board file lives at the ROOT session's artifact dir
 //! (`<agent-dir>/session-artifacts/<root-session-id>/swarm-board.json`):
@@ -31,7 +33,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::kernel::shared::{host_handler, HostRequestHandlers};
-use crate::platform::LockDir;
 use crate::settings::storage::{atomic_write_with, AtomicWriteOptions};
 
 /// The board file's name inside the root session's artifact dir.
@@ -44,13 +45,8 @@ pub const SWARM_BOARD_MAX_POSTS: usize = 2_000;
 /// Upper bound for one `rlm.board.read` page.
 pub const SWARM_BOARD_READ_LIMIT_MAX: usize = 500;
 
-/// A board lock older than this whose owner record is missing or dead is
-/// treated as abandoned (a crashed holder) and reclaimed; a live owner
-/// holds indefinitely, so a slow operation can never lose its lock.
-const SWARM_BOARD_LOCK_STALE: Duration = Duration::from_secs(10);
-
-/// Contention retry for the exclusive board lock: fresh foreign locks are
-/// retried for at most ~5s before the request fails.
+/// Contention retry for the exclusive board lock: a held lock is retried
+/// for at most ~5s before the request fails.
 const SWARM_BOARD_LOCK_ATTEMPTS: u32 = 200;
 const SWARM_BOARD_LOCK_INTERVAL: Duration = Duration::from_millis(25);
 
@@ -183,19 +179,36 @@ impl BoardAuthor {
 pub type BoardAuthorResolver =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = BoardAuthor> + Send>> + Send + Sync>;
 
-/// A resolver over the live session manager: each board request reads the
-/// manager's current session name, so `rlm.rename` is reflected on later
-/// posts, claims, and votes.
+/// A resolver over the live session state: each board request reads the
+/// current session name, so `rlm.rename` is reflected on later posts,
+/// claims, and votes. The durable session file's latest `session_info`
+/// row is authoritative (a daemon worker's rename writes it through the
+/// worker's own store, which a pathless engine manager never sees); the
+/// manager's in-memory rows answer when the file carries no name.
 #[must_use]
 pub fn live_board_author(
     session: Arc<tokio::sync::Mutex<crate::session::manager::SessionManager>>,
+    session_file: Option<PathBuf>,
     session_id: String,
 ) -> BoardAuthorResolver {
     Arc::new(move || {
         let session = Arc::clone(&session);
+        let session_file = session_file.clone();
         let session_id = session_id.clone();
         Box::pin(async move {
-            let name = session.lock().await.get_session_name();
+            let durable = match session_file {
+                Some(file) => tokio::task::spawn_blocking(move || {
+                    crate::session::manager::read_latest_session_name(&file)
+                })
+                .await
+                .ok()
+                .flatten(),
+                None => None,
+            };
+            let name = match durable {
+                Some(name) => Some(name),
+                None => session.lock().await.get_session_name(),
+            };
             BoardAuthor { name, session_id }
         })
     })
@@ -235,6 +248,32 @@ pub fn swarm_board_path(session_file: Option<&Path>) -> Option<PathBuf> {
 
 // The locked file discipline
 
+/// The board's exclusive cross-process lock: an OS advisory lock
+/// ([`crate::platform::try_lock_exclusive`]) on a sidecar file, held by
+/// the guard's open file description. The OS releases it when the fd
+/// closes or the process dies, so there is no stale-lock reclamation
+/// path at all — a slow holder can never lose its lock to a reclaimer,
+/// and no reclaimer can ever delete a successor's lock.
+struct BoardLock {
+    /// The locked fd; the field's drop releases the OS lock with it.
+    file: std::fs::File,
+}
+
+impl Drop for BoardLock {
+    fn drop(&mut self) {
+        // Closing the fd releases the lock; the explicit unlock keeps the
+        // release visible in code.
+        let _ = crate::platform::unlock_file(&self.file);
+    }
+}
+
+/// The advisory-lock sidecar path for one board file.
+fn board_lock_path(board: &Path) -> PathBuf {
+    let mut path = board.as_os_str().to_os_string();
+    path.push(".flock");
+    PathBuf::from(path)
+}
+
 /// Load the board under a held lock: a missing file is a fresh board; a
 /// malformed file is an explicit error, never a silent reset.
 fn load_board(board: &Path) -> anyhow::Result<BoardStore> {
@@ -247,39 +286,61 @@ fn load_board(board: &Path) -> anyhow::Result<BoardStore> {
     }
 }
 
-/// Acquire the board's exclusive cross-process lock. The parent (the
-/// session's artifact dir) is created first, so the very first request on
-/// a fresh root session — a read as much as a write — never fails with
-/// `NotFound` on the missing directory. The lock is owned (a live PID
-/// rides its owner record), so a slow holder is never reclaimed as stale;
-/// only a missing or dead owner is.
-fn lock_board(board: &Path) -> anyhow::Result<LockDir> {
+/// Acquire the board's exclusive cross-process OS advisory lock. The
+/// parent (the session's artifact dir) is created first, so the very
+/// first request on a fresh root session — a read as much as a write —
+/// never fails with `NotFound` on the missing directory.
+fn lock_board(board: &Path) -> anyhow::Result<BoardLock> {
     if let Some(parent) = board.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    LockDir::acquire_owned_retrying(
-        board,
-        SWARM_BOARD_LOCK_STALE,
-        SWARM_BOARD_LOCK_ATTEMPTS,
-        SWARM_BOARD_LOCK_INTERVAL,
-    )
-    .map_err(|error| anyhow::anyhow!("lock swarm board {}: {error}", board.display()))
+    let lock_path = board_lock_path(board);
+    // The sidecar holds no content — the OS lock rides the open file
+    // description — so an existing file is never truncated.
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|error| {
+            anyhow::anyhow!("open swarm board lock {}: {error}", lock_path.display())
+        })?;
+    // Contention (WouldBlock) waits out the retry budget; any other error
+    // surfaces immediately as the lock-acquisition failure.
+    for attempt in 1..=SWARM_BOARD_LOCK_ATTEMPTS {
+        match crate::platform::try_lock_exclusive(&file) {
+            Ok(()) => return Ok(BoardLock { file }),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) => {
+                return Err(anyhow::anyhow!(
+                    "lock swarm board {}: {error}",
+                    board.display()
+                ));
+            }
+        }
+        if attempt < SWARM_BOARD_LOCK_ATTEMPTS {
+            std::thread::sleep(SWARM_BOARD_LOCK_INTERVAL);
+        }
+    }
+    Err(anyhow::anyhow!(
+        "lock swarm board {}: locked by a live holder",
+        board.display()
+    ))
 }
 
 /// Run one mutation under the exclusive lock and persist the result. The
-/// ownership check right before the persist is the stale-lock guard: if
-/// the lock was somehow lost mid-operation, the mutation fails instead of
-/// clobbering a newer commit with this stale store.
+/// OS advisory lock rides the guard's open fd until it drops, so the
+/// mutation cannot race another holder: no reclamation path exists to
+/// strip a live lock mid-operation.
 fn update_board<T>(
     board: &Path,
     operation: impl FnOnce(&mut BoardStore, i64) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let lock = lock_board(board)?;
+    let _lock = lock_board(board)?;
     let now = now_ms();
     let mut store = load_board(board)?;
     let result = operation(&mut store, now)?;
-    lock.ensure_owned()
-        .map_err(|error| anyhow::anyhow!("lock swarm board {}: {error}", board.display()))?;
     let content = serde_json::to_string(&store)?;
     atomic_write_with(board, &content, AtomicWriteOptions::default())?;
     Ok(result)
@@ -879,24 +940,44 @@ mod tests {
         assert!(board.is_file(), "the board file was created");
     }
 
-    /// The board lock is owned: it records its live owner, so a slow holder
-    /// is never reclaimed as stale, and the ownership check guards the
-    /// persist.
+    /// The board lock is an OS advisory lock on a sidecar file: a rival
+    /// open contends while the guard holds it, and the lock releases on
+    /// drop. There is no stale-lock reclamation to race a live holder.
     #[test]
-    fn board_lock_records_its_live_owner() {
+    fn board_lock_is_an_os_advisory_lock_without_reclaim() {
         let dir = tempfile::TempDir::new().unwrap();
         let board = dir.path().join(SWARM_BOARD_FILE_NAME);
+        let lock_path = board_lock_path(&board);
         {
-            let lock = lock_board(&board).unwrap();
-            let lock_dir = crate::platform::LockDir::path_for(&board);
+            let _lock = lock_board(&board).unwrap();
             assert!(
-                lock_dir.join("owner").is_file(),
-                "the board lock records its live owner"
+                lock_path.is_file(),
+                "the advisory-lock sidecar exists beside the board file"
             );
-            lock.ensure_owned().unwrap();
+            // A second open contends: the OS lock rides the guard's open
+            // file description, held until the guard drops.
+            let rival = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .unwrap();
+            assert_eq!(
+                crate::platform::try_lock_exclusive(&rival)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::WouldBlock,
+                "a live holder is never reclaimable: the rival must contend"
+            );
         }
-        // Released on drop: a fresh acquisition succeeds.
+        // Released on drop: a fresh acquisition succeeds, and a rival
+        // open no longer contends once that acquisition drops too.
         drop(lock_board(&board).unwrap());
+        let rival = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        crate::platform::try_lock_exclusive(&rival).unwrap();
     }
 
     /// The post cap keeps the newest posts and `latest_seq` keeps counting.
