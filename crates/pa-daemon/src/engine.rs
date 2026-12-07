@@ -184,6 +184,17 @@ pub trait SessionEngine: Send + Sync {
         Box::pin(async { None })
     }
 
+    /// Whether a settled refinement outcome is still owed to the session:
+    /// parked for the runner's idle-boundary apply, or mid-apply/mid-emit.
+    /// `Worker::wait_until_idle` and `wait_until_quiescent` hold on this debt.
+    fn refine_outcome_owed(&self) -> bool {
+        false
+    }
+
+    /// Release one owed refinement outcome after the runner has emitted its
+    /// durable rows and event.
+    fn clear_refine_outcome_owed(&self) {}
+
     /// Run one branch summary (`navigate_tree` with `summarize`): summarize
     /// the abandoned branch's entries; the engine owns the model call.
     fn run_branch_summary(
@@ -393,6 +404,13 @@ pub trait SessionEngine: Send + Sync {
         None
     }
 
+    /// Whether a delivered inbox arrival row may inline items
+    /// (`agent_inbox::allow_inline_delivery`); engines without inbox
+    /// routing inline.
+    fn inbox_allows_inline(&self) -> bool {
+        true
+    }
+
     /// Clears the stored note at the run boundary; engines without a note
     /// store do nothing.
     fn clear_progress_note(&self) {}
@@ -439,6 +457,21 @@ pub trait SessionEngine: Send + Sync {
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<Value>> + Send + '_>> {
         Box::pin(async { Vec::new() })
+    }
+
+    /// Fold this session's semantic-edge ledger (and any descendant child
+    /// ledgers) into a Verifiers `SemanticEdgeSet`.
+    fn semantic_edges_export(
+        &self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = pa_core::session_engine::semantic_edges::SemanticEdgeSet,
+                > + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async { pa_core::session_engine::semantic_edges::SemanticEdgeSet::default() })
     }
 
     /// The connection-surface command catalog: prompt templates, then

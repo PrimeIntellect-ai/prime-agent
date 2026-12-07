@@ -30,10 +30,11 @@ pub const KERNEL_ABORT_GRACE_MS: u64 = 1_000;
 pub const KERNEL_BUSY_REUSE_WAIT_MS: u64 = 5_000;
 pub const KERNEL_BUSY_INTERRUPT_INTERVAL_MS: u64 = 500;
 /// How long a wait whose wake level was already pending at the write
-/// settles for before detaching: a quick cell answers its own tool result
-/// inline (one model turn saved), while a long cell backgrounds promptly
-/// and the steer proceeds.
-pub const KERNEL_LEVEL_WAKE_SETTLE_MS: u64 = 250;
+/// settles for before detaching: a quick cell (including one doing a quick
+/// host RPC such as `await rlm.inbox.read()` under CPU/disk load) answers its
+/// own tool result inline (one model turn saved), while a long cell still
+/// backgrounds promptly (< 1s) and the steer proceeds.
+pub const KERNEL_LEVEL_WAKE_SETTLE_MS: u64 = 750;
 pub const MAX_LATE_SENT_AGENT_MESSAGE_HANDLERS: usize = 256;
 pub const KERNEL_BUSY_AFTER_INTERRUPT_MESSAGE: &str = "The Python kernel is still running the previously interrupted cell. Wait and try again, or kill the kernel to start fresh.";
 /// The message when a state request or the runtime bootstrap cannot start

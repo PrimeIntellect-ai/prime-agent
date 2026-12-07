@@ -242,6 +242,7 @@ impl Default for UserContent {
 pub enum UserPart {
     Text(TextContent),
     Image(ImageContent),
+    Video(VideoContent),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

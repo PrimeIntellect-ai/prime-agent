@@ -69,6 +69,21 @@ gh() {
 
 
 def fixture():
+    """Synthetic fixture matching the live PostHog TrendsQuery top-level item shape."""
+    days = [(DAY - timedelta(days=offset)).isoformat() for offset in (30, 7, 1, 0)]
+    labels = [f"{d.day}-{d:%b}-{d.year}" for d in (DAY - timedelta(days=offset) for offset in (30, 7, 1, 0))]
+    values = ([20, 50, 80, 100], [120, 200, 220, 300], [500, 600, 650, 700],
+              [1000, 2000, 3000, 4000], [100, 100, 100, 100], [70, 80, 90, 95])
+    return {"results": [
+        {"count": sum(values[order]), "custom_name": series["custom_name"],
+         "data": list(values[order]), "days": days[:],
+         "label": series["event"], "labels": labels[:], "order": order}
+        for order, series in enumerate(stats.build_query(DAY)["series"])
+    ]}
+
+
+def action_metadata_fixture():
+    """Synthetic fixture for PostHog responses carrying metadata under `action`."""
     days = [(DAY - timedelta(days=offset)).isoformat() for offset in (30, 7, 1, 0)]
     values = ([20, 50, 80, 100], [120, 200, 220, 300], [500, 600, 650, 700],
               [1000, 2000, 3000, 4000], [100, 100, 100, 100], [70, 80, 90, 95])
@@ -96,6 +111,44 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(points["DAU"][DAY], 100)
         self.assertEqual(points["Successful runs"][DAY], 95)
 
+    def test_parses_action_metadata_shape(self):
+        points = stats.parse_results(action_metadata_fixture(), DAY)
+        self.assertEqual(points["DAU"][DAY], 100)
+        self.assertEqual(points["Successful runs"][DAY], 95)
+
+    def test_unwraps_single_element_nested_series_lists(self):
+        for builder in (fixture, action_metadata_fixture):
+            with self.subTest(builder=builder.__name__):
+                response = builder()
+                response["results"] = [[item] for item in response["results"]]
+                points = stats.parse_results(response, DAY)
+                self.assertEqual(points["DAU"][DAY], 100)
+                self.assertEqual(points["Successful runs"][DAY], 95)
+
+    def test_unexpected_metric_shape_reports_structure_without_leaking_values(self):
+        response = fixture()
+        response["results"][0] = {"action": "secret-value-123", "data": [999], "days": ["2026-10-05"]}
+        with self.assertRaises(stats.ReportError) as raised:
+            stats.parse_results(response, DAY)
+        message = str(raised.exception)
+        self.assertIn("unexpected metric shape", message)
+        self.assertIn("index=0", message)
+        self.assertIn("action=str", message)
+        self.assertIn("keys=['action', 'data', 'days']", message)
+        self.assertNotIn("secret-value-123", message)
+        self.assertNotIn("999", message)
+
+    def test_missing_top_level_metadata_reports_safe_structure(self):
+        response = fixture()
+        response["results"][0] = {"data": [999], "days": ["2026-10-05"]}
+        with self.assertRaises(stats.ReportError) as raised:
+            stats.parse_results(response, DAY)
+        message = str(raised.exception)
+        self.assertIn("unexpected metric shape", message)
+        self.assertIn("index=0", message)
+        self.assertIn("keys=['data', 'days']", message)
+        self.assertNotIn("999", message)
+
     def test_rejects_missing_or_malformed_data(self):
         mutations = [
             lambda r: r["results"].pop(),
@@ -106,8 +159,8 @@ class ReportTests(unittest.TestCase):
             lambda r: r["results"][0]["data"].__setitem__(0, float("nan")),
             lambda r: r["results"][0]["data"].__setitem__(0, -1),
             lambda r: r["results"][0]["data"].__setitem__(0, 1.5),
-            lambda r: r["results"][0]["action"].__setitem__("order", 1),
-            lambda r: r["results"][3]["action"].__setitem__("math_property", "cost"),
+            lambda r: r["results"][0].__setitem__("order", 1),
+            lambda r: r["results"][0].__setitem__("custom_name", "Wrong"),
             lambda r: r["results"][5]["data"].__setitem__(0, 101),
             lambda r: r.update(query_status={"complete": False}),
             lambda r: r.update(error="query failed"),
@@ -116,6 +169,16 @@ class ReportTests(unittest.TestCase):
             response = fixture()
             mutation(response)
             with self.subTest(mutation=mutations.index(mutation)), self.assertRaises(ValueError):
+                stats.parse_results(response, DAY)
+        action_mutations = [
+            lambda r: r["results"][0]["action"].__setitem__("order", 1),
+            lambda r: r["results"][3]["action"].__setitem__("math_property", "cost"),
+            lambda r: r["results"][0].__setitem__("order", 2),
+        ]
+        for mutation in action_mutations:
+            response = action_metadata_fixture()
+            mutation(response)
+            with self.subTest(action_mutation=action_mutations.index(mutation)), self.assertRaises(ValueError):
                 stats.parse_results(response, DAY)
 
     def test_percentage_changes_and_zero_baselines(self):

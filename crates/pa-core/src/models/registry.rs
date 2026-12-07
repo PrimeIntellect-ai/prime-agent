@@ -12,7 +12,10 @@ use crate::auth::manager::AuthStorage;
 use crate::auth::types::{AuthCredential, PRIME_INFERENCE_PROVIDER_ID};
 
 use super::catalog_chain;
-use super::custom::{apply_model_override, load_custom_models, merge_compat, CustomModelsResult};
+use super::custom::{
+    apply_model_override, load_custom_models, merge_compat, CustomModelExplicitFields,
+    CustomModelsResult,
+};
 
 /// Request-auth bits a provider can configure in models.json.
 #[derive(Debug, Clone, Default)]
@@ -341,7 +344,7 @@ impl ModelRegistry {
         }
         let credentials = self.prime_credentials();
         let built_in = self.load_built_in_models(&result, credentials.as_ref());
-        self.models = Self::merge_custom_models(built_in, result.models);
+        self.models = Self::merge_custom_models(built_in, result.models, &result.explicit_fields);
         self.apply_subscription_model_adaptations();
     }
 
@@ -525,13 +528,39 @@ impl ModelRegistry {
             .collect()
     }
 
-    /// Custom models win on provider+id conflicts.
-    fn merge_custom_models(mut built_in: Vec<Model>, custom: Vec<Model>) -> Vec<Model> {
-        for custom_model in custom {
+    /// Custom models win on provider+id conflicts; fields omitted from a
+    /// `models.json` stub (`contextWindow`, `maxTokens`, `thinkingLevelMap`,
+    /// `compat`) inherit from the matching built-in entry instead of falling
+    /// back to the 128K/16K standalone defaults.
+    fn merge_custom_models(
+        mut built_in: Vec<Model>,
+        custom: Vec<Model>,
+        explicit_fields: &HashMap<(String, String), CustomModelExplicitFields>,
+    ) -> Vec<Model> {
+        for mut custom_model in custom {
+            let key = (custom_model.provider.clone(), custom_model.id.clone());
             match built_in.iter().position(|model| {
                 model.provider == custom_model.provider && model.id == custom_model.id
             }) {
-                Some(index) => built_in[index] = custom_model,
+                Some(index) => {
+                    let existing = &built_in[index];
+                    let explicit = explicit_fields.get(&key).copied().unwrap_or_default();
+                    if !explicit.context_window {
+                        custom_model.context_window = existing.context_window;
+                    }
+                    if !explicit.max_tokens {
+                        custom_model.max_tokens = existing.max_tokens;
+                        custom_model.max_tokens_explicit = existing.max_tokens_explicit;
+                    }
+                    if !explicit.thinking_level_map {
+                        custom_model
+                            .thinking_level_map
+                            .clone_from(&existing.thinking_level_map);
+                    }
+                    custom_model.compat =
+                        merge_compat(existing.compat.as_ref(), custom_model.compat);
+                    built_in[index] = custom_model;
+                }
                 None => built_in.push(custom_model),
             }
         }
@@ -543,29 +572,46 @@ impl ModelRegistry {
     /// private routes). Both fetches are awaited, so the resolved catalog
     /// reflects them when the call returns.
     pub async fn refresh_available_models(&mut self) -> Vec<Model> {
-        self.refresh_available_models_forced(false).await
+        self.refresh_available_models_for_trigger(pa_models::RefreshTrigger::PickerOpen)
+            .await
+            .0
     }
 
     /// [`ModelRegistry::refresh_available_models`] with the refresh trigger's
-    /// gating: forced triggers (startup, auth change) skip the hourly catalog
-    /// gate, picker-open keeps it.
+    /// gating: forced triggers (startup, auth change, reload) skip the hourly
+    /// catalog gate, picker-open keeps it.
     pub async fn refresh_available_models_with_trigger(
         &mut self,
         trigger: pa_models::RefreshTrigger,
     ) -> Vec<Model> {
-        self.refresh_available_models_forced(trigger.forced()).await
+        self.refresh_available_models_for_trigger(trigger).await.0
     }
 
-    /// The awaited refresh body: reload, the gated-or-forced chain fetch,
-    /// then the auth-filtered catalog.
-    async fn refresh_available_models_forced(&mut self, force: bool) -> Vec<Model> {
+    /// Force-refresh both catalog layers (provider catalog + the account's
+    /// scoped Prime Inference snapshot, which carries its authorized private
+    /// routes) via [`pa_models::RefreshTrigger::Reload`], bypassing the 1-hour
+    /// TTL and reloading this registry in place. Failed fetches report a
+    /// non-fatal [`pa_models::CatalogRefreshReport`].
+    pub async fn force_refresh_catalog(&mut self) -> pa_models::CatalogRefreshReport {
+        self.refresh_available_models_for_trigger(pa_models::RefreshTrigger::Reload)
+            .await
+            .1
+    }
+
+    /// The awaited refresh body: reload, the trigger-gated chain fetch,
+    /// then the auth-filtered catalog and refresh report.
+    async fn refresh_available_models_for_trigger(
+        &mut self,
+        trigger: pa_models::RefreshTrigger,
+    ) -> (Vec<Model>, pa_models::CatalogRefreshReport) {
         self.refresh();
         let credentials = self.prime_credentials();
-        self.catalog
-            .refresh_with_credentials(force, credentials.as_ref())
+        let report = self
+            .catalog
+            .refresh_with_credentials_report(trigger, credentials.as_ref())
             .await;
         self.load_models();
-        self.get_available().into_iter().cloned().collect()
+        (self.get_available().into_iter().cloned().collect(), report)
     }
 
     /// Resolve request auth: API key + merged headers for a model.

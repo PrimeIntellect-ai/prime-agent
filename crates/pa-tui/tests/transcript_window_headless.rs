@@ -62,6 +62,8 @@ struct Paging {
     slow_after_reload_ms: u64,
     /// After a `reload`, the old branch anchor is gone (a navigation or fork).
     branch_changed_after_reload: bool,
+    /// Optional non-fatal `catalogWarning` returned by the mock `reload` handler.
+    reload_catalog_warning: Option<&'static str>,
 }
 
 /// The paging daemon: `MESSAGES` rows, a `TAIL`-row attach, and pages served by id.
@@ -80,7 +82,11 @@ impl MockSupervisor {
                 "attach" => attach_data(),
                 "reload" => {
                     reloaded = true;
-                    json!({})
+                    if let Some(warning) = self.paging.reload_catalog_warning {
+                        json!({ "catalogWarning": warning })
+                    } else {
+                        json!({})
+                    }
                 }
                 "get_messages" => {
                     let page = command["page"].clone();
@@ -490,5 +496,36 @@ fn an_older_page_in_flight_marks_the_top_of_the_resident_rows() {
         marker_rows(last).iter().all(|(row, _)| *row > marker)
             && top_marker(last) == Some(MESSAGES - TAIL),
         "the marker stands above the stale first resident row:\n{last}"
+    );
+}
+
+#[test]
+fn reload_surfaces_non_fatal_catalog_warning_without_failing() {
+    let warning = "model catalog refresh failed (offline or unreachable); kept cached catalog";
+    let (frames, _) = run(
+        Paging {
+            reload_catalog_warning: Some(warning),
+            ..Paging::default()
+        },
+        vec![
+            HeadlessStep::Submit("/reload".to_string()),
+            HeadlessStep::WaitRender {
+                needle: "kept cached catalog".to_string(),
+                timeout_ms: 5000,
+            },
+        ],
+    );
+    let last = frames.last().expect("frames rendered");
+    assert!(
+        last.contains("Reloaded keybindings, skills, prompts, themes"),
+        "non-fatal reload must still report reload completion:\n{last}"
+    );
+    assert!(
+        last.contains("kept cached catalog"),
+        "non-fatal reload must display the catalog warning:\n{last}"
+    );
+    assert!(
+        !last.contains("Reload failed:"),
+        "offline catalog refresh must never surface as a hard reload error:\n{last}"
     );
 }

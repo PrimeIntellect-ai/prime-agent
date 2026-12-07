@@ -288,11 +288,11 @@ async fn an_end_turn_cell_ends_the_turn_without_another_assistant_response() {
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
     assert!(
-        notice_text.contains("[bash-done pid:"),
+        notice_text.contains("kind=\"bash_completed\" pid=\""),
         "the notice carries the completion header: {notice_text}"
     );
     assert!(
-        notice_text.contains("exit:0"),
+        notice_text.contains("exit_code=\"0\""),
         "the background job completed cleanly after the turn returned: {notice_text}"
     );
     assert!(

@@ -466,6 +466,80 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(error["ename"], "KeyboardInterrupt")
         self.assertEqual(one(events, "done")["status"], "error")
 
+    def test_interrupt_without_pthread_kill_breaks_sync_cell_and_recovers(self):
+        # Windows fallback seam: without signal.pthread_kill, _thread.interrupt_main()
+        # must still break a pure-Python synchronous loop via _sigint_handler and
+        # leave the kernel ready for subsequent cells.
+        code = "\n".join(
+            [
+                "import signal, time",
+                "if hasattr(signal, 'pthread_kill'):",
+                "    del signal.pthread_kill",
+                "print('sync-ready', flush=True)",
+                "deadline = time.monotonic() + 2.5",
+                "counter = 0",
+                "while time.monotonic() < deadline:",
+                "    counter += 1",
+                "'timed-out'",
+            ]
+        )
+        self.repl.send({"type": "execute", "id": "sync-nokill", "code": code})
+        events = []
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            ev = self.repl.read_event(timeout=5.0)
+            events.append(ev)
+            if ev.get("event") == "stdout" and "sync-ready" in ev.get("text", ""):
+                break
+        else:
+            self.fail("sync cell never printed readiness marker")
+        self.repl.send({"type": "interrupt", "id": "sync-nokill"})
+        events.extend(self.repl.until_done("sync-nokill"))
+        error = one(events, "error")
+        self.assertEqual(error["ename"], "KeyboardInterrupt")
+        self.assertEqual(one(events, "done")["status"], "error")
+        follow = self.repl.execute("after-sync-nokill", "1 + 1")
+        self.assertEqual(one(follow, "done")["status"], "ok")
+        self.assertEqual(one(follow, "result")["text"], "2")
+
+    def test_interrupt_without_pthread_kill_breaks_finishing_repr(self):
+        # Windows fallback seam: finishing-phase repr runs synchronously on the
+        # main thread and must also break via _thread.interrupt_main().
+        code = "\n".join(
+            [
+                "import signal, time",
+                "if hasattr(signal, 'pthread_kill'):",
+                "    del signal.pthread_kill",
+                "class SlowRepr:",
+                "    def __repr__(self):",
+                "        print('repr-ready', flush=True)",
+                "        deadline = time.monotonic() + 2.5",
+                "        n = 0",
+                "        while time.monotonic() < deadline:",
+                "            n += 1",
+                "        return 'late'",
+                "SlowRepr()",
+            ]
+        )
+        self.repl.send({"type": "execute", "id": "repr-nokill", "code": code})
+        events = []
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            ev = self.repl.read_event(timeout=5.0)
+            events.append(ev)
+            if ev.get("event") == "stdout" and "repr-ready" in ev.get("text", ""):
+                break
+        else:
+            self.fail("SlowRepr never printed readiness marker")
+        self.repl.send({"type": "interrupt"})
+        events.extend(self.repl.until_done("repr-nokill"))
+        error = one(events, "error")
+        self.assertEqual(error["ename"], "KeyboardInterrupt")
+        self.assertEqual(one(events, "done")["status"], "error")
+        follow = self.repl.execute("after-repr-nokill", "6 * 7")
+        self.assertEqual(one(follow, "done")["status"], "ok")
+        self.assertEqual(one(follow, "result")["text"], "42")
+
     def test_stdout_buffer_write_works_and_surfaces_as_null(self):
         # Libraries write bytes via sys.stdout.buffer; the tagged writer must
         # expose a working buffer whose bytes surface (null-attributed) before done.
@@ -529,9 +603,15 @@ class ReplTest(unittest.TestCase):
                 ]
             )
             self.repl.send({"type": "execute", "id": "ibash-bounded", "code": code})
+            events: list[dict] = []
+            count_req = wait_for_host_request(self.repl, events)
+            self.assertEqual(count_req["data"], {"type": "rlm.active_subagent_count"})
+            self.repl.send(
+                {"type": "host_reply", "id": count_req["id"], "data": {"status": "ok", "result": {"count": 0}}}
+            )
             time.sleep(0.4)
             self.repl.send({"type": "interrupt"})
-            events = self.repl.until_done("ibash-bounded")
+            events.extend(self.repl.until_done("ibash-bounded"))
             self.assertEqual(one(events, "error")["ename"], "KeyboardInterrupt")
             self.assertEqual(one(events, "done")["status"], "error")
             time.sleep(1.6)
@@ -1243,11 +1323,13 @@ class ReplTest(unittest.TestCase):
         # wake-up) would never fire.
         code = "\n".join(
             [
-                "import rlm",
+                "import os, rlm",
                 "rlm._set_completion_notices_wired(True)",
+                "os.environ['PRIME_AGENT_BASH_AWAIT_TIMEOUT_MS'] = '300'",
                 "from rlm import bash",
-                "handle = bash('sleep 1.5; printf degraded')",
+                "handle = bash('sleep 1.0; printf degraded')",
                 "await handle",
+                "os.environ.pop('PRIME_AGENT_BASH_AWAIT_TIMEOUT_MS', None)",
                 "handle.pid",
             ]
         )
@@ -1259,12 +1341,40 @@ class ReplTest(unittest.TestCase):
             {
                 "type": "bash.completed",
                 "pid": pid,
-                "command": "sleep 1.5; printf degraded",
+                "command": "sleep 1.0; printf degraded",
                 "exitCode": 0,
                 "outputTail": "degraded",
             },
         )
         reply_ok(self.repl, request)
+
+    def test_degraded_await_queries_host_active_subagent_count(self):
+        # Without an explicit timeout override, await bash() queries the host's
+        # authoritative active subagent count (rlm.active_subagent_count) instead
+        # of keeping a drifting kernel-side copy.
+        code = "\n".join(
+            [
+                "import rlm",
+                "rlm._set_completion_notices_wired(True)",
+                "from rlm import bash",
+                "handle = bash('sleep 2.5')",
+                "snapshot = await handle",
+                "handle.kill(grace=0.1)",
+                "(snapshot.running, snapshot.duration < 2.2)",
+            ]
+        )
+        self.repl.send({"type": "execute", "id": "host-count", "code": code})
+        events: list[dict] = []
+        request = wait_for_host_request(self.repl, events)
+        self.assertEqual(request["data"], {"type": "rlm.active_subagent_count"})
+        # Delay past the old 0.1s cap to prove slow replies under heavy fan-out
+        # are awaited directly rather than silently falling back to 0 subagents.
+        time.sleep(0.2)
+        self.repl.send(
+            {"type": "host_reply", "id": request["id"], "data": {"status": "ok", "result": {"count": 16}}}
+        )
+        events.extend(self.repl.until_done("host-count"))
+        self.assertEqual(one(events, "result")["text"], "(True, True)")
 
     def test_degraded_await_of_a_persistent_shell_keeps_it_running_to_its_notice(self):
         # The yield window and persistent= compose: the persistent handle's await
@@ -1279,11 +1389,13 @@ class ReplTest(unittest.TestCase):
         repl.ready()
         code = "\n".join(
             [
-                "import rlm",
+                "import os, rlm",
                 "rlm._set_completion_notices_wired(True)",
+                "os.environ['PRIME_AGENT_BASH_AWAIT_TIMEOUT_MS'] = '300'",
                 "from rlm import bash",
-                "handle = bash('sleep 1.5; printf persisted', persistent=True)",
+                "handle = bash('sleep 1.0; printf persisted', persistent=True)",
                 "snapshot = await handle",
+                "os.environ.pop('PRIME_AGENT_BASH_AWAIT_TIMEOUT_MS', None)",
                 "(snapshot.running, snapshot.handle is handle, handle.pid)",
             ]
         )
@@ -1296,7 +1408,7 @@ class ReplTest(unittest.TestCase):
             {
                 "type": "bash.completed",
                 "pid": int(pid),
-                "command": "sleep 1.5; printf persisted",
+                "command": "sleep 1.0; printf persisted",
                 "exitCode": 0,
                 "outputTail": "persisted",
             },
@@ -2221,7 +2333,7 @@ class ConcurrentCellTest(unittest.TestCase):
     def test_a_cells_degraded_await_writes_its_note_beside_a_newer_cell(self):
         # The note belongs to the calling cell, not the newest running one.
         events: list[dict] = []
-        self.repl.send({"type": "execute", "id": "slow", "code": "import rlm\nrlm._set_completion_notices_wired(True)\nh = rlm.bash('sleep 3')\nprint('started')\nawait h"})
+        self.repl.send({"type": "execute", "id": "slow", "code": "import os, rlm\nrlm._set_completion_notices_wired(True)\nos.environ['PRIME_AGENT_BASH_AWAIT_TIMEOUT_MS'] = '1000'\nh = rlm.bash('sleep 3')\nprint('started')\nawait h\nos.environ.pop('PRIME_AGENT_BASH_AWAIT_TIMEOUT_MS', None)"})
         self.until_started("slow", events)
         self.repl.send({"type": "execute", "id": "next", "code": "import asyncio\nawait asyncio.sleep(2)"})
         self.until_both_done(events)
@@ -2315,19 +2427,52 @@ class FinishRequestTest(unittest.TestCase):
         previous_loop = repl._loop
         self.addCleanup(setattr, repl, "_loop", previous_loop)
 
-        async def main() -> list[dict]:
+        async def main() -> tuple[list[dict], int]:
             loop = asyncio.get_running_loop()
             repl._loop = loop
             errors: list[dict] = []
             loop.set_exception_handler(lambda _loop, context: errors.append(context))
             # A stand-in signal module without pthread_kill, as on Windows.
-            with mock.patch.object(repl, "signal", object()):
+            with (
+                mock.patch.object(repl, "signal", object()),
+                mock.patch.object(repl._thread, "interrupt_main") as interrupt_main,
+            ):
                 repl._request_interrupt(None)
+                calls = interrupt_main.call_count
             await asyncio.sleep(0)
             await asyncio.sleep(0)
-            return errors
+            return errors, calls
 
-        self.assertEqual(asyncio.run(main()), [])
+        errors, calls = asyncio.run(main())
+        self.assertEqual(errors, [])
+        self.assertEqual(calls, 1)
+        self.assertIn("fin", repl._sigint_targets)
+
+    def test_interrupt_without_pthread_kill_dispatches_via_sigint_handler_and_honors_parking(self):
+        # _thread.interrupt_main() routes through the active Python SIGINT handler,
+        # so snapshot/restore SIGINT parking captures the interrupt instead of
+        # raising mid-commit, and stale/unknown targets do not call interrupt_main.
+        repl = self.repl_module
+        repl._inflight.add("snap")
+        repl._finishing_rid = "snap"
+        previous_loop = repl._loop
+        self.addCleanup(setattr, repl, "_loop", previous_loop)
+        repl._loop = None
+        parked: list[int] = []
+        previous_handler = signal.signal(signal.SIGINT, lambda signum, _frame: parked.append(signum))
+        self.addCleanup(signal.signal, signal.SIGINT, previous_handler)
+
+        with mock.patch.object(repl, "signal", object()):
+            # Unknown target must be ignored without tripping SIGINT.
+            repl._request_interrupt("unknown")
+            self.assertEqual(parked, [])
+            # Matching target trips SIGINT through the parked handler cleanly.
+            repl._request_interrupt("snap")
+            # Run one bytecode step so CPython dispatches the pending signal.
+            _ = sum(range(10))
+
+        self.assertEqual(parked, [signal.SIGINT])
+        self.assertIn("snap", repl._sigint_targets)
 
     @unittest.skipUnless(hasattr(signal, "pthread_kill"), "the SIGINT delivery path needs pthread_kill")
     def test_two_interrupts_before_the_handler_runs_cancel_both_cells(self):
@@ -3596,6 +3741,178 @@ class ProtocolFrameAtomicityTest(unittest.TestCase):
         self.assertEqual(error["ename"], "KeyboardInterrupt")
         events = repl.execute("after", "6 * 7")
         self.assertEqual(one(events, "result")["text"], "42")
+
+    def test_interrupt_without_pthread_sigmask_keeps_display_frame_whole(self):
+        # Windows seam: without pthread_kill or pthread_sigmask, _send parks
+        # the Python SIGINT handler across the write loop so _thread.interrupt_main
+        # cannot raise mid-frame and tear a JSON line.
+        repl = ReplProcess()
+        self.addCleanup(repl.close)
+        repl.ready()
+        cell = "\n".join(
+            [
+                "import signal",
+                "import rlm.repl as repl_module",
+                "if hasattr(signal, 'pthread_kill'):",
+                "    del signal.pthread_kill",
+                "if hasattr(signal, 'pthread_sigmask'):",
+                "    del signal.pthread_sigmask",
+                "real_write = repl_module.os.write",
+                "armed = []",
+                "def write(fd, data):",
+                "    if fd == repl_module._protocol_fd and len(data) > 4096 and not armed:",
+                "        armed.append(True)",
+                "        sent = real_write(fd, bytes(data[:4096]))",
+                "        repl_module._request_interrupt('tear-win')",
+                "        return sent",
+                "    return real_write(fd, data)",
+                "repl_module.os.write = write",
+                "try:",
+                "    repl_module.emit({'text/plain': 'x' * 200000})",
+                "finally:",
+                "    repl_module.os.write = real_write",
+            ]
+        )
+        repl.send({"type": "execute", "id": "tear-win", "code": cell})
+        events = repl.until_done("tear-win")
+        display = one(events, "display")
+        self.assertIsNotNone(display, f"events: {events}")
+        self.assertEqual(len(display["data"]["text/plain"]), 200000)
+        error = one(events, "error")
+        self.assertIsNotNone(error)
+        self.assertEqual(error["ename"], "KeyboardInterrupt")
+        events = repl.execute("after-win", "6 * 7")
+        self.assertEqual(one(events, "result")["text"], "42")
+
+    def test_interrupt_without_pthread_sigmask_keeps_tagged_stdout_frame_whole(self):
+        # Windows seam for _TaggedWriter.write(): interrupting mid-frame during
+        # a large print() must finish the in-flight stdout frame intact before
+        # delivering KeyboardInterrupt, leaving the protocol stream valid.
+        repl = ReplProcess()
+        self.addCleanup(repl.close)
+        repl.ready()
+        cell = "\n".join(
+            [
+                "import signal",
+                "import rlm.repl as repl_module",
+                "if hasattr(signal, 'pthread_kill'):",
+                "    del signal.pthread_kill",
+                "if hasattr(signal, 'pthread_sigmask'):",
+                "    del signal.pthread_sigmask",
+                "real_write = repl_module.os.write",
+                "armed = []",
+                "def write(fd, data):",
+                "    if fd == repl_module._protocol_fd and len(data) > 4096 and not armed:",
+                "        armed.append(True)",
+                "        sent = real_write(fd, bytes(data[:4096]))",
+                "        repl_module._request_interrupt('tear-stdout')",
+                "        return sent",
+                "    return real_write(fd, data)",
+                "repl_module.os.write = write",
+                "try:",
+                "    print('y' * 65536, end='', flush=True)",
+                "finally:",
+                "    repl_module.os.write = real_write",
+            ]
+        )
+        repl.send({"type": "execute", "id": "tear-stdout", "code": cell})
+        events = repl.until_done("tear-stdout")
+        stdout_text = "".join(ev["text"] for ev in events if ev.get("event") == "stdout")
+        self.assertEqual(stdout_text, "y" * 65536)
+        error = one(events, "error")
+        self.assertIsNotNone(error)
+        self.assertEqual(error["ename"], "KeyboardInterrupt")
+        events = repl.execute("after-stdout", "6 * 7")
+        self.assertEqual(one(events, "result")["text"], "42")
+
+
+class BashActivityFrameCapTest(unittest.TestCase):
+    def test_cap_bash_activity_frame_bounded_dumps_and_exact_priority(self):
+        if SRC not in sys.path:
+            sys.path.insert(0, SRC)
+        from rlm import repl as repl_module
+
+        live_indices = {0, 40, 199}
+        rows = [
+            {
+                "id": f"act-{i:03d}",
+                "command": f"echo task-{i:03d} " + "a" * 200,
+                "pid": 3000 + i,
+                "startedAt": "2026-12-02T20:00:00Z",
+                "durationMs": 500,
+                "status": "running" if i in live_indices else "finished",
+                "exitCode": None if i in live_indices else 0,
+                "persistent": False,
+            }
+            for i in range(200)
+        ]
+        frame = {"event": "done", "id": "b1", "status": "ok", "activities": list(rows)}
+
+        # Compute exact step-by-step reference output.
+        expected_rows = list(rows)
+        expected_frame = {"event": "done", "id": "b1", "status": "ok", "activities": expected_rows}
+        while len(json.dumps(expected_frame)) > 16_384 and len(expected_rows) > 1:
+            victim = next(
+                (idx for idx, row in enumerate(expected_rows) if row.get("status") != "running"),
+                0,
+            )
+            expected_rows.pop(victim)
+
+        real_dumps = json.dumps
+        dumps_calls = 0
+
+        def counting_dumps(*args, **kwargs):
+            nonlocal dumps_calls
+            dumps_calls += 1
+            return real_dumps(*args, **kwargs)
+
+        with mock.patch.object(repl_module.json, "dumps", side_effect=counting_dumps):
+            repl_module._cap_bash_activity_frame(frame)
+
+        self.assertLessEqual(len(real_dumps(frame)), 16_384)
+        self.assertEqual(frame, expected_frame)
+        self.assertLessEqual(
+            dumps_calls,
+            20,
+            f"expected O(log N) json.dumps calls in _cap_bash_activity_frame, got {dumps_calls}",
+        )
+
+    def test_cap_bash_activity_frame_tail_bounded_dumps_and_oversized_metadata(self):
+        if SRC not in sys.path:
+            sys.path.insert(0, SRC)
+        from rlm import repl as repl_module
+
+        real_dumps = json.dumps
+        dumps_calls = 0
+
+        def counting_dumps(*args, **kwargs):
+            nonlocal dumps_calls
+            dumps_calls += 1
+            return real_dumps(*args, **kwargs)
+
+        frame = {
+            "event": "done",
+            "id": "b-tail",
+            "status": "ok",
+            "activityId": "act-1",
+            "tail": ('"' * 16_000) + "TAILEND",
+        }
+        with mock.patch.object(repl_module.json, "dumps", side_effect=counting_dumps):
+            repl_module._cap_bash_activity_frame(frame)
+
+        self.assertTrue(frame["tail"].endswith("TAILEND"))
+        self.assertLessEqual(len(real_dumps(frame)), 16_384)
+        self.assertLessEqual(dumps_calls, 20)
+
+        # Oversized metadata cannot fit even with an empty tail: must set tail="" cleanly.
+        huge_meta = {
+            "event": "done",
+            "id": "x" * 20_000,
+            "status": "ok",
+            "tail": "abc",
+        }
+        repl_module._cap_bash_activity_frame(huge_meta)
+        self.assertEqual(huge_meta["tail"], "")
 
 
 if __name__ == "__main__":

@@ -39,6 +39,7 @@ pub struct KernelErrorInfo {
 pub struct KernelAttachment {
     pub mime_type: String,
     pub data: String,
+    pub path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -126,18 +127,19 @@ pub fn sent_agent_message_json(
     value
 }
 
-pub type StreamFn<'a> = Option<&'a (dyn Fn(&str, &'static str) + Send + Sync)>;
+pub type StreamHandler = Arc<dyn Fn(&str, &'static str) + Send + Sync>;
+pub type StreamFn = Option<StreamHandler>;
 
 pub type LateSentAgentMessageHandler =
     std::sync::Arc<dyn Fn(&str, crate::kernel::shared::KernelSentAgentMessage) + Send + Sync>;
 
-pub struct KernelExecuteOptions<'a> {
+pub struct KernelExecuteOptions {
     pub signal: Option<AbortSignal>,
     /// The model's per-call `timeout`, clamped to the allowed range; `None`
     /// keeps the session's default limit.
     pub timeout_ms: Option<u64>,
     /// Streams cell output while the cell runs.
-    pub on_stream: StreamFn<'a>,
+    pub on_stream: StreamFn,
     pub on_late_sent_agent_message: Option<crate::kernel::shared::LateSentAgentMessageCallback>,
 }
 
@@ -146,7 +148,7 @@ type ExecuteCellFuture = Pin<Box<dyn Future<Output = anyhow::Result<ExecuteResul
 /// A running kernel able to execute code cells.
 pub trait KernelExecutor: Send + Sync {
     /// Execute one cell in the persistent kernel.
-    fn execute(&self, code: &str, options: KernelExecuteOptions<'_>) -> ExecuteCellFuture;
+    fn execute(&self, code: &str, options: KernelExecuteOptions) -> ExecuteCellFuture;
 }
 
 /// Startup progress handler (TS: `KernelBootstrapProgressHandler`).
@@ -197,16 +199,14 @@ pub fn kernel_restart_notice() -> &'static str {
 
 // Tool definition
 
-/// The image-mime attachments of one settled cell, in order: the
-/// background completion notice turns them into content blocks (the
-/// foreground tool result does the same for its image blocks).
+/// Turn supported kernel media attachments into content blocks (images then
+/// videos), shared by both the foreground tool result and the background
+/// completion notice so the two lanes stay in lockstep.
 #[must_use]
-pub fn image_attachments(result: &ExecuteResult) -> Vec<&KernelAttachment> {
-    result
-        .attachments
-        .iter()
-        .filter(|a| IMAGE_MIME_TYPES.contains(&a.mime_type.as_str()))
-        .collect()
+pub fn media_blocks_from_attachments(attachments: &[KernelAttachment]) -> Vec<ToolContentBlock> {
+    let mut blocks = image_blocks_from_attachments(attachments);
+    blocks.extend(video_blocks_from_attachments(attachments));
+    blocks
 }
 
 /// Turn kernel image attachments into image blocks; non-images are dropped.
@@ -323,6 +323,24 @@ pub fn settled_cell_details(details: &mut serde_json::Value, result: &ExecuteRes
             })
             .collect::<Vec<_>>());
     }
+    if !result.attachments.is_empty() {
+        details["attachments"] = json!(result
+            .attachments
+            .iter()
+            .map(|attachment| {
+                let mut row = serde_json::Map::new();
+                row.insert("mimeType".to_string(), json!(attachment.mime_type));
+                if let Some(path) = &attachment.path {
+                    row.insert("path".to_string(), json!(path));
+                }
+                row.insert(
+                    "bytes".to_string(),
+                    json!(base64_byte_length(&attachment.data)),
+                );
+                serde_json::Value::Object(row)
+            })
+            .collect::<Vec<_>>());
+    }
     if !result.sent_agent_messages.is_empty() {
         details["sentAgentMessages"] = json!(result
             .sent_agent_messages
@@ -330,6 +348,52 @@ pub fn settled_cell_details(details: &mut serde_json::Value, result: &ExecuteRes
             .map(sent_agent_message_json)
             .collect::<Vec<_>>());
     }
+}
+
+/// Decoded byte length of a base64 payload, without materializing it.
+fn base64_byte_length(data: &str) -> u64 {
+    let padding = if data.ends_with("==") {
+        2
+    } else {
+        u64::from(data.ends_with('='))
+    };
+    (data.len() as u64 * 3 / 4).saturating_sub(padding)
+}
+
+/// Append `chunk` to `buffer` while keeping at most the trailing `max_chars`
+/// Unicode scalar values so live tool-update snapshots stay bounded.
+fn append_stream_tail(buffer: &mut String, chunk: &str, max_chars: usize) {
+    if max_chars == 0 {
+        buffer.clear();
+        return;
+    }
+    buffer.push_str(chunk);
+    let total_chars = buffer.chars().count();
+    if total_chars > max_chars {
+        let drop_chars = total_chars - max_chars;
+        if let Some((byte_idx, _)) = buffer.char_indices().nth(drop_chars) {
+            buffer.drain(..byte_idx);
+        }
+    }
+}
+
+/// Build an `on_stream` callback that accumulates output chunks into a
+/// tail-capped buffer and emits each cumulative snapshot via `on_update`.
+fn cumulative_stream_handler(on_update: OnUpdate, max_chars: usize) -> StreamHandler {
+    let accumulated = std::sync::Mutex::new(String::new());
+    Arc::new(move |chunk: &str, _stream: &'static str| {
+        let snapshot = {
+            let mut buffer = accumulated
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            append_stream_tail(&mut buffer, chunk, max_chars);
+            buffer.clone()
+        };
+        on_update(ToolUpdate {
+            content: vec![ToolContentBlock::text(snapshot)],
+            details: Some(json!({ "status": "ok" })),
+        });
+    })
 }
 
 /// The model-facing note for a call that returned early while its cell keeps
@@ -375,7 +439,7 @@ async fn execute_cell(
     provisioner: &dyn IpythonKernelProvisioner,
     report_startup_progress: BootstrapProgressHandler,
     code: &str,
-    execute: KernelExecuteOptions<'_>,
+    execute: KernelExecuteOptions,
 ) -> anyhow::Result<(ExecuteResult, bool)> {
     let manager = provisioner
         .ensure(Some(report_startup_progress), execute.signal.clone())
@@ -456,15 +520,12 @@ pub async fn execute_ipython(
         })
     };
 
-    // Stream cell output chunks as in-flight updates (TS onStream).
-    let stream_update = |chunk: &str, _stream: &'static str| {
-        if let Some(on_update) = &on_update {
-            on_update(ToolUpdate {
-                content: vec![ToolContentBlock::text(chunk.to_string())],
-                details: Some(json!({ "status": "ok" })),
-            });
-        }
-    };
+    // Stream cumulative cell output snapshots as in-flight updates so
+    // replacing consumers (ACP tool_call_update and TUI tool cards) show the
+    // full output so far rather than only the latest chunk.
+    let stream_update: StreamFn = on_update.clone().map(|on_update| {
+        cumulative_stream_handler(on_update, crate::kernel::shared::DEFAULT_MAX_OUTPUT_CHARS)
+    });
 
     let result = execute_cell(
         options.provisioner.as_ref(),
@@ -473,7 +534,7 @@ pub async fn execute_ipython(
         KernelExecuteOptions {
             signal,
             timeout_ms,
-            on_stream: Some(&stream_update),
+            on_stream: stream_update,
             on_late_sent_agent_message,
         },
     )
@@ -498,11 +559,8 @@ pub async fn execute_ipython(
         let _ = write!(text, "{separator}turn ended");
     }
 
-    let image_blocks = image_blocks_from_attachments(&r.attachments);
-    let video_blocks = video_blocks_from_attachments(&r.attachments);
     let mut content = vec![ToolContentBlock::text(text)];
-    content.extend(image_blocks);
-    content.extend(video_blocks);
+    content.extend(media_blocks_from_attachments(&r.attachments));
 
     let status = match r.status {
         ExecuteStatus::Ok => "ok",
@@ -635,6 +693,7 @@ mod tests {
         let attachment = |mime_type: &str| KernelAttachment {
             mime_type: mime_type.to_string(),
             data: "QQ==".to_string(),
+            path: None,
         };
         assert_eq!(
             video_blocks_from_attachments(&[
@@ -713,6 +772,67 @@ mod tests {
                 "deliveryStatus": "queued",
                 "target": { "activeSessionId": "a1", "sessionId": "s1" },
             })
+        );
+    }
+
+    #[test]
+    fn settled_cell_details_records_image_and_video_attachments() {
+        let mut details = json!({ "status": "ok" });
+        let result = ExecuteResult {
+            attachments: vec![
+                KernelAttachment {
+                    mime_type: "image/png".to_string(),
+                    data: "AAAA".to_string(),
+                    path: Some("/tmp/plot.png".to_string()),
+                },
+                KernelAttachment {
+                    mime_type: "video/mp4".to_string(),
+                    data: "BBBBBBBB".to_string(),
+                    path: None,
+                },
+            ],
+            ..ExecuteResult::default()
+        };
+        settled_cell_details(&mut details, &result);
+        assert_eq!(
+            details["attachments"],
+            json!([
+                { "mimeType": "image/png", "path": "/tmp/plot.png", "bytes": 3 },
+                { "mimeType": "video/mp4", "bytes": 6 },
+            ])
+        );
+    }
+
+    #[test]
+    fn cumulative_stream_handler_accumulates_and_tail_caps_utf8_snapshots() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let on_update: OnUpdate = Arc::new({
+            let seen = Arc::clone(&seen);
+            move |update: ToolUpdate| {
+                let text = update
+                    .content
+                    .into_iter()
+                    .find_map(|block| match block {
+                        ToolContentBlock::Text { text } => Some(text),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                seen.lock().unwrap().push(text);
+            }
+        });
+
+        let handler = cumulative_stream_handler(on_update, 8);
+        handler("ab", "stdout");
+        handler("cdé", "stdout");
+        handler("12345", "stderr");
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                "ab".to_string(),
+                "abcdé".to_string(),
+                "cdé12345".to_string()
+            ]
         );
     }
 }

@@ -1,6 +1,7 @@
-//! A final reply that cannot end its turn (no visible text where an answer
-//! is owed, or cut off at the output limit) gets one retry through the
-//! provider retry driver, then surfaces as the turn's error.
+//! A final clean-stop reply with no visible text where an answer is owed
+//! gets one retry through the provider retry driver, then surfaces as the
+//! turn's error. A reply cut off at the output limit (`StopReason::Length`)
+//! settles cleanly without retrying.
 
 use super::*;
 
@@ -162,17 +163,32 @@ fn a_silent_acknowledgement_of_an_agent_message_ends_the_turn() {
 }
 
 #[test]
-fn a_reply_cut_off_at_the_output_limit_retries_on_any_turn() {
+fn a_reply_cut_off_at_the_output_limit_settles_without_retrying() {
     let events = run_request(
-        &json!({"engine": "faux", "responses": [cut_off_while_thinking(), {"text": "Done: the file is saved."}]}),
+        &json!({"engine": "faux", "responses": [
+            {"text": "Half of the answer", "stopReason": "length"},
+            {"text": "never reached"}
+        ]}),
+        "write a long answer",
+        None,
+    );
+    let assistants = assistant_rows(&events);
+    assert_eq!(assistants.len(), 1, "no retry on StopReason::Length");
+    assert_eq!(text_of(&assistants[0]), "Half of the answer");
+    assert_eq!(assistants[0]["stopReason"], "length");
+    assert_eq!(retry_events(&events), (0, vec![]));
+    assert_eq!(events.last(), Some(&EngineEvent::Done(Ok(()))));
+
+    let thinking_only = run_request(
+        &json!({"engine": "faux", "responses": [cut_off_while_thinking(), {"text": "never reached"}]}),
         "continue the design task",
         Some(agent_message_row("continue the design task")),
     );
-    let assistants = assistant_rows(&events);
-    assert_eq!(assistants.len(), 2);
-    assert_eq!(text_of(&assistants[1]), "Done: the file is saved.");
-    assert_eq!(retry_events(&events), (1, vec![true]));
-    assert_eq!(events.last(), Some(&EngineEvent::Done(Ok(()))));
+    let assistants = assistant_rows(&thinking_only);
+    assert_eq!(assistants.len(), 1);
+    assert_eq!(assistants[0]["stopReason"], "length");
+    assert_eq!(retry_events(&thinking_only), (0, vec![]));
+    assert_eq!(thinking_only.last(), Some(&EngineEvent::Done(Ok(()))));
 }
 
 #[test]

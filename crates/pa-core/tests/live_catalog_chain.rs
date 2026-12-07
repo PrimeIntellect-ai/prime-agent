@@ -510,3 +510,122 @@ async fn session_model_restore_fast_path_never_fetches() {
         "the fast path never fetches"
     );
 }
+
+#[tokio::test]
+async fn force_refresh_catalog_bypasses_ttl_and_updates_registry() {
+    let agent_dir = tempfile::tempdir().unwrap();
+    let bundled_dir = tempfile::tempdir().unwrap();
+    let layer_a_v1 = json!({ "schemaVersion": 1, "models": [
+        layer_a_entry(LAYER_A_PROBE_ID, 1.25),
+    ]})
+    .to_string();
+    let layer_a_v2 = json!({ "schemaVersion": 1, "models": [
+        layer_a_entry("gpt-5.8-reloaded", 2.0),
+    ]})
+    .to_string();
+    let pi_v1 = pi_payload("z-ai/glm-5.3", 7.0);
+    let mut pi_v2_val: Value = serde_json::from_str(&pi_v1).unwrap();
+    pi_v2_val["data"].as_array_mut().unwrap().push(json!({
+        "id": "z-ai/glm-5.4",
+        "display_name": "GLM 5.4",
+        "pricing": { "input_usd_per_mtok": 1.5, "output_usd_per_mtok": 3.0 },
+        "specs": {
+            "context_window": 200_000, "max_output_tokens": 32_768,
+            "supports_reasoning": true,
+            "modalities": { "input": ["text"], "output": ["text"] },
+        },
+    }));
+    pi_v2_val["data"].as_array_mut().unwrap().push(json!({
+        "id": "internal/glm-5.4-fast",
+        "display_name": "GLM 5.4 Fast (internal)",
+        "pricing": { "input_usd_per_mtok": 1.5, "output_usd_per_mtok": 3.0 },
+        "specs": {
+            "context_window": 200_000, "max_output_tokens": 32_768,
+            "supports_reasoning": true,
+            "modalities": { "input": ["text"], "output": ["text"] },
+        },
+    }));
+    let pi_v2 = pi_v2_val.to_string();
+
+    let server = common::MockServer::start(vec![
+        // Warm-up (provider + scoped prime-inference snapshot)
+        common::ok_json(&layer_a_v1, None),
+        common::ok_json(&pi_v1, None),
+        // Force refresh (provider + scoped prime-inference snapshot with private route)
+        common::ok_json(&layer_a_v2, None),
+        common::ok_json(&pi_v2, None),
+        // Offline / failure on second force refresh
+        common::status(500, "Down"),
+        common::status(500, "Down"),
+    ])
+    .await;
+    install_mock_catalog(agent_dir.path(), bundled_dir.path(), &server);
+
+    let mut registry = ModelRegistry::create(
+        AuthStorage::in_memory_without_env(
+            &pa_core::auth::AuthStorageData(
+                json!({
+                    "prime-inference": {
+                        "type": "api_key",
+                        "key": "test-key",
+                        "primeTeam": { "teamId": "team-1", "name": "Test Team" }
+                    },
+                    "openai": { "type": "api_key", "key": "sk-openai-test" }
+                })
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+            ),
+            Arc::new(NoOAuth),
+        ),
+        agent_dir.path().join("models.json"),
+    );
+    registry.refresh_available_models().await;
+    assert!(!registry
+        .get_available()
+        .iter()
+        .any(|m| m.id == "z-ai/glm-5.4"));
+    assert!(!registry
+        .get_rlm_searchable_models()
+        .iter()
+        .any(|m| m.id == "z-ai/glm-5.4"));
+
+    // Force-refresh bypasses both the 1-hour catalog TTL and the 5-minute private auth TTL.
+    let report = registry.force_refresh_catalog().await;
+    assert!(report.is_ok(), "force refresh must succeed: {report:?}");
+    assert!(registry
+        .get_available()
+        .iter()
+        .any(|m| m.id == "z-ai/glm-5.4"));
+    assert!(registry
+        .get_available()
+        .iter()
+        .any(|m| m.id == "gpt-5.8-reloaded"));
+    assert!(registry
+        .get_available()
+        .iter()
+        .any(|m| m.id == "internal/glm-5.4-fast"));
+    assert!(registry
+        .get_rlm_searchable_models()
+        .iter()
+        .any(|m| m.id == "z-ai/glm-5.4"));
+
+    // Offline failure keeps last-good models and surfaces a non-fatal warning.
+    let offline_report = registry.force_refresh_catalog().await;
+    assert!(!offline_report.is_ok());
+    assert!(offline_report.warning_note().is_some());
+    assert!(
+        registry
+            .get_available()
+            .iter()
+            .any(|m| m.id == "z-ai/glm-5.4"),
+        "last-good Prime Inference model kept when offline"
+    );
+    assert!(
+        registry
+            .get_available()
+            .iter()
+            .any(|m| m.id == "gpt-5.8-reloaded"),
+        "last-good provider model kept when offline"
+    );
+}

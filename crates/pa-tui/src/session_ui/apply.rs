@@ -281,7 +281,7 @@ impl SessionUi {
                     // The closed session cannot run again: its remembered
                     // settle owes the dead surface nothing.
                     self.settled = None;
-                    self.bash_list_epoch += 1;
+                    self.session_closed = true;
                     self.factory_list_epoch += 1;
                     self.library_overview_epoch += 1;
                     self.bash_activities = serde_json::json!({"activities": []});
@@ -735,6 +735,7 @@ impl SessionUi {
                 rlm_child_status,
                 inbox_notice,
                 injected_prompts,
+                suspended,
             } => {
                 view.queued = crate::queued::QueuedMessages {
                     steering,
@@ -743,6 +744,7 @@ impl SessionUi {
                     rlm_child_status,
                     inbox_notice,
                     injected_prompts,
+                    suspended,
                 };
                 // A queue change under an active browse reconciles the selection: the cursor
                 // survives only when the addressed item is unchanged; a stale selection drops.

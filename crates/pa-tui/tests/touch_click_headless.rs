@@ -163,14 +163,13 @@ fn attach_data(id: &str) -> Value {
         }),
         json!({
             "role": "custom",
-            "customType": "agent_message",
+            "customType": "rlm_child_terminal_notice",
             "display": true,
             "content": "steering note",
             "details": {
-                "id": "am_1",
-                "message": "steering note",
-                "from": { "sessionName": "fleet" },
-                "fromRelationship": "parent",
+                "childId": "sub-1",
+                "sessionName": "fleet",
+                "kind": "completed_without_reply",
             },
             "timestamp": 17_000u64,
         }),
@@ -448,7 +447,7 @@ fn a_click_toggles_only_the_clicked_component() {
         !last.contains("before the message"),
         "the thinking blocks stay hidden - the level never moved: {last}"
     );
-    // Run B: the click lands on the `print(5)` card (its own sent-message receipt).
+    // Run B: the click lands on the `print(5)` card.
     let frames = run_plan(
         vec![
             HeadlessStep::WaitIdle { timeout_ms: 30_000 },
@@ -474,14 +473,6 @@ fn a_click_toggles_only_the_clicked_component() {
     assert!(
         !last.contains("\u{2570}\u{2500} steering note"),
         "the agent message stays collapsed: {last}"
-    );
-    assert!(
-        last.contains("Agent message \u{b7} \u{2191}"),
-        "the card's sent-message row renders: {last}"
-    );
-    assert!(
-        !last.contains("\u{2570}\u{2500} a queued receipt"),
-        "the card's sent message stays collapsed: {last}"
     );
     assert!(
         !last.contains("before the message"),

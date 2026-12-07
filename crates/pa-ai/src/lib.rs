@@ -29,9 +29,14 @@ pub mod codex_debug {
         reset_debug_stats as reset_websocket_debug_stats, WebSocketDebugStats,
     };
 }
-pub use providers::simple_options::{default_request_max_tokens, effective_request_max_tokens};
+pub use providers::simple_options::{
+    clamp_to_model_max_tokens, default_request_max_tokens, effective_request_max_tokens,
+};
 pub use registry::{Provider, ProviderRegistry};
-pub use stream::{complete, complete_simple, stream, stream_simple};
+pub use stream::{
+    complete, complete_simple, context_contains_images, is_unsupported_image_input_error, stream,
+    stream_simple, stream_simple_with_image_downgrade_hook,
+};
 
 // Cross-crate surface consumed by the agent layer (pa-ai owned).
 pub mod utils {

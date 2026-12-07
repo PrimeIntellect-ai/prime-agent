@@ -105,6 +105,7 @@ impl QueueHooks {
     /// fire (`agentInbox.enabled: false`).
     fn route_heartbeat_fire(&self, job: &AgentCronJob) -> Option<RoutedFire> {
         let router = self.inbox_router.get()?;
+        let allow_inline = router.record_arrival();
         router.admission(|core, inbox, closed| {
             if !core.created || core.shutdown_requested {
                 return (Some(RoutedFire::Skipped), false);
@@ -140,7 +141,7 @@ impl QueueHooks {
             };
             // A fired heartbeat is a scheduled turn: `wake_delay` lets it wake at once.
             let wake_delay = crate::worker::wake_delay(&fields, None);
-            store_and_announce(core, inbox, closed, fields, lane, wake_delay);
+            store_and_announce(core, inbox, closed, fields, lane, wake_delay, allow_inline);
             (Some(RoutedFire::Ran), true)
         })?
     }

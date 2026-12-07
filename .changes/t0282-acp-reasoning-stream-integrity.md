@@ -1,0 +1,1 @@
+- Fixed `TurnStreamCoalescer` dropping parked `thinking_delta`/`text_delta` frames across kind switches and turn close, and fixed OpenAI Responses `response.reasoning_summary_text.delta` dropping reasoning deltas when the summary part or `text` field was not pre-initialized.

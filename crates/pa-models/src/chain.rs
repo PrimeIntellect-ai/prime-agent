@@ -7,9 +7,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::bundled::{load_bundled_models, BundledAssets};
-use crate::cache::{CatalogCache, RefreshOptions, PUBLIC_SCOPE};
+use crate::cache::{CatalogCache, OriginCatalogParse, ParseOrigin, RefreshOptions, PUBLIC_SCOPE};
 use crate::fetch::{CatalogFetcher, MODEL_CATALOG_URL};
-use crate::pinning::{parse_provider_model_catalog, PinnedTemplates};
+use crate::pinning::{parse_provider_model_catalog_with_report, PinnedTemplates};
 use crate::prime_inference::{
     merge_prime_inference_models, PrimeInferenceCatalog, PrimeInferenceCredentials,
     PRIME_INFERENCE_BASE_URL,
@@ -30,13 +30,112 @@ pub enum RefreshTrigger {
     PickerOpen,
     /// Auth changed (forced — the account's view may be different).
     AuthChange,
+    /// Explicit `/reload` (forced — bypasses the hourly gating window).
+    Reload,
 }
 
 impl RefreshTrigger {
     /// Forced triggers skip the hourly gating window.
     #[must_use]
     pub fn forced(self) -> bool {
-        matches!(self, RefreshTrigger::Startup | RefreshTrigger::AuthChange)
+        matches!(
+            self,
+            RefreshTrigger::Startup | RefreshTrigger::AuthChange | RefreshTrigger::Reload
+        )
+    }
+}
+
+/// Outcome of an awaited catalog refresh across the provider and Prime Inference layers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CatalogRefreshReport {
+    /// Non-`None` when the provider model catalog refresh failed.
+    pub provider_error: Option<String>,
+    /// True when the provider refresh failed but a cached snapshot remained available.
+    pub provider_kept_cache: bool,
+    /// Non-`None` when the credentialed Prime Inference catalog refresh failed.
+    pub prime_inference_error: Option<String>,
+    /// True when the Prime Inference refresh failed but a cached snapshot remained available.
+    pub prime_inference_kept_cache: bool,
+    /// True when HTTP 401/403 cleared an existing credential-scoped Prime Inference cache.
+    pub prime_inference_cache_cleared: bool,
+}
+
+impl CatalogRefreshReport {
+    /// Whether every attempted catalog refresh succeeded.
+    #[must_use]
+    pub fn is_ok(&self) -> bool {
+        self.provider_error.is_none() && self.prime_inference_error.is_none()
+    }
+
+    /// Clean non-fatal user-facing note when one or both fetches failed, or `None` on full success.
+    #[must_use]
+    pub fn warning_note(&self) -> Option<String> {
+        match (&self.provider_error, &self.prime_inference_error) {
+            (None, None) => None,
+            (Some(_), None) => {
+                if self.provider_kept_cache {
+                    Some("provider model catalog refresh failed; kept cached catalog".to_string())
+                } else {
+                    Some(
+                        "provider model catalog refresh failed; no cached catalog available"
+                            .to_string(),
+                    )
+                }
+            }
+            (None, Some(_)) => {
+                if self.prime_inference_cache_cleared {
+                    Some(
+                        "Prime Inference model catalog refresh failed; cleared cached Prime Inference catalog"
+                            .to_string(),
+                    )
+                } else if self.prime_inference_kept_cache {
+                    Some(
+                        "Prime Inference model catalog refresh failed; kept cached catalog"
+                            .to_string(),
+                    )
+                } else {
+                    Some(
+                        "Prime Inference model catalog refresh failed; no cached catalog available"
+                            .to_string(),
+                    )
+                }
+            }
+            (Some(_), Some(_)) => {
+                if self.provider_kept_cache
+                    && self.prime_inference_kept_cache
+                    && !self.prime_inference_cache_cleared
+                {
+                    Some(
+                        "model catalog refresh failed (offline or unreachable); kept cached catalog"
+                            .to_string(),
+                    )
+                } else if !self.provider_kept_cache
+                    && !self.prime_inference_kept_cache
+                    && !self.prime_inference_cache_cleared
+                {
+                    Some(
+                        "model catalog refresh failed (offline or unreachable); no cached catalog available"
+                            .to_string(),
+                    )
+                } else {
+                    let provider_outcome = if self.provider_kept_cache {
+                        "kept cached provider catalog"
+                    } else {
+                        "no cached provider catalog available"
+                    };
+                    let pi_outcome = if self.prime_inference_cache_cleared {
+                        "cleared cached Prime Inference catalog"
+                    } else if self.prime_inference_kept_cache {
+                        "kept cached Prime Inference catalog"
+                    } else {
+                        "no cached Prime Inference catalog available"
+                    };
+                    Some(format!(
+                        "model catalog refresh failed; {provider_outcome}, {pi_outcome}"
+                    ))
+                }
+            }
+        }
     }
 }
 
@@ -55,6 +154,8 @@ impl PrimeCredentials {
     }
 }
 
+type CatalogWarningSink = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// The catalog subsystem facade: no-cold-start resolution + refresh.
 pub struct ModelCatalog {
     provider_cache: CatalogCache<Vec<Model>>,
@@ -62,6 +163,10 @@ pub struct ModelCatalog {
     bundled: BundledAssets,
     templates: PinnedTemplates,
     compiled: Arc<Vec<Model>>,
+    /// Optional sink for one-line fresh-fetch warnings (the supervisor routes
+    /// these into the rotating daemon log because detached supervisors discard
+    /// stderr).
+    warning_sink: Arc<Mutex<Option<CatalogWarningSink>>>,
     /// Guards [`ModelCatalog::spawn_hourly_refresh`]: one loop per instance.
     hourly_loop: OnceLock<()>,
     /// The Prime Inference credential scope the last catalog request in this process observed:
@@ -109,13 +214,34 @@ impl ModelCatalog {
         let templates = PinnedTemplates::from_compiled();
         let compiled = Arc::new(transports::compiled_models().to_vec());
         let pin_templates = templates.clone();
-        let parse: crate::cache::CatalogParse<Vec<Model>> =
-            Arc::new(move |payload, _scope| parse_provider_model_catalog(payload, &pin_templates));
+        let warning_sink: Arc<Mutex<Option<CatalogWarningSink>>> = Arc::new(Mutex::new(None));
+        let parse_sink = Arc::clone(&warning_sink);
+        let parse: OriginCatalogParse<Vec<Model>> = Arc::new(move |payload, _scope, origin| {
+            let (result, skipped) =
+                parse_provider_model_catalog_with_report(payload, &pin_templates);
+            if origin == ParseOrigin::FreshFetch {
+                if let Some(report) = skipped {
+                    let line = report.log_line();
+                    let sink = parse_sink
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    if let Some(sink) = sink {
+                        sink(&line);
+                    } else {
+                        // Callers without an installed log sink (workers, whose stderr goes to
+                        // worker-<id>.stderr.log, or CLI commands) fall back to stderr.
+                        eprintln!("{line}");
+                    }
+                }
+            }
+            result
+        });
         let cache_path = models_dir
             .as_ref()
             .map(|dir| dir.join(PROVIDER_CATALOG_CACHE_FILE));
         Self {
-            provider_cache: CatalogCache::new(
+            provider_cache: CatalogCache::with_origin_parse(
                 model_catalog_url,
                 cache_path,
                 Arc::new(CatalogFetcher::new()),
@@ -126,9 +252,19 @@ impl ModelCatalog {
                 .map_or_else(BundledAssets::at_package_root, BundledAssets::from_dir),
             templates,
             compiled,
+            warning_sink,
             hourly_loop: OnceLock::new(),
             pi_scope_seen: Mutex::new(None),
         }
+    }
+
+    /// Install a sink receiving one-line warnings emitted on fresh catalog
+    /// fetches (the supervisor uses this to append to its rotating daemon log).
+    pub fn set_warning_sink(&self, sink: impl Fn(&str) + Send + Sync + 'static) {
+        *self
+            .warning_sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(sink));
     }
 
     /// Whether the live Prime Inference credential scope changed since the last catalog request
@@ -284,8 +420,32 @@ impl ModelCatalog {
         force: bool,
         credentials: Option<&PrimeCredentials>,
     ) {
-        self.provider_cache
-            .refresh(
+        let _ = self
+            .refresh_with_credentials_inner(force, credentials)
+            .await;
+    }
+
+    /// [`ModelCatalog::refresh_with_credentials`] gated by [`RefreshTrigger`],
+    /// returning a non-fatal [`CatalogRefreshReport`] detailing any
+    /// fetch/validation failures and whether each failed layer kept or cleared
+    /// its cached snapshot.
+    pub async fn refresh_with_credentials_report(
+        &self,
+        trigger: RefreshTrigger,
+        credentials: Option<&PrimeCredentials>,
+    ) -> CatalogRefreshReport {
+        self.refresh_with_credentials_inner(trigger.forced(), credentials)
+            .await
+    }
+
+    async fn refresh_with_credentials_inner(
+        &self,
+        force: bool,
+        credentials: Option<&PrimeCredentials>,
+    ) -> CatalogRefreshReport {
+        let provider_result = self
+            .provider_cache
+            .refresh_with_status(
                 PUBLIC_SCOPE,
                 RefreshOptions {
                     force,
@@ -294,9 +454,26 @@ impl ModelCatalog {
                 },
             )
             .await;
-        if let Some(credentials) = credentials {
-            let inference = credentials.as_inference();
-            self.prime_inference.refresh(&inference, force).await;
+        let (prime_inference_error, prime_inference_kept_cache, prime_inference_cache_cleared) =
+            if let Some(credentials) = credentials {
+                let inference = credentials.as_inference();
+                let result = self
+                    .prime_inference
+                    .refresh_with_status(&inference, force)
+                    .await;
+                let kept_cache = result.error.is_some() && result.value.is_some();
+                (result.error, kept_cache, result.cache_cleared)
+            } else {
+                (None, false, false)
+            };
+        let provider_kept_cache =
+            provider_result.error.is_some() && provider_result.value.is_some();
+        CatalogRefreshReport {
+            provider_error: provider_result.error,
+            provider_kept_cache,
+            prime_inference_error,
+            prime_inference_kept_cache,
+            prime_inference_cache_cleared,
         }
     }
 }
@@ -447,8 +624,73 @@ mod tests {
     fn triggers_force_per_trigger_kind() {
         assert!(RefreshTrigger::Startup.forced());
         assert!(RefreshTrigger::AuthChange.forced());
+        assert!(RefreshTrigger::Reload.forced());
         assert!(!RefreshTrigger::Hourly.forced());
         assert!(!RefreshTrigger::PickerOpen.forced());
+    }
+
+    #[test]
+    fn warning_note_distinguishes_kept_cleared_and_missing_caches() {
+        assert_eq!(CatalogRefreshReport::default().warning_note(), None);
+
+        let pi_revoked = CatalogRefreshReport {
+            prime_inference_error: Some("Catalog request failed with status 401".into()),
+            prime_inference_cache_cleared: true,
+            ..Default::default()
+        };
+        let note = pi_revoked.warning_note().expect("warning");
+        assert!(
+            note.contains("cleared cached Prime Inference catalog"),
+            "{note}"
+        );
+        assert!(!note.contains("kept cached catalog"), "{note}");
+
+        let pi_cold_failed = CatalogRefreshReport {
+            prime_inference_error: Some("timeout".into()),
+            ..Default::default()
+        };
+        let note = pi_cold_failed.warning_note().expect("warning");
+        assert!(note.contains("no cached catalog available"), "{note}");
+        assert!(!note.contains("kept cached catalog"), "{note}");
+
+        let mixed = CatalogRefreshReport {
+            provider_error: Some("503".into()),
+            provider_kept_cache: true,
+            prime_inference_error: Some("403".into()),
+            prime_inference_cache_cleared: true,
+            ..Default::default()
+        };
+        let note = mixed.warning_note().expect("warning");
+        assert!(note.contains("kept cached provider catalog"), "{note}");
+        assert!(
+            note.contains("cleared cached Prime Inference catalog"),
+            "{note}"
+        );
+        assert!(!note.contains("kept cached catalog"), "{note}");
+
+        let both_kept = CatalogRefreshReport {
+            provider_error: Some("503".into()),
+            provider_kept_cache: true,
+            prime_inference_error: Some("503".into()),
+            prime_inference_kept_cache: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            both_kept.warning_note().as_deref(),
+            Some("model catalog refresh failed (offline or unreachable); kept cached catalog")
+        );
+
+        let both_cold = CatalogRefreshReport {
+            provider_error: Some("503".into()),
+            prime_inference_error: Some("503".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            both_cold.warning_note().as_deref(),
+            Some(
+                "model catalog refresh failed (offline or unreachable); no cached catalog available"
+            )
+        );
     }
 
     /// The compiled Prime Inference entries as a valid snapshot payload
@@ -537,5 +779,111 @@ mod tests {
         let account_a = account("sk-a", "team-a");
         assert!(catalog.credentials_changed(Some(&account_a)));
         assert!(!catalog.credentials_changed(Some(&account_a)));
+    }
+
+    #[tokio::test]
+    async fn fresh_fetch_routes_skip_warning_to_sink_once_not_on_304_or_disk_reload() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let compiled = transports::compiled_models();
+        let anthropic = compiled
+            .iter()
+            .find(|m| m.provider == "anthropic")
+            .expect("compiled anthropic");
+        let body = serde_json::to_string(&json!({
+            "schemaVersion": 1,
+            "models": [
+                {
+                    "id": "good-model",
+                    "name": "good-model",
+                    "api": anthropic.api,
+                    "provider": anthropic.provider,
+                    "baseUrl": anthropic.base_url,
+                    "reasoning": false,
+                    "input": ["text"],
+                    "cost": {"input": 1, "output": 2, "cacheRead": 0, "cacheWrite": 0},
+                    "contextWindow": 128_000,
+                    "maxTokens": 4_096,
+                },
+                {
+                    "id": "bad-neg-cost",
+                    "name": "bad-neg-cost",
+                    "api": anthropic.api,
+                    "provider": anthropic.provider,
+                    "baseUrl": anthropic.base_url,
+                    "reasoning": false,
+                    "input": ["text"],
+                    "cost": {"input": -1, "output": 2, "cacheRead": 0, "cacheWrite": 0},
+                    "contextWindow": 128_000,
+                    "maxTokens": 4_096,
+                }
+            ]
+        }))
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let ok_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let not_mod_resp = "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string();
+            for response in [ok_resp, not_mod_resp] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                stream.write_all(response.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("http://{addr}/catalog");
+        let lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let catalog = ModelCatalog::with_urls(
+            Some(dir.path().to_path_buf()),
+            Some(dir.path().to_path_buf()),
+            &url,
+            "http://catalog.test/api/v1",
+        );
+        let sink_lines = Arc::clone(&lines);
+        catalog.set_warning_sink(move |line| {
+            sink_lines.lock().unwrap().push(line.to_string());
+        });
+
+        let fresh = catalog.refresh(true).await.expect("fresh 200");
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].id, "good-model");
+
+        let not_modified = catalog.refresh(true).await.expect("304 keeps cache");
+        assert_eq!(not_modified.len(), 1);
+        server.await.unwrap();
+
+        // Reloading the persisted snapshot from disk must stay silent.
+        let reloaded = ModelCatalog::with_urls(
+            Some(dir.path().to_path_buf()),
+            Some(dir.path().to_path_buf()),
+            &url,
+            "http://catalog.test/api/v1",
+        );
+        let reload_lines = Arc::clone(&lines);
+        reloaded.set_warning_sink(move |line| {
+            reload_lines.lock().unwrap().push(line.to_string());
+        });
+        assert!(reloaded.resolve(None).iter().any(|m| m.id == "good-model"));
+
+        let emitted = lines.lock().unwrap().clone();
+        assert_eq!(
+            emitted.len(),
+            1,
+            "expected exactly one fresh-fetch warning: {emitted:?}"
+        );
+        assert_eq!(
+            emitted[0],
+            "pa-models: catalog refresh skipped 1 invalid of 2 entries (kept=1, sample_ids=[\"bad-neg-cost\"])"
+        );
     }
 }

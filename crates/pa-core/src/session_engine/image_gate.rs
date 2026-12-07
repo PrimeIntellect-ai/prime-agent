@@ -55,7 +55,7 @@ pub(crate) fn without_images(messages: Vec<Message>) -> Vec<Message> {
                         for part in parts.drain(..) {
                             let part = match part {
                                 UserPart::Image(_) => UserPart::Text(placeholder()),
-                                part @ UserPart::Text(_) => part,
+                                part @ (UserPart::Text(_) | UserPart::Video(_)) => part,
                             };
                             let repeated = matches!((&part, kept.last()),
                                 (UserPart::Text(text), Some(UserPart::Text(previous)))
@@ -160,6 +160,38 @@ mod tests {
             }),
         ];
         assert_eq!(without_images(vec![user, tool_result]), expected);
+    }
+
+    #[test]
+    fn user_videos_survive_image_blocking_and_placeholder_coalescing() {
+        for mime_type in ["video/mp4", "video/webm"] {
+            let video = pa_agent::types::VideoContent {
+                data: "bWVkaWE=".to_string(),
+                mime_type: mime_type.to_string(),
+            };
+            let user = Message::User(UserMessage {
+                content: UserContent::Parts(vec![
+                    UserPart::Text(text("look")),
+                    UserPart::Image(image()),
+                    UserPart::Image(image()),
+                    UserPart::Video(video.clone()),
+                    UserPart::Image(image()),
+                ]),
+                timestamp: 3,
+            });
+            assert_eq!(
+                without_images(vec![user]),
+                vec![Message::User(UserMessage {
+                    content: UserContent::Parts(vec![
+                        UserPart::Text(text("look")),
+                        UserPart::Text(placeholder()),
+                        UserPart::Video(video),
+                        UserPart::Text(placeholder()),
+                    ]),
+                    timestamp: 3,
+                })]
+            );
+        }
     }
 
     #[tokio::test]

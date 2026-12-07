@@ -2,7 +2,24 @@
 use super::AgentView;
 use crate::chat::ChatEntry;
 
+#[cfg(test)]
+thread_local! {
+    /// Count of `edit_diff_rows` card-layout passes in tests (proves hover/click
+    /// hit-tests read the frame's cached `WindowSection` without re-measuring).
+    pub(super) static EDIT_DIFF_MEASURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl AgentView {
+    /// Entry-local edit-summary/diff row span for any visible transcript entry
+    /// (empty outside python tool cards). Projected once per visible section at
+    /// frame composition so hover and click hit-tests never re-measure.
+    pub(super) fn entry_edit_diff_rows(&self, index: usize) -> std::ops::Range<usize> {
+        match self.chat.get(index) {
+            Some(ChatEntry::Tool(card)) => self.edit_diff_rows(index, card),
+            _ => 0..0,
+        }
+    }
+
     /// The entry-local rows of a python card's edit summaries and diff rows: the click target
     /// that toggles its diff rows (empty for other tools and cells without edits).
     pub(super) fn edit_diff_rows(
@@ -13,9 +30,15 @@ impl AgentView {
         if !pa_types::ai::is_python_tool_name(&card.name) {
             return 0..0;
         }
-        let preceded_by_tool = index > 0 && Self::is_compact_neighbor(&self.chat[index - 1]);
-        let lead =
-            usize::from(self.entry_spacing(index, &self.chat[index], index == 0, preceded_by_tool));
+        #[cfg(test)]
+        EDIT_DIFF_MEASURES.with(|count| count.set(count.get() + 1));
+        let preceded_by_tool = self.preceded_by_tool_activity(index);
+        let lead = usize::from(self.entry_spacing(
+            index,
+            &self.chat[index],
+            self.paints_first(index),
+            preceded_by_tool,
+        ));
         let rows = crate::tool_card::ipython::edit_diff_rows(
             card,
             self.pulse_frame,
@@ -26,16 +49,19 @@ impl AgentView {
             self.layout_width,
             self.show_images,
         );
-        rows.start + lead..rows.end + lead
+        if rows.is_empty() {
+            0..0
+        } else {
+            rows.start + lead..rows.end + lead
+        }
     }
 
     pub(super) fn count_entry_rows(&self, index: usize, width: usize) -> usize {
         #[cfg(test)]
         super::layout::ENTRY_VISITS.with(|count| count.set(count.get() + 1));
         let entry = &self.chat[index];
-        // TS `precededByToolActivity` = the compact set.
-        let preceded_by_tool = index > 0 && Self::is_compact_neighbor(&self.chat[index - 1]);
-        let spacing = self.entry_spacing(index, entry, index == 0, preceded_by_tool);
+        let preceded_by_tool = self.preceded_by_tool_activity(index);
+        let spacing = self.entry_spacing(index, entry, self.paints_first(index), preceded_by_tool);
         let detail = self.entry_detail(index);
         match entry {
             ChatEntry::Status { text, .. } => {
@@ -81,7 +107,6 @@ impl AgentView {
                     spacing,
                 )
             }
-            ChatEntry::InboxNotice(row) => self.count_inbox_notice_entry(index, row, width),
             ChatEntry::ShellCompletion(row) => {
                 crate::custom_message::geometry::shell_completion_row_count(
                     row, detail, width, spacing,
@@ -91,17 +116,21 @@ impl AgentView {
                 crate::custom_message::geometry::custom_panel_row_count(row, &self.theme, width)
             }
             ChatEntry::Tool(card) => {
-                usize::from(spacing)
-                    + crate::tool_card::count_tool_card(
-                        card,
-                        self.pulse_frame,
-                        detail,
-                        self.detail,
-                        self.entry_edit_diffs(index),
-                        &self.theme,
-                        width,
-                        self.show_images,
-                    )
+                let card_rows = crate::tool_card::count_tool_card(
+                    card,
+                    self.pulse_frame,
+                    detail,
+                    self.detail,
+                    self.entry_edit_diffs(index),
+                    &self.theme,
+                    width,
+                    self.show_images,
+                );
+                if card_rows == 0 {
+                    0
+                } else {
+                    usize::from(spacing) + card_rows
+                }
             }
             ChatEntry::BashExecution(card) => {
                 // The card render is bounded (a 20-visual-line preview
@@ -374,18 +403,6 @@ mod tests {
                     message,
                 }))
             }),
-            1 => (
-                prop::sample::select(vec!["arrival", "reminder"]),
-                prop::option::of(any::<u64>()),
-                markdown_text()
-            )
-                .prop_map(|(class, count, text)| {
-                    ChatEntry::InboxNotice(Box::new(InboxNoticeRow {
-                        class: class.to_string(),
-                        count,
-                        text,
-                    }))
-                }),
             1 => markdown_text().prop_map(|content| {
                 ChatEntry::SkillInvocation(Box::new(SkillInvocationRow {
                     name: "skill 数据".to_string(),
@@ -395,15 +412,22 @@ mod tests {
             1 => (injected_kind(), prop::option::of(markdown_text())).prop_map(|(kind, body)| {
                 ChatEntry::InjectedPrompt(Box::new(InjectedPromptRow { kind, body }))
             }),
-            1 => (markdown_text(), any::<bool>(), markdown_text()).prop_map(
-                |(label, failed, content)| {
+            1 => (
+                markdown_text(),
+                prop::sample::select(vec![
+                    ShellCompletionOutcome::Finished,
+                    ShellCompletionOutcome::Stopped,
+                    ShellCompletionOutcome::Failed,
+                ]),
+                markdown_text(),
+            )
+                .prop_map(|(label, outcome, content)| {
                     ChatEntry::ShellCompletion(Box::new(ShellCompletionRow {
                         label,
-                        failed,
+                        outcome,
                         content,
                     }))
-                }
-            ),
+                }),
             1 => (markdown_text(), markdown_text()).prop_map(|(summary, meta)| {
                 ChatEntry::RefinementOutcome(Box::new(RefinementOutcomeRow {
                     header: "Refined".to_string(),
@@ -447,7 +471,7 @@ mod tests {
                 view.push_entry(entry);
             }
             for (index, entry) in view.chat.iter().enumerate() {
-                let preceded = index > 0 && AgentView::is_compact_neighbor(&view.chat[index - 1]);
+                let preceded = view.preceded_by_tool_activity(index);
                 // Cold count, paint, warm count: streaming entries fill
                 // the render cache, and the second count replays it.
                 let cold = view.count_entry_rows(index, width);

@@ -1492,7 +1492,8 @@ fn a_branch_move_cancels_the_in_flight_refine_child() {
         }
         assert!(
             Instant::now() < deadline,
-            "the cancelled refinement child never tore down; rows: {rows:?}"
+            "the cancelled refinement child never tore down; rows: {rows:?}\n{}",
+            daemon_stderr(&stderr_path)
         );
         std::thread::sleep(Duration::from_millis(200));
     }

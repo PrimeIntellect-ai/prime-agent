@@ -606,7 +606,7 @@ impl Supervisor {
                     (descriptor.pid, descriptor.process_start_id.clone())
                 };
                 if super::worker_lifecycle::worker_process_gone(pid, start_id).await {
-                    self.finish_plain_kill_stop(&resident, rest).await;
+                    let _ = self.finish_plain_kill_stop(&resident, rest).await;
                     return (
                         vec![response_line(&response_success(
                             Some(&command_id),
@@ -908,7 +908,7 @@ impl Supervisor {
                     // TS's root-kill `finally`: the stop completes on a rejected or timed-out
                     // forward too; the marker-carrying child closes keep the success gate.
                     if plain_kill {
-                        self.finish_plain_kill_stop(&resident, rest).await;
+                        let _ = self.finish_plain_kill_stop(&resident, rest).await;
                     } else if response.success {
                         // A cascade-stop failure is observable (logged) instead of silently
                         // skipping the retire/registry/passivation tail.
@@ -959,9 +959,29 @@ impl Supervisor {
             Err(error) => {
                 // TS's root-kill `finally` runs its stop on a thrown forward as well, so the
                 // lease cannot outlive the command; child closes keep the plain forward.
+                // When the worker disconnected or exited mid-kill and the plain-kill stop
+                // completed cleanly, the target session is stopped, retired, and finalized:
+                // answer success instead of surfacing the dead worker's route failure (parity
+                // with the pre-route gone-worker fast path above).
                 if plain_kill {
                     if let DaemonCommand::Kill { rest, .. } = command {
-                        self.finish_plain_kill_stop(&resident, rest).await;
+                        let (pid, start_id) = {
+                            let descriptor = resident.descriptor.lock().await;
+                            (descriptor.pid, descriptor.process_start_id.clone())
+                        };
+                        let worker_already_gone =
+                            super::worker_lifecycle::worker_process_gone(pid, start_id).await;
+                        let stopped = self.finish_plain_kill_stop(&resident, rest).await;
+                        if worker_already_gone && stopped {
+                            return (
+                                vec![response_line(&response_success(
+                                    Some(&command_id),
+                                    &type_name,
+                                    None,
+                                ))],
+                                false,
+                            );
+                        }
                     }
                 }
                 (

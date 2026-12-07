@@ -46,7 +46,13 @@ Cells compile with `PyCF_ALLOW_TOP_LEVEL_AWAIT` and run as tasks on the persiste
 
 `{"type":"interrupt"}` raises `KeyboardInterrupt` in the running cell. Without an `id` the interrupt applies to the running request, or — when none is running yet — to the next queued one; with an `id` it applies to that request only. An interrupt that arrives before its request starts executing is parked and delivered the moment the request becomes active, so `execute` + `interrupt` written back-to-back still interrupts the cell. A request stays interrupt-targetable until its `done` event is emitted: this covers the post-run trailing-expression `repr` and output drain. Interrupts for finished or unknown requests are dropped.
 
-Delivery: the reader thread sends SIGINT to the main thread (also the loop thread); the handler asks asyncio which task's step the signal interrupted. On Windows (no `signal.pthread_kill`) the reader instead cancels the active cell task on the loop, so await-suspended cells interrupt normally but cells blocked in synchronous code cannot be broken (best-effort parity):
+Delivery: the reader thread sends SIGINT to the main thread (also the loop
+thread); the handler asks asyncio which task's step the signal interrupted.
+On Windows (no `signal.pthread_kill`) the reader calls `_thread.interrupt_main()`
+and wakes the loop, routing through the same main-thread SIGINT handler so
+pure-Python synchronous cells, Windows `time.sleep`, finishing `repr` work,
+and await-suspended cells all interrupt consistently (only uninterruptible
+native C calls remain outside SIGINT reach):
 
 - The active cell's own task is mid-step (sync bytecode such as a `time.sleep` loop, or a blocking syscall such as `selectors.select()` woken by EINTR): the handler raises `KeyboardInterrupt` directly and it propagates out of the cell task.
 - The loop is idle in `select()` (the cell is suspended at an `await`) or a different task — a background task or the runtime itself — is mid-step: raising there would land in the wrong context, so the handler cancels the active cell task and the runtime reports the cancellation as a `KeyboardInterrupt`. When the mid-step task is a background task, the handler also raises `KeyboardInterrupt` into it: a background task blocked in synchronous code occupies the only thread, so it receives the `KeyboardInterrupt` (and dies with it) to unblock the loop and let the cancel take effect. Limitation: the interrupt lands at the await point as a cancellation, so user code catching `KeyboardInterrupt` around an `await` does not intercept it.

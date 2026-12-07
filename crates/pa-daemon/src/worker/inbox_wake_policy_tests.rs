@@ -78,6 +78,7 @@ fn admit_on(worker: &Worker, inbox: &SessionInbox, notice: InboxNotice, lane: La
         notice,
         lane,
         wake_delay,
+        true,
     );
 }
 
@@ -93,7 +94,7 @@ fn hold(worker: &Worker) -> Option<tokio::time::Instant> {
 fn pick_up(worker: &Worker, inbox: &SessionInbox) -> (String, Option<String>) {
     let mut core = worker.core.lock().unwrap();
     let mut item = core.steering.pop_front().expect("the queued arrival row");
-    deliver_inbox_arrival_row_locked(&mut core, &mut item, inbox);
+    deliver_inbox_arrival_row_locked(&mut core, &mut item, inbox, true);
     (item.message, item.preview)
 }
 
@@ -236,7 +237,7 @@ async fn a_delivery_consumes_what_it_shows_and_leaves_counted_items_waiting() {
     assert!(
         text.contains(
             "3 new bash-done messages; 2 shown below and marked read; total waiting: 1. \
-             Read them with msgs = await rlm.inbox.read().\n\n\
+             Call `await rlm.inbox.read()` to drain waiting messages.\n\n\
              [bash-done pid:2 exit:0]\n[bash-done pid:3 exit:0]"
         ),
         "{text}"

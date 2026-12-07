@@ -13,11 +13,36 @@ use pa_types::JsNumber;
 use crate::compat::is_model_compat;
 
 const MAX_MODEL_CATALOG_MODELS: usize = 20_000;
+const MAX_SKIPPED_SAMPLE_IDS: usize = 5;
+const MAX_SKIPPED_SAMPLE_ID_CHARS: usize = 128;
 
 #[derive(Debug, Clone)]
 pub struct ModelCatalogV1 {
     pub schema_version: u64,
     pub models: Vec<Model>,
+}
+
+/// Summary of entries dropped during a [`InvalidEntries::SkipInvalid`] parse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SkippedCatalogEntries {
+    pub(crate) skipped: usize,
+    pub(crate) kept: usize,
+    pub(crate) total: usize,
+    pub(crate) sample_ids: Vec<String>,
+}
+
+impl SkippedCatalogEntries {
+    /// Format the one-line warning summary for a freshly fetched catalog
+    /// payload that dropped invalid entries. Routed through the catalog's
+    /// warning sink (the supervisor appends to the rotating daemon log; callers
+    /// without a sink fall back to `eprintln!`).
+    #[must_use]
+    pub(crate) fn log_line(&self) -> String {
+        format!(
+            "pa-models: catalog refresh skipped {} invalid of {} entries (kept={}, sample_ids={:?})",
+            self.skipped, self.total, self.kept, self.sample_ids
+        )
+    }
 }
 
 /// How an invalid entry is handled.
@@ -78,56 +103,97 @@ pub fn parse_model_catalog(
     value: &serde_json::Value,
     policy: InvalidEntries,
 ) -> Result<ModelCatalogV1, String> {
+    parse_model_catalog_with_report(value, policy).0
+}
+
+/// Parse a catalog payload and return any aggregate skip summary produced under
+/// [`InvalidEntries::SkipInvalid`], including when every entry was skipped.
+pub(crate) fn parse_model_catalog_with_report(
+    value: &serde_json::Value,
+    policy: InvalidEntries,
+) -> (
+    Result<ModelCatalogV1, String>,
+    Option<SkippedCatalogEntries>,
+) {
     let Some(object) = value.as_object() else {
-        return Err("Unsupported model catalog schema version".into());
+        return (Err("Unsupported model catalog schema version".into()), None);
     };
     if object
         .get("schemaVersion")
         .and_then(serde_json::Value::as_u64)
         != Some(1)
     {
-        return Err("Unsupported model catalog schema version".into());
+        return (Err("Unsupported model catalog schema version".into()), None);
     }
     let Some(models) = object.get("models").and_then(serde_json::Value::as_array) else {
-        return Err("Invalid model catalog model count".into());
+        return (Err("Invalid model catalog model count".into()), None);
     };
     if models.is_empty() || models.len() > MAX_MODEL_CATALOG_MODELS {
-        return Err("Invalid model catalog model count".into());
+        return (Err("Invalid model catalog model count".into()), None);
     }
     // The envelope accepts only the declared keys (schemaVersion literal +
     // the models array); unknown top-level keys are not rejected (TS parity).
-    let envelope: CatalogEnvelope = serde_json::from_value(value.clone())
-        .map_err(|_| "Invalid model catalog entry".to_string())?;
+    let envelope: CatalogEnvelope = match serde_json::from_value(value.clone()) {
+        Ok(envelope) => envelope,
+        Err(_) => return (Err("Invalid model catalog entry".to_string()), None),
+    };
     let _ = envelope.models.len();
 
-    let mut parsed: Vec<Model> = Vec::with_capacity(models.len());
+    let total = models.len();
+    let mut parsed: Vec<Model> = Vec::with_capacity(total);
     let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut skipped_entries = 0usize;
+    let mut skipped_sample_ids: Vec<String> = Vec::new();
     for candidate in models {
         let model = match parse_entry(candidate) {
             Ok(model) => model,
             Err(error) => match policy {
                 InvalidEntries::SkipInvalid => {
+                    skipped_entries += 1;
+                    if skipped_sample_ids.len() < MAX_SKIPPED_SAMPLE_IDS {
+                        if let Some(id) = candidate.get("id").and_then(serde_json::Value::as_str) {
+                            if !id.is_empty() {
+                                skipped_sample_ids
+                                    .push(id.chars().take(MAX_SKIPPED_SAMPLE_ID_CHARS).collect());
+                            }
+                        }
+                    }
                     tracing::debug!(error, "skipping invalid model catalog entry");
                     continue;
                 }
-                InvalidEntries::Reject => return Err(error),
+                InvalidEntries::Reject => return (Err(error), None),
             },
         };
         if !seen.insert((model.provider.clone(), model.id.clone())) {
-            return Err(format!(
-                "Duplicate model catalog entry [\"{}\",\"{}\"]",
-                model.provider, model.id
-            ));
+            return (
+                Err(format!(
+                    "Duplicate model catalog entry [\"{}\",\"{}\"]",
+                    model.provider, model.id
+                )),
+                None,
+            );
         }
         parsed.push(model);
     }
+    let report = (skipped_entries > 0).then_some(SkippedCatalogEntries {
+        skipped: skipped_entries,
+        kept: parsed.len(),
+        total,
+        sample_ids: skipped_sample_ids,
+    });
     if parsed.is_empty() {
-        return Err("Model catalog has no compatible entries".into());
+        return (
+            Err("Model catalog has no compatible entries".into()),
+            report,
+        );
     }
-    Ok(ModelCatalogV1 {
-        schema_version: 1,
-        models: parsed,
-    })
+    (
+        Ok(ModelCatalogV1 {
+            schema_version: 1,
+            models: parsed,
+        }),
+        report,
+    )
 }
 
 fn parse_entry(candidate: &serde_json::Value) -> Result<Model, String> {
@@ -341,5 +407,125 @@ mod tests {
             .unwrap()
             .insert("generatedAt".into(), json!("2026-09-21"));
         assert!(parse_model_catalog(&payload, InvalidEntries::Reject).is_ok());
+    }
+
+    #[test]
+    fn negative_cost_entries_are_rejected_and_skipped() {
+        let negative_cases = [
+            (
+                "neg-openrouter",
+                json!({"input": -1, "output": -1, "cacheRead": 0, "cacheWrite": 0}),
+            ),
+            (
+                "neg-input",
+                json!({"input": -0.01, "output": 2, "cacheRead": 0, "cacheWrite": 0}),
+            ),
+            (
+                "neg-output",
+                json!({"input": 1, "output": -0.5, "cacheRead": 0, "cacheWrite": 0}),
+            ),
+            (
+                "neg-cache-read",
+                json!({"input": 1, "output": 2, "cacheRead": -1, "cacheWrite": 0}),
+            ),
+            (
+                "neg-cache-write",
+                json!({"input": 1, "output": 2, "cacheRead": 0, "cacheWrite": -0.25}),
+            ),
+        ];
+
+        for (id, cost) in &negative_cases {
+            let payload = catalog(vec![entry(&json!({"id": id, "cost": cost}))]);
+            assert!(
+                parse_model_catalog(&payload, InvalidEntries::Reject).is_err(),
+                "expected reject for {id}"
+            );
+            assert!(
+                parse_model_catalog(&payload, InvalidEntries::SkipInvalid).is_err(),
+                "expected empty-after-skip for sole negative-cost entry {id}"
+            );
+        }
+
+        let mut models: Vec<serde_json::Value> = negative_cases
+            .iter()
+            .map(|(id, cost)| entry(&json!({"id": id, "cost": cost})))
+            .collect();
+        models.push(entry(&json!({
+            "id": "zero-cost-valid",
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}
+        })));
+        let parsed =
+            parse_model_catalog(&catalog(models), InvalidEntries::SkipInvalid).expect("valid kept");
+        let ids: Vec<&str> = parsed.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["zero-cost-valid"]);
+    }
+
+    #[test]
+    fn skip_invalid_reports_counts_capped_sample_ids_and_log_line() {
+        let clean = catalog(vec![entry(&json!({"id": "clean-1"}))]);
+        let (parsed, report) = parse_model_catalog_with_report(&clean, InvalidEntries::SkipInvalid);
+        let parsed = parsed.expect("clean");
+        assert_eq!(parsed.models.len(), 1);
+        assert!(report.is_none(), "clean catalog reports no skipped entries");
+
+        let long_id = "x".repeat(MAX_SKIPPED_SAMPLE_ID_CHARS + 20);
+        let mixed = catalog(vec![
+            entry(&json!({"id": "good-1"})),
+            entry(
+                &json!({"id": "bad-neg", "cost": {"input": -1, "output": -1, "cacheRead": 0, "cacheWrite": 0}}),
+            ),
+            json!({"id": "bad-missing-reasoning", "name": "x", "api": "openai-completions", "provider": "openai", "baseUrl": "https://api.openai.com/v1", "input": ["text"], "cost": {"input": 1, "output": 2, "cacheRead": 0}, "contextWindow": 128_000, "maxTokens": 4_096}),
+            entry(&json!({"id": long_id, "contextWindow": 0})),
+            entry(&json!({"id": "bad-input", "input": []})),
+            entry(&json!({"id": "bad-api", "api": ""})),
+            entry(&json!({"id": "bad-sixth", "maxTokens": 0})),
+            entry(&json!({"id": "good-2"})),
+        ]);
+        let (parsed, report) = parse_model_catalog_with_report(&mixed, InvalidEntries::SkipInvalid);
+        let parsed = parsed.expect("mixed");
+        assert_eq!(parsed.models.len(), 2);
+        let report = report.expect("mixed catalog reports skipped entries");
+        assert_eq!(report.skipped, 6);
+        assert_eq!(report.kept, 2);
+        assert_eq!(report.total, 8);
+        assert_eq!(
+            report.sample_ids,
+            vec![
+                "bad-neg".to_string(),
+                "bad-missing-reasoning".to_string(),
+                "x".repeat(MAX_SKIPPED_SAMPLE_ID_CHARS),
+                "bad-input".to_string(),
+                "bad-api".to_string(),
+            ]
+        );
+        let line = report.log_line();
+        assert!(
+            line.contains("skipped 6 invalid of 8 entries (kept=2,"),
+            "{line}"
+        );
+        assert!(line.contains("bad-neg"), "{line}");
+        assert!(!line.contains("bad-sixth"), "{line}");
+
+        let all_bad = catalog(vec![
+            entry(&json!({"id": "bad-a", "contextWindow": 0})),
+            entry(
+                &json!({"id": "bad-b", "cost": {"input": -1, "output": 0, "cacheRead": 0, "cacheWrite": 0}}),
+            ),
+        ]);
+        let (result, report) =
+            parse_model_catalog_with_report(&all_bad, InvalidEntries::SkipInvalid);
+        assert!(result.is_err());
+        let report = report.expect("all-invalid parse still reports skipped entries");
+        assert_eq!(report.skipped, 2);
+        assert_eq!(report.kept, 0);
+        assert_eq!(report.total, 2);
+        assert_eq!(report.sample_ids, vec!["bad-a", "bad-b"]);
+        assert!(
+            report
+                .log_line()
+                .contains("skipped 2 invalid of 2 entries (kept=0,"),
+            "{}",
+            report.log_line()
+        );
     }
 }

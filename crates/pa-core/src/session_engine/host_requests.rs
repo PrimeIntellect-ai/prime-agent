@@ -211,7 +211,7 @@ pub fn handle_rlm_heartbeat_host_request(
         "rlm_heartbeat.list" => {
             let include_inactive =
                 matches!(record.get("include_inactive"), Some(Value::Bool(true)));
-            let heartbeats = store.list_rlm_heartbeats(active_session_id, include_inactive);
+            let heartbeats = store.try_list_rlm_heartbeats(active_session_id, include_inactive)?;
             Ok(RlmHeartbeatHostOutcome {
                 response: json!({
                     "heartbeats": heartbeats

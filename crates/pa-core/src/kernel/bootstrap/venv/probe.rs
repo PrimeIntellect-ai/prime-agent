@@ -88,15 +88,183 @@ pub(crate) fn missing_rlm_extra_import_labels(python: &str) -> Vec<&'static str>
         .collect()
 }
 
+fn python_imports_skill(python: &str, skill: &KernelPythonSkill) -> bool {
+    const SKILL_PROBE: &str = r"
+import importlib, importlib.util, os, sys
+name, selected_init = sys.argv[1], sys.argv[2]
+selected_real = os.path.realpath(selected_init)
+try:
+    existing_spec = importlib.util.find_spec(name)
+except Exception:
+    existing_spec = None
+if existing_spec is not None and existing_spec.origin and os.path.realpath(existing_spec.origin) == selected_real:
+    importlib.import_module(name)
+else:
+    spec = importlib.util.spec_from_file_location(
+        name,
+        selected_init,
+        submodule_search_locations=[os.path.dirname(selected_init)],
+    )
+    if spec is None or spec.loader is None:
+        raise ImportError(selected_init)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+";
+    let selected_init = skill
+        .package_path
+        .join("src")
+        .join(&skill.import_name)
+        .join("__init__.py");
+    if !selected_init.is_file() {
+        return python_imports(python, &skill.import_name);
+    }
+    let selected_init = selected_init.to_string_lossy();
+    run_quiet(
+        python,
+        &["-c", SKILL_PROBE, &skill.import_name, &selected_init],
+    )
+}
+
 pub(crate) fn missing_python_skill_import_labels(
     python: &str,
     python_skills: &[KernelPythonSkill],
 ) -> Vec<String> {
     python_skills
         .iter()
-        .filter(|skill| !python_imports(python, &skill.import_name))
+        .filter(|skill| !python_imports_skill(python, skill))
         .map(|skill| format!("{} ({})", skill.name, skill.import_name))
         .collect()
+}
+
+#[cfg(all(test, unix))]
+mod skill_probe_tests {
+    use super::{
+        missing_python_skill_import_labels, python_imports, python_imports_skill,
+        KernelPythonSkill, Path,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    fn python_with_site_dir(dir: &Path, site: &Path) -> Option<String> {
+        let python = ["python3.11", "python3"].into_iter().find(|python| {
+            std::process::Command::new(python)
+                .args(["-P", "-s", "-c", "pass"])
+                .status()
+                .is_ok_and(|status| status.success())
+        })?;
+        let interpreter = dir.join("python-with-site");
+        std::fs::write(
+            &interpreter,
+            format!(
+                "#!/bin/sh\nPYTHONPATH=\"{}\" exec {python} \"$@\"\n",
+                site.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&interpreter, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Some(interpreter.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn skill_probe_binds_to_selected_source_over_broken_or_absent_homonym() {
+        let dir = tempfile::tempdir().unwrap();
+        let site = dir.path().join("site");
+        std::fs::create_dir_all(site.join("homonym")).unwrap();
+        std::fs::write(
+            site.join("homonym/__init__.py"),
+            "raise RuntimeError('broken installed homonym')\n",
+        )
+        .unwrap();
+        let Some(python) = python_with_site_dir(dir.path(), &site) else {
+            return;
+        };
+        assert!(!python_imports(&python, "homonym"));
+        assert!(!python_imports(&python, "only_selected"));
+
+        let selected_dir = dir.path().join("selected-skill");
+        std::fs::create_dir_all(selected_dir.join("src/homonym")).unwrap();
+        std::fs::write(
+            selected_dir.join("src/homonym/helper.py"),
+            "VALUE = 'selected-source'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            selected_dir.join("src/homonym/__init__.py"),
+            "from .helper import VALUE\nassert VALUE == 'selected-source'\n",
+        )
+        .unwrap();
+
+        let uninstalled_dir = dir.path().join("uninstalled-skill");
+        std::fs::create_dir_all(uninstalled_dir.join("src/only_selected")).unwrap();
+        std::fs::write(
+            uninstalled_dir.join("src/only_selected/__init__.py"),
+            "VALUE = 'local-only'\n",
+        )
+        .unwrap();
+
+        let skills = vec![
+            KernelPythonSkill {
+                name: "homonym".into(),
+                import_name: "homonym".into(),
+                package_path: selected_dir.clone(),
+                pyproject_path: selected_dir.join("pyproject.toml"),
+            },
+            KernelPythonSkill {
+                name: "only-selected".into(),
+                import_name: "only_selected".into(),
+                package_path: uninstalled_dir.clone(),
+                pyproject_path: uninstalled_dir.join("pyproject.toml"),
+            },
+        ];
+        assert!(python_imports_skill(&python, &skills[0]));
+        assert!(python_imports_skill(&python, &skills[1]));
+        assert!(missing_python_skill_import_labels(&python, &skills).is_empty());
+    }
+
+    #[test]
+    fn skill_probe_reports_broken_selected_source_instead_of_falling_back_to_homonym() {
+        let dir = tempfile::tempdir().unwrap();
+        let site = dir.path().join("site");
+        std::fs::create_dir_all(site.join("homonym")).unwrap();
+        std::fs::write(
+            site.join("homonym/__init__.py"),
+            "def run():\n    return 'installed-homonym'\n",
+        )
+        .unwrap();
+        let Some(python) = python_with_site_dir(dir.path(), &site) else {
+            return;
+        };
+        assert!(python_imports(&python, "homonym"));
+
+        let broken_dir = dir.path().join("broken-skill");
+        std::fs::create_dir_all(broken_dir.join("src/homonym")).unwrap();
+        std::fs::write(
+            broken_dir.join("src/homonym/__init__.py"),
+            "import _nonexistent_dep_t0112\n",
+        )
+        .unwrap();
+
+        let broken_skill = KernelPythonSkill {
+            name: "homonym".into(),
+            import_name: "homonym".into(),
+            package_path: broken_dir.clone(),
+            pyproject_path: broken_dir.join("pyproject.toml"),
+        };
+        assert!(!python_imports_skill(&python, &broken_skill));
+        assert_eq!(
+            missing_python_skill_import_labels(&python, &[broken_skill]),
+            vec!["homonym (homonym)".to_string()]
+        );
+
+        let no_source_skill = KernelPythonSkill {
+            name: "homonym".into(),
+            import_name: "homonym".into(),
+            package_path: dir.path().join("no-source"),
+            pyproject_path: dir.path().join("no-source/pyproject.toml"),
+        };
+        assert!(python_imports_skill(&python, &no_source_skill));
+        assert!(missing_python_skill_import_labels(&python, &[no_source_skill]).is_empty());
+    }
 }
 
 /// Process-global memo of a successful runtime-ready probe, tiered above the cross-process on-disk

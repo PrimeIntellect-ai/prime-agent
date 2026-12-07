@@ -194,7 +194,7 @@ impl SessionUi {
     }
 
     pub(crate) fn spawn_bash_activity_refresh(&mut self) {
-        if !self.kernel_bash_supported() {
+        if self.session_closed || !self.kernel_bash_supported() {
             return;
         }
         // The 2s poll, the view open, and the post-kill refresh can overlap: every request stamps
@@ -238,8 +238,9 @@ impl SessionUi {
         match update {
             BashActivityUpdate::List { epoch, data, .. } => {
                 // A late response from an older request must not repaint a newer snapshot (a killed
-                // process must not come back as running).
-                if epoch != self.bash_list_epoch {
+                // process must not come back as running), and a closed session lists no shells
+                // even while the daemon's teardown still reports them.
+                if self.session_closed || epoch != self.bash_list_epoch {
                     return;
                 }
                 if self.bash_activities == data {
@@ -474,10 +475,7 @@ impl SessionUi {
         let id = format!("user-bash-{}", self.user_bash_counter);
         let mut card =
             crate::bash_card::BashExecutionCard::new_running(&id, command, exclude_from_context);
-        card.suppress_leading_space = matches!(
-            view.chat.last(),
-            Some(ChatEntry::AgentMessage(_) | ChatEntry::InboxNotice(_))
-        );
+        card.suppress_leading_space = matches!(view.chat.last(), Some(ChatEntry::AgentMessage(_)));
         if self.turn_active {
             view.pending_bash.push(card);
         } else {

@@ -256,13 +256,16 @@ class JobProcess:
                 raise subprocess.TimeoutExpired(f"pid {self.pid}", timeout or 0)
             raise OSError(f"WaitForSingleObject failed: {_last_error()}")
 
-    def kill(self) -> None:
+    def kill(self) -> bool:
         with self._lock:
             if self._exit_code is not None or self._hprocess is None:
-                return
+                return False
             ok = bool(_kernel32().TerminateProcess(self._hprocess, 1))
-        if not ok and self.poll() is None:
-            raise OSError(f"TerminateProcess failed: {_last_error()}")
+        if not ok:
+            if self.poll() is None:
+                raise OSError(f"TerminateProcess failed: {_last_error()}")
+            return False
+        return True
 
 
 def spawn_in_job(job: int, argv: list[str], cwd: str, env: dict[str, str]) -> JobProcess:

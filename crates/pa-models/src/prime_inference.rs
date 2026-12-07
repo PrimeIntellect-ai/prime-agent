@@ -27,10 +27,6 @@ pub const PRIME_INFERENCE_BASE_URL: &str = "https://api.pinference.ai/api/v1";
 
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
-/// Minimum share of the compiled entries a live fetch lists that the built
-/// catalog must cover.
-const MIN_CATALOG_COVERAGE: f64 = 0.5;
-
 /// Conservative specs for a served gateway row that carries null specs and
 /// has no compiled template: small enough that no request built against
 /// them can overrun a real route, large enough that the model is usable.
@@ -767,35 +763,22 @@ pub fn build_prime_inference_models(
             compat: Some(compat),
         });
     }
-    // Coverage gate: only the compiled templates the live catalog actually
-    // lists are comparable — an account's catalog legitimately offers fewer
-    // models than the compiled table (null-specs gateway rows, team
-    // entitlements), and those must not drag the hosted coverage below the
-    // threshold.
-    // The gate counts the TOTAL parsed entries against the compiled table:
-    // a thin response (2 live models against 111 compiled) is a bad fetch
-    // that should keep the last good snapshot, while a full response whose
-    // gateway rows carry null specs is legitimate. Counting only
-    // template-matched entries made the gate vacuous - every entry with a
-    // template builds, so a 2-model response always passed.
-    let covered = models.len();
-    // An explicit minimum (the private-entitlements lane) stays
-    // authoritative, including the ungated `Some(0)`.
+    // An explicit minimum stays authoritative, including the ungated `Some(0)`.
     if let Some(minimum) = minimum_models {
-        return (covered >= minimum).then_some(models);
+        return (models.len() >= minimum).then_some(models);
     }
-    // The denominator is the compiled table, not the fetch: a thin
-    // response (2 live models against 111 compiled) is a bad fetch that
-    // keeps the last good snapshot. The #259 fix makes null-specs rows
-    // parse (template fallback), so a full response carries them and
-    // the total naturally covers the compiled set.
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_precision_loss,
-        clippy::cast_sign_loss
-    )]
-    let minimum = ((bundled.len() as f64) * MIN_CATALOG_COVERAGE).ceil() as usize;
-    (covered > 0 && covered >= minimum).then_some(models)
+    // Otherwise any structurally valid roster carrying at least one public
+    // served model builds: a valid smaller account view (e.g. 5 or 50 models)
+    // or a roster of newly served models with zero overlap against the compiled
+    // snapshot must never be rejected just because the compiled table is
+    // larger. Empty, missing-`data`, duplicate-id, and all-malformed payloads
+    // are rejected upstream by `parse_prime_inference_model_catalog`, while a
+    // private-only response (zero public models) is rejected here so it cannot
+    // wipe the scope's public routes.
+    models
+        .iter()
+        .any(|model| !is_private_prime_inference_model_id(&model.id))
+        .then_some(models)
 }
 
 /// Replace the base list's prime-inference section with the live models.
@@ -823,9 +806,9 @@ struct ParsedSnapshot {
 
 /// The scope-keyed Prime Inference catalog: one last-good snapshot per
 /// credential+team scope, fetched live with credentials. The snapshot keeps
-/// the scope's private routes, so it is the private-model authorization. The
-/// coverage gate counts only public templates: an empty or thin response
-/// keeps the last-good snapshot instead of wiping the public routes.
+/// the scope's private routes, so it is the private-model authorization. Empty,
+/// malformed, or private-only responses keep the last-good snapshot instead of
+/// wiping the public routes.
 pub struct PrimeInferenceCatalog {
     cache: CatalogCache<ParsedSnapshot>,
     cross_specs: Arc<LazyCrossSpecIndex>,
@@ -939,6 +922,17 @@ impl PrimeInferenceCatalog {
         credentials: &PrimeInferenceCredentials,
         force: bool,
     ) -> Option<Vec<Model>> {
+        self.refresh_with_status(credentials, force).await.value
+    }
+
+    /// [`PrimeInferenceCatalog::refresh`] returning both the served snapshot
+    /// and any non-fatal network/parse error (last-good retained on error,
+    /// except 401/403 revocation).
+    pub async fn refresh_with_status(
+        &self,
+        credentials: &PrimeInferenceCredentials,
+        force: bool,
+    ) -> crate::cache::RefreshResult<Vec<Model>> {
         let mut headers = vec![(
             "Authorization".to_string(),
             format!("Bearer {}", credentials.api_key),
@@ -947,9 +941,9 @@ impl PrimeInferenceCatalog {
             headers.push(("X-Prime-Team-ID".to_string(), team_id.clone()));
         }
         let scope = self.scope_for(credentials);
-        let snapshot = self
+        let result = self
             .cache
-            .refresh(
+            .refresh_with_status(
                 &scope,
                 RefreshOptions {
                     force,
@@ -957,8 +951,14 @@ impl PrimeInferenceCatalog {
                     is_current: None,
                 },
             )
-            .await?;
-        self.ensure_current_cross_specs(&scope, &snapshot)
+            .await;
+        crate::cache::RefreshResult {
+            value: result
+                .value
+                .and_then(|snapshot| self.ensure_current_cross_specs(&scope, &snapshot)),
+            error: result.error,
+            cache_cleared: result.cache_cleared,
+        }
     }
 }
 
@@ -1093,53 +1093,56 @@ mod tests {
         assert_eq!(built.len(), 60);
         assert!(built.iter().all(|m| m.provider == "prime-inference"));
 
-        // A thin catalog without an explicit minimum is a degraded fetch:
-        // the refresh path keeps the last good snapshot (the
-        // refresh_compat tests pin this for empty and thin responses).
-        // An account's narrower view uses the explicit `minimum_models`
-        // parameter (the private-entitlements lane).
+        // A smaller valid account catalog builds without needing to match half
+        // the compiled table; explicit `minimum_models` still gates callers
+        // that require a specific floor.
         let thin: Vec<&str> = compiled.iter().map(|m| m.id.as_str()).take(5).collect();
         let entries = parse_prime_inference_model_catalog(&payload(&thin), false).expect("entries");
+        let built = build_prime_inference_models(
+            &compiled,
+            &entries,
+            false,
+            None,
+            &CrossSpecIndex::default(),
+        )
+        .expect("a 5-row valid account catalog builds");
+        assert_eq!(built.len(), 5);
         assert!(
             build_prime_inference_models(
                 &compiled,
                 &entries,
                 false,
-                None,
+                Some(6),
                 &CrossSpecIndex::default()
             )
             .is_none(),
-            "a thin catalog without an explicit minimum is rejected"
-        );
-        assert!(
-            build_prime_inference_models(
-                &compiled,
-                &entries,
-                false,
-                Some(5),
-                &CrossSpecIndex::default()
-            )
-            .is_some(),
-            "a thin catalog with an explicit minimum builds"
+            "an explicit minimum_models floor is still enforced"
         );
 
-        // A fetch that lists nothing the compiled table knows builds no
-        // comparable model: the gate still rejects it.
+        // Under never-drop-served, a valid public gateway row with no compiled
+        // template builds with conservative defaults even under `None`.
         let unknown = json!({"data": [{
             "id": "gateway/unknown-model",
             "pricing": {"input_usd_per_mtok": 1.0, "output_usd_per_mtok": 1.0},
         }]});
         let entries = parse_prime_inference_model_catalog(&unknown, false).expect("entries");
+        let built = build_prime_inference_models(
+            &compiled,
+            &entries,
+            false,
+            None,
+            &CrossSpecIndex::default(),
+        )
+        .expect("a valid served gateway row builds without a compiled template");
+        assert_eq!(built.len(), 1);
+        assert_eq!(built[0].context_window, FALLBACK_CONTEXT_WINDOW);
+
+        // An empty build result is rejected under `None` so refresh retains
+        // the last-good snapshot.
         assert!(
-            build_prime_inference_models(
-                &compiled,
-                &entries,
-                false,
-                None,
-                &CrossSpecIndex::default()
-            )
-            .is_none(),
-            "coverage gate rejects a fetch with no comparable models"
+            build_prime_inference_models(&compiled, &[], false, None, &CrossSpecIndex::default())
+                .is_none(),
+            "empty build result is rejected when minimum_models is None"
         );
 
         let unknown = json!({"data": [{
@@ -1161,6 +1164,131 @@ mod tests {
             "a served row builds with conservative defaults"
         );
         assert_eq!(built[0].context_window, FALLBACK_CONTEXT_WINDOW);
+    }
+
+    #[test]
+    fn valid_smaller_account_views_build_without_bundled_floor() {
+        let compiled = transports::prime_inference_offline_entries();
+        assert!(
+            compiled.len() >= 100,
+            "bundled table is large enough to expose the old ceil(bundled*0.5) floor"
+        );
+
+        // 5-row valid account view.
+        let five: Vec<&str> = compiled.iter().map(|m| m.id.as_str()).take(5).collect();
+        let entries = parse_prime_inference_model_catalog(&payload(&five), false).expect("entries");
+        let built = build_prime_inference_models(
+            &compiled,
+            &entries,
+            true,
+            None,
+            &CrossSpecIndex::default(),
+        )
+        .expect("5-row valid account view must build");
+        assert_eq!(built.len(), 5);
+
+        // 50-row valid account view (20 bundled + 30 new/null-spec models,
+        // including google/gemini-4-neon and anthropic/claude-opus-5.5).
+        let mut fifty_data: Vec<Value> = compiled
+            .iter()
+            .take(20)
+            .map(|m| wire_entry(&m.id, 1.0, 2.0))
+            .collect();
+        fifty_data.push(json!({
+            "id": "google/gemini-4-neon",
+            "display_name": "Gemini 4 Neon",
+            "pricing": {"input_usd_per_mtok": 1.25, "output_usd_per_mtok": 10.0},
+            "specs": null,
+        }));
+        fifty_data.push(json!({
+            "id": "anthropic/claude-opus-5.5",
+            "display_name": "Claude Opus 5.5",
+            "pricing": {"input_usd_per_mtok": 5.0, "output_usd_per_mtok": 25.0},
+        }));
+        for i in 0..28 {
+            fifty_data.push(json!({
+                "id": format!("newvendor/null-spec-model-{i}"),
+                "pricing": {"input_usd_per_mtok": 1.0, "output_usd_per_mtok": 2.0},
+                "specs": null,
+            }));
+        }
+        assert_eq!(fifty_data.len(), 50);
+        let fifty_entries =
+            parse_prime_inference_model_catalog(&json!({"data": fifty_data}), false)
+                .expect("50-row payload parses");
+        let built_fifty = build_prime_inference_models(
+            &compiled,
+            &fifty_entries,
+            true,
+            None,
+            &CrossSpecIndex::default(),
+        )
+        .expect("50-row valid account view must not be rejected against bundled table");
+        assert_eq!(built_fifty.len(), 50);
+        assert!(built_fifty.iter().any(|m| m.id == "google/gemini-4-neon"));
+        assert!(built_fifty
+            .iter()
+            .any(|m| m.id == "anthropic/claude-opus-5.5"));
+    }
+
+    #[test]
+    fn zero_overlap_served_roster_builds_and_private_only_rejects_under_none() {
+        let compiled = transports::prime_inference_offline_entries();
+
+        // 60 zero-overlap valid served rows (never-drop-served accepts them).
+        let zero_overlap_data: Vec<Value> = (0..60)
+            .map(|i| {
+                json!({
+                    "id": format!("nextgen/zero-overlap-model-{i}"),
+                    "pricing": {"input_usd_per_mtok": 1.0, "output_usd_per_mtok": 2.0},
+                    "specs": null,
+                })
+            })
+            .collect();
+        let zero_overlap_entries =
+            parse_prime_inference_model_catalog(&json!({"data": zero_overlap_data}), false)
+                .expect("60 zero-overlap rows parse");
+        let built_zero_overlap = build_prime_inference_models(
+            &compiled,
+            &zero_overlap_entries,
+            true,
+            None,
+            &CrossSpecIndex::default(),
+        )
+        .expect("60 valid zero-overlap served rows build");
+        assert_eq!(built_zero_overlap.len(), 60);
+
+        // Private-only response (zero public models) is rejected under
+        // minimum_models = None for both include_private modes so a private-only
+        // response can never wipe public routes.
+        let private_only = json!({"data": [wire_entry("internal/team-only", 1.0, 2.0)]});
+        let private_entries =
+            parse_prime_inference_model_catalog(&private_only, false).expect("parses");
+        for include_private in [false, true] {
+            assert!(
+                build_prime_inference_models(
+                    &compiled,
+                    &private_entries,
+                    include_private,
+                    None,
+                    &CrossSpecIndex::default()
+                )
+                .is_none(),
+                "private-only response (include_private={include_private}) must be rejected under None"
+            );
+        }
+        assert_eq!(
+            build_prime_inference_models(
+                &compiled,
+                &private_entries,
+                true,
+                Some(0),
+                &CrossSpecIndex::default()
+            )
+            .expect("explicit Some(0) still allows private-only")
+            .len(),
+            1
+        );
     }
 
     #[test]

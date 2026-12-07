@@ -163,6 +163,9 @@ pub struct SessionEngine {
     /// The progress-note store the `rlm.progress.note` handler throttles
     /// into; the embedding mirrors the Arc for sync reads.
     pub rlm_progress_notes: std::sync::Arc<super::rlm_host::RlmProgressNotes>,
+    /// The session's RLM host bridge: embeddings mirror it to swap the
+    /// `rlm.find_models` registry in place on `/reload` and catalog refreshes.
+    pub rlm_bridge: std::sync::Arc<super::rlm_host::RlmHostBridge>,
     /// The session's kernel provisioner. The engine is the STRONG owner on
     /// purpose: the `ipython` tool on the agent and the compaction
     /// kernel-state probe on the session hold weak references, because the
@@ -352,6 +355,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // Captured before `settings` moves into the resource loader: the
     // default cell time limit (default 60s, `0` disables).
     let python_cell_timeout_ms = settings.get_python_cell_timeout_ms();
+    let bash_await_timeout_ms = settings.get_bash_await_timeout_ms();
     let web_search_provider = settings.get_web_search_provider();
     let (mcp_skill_overrides, generic_mcp_servers, built_manager) =
         mcp_gating(&settings, config.agent_dir.clone()).await?;
@@ -588,6 +592,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         websearch_env,
         session_artifact_dir,
         cell_timeout_ms,
+        bash_await_timeout_ms,
         cell_wake,
         config.on_background_cell.clone(),
         on_restore,
@@ -1062,6 +1067,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         usage_store: wiring.usage_store,
         factory_host,
         rlm_progress_notes: Arc::clone(&wiring.rlm.notes),
+        rlm_bridge: wiring.rlm,
         provisioner,
     })
 }

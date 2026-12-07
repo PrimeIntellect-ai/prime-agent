@@ -26,6 +26,8 @@ pub(crate) struct SessionCore {
     pub(crate) turn_cancelled: bool,
     /// A successful terminal Done was observed for this picked delivery.
     pub(crate) turn_completed: bool,
+    /// The terminal error of the most recent delivery when it failed (`Done(Err)`).
+    pub(crate) last_turn_error: Option<String>,
     /// A flow that detaches from the interrupted turn's events (a manual
     /// `compact`, a branch navigation) swallowed the aborted row in TS, so the
     /// gate's aborted-row exception stays closed while it settles its turn.
@@ -175,6 +177,7 @@ impl SessionCore {
             abort_requested: false,
             turn_cancelled: false,
             turn_completed: false,
+            last_turn_error: None,
             suppress_aborted_row: false,
             shutdown_requested: false,
             supervisor_lost: false,

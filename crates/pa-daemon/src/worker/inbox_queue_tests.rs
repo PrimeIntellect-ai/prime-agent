@@ -167,7 +167,7 @@ async fn an_idle_arrival_queues_one_injected_notice_covering_the_message() {
     assert_eq!(rows[0].key.as_deref(), Some(INBOX_ARRIVAL_QUEUE_KEY));
     assert_eq!(rows[0].covers, waiting_ids(&fx.inbox));
     assert!(
-        rows[0].text.starts_with("[inbox ")
+        rows[0].text.starts_with("<harness_notice kind=\"inbox\" ")
             && rows[0]
                 .text
                 .contains("1 new message (bash-done); total waiting: 1"),
@@ -365,7 +365,8 @@ async fn the_kill_switch_hands_notices_back_for_direct_delivery() {
         .router()
         .route(notice(INBOX_CLASS_BASH_DONE, "direct"), Lane::Steering)
         .is_none());
-    assert!(deliver_agent_message(&fx.worker, "hello").await.success);
+    let long_body = format!("BEGIN_{}_END", "x".repeat(2_000));
+    assert!(deliver_agent_message(&fx.worker, &long_body).await.success);
     let message = pa_core::session_engine::rlm_notices::create_rlm_child_failure_message(
         "sub-9", "lane", "boom", 1_000,
     );
@@ -385,9 +386,12 @@ async fn the_kill_switch_hands_notices_back_for_direct_delivery() {
     assert!(parked.success, "{parked:?}");
     assert_eq!(fx.inbox.count().0, 0, "the disabled inbox takes nothing");
     let core = fx.worker.core.lock().unwrap();
-    assert_eq!(
-        core.steering.front().unwrap().agent_message.as_deref(),
-        Some("hello")
+    let direct = core.steering.front().unwrap();
+    assert_eq!(direct.agent_message.as_deref(), Some(long_body.as_str()));
+    assert!(
+        direct.message.contains(&long_body) && !direct.message.contains("chars omitted"),
+        "the direct row keeps the full body: {}",
+        direct.message
     );
     assert_eq!(core.follow_up.front().unwrap().message, text);
 }
@@ -809,7 +813,7 @@ async fn a_journal_failure_marks_the_notice_memory_only() {
     for row in &rows {
         assert!(
             row.text
-                .ends_with(pa_core::session_engine::inbox::INBOX_PERSISTENCE_ERROR_CLAUSE),
+                .contains(pa_core::session_engine::inbox::INBOX_PERSISTENCE_ERROR_CLAUSE),
             "{rows:?}"
         );
     }
@@ -937,7 +941,7 @@ async fn a_turn_running_at_a_replacement_accepts_no_row_after_the_mail_moves() {
         // The runner picked the arrival row: its turn shows the message.
         let mut core = fx.worker.core.lock().unwrap();
         let mut row = core.steering.pop_front().expect("the arrival row");
-        deliver_inbox_arrival_row_locked(&mut core, &mut row, &fx.inbox);
+        deliver_inbox_arrival_row_locked(&mut core, &mut row, &fx.inbox, true);
         core.busy = true;
     }
     let successor = fx.dir.join("sessions").join("successor.jsonl");
@@ -1148,4 +1152,123 @@ async fn an_orphaned_worker_stores_a_kernel_notice_unannounced() {
     ));
     assert_eq!(fx.inbox.count().0, 1, "the notice waits in the inbox");
     assert!(rows(&fx.worker).is_empty(), "nothing announces it");
+}
+
+/// The arrival row of the default `auto` routing: quiet arrivals coalesce
+/// into one row that carries agent messages verbatim (never truncated),
+/// and once rapid arrivals cross `burstThreshold` the row turns
+/// summary-only, so every item waits for `rlm.inbox.read()`.
+#[tokio::test]
+async fn auto_routing_inlines_quiet_agent_messages_verbatim_and_pulls_on_a_burst() {
+    let fx = fixture();
+    write_inbox_settings(&fx.worker.config.agent_dir, &json!({ "burstThreshold": 4 }));
+    fx.worker.core.lock().unwrap().busy = true;
+
+    let long_body = format!("START_LINE\n{}\nEND_LINE", "z".repeat(4_500));
+    assert!(deliver_agent_message(&fx.worker, &long_body).await.success);
+    let first = rows(&fx.worker);
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert!(
+        first[0].text.contains(&long_body) && !first[0].text.contains("chars omitted"),
+        "a quiet arrival inlines the message verbatim: {}",
+        first[0].text
+    );
+
+    for body in ["second ping", "third ping", "burst four"] {
+        assert!(deliver_agent_message(&fx.worker, body).await.success);
+    }
+    assert_eq!(fx.inbox.count().0, 4);
+    let burst = rows(&fx.worker);
+    assert_eq!(burst.len(), 1, "the arrivals coalesce: {burst:?}");
+    let text = &burst[0].text;
+    assert!(
+        text.starts_with("<harness_notice kind=\"inbox\" ") && !text.contains("[inbox"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("burst four") && text.contains("rlm.inbox.read()"),
+        "the burst row stays summary-only: {text}"
+    );
+}
+
+/// `mode: "pull"` keeps even one quiet arrival summary-only.
+#[tokio::test]
+async fn pull_mode_keeps_a_single_quiet_arrival_summary_only() {
+    let fx = fixture();
+    write_inbox_settings(&fx.worker.config.agent_dir, &json!({ "mode": "pull" }));
+    fx.worker.core.lock().unwrap().busy = true;
+    assert!(
+        deliver_agent_message(&fx.worker, "quiet body marker")
+            .await
+            .success
+    );
+    let rows = rows(&fx.worker);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(
+        rows[0].text.starts_with("<harness_notice kind=\"inbox\" ")
+            && !rows[0].text.contains("quiet body marker")
+            && rows[0].text.contains("rlm.inbox.read()"),
+        "{}",
+        rows[0].text
+    );
+}
+
+/// A batch that took one summary-only arrival stays summary-only at
+/// delivery, even when the delivery-time routing allows inlining again
+/// (the burst window aged out during a long `successHoldMs` hold): its
+/// bash completions stay unread. The next arrival starts a fresh batch
+/// that inlines again.
+#[tokio::test]
+async fn a_pulled_batch_stays_summary_only_through_the_success_hold() {
+    let fx = fixture();
+    let ok = |command: &str, text: &str| InboxNotice {
+        class: INBOX_CLASS_BASH_DONE,
+        sender: None,
+        text: text.to_string(),
+        meta: json!({ "command": command, "exitCode": 0 }),
+    };
+    let hold = std::time::Duration::from_secs(30);
+    let mut core = fx.worker.core.lock().unwrap();
+    store_and_announce(
+        &mut core,
+        &fx.inbox,
+        false,
+        ok("echo one", "first ok output"),
+        Lane::Steering,
+        hold,
+        true,
+    );
+    store_and_announce(
+        &mut core,
+        &fx.inbox,
+        false,
+        ok("echo two", "second ok output"),
+        Lane::Steering,
+        hold,
+        false,
+    );
+    let mut row = core.steering.pop_front().expect("the arrival row");
+    deliver_inbox_arrival_row_locked(&mut core, &mut row, &fx.inbox, true);
+    assert!(
+        core.inbox_shown_unaccepted.is_empty(),
+        "the pulled batch marks nothing read"
+    );
+    assert!(row.message.contains("rlm.inbox.read()"), "{}", row.message);
+    assert_eq!(fx.inbox.count().0, 2, "both completions stay unread");
+
+    store_and_announce(
+        &mut core,
+        &fx.inbox,
+        false,
+        ok("echo three", "third ok output"),
+        Lane::Steering,
+        hold,
+        true,
+    );
+    let fresh = core.steering.front().expect("a fresh arrival row");
+    assert!(
+        fresh.message.contains("third ok output"),
+        "a fresh batch inlines again: {}",
+        fresh.message
+    );
 }

@@ -1,0 +1,1 @@
+- Sped up CI and reduced Actions cache pressure by scoping `rust-cache` saves to push runs (and disabling cache saves on release Windows builds), skipping zero-test binary harnesses, removing duplicate `cargo check` steps before `cargo clippy`, migrating `Atomic::fetch_update` calls to `try_update`, and clearing the 6 compiler warnings in vendored `crossterm`.

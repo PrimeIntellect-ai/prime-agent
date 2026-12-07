@@ -315,6 +315,7 @@ impl Worker {
             abort_requested: false,
             turn_cancelled: false,
             turn_completed: false,
+            last_turn_error: None,
             suppress_aborted_row: false,
             shutdown_requested: false,
             supervisor_lost: false,
@@ -635,7 +636,8 @@ impl Worker {
                     );
                 });
                 concrete.set_goal_admission(probe, sink, queue_purge);
-                concrete.wire_refine_child_terminal(Arc::clone(&work_notify));
+                concrete
+                    .wire_refine_child_terminal(Arc::clone(&work_notify), Arc::clone(&idle_notify));
                 let late_core = Arc::clone(&core);
                 let late_events = Arc::clone(&events);
                 concrete.set_late_agent_message_sink(std::sync::Arc::new(
@@ -667,13 +669,22 @@ impl Worker {
                             .active_session_id
                             .clone()
                     };
-                    jobs_store.list().into_iter().any(|job| {
-                        job.active_session_id == active_session_id
-                            && matches!(
-                                job.status,
-                                pa_core::cron::JobStatus::Active | pa_core::cron::JobStatus::Paused
-                            )
-                    })
+                    match jobs_store.try_list() {
+                        Ok(jobs) => jobs.into_iter().any(|job| {
+                            job.active_session_id == active_session_id
+                                && matches!(
+                                    job.status,
+                                    pa_core::cron::JobStatus::Active
+                                        | pa_core::cron::JobStatus::Paused
+                                )
+                        }),
+                        Err(error) => {
+                            eprintln!(
+                                "pa-daemon: failed to read cron store for registered-jobs probe; deferring passivation: {error}"
+                            );
+                            true
+                        }
+                    }
                 }));
                 // The live compaction summary-delta sink: every summarizer
                 // text delta reaches clients as one ephemeral frame (never
@@ -692,8 +703,11 @@ impl Worker {
                 // The kernel-notice wake seam (TS `_promptInjectedMessage`
                 // for `bash.completed` and `factory.progress`): the handlers
                 // validate, the sinks admit/withdraw through the queue lanes.
-                // The router lands the notice in the session's inbox; with
-                // `agentInbox.enabled: false` the full row steers directly.
+                // The router lands the notice in the session's inbox and ONE
+                // coalesced wake row announces it (inlining 1-2 items when
+                // quiet, summary-only under bursts, swarms, or
+                // `mode: "pull"`); with `agentInbox.enabled: false` the full
+                // row steers directly.
                 let notice_engine = std::sync::Arc::downgrade(concrete);
                 let notice_core = Arc::clone(&core);
                 let notice_notify = Arc::clone(&work_notify);
@@ -804,6 +818,9 @@ impl Worker {
             .and_then(|engine| engine.children.as_ref())
         {
             crate::roster_activity::spawn_running_children_watch(children, roster_pushes.clone());
+            if let Some(registration) = registration.as_ref() {
+                crate::roster_activity::spawn_child_outcome_republish_watch(registration, children);
+            }
         }
         // The turn runner drives the engine's queued prompts; every engine
         // needs it — a refinement or decision child without a runner never

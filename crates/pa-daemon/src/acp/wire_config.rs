@@ -24,6 +24,9 @@ pub(crate) struct HostedConfig {
     pub(crate) queue: tokio::sync::Mutex<()>,
     pub(crate) published: tokio::sync::Mutex<Vec<SessionConfigOption>>,
     pub(crate) models: tokio::sync::Mutex<Vec<pa_types::ai::Model>>,
+    /// Active model's context window (tokens), refreshed alongside the
+    /// pickers so `usage_update.size` tracks model switches and failover.
+    pub(crate) context_window: std::sync::atomic::AtomicU64,
 }
 
 /// `session/set_config_option`: apply one picker selection through the
@@ -299,6 +302,41 @@ pub(super) async fn fetch_available_models(
     Ok(serde_json::from_value(models).unwrap_or_default())
 }
 
+/// Extract the active model's context window from `get_connection_state`
+/// (falling back to the discovered model catalog when `contextUsage` is absent).
+pub(super) fn context_window_from_state(
+    state: Option<&Value>,
+    models: &[pa_types::ai::Model],
+) -> u64 {
+    if let Some(window) = state
+        .and_then(|state| state.pointer("/contextUsage/contextWindow"))
+        .and_then(Value::as_u64)
+        .filter(|&window| window > 0)
+    {
+        return window;
+    }
+    if let Some(window) = state
+        .and_then(|state| state.pointer("/model/contextWindow"))
+        .and_then(Value::as_u64)
+        .filter(|&window| window > 0)
+    {
+        return window;
+    }
+    if let Some(current) =
+        state.and_then(|state| PickerModel::from_connection_state(&state["model"]))
+    {
+        if let Some(model) = models
+            .iter()
+            .find(|model| model.provider == current.provider && model.id == current.id)
+        {
+            if model.context_window > 0 {
+                return model.context_window;
+            }
+        }
+    }
+    0
+}
+
 /// Build the pickers from one connection state (the shared computation's
 /// wire-side input adapter).
 pub(super) fn picker_options_from_state(
@@ -336,7 +374,15 @@ pub(super) async fn refresh_wire_config(
             "the post-apply refresh failed: the worker's live state could not be read",
         ));
     };
-    let options = picker_options_from_state(Some(&state), &config.models.lock().await);
+    let models = config.models.lock().await;
+    let window = context_window_from_state(Some(&state), &models);
+    if window > 0 {
+        config
+            .context_window
+            .store(window, std::sync::atomic::Ordering::Relaxed);
+    }
+    let options = picker_options_from_state(Some(&state), &models);
+    drop(models);
     publish_config_options(producer, &config.published, options.clone()).await;
     Ok(options)
 }

@@ -1,6 +1,8 @@
 //! Queued input: the item model, the lanes, admission, delivery batching,
 //! and queue recovery.
-use super::inbox_wake_row::{delivered_notice_text, notice_text, shown_items};
+use super::inbox_wake_row::{
+    delivered_notice_text_for_route, notice_text_for_route, shown_items_for_route,
+};
 use super::{
     json, oneshot, Arc, Duration, EventPump, Mutex, Result, SessionCore, Value, VecDeque,
     WorkerRecoveryJournal, AGENT_MESSAGE_SOURCE, AUTONOMOUS_QUEUE_KEY,
@@ -335,6 +337,7 @@ pub(crate) fn gather_delivery_batch(core: &mut SessionCore, lane: Lane) -> Vec<Q
     // the prior delivery's cancellation and successful completion facts.
     core.turn_cancelled = false;
     core.turn_completed = false;
+    core.last_turn_error = None;
     // The armed set forces "all" only when the front item is armed; an un-armed
     // front disarms the batch once no armed item remains queued.
     let forced = lane == Lane::Steering && core.forced_all_steering && first.forced_batch;
@@ -640,12 +643,34 @@ fn queued_arrival_covers(core: &SessionCore) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Whether one arrival row's batch may still inline items:
+/// `details.allowInline` on its custom row, cleared once any of its
+/// arrivals routed summary-only (a burst, a swarm, or `mode: "pull"`), so
+/// the batch keeps that routing through a long success hold.
+fn allows_inline(item: &QueuedItem) -> bool {
+    item.custom_message
+        .as_ref()
+        .and_then(|row| row.get("details")?.get("allowInline")?.as_bool())
+        != Some(false)
+}
+
+/// The queued arrival row's batch routing ([`allows_inline`]); `true`
+/// when no arrival row is queued.
+fn queued_arrival_allows_inline(core: &SessionCore) -> bool {
+    core.steering
+        .iter()
+        .chain(core.follow_up.iter())
+        .find(|item| item.queue_key.as_deref() == Some(INBOX_ARRIVAL_QUEUE_KEY))
+        .is_none_or(allows_inline)
+}
+
 /// The arrival notice over the covered messages that are still waiting:
 /// the preview, the text, and the covered messages. `None` when none of
 /// them waits any more.
 fn arrival_rendering(
     inbox: &pa_core::session_engine::inbox::SessionInbox,
     covers: &[String],
+    allow_inline: bool,
 ) -> Option<(
     String,
     String,
@@ -660,7 +685,7 @@ fn arrival_rendering(
     if batch.is_empty() {
         return None;
     }
-    let (preview, text) = notice_text(&batch, waiting.len());
+    let (preview, text) = notice_text_for_route(&batch, waiting.len(), allow_inline);
     Some((preview, inbox.with_persistence_error_clause(text), batch))
 }
 
@@ -672,10 +697,12 @@ fn covered_ids(batch: &[pa_core::session_engine::inbox::InboxMessage]) -> Value 
 }
 
 /// Store one notice in the session's inbox and announce it on the queued
-/// arrival row, due after `wake_delay` (`inbox_wake_row::wake_delay`). A
-/// closing session only stores it: the next session open announces it
-/// ([`announce_waiting_inbox`]). Returns whether the announcement waits
-/// behind a running turn (the receipt's `queued`).
+/// arrival row, due after `wake_delay` (`inbox_wake_row::wake_delay`).
+/// `allow_inline` is the arrival's routing
+/// (`agent_inbox::record_arrival_allow_inline`): `false` keeps the row's
+/// batch summary-only. A closing session only stores it: the next session
+/// open announces it ([`announce_waiting_inbox`]). Returns whether the
+/// announcement waits behind a running turn (the receipt's `queued`).
 pub(crate) fn store_and_announce(
     core: &mut SessionCore,
     inbox: &pa_core::session_engine::inbox::SessionInbox,
@@ -683,12 +710,20 @@ pub(crate) fn store_and_announce(
     notice: pa_core::session_engine::inbox::InboxNotice,
     lane: Lane,
     wake_delay: Duration,
+    allow_inline: bool,
 ) -> bool {
     let message = inbox.push(notice, pa_core::autonomous::now_millis());
     if session_is_closed {
         return true;
     }
-    announce_inbox_arrivals(core, inbox, vec![message.id], lane, wake_delay)
+    announce_inbox_arrivals(
+        core,
+        inbox,
+        vec![message.id],
+        lane,
+        wake_delay,
+        allow_inline,
+    )
 }
 
 /// Queue one arrival row for the waiting messages no queued arrival row
@@ -708,7 +743,7 @@ pub(crate) fn announce_waiting_inbox(
     if uncovered.is_empty() {
         return false;
     }
-    announce_inbox_arrivals(core, inbox, uncovered, Lane::Steering, Duration::ZERO);
+    announce_inbox_arrivals(core, inbox, uncovered, Lane::Steering, Duration::ZERO, true);
     true
 }
 
@@ -717,6 +752,7 @@ pub(crate) fn announce_waiting_inbox(
 /// steering arrival joins it, so one row carries the most urgent lane of
 /// its batch. The row is due at the earliest of its arrivals' due times
 /// (now plus `wake_delay`), so a waking arrival flushes held successes.
+/// The batch inlines items only while every arrival it took allowed it.
 /// Returns whether the row waits behind a running turn.
 fn announce_inbox_arrivals(
     core: &mut SessionCore,
@@ -724,8 +760,10 @@ fn announce_inbox_arrivals(
     ids: Vec<String>,
     lane: Lane,
     wake_delay: Duration,
+    allow_inline: bool,
 ) -> bool {
     let queued = core.busy;
+    let allow_inline = allow_inline && queued_arrival_allows_inline(core);
     let existing = keyed_row_mut(core, INBOX_ARRIVAL_QUEUE_KEY)
         .map(|(row_lane, item)| (row_lane, covers_of(item)));
     let due = tokio::time::Instant::now() + wake_delay;
@@ -738,7 +776,7 @@ fn announce_inbox_arrivals(
         .map(|(_, covers)| covers.clone())
         .unwrap_or_default();
     covers.extend(ids);
-    let Some((preview, text, batch)) = arrival_rendering(inbox, &covers) else {
+    let Some((preview, text, batch)) = arrival_rendering(inbox, &covers, allow_inline) else {
         remove_keyed(core, INBOX_ARRIVAL_QUEUE_KEY);
         return queued;
     };
@@ -753,6 +791,7 @@ fn announce_inbox_arrivals(
         pa_core::autonomous::now_millis(),
     );
     custom_message["details"]["covers"] = covered_ids(&batch);
+    custom_message["details"]["allowInline"] = json!(allow_inline);
     let item = QueuedItem {
         priority: QueuePriority::Background,
         preview: Some(preview),
@@ -801,7 +840,7 @@ pub(crate) fn refresh_inbox_wake_rows(
     let mut changed = false;
     let covers = queued_arrival_covers(core);
     if !covers.is_empty() {
-        match arrival_rendering(inbox, &covers) {
+        match arrival_rendering(inbox, &covers, queued_arrival_allows_inline(core)) {
             None => changed |= remove_keyed(core, INBOX_ARRIVAL_QUEUE_KEY),
             Some((preview, text, batch)) => {
                 if let Some((_, item)) = keyed_row_mut(core, INBOX_ARRIVAL_QUEUE_KEY) {
@@ -842,17 +881,22 @@ pub(crate) fn refresh_inbox_wake_rows(
 
 /// Deliver the inbox arrival row the runner just picked: it re-renders
 /// over the covered messages still waiting, counting the items it shows
-/// (`inbox_wake_row::shown_items`) as read, so the model is never told to
-/// read what it was just shown. The shown items stay in the inbox until
-/// the row's transcript row is accepted
+/// (`inbox_wake_row::shown_items_for_route`) as read, so the model is never
+/// told to read what it was just shown. The shown items stay in the inbox
+/// until the row's transcript row is accepted
 /// ([`consume_shown_inbox_items_locked`]); an abort or crash before that
-/// leaves them waiting. Items the row only counts wait for a read.
+/// leaves them waiting. Items the row only counts wait for a read. The row
+/// inlines nothing when `allow_inline` (the delivery-time routing,
+/// `agent_inbox::allow_inline_delivery`) or its batch ([`allows_inline`])
+/// says summary-only.
 pub(crate) fn deliver_inbox_arrival_row_locked(
     core: &mut SessionCore,
     item: &mut QueuedItem,
     inbox: &pa_core::session_engine::inbox::SessionInbox,
+    allow_inline: bool,
 ) {
     core.inbox_wake_due = None;
+    let effective_allow_inline = allow_inline && allows_inline(item);
     let covers = covers_of(item);
     let waiting = inbox.waiting_messages();
     let batch: Vec<_> = waiting
@@ -863,11 +907,16 @@ pub(crate) fn deliver_inbox_arrival_row_locked(
     if batch.is_empty() {
         return;
     }
-    let shown: std::collections::BTreeSet<String> = shown_items(&batch)
-        .into_iter()
-        .map(|message| message.id.clone())
-        .collect();
-    let (preview, text) = delivered_notice_text(&batch, waiting.len() - shown.len());
+    let shown: std::collections::BTreeSet<String> =
+        shown_items_for_route(&batch, effective_allow_inline)
+            .into_iter()
+            .map(|message| message.id.clone())
+            .collect();
+    let (preview, text) = delivered_notice_text_for_route(
+        &batch,
+        waiting.len() - shown.len(),
+        effective_allow_inline,
+    );
     rerender_inbox_notice(
         item,
         &inbox.with_persistence_error_clause(text),
