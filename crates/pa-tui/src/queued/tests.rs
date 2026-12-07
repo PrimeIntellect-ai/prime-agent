@@ -13,12 +13,43 @@ fn queue() -> QueuedMessages {
         rlm_child_status: QueueLaneIndices::default(),
         inbox_notice: QueueLaneIndices::default(),
         injected_prompts: QueueLaneIndices::default(),
+        suspended: false,
     }
 }
 
 #[test]
 fn empty_queue_renders_no_rows() {
     assert!(render_queue(&theme(), &QueuedMessages::default(), "alt+up", 80).is_empty());
+}
+
+#[test]
+fn suspended_queue_renders_resume_hint_even_when_lanes_are_empty() {
+    let queue = QueuedMessages {
+        suspended: true,
+        ..QueuedMessages::default()
+    };
+    let rows = render_queue_with_follow_up(&theme(), &queue, "Alt+Up", Some("Alt+Enter"), 100);
+    assert_eq!(rows.len(), 2, "leading spacer + suspension notice row");
+    let text: String = rows[1].iter().map(|s| s.content.as_str()).collect();
+    assert!(text.contains("Queued input suspended"), "got: {text}");
+    assert!(
+        text.contains("follow-up (Alt+Enter) to resume"),
+        "got: {text}"
+    );
+
+    // Unbound followUp key must never advertise a disabled default shortcut.
+    let unbound = render_queue_with_follow_up(&theme(), &queue, "Alt+Up", None, 100);
+    assert_eq!(unbound.len(), 2);
+    let unbound_text: String = unbound[1].iter().map(|s| s.content.as_str()).collect();
+    assert!(
+        unbound_text.contains("Queued input suspended · resume queued input to continue"),
+        "got: {unbound_text}"
+    );
+    assert!(!unbound_text.contains("Alt+Enter"), "got: {unbound_text}");
+    assert!(
+        !unbound_text.contains("Option+Enter"),
+        "got: {unbound_text}"
+    );
 }
 
 /// A picked-up prompt leaves its lane at delivery (RES-1306): while its turn prepares the strip is
@@ -32,6 +63,7 @@ fn a_preparing_turn_renders_the_starting_row_alone() {
         rlm_child_status: QueueLaneIndices::default(),
         inbox_notice: QueueLaneIndices::default(),
         injected_prompts: QueueLaneIndices::default(),
+        suspended: false,
     };
     let rows = render_queue(&theme(), &queue, "alt+up", 80);
     assert_eq!(rows.len(), 2, "spacer + the starting row, no hint");
@@ -49,6 +81,7 @@ fn the_starting_row_renders_above_the_parked_lanes() {
         rlm_child_status: QueueLaneIndices::default(),
         inbox_notice: QueueLaneIndices::default(),
         injected_prompts: QueueLaneIndices::default(),
+        suspended: false,
     };
     let rows = render_queue(&theme(), &queue, "alt+up", 80);
     assert_eq!(rows.len(), 4, "spacer + starting + follow-up + hint");
@@ -71,6 +104,7 @@ fn the_starting_row_drops_with_the_projection() {
             rlm_child_status: QueueLaneIndices::default(),
             inbox_notice: QueueLaneIndices::default(),
             injected_prompts: QueueLaneIndices::default(),
+            suspended: false,
         },
         "alt+up",
         80,
@@ -119,6 +153,7 @@ fn slash_previews_render_the_command_segment_in_accent() {
         rlm_child_status: QueueLaneIndices::default(),
         inbox_notice: QueueLaneIndices::default(),
         injected_prompts: QueueLaneIndices::default(),
+        suspended: false,
     };
     let theme = theme();
     let rows = render_queue(&theme, &queue, "alt+up", 80);
@@ -160,6 +195,7 @@ fn long_previews_truncate_with_ellipsis() {
         rlm_child_status: QueueLaneIndices::default(),
         inbox_notice: QueueLaneIndices::default(),
         injected_prompts: QueueLaneIndices::default(),
+        suspended: false,
     };
     let rows = render_queue(&theme(), &queue, "alt+up", 30);
     assert_eq!(rows.len(), 3);
@@ -185,6 +221,7 @@ fn multiline_preview_renders_its_first_line() {
         rlm_child_status: QueueLaneIndices::default(),
         inbox_notice: QueueLaneIndices::default(),
         injected_prompts: QueueLaneIndices::default(),
+        suspended: false,
     };
     let rows = render_queue(&theme(), &queue, "alt+up", 80);
     let text: String = rows[1].iter().map(|span| span.content.as_str()).collect();
@@ -216,6 +253,7 @@ fn internal_prompts_condense_into_one_counted_row() {
         rlm_child_status: QueueLaneIndices::default(),
         inbox_notice: QueueLaneIndices::default(),
         injected_prompts: QueueLaneIndices::default(),
+        suspended: false,
     };
     let rows = render_queue(&theme(), &queue, "alt+up", 80);
     assert_eq!(
@@ -259,6 +297,7 @@ fn human_prompts_render_before_the_condensed_row() {
         rlm_child_status: QueueLaneIndices::default(),
         inbox_notice: QueueLaneIndices::default(),
         injected_prompts: QueueLaneIndices::default(),
+        suspended: false,
     };
     let rows = render_queue(&theme(), &queue, "alt+up", 80);
     assert_eq!(
@@ -305,6 +344,7 @@ fn condensed_row_counts_each_origin_with_correct_plurals() {
         rlm_child_status: QueueLaneIndices::default(),
         inbox_notice: QueueLaneIndices::default(),
         injected_prompts: QueueLaneIndices::default(),
+        suspended: false,
     };
     let rows = render_queue(&theme(), &queue, "alt+up", 80);
     assert_eq!(rows.len(), 2);
@@ -325,6 +365,7 @@ fn one_queued_agent_message_reads_singular() {
         rlm_child_status: QueueLaneIndices::default(),
         inbox_notice: QueueLaneIndices::default(),
         injected_prompts: QueueLaneIndices::default(),
+        suspended: false,
     };
     let rows = render_queue(&theme(), &queue, "alt+up", 80);
     assert_eq!(rows.len(), 2);
@@ -344,6 +385,7 @@ fn condensed_row_truncates_to_the_width() {
         rlm_child_status: QueueLaneIndices::default(),
         inbox_notice: QueueLaneIndices::default(),
         injected_prompts: QueueLaneIndices::default(),
+        suspended: false,
     };
     let rows = render_queue(&theme(), &queue, "alt+up", 30);
     assert_eq!(rows.len(), 2);
@@ -384,6 +426,7 @@ fn browse_walks_only_the_user_typed_items() {
         rlm_child_status: QueueLaneIndices::default(),
         inbox_notice: QueueLaneIndices::default(),
         injected_prompts: QueueLaneIndices::default(),
+        suspended: false,
     };
     let header = |selection: &QueueSelection| {
         let text = browse_header_text(selection.selected().unwrap(), &keys());
@@ -431,6 +474,7 @@ fn reorder_targets_the_adjacent_user_item() {
         rlm_child_status: QueueLaneIndices::default(),
         inbox_notice: QueueLaneIndices::default(),
         injected_prompts: QueueLaneIndices::default(),
+        suspended: false,
     };
     let mut selection = QueueSelection::default();
     selection.browse(&queue, "draft", QueueBrowseDirection::Older);
@@ -510,6 +554,7 @@ fn refresh_keeps_a_matching_selection_and_drops_a_stale_one() {
         rlm_child_status: QueueLaneIndices::default(),
         inbox_notice: QueueLaneIndices::default(),
         injected_prompts: QueueLaneIndices::default(),
+        suspended: false,
     };
     assert_eq!(
         selection.refresh_at(&changed, QueueLane::FollowUp, 0, "then summarize"),
@@ -533,6 +578,7 @@ fn refresh_finds_a_user_item_past_interleaved_internal_items() {
         rlm_child_status: QueueLaneIndices::default(),
         inbox_notice: QueueLaneIndices::default(),
         injected_prompts: QueueLaneIndices::default(),
+        suspended: false,
     };
     let mut selection = QueueSelection::default();
     selection.browse(&queue, "draft", QueueBrowseDirection::Older);
@@ -560,6 +606,7 @@ fn mirror_lane_move_swaps_within_the_lane_only() {
         rlm_child_status: QueueLaneIndices::default(),
         inbox_notice: QueueLaneIndices::default(),
         injected_prompts: QueueLaneIndices::default(),
+        suspended: false,
     };
     mirror_lane_move(&mut queue, QueueLane::Steering, 0, 1);
     assert_eq!(queue.steering, vec!["two", "one"]);
@@ -594,6 +641,7 @@ fn mirror_lane_move_rides_the_marked_indices() {
         },
         inbox_notice: QueueLaneIndices::default(),
         injected_prompts: QueueLaneIndices::default(),
+        suspended: false,
     };
     mirror_lane_move(&mut queue, QueueLane::Steering, 1, 0);
     assert_eq!(
@@ -650,6 +698,7 @@ fn child_status_notices_condense_by_wire_provenance() {
         },
         inbox_notice: QueueLaneIndices::default(),
         injected_prompts: QueueLaneIndices::default(),
+        suspended: false,
     };
     let rows = render_queue(&theme(), &queue, "alt+up", 80);
     assert_eq!(
@@ -691,6 +740,7 @@ fn a_steering_lane_notice_condenses_too() {
         },
         inbox_notice: QueueLaneIndices::default(),
         injected_prompts: QueueLaneIndices::default(),
+        suspended: false,
     };
     let rows = render_queue(&theme(), &queue, "alt+up", 80);
     assert_eq!(
@@ -724,6 +774,7 @@ fn user_typed_rows_that_look_like_notices_stay_human() {
         rlm_child_status: QueueLaneIndices::default(),
         inbox_notice: QueueLaneIndices::default(),
         injected_prompts: QueueLaneIndices::default(),
+        suspended: false,
     };
     let rows = render_queue(&theme(), &queue, "alt+up", 80);
     assert_eq!(
@@ -777,6 +828,7 @@ fn mixed_origins_count_child_status_in_the_fixed_order() {
         },
         inbox_notice: QueueLaneIndices::default(),
         injected_prompts: QueueLaneIndices::default(),
+        suspended: false,
     };
     // Width 120 so the four-origin row reads untruncated (the row text is 88
     // chars; at 80 the strip's ellipsis cut it).
@@ -845,6 +897,7 @@ fn seven_child_exits_render_as_one_counted_row() {
         },
         inbox_notice: QueueLaneIndices::default(),
         injected_prompts: QueueLaneIndices::default(),
+        suspended: false,
     };
     let rows = render_queue(&theme(), &queue, "alt+up", 80);
     assert_eq!(
@@ -895,6 +948,7 @@ fn injected_continuations_condense_into_the_counted_row() {
             steering: vec![0],
             follow_up: vec![1, 2],
         },
+        suspended: false,
     };
     let rows = render_queue(&theme(), &queue, "alt+up", 80);
     assert_eq!(
@@ -941,6 +995,7 @@ fn an_only_internal_queue_renders_just_the_summary_row() {
             steering: Vec::new(),
             follow_up: vec![1],
         },
+        suspended: false,
     };
     let rows = render_queue(&theme(), &queue, "alt+up", 80);
     assert_eq!(rows.len(), 2, "spacer + the condensed row, no browse hint");
@@ -969,6 +1024,7 @@ fn a_same_text_user_row_never_rides_the_injected_rider() {
         rlm_child_status: QueueLaneIndices::default(),
         inbox_notice: QueueLaneIndices::default(),
         injected_prompts: QueueLaneIndices::default(),
+        suspended: false,
     };
     let rows = render_queue(&theme(), &queue, "alt+up", 80);
     assert_eq!(
@@ -1007,6 +1063,7 @@ fn mixed_origins_count_the_injected_continuations_as_other() {
             steering: vec![2],
             follow_up: vec![0],
         },
+        suspended: false,
     };
     let rows = render_queue(&theme(), &queue, "alt+up", 120);
     assert_eq!(
@@ -1054,6 +1111,7 @@ fn browse_skips_every_internal_origin() {
             steering: vec![2],
             follow_up: Vec::new(),
         },
+        suspended: false,
     };
     let mut selection = QueueSelection::default();
     assert_eq!(
@@ -1092,6 +1150,7 @@ fn mirror_lane_move_rides_the_injected_rider_too() {
             steering: vec![0],
             follow_up: Vec::new(),
         },
+        suspended: false,
     };
     mirror_lane_move(&mut queue, QueueLane::Steering, 1, 0);
     assert_eq!(
@@ -1129,6 +1188,7 @@ fn inbox_notice_rows_condense_by_wire_provenance() {
             follow_up: Vec::new(),
         },
         injected_prompts: QueueLaneIndices::default(),
+        suspended: false,
     };
     let rows = render_queue(&theme(), &queue, "alt+up", 80);
     assert_eq!(

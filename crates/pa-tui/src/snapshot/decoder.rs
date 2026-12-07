@@ -120,6 +120,7 @@ pub enum TurnUpdate {
         rlm_child_status: crate::queued::QueueLaneIndices,
         inbox_notice: crate::queued::QueueLaneIndices,
         injected_prompts: crate::queued::QueueLaneIndices,
+        suspended: bool,
     },
     /// `bash_start` (the user-bash slot): a command run outside the model
     /// loop; `transient` marks a side-conversation run rendering only
@@ -388,6 +389,10 @@ pub fn event_to_update(event: &Value) -> Option<TurnUpdate> {
                 rlm_child_status: queue_lane_indices(&actions, "rlmChildStatus"),
                 inbox_notice: queue_lane_indices(&actions, "inboxNotice"),
                 injected_prompts: queue_lane_indices(&actions, "injectedPrompts"),
+                suspended: actions
+                    .get("queuedInputSuspended")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
             })
         }
         // The identity fields ride the same frame.

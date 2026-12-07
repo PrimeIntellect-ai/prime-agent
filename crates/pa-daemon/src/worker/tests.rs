@@ -439,3 +439,118 @@ async fn child_wait_holds_while_a_background_completion_is_owed() {
     );
     drop(pause);
 }
+
+#[tokio::test]
+async fn get_state_and_connection_state_expose_queued_input_suspended_and_clear_on_follow_up() {
+    let worker = created_dispatch_worker().await;
+
+    let initial_state = worker.dispatch("get_state", &json!({})).await;
+    assert!(initial_state.success);
+    let data = initial_state.data.as_ref().unwrap();
+    assert!(data.get("queuedInputSuspended").is_none(), "{data}");
+    assert!(
+        data["sessionActions"].get("queuedInputSuspended").is_none(),
+        "{data}"
+    );
+    let initial_conn = worker.dispatch("get_connection_state", &json!({})).await;
+    assert!(initial_conn.success);
+    assert!(initial_conn
+        .data
+        .as_ref()
+        .unwrap()
+        .get("queuedInputSuspended")
+        .is_none());
+
+    let aborted = worker.dispatch("abort", &json!({})).await;
+    assert!(aborted.success);
+    let suspended_state = worker.dispatch("get_state", &json!({})).await;
+    let s_data = suspended_state.data.as_ref().unwrap();
+    assert_eq!(s_data["queuedInputSuspended"], true, "{s_data}");
+    assert_eq!(
+        s_data["sessionActions"]["queuedInputSuspended"], true,
+        "{s_data}"
+    );
+    let suspended_conn = worker.dispatch("get_connection_state", &json!({})).await;
+    let c_data = suspended_conn.data.as_ref().unwrap();
+    assert_eq!(c_data["queuedInputSuspended"], true, "{c_data}");
+    assert_eq!(
+        c_data["sessionActions"]["queuedInputSuspended"], true,
+        "{c_data}"
+    );
+
+    let rejected = worker
+        .dispatch("prompt", &json!({ "message": "plain prompt" }))
+        .await;
+    assert!(!rejected.success);
+
+    let resumed = worker
+        .dispatch(
+            "prompt",
+            &json!({ "message": "resume", "streamingBehavior": "followUp" }),
+        )
+        .await;
+    assert!(resumed.success, "{resumed:?}");
+    let after_state = worker.dispatch("get_state", &json!({})).await;
+    let a_data = after_state.data.as_ref().unwrap();
+    assert!(a_data.get("queuedInputSuspended").is_none(), "{a_data}");
+    assert!(
+        a_data["sessionActions"]
+            .get("queuedInputSuspended")
+            .is_none(),
+        "{a_data}"
+    );
+}
+
+#[tokio::test]
+async fn suspended_state_waits_for_idle_during_busy_abort_and_broadcasts_clear_on_resume() {
+    let worker = created_dispatch_worker().await;
+    let mut rx = worker.events.subscribe();
+
+    // While a turn is still busy, `abort` sets `queued_input_suspended`, but
+    // public state must NOT advertise `queuedInputSuspended: true` yet (a
+    // follow-up sent while busy cannot clear the gate).
+    worker.core.lock().unwrap().busy = true;
+    let aborted = worker.dispatch("abort", &json!({})).await;
+    assert!(aborted.success);
+    let busy_state = worker.dispatch("get_state", &json!({})).await;
+    let b_data = busy_state.data.as_ref().unwrap();
+    assert!(
+        b_data.get("queuedInputSuspended").is_none(),
+        "must not expose suspension while turn is still busy: {b_data}"
+    );
+    assert!(
+        b_data["sessionActions"]
+            .get("queuedInputSuspended")
+            .is_none(),
+        "must not expose suspension in sessionActions while busy: {b_data}"
+    );
+
+    // Once the cancelled turn settles to idle, `queuedInputSuspended: true` surfaces.
+    worker.core.lock().unwrap().busy = false;
+    let _ = crate::worker::summary::emit_action_update_fresh(&worker.core, &worker.events);
+    let idle_state = worker.dispatch("get_state", &json!({})).await;
+    assert_eq!(
+        idle_state.data.as_ref().unwrap()["queuedInputSuspended"],
+        true
+    );
+
+    // Drain any prior events, then verify `resume_queued_input` broadcasts
+    // a `session_action_update` clearing `queuedInputSuspended`.
+    while rx.try_recv().is_ok() {}
+    worker.resume_queued_input();
+    let mut saw_clear = false;
+    while let Ok(frame) = rx.try_recv() {
+        let parsed: serde_json::Value = serde_json::from_slice(&frame.payload).unwrap();
+        if parsed["event"]["type"] == "session_action_update"
+            && parsed["event"]["actions"]
+                .get("queuedInputSuspended")
+                .is_none()
+        {
+            saw_clear = true;
+        }
+    }
+    assert!(
+        saw_clear,
+        "resume_queued_input must broadcast a session_action_update clearing queuedInputSuspended"
+    );
+}

@@ -401,7 +401,7 @@ impl Worker {
         if let Err(response) = self.require_created("resume_queue") {
             return response;
         }
-        let queued_at_transition = {
+        let (queued_at_transition, was_suspended) = {
             let mut recovery = self.recovery.lock().unwrap();
             let mut core = self.core.lock().unwrap();
             let has_queued_work = !core.steering.is_empty() || !core.follow_up.is_empty();
@@ -437,9 +437,13 @@ impl Worker {
             }
             // Busy and already-resumed calls retain legacy behavior
             // without replacing the saved admission snapshot.
+            let was_suspended = core.queued_input_suspended;
             core.queued_input_suspended = false;
-            has_queued_work
+            (has_queued_work, was_suspended)
         };
+        if was_suspended {
+            let _ = crate::worker::summary::emit_action_update_fresh(&self.core, &self.events);
+        }
         // Only effects run after unlock; a concurrent later abort must not have
         // its suspension cleared again here.
         self.wake_queued_input();
@@ -456,11 +460,16 @@ impl Worker {
     /// Clear the queued-input suspension and wake the turn runner so parked
     /// lanes drain; an owed continuation re-evaluates here too.
     pub(crate) fn resume_queued_input(&self) {
-        {
+        let cleared = {
             let mut core = self.core.lock().unwrap();
-            if core.queued_input_suspended {
+            let was = core.queued_input_suspended;
+            if was {
                 core.queued_input_suspended = false;
             }
+            was
+        };
+        if cleared {
+            let _ = crate::worker::summary::emit_action_update_fresh(&self.core, &self.events);
         }
         self.wake_queued_input();
     }
@@ -491,6 +500,7 @@ impl Worker {
             let mut core = self.core.lock().unwrap();
             core.queued_input_suspended = true;
         }
+        let _ = crate::worker::summary::emit_action_update_fresh(&self.core, &self.events);
         let outcome = self
             .compaction
             .run(custom_instructions, &self.idle_notify)
