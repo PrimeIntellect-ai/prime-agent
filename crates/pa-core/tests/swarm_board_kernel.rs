@@ -229,6 +229,65 @@ async fn parent_child_and_grandchild_share_one_board() {
     assert_eq!(store["claims"]["build-lane"]["owner_session_id"], child_id);
 }
 
+/// A freshly created child wires its kernel before its first flush: the
+/// board still resolves the tree's root (the walk seeds from the
+/// manager's in-memory header when the session file's is not yet
+/// readable), so the parent and the unflushed child share one board from
+/// the very first post.
+#[tokio::test]
+async fn unflushed_child_wires_the_trees_board() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let agent = dir.path().join("agent");
+    let sessions = agent.join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+
+    let parent = session_in(dir.path(), &sessions, None, None);
+    let parent_file = parent.log_path.clone().expect("parent session file");
+    let parent_id = parent.manager.get_session_id().to_string();
+    let parent = wired(parent);
+
+    // The child: created (the in-memory header carries the parent link)
+    // but NOT flushed — exactly the inline print child's wiring moment.
+    let child_dir = agent
+        .join("session-artifacts")
+        .join(&parent_id)
+        .join("sub-1");
+    std::fs::create_dir_all(&child_dir).unwrap();
+    let mut child_manager = SessionManager::persisted(dir.path(), &child_dir);
+    child_manager.new_session(&NewSessionOptions {
+        parent_session: Some(parent_file.display().to_string()),
+        rlm_depth: Some(1),
+        ..Default::default()
+    });
+    assert!(
+        !child_manager.get_session_file().unwrap().exists(),
+        "the child's file is not flushed yet"
+    );
+    let child = wired(Session {
+        manager: child_manager,
+        log_path: None,
+    });
+
+    let posted = call(
+        &child,
+        "rlm.board.post",
+        json!({ "topic": "ops", "message": "from the unflushed child" }),
+    )
+    .await;
+    assert_eq!(posted["post"]["seq"], 1);
+    let expected = agent
+        .join("session-artifacts")
+        .join(&parent_id)
+        .join(SWARM_BOARD_FILE_NAME);
+    assert!(
+        expected.is_file(),
+        "the post landed on the tree's board at {}",
+        expected.display()
+    );
+    let read = call(&parent, "rlm.board.read", json!({ "topic": "ops" })).await;
+    assert_eq!(read["posts"][0]["message"], "from the unflushed child");
+}
+
 /// A session without a durable file (an unpersisted print root) answers the
 /// instructive refusal instead of writing a board elsewhere.
 #[tokio::test]

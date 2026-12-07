@@ -167,9 +167,13 @@ pub fn wire_session_runtime(
         .board_log_path
         .clone()
         .or_else(|| session.get_session_file().map(std::path::PathBuf::from));
-    let board_path = board_session_file
-        .as_deref()
-        .and_then(|file| super::swarm_board::swarm_board_path(Some(file)));
+    let board_path = board_session_file.as_deref().and_then(|file| {
+        // A freshly created child wires its kernel before its first
+        // flush: seed the walk with the manager's in-memory header (a
+        // fallback only — the file's own header stays authoritative) so
+        // the board resolves the tree's root, not a child-local board.
+        super::swarm_board::swarm_board_path_with_header(file, session.get_header().cloned())
+    });
     // The board's author identity resolves per request off the live
     // session state (the durable session file's name row first, the
     // manager's in-memory rows otherwise), so `rlm.rename` mid-session is

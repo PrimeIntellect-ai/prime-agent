@@ -22,7 +22,7 @@
 //! session and joins the board name onto its artifact dir — the same layout
 //! rule `harness_digest::session_artifact_dir_for_log` applies.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -216,6 +216,27 @@ pub fn live_board_author(
 
 // Path resolution
 
+/// Lexically normalize a joined path: resolve `.` and `..` components
+/// without touching the filesystem (the walk joins relative parent links
+/// against session directories; the joined form must equal the absolute
+/// target it resolves to).
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                // A leading `..` (nothing above it to drop) stays.
+                if !normalized.pop() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            std::path::Component::CurDir => {}
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
 /// The shared board file for one session tree: walk the session file's
 /// `parentSession` chain — one hop per `rlmDepth >= 1` header, so a
 /// forked depth-0 session keeps its own board — to the root session, then
@@ -225,14 +246,36 @@ pub fn live_board_author(
 /// file (an unpersisted session has no tree to share).
 #[must_use]
 pub fn swarm_board_path(session_file: Option<&Path>) -> Option<PathBuf> {
-    let mut file = session_file?.to_path_buf();
+    let file = session_file?;
+    let header = crate::session::manager::read_session_header(file);
+    swarm_board_path_with_header(file, header)
+}
+
+/// [`swarm_board_path`] with a fallback header: the session file's own
+/// header is read first, and the supplied in-memory one answers only when
+/// the file's is not yet readable — a freshly created child wires its
+/// kernel before its first flush, and the walk must still resolve the
+/// tree's root, not a child-local board. (The file's header stays
+/// authoritative: a pathless manager's in-memory header never overrides
+/// the durable parent link a daemon worker's file carries.)
+#[must_use]
+pub fn swarm_board_path_with_header(
+    session_file: &Path,
+    header: Option<pa_types::session::SessionHeader>,
+) -> Option<PathBuf> {
+    let mut file = session_file.to_path_buf();
+    let mut pending = header;
     let mut seen: HashSet<PathBuf> = HashSet::new();
     loop {
         if !seen.insert(file.clone()) {
             break;
         }
-        let Some(header) = crate::session::manager::read_session_header(&file) else {
-            break;
+        let header = match crate::session::manager::read_session_header(&file) {
+            Some(header) => header,
+            None => match pending.take() {
+                Some(header) => header,
+                None => break,
+            },
         };
         let Some(parent) = header
             .parent_session
@@ -240,7 +283,19 @@ pub fn swarm_board_path(session_file: Option<&Path>) -> Option<PathBuf> {
         else {
             break;
         };
-        file = PathBuf::from(parent);
+        // A relative parent link resolves against the current session
+        // file's directory — never the process working directory — so the
+        // walk lands on the same root regardless of where the process
+        // runs.
+        let parent = PathBuf::from(parent);
+        file = if parent.is_absolute() {
+            parent
+        } else {
+            match file.parent() {
+                Some(dir) => normalize_path(&dir.join(parent)),
+                None => parent,
+            }
+        };
     }
     super::harness_digest::session_artifact_dir_for_log(&file)
         .map(|dir| dir.join(SWARM_BOARD_FILE_NAME))
@@ -265,6 +320,29 @@ impl Drop for BoardLock {
         // release visible in code.
         let _ = crate::platform::unlock_file(&self.file);
     }
+}
+
+/// Same-process exclusion on top of the OS advisory lock: on BSD-lineage
+/// platforms (macOS among them) `flock` is per-process, so two opens in
+/// one process would not contend with each other — inline parent and
+/// child kernels, or overlapping `rlm.board` calls, could both pass the
+/// OS lock and lose updates. One process-local mutex per board path
+/// closes that gap and makes the drop-time unlock safe (same-process
+/// holders never overlap). On Linux it is redundant but harmless.
+static BOARD_LOCAL_LOCKS: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<PathBuf, Arc<std::sync::Mutex<()>>>>,
+> = std::sync::OnceLock::new();
+
+/// This process's mutex for one board path.
+fn board_local_lock(board: &Path) -> Arc<std::sync::Mutex<()>> {
+    let registry = BOARD_LOCAL_LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut registry = registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    registry
+        .entry(board.to_path_buf())
+        .or_insert_with(|| Arc::new(std::sync::Mutex::new(())))
+        .clone()
 }
 
 /// The advisory-lock sidecar path for one board file.
@@ -306,36 +384,43 @@ fn lock_board(board: &Path) -> anyhow::Result<BoardLock> {
         .map_err(|error| {
             anyhow::anyhow!("open swarm board lock {}: {error}", lock_path.display())
         })?;
-    // Contention waits out the retry budget. The platform wall's
-    // contention signal differs across builds (`WouldBlock`, or the
-    // wrapped try-lock error), so every try-lock failure is treated as
-    // contention and the last error surfaces when the budget runs out.
-    let mut contention = None;
+    // A busy lock waits out the retry budget; any other failure
+    // (permissions, unsupported locks) surfaces immediately instead of
+    // occupying the worker for the budget.
     for attempt in 1..=SWARM_BOARD_LOCK_ATTEMPTS {
         match crate::platform::try_lock_exclusive(&file) {
             Ok(()) => return Ok(BoardLock { file }),
-            Err(error) => contention = Some(error),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) => {
+                return Err(anyhow::anyhow!(
+                    "lock swarm board {}: {error}",
+                    board.display()
+                ));
+            }
         }
         if attempt < SWARM_BOARD_LOCK_ATTEMPTS {
             std::thread::sleep(SWARM_BOARD_LOCK_INTERVAL);
         }
     }
-    let error =
-        contention.unwrap_or_else(|| std::io::Error::other("the swarm board lock is unavailable"));
     Err(anyhow::anyhow!(
-        "lock swarm board {}: {error}",
+        "lock swarm board {}: locked by a live holder",
         board.display()
     ))
 }
 
 /// Run one mutation under the exclusive lock and persist the result. The
-/// OS advisory lock rides the guard's open fd until it drops, so the
-/// mutation cannot race another holder: no reclamation path exists to
-/// strip a live lock mid-operation.
+/// process-local mutex serializes same-process callers first (BSD-lineage
+/// `flock` is per-process), then the OS advisory lock rides the guard's
+/// open fd until it drops, so the mutation cannot race another holder and
+/// no reclamation path exists to strip a live lock mid-operation.
 fn update_board<T>(
     board: &Path,
     operation: impl FnOnce(&mut BoardStore, i64) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
+    let local = board_local_lock(board);
+    let _local_guard = local
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _lock = lock_board(board)?;
     let now = now_ms();
     let mut store = load_board(board)?;
@@ -345,11 +430,16 @@ fn update_board<T>(
     Ok(result)
 }
 
-/// Run one read under the exclusive lock without writing.
+/// Run one read under the exclusive lock without writing (the same
+/// process-local mutex first, then the OS advisory lock).
 fn read_board<T>(
     board: &Path,
     operation: impl FnOnce(&BoardStore) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
+    let local = board_local_lock(board);
+    let _local_guard = local
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _lock = lock_board(board)?;
     let store = load_board(board)?;
     operation(&store)
@@ -954,16 +1044,17 @@ mod tests {
                 "the advisory-lock sidecar exists beside the board file"
             );
             // A second open contends: the OS lock rides the guard's open
-            // file description, held until the guard drops. (The platform
-            // wall's contention error kind differs across builds, so any
-            // failure here is the contention.)
+            // file description, held until the guard drops.
             let rival = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .open(&lock_path)
                 .unwrap();
-            assert!(
-                crate::platform::try_lock_exclusive(&rival).is_err(),
+            assert_eq!(
+                crate::platform::try_lock_exclusive(&rival)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::WouldBlock,
                 "a live holder is never reclaimable: the rival must contend"
             );
         }
@@ -1435,6 +1526,72 @@ mod tests {
         cycle.flush_now().unwrap();
         // The walk terminates (no hang) and still answers a path.
         assert!(swarm_board_path(Some(&cycle_file)).is_some());
+    }
+
+    /// A relative `parentSession` link resolves against the child's own
+    /// directory, not the process working directory, so the child still
+    /// resolves the root's board.
+    #[test]
+    fn relative_parent_links_resolve_against_the_session_directory() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = dir.path().join("agent");
+        let sessions = agent.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let mut root = crate::session::manager::SessionManager::persisted(dir.path(), &sessions);
+        root.new_session(&crate::session::manager::NewSessionOptions::default());
+        root.flush_now().unwrap();
+        let root_id = root.get_session_id().to_string();
+
+        let child_dir = agent.join("session-artifacts").join(&root_id).join("sub");
+        let mut child = crate::session::manager::SessionManager::persisted(dir.path(), &child_dir);
+        // A RELATIVE parent link: correct only from the child's directory
+        // (child dir -> root id -> session-artifacts -> agent, then into
+        // sessions/<root id>.jsonl).
+        let relative = format!("../../../sessions/{root_id}.jsonl");
+        child.new_session(&crate::session::manager::NewSessionOptions {
+            parent_session: Some(relative),
+            rlm_depth: Some(1),
+            ..Default::default()
+        });
+        child.flush_now().unwrap();
+        assert_eq!(
+            swarm_board_path(child.get_session_file()),
+            Some(
+                agent
+                    .join("session-artifacts")
+                    .join(&root_id)
+                    .join(SWARM_BOARD_FILE_NAME)
+            ),
+            "the relative link resolves against the child's directory, not the cwd"
+        );
+    }
+
+    /// Same-process board operations serialize through one process-local
+    /// lock per board path (BSD-lineage `flock` is per-process, so the OS
+    /// lock alone cannot exclude two opens in one process).
+    #[test]
+    fn same_process_board_operations_serialize_through_the_local_lock() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let board = dir.path().join(SWARM_BOARD_FILE_NAME);
+        let local = board_local_lock(&board);
+        let held = local.lock().unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let contender = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            update_board(&board, |_, _| Ok(())).unwrap();
+            done_tx.send(()).unwrap();
+        });
+        started_rx.recv().unwrap();
+        // The contender cannot finish while this thread holds the local
+        // lock (no OS lock is held here: only the local lock gates entry).
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "the local lock blocks a same-process board operation"
+        );
+        drop(held);
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        contender.join().unwrap();
     }
 
     /// The host surface: registration, payload validation, the authoring
