@@ -41,14 +41,6 @@ try:
     import rlm.mcp as mcp
 ";
 
-/// One line inside the bootstrap's try block, emitted only when the host
-/// registered the [`crate::kernel::shared::BASH_COMPLETED_REQUEST_TYPE`]
-/// handler: turns the runtime's bounded `await bash()` on. Without
-/// the notice nothing wakes a cell that ended its turn on a degraded command,
-/// so daemonless sessions keep the unbounded await.
-const RLM_BOOTSTRAP_BASH_NOTICES_LINE_CODE: &str =
-    "    _prime_agent_rlm_module._set_completion_notices_wired(True)\n";
-
 const RLM_BOOTSTRAP_RUNTIME_TAIL_CODE: &str = r#"
 except Exception as _prime_agent_rlm_error:
     _PRIME_AGENT_RLM_IMPORT_ERROR = str(_prime_agent_rlm_error)
@@ -84,19 +76,12 @@ except Exception as _prime_agent_rlm_error:
 "#;
 
 /// The code the session injects right after kernel start/restore: binds the `rlm`, `bash`, and MCP
-/// surfaces, imports every Python skill. `bash_notices_wired` emits the bounded-await toggle only
-/// when the host registers the bash completion notice.
+/// surfaces, and imports every Python skill.
 #[must_use]
-pub fn build_rlm_bootstrap_code(
-    python_skills: &[KernelPythonSkill],
-    bash_notices_wired: bool,
-) -> String {
-    let mut runtime_code = String::from(RLM_BOOTSTRAP_RUNTIME_HEAD_CODE);
-    if bash_notices_wired {
-        runtime_code.push_str(RLM_BOOTSTRAP_BASH_NOTICES_LINE_CODE);
-    }
-    runtime_code.push_str(RLM_BOOTSTRAP_RUNTIME_TAIL_CODE);
-    let base_code = format!("{RLM_BOOTSTRAP_HEADER_CODE}\n\n{runtime_code}");
+pub fn build_rlm_bootstrap_code(python_skills: &[KernelPythonSkill]) -> String {
+    let base_code = format!(
+        "{RLM_BOOTSTRAP_HEADER_CODE}\n\n{RLM_BOOTSTRAP_RUNTIME_HEAD_CODE}{RLM_BOOTSTRAP_RUNTIME_TAIL_CODE}"
+    );
     // TS: `[...new Set(pythonSkills.map(...))]` — first-seen order, so the pre-import loop follows
     // the session's skill discovery order. Carry each skill's selected `package_path` so an
     // explicit `PRIME_AGENT_KERNEL_PYTHON` interpreter cannot silently substitute an unrelated
@@ -248,23 +233,9 @@ mod tests {
 
     #[test]
     fn bootstrap_code_without_skills_binds_rlm() {
-        let code = build_rlm_bootstrap_code(&[], false);
+        let code = build_rlm_bootstrap_code(&[]);
         assert!(code.contains("import rlm as _prime_agent_rlm_module"));
         assert!(!code.contains("_PrimeAgentUnavailableSkill"));
-    }
-
-    #[test]
-    fn bootstrap_turns_the_bounded_bash_default_on_only_with_notices() {
-        let daemonless = build_rlm_bootstrap_code(&[], false);
-        let noticed = build_rlm_bootstrap_code(&[], true);
-        assert!(
-            noticed.contains("_set_completion_notices_wired(True)"),
-            "the wired bootstrap must enable the bounded bash default: {noticed}"
-        );
-        assert!(
-            !daemonless.contains("_set_completion_notices_wired"),
-            "the daemonless bootstrap must not emit the toggle: {daemonless}"
-        );
     }
 
     #[test]
@@ -275,7 +246,7 @@ mod tests {
             package_path: PathBuf::from("/pkg/edit"),
             pyproject_path: PathBuf::from("/pkg/edit/pyproject.toml"),
         }];
-        let code = build_rlm_bootstrap_code(&skills, false);
+        let code = build_rlm_bootstrap_code(&skills);
         assert!(code.contains("_prime_agent_import_skill_module"));
         assert!(code.contains(r#""edit""#));
         assert!(code.contains("/pkg/edit"));
@@ -326,7 +297,7 @@ def run():
             package_path: skill_dir.clone(),
             pyproject_path: skill_dir.join("pyproject.toml"),
         };
-        let bootstrap = build_rlm_bootstrap_code(&[skill], false);
+        let bootstrap = build_rlm_bootstrap_code(&[skill]);
         let script = format!(
             "import sys
 sys.path.insert(0, {site:?})
@@ -389,7 +360,7 @@ def run():
             package_path: skill_dir.clone(),
             pyproject_path: skill_dir.join("pyproject.toml"),
         };
-        let bootstrap = build_rlm_bootstrap_code(&[skill], false);
+        let bootstrap = build_rlm_bootstrap_code(&[skill]);
         let script = format!(
             "import sys
 sys.path.insert(0, {site:?})

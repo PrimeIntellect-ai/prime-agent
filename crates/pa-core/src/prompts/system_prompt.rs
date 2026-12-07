@@ -323,7 +323,7 @@ fn session_role_section(options: &BuildSystemPromptOptions, has_ipython: bool) -
             );
         }
         lines.push(format!(
-            "`await bash(cmd)` waits at most 1 second. If the command is still running, it returns a snapshot: `r.running` is True, `r.exit_code` is None, `r.output` is the output so far, and `r.handle` is the live handle. A completed result has `r.running` False and an integer `r.exit_code`. The command keeps running after a snapshot; end the turn and collect the final result {}.",
+            "`await bash(cmd)` waits until the command finishes and returns `BashResult` (`.exit_code`, `.output`, `.duration`). Omit `await` (`h = bash(cmd)`) to run a command in the background and collect it {}.",
             if agent_inbox {
                 "when its `[inbox …]` notice arrives"
             } else {

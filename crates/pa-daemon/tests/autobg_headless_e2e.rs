@@ -1,17 +1,8 @@
-//! Bounded bash await, headless e2e: a `python_repl` tool call that does a
-//! blocking `await bash(...)` keeps the turn moving instead of wedging it,
-//! with NO override — the kernel bootstrap's default wiring (the
-//! bash.completed host handler flips the runtime's bounded default on) is
-//! the thing under test. The late completion lands in the session inbox
-//! (the default agent-inbox routing) and its short steering notice wakes
-//! the idle session.
-//!
-//! The mock provider scripts the turn: request 1 calls `python_repl` with a
-//! one-shot `await bash('sleep 5; echo ...')`. The await degrades at the
-//! 1s window: the tool result carries the still-running handle, and the
-//! turn settles while the command keeps running. Its `[bash-done ...]`
-//! notice then wakes the idle session. Everything is asserted by transcript
-//! event ORDER, not wall-clock caps.
+//! Background bash completion, headless e2e: launching `h = bash(...)` without
+//! `await` returns immediately so the turn settles while the command keeps
+//! running. Its late completion lands in the session inbox (the default
+//! agent-inbox routing), its short steering notice wakes the idle session, and
+//! reading the saved handle withdraws the inbox message.
 
 // 64-bit-only targets; the narrowing casts sit at bounded OS boundaries.
 #![allow(
@@ -132,9 +123,10 @@ fn serve(mut stream: TcpStream, next: &AtomicUsize) -> std::io::Result<()> {
     if content_length > 0 {
         reader.read_exact(&mut body)?;
     }
-    // The scripted sequence: request 1 answers the python_repl tool call that
-    // runs the bounded one-shot await, request 2 ends the turn, every later
-    // request the woken reply.
+    // The scripted sequence: request 1 launches a background bash command
+    // (omitting `await`), request 2 ends the turn, request 3 collects the
+    // handle on the woken turn, request 4 checks the inbox count, and later
+    // requests emit the woken reply.
     let request = next.fetch_add(1, Ordering::SeqCst);
     let mut payload = String::new();
     let data = match request {
@@ -145,11 +137,11 @@ fn serve(mut stream: TcpStream, next: &AtomicUsize) -> std::io::Result<()> {
                     "content": "",
                     "tool_calls": [{
                         "index": 0,
-                        "id": "call-bounded-1",
+                        "id": "call-bg-1",
                         "type": "function",
                         "function": {
                             "name": "python_repl",
-                            "arguments": "{\"code\": \"from rlm import bash\\nres = await bash('sleep 5; echo BOUNDED_AWAIT_E2E_DONE')\\nres\"}"
+                            "arguments": "{\"code\": \"from rlm import bash\\nh = bash('sleep 3; echo BG_BASH_E2E_DONE')\\nh\"}"
                         }
                     }]
                 }),
@@ -176,11 +168,11 @@ fn serve(mut stream: TcpStream, next: &AtomicUsize) -> std::io::Result<()> {
                     "content": "",
                     "tool_calls": [{
                         "index": 0,
-                        "id": "call-bounded-2",
+                        "id": "call-bg-2",
                         "type": "function",
                         "function": {
                             "name": "python_repl",
-                            "arguments": "{\"code\": \"r = res.handle.poll()\\nprint(('COLLECTED', r.exit_code))\"}"
+                            "arguments": "{\"code\": \"r = h.poll()\\nprint(('COLLECTED', r.exit_code))\"}"
                         }
                     }]
                 }),
@@ -346,7 +338,7 @@ fn spawn_daemon(socket: &Path, agent_dir: &Path, kernel_python: Option<&Path>) -
 }
 
 #[test]
-fn a_bounded_bash_await_degrades_and_the_notice_wakes_the_session() {
+fn a_background_bash_launch_settles_the_turn_and_the_notice_wakes_the_session() {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let Some(kernel_python) = kernel_python() else {
         return;
@@ -418,39 +410,22 @@ fn a_bounded_bash_await_degrades_and_the_notice_wakes_the_session() {
     );
     assert_eq!(turn["success"], true, "turn failed: {turn}");
 
-    // Event ORDER, part 1 — the tool result shows the RUNNING snapshot (the
-    // degrade hint rides the same stderr lane) and the turn settled before
-    // the command finished: no completed-result repr anywhere yet.
+    // Event ORDER, part 1 — the tool result shows the running handle (not the
+    // command's exit output), and the turn settled before the command finished.
     let after_turn = client.messages(&active_id);
-    let snapshot = after_turn
-        .find("<BashSnapshot running pid=")
-        .expect("the tool result never showed the running snapshot");
+    let launched = after_turn
+        .find("<BashHandle pid=")
+        .unwrap_or_else(|| panic!("the tool result never showed the running handle: {after_turn}"));
     let turn_end = after_turn
         .find("turn complete")
         .expect("the follow-up assistant reply never landed");
     assert!(
-        snapshot < turn_end,
-        "the running-snapshot tool result must precede the turn's end: {after_turn}"
+        launched < turn_end,
+        "the running-handle tool result must precede the turn's end: {after_turn}"
     );
     assert!(
         !after_turn.contains("BashResult("),
-        "the await blocked to completion instead of degrading: {after_turn}"
-    );
-    assert!(
-        after_turn.contains("still running after"),
-        "the degrade note never reached the tool result: {after_turn}"
-    );
-    // T-0011: the note is a directive, not just the fact of degrading. The
-    // model must read that the command is backgrounded, that this turn ends
-    // instead of re-awaiting, and that the completion notice delivers the
-    // result; a still-running await that reads as a successful empty call is
-    // what invites the repeat-await loop.
-    assert!(
-        after_turn.contains("The command runs in the background")
-            && after_turn.contains("do not await it again this turn")
-            && after_turn
-                .contains("end the turn and collect the final result on the completion notice"),
-        "the tool result lacks the background directive: {after_turn}"
+        "the background launch blocked to completion instead of returning immediately: {after_turn}"
     );
 
     // Event ORDER, part 2 — the command finishes past the turn, and its
@@ -486,7 +461,7 @@ fn a_bounded_bash_await_degrades_and_the_notice_wakes_the_session() {
     let inbox = std::fs::read_to_string(&inbox_journal)
         .unwrap_or_else(|error| panic!("read {}: {error}", inbox_journal.display()));
     assert!(
-        inbox.contains("BOUNDED_AWAIT_E2E_DONE"),
+        inbox.contains("BG_BASH_E2E_DONE"),
         "the completion message never journaled: {inbox}"
     );
     // The wake itself: the woken reply can only exist after the notice.

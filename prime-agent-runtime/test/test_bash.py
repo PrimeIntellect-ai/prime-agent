@@ -1483,124 +1483,15 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("ok", result.output)
 
 
-class BoundedAwaitTest(unittest.IsolatedAsyncioTestCase):
-    """The yield-window contract: with completion notices wired (the kernel
-    bootstrap call) an await degrades to the live handle past the window;
-    without them every await stays unbounded (nothing wakes a collector)."""
+class AwaitCompletionTest(unittest.IsolatedAsyncioTestCase):
+    """`await bash(...)` waits until the command finishes and returns BashResult."""
 
-    def _wire_notices(self) -> None:
-        bash_module._set_completion_notices_wired(True)
-        self.addCleanup(bash_module._set_completion_notices_wired, False)
-
-    @mock.patch.object(bash_module, "_YIELD_AFTER_SECONDS", 0.3)
-    async def test_bounded_await_degrades_to_a_snapshot(self):
-        self._wire_notices()
-        handle = bash("sleep 0.5")
-        returned = await handle
-        self.assertIsInstance(returned, bash_module.BashSnapshot)
-        self.assertIs(returned.handle, handle)
-        self.assertIsNone(returned.exit_code)
-        self.assertTrue(returned.running)
-        self.assertIsInstance(returned.output, str)
-        # The snapshot carries its timestamps: the command's elapsed running
-        # time (past the window) and the UTC wall-clock moment it was taken.
-        self.assertGreaterEqual(returned.duration, 0.3)
-        self.assertEqual(returned.result_time.tzinfo, timezone.utc)
-        # The repr is the directive: pid, elapsed, result time, and the
-        # end-the-turn contract, never the old "await .handle" invitation
-        # whose re-await degraded to the same snapshot again.
-        text = repr(returned)
-        self.assertIn(f"pid={handle.pid} ", text)
-        self.assertIn(f"after {returned.duration:g}s at ", text)
-        self.assertIn("do not await it again this turn", text)
-        self.assertIn("collect the final result on the completion notice", text)
-        self.assertIn(returned.result_time.strftime("%Y-%m-%dT%H:%M:%SZ"), text)
-        self.assertNotIn("await .handle", text)
-        # The prompt's collect idiom: re-awaiting the live handle returns the
-        # final result once the command finishes inside the window.
-        result = await returned.handle
+    async def test_await_waits_past_one_second_and_returns_result(self):
+        result = await bash("sleep 1.1; printf done")
+        self.assertIsInstance(result, bash_module.BashResult)
         self.assertEqual(result.exit_code, 0)
-
-    async def test_bounded_await_returns_the_result_within_the_window(self):
-        self._wire_notices()
-        result = await bash("printf quick")
-        self.assertEqual(result.exit_code, 0)
-        self.assertIn("quick", result.output)
-        self.assertIs(result.running, False)
-
-    @mock.patch.object(bash_module, "_YIELD_AFTER_SECONDS", 0.2)
-    async def test_daemonless_await_ignores_the_bound(self):
-        # No completion notices wired: no wake-up exists to collect a
-        # degraded command, so the await stays unbounded.
-        result = await bash("sleep 0.5")
-        self.assertEqual(result.exit_code, 0)
-
-    @mock.patch.object(bash_module, "_YIELD_AFTER_SECONDS", 0.3)
-    async def test_cancelling_a_later_await_of_a_degraded_handle_only_waits(self):
-        self._wire_notices()
-        handle = bash("sleep 1.5")
-        snapshot = await handle
-        self.assertIsInstance(snapshot, bash_module.BashSnapshot)
-
-        async def consume():
-            return await handle
-
-        task = asyncio.create_task(consume())
-        await asyncio.sleep(0.2)
-        task.cancel()
-        with self.assertRaises(asyncio.CancelledError):
-            await task
-        # The degrade released the handle: a cancelled later await stops
-        # waiting without killing the still-running command.
-        self.assertTrue(handle.running)
-        result = await asyncio.wait_for(handle._wait(), 10)
-        self.assertEqual(result.exit_code, 0)
-
-    @mock.patch.object(bash_module, "_YIELD_AFTER_SECONDS", 0.2)
-    async def test_every_degrade_notes_the_directive_with_growing_elapsed(self):
-        # The observed loop (T-0011): an agent re-awaits a running handle
-        # instead of ending the turn. Every degrade must write the
-        # directive (a quiet repeat reads as a successful empty call), and
-        # the elapsed it shows must grow so the loop is visible to the model.
-        self._wire_notices()
-        handle = bash("sleep 2")
-        notes = io.StringIO()
-        # Five degrades, past the size of the removed three-note budget:
-        # a budget revert (or an upstream parity sync restoring it) must go
-        # red here, not quietly silence degrades four and five.
-        cell = asyncio.current_task()
-        with (
-            mock.patch.object(sys, "stderr", notes),
-            mock.patch.object(bash_module, "_current_cell_completion_context", lambda: (asyncio.Event(), cell)),
-        ):
-            snapshots = [await handle for _ in range(5)]
-
-            # A background task's degrade writes no note: the cell does not
-            # wait for it, so the note would land in a later cell's output.
-            async def background_poll() -> object:
-                return await handle
-
-            background = asyncio.create_task(background_poll())
-            for _ in range(100):
-                if background.done():
-                    break
-                await asyncio.sleep(0.05)
-        handle.kill(grace=0.1)
-        self.assertIsInstance(background.result(), bash_module.BashSnapshot)
-        for snapshot in snapshots:
-            self.assertIsInstance(snapshot, bash_module.BashSnapshot)
-        elapsed = [snapshot.duration for snapshot in snapshots]
-        self.assertTrue(all(a < b for a, b in zip(elapsed, elapsed[1:])), elapsed)
-        # Each note is its snapshot's directive: pid, elapsed, result time,
-        # and the end-the-turn contract, on every repeat.
-        note_text = notes.getvalue()
-        for snapshot in snapshots:
-            self.assertIn(snapshot.directive(), note_text)
-        self.assertEqual(note_text.count("still running after"), 5)
-        self.assertEqual(note_text.count("do not await it again this turn"), 5)
-        self.assertEqual(note_text.count("on the completion notice"), 5)
-        self.assertIn(f"(pid {handle.pid}, snapshot at ", note_text)
-
+        self.assertEqual(result.output, "done")
+        self.assertGreaterEqual(result.duration, 1.0)
 
 async def _poll_group_dead(pgid: int, timeout: float = 5.0) -> None:
     deadline = asyncio.get_running_loop().time() + timeout
@@ -1726,13 +1617,6 @@ class PersistentBashTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(done.output(), "first\nsecond\n")
         self.assertEqual([r["pid"] for r in self.records()], [held_pid])
         self.assertEqual(len(self.files()), 2)
-
-        # Re-attached before the notices were wired, its await still degrades:
-        # the bound resolves at await time.
-        bash_module._set_completion_notices_wired(True)
-        self.addCleanup(bash_module._set_completion_notices_wired, False)
-        with mock.patch.object(bash_module, "_YIELD_AFTER_SECONDS", 0.2):
-            self.assertIsInstance(await held, bash_module.BashSnapshot)
 
         held.kill()
         await held
@@ -2013,38 +1897,21 @@ class PersistentBashTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.files(), [])
 
 class BashInventedKwargsTest(unittest.TestCase):
-    """The invented-kwarg teaching surface: `timeout=` (the eval trace's
-    recurring invention) is declined with the real signature and the
-    parked-turn alternative, never a bare TypeError."""
+    """The invented-kwarg teaching surface: `timeout=` is declined with the
+    real signature and the await/background contract, never a bare TypeError."""
 
     def test_invented_kwargs_teach_the_real_signature(self):
-        with mock.patch.object(bash_module, "_completion_notices_wired", True):
-            with self.assertRaises(TypeError) as ctx:
-                bash("echo hi", timeout=600)
+        with self.assertRaises(TypeError) as ctx:
+            bash("echo hi", timeout=600)
         message = str(ctx.exception)
         self.assertIn("command, persistent", message)
         self.assertIn("'timeout'", message)
-        self.assertIn("[bash-done]", message)
-        self.assertIn("end the turn", message)
-
-    def test_a_notice_less_session_is_told_its_await_waits(self):
-        # The decline must not promise a [bash-done] wake the host never
-        # sends: without completion notices an await runs to completion.
-        with mock.patch.object(bash_module, "_completion_notices_wired", False):
-            with self.assertRaises(TypeError) as ctx:
-                bash("echo hi", timeout=600)
-        message = str(ctx.exception)
-        self.assertIn("command, persistent", message)
-        self.assertIn("no [bash-done] notice", message)
-        self.assertNotIn("notification resumes you", message)
-        self.assertNotIn("always yields", message)
         self.assertIn("waits until the command finishes", message)
+        self.assertIn("omit `await`", message)
 
     def test_the_contract_docstring_survives_the_decline(self):
-        # The decline block sits after the docstring: help(bash) must keep
-        # serving the await-degrade contract models read.
         self.assertIsNotNone(bash.__doc__)
-        self.assertIn("DEGRADES", bash.__doc__)
+        self.assertIn("waits until the command finishes", bash.__doc__)
 
     def test_positional_call_is_untouched(self):
         handle = bash("echo okay")
@@ -2063,8 +1930,6 @@ class CompletionNoticeGateTest(unittest.IsolatedAsyncioTestCase):
     """The completion notice must not race an await of the same handle."""
 
     async def test_completion_notice_waits_for_an_in_flight_await(self):
-        bash_module._set_completion_notices_wired(True)
-        self.addCleanup(bash_module._set_completion_notices_wired, False)
         from rlm import repl
 
         calls = []

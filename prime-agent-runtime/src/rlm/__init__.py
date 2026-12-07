@@ -9,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .bash import BashHandle, BashResult, BashSnapshot, bash, persistent_shells, _set_completion_notices_wired
+from .bash import BashHandle, BashResult, bash, persistent_shells
 from .factory import (
     FACTORY_HELP,
     FactoryEmitError,
