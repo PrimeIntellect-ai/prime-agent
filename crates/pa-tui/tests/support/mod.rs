@@ -157,6 +157,7 @@ pub fn view_options(socket: &Path) -> AgentsViewOptions {
         session_dir: Some(PathBuf::from("/tmp/sessions")),
         theme: "prime".to_string(),
         theme_context: pa_tui::theme::ThemeLoadContext::default(),
+        theme_resolution: None,
         version: "0.0.0".to_string(),
         anchor_session_id: None,
         scope: None,

@@ -317,19 +317,26 @@ async fn run_agents_view_flow(
             .as_ref()
             .and_then(|settings| settings.theme())
             .unwrap_or_else(|| base.theme.clone());
-        let theme_context = if let Some(settings) = base.client_settings.clone() {
-            tokio::task::spawn_blocking(move || settings.theme_context())
-                .await
-                .unwrap_or_default()
-        } else {
-            pa_tui::theme::ThemeLoadContext::default()
-        };
+        // The first frame never awaits the theme's package resolve
+        // (AGENTS.md): built-in names load without any context, and a
+        // custom name paints `prime` while the resolve runs in the
+        // background — the loaded theme lands through the view's channel.
+        let mut theme_resolution = None;
+        if let Some(settings) = base.client_settings.clone() {
+            if pa_tui::theme::theme_name_needs_context(&theme_name) {
+                theme_resolution = Some(pa_tui::app::spawn_theme_resolution(
+                    settings,
+                    theme_name.clone(),
+                ));
+            }
+        }
         let view_options = pa_tui::agents_view::AgentsViewOptions {
             socket_path: base.socket_path.clone(),
             cwd: base.cwd.clone(),
             session_dir: base.session_dir.clone(),
             theme: theme_name,
-            theme_context,
+            theme_context: pa_tui::theme::ThemeLoadContext::default(),
+            theme_resolution,
             version: base.version.clone(),
             anchor_session_id: anchor.clone(),
             scope: frames.last().map(|(scope, _)| scope.clone()),

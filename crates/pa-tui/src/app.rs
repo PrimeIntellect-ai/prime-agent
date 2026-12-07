@@ -52,6 +52,23 @@ pub fn load_theme_with_warning(
     crate::theme::load_theme_with_context(name, mode, ctx)
 }
 
+/// Resolve a custom theme off the paint path (AGENTS.md: first paint never
+/// awaits the package resolve behind `PackageManager::resolve`). The caller
+/// paints with [`crate::theme::LoadedTheme::prime_fallback`] immediately; the
+/// loaded theme — or its fallback warning — lands on the returned channel once
+/// the background resolve finishes.
+pub fn spawn_theme_resolution(
+    settings: std::sync::Arc<dyn crate::client_settings::ClientSettings>,
+    name: String,
+) -> tokio::sync::mpsc::UnboundedReceiver<crate::theme::LoadedTheme> {
+    let (theme_tx, theme_rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::task::spawn_blocking(move || {
+        let context = settings.theme_context();
+        let _ = theme_tx.send(load_theme_with_warning(&name, &context));
+    });
+    theme_rx
+}
+
 /// Run the view against a session stream until the stream ends and the user exits. `on_submit`
 /// receives editor submissions (unused in replay mode).
 ///

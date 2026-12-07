@@ -38,6 +38,7 @@ pub(super) fn child_run(route: &str, socket: PathBuf) {
                     session_dir: options.session_dir.clone(),
                     theme: options.theme.clone(),
                     theme_context: pa_tui::theme::ThemeLoadContext::default(),
+                    theme_resolution: None,
                     version: options.version.clone(),
                     anchor_session_id: (!outcome.session_id.is_empty())
                         .then(|| outcome.session_id.clone()),
@@ -76,6 +77,7 @@ pub(super) fn child_run(route: &str, socket: PathBuf) {
                     session_dir: options.session_dir.clone(),
                     theme: options.theme.clone(),
                     theme_context: pa_tui::theme::ThemeLoadContext::default(),
+                    theme_resolution: None,
                     version: options.version.clone(),
                     anchor_session_id: None,
                     scope: None,

@@ -179,6 +179,7 @@ fn view_options(socket: &Path, session_dir: &Path, config: serde_json::Value) ->
         session_dir: Some(session_dir.to_path_buf()),
         theme: "prime".to_string(),
         theme_context: pa_tui::theme::ThemeLoadContext::default(),
+        theme_resolution: None,
         version: "0.0.0".to_string(),
         anchor_session_id: None,
         scope: None,

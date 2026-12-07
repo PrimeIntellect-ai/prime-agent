@@ -274,6 +274,67 @@ pub trait ClientSettings: Send + Sync {
 pub(crate) struct ThemeStubSettings {
     theme: Option<String>,
     context: crate::theme::ThemeLoadContext,
+    /// When set, `theme_context()` blocks until the gate is released — the
+    /// hanging-resolver tests' stand-in for a wedged `npm root -g` behind the
+    /// startup `PackageManager::resolve`.
+    gate: Option<std::sync::Arc<ThemeContextGate>>,
+}
+
+/// A release valve for [`ThemeStubSettings::theme_context`]: the resolver
+/// marks itself entered, then parks until the test releases it.
+#[cfg(test)]
+pub(crate) struct ThemeContextGate {
+    entered: std::sync::Mutex<u32>,
+    entered_signal: std::sync::Condvar,
+    released: std::sync::Mutex<bool>,
+    release_signal: std::sync::Condvar,
+}
+
+#[cfg(test)]
+impl ThemeContextGate {
+    pub(crate) fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            entered: std::sync::Mutex::new(0),
+            entered_signal: std::sync::Condvar::new(),
+            released: std::sync::Mutex::new(false),
+            release_signal: std::sync::Condvar::new(),
+        })
+    }
+
+    /// Block until a resolver has entered [`ThemeStubSettings::theme_context`],
+    /// or `timeout` elapses (a self-bound so a resolver that never starts
+    /// cannot wedge the runtime shutdown).
+    pub(crate) fn wait_until_entered_within(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut entered = self.entered.lock().expect("gate lock");
+        while *entered == 0 {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (guard, _) = self
+                .entered_signal
+                .wait_timeout(entered, deadline - now)
+                .expect("gate lock");
+            entered = guard;
+        }
+        true
+    }
+
+    /// Let the parked resolver through.
+    pub(crate) fn release(&self) {
+        *self.released.lock().expect("gate lock") = true;
+        self.release_signal.notify_all();
+    }
+
+    fn enter_and_wait_for_release(&self) {
+        *self.entered.lock().expect("gate lock") += 1;
+        self.entered_signal.notify_all();
+        let mut released = self.released.lock().expect("gate lock");
+        while !*released {
+            released = self.release_signal.wait(released).expect("gate lock");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -282,6 +343,19 @@ impl ThemeStubSettings {
         Self {
             theme: theme.map(str::to_string),
             context,
+            gate: None,
+        }
+    }
+
+    /// [`Self::new`] with a [`ThemeContextGate`] parking `theme_context()`.
+    pub(crate) fn gated(
+        theme: Option<&str>,
+        context: crate::theme::ThemeLoadContext,
+        gate: std::sync::Arc<ThemeContextGate>,
+    ) -> Self {
+        Self {
+            gate: Some(gate),
+            ..Self::new(theme, context)
         }
     }
 }
@@ -298,6 +372,9 @@ impl ClientSettings for ThemeStubSettings {
         self.theme.clone()
     }
     fn theme_context(&self) -> crate::theme::ThemeLoadContext {
+        if let Some(gate) = &self.gate {
+            gate.enter_and_wait_for_release();
+        }
         self.context.clone()
     }
     fn set_theme(&self, _theme: &str) -> Result<()> {

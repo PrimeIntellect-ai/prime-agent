@@ -821,19 +821,32 @@ pub struct LoadedTheme {
     pub warning: Option<String>,
 }
 
-fn theme_name_from_file(path: &std::path::Path) -> Option<String> {
-    if let Ok(raw) = std::fs::read_to_string(path) {
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
-            if let Some(name) = value
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-            {
-                return Some(name.to_string());
-            }
+impl LoadedTheme {
+    /// The synchronous `prime` placeholder painted while a custom theme's
+    /// background resolution runs.
+    #[must_use]
+    pub fn prime_fallback(mode: ColorMode) -> Self {
+        Self {
+            theme: Theme::builtin("prime", mode),
+            warning: None,
         }
     }
+}
+
+/// True when loading `name` needs the theme context's custom paths: built-ins
+/// and the empty fallback load without any I/O, so they never reach a package
+/// resolve.
+#[must_use]
+pub fn theme_name_needs_context(name: &str) -> bool {
+    let trimmed = name.trim();
+    !trimmed.is_empty() && !pa_types::themes::BUILTIN_THEME_NAMES.contains(&trimmed)
+}
+
+/// The selectable name of a discovered theme file: its stem, matching the TS
+/// loader (`loadThemeJson` resolves `<customThemesDir>/<name>.json`), so
+/// copying `dark.json` to `themes/mytheme.json` and setting
+/// `"theme": "mytheme"` works. The JSON `name` field is display-only.
+fn theme_name_from_file(path: &std::path::Path) -> Option<String> {
     path.file_stem()
         .and_then(std::ffi::OsStr::to_str)
         .map(str::trim)
@@ -1241,7 +1254,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let user_dir = dir.path().join("user");
         let proj_dir = dir.path().join("project");
-        let cli_file = dir.path().join("cli-theme.json");
+        let cli_file = dir.path().join("light2.json");
         std::fs::create_dir_all(&user_dir).unwrap();
         std::fs::create_dir_all(&proj_dir).unwrap();
 
@@ -1258,6 +1271,7 @@ mod tests {
         let proj_theme = proj_dir.join("proj.json");
         std::fs::write(&user_theme, make_theme("light2", "#112233")).unwrap();
         std::fs::write(&proj_theme, make_theme("proj", "#445566")).unwrap();
+        // The same stem as the user theme: the earlier path must win the key.
         std::fs::write(&cli_file, make_theme("light2", "#778899")).unwrap();
 
         // 1. Default (empty) context resolves only built-ins.
@@ -1294,6 +1308,42 @@ mod tests {
             .warning
             .as_deref()
             .is_some_and(|w| w.contains(r#"Unknown theme "proj""#)));
+    }
+
+    #[test]
+    fn discovered_themes_are_keyed_by_file_stem_like_ts() {
+        // The copy-a-built-in flow: `cp dark.json themes/mytheme.json` then
+        // `"theme": "mytheme"` works in TS (`loadThemeJson` resolves
+        // `<customThemesDir>/<name>.json`), so the key is the file stem, not
+        // the JSON `name` (here still "dark").
+        let dir = tempfile::tempdir().unwrap();
+        let themes_dir = dir.path().join("themes");
+        std::fs::create_dir_all(&themes_dir).unwrap();
+        let copied = themes_dir.join("mytheme.json");
+        std::fs::write(
+            &copied,
+            pa_types::themes::builtin_theme_json("dark").unwrap(),
+        )
+        .unwrap();
+
+        let ctx = ThemeLoadContext::from_paths(vec![themes_dir]);
+        let loaded = load_theme_with_context("mytheme", ColorMode::TrueColor, &ctx);
+        assert!(loaded.warning.is_none());
+        assert_eq!(
+            loaded.theme.fg_style(ThemeColor::Accent).fg,
+            Theme::builtin("dark", ColorMode::TrueColor)
+                .fg_style(ThemeColor::Accent)
+                .fg,
+            "the stem-keyed file loads"
+        );
+
+        // The file surfaces under its stem in `/settings` (the JSON `name`
+        // "dark" never hides the copy behind the built-in).
+        let available = available_theme_names(&ctx);
+        assert!(
+            available.contains(&"mytheme".to_string()),
+            "the stem-keyed file is selectable: {available:?}"
+        );
     }
 
     #[test]

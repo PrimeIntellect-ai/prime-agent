@@ -277,7 +277,9 @@ impl SessionUi {
             // No settings seam: the tier row reads "default", never a blank value.
             values.default_service_tier = "default".to_string();
         }
-        let theme_ctx = self.refresh_theme_context().await;
+        // The cached context only: a fresh resolve belongs to `/reload`,
+        // so opening the menu never awaits a package resolve.
+        let theme_ctx = self.resolved_theme_context();
         values.available_themes = crate::theme::available_theme_names(&theme_ctx);
         let rows = crate::settings_menu::settings_menu_rows(&values);
         view.overlay = Some(Overlay::Settings(crate::settings_menu::SettingsMenu::new(

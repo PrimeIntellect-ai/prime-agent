@@ -78,6 +78,7 @@ fn kitty_child_mode() {
                 session_dir: options.session_dir.clone(),
                 theme: options.theme.clone(),
                 theme_context: pa_tui::theme::ThemeLoadContext::default(),
+                theme_resolution: None,
                 version: options.version.clone(),
                 anchor_session_id: anchor,
                 scope: None,

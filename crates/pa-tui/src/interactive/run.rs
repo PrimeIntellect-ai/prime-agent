@@ -239,15 +239,13 @@ async fn run_interactive_surface(
 
     // The view and the terminal surface come up BEFORE the session attach: the pane paints the
     // startup chrome immediately, and the transcript renders when the snapshot lands.
-    let theme_ctx = if let Some(settings) = options.client_settings.clone() {
-        tokio::task::spawn_blocking(move || settings.theme_context())
-            .await
-            .unwrap_or_default()
-    } else {
-        crate::theme::ThemeLoadContext::default()
-    };
     let theme_name = resolve_startup_theme_name(&options.theme, options.client_settings.as_deref());
-    let loaded_theme = crate::app::load_theme_with_warning(&theme_name, &theme_ctx);
+    // The startup theme never awaits a package resolve before the first paint
+    // (AGENTS.md): built-in names load without any context, and a custom name
+    // paints with `prime` while the resolve runs in the background — the loaded
+    // theme (or its fallback warning) folds into the open view when it lands.
+    let (loaded_theme, mut theme_resolution) =
+        startup_theme(&theme_name, options.client_settings.clone());
     let theme_warning = loaded_theme.warning;
     let mut view = AgentView::new(loaded_theme.theme);
     view.code_block_indent = options.code_block_indent.clone();
@@ -1462,6 +1460,29 @@ async fn run_interactive_surface(
                     ui_input_closed = true;
                 }
             }
+            maybe_theme = async {
+                match theme_resolution.as_mut() {
+                    Some(receiver) => receiver.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match maybe_theme {
+                    Some(loaded) => {
+                        // The background resolve landed: swap the painted
+                        // `prime` placeholder for the resolved theme (or keep
+                        // the fallback and surface its warning).
+                        view.theme = loaded.theme;
+                        if let Some(warning) = loaded.warning {
+                            view.push_entry(crate::chat::ChatEntry::Status {
+                                text: format!("\u{26a0} {warning}"),
+                                kind: crate::chat::StatusKind::Warning,
+                            });
+                        }
+                        session.dirty = true;
+                    }
+                    None => theme_resolution = None,
+                }
+            }
             maybe_note = notes_rx.recv() => {
                 if let Some(note) = maybe_note {
                     session.apply_background_note(&note, &mut view);
@@ -1966,9 +1987,174 @@ fn resolve_startup_theme_name(
         .unwrap_or_else(|| fallback.to_string())
 }
 
+/// The startup theme decision, kept off the first paint (AGENTS.md):
+/// built-in names and the no-settings fallback load synchronously with no
+/// I/O, while a custom name paints the `prime` placeholder immediately and
+/// the resolved theme lands on the returned channel once the background
+/// resolve finishes.
+fn startup_theme(
+    name: &str,
+    settings: Option<std::sync::Arc<dyn crate::client_settings::ClientSettings>>,
+) -> (
+    crate::theme::LoadedTheme,
+    Option<tokio::sync::mpsc::UnboundedReceiver<crate::theme::LoadedTheme>>,
+) {
+    if let Some(settings) = settings.filter(|_| crate::theme::theme_name_needs_context(name)) {
+        let resolution = crate::app::spawn_theme_resolution(settings, name.to_string());
+        return (
+            crate::theme::LoadedTheme::prime_fallback(crate::theme::detect_color_mode()),
+            Some(resolution),
+        );
+    }
+    (
+        crate::app::load_theme_with_warning(name, &crate::theme::ThemeLoadContext::default()),
+        None,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The boundary the select arms is always the current phase's
+    /// 80ms edge — the wake must precede the phase change it observes
+    /// (an off-by-one parks the loop for a whole boundary). Samples sit
+    /// at least a millisecond inside their phase because `Instant`
+    /// round-trips can lose sub-millisecond ticks on the platform
+    /// clock, and the phase is floored from whole milliseconds.
+    #[test]
+    fn spinner_deadline_is_the_current_phase_edge() {
+        let started = Instant::now();
+        let at = |ms: u64| started + Duration::from_millis(ms);
+        assert_eq!(next_spinner_deadline(started, started), at(80));
+        assert_eq!(next_spinner_deadline(started, at(1)), at(80));
+        assert_eq!(next_spinner_deadline(started, at(79)), at(80));
+        assert_eq!(next_spinner_deadline(started, at(81)), at(160));
+        assert_eq!(next_spinner_deadline(started, at(161)), at(240));
+        assert_eq!(next_spinner_deadline(started, at(239)), at(240));
+    }
+
+    /// The first paint must never await the custom theme's package resolve
+    /// (AGENTS.md): the gated settings stand in for a wedged `npm root -g`
+    /// behind `PackageManager::resolve`. The startup plan hands back the
+    /// `prime` placeholder while the resolver still hangs, and the released
+    /// resolver still delivers the loaded theme; a built-in name never
+    /// reaches the resolver at all.
+    #[test]
+    fn startup_theme_never_blocks_the_first_frame_on_a_hanging_resolver() {
+        tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(startup_theme_never_blocks_the_first_frame());
+    }
+
+    async fn startup_theme_never_blocks_the_first_frame() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let theme_file = dir.path().join("mytheme.json");
+        std::fs::write(
+            &theme_file,
+            r##"{
+                "name": "mytheme",
+                "colors": { "accent": "#112233", "text": "#f4f4f5" }
+            }"##,
+        )
+        .expect("theme file");
+        let mode = crate::theme::detect_color_mode();
+        let expected_delivered =
+            crate::theme::load_theme_from_path(&theme_file, mode).expect("fixture theme parses");
+        let gate = crate::client_settings::ThemeContextGate::new();
+        let settings = std::sync::Arc::new(crate::client_settings::ThemeStubSettings::gated(
+            Some("mytheme"),
+            crate::theme::ThemeLoadContext::from_paths(vec![theme_file]),
+            gate.clone(),
+        ));
+
+        // Built-in names skip the resolver entirely: no channel, no I/O.
+        let (builtin, builtin_resolution) = startup_theme("dark", Some(settings.clone()));
+        assert!(builtin_resolution.is_none());
+        assert!(
+            builtin.warning.is_none(),
+            "a built-in name loads without the resolver"
+        );
+
+        // The paint path's contract, run as its own task so a regression
+        // back to an awaited resolve reds the timeout instead of wedging
+        // the suite (an inner assert failure reds through the join error).
+        let hand_off = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            tokio::spawn(async move {
+                // A panic anywhere below must not leave the parked resolver
+                // wedging the runtime shutdown: the guard releases the gate
+                // on the way out.
+                struct ReleaseGateOnDrop(std::sync::Arc<crate::client_settings::ThemeContextGate>);
+                impl Drop for ReleaseGateOnDrop {
+                    fn drop(&mut self) {
+                        self.0.release();
+                    }
+                }
+                let _release = ReleaseGateOnDrop(gate.clone());
+
+                let (loaded, resolution) = startup_theme("mytheme", Some(settings.clone()));
+                let mut resolution =
+                    resolution.expect("a custom name hands the resolve to the background");
+                assert!(
+                    loaded.warning.is_none(),
+                    "the placeholder paints without the resolver's verdict"
+                );
+                assert_eq!(
+                    loaded.theme.fg_style(crate::theme::ThemeColor::Accent).fg,
+                    crate::theme::Theme::builtin("prime", mode)
+                        .fg_style(crate::theme::ThemeColor::Accent)
+                        .fg,
+                    "the first frame paints the prime placeholder"
+                );
+
+                // The resolve must have entered the gated settings before the
+                // boundary is meaningful: a resolver that never starts reports
+                // here, not as a vacuous hand-off (the wait self-bounds so the
+                // parked probe cannot outlive the join).
+                let entered_gate = gate.clone();
+                let entered = tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    tokio::task::spawn_blocking(move || {
+                        entered_gate
+                            .wait_until_entered_within(std::time::Duration::from_millis(600))
+                    }),
+                )
+                .await;
+                assert!(
+                    matches!(entered, Ok(Ok(true))),
+                    "the background resolve entered the gated settings"
+                );
+
+                // The released resolve still delivers the loaded theme:
+                // completion is awaited on the channel, the timeout only
+                // bounds failure.
+                gate.release();
+                let delivered =
+                    tokio::time::timeout(std::time::Duration::from_secs(1), resolution.recv())
+                        .await;
+                let loaded = delivered
+                    .expect("the released resolver delivered the theme")
+                    .expect("the channel stays open until the run ends");
+                assert!(loaded.warning.is_none());
+                assert_eq!(
+                    loaded.theme.fg_style(crate::theme::ThemeColor::Accent).fg,
+                    expected_delivered
+                        .fg_style(crate::theme::ThemeColor::Accent)
+                        .fg,
+                    "the delivered theme is the resolved custom theme"
+                );
+            }),
+        )
+        .await;
+        match hand_off {
+            Ok(Ok(())) => {}
+            Ok(Err(joined)) => panic!("the first-paint contract task panicked: {joined}"),
+            Err(elapsed) => panic!(
+                "the startup plan completed while the resolver still hung (first paint never awaits the theme resolve): {elapsed}"
+            ),
+        }
+    }
 
     #[test]
     fn startup_theme_prefers_live_client_settings_over_stale_option() {
@@ -1987,19 +2173,5 @@ mod tests {
         );
         assert_eq!(resolve_startup_theme_name("prime", Some(&unset)), "prime");
         assert_eq!(resolve_startup_theme_name("prime", None), "prime");
-    }
-    /// at least a millisecond inside their phase because `Instant`
-    /// round-trips can lose sub-millisecond ticks on the platform
-    /// clock, and the phase is floored from whole milliseconds.
-    #[test]
-    fn spinner_deadline_is_the_current_phase_edge() {
-        let started = Instant::now();
-        let at = |ms: u64| started + Duration::from_millis(ms);
-        assert_eq!(next_spinner_deadline(started, started), at(80));
-        assert_eq!(next_spinner_deadline(started, at(1)), at(80));
-        assert_eq!(next_spinner_deadline(started, at(79)), at(80));
-        assert_eq!(next_spinner_deadline(started, at(81)), at(160));
-        assert_eq!(next_spinner_deadline(started, at(161)), at(240));
-        assert_eq!(next_spinner_deadline(started, at(239)), at(240));
     }
 }

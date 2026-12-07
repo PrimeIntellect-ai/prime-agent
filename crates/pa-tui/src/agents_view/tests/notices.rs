@@ -11,6 +11,7 @@ fn mode_with_notice(notice: &str) -> AgentsViewMode {
         session_dir: None,
         theme: "prime".to_string(),
         theme_context: crate::theme::ThemeLoadContext::default(),
+        theme_resolution: None,
         version: "0.0.0".to_string(),
         anchor_session_id: None,
         scope: None,
