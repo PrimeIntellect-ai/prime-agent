@@ -264,7 +264,15 @@ pub fn stream_bedrock(
             rest: Map::default(),
         };
 
-        let result = run_stream(&model, &context, options.as_ref(), &mut output, &writer).await;
+        let result = run_stream(
+            &model,
+            &context,
+            options.as_ref(),
+            &mut output,
+            &writer,
+            None,
+        )
+        .await;
         match result {
             Ok(()) => {
                 writer.push(AssistantMessageEvent::Done {
@@ -489,12 +497,17 @@ fn bedrock_extra_signed_headers(options: &BedrockOptions) -> Vec<(String, String
 
 // Long by design: mirrors the provider's stream shape.
 #[allow(clippy::too_many_lines)]
+/// `transport_override` pins the wire transport for the converse-stream wire tests, whose mock
+/// speaks h2c only: the environment-derived selection (`AWS_BEDROCK_FORCE_HTTP1`, proxy
+/// variables) must not flip them onto the http1 handler. `None` derives the transport from the
+/// endpoint scheme and the environment, mirroring the TS request-handler switch.
 async fn run_stream(
     model: &Model,
     context: &Context,
     options: Option<&BedrockOptions>,
     output: &mut AssistantMessage,
     writer: &AssistantMessageEventWriter,
+    transport_override: Option<crate::providers::bedrock::h2::BedrockTransport>,
 ) -> Result<(), ProviderError> {
     let options = options.cloned().unwrap_or_default();
     let _ = get_env_api_key(&model.provider); // Bedrock auth never uses provider env keys
@@ -637,11 +650,13 @@ async fn run_stream(
         .map(|parsed| parsed.scheme().to_string())
         .unwrap_or_default();
     let endpoint_port = bedrock_endpoint_port(&url);
-    let transport = crate::providers::bedrock::h2::select_transport(
-        &scheme,
-        bedrock_force_http1(),
-        bedrock_proxy_configured(),
-    );
+    let transport = transport_override.unwrap_or_else(|| {
+        crate::providers::bedrock::h2::select_transport(
+            &scheme,
+            bedrock_force_http1(),
+            bedrock_proxy_configured(),
+        )
+    });
     let mut response: BedrockResponse = match transport {
         crate::providers::bedrock::h2::BedrockTransport::Http1Handler => BedrockResponse::Http(
             send(RequestOptions {
@@ -727,10 +742,10 @@ async fn run_stream(
                 break;
             };
             // A checksum failure is a hard stream error: silently skipping the frame would let a
-            // later clean HTTP EOF report success with the dropped event's usage missing (#4456).
-            let messages = decoder
-                .push(&chunk)
-                .map_err(|error| ProviderError::Message(error.message().to_string()))?;
+            // later clean HTTP EOF report success with the dropped event's usage missing
+            // (#4456). Frames decoded before the corrupt one are valid, so they are handled
+            // first and the partial reply is settled before the error fails the request.
+            let (messages, decode_error) = decoder.push(&chunk);
             for message in messages {
                 match handle_event(
                     &message,
@@ -749,6 +764,9 @@ async fn run_stream(
             }
             if stream_error.is_some() {
                 break;
+            }
+            if let Some(error) = decode_error {
+                return Err(ProviderError::Message(error.message().to_string()));
             }
         }
         if let Some(error) = stream_error {
@@ -1312,6 +1330,10 @@ mod tests {
     fn converse_stream_body_with_corrupt_metadata_crc() -> Vec<u8> {
         use crate::providers::bedrock::eventstream::test_support::frame;
         let mut body = frame("messageStart", br#"{"role":"assistant"}"#);
+        body.extend(frame(
+            "contentBlockDelta",
+            br#"{"contentBlockIndex":0,"delta":{"text":"settled text"}}"#,
+        ));
         body.extend(frame("messageStop", br#"{"stopReason":"end_turn"}"#));
         let mut metadata = frame(
             "metadata",
@@ -1349,6 +1371,7 @@ mod tests {
             Some(&options),
             &mut output,
             &writer,
+            Some(crate::providers::bedrock::h2::BedrockTransport::H2Cleartext),
         )
         .await
         .expect_err("a corrupt checksum must fail the stream, not end it cleanly");
@@ -1356,6 +1379,18 @@ mod tests {
             error.to_string().to_lowercase().contains("checksum"),
             "unexpected error: {error}"
         );
+        // The valid frames sharing the final chunk with the corrupt frame still settled into
+        // the partial reply before the error failed the request.
+        let text = output
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                crate::types::AssistantContent::Text(text) => Some(text.text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("");
+        assert_eq!(text, "settled text");
     }
 
     /// The valid counterpart: the same reply with intact checksums completes on the clean EOF and
@@ -1391,6 +1426,7 @@ mod tests {
             Some(&options),
             &mut output,
             &writer,
+            Some(crate::providers::bedrock::h2::BedrockTransport::H2Cleartext),
         )
         .await
         .expect("a valid stream must complete on the clean EOF");

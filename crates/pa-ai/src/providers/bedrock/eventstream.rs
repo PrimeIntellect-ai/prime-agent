@@ -169,15 +169,18 @@ impl EventStreamDecoder {
         Self::default()
     }
 
-    /// Feed raw bytes and return every complete decoded message. A checksum failure is a hard
-    /// error: the stream is corrupt from that frame on, so the caller must fail the request
-    /// instead of trusting a later clean HTTP EOF (`push` keeps failing once poisoned).
+    /// Feed raw bytes and return every complete decoded message plus the first checksum
+    /// failure, if any. A checksum failure is a hard error: the stream is corrupt from that
+    /// frame on, so the caller must fail the request instead of trusting a later clean HTTP
+    /// EOF (`push` keeps failing once poisoned). Frames decoded before the corrupt one are
+    /// valid (their own checksums matched), so they are returned alongside the error and the
+    /// caller can settle the partial reply before failing the request.
     pub fn push(
         &mut self,
         bytes: &[u8],
-    ) -> Result<Vec<EventStreamMessage>, EventStreamDecodeError> {
+    ) -> (Vec<EventStreamMessage>, Option<EventStreamDecodeError>) {
         if let Some(error) = self.poisoned {
-            return Err(error);
+            return (Vec::new(), Some(error));
         }
         self.buffer.extend_from_slice(bytes);
         let mut messages = Vec::new();
@@ -196,14 +199,14 @@ impl EventStreamDecoder {
             if crc32(&self.buffer[..8]) != prelude_crc {
                 self.buffer.clear();
                 self.poisoned = Some(EventStreamDecodeError::InvalidPreludeCrc);
-                return Err(EventStreamDecodeError::InvalidPreludeCrc);
+                return (messages, Some(EventStreamDecodeError::InvalidPreludeCrc));
             }
             let message = &self.buffer[..total_len];
             let message_crc = read_u32(&message[total_len - 4..]);
             if crc32(&message[..total_len - 4]) != message_crc {
                 self.buffer.clear();
                 self.poisoned = Some(EventStreamDecodeError::InvalidMessageCrc);
-                return Err(EventStreamDecodeError::InvalidMessageCrc);
+                return (messages, Some(EventStreamDecodeError::InvalidMessageCrc));
             }
             if headers_len > total_len - 16 {
                 // Header section overruns the frame; skip past it.
@@ -226,7 +229,7 @@ impl EventStreamDecoder {
             });
             self.buffer.drain(..total_len);
         }
-        Ok(messages)
+        (messages, None)
     }
 }
 
@@ -285,9 +288,9 @@ mod tests {
 
         let mut decoder = EventStreamDecoder::new();
         let mut all: Vec<EventStreamMessage> = Vec::new();
-        all.extend(decoder.push(&frame1).unwrap());
-        all.extend(decoder.push(&frame2).unwrap());
-        all.extend(decoder.push(&tail2).unwrap());
+        all.extend(decoder.push(&frame1).0);
+        all.extend(decoder.push(&frame2).0);
+        all.extend(decoder.push(&tail2).0);
 
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].event_type.as_deref(), Some("messageStart"));
@@ -303,7 +306,8 @@ mod tests {
         // Header section: name_len 0, type 7, string len 0xFF7E past the section end.
         let mut stream = raw_frame(4, &[0, 7, 255, 126]);
         stream.extend(frame("metadata", b"{}"));
-        let messages = EventStreamDecoder::new().push(&stream).unwrap();
+        let (messages, error) = EventStreamDecoder::new().push(&stream);
+        assert!(error.is_none());
         let decoded: Vec<_> = messages
             .iter()
             .map(|m| (m.event_type.as_deref(), m.payload.as_slice()))
@@ -315,7 +319,8 @@ mod tests {
     fn frame_whose_headers_len_overruns_it_is_skipped() {
         let mut stream = raw_frame(0xFF7E, &[]);
         stream.extend(frame("metadata", b"{}"));
-        let messages = EventStreamDecoder::new().push(&stream).unwrap();
+        let (messages, error) = EventStreamDecoder::new().push(&stream);
+        assert!(error.is_none());
         let decoded: Vec<_> = messages
             .iter()
             .map(|m| (m.event_type.as_deref(), m.payload.as_slice()))
@@ -339,14 +344,18 @@ mod tests {
         stream.extend(frame("metadata", b"{}"));
 
         let mut decoder = EventStreamDecoder::new();
+        let (messages, error) = decoder.push(&stream);
+        assert!(messages.is_empty());
         assert!(matches!(
-            decoder.push(&stream),
-            Err(EventStreamDecodeError::InvalidPreludeCrc)
+            error,
+            Some(EventStreamDecodeError::InvalidPreludeCrc)
         ));
         // The framing position is unrecoverable: later pushes fail with the same error.
+        let (messages, error) = decoder.push(frame("metadata", b"{}").as_slice());
+        assert!(messages.is_empty());
         assert!(matches!(
-            decoder.push(frame("metadata", b"{}").as_slice()),
-            Err(EventStreamDecodeError::InvalidPreludeCrc)
+            error,
+            Some(EventStreamDecodeError::InvalidPreludeCrc)
         ));
     }
 
@@ -363,14 +372,58 @@ mod tests {
 
         let mut decoder = EventStreamDecoder::new();
         // The failure surfaces as soon as the corrupt frame is complete; the reply as a whole
-        // fails, so nothing decodes past it.
+        // fails, so nothing decodes past it. The valid frames decoded before the corrupt one
+        // still reach the caller (their own checksums matched), so a shared chunk never drops
+        // already-decoded events.
+        let (messages, error) = decoder.push(&stream);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].event_type.as_deref(), Some("messageStart"));
         assert!(matches!(
-            decoder.push(&stream),
-            Err(EventStreamDecodeError::InvalidMessageCrc)
+            error,
+            Some(EventStreamDecodeError::InvalidMessageCrc)
         ));
         assert!(matches!(
             decoder.push(&[]),
-            Err(EventStreamDecodeError::InvalidMessageCrc)
+            (ref messages, Some(EventStreamDecodeError::InvalidMessageCrc)) if messages.is_empty()
+        ));
+    }
+
+    /// Frames decoded before a corrupt frame are delivered with the error: text, tool, or
+    /// `messageStop` events sharing a chunk with the corrupt frame must still reach the caller
+    /// so the partial reply can be settled before the request fails.
+    #[test]
+    fn valid_frames_sharing_a_chunk_with_a_corrupt_frame_are_delivered() {
+        let mut stream = frame(
+            "contentBlockDelta",
+            br#"{"contentBlockDelta":{"delta":{"text":"partial"}}}"#,
+        );
+        stream.extend(frame("messageStop", br#"{"stopReason":"end_turn"}"#));
+        let mut metadata = frame(
+            "metadata",
+            br#"{"usage":{"inputTokens":10,"outputTokens":5}}"#,
+        );
+        let last = metadata.len() - 1;
+        metadata[last] ^= 0xFF;
+        stream.extend(metadata);
+
+        let (messages, error) = EventStreamDecoder::new().push(&stream);
+        let decoded: Vec<_> = messages
+            .iter()
+            .map(|m| (m.event_type.as_deref(), m.payload.as_slice()))
+            .collect();
+        assert_eq!(
+            decoded,
+            [
+                (
+                    Some("contentBlockDelta"),
+                    &br#"{"contentBlockDelta":{"delta":{"text":"partial"}}}"#[..]
+                ),
+                (Some("messageStop"), &br#"{"stopReason":"end_turn"}"#[..]),
+            ]
+        );
+        assert!(matches!(
+            error,
+            Some(EventStreamDecodeError::InvalidMessageCrc)
         ));
     }
 
@@ -382,10 +435,14 @@ mod tests {
         stream[10] ^= 0xFF;
         let mut decoder = EventStreamDecoder::new();
         // The first half is under the 16-byte prelude minimum: still waiting for more bytes.
-        assert!(decoder.push(&stream[..8]).unwrap().is_empty());
+        let (messages, error) = decoder.push(&stream[..8]);
+        assert!(messages.is_empty());
+        assert!(error.is_none());
+        let (messages, error) = decoder.push(&stream[8..]);
+        assert!(messages.is_empty());
         assert!(matches!(
-            decoder.push(&stream[8..]),
-            Err(EventStreamDecodeError::InvalidPreludeCrc)
+            error,
+            Some(EventStreamDecodeError::InvalidPreludeCrc)
         ));
     }
 }
