@@ -584,15 +584,24 @@ impl AgentsViewMode {
             let line = pad_line(line, width);
             return finish_session_row(theme, line, selected, hovered, width);
         }
-        let icon = match row.section {
-            _ if row.kind == RowKind::PersistentShell => "$",
-            Section::Running => ["\u{25c7}", "\u{25c8}", "\u{25c6}", "\u{25c8}"][self.pulse % 4],
-            _ => "\u{2022}",
-        };
-        let icon_color = match row.section {
-            Section::Running => ThemeColor::Text,
-            Section::Idle => ThemeColor::Warning,
-            Section::Inactive => ThemeColor::Dim,
+        let child_state = super::child_state::classify_child_state(row);
+        let (icon, icon_color) = if let Some(state) = child_state.as_ref() {
+            state.row_icon(self.pulse)
+        } else {
+            let icon = match row.section {
+                _ if row.kind == RowKind::PersistentShell => "$",
+                Section::Running => {
+                    super::child_state::RUNNING_ICONS
+                        [self.pulse % super::child_state::RUNNING_ICONS.len()]
+                }
+                _ => "\u{2022}",
+            };
+            let color = match row.section {
+                Section::Running => ThemeColor::Text,
+                Section::Idle => ThemeColor::Warning,
+                Section::Inactive => ThemeColor::Dim,
+            };
+            (icon, color)
         };
         let icon_style = theme
             .fg_style(icon_color)
@@ -677,18 +686,56 @@ impl AgentsViewMode {
         // session name can never push the model and cost/age columns
         // off-screen. The icon, its space, and the badge take the
         // leading cells.
-        let title = truncate_text(
-            &row.title,
-            layout
-                .name_width
-                .saturating_sub(2 + indent_width + badge_width + machine_width),
-        );
+        let name_budget = layout
+            .name_width
+            .saturating_sub(2 + indent_width + badge_width + machine_width);
+        let min_title = str_width(&row.title).min(4);
+        let (outcome_chip, reply_chip, tag_width) = if let Some(state) = child_state.as_ref() {
+            let (outcome_label, outcome_color) = state.outcome_label();
+            let sep_width = str_width(" \u{b7} ");
+            let outcome_total = sep_width + str_width(outcome_label);
+            let reply_label = state.explicit_reply_label();
+            let full_total =
+                outcome_total + reply_label.map_or(0, |label| sep_width + str_width(label));
+            if let Some(reply) = reply_label.filter(|_| name_budget >= min_title + full_total) {
+                (
+                    Some((outcome_label, outcome_color)),
+                    Some(reply),
+                    full_total,
+                )
+            } else if name_budget >= min_title + outcome_total {
+                (Some((outcome_label, outcome_color)), None, outcome_total)
+            } else {
+                (None, None, 0)
+            }
+        } else {
+            (None, None, 0)
+        };
+        let title = truncate_text(&row.title, name_budget.saturating_sub(tag_width));
         // Session titles render uniformly (no bold for named sessions): deliberate divergence
         // from TS `styleRowTitle`, which bolds explicit session names.
-        let pad = layout
-            .name_width
-            .saturating_sub(str_width(&title) + 2 + indent_width + badge_width + machine_width);
+        let pad = name_budget.saturating_sub(str_width(&title) + tag_width);
         line.push(crate::Span::styled(title, theme.fg_style(ThemeColor::Text)));
+        if let Some((label, color)) = outcome_chip {
+            line.push(crate::Span::styled(
+                " \u{b7} ".to_string(),
+                theme.fg_style(ThemeColor::Dim),
+            ));
+            line.push(crate::Span::styled(
+                label.to_string(),
+                theme.fg_style(color),
+            ));
+            if let Some(reply) = reply_chip {
+                line.push(crate::Span::styled(
+                    " \u{b7} ".to_string(),
+                    theme.fg_style(ThemeColor::Dim),
+                ));
+                line.push(crate::Span::styled(
+                    reply.to_string(),
+                    theme.fg_style(ThemeColor::Accent),
+                ));
+            }
+        }
         line.push(crate::Span::raw(" ".repeat(pad)));
         line.push(crate::Span::styled(
             "  ".to_string(),
@@ -722,14 +769,18 @@ impl AgentsViewMode {
         if width == 0 {
             return Vec::new();
         }
+        if !matches!(row.kind, RowKind::Agent | RowKind::Subagent) {
+            return Vec::new();
+        }
+        let machine_label = row
+            .summary
+            .get("rlmChildId")
+            .and_then(Value::as_str)
+            .and_then(|child| self.machine_children_label(child));
+        let child_state = super::child_state::classify_child_state(row);
         // The machine child's note (M1): `in factory: <run>/<state>`.
-        if matches!(row.kind, RowKind::Agent | RowKind::Subagent) {
-            if let Some(label) = row
-                .summary
-                .get("rlmChildId")
-                .and_then(Value::as_str)
-                .and_then(|child| self.machine_children_label(child))
-            {
+        if child_state.is_none() {
+            if let Some(label) = machine_label.as_deref() {
                 let dim = self.theme.fg_style(ThemeColor::Dim);
                 return vec![vec![crate::Span::styled(
                     format!("  in factory: {label}"),
@@ -737,34 +788,46 @@ impl AgentsViewMode {
                 )]];
             }
         }
-        if !matches!(row.kind, RowKind::Agent | RowKind::Subagent) {
-            return Vec::new();
+        // Keep room for a wide character when nesting exceeds the pane.
+        let indent_width = (str_width(&depth_indent(row.depth)) + 2).min(width.saturating_sub(2));
+        let indent = " ".repeat(indent_width);
+        let wrap_width = width.saturating_sub(str_width(&indent)).max(1);
+        let wrap_detail = |text: &str, color: ThemeColor| -> Vec<Line> {
+            let style = self.theme.fg_style(color);
+            crate::width::wrap_text(text, wrap_width)
+                .into_iter()
+                .map(|mut wrapped| {
+                    let mut out: Line = vec![crate::Span::styled(indent.clone(), style)];
+                    for span in wrapped.drain(..) {
+                        out.push(crate::Span::styled(span.content, style));
+                    }
+                    // A one-column pane cannot contain a wide character.
+                    crate::width::slice_line_by_column_strict(&out, 0, width, true)
+                })
+                .collect()
+        };
+        let mut lines = Vec::new();
+        if let Some(state) = child_state {
+            for (text, color) in state.detail_lines() {
+                lines.extend(wrap_detail(&text, color));
+            }
+            if let Some(label) = machine_label.as_deref() {
+                lines.extend(wrap_detail(
+                    &format!("in factory: {label}"),
+                    ThemeColor::Dim,
+                ));
+            }
         }
-        let Some(note) = row
+        if let Some(note) = row
             .summary
             .get("progressNote")
             .and_then(Value::as_str)
             .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
             .filter(|text| !text.is_empty())
-        else {
-            return Vec::new();
-        };
-        // Keep room for a wide character when nesting exceeds the pane.
-        let indent_width = (str_width(&depth_indent(row.depth)) + 2).min(width.saturating_sub(2));
-        let indent = " ".repeat(indent_width);
-        let dim = self.theme.fg_style(ThemeColor::Dim);
-        let wrap_width = width.saturating_sub(str_width(&indent)).max(1);
-        crate::width::wrap_text(&note, wrap_width)
-            .into_iter()
-            .map(|mut wrapped| {
-                let mut out: Line = vec![crate::Span::styled(indent.clone(), dim)];
-                for span in wrapped.drain(..) {
-                    out.push(crate::Span::styled(span.content, dim));
-                }
-                // A one-column pane cannot contain a wide character.
-                crate::width::slice_line_by_column_strict(&out, 0, width, true)
-            })
-            .collect()
+        {
+            lines.extend(wrap_detail(&note, ThemeColor::Dim));
+        }
+        lines
     }
 
     /// The bottom hint/status line. `status_override` carries the

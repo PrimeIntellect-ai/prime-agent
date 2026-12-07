@@ -169,6 +169,25 @@ pub(crate) fn spawn_running_children_watch(
     });
 }
 
+/// Republish tracked child outcomes whenever the parent worker (re-)registers
+/// with the supervisor, so a supervisor restart rebuilds `AgentRoster`'s
+/// in-memory child outcomes without losing settled child states.
+pub(crate) fn spawn_child_outcome_republish_watch(
+    registration: &crate::registration::RegistrationHandle,
+    children: &Arc<crate::rlm_children::SupervisorChildSessions>,
+) {
+    let mut registered = registration.subscribe_registered();
+    let children = Arc::downgrade(children);
+    tokio::spawn(async move {
+        while registered.changed().await.is_ok() {
+            let Some(children) = children.upgrade() else {
+                return;
+            };
+            children.republish_outcomes_after_registration();
+        }
+    });
+}
+
 /// The pump watcher (TS `observeRosterEvent`): every trigger frame that
 /// flows through the worker's event pump enqueues a flush request. The
 /// watcher owns a receiver on the pump's broadcast, so it ends with the
