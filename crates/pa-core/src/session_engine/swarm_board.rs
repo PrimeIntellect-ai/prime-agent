@@ -282,7 +282,14 @@ pub fn swarm_board_path_with_header(
             break;
         }
         let header = match crate::session::manager::read_session_header(&file) {
-            Some(header) => header,
+            Some(header) => {
+                // The fallback header is only for the starting file: once
+                // any file's own header reads, the in-memory one is
+                // dropped so an unreadable LATER ancestor cannot rewind
+                // the walk onto a stale parent link.
+                pending = None;
+                header
+            }
             None => match pending.take() {
                 Some(header) => header,
                 None => break,
@@ -1537,6 +1544,65 @@ mod tests {
         cycle.flush_now().unwrap();
         // The walk terminates (no hang) and still answers a path.
         assert!(swarm_board_path(Some(&cycle_file)).is_some());
+    }
+
+    /// The fallback (in-memory) header applies only to the starting
+    /// file: once any file's own header reads, it is dropped, so an
+    /// unreadable LATER ancestor breaks the walk where it stands instead
+    /// of rewinding it onto a stale parent link.
+    #[test]
+    fn fallback_header_never_rewinds_the_walk() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = dir.path().join("agent");
+        let sessions = agent.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+
+        // root -> child -> grandchild, all flushed; then the ROOT's file
+        // disappears (an unreadable ancestor two hops up).
+        let mut root = crate::session::manager::SessionManager::persisted(dir.path(), &sessions);
+        root.new_session(&crate::session::manager::NewSessionOptions::default());
+        root.flush_now().unwrap();
+        let root_file = root.get_session_file().unwrap();
+        let root_id = root.get_session_id().to_string();
+
+        let child_dir = agent.join("session-artifacts").join(&root_id).join("sub");
+        let mut child = crate::session::manager::SessionManager::persisted(dir.path(), &child_dir);
+        child.new_session(&crate::session::manager::NewSessionOptions {
+            parent_session: Some(root_file.display().to_string()),
+            rlm_depth: Some(1),
+            ..Default::default()
+        });
+        child.flush_now().unwrap();
+        let child_file = child.get_session_file().unwrap();
+        let child_id = child.get_session_id().to_string();
+
+        let grandchild_dir = agent.join("session-artifacts").join(&child_id).join("sub");
+        let mut grandchild =
+            crate::session::manager::SessionManager::persisted(dir.path(), &grandchild_dir);
+        grandchild.new_session(&crate::session::manager::NewSessionOptions {
+            parent_session: Some(child_file.display().to_string()),
+            rlm_depth: Some(2),
+            ..Default::default()
+        });
+        grandchild.flush_now().unwrap();
+        let grandchild_file = grandchild.get_session_file().unwrap();
+        let grandchild_header = crate::session::manager::read_session_header(&grandchild_file);
+
+        std::fs::remove_file(&root_file).unwrap();
+
+        // The walk breaks at the (deleted) root, not the child: the stale
+        // in-memory header never re-points the walk at the grandchild's
+        // own parent link.
+        assert_eq!(
+            swarm_board_path_with_header(&grandchild_file, grandchild_header),
+            Some(
+                agent
+                    .join("session-artifacts")
+                    .join(&root_id)
+                    .join(SWARM_BOARD_FILE_NAME)
+            ),
+            "the unreadable ancestor breaks the walk at the root, not the child"
+        );
     }
 
     /// Consecutive `..` components stack (the second never cancels the
