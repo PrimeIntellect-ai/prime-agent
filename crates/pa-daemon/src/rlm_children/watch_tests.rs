@@ -2197,7 +2197,7 @@ async fn collect_with_a_timeout_waits_for_a_running_grandchild() {
 async fn sessions_with_independent_children(
     running: Vec<(&'static str, Arc<AtomicBool>)>,
     stalled: &'static [&'static str],
-) -> SupervisorChildSessions {
+) -> (SupervisorChildSessions, Arc<AtomicU32>) {
     let socket = std::env::temp_dir().join(format!(
         "pa-rlm-wait-any-{}.sock",
         uuid::Uuid::new_v4().simple()
@@ -2211,12 +2211,15 @@ async fn sessions_with_independent_children(
     // listener would leave the first worker round trip connecting to a
     // socket that does not exist yet.
     let listener = bind_transport(&socket).await.unwrap();
+    let stall_reads = Arc::new(AtomicU32::new(0));
+    let stall_reads_task = Arc::clone(&stall_reads);
     tokio::spawn(async move {
         loop {
             let Ok(stream) = listener.accept().await else {
                 return;
             };
             let running = running.clone();
+            let stall_reads_task = Arc::clone(&stall_reads_task);
             tokio::spawn(async move {
                 let (reader, mut writer) = stream.split();
                 let mut reader = BufReader::new(reader);
@@ -2248,7 +2251,9 @@ async fn sessions_with_independent_children(
                             if stalled.contains(&target.as_str()) {
                                 // A stalled worker: the round trip never
                                 // answers, so a caller that blocks behind it
-                                // hangs until its own timeout.
+                                // hangs until its own timeout. The count
+                                // lets a test observe the stall is reached.
+                                stall_reads_task.fetch_add(1, Ordering::SeqCst);
                                 continue;
                             }
                             response_success(
@@ -2307,7 +2312,7 @@ async fn sessions_with_independent_children(
         cwd: Some(std::env::temp_dir().to_string_lossy().to_string()),
         ..ParentIdentity::with_default_depth()
     });
-    sessions
+    (sessions, stall_reads)
 }
 
 /// Push one admitted child whose worker reads running from its flag.
@@ -2328,7 +2333,7 @@ async fn push_flagged_child(sessions: &SupervisorChildSessions, child_id: &str, 
 async fn collect_wait_any_returns_on_the_first_settlement() {
     let running_a = Arc::new(AtomicBool::new(true));
     let running_b = Arc::new(AtomicBool::new(true));
-    let sessions = sessions_with_independent_children(
+    let (sessions, _stall_reads) = sessions_with_independent_children(
         vec![
             ("wait-a", Arc::clone(&running_a)),
             ("wait-b", Arc::clone(&running_b)),
@@ -2384,7 +2389,7 @@ async fn collect_wait_any_returns_on_the_first_settlement() {
 async fn collect_wait_any_false_waits_for_every_selected_child() {
     let running_a = Arc::new(AtomicBool::new(true));
     let running_b = Arc::new(AtomicBool::new(true));
-    let sessions = sessions_with_independent_children(
+    let (sessions, _stall_reads) = sessions_with_independent_children(
         vec![
             ("wait-a", Arc::clone(&running_a)),
             ("wait-b", Arc::clone(&running_b)),
@@ -2429,7 +2434,7 @@ async fn collect_wait_any_false_waits_for_every_selected_child() {
 /// timeout for an empty snapshot.
 #[tokio::test]
 async fn collect_wait_any_without_selected_targets_returns_before_the_timeout() {
-    let sessions = sessions_with_independent_children(vec![], &[]).await;
+    let (sessions, _stall_reads) = sessions_with_independent_children(vec![], &[]).await;
 
     let started = Instant::now();
     let results = sessions
@@ -2451,7 +2456,7 @@ async fn collect_wait_any_without_selected_targets_returns_before_the_timeout() 
 #[tokio::test]
 async fn collect_wait_any_answers_a_settled_child_behind_a_stalled_worker() {
     let running_a = Arc::new(AtomicBool::new(false));
-    let sessions =
+    let (sessions, _stall_reads) =
         sessions_with_independent_children(vec![("wait-a", Arc::clone(&running_a))], &["stall-b"])
             .await;
     push_flagged_child(&sessions, "sub-a", "wait-a").await;
@@ -2487,7 +2492,7 @@ async fn collect_wait_any_answers_a_settled_child_behind_a_stalled_worker() {
 /// keeps its snapshot (a later collect retries the recovery).
 #[tokio::test]
 async fn collect_wait_any_bounds_the_answer_recovery_behind_a_stalled_worker() {
-    let sessions = sessions_with_independent_children(vec![], &["stall-a"]).await;
+    let (sessions, _stall_reads) = sessions_with_independent_children(vec![], &["stall-a"]).await;
     push_flagged_child(&sessions, "sub-a", "stall-a").await;
     // Settled with no answer captured, and its worker never answers a
     // get_state round trip.
@@ -2518,7 +2523,7 @@ async fn collect_wait_any_bounds_the_answer_recovery_behind_a_stalled_worker() {
 #[tokio::test]
 async fn collect_wait_any_recovers_a_missed_answer_capture() {
     let running_a = Arc::new(AtomicBool::new(false));
-    let sessions =
+    let (sessions, _stall_reads) =
         sessions_with_independent_children(vec![("wait-a", Arc::clone(&running_a))], &[]).await;
     push_flagged_child(&sessions, "sub-a", "wait-a").await;
     // Settled with no answer captured.
@@ -2546,7 +2551,7 @@ async fn collect_wait_any_recovers_a_missed_answer_capture() {
 #[tokio::test]
 async fn collect_wait_any_wakes_from_a_stalled_refresh_on_a_siblings_settlement() {
     let running_b = Arc::new(AtomicBool::new(true));
-    let sessions =
+    let (sessions, stall_reads) =
         sessions_with_independent_children(vec![("wait-b", Arc::clone(&running_b))], &["stall-a"])
             .await;
     push_flagged_child(&sessions, "sub-a", "stall-a").await;
@@ -2561,9 +2566,18 @@ async fn collect_wait_any_wakes_from_a_stalled_refresh_on_a_siblings_settlement(
                 .expect("collect wait_any mid-refresh wake")
         })
     };
-    // The refresh pass is stuck on sub-a's never-answering worker when
-    // sub-b settles: the armed settle wake must interrupt it.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Wait until the collect is provably blocked inside sub-a's stalled
+    // get_state round trip (the fake counts the read it never answers)
+    // before settling sub-b: the armed settle wake must interrupt that
+    // in-flight refresh, not a pre-refresh settlement check.
+    let stalled_at = Instant::now() + Duration::from_secs(5);
+    while stall_reads.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < stalled_at,
+            "the collect never reached the stalled refresh"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     running_b.store(false, Ordering::SeqCst);
     sessions.settle_test_child("wait-b").await;
 
