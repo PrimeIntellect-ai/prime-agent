@@ -380,8 +380,10 @@ impl SupervisorChildSessionsInner {
     /// queued, or its own children still running - so a child stays
     /// running while any descendant does). `Err` means the child cannot be
     /// reached right now.
-    pub(super) async fn child_busy(&self, active_session_id: &str) -> Result<bool> {
-        let state = self.child_state(active_session_id, false).await?;
+    pub(super) async fn child_busy(&self, record: &Arc<Mutex<ChildRecord>>) -> Result<bool> {
+        let active_session_id = record.lock().await.active_session_id.clone();
+        let state = self.child_state(&active_session_id, false).await?;
+        crate::rlm_children::reconcile_child_active_session_id(&mut *record.lock().await, &state);
         Ok(child_busy_flags(&state))
     }
 
@@ -515,7 +517,7 @@ impl SupervisorChildSessionsInner {
         if recheck_idle {
             tokio::time::sleep(Duration::from_millis(WATCH_SETTLE_GRACE_MS)).await;
             let _direct = direct_observation.lock().await;
-            if matches!(self.child_busy(&active_session_id).await, Ok(true)) {
+            if matches!(self.child_busy(record).await, Ok(true)) {
                 // The busy re-check supersedes the idle read's task flag.
                 if factory {
                     record.lock().await.factory_task_busy = Some(true);
@@ -662,7 +664,7 @@ impl SupervisorChildSessionsInner {
             }
             // Still running (a timed-out slice or a re-queued continuation):
             // re-check liveness so a dead worker cannot spin the watch.
-            let busy = self.child_busy(&active_session_id).await;
+            let busy = self.child_busy(record).await;
             if busy.is_ok() {
                 unreachable_polls = 0;
             } else {
