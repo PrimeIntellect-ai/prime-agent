@@ -381,9 +381,24 @@ impl SupervisorChildSessionsInner {
     /// running while any descendant does). `Err` means the child cannot be
     /// reached right now.
     pub(super) async fn child_busy(&self, record: &Arc<Mutex<ChildRecord>>) -> Result<bool> {
+        let direct_observation = Arc::clone(&record.lock().await.direct_observation);
+        let _direct = direct_observation.lock().await;
+        self.child_busy_under_direct_lock(record).await
+    }
+
+    async fn child_busy_under_direct_lock(&self, record: &Arc<Mutex<ChildRecord>>) -> Result<bool> {
         let active_session_id = record.lock().await.active_session_id.clone();
+        let request_order = self
+            .observation_requests
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let state = self.child_state(&active_session_id, false).await?;
-        crate::rlm_children::reconcile_child_active_session_id(&mut *record.lock().await, &state);
+        self.observe_live_state(
+            record,
+            &state,
+            request_order,
+            ChildObservationSource::Direct,
+        )
+        .await;
         Ok(child_busy_flags(&state))
     }
 
@@ -517,7 +532,7 @@ impl SupervisorChildSessionsInner {
         if recheck_idle {
             tokio::time::sleep(Duration::from_millis(WATCH_SETTLE_GRACE_MS)).await;
             let _direct = direct_observation.lock().await;
-            if matches!(self.child_busy(record).await, Ok(true)) {
+            if matches!(self.child_busy_under_direct_lock(record).await, Ok(true)) {
                 // The busy re-check supersedes the idle read's task flag.
                 if factory {
                     record.lock().await.factory_task_busy = Some(true);

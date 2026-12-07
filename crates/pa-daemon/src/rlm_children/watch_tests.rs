@@ -4862,6 +4862,7 @@ async fn superseded_child_rebinds_active_session_id_and_suppresses_spurious_no_r
             "activeSessionId": "foreign-worker",
             "sessionId": "different-durable-id",
         }),
+        &sessions.inner.superseded_active_session_ids,
     );
     assert_eq!(record.lock().await.active_session_id, "child-old");
 
@@ -4883,13 +4884,46 @@ async fn superseded_child_rebinds_active_session_id_and_suppresses_spurious_no_r
     assert_eq!(calls[0], ("get_state".to_string(), "child-old".to_string()));
     assert_eq!(calls[1], ("get_state".to_string(), "child-new".to_string()));
 
-    // Reply-before-poll case: even if `record.active_session_id` is still
-    // stale (`child-stale-before-poll`) when the replacement worker replies,
-    // `mark_replied_with_session` matches via durable `sessionId`, sets
-    // `replied_since_task = true` (preventing spurious completed_without_reply),
-    // and updates `record.active_session_id` to `child-restarted`.
-    record.lock().await.active_session_id = "child-stale-before-poll".to_string();
+    // Stale delayed reply from already-superseded `child-old` must be ignored:
+    // it must neither revert `active_session_id` to `child-old` nor flip
+    // `replied_since_task` on a later task.
     record.lock().await.replied_since_task = false;
+    sessions
+        .mark_replied_with_session("child-old", Some("dur-child-1"))
+        .await;
+    {
+        let guard = record.lock().await;
+        assert!(
+            !guard.replied_since_task,
+            "delayed reply from superseded child-old must NOT set replied_since_task"
+        );
+        assert_eq!(
+            guard.active_session_id, "child-new",
+            "delayed reply from superseded child-old must NOT restore child-old"
+        );
+    }
+
+    // Stale out-of-order observation carrying superseded `child-old` must also
+    // be ignored by `observe_live_state`.
+    sessions
+        .inner
+        .observe_live_state(
+            &record,
+            &json!({
+                "id": "child-old",
+                "activeSessionId": "child-old",
+                "sessionId": "dur-child-1",
+                "workerInstanceId": "worker-gen-1",
+            }),
+            0,
+            ChildObservationSource::Roster,
+        )
+        .await;
+    assert_eq!(record.lock().await.active_session_id, "child-new");
+
+    // Reply-before-poll case: a brand-new replacement worker (`child-restarted`)
+    // replying before the next poll matches via durable `sessionId`, sets
+    // `replied_since_task = true`, and rebinds `active_session_id`.
     sessions
         .mark_replied_with_session("child-restarted", Some("dur-child-1"))
         .await;

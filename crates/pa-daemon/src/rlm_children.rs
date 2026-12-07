@@ -400,6 +400,10 @@ struct SupervisorChildSessionsInner {
     worker_token: String,
     /// Request-start order for independent roster and child-state connections.
     observation_requests: std::sync::atomic::AtomicU64,
+    /// Child `activeSessionId`s already superseded by a live replacement worker:
+    /// prevents delayed replies or stale reads from reverting a child record
+    /// back to a dead worker ID or suppressing `completed_without_reply`.
+    superseded_active_session_ids: std::sync::Mutex<std::collections::HashSet<String>>,
     /// The parent session's live name (the worker's summary, the TS
     /// `sessionName` of every spawn row's `from` endpoint): `None` until
     /// the worker publishes a summary, and refreshed by every rename.
@@ -651,6 +655,9 @@ impl SupervisorChildSessions {
                 parent_active_session_id,
                 worker_token,
                 observation_requests: std::sync::atomic::AtomicU64::new(0),
+                superseded_active_session_ids: std::sync::Mutex::new(
+                    std::collections::HashSet::new(),
+                ),
                 parent_session_name: std::sync::Mutex::new(None),
                 identity: std::sync::Mutex::new(ParentIdentity::with_default_depth()),
                 children,
@@ -989,6 +996,16 @@ impl SupervisorChildSessions {
         child_active_session_id: &str,
         child_session_id: Option<&str>,
     ) {
+        if !child_active_session_id.is_empty()
+            && self
+                .inner
+                .superseded_active_session_ids
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(child_active_session_id)
+        {
+            return;
+        }
         let durable_id = child_session_id.filter(|id| !id.is_empty());
         let matched = {
             let children = self.inner.children.lock().await;
@@ -1004,7 +1021,15 @@ impl SupervisorChildSessions {
                     if !child_active_session_id.is_empty()
                         && guard.active_session_id != child_active_session_id
                     {
-                        guard.active_session_id = child_active_session_id.to_string();
+                        let previous = std::mem::replace(
+                            &mut guard.active_session_id,
+                            child_active_session_id.to_string(),
+                        );
+                        self.inner
+                            .superseded_active_session_ids
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(previous);
                     }
                     found = Some(Arc::clone(record));
                     break;
@@ -1272,7 +1297,11 @@ impl SupervisorChildSessions {
 /// Update `record.active_session_id` when a live worker summary (returned via
 /// `get_state` or the session roster after a worker replacement) reports a new
 /// active session ID for the same durable session.
-fn reconcile_child_active_session_id(record: &mut ChildRecord, summary: &Value) {
+fn reconcile_child_active_session_id(
+    record: &mut ChildRecord,
+    summary: &Value,
+    superseded: &std::sync::Mutex<std::collections::HashSet<String>>,
+) {
     let Some(live_id) = summary
         .get("activeSessionId")
         .or_else(|| summary.get("id"))
@@ -1293,7 +1322,14 @@ fn reconcile_child_active_session_id(record: &mut ChildRecord, summary: &Value) 
         }
     }
     if record.active_session_id != live_id {
-        record.active_session_id = live_id.to_string();
+        let mut set = superseded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if set.contains(live_id) {
+            return;
+        }
+        let previous = std::mem::replace(&mut record.active_session_id, live_id.to_string());
+        set.insert(previous);
     }
 }
 
@@ -1469,7 +1505,11 @@ impl SupervisorChildSessionsInner {
                 record.cost_usd = None;
             }
         }
-        reconcile_child_active_session_id(&mut record, summary);
+        reconcile_child_active_session_id(
+            &mut record,
+            summary,
+            &self.superseded_active_session_ids,
+        );
         if let Some(note) = summary.get("progressNote").and_then(Value::as_str) {
             record.progress_note = Some(note.to_string());
         }
