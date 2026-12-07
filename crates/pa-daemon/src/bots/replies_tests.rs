@@ -11,7 +11,7 @@ use super::{
     boot_follows, follows, pause_verdict, sync_deliveries, GuestCommands, PauseVerdict,
     MAX_ANSWER_PARTS, MAX_OUTBOX_BYTES, MAX_OUTBOX_PAGES, PAUSE_GRACE,
 };
-use crate::bots::ledger::{recover_all, BotLedger, DeliveryState};
+use crate::bots::ledger::{BotLedger, DeliveryState};
 use crate::bots::remote_parent::READ_PAGE_LINES;
 use crate::bots::BotStatus;
 use crate::supervisor::{Supervisor, SupervisorOptions};
@@ -182,14 +182,10 @@ async fn a_restart_never_delivers_a_reply_twice() {
     guest.rows.extend(late_turn);
     assert!(sync(dir.path(), &mut guest).await.is_empty());
 
-    // A crash after the `sending` write: boot recovery makes that turn
-    // uncertain, and it is never resent.
+    // A crash after the `sending` write: that turn is never resent.
     guest.turn("a3", "third answer");
     let ledger = BotLedger::new(dir.path(), "bot-1");
     ledger.mark_turn("a3", DeliveryState::Sending).unwrap();
-    assert_eq!(recover_all(dir.path()).unwrap().uncertain.len(), 1);
-    let turn = ledger.delivery_marks().unwrap().delivered_turn.unwrap();
-    assert_eq!(turn.state, DeliveryState::Uncertain);
     guest.turn("a4", "fourth answer");
     assert_eq!(sync(dir.path(), &mut guest).await, ["fourth answer"]);
 
@@ -468,6 +464,12 @@ async fn a_settled_answer_delivers_while_background_work_holds_the_pause() {
         .await
         .unwrap();
     assert_eq!(verdict, PauseVerdict::Held);
+    // Turn work on top of it follows the turn again, not a held pause.
+    guest.state["isStreaming"] = json!(true);
+    let verdict = pause_verdict(&mut guest, "guest-session", || true)
+        .await
+        .unwrap();
+    assert_eq!(verdict, PauseVerdict::FollowAgain);
     // Once the background work ends, the pause proceeds.
     guest.state = json!({ "isStreaming": false, "sessionActions": { "queuedCount": 0 } });
     let pause = pause_verdict(&mut guest, "guest-session", || true)

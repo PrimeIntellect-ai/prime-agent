@@ -70,10 +70,10 @@ impl SecretKind {
         }
     }
 
-    /// Secrets with a stable name get their value updated in place; the
-    /// others carry a fingerprint of the value in the name.
+    /// Secrets with a stable name get their value updated in place; a
+    /// custom secret carries a fingerprint of the value in the name.
     pub(super) fn stable_names(self) -> bool {
-        matches!(self, Self::GitHub | Self::Login | Self::Mcp)
+        !matches!(self, Self::Custom)
     }
 }
 
@@ -217,7 +217,8 @@ pub fn host_count(planned: &[Planned]) -> usize {
 /// The candidates a new bot's API keys, GitHub access, and custom secrets
 /// give, in plan order: `required` (the bot's provider, when it uses an
 /// API key) first, then Prime Inference, the other API keys, GitHub (when
-/// `github`), and the custom secrets. `owner` names the GitHub secrets.
+/// `github`), and the custom secrets. `owner` names the API key and GitHub
+/// secrets.
 /// Blocking: it may run a `!command` key or the `gh` CLI.
 fn candidates(
     auth: &mut AuthStorage,
@@ -227,11 +228,11 @@ fn candidates(
     required: Option<&str>,
     github: bool,
 ) -> Vec<Candidate> {
-    let mut candidates = credentials::api_key_candidates(auth, required);
+    let mut candidates = credentials::api_key_candidates(auth, owner, required);
     if github {
         candidates.extend(github::candidate(agent_dir, owner));
     }
-    candidates.extend(custom_candidates(auth, &settings.get_bots_secrets()));
+    candidates.extend(custom_candidates(auth, &settings.get_bots_secrets(), owner));
     candidates
 }
 
@@ -367,14 +368,20 @@ pub fn view_rows(planned: &[Planned]) -> Value {
     })
 }
 
-/// The platform secret name of a custom secret's `value`.
-fn custom_secret_name(name: &str, value: &str) -> String {
-    format!("{}{}", custom_secret_prefix(name), key_fingerprint(value))
+/// The platform secret name of a custom secret's `value` for the Prime
+/// account `owner`.
+fn custom_secret_name(name: &str, owner: &str, value: &str) -> String {
+    format!(
+        "{}{}",
+        custom_secret_prefix(name, owner),
+        key_fingerprint(value)
+    )
 }
 
-/// The prefix of every platform secret a custom secret ever had.
-#[must_use]
-pub fn custom_secret_prefix(name: &str) -> String {
+/// The prefix of every platform secret a custom secret of the Prime
+/// account `owner` ever had. The owner part keeps teammates who share a
+/// team's secrets apart.
+fn custom_secret_prefix(name: &str, owner: &str) -> String {
     let id: String = name
         .chars()
         .map(|c| {
@@ -385,7 +392,7 @@ pub fn custom_secret_prefix(name: &str) -> String {
             }
         })
         .collect();
-    format!("PRIME_AGENT_SECRET_{id}_")
+    format!("PRIME_AGENT_SECRET_{id}_{owner}_")
 }
 
 /// The value the platform stores: Basic credentials are sent encoded.
@@ -401,10 +408,10 @@ fn platform_value(def: &BotSecretDef, value: &str) -> String {
     }
 }
 
-/// One custom secret's candidate.
-fn custom_candidate(name: &str, def: &BotSecretDef, value: &str) -> Candidate {
+/// One custom secret's candidate; `owner` names its platform secret.
+fn custom_candidate(name: &str, def: &BotSecretDef, owner: &str, value: &str) -> Candidate {
     let value = platform_value(def, value);
-    let secret = custom_secret_name(name, &value);
+    let secret = custom_secret_name(name, owner, &value);
     let prefix = def
         .scheme
         .as_deref()
@@ -428,13 +435,17 @@ fn custom_candidate(name: &str, def: &BotSecretDef, value: &str) -> Candidate {
 }
 
 /// The custom secrets whose value the auth storage holds.
-fn custom_candidates(auth: &AuthStorage, defs: &BTreeMap<String, BotSecretDef>) -> Vec<Candidate> {
+fn custom_candidates(
+    auth: &AuthStorage,
+    defs: &BTreeMap<String, BotSecretDef>,
+    owner: &str,
+) -> Vec<Candidate> {
     let stored = auth.get_all();
     defs.iter()
         .filter_map(
             |(name, def)| match stored.credential(&custom_auth_id(name)) {
                 Some(AuthCredential::ApiKey { key, .. }) if !key.is_empty() => {
-                    Some(custom_candidate(name, def, &key))
+                    Some(custom_candidate(name, def, owner, &key))
                 }
                 _ => None,
             },
@@ -448,10 +459,11 @@ pub fn custom_auth_id(name: &str) -> String {
     format!("{CUSTOM_AUTH_PREFIX}{name}")
 }
 
-/// Whether `secret` is a platform secret of the custom secret `name`.
-fn is_custom_secret_of(secret: &str, name: &str) -> bool {
+/// Whether `secret` is a platform secret of the custom secret `name` of
+/// the Prime account `owner`.
+fn is_custom_secret_of(secret: &str, name: &str, owner: &str) -> bool {
     secret
-        .strip_prefix(&custom_secret_prefix(name))
+        .strip_prefix(&custom_secret_prefix(name, owner))
         .is_some_and(|fingerprint| {
             fingerprint.len() == 12 && fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
         })
@@ -464,8 +476,8 @@ fn is_custom_secret_of(secret: &str, name: &str) -> bool {
 ///
 /// # Errors
 /// Returns the reason the secret is refused, or a storage error.
-pub fn add(agent_dir: &Path, new: &NewSecret) -> Result<()> {
-    let def = validate(new, &view_plan(agent_dir, ""))?;
+pub fn add(agent_dir: &Path, owner: &str, new: &NewSecret) -> Result<()> {
+    let def = validate(new, owner, &view_plan(agent_dir, owner))?;
     let id = custom_auth_id(&new.name);
     let mut auth = AuthStorage::create(agent_dir);
     if let Some(error) = auth.load_error() {
@@ -512,12 +524,12 @@ pub async fn remove(agent_dir: &Path, name: &str) -> Result<()> {
             bail!("\"{owned}\" is not a custom secret; turn it off for bots instead");
         }
         // Without a Prime credential no platform secret was ever made.
-        Ok(super::prime_client(&dir).ok().map(|(client, _)| client))
+        Ok(super::prime_client(&dir).ok())
     })
     .await??;
-    if let Some(client) = client {
+    if let Some((client, owner)) = client {
         for secret in client.list_secrets().await? {
-            if is_custom_secret_of(&secret.name, name) {
+            if is_custom_secret_of(&secret.name, name, &owner) {
                 client.delete_secret(&secret.id).await?;
             }
         }
@@ -583,12 +595,12 @@ pub fn normalize_host(host: &str) -> Result<String> {
     Ok(host)
 }
 
-/// Check a new custom secret against the names, headers, and limits, and
-/// return its settings entry.
+/// Check a new custom secret of the Prime account `owner` against the
+/// names, headers, and limits, and return its settings entry.
 ///
 /// # Errors
 /// Returns the reason the secret is refused.
-pub fn validate(new: &NewSecret, existing: &[Planned]) -> Result<BotSecretDef> {
+pub fn validate(new: &NewSecret, owner: &str, existing: &[Planned]) -> Result<BotSecretDef> {
     let name = &new.name;
     if name.is_empty()
         || name.len() > 64
@@ -619,10 +631,17 @@ pub fn validate(new: &NewSecret, existing: &[Planned]) -> Result<BotSecretDef> {
     if new.value.is_empty() || new.value.contains(['\r', '\n']) {
         bail!("the value is one line of text");
     }
+    let scheme = new.scheme.clone().filter(|scheme| !scheme.is_empty());
+    if scheme
+        .as_deref()
+        .is_some_and(|scheme| !matches!(scheme, "Bearer" | "Basic"))
+    {
+        bail!("the scheme is Bearer, Basic, or none");
+    }
     let def = BotSecretDef {
         host,
         header,
-        scheme: new.scheme.clone().filter(|scheme| !scheme.is_empty()),
+        scheme,
     };
     if platform_value(&def, &new.value).len() > MAX_SECRET_BYTES {
         bail!("the value is over the platform's 16 KiB limit");
@@ -638,7 +657,7 @@ pub fn validate(new: &NewSecret, existing: &[Planned]) -> Result<BotSecretDef> {
         .filter(|entry| entry.status == SecretStatus::Off)
         .map(|entry| entry.candidate.name.clone())
         .collect();
-    candidates.push(custom_candidate(name, &def, &new.value));
+    candidates.push(custom_candidate(name, &def, owner, &new.value));
     let planned = plan(
         candidates,
         |candidate| !off.contains(candidate),
@@ -741,10 +760,24 @@ mod tests {
 
     #[test]
     fn a_custom_secret_owns_only_its_own_platform_secrets() {
-        let own = custom_secret_name("ci", "v");
-        assert!(is_custom_secret_of(&own, "ci"));
-        assert!(!is_custom_secret_of(&custom_secret_name("ci_b", "v"), "ci"));
-        assert!(!is_custom_secret_of("PRIME_AGENT_SECRET_CI_KEY", "ci"));
+        let own = custom_secret_name("ci", "OWNER", "v");
+        assert!(is_custom_secret_of(&own, "ci", "OWNER"));
+        assert!(!is_custom_secret_of(
+            &custom_secret_name("ci_b", "OWNER", "v"),
+            "ci",
+            "OWNER"
+        ));
+        assert!(!is_custom_secret_of(
+            "PRIME_AGENT_SECRET_CI_KEY",
+            "ci",
+            "OWNER"
+        ));
+        // A teammate's secret of the same name in the shared team scope.
+        assert!(!is_custom_secret_of(
+            &custom_secret_name("ci", "TEAMMATE", "v"),
+            "ci",
+            "OWNER"
+        ));
     }
 
     #[test]
@@ -785,28 +818,37 @@ mod tests {
         );
         let def = validate(
             &new("ci", "https://ci.example.com", Some("Basic")),
+            "OWNER",
             &existing,
         )
         .unwrap();
-        let added = custom_candidate("ci", &def, "user:pass");
+        let added = custom_candidate("ci", &def, "OWNER", "user:pass");
         assert_eq!(added.secrets[0].1, "dXNlcjpwYXNz");
-        assert!(added.secrets[0].0.starts_with("PRIME_AGENT_SECRET_CI_"));
+        assert!(added.secrets[0]
+            .0
+            .starts_with("PRIME_AGENT_SECRET_CI_OWNER_"));
         assert_eq!(
             added.rules["ci.example.com"].headers["Authorization"],
             format!("Basic ${{prime.secrets.{}}}", added.secrets[0].0)
         );
 
-        assert!(validate(&new("anthropic", "x.example.com", None), &existing).is_err());
-        assert!(validate(&new("dup", "api.anthropic.com", None), &existing).is_err());
+        assert!(validate(&new("anthropic", "x.example.com", None), "OWNER", &existing).is_err());
+        assert!(validate(
+            &new("tok", "tok.example.com", Some("Token")),
+            "OWNER",
+            &existing
+        )
+        .is_err());
+        assert!(validate(&new("dup", "api.anthropic.com", None), "OWNER", &existing).is_err());
 
         let hosts: Vec<String> = (0..MAX_RULE_HOSTS)
             .map(|i| format!("h{i}.example.com"))
             .collect();
         let hosts: Vec<&str> = hosts.iter().map(String::as_str).collect();
         let full = plan(vec![candidate("wide", &hosts)], |_| true, MAX_RULE_HOSTS);
-        assert!(validate(&new("more", "more.example.com", None), &full).is_err());
+        assert!(validate(&new("more", "more.example.com", None), "OWNER", &full).is_err());
         let off = plan(vec![candidate("wide", &hosts)], |_| false, MAX_RULE_HOSTS);
-        assert!(validate(&new("more", "more.example.com", None), &off).is_ok());
+        assert!(validate(&new("more", "more.example.com", None), "OWNER", &off).is_ok());
         // A secret that is off needs no host: its replacement saves on a full plan.
         let mut ci = candidate("ci", &["ci.example.com"]);
         ci.kind = SecretKind::Custom;
@@ -815,6 +857,6 @@ mod tests {
             |name| name != "ci",
             MAX_RULE_HOSTS,
         );
-        assert!(validate(&new("ci", "ci2.example.com", None), &full_and_off).is_ok());
+        assert!(validate(&new("ci", "ci2.example.com", None), "OWNER", &full_and_off).is_ok());
     }
 }

@@ -826,23 +826,15 @@ impl RlmSubagentHost for SupervisorChildSessions {
             // A bot has no completion event: re-read the selected bots after
             // the local waits, and poll the running ones inside the budget.
             if timeout_ms > 0 && !bots.is_empty() {
+                let mut poll = BOT_COLLECT_POLL_MIN;
                 loop {
-                    let fresh = owned_bots(&this, &identity).await;
-                    for bot in &mut bots {
-                        match fresh
-                            .iter()
-                            .find(|row| row.get("botId") == bot.get("botId"))
-                        {
-                            Some(row) => bot.clone_from(row),
-                            // A bot deleted meanwhile settles from its tombstone.
-                            None => bot["status"] = json!("deleted"),
-                        }
-                    }
+                    refresh_bots(&this, &identity, &mut bots).await;
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() || bots.iter().all(|bot| bot_result(bot).settled) {
                         break;
                     }
-                    tokio::time::sleep(remaining.min(BOT_COLLECT_POLL)).await;
+                    tokio::time::sleep(remaining.min(poll)).await;
+                    poll = (poll * 2).min(BOT_COLLECT_POLL_MAX);
                 }
             }
             // Live entries first, the deleted generations' envelopes after,
@@ -1026,8 +1018,10 @@ fn session_file_carries_spawn_kickoff(session_file: Option<&str>, spawn_row_id: 
         })
 }
 
-/// How often a waiting `rlm.collect` re-reads a running bot.
-const BOT_COLLECT_POLL: Duration = Duration::from_secs(1);
+/// A waiting `rlm.collect` re-reads a running bot after this, doubling up
+/// to [`BOT_COLLECT_POLL_MAX`].
+const BOT_COLLECT_POLL_MIN: Duration = Duration::from_secs(1);
+const BOT_COLLECT_POLL_MAX: Duration = Duration::from_secs(10);
 /// Budget for `spawn_bot` and `delete_bot`, past the supervisor's own
 /// deadline, so the worker never gives up first.
 const BOT_COMMAND_TIMEOUT: Duration = Duration::from_mins(15);
@@ -1167,6 +1161,44 @@ async fn owned_bot(this: &SupervisorChildSessionsInner, selector: &str) -> Optio
         bot.get("botId").and_then(Value::as_str) == Some(selector)
             || bot.get("name").and_then(Value::as_str) == Some(selector)
     })
+}
+
+/// Refresh the selected bot rows against the live bot list; a failed read
+/// keeps the last snapshots, and a bot deleted meanwhile settles once its
+/// tombstone exists.
+async fn refresh_bots(
+    this: &Arc<SupervisorChildSessionsInner>,
+    identity: &super::ParentIdentity,
+    bots: &mut [Value],
+) {
+    // A failed read keeps the last snapshots.
+    let Ok(fresh) =
+        crate::agent_messaging::read_owned_bot_rows(&this.link, identity.session_id.as_deref())
+            .await
+    else {
+        return;
+    };
+    let deleted_children = this
+        .deleted_children
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for bot in bots.iter_mut() {
+        let bot_id = bot.get("botId").and_then(Value::as_str).unwrap_or_default();
+        match fresh
+            .iter()
+            .find(|row| row.get("botId") == bot.get("botId"))
+        {
+            Some(row) => bot.clone_from(row),
+            // A bot deleted meanwhile settles once its tombstone exists.
+            None if deleted_children
+                .values()
+                .any(|deleted| deleted.matches(bot_id)) =>
+            {
+                bot["status"] = json!("deleted");
+            }
+            None => {}
+        }
+    }
 }
 
 /// A local spawn may not take a bot's name: both answer to it.

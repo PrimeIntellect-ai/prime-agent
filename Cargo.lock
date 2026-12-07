@@ -1646,6 +1646,7 @@ dependencies = [
  "futures",
  "globset",
  "hmac",
+ "http",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -1722,6 +1723,7 @@ dependencies = [
 name = "pa-sandbox"
 version = "0.10.7"
 dependencies = [
+ "http",
  "pa-ai",
  "reqwest",
  "serde",
