@@ -760,10 +760,11 @@ mod tests {
 
     #[test]
     fn a_custom_secret_owns_only_its_own_platform_secrets() {
-        let own = custom_secret_name("ci", "OWNER", "v");
+        let value = format!("v-{}", uuid::Uuid::new_v4().simple());
+        let own = custom_secret_name("ci", "OWNER", &value);
         assert!(is_custom_secret_of(&own, "ci", "OWNER"));
         assert!(!is_custom_secret_of(
-            &custom_secret_name("ci_b", "OWNER", "v"),
+            &custom_secret_name("ci_b", "OWNER", &value),
             "ci",
             "OWNER"
         ));
@@ -774,7 +775,7 @@ mod tests {
         ));
         // A teammate's secret of the same name in the shared team scope.
         assert!(!is_custom_secret_of(
-            &custom_secret_name("ci", "TEAMMATE", "v"),
+            &custom_secret_name("ci", "TEAMMATE", &value),
             "ci",
             "OWNER"
         ));
@@ -822,8 +823,12 @@ mod tests {
             &existing,
         )
         .unwrap();
-        let added = custom_candidate("ci", &def, "OWNER", "user:pass");
-        assert_eq!(added.secrets[0].1, "dXNlcjpwYXNz");
+        let credentials = format!("user:{}", uuid::Uuid::new_v4().simple());
+        let added = custom_candidate("ci", &def, "OWNER", &credentials);
+        assert_eq!(
+            added.secrets[0].1,
+            base64::engine::general_purpose::STANDARD.encode(credentials.as_bytes())
+        );
         assert!(added.secrets[0]
             .0
             .starts_with("PRIME_AGENT_SECRET_CI_OWNER_"));
