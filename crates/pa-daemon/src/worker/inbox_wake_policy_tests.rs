@@ -211,6 +211,73 @@ async fn a_background_wake_never_cuts_the_running_turn() {
             "the drained agent message no longer stops the running turn"
         );
     }
+    // The carryover never leans on an agent message another row already
+    // delivered: one that waits only on transcript acceptance does not
+    // re-justify the cut after the row's own agent message is consumed.
+    admit(
+        &worker,
+        &notify,
+        &inbox,
+        &arrivals,
+        notice(
+            pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE,
+            "already shown",
+            0,
+        ),
+    );
+    worker.core.lock().unwrap().busy = false;
+    {
+        let mut core = worker.core.lock().unwrap();
+        let mut item = core.steering.pop_front().expect("the shown row");
+        // The inline route shows the agent message; it stays waiting
+        // until the transcript row is accepted.
+        deliver_inbox_arrival_row_for_route_locked(&mut core, &mut item, &arrivals, &inbox, true);
+        assert!(
+            !core.inbox_shown_unaccepted.is_empty(),
+            "the delivery marked the agent message shown"
+        );
+    }
+    worker.core.lock().unwrap().busy = true;
+    admit(
+        &worker,
+        &notify,
+        &inbox,
+        &arrivals,
+        notice(
+            pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE,
+            "the row's own",
+            0,
+        ),
+    );
+    admit(&worker, &notify, &inbox, &arrivals, bash_done(5, 0));
+    {
+        let core = worker.core.lock().unwrap();
+        assert!(
+            steering_cuts_run(&core, Some(&inbox)),
+            "the row's own waiting agent message must stop the running turn"
+        );
+    }
+    {
+        let mut core = worker.core.lock().unwrap();
+        let own = inbox
+            .waiting_messages()
+            .iter()
+            .find(|message| {
+                message.class == pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE
+                    && message.text.contains("the row's own")
+            })
+            .expect("the row's own agent message")
+            .id
+            .clone();
+        let mut withdraw = std::collections::BTreeSet::new();
+        withdraw.insert(own);
+        inbox.withdraw_ids(&withdraw);
+        refresh_inbox_wake_rows_locked(&mut core, &arrivals, &inbox);
+        assert!(
+            !steering_cuts_run(&core, Some(&inbox)),
+            "an already-shown agent message behind the consumed one must not keep the cut alive"
+        );
+    }
     // A kernel-notice row (the inbox-off route) is a background wake
     // whatever the inbox holds, and an admitted prompt still cuts.
     let mut core = worker.core.lock().unwrap();

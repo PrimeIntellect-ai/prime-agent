@@ -648,24 +648,28 @@ fn arrival_delivers_agent_message(item: &QueuedItem) -> bool {
 }
 
 /// The arrival row's delivery bit over a batch: the batch itself holds
-/// an agent message, or the row already carried the bit and the agent
-/// message still waits in the durable inbox. The carryover keeps a
-/// recovered row's classification alive across the restart that lost
-/// its batch (a coalescing pickup or refresh recomputes over the
-/// post-restart batch, which cannot see the pre-restart message).
+/// an agent message, or the row already carried the bit and an agent
+/// message that was not already shown still waits in the durable
+/// inbox. The carryover keeps a recovered row's classification alive
+/// across the restart that lost its batch (a coalescing pickup or
+/// refresh recomputes over the post-restart batch, which cannot see
+/// the pre-restart message), while an already-shown message — one a
+/// delivered row surfaced and is only waiting on transcript
+/// acceptance — never re-justifies the cut.
 fn batch_delivers_agent_message(
     batch: &[pa_core::session_engine::inbox::InboxMessage],
     carried: bool,
     inbox: &std::sync::Arc<pa_core::session_engine::inbox::SessionInbox>,
+    shown: &std::collections::BTreeSet<String>,
 ) -> bool {
     batch
         .iter()
         .any(|message| message.class == pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE)
         || (carried
-            && inbox
-                .count()
-                .2
-                .contains_key(pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE))
+            && inbox.waiting_messages().iter().any(|message| {
+                message.class == pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE
+                    && !shown.contains(&message.id)
+            }))
 }
 
 /// A queued background wake row: a kernel notice (a detached bash or
@@ -851,8 +855,12 @@ pub(crate) fn admit_inbox_notice_locked_with_route(
         let wakes_cell = batch_wakes_a_cell(&arrivals);
         let covers_cell_done = batch_covers_cell_done(&arrivals);
         let (count, _, _) = inbox.count();
-        let delivers_agent_message =
-            batch_delivers_agent_message(&arrivals, replaced_delivers, inbox);
+        let delivers_agent_message = batch_delivers_agent_message(
+            &arrivals,
+            replaced_delivers,
+            inbox,
+            &core_guard.inbox_shown_unaccepted,
+        );
         let (preview, text) = notice_text_for_route(&arrivals, count, batch_allow_inline);
         // A follow-up arrival never demotes a queued steering notice: the
         // batch keeps the most urgent lane it has already ridden.
@@ -963,6 +971,7 @@ pub(crate) fn refresh_inbox_wake_rows_locked(
         // only wakeable input; the cell completions it leaves stay covered).
         let wakes_cell = batch_wakes_a_cell(&batch);
         let covers_cell_done = batch_covers_cell_done(&batch);
+        let shown = core_guard.inbox_shown_unaccepted.clone();
         let core_guard = &mut *core_guard;
         let (steering, follow_up) = (&mut core_guard.steering, &mut core_guard.follow_up);
         for item in steering
@@ -972,13 +981,15 @@ pub(crate) fn refresh_inbox_wake_rows_locked(
         {
             if item.message != text || item.preview.as_deref() != Some(preview.as_str()) {
                 let carried = arrival_delivers_agent_message(item);
+                let delivers_agent_message =
+                    batch_delivers_agent_message(&batch, carried, inbox, &shown);
                 rerender_inbox_notice(
                     item,
                     &text,
                     batch.len(),
                     wakes_cell,
                     covers_cell_done,
-                    batch_delivers_agent_message(&batch, carried, inbox),
+                    delivers_agent_message,
                 );
                 item.preview = Some(preview.clone());
                 changed = true;
@@ -1064,7 +1075,12 @@ pub(crate) fn deliver_inbox_arrival_row_for_route_locked(
         batch.len(),
         batch_wakes_a_cell(&batch),
         batch_covers_cell_done(&batch),
-        batch_delivers_agent_message(&batch, arrival_delivers_agent_message(item), inbox),
+        batch_delivers_agent_message(
+            &batch,
+            arrival_delivers_agent_message(item),
+            inbox,
+            &core_guard.inbox_shown_unaccepted,
+        ),
     );
     item.preview = Some(preview);
     core_guard.inbox_shown_unaccepted = shown;
