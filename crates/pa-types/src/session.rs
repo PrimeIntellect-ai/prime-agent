@@ -345,111 +345,74 @@ pub struct CustomMessageEntry {
 /// Deserialization is catch-all like the TS loader: an unknown `type`, or a known kind whose
 /// payload fails validation, degrades verbatim to [`FileEntry::Unknown`] instead of failing the
 /// whole session load.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(
-    tag = "type",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase"
-)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum FileEntry {
-    #[serde(rename = "session")]
     Header {
-        #[serde(flatten)]
         header: SessionHeader,
     },
     Message {
         message: AgentMessage,
-        #[serde(flatten)]
         base: EntryBase,
     },
     ToolStarted {
-        #[serde(flatten)]
         payload: ToolStartedEntry,
-        #[serde(flatten)]
         base: EntryBase,
     },
     ToolProgress {
-        #[serde(flatten)]
         payload: ToolProgressEntry,
-        #[serde(flatten)]
         base: EntryBase,
     },
     ThinkingLevelChange {
-        #[serde(flatten)]
         payload: ThinkingLevelChangeEntry,
-        #[serde(flatten)]
         base: EntryBase,
     },
     ServiceTierChange {
-        #[serde(flatten)]
         payload: ServiceTierChangeEntry,
-        #[serde(flatten)]
         base: EntryBase,
     },
     ModelChange {
-        #[serde(flatten)]
         payload: ModelChangeEntry,
-        #[serde(flatten)]
         base: EntryBase,
     },
     Compaction {
-        #[serde(flatten)]
         payload: CompactionEntry,
-        #[serde(flatten)]
         base: EntryBase,
     },
     BranchSummary {
-        #[serde(flatten)]
         payload: BranchSummaryEntry,
-        #[serde(flatten)]
         base: EntryBase,
     },
     Custom {
-        #[serde(flatten)]
         payload: CustomEntry,
-        #[serde(flatten)]
         base: EntryBase,
     },
     ChildUsageAttributed {
-        #[serde(flatten)]
         payload: ChildUsageAttributionEntry,
-        #[serde(flatten)]
         base: EntryBase,
     },
     Label {
-        #[serde(flatten)]
         payload: LabelEntry,
-        #[serde(flatten)]
         base: EntryBase,
     },
     SessionInfo {
-        #[serde(flatten)]
         payload: SessionInfoEntry,
-        #[serde(flatten)]
         base: EntryBase,
     },
     SessionState {
-        #[serde(flatten)]
         payload: SessionStateEntry,
-        #[serde(flatten)]
         base: EntryBase,
     },
     GitState {
-        #[serde(flatten)]
         payload: GitStateEntry,
-        #[serde(flatten)]
         base: EntryBase,
     },
     CustomMessage {
-        #[serde(flatten)]
         payload: CustomMessageEntry,
-        #[serde(flatten)]
         base: EntryBase,
     },
     /// An entry this version does not model (unknown `type` tag or failed
     /// payload); preserved verbatim.
     Unknown {
-        #[serde(flatten)]
         rest: JsonMap,
     },
 }
@@ -592,11 +555,258 @@ impl From<KnownFileEntry> for FileEntry {
     }
 }
 
+const BASE_KEYS: [&str; 4] = ["type", "id", "parentId", "timestamp"];
+
+fn strip_payload_keys_from_base<T: Serialize>(payload: &T, base: &mut EntryBase) {
+    base.rest.shift_remove("type");
+    if let Ok(Value::Object(fields)) = serde_json::to_value(payload) {
+        for key in fields.keys() {
+            base.rest.shift_remove(key);
+        }
+    }
+}
+
+fn strip_overlap_after_deserialize(entry: &mut FileEntry) {
+    match entry {
+        FileEntry::Header { header } => {
+            header.rest.shift_remove("type");
+        }
+        FileEntry::Message { base, .. } => {
+            base.rest.shift_remove("type");
+            base.rest.shift_remove("message");
+        }
+        FileEntry::Custom { payload, base } => {
+            for key in BASE_KEYS {
+                payload.rest.shift_remove(key);
+            }
+            for key in ["type", "customType", "data"] {
+                base.rest.shift_remove(key);
+            }
+            for key in payload.rest.keys() {
+                base.rest.shift_remove(key);
+            }
+        }
+        FileEntry::CustomMessage { payload, base } => {
+            for key in BASE_KEYS {
+                payload.rest.shift_remove(key);
+            }
+            for key in ["type", "customType", "content", "details", "display"] {
+                base.rest.shift_remove(key);
+            }
+            for key in payload.rest.keys() {
+                base.rest.shift_remove(key);
+            }
+        }
+        FileEntry::ToolStarted { payload, base } => strip_payload_keys_from_base(payload, base),
+        FileEntry::ToolProgress { payload, base } => strip_payload_keys_from_base(payload, base),
+        FileEntry::ThinkingLevelChange { payload, base } => {
+            strip_payload_keys_from_base(payload, base);
+        }
+        FileEntry::ServiceTierChange { payload, base } => {
+            strip_payload_keys_from_base(payload, base);
+        }
+        FileEntry::ModelChange { payload, base } => strip_payload_keys_from_base(payload, base),
+        FileEntry::Compaction { payload, base } => strip_payload_keys_from_base(payload, base),
+        FileEntry::BranchSummary { payload, base } => strip_payload_keys_from_base(payload, base),
+        FileEntry::ChildUsageAttributed { payload, base } => {
+            strip_payload_keys_from_base(payload, base);
+        }
+        FileEntry::Label { payload, base } => strip_payload_keys_from_base(payload, base),
+        FileEntry::SessionInfo { payload, base } => strip_payload_keys_from_base(payload, base),
+        FileEntry::SessionState { payload, base } => strip_payload_keys_from_base(payload, base),
+        FileEntry::GitState { payload, base } => strip_payload_keys_from_base(payload, base),
+        FileEntry::Unknown { .. } => {}
+    }
+}
+
+fn insert_base_fields(map: &mut JsonMap, base: &EntryBase) {
+    map.insert("id".to_string(), Value::from(base.id.clone()));
+    map.insert("parentId".to_string(), Value::from(base.parent_id.clone()));
+    map.insert("timestamp".to_string(), Value::from(base.timestamp.clone()));
+}
+
+fn merge_rest(map: &mut JsonMap, rest: &JsonMap, skip: &[&str]) {
+    for (key, value) in rest {
+        if !skip.contains(&key.as_str()) {
+            map.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+    }
+}
+
+fn serialize_tagged_payload<T: Serialize, S: serde::Serializer>(
+    tag: &str,
+    payload: &T,
+    base: &EntryBase,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let mut map = JsonMap::new();
+    map.insert("type".to_string(), Value::String(tag.to_string()));
+    let payload_value = serde_json::to_value(payload).map_err(serde::ser::Error::custom)?;
+    if let Value::Object(fields) = payload_value {
+        for (key, value) in fields {
+            if !BASE_KEYS.contains(&key.as_str()) {
+                map.entry(key).or_insert(value);
+            }
+        }
+    }
+    insert_base_fields(&mut map, base);
+    merge_rest(&mut map, &base.rest, &[]);
+    map.serialize(serializer)
+}
+
+fn serialize_header_entry<S: serde::Serializer>(
+    header: &SessionHeader,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let mut map = JsonMap::new();
+    map.insert("type".to_string(), Value::String("session".to_string()));
+    if let Some(version) = header.version {
+        map.insert("version".to_string(), Value::from(version));
+    }
+    map.insert("id".to_string(), Value::String(header.id.clone()));
+    map.insert(
+        "timestamp".to_string(),
+        Value::String(header.timestamp.clone()),
+    );
+    map.insert("cwd".to_string(), Value::String(header.cwd.clone()));
+    if let Some(parent_session) = &header.parent_session {
+        map.insert(
+            "parentSession".to_string(),
+            Value::String(parent_session.clone()),
+        );
+    }
+    if let Some(rlm_depth) = header.rlm_depth {
+        map.insert("rlmDepth".to_string(), Value::from(rlm_depth));
+    }
+    if let Some(git) = &header.git {
+        map.insert(
+            "git".to_string(),
+            serde_json::to_value(git).map_err(serde::ser::Error::custom)?,
+        );
+    }
+    merge_rest(&mut map, &header.rest, &[]);
+    map.serialize(serializer)
+}
+
+fn serialize_custom_entry<S: serde::Serializer>(
+    payload: &CustomEntry,
+    base: &EntryBase,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let mut map = JsonMap::new();
+    map.insert("type".to_string(), Value::String("custom".to_string()));
+    map.insert(
+        "customType".to_string(),
+        Value::String(payload.custom_type.clone()),
+    );
+    if let Some(data) = &payload.data {
+        map.insert("data".to_string(), data.clone());
+    }
+    merge_rest(&mut map, &payload.rest, &BASE_KEYS);
+    insert_base_fields(&mut map, base);
+    merge_rest(&mut map, &base.rest, &[]);
+    map.serialize(serializer)
+}
+
+fn serialize_custom_message_entry<S: serde::Serializer>(
+    payload: &CustomMessageEntry,
+    base: &EntryBase,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let mut map = JsonMap::new();
+    map.insert(
+        "type".to_string(),
+        Value::String("custom_message".to_string()),
+    );
+    map.insert(
+        "customType".to_string(),
+        Value::String(payload.custom_type.clone()),
+    );
+    map.insert(
+        "content".to_string(),
+        serde_json::to_value(&payload.content).map_err(serde::ser::Error::custom)?,
+    );
+    if let Some(details) = &payload.details {
+        map.insert("details".to_string(), details.clone());
+    }
+    map.insert("display".to_string(), Value::Bool(payload.display));
+    merge_rest(&mut map, &payload.rest, &BASE_KEYS);
+    insert_base_fields(&mut map, base);
+    merge_rest(&mut map, &base.rest, &[]);
+    map.serialize(serializer)
+}
+
+impl Serialize for FileEntry {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            FileEntry::Header { header } => serialize_header_entry(header, serializer),
+            FileEntry::Message { message, base } => {
+                let mut map = JsonMap::new();
+                map.insert("type".to_string(), Value::String("message".to_string()));
+                map.insert(
+                    "message".to_string(),
+                    serde_json::to_value(message).map_err(serde::ser::Error::custom)?,
+                );
+                insert_base_fields(&mut map, base);
+                merge_rest(&mut map, &base.rest, &[]);
+                map.serialize(serializer)
+            }
+            FileEntry::Custom { payload, base } => {
+                serialize_custom_entry(payload, base, serializer)
+            }
+            FileEntry::CustomMessage { payload, base } => {
+                serialize_custom_message_entry(payload, base, serializer)
+            }
+            FileEntry::ToolStarted { payload, base } => {
+                serialize_tagged_payload("tool_started", payload, base, serializer)
+            }
+            FileEntry::ToolProgress { payload, base } => {
+                serialize_tagged_payload("tool_progress", payload, base, serializer)
+            }
+            FileEntry::ThinkingLevelChange { payload, base } => {
+                serialize_tagged_payload("thinking_level_change", payload, base, serializer)
+            }
+            FileEntry::ServiceTierChange { payload, base } => {
+                serialize_tagged_payload("service_tier_change", payload, base, serializer)
+            }
+            FileEntry::ModelChange { payload, base } => {
+                serialize_tagged_payload("model_change", payload, base, serializer)
+            }
+            FileEntry::Compaction { payload, base } => {
+                serialize_tagged_payload("compaction", payload, base, serializer)
+            }
+            FileEntry::BranchSummary { payload, base } => {
+                serialize_tagged_payload("branch_summary", payload, base, serializer)
+            }
+            FileEntry::ChildUsageAttributed { payload, base } => {
+                serialize_tagged_payload("child_usage_attributed", payload, base, serializer)
+            }
+            FileEntry::Label { payload, base } => {
+                serialize_tagged_payload("label", payload, base, serializer)
+            }
+            FileEntry::SessionInfo { payload, base } => {
+                serialize_tagged_payload("session_info", payload, base, serializer)
+            }
+            FileEntry::SessionState { payload, base } => {
+                serialize_tagged_payload("session_state", payload, base, serializer)
+            }
+            FileEntry::GitState { payload, base } => {
+                serialize_tagged_payload("git_state", payload, base, serializer)
+            }
+            FileEntry::Unknown { rest } => rest.serialize(serializer),
+        }
+    }
+}
+
 impl<'de> Deserialize<'de> for FileEntry {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = Value::deserialize(deserializer)?;
         match KnownFileEntry::deserialize(&value) {
-            Ok(entry) => Ok(FileEntry::from(entry)),
+            Ok(entry) => {
+                let mut entry = FileEntry::from(entry);
+                strip_overlap_after_deserialize(&mut entry);
+                Ok(entry)
+            }
             Err(_) => match value {
                 Value::Object(rest) => Ok(FileEntry::Unknown { rest }),
                 other => Err(<D::Error as serde::de::Error>::custom(format!(
@@ -821,5 +1031,145 @@ mod tests {
             parsed,
             [true, false, false, false, false, false, false, false]
         );
+    }
+
+    /// Recursive JSON deserializer that rejects any duplicate object key at any
+    /// nesting depth (unlike `serde_json::Value`, which silently overwrites).
+    struct NoDuplicateKeys;
+
+    impl<'de> serde::de::DeserializeSeed<'de> for NoDuplicateKeys {
+        type Value = ();
+
+        fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+            struct Visitor;
+            impl<'de> serde::de::Visitor<'de> for Visitor {
+                type Value = ();
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("any JSON value without duplicate object keys")
+                }
+
+                fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_str<E>(self, _: &str) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_unit<E>(self) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_none<E>(self) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<(), A::Error> {
+                    while seq.next_element_seed(NoDuplicateKeys)?.is_some() {}
+                    Ok(())
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<(), A::Error> {
+                    let mut seen = std::collections::HashSet::<String>::new();
+                    while let Some(key) = map.next_key::<String>()? {
+                        if !seen.insert(key.clone()) {
+                            return Err(serde::de::Error::custom(format!(
+                                "duplicate JSON key: {key}"
+                            )));
+                        }
+                        map.next_value_seed(NoDuplicateKeys)?;
+                    }
+                    Ok(())
+                }
+            }
+            deserializer.deserialize_any(Visitor)
+        }
+    }
+
+    fn assert_no_duplicate_keys(json: &str) {
+        let mut de = serde_json::Deserializer::from_str(json);
+        serde::de::DeserializeSeed::deserialize(NoDuplicateKeys, &mut de)
+            .unwrap_or_else(|err| panic!("serialized JSON has duplicate keys ({err}): {json}"));
+    }
+
+    #[test]
+    fn every_file_entry_variant_roundtrips_without_duplicate_json_keys() {
+        let samples = [
+            r#"{"type":"session","version":3,"id":"s1","timestamp":"2026-01-01T00:00:00Z","cwd":"/w","extraHeader":1}"#,
+            r#"{"type":"message","id":"m1","parentId":null,"timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"hi","timestamp":1},"extraMsg":true}"#,
+            r#"{"type":"tool_started","id":"ts1","parentId":"m1","timestamp":"2026-01-01T00:00:02Z","toolCallId":"c1","toolName":"python_repl","args":{"code":"1"},"extra":1}"#,
+            r#"{"type":"tool_progress","id":"tp1","parentId":"ts1","timestamp":"2026-01-01T00:00:03Z","toolCallId":"c1","toolName":"python_repl","elapsedMs":500,"extra":2}"#,
+            r#"{"type":"thinking_level_change","id":"tl1","parentId":"tp1","timestamp":"2026-01-01T00:00:04Z","thinkingLevel":"high","extra":3}"#,
+            r#"{"type":"service_tier_change","id":"st1","parentId":"tl1","timestamp":"2026-01-01T00:00:05Z","serviceTier":null,"extra":4}"#,
+            r#"{"type":"model_change","id":"mc1","parentId":"st1","timestamp":"2026-01-01T00:00:06Z","provider":"openai","modelId":"gpt-5","extra":5}"#,
+            r#"{"type":"compaction","id":"cp1","parentId":"mc1","timestamp":"2026-01-01T00:00:07Z","summary":"sum","firstKeptEntryId":"m1","tokensBefore":1000,"extra":6}"#,
+            r#"{"type":"branch_summary","id":"bs1","parentId":"cp1","timestamp":"2026-01-01T00:00:08Z","fromId":"m1","summary":"bsum","extra":7}"#,
+            r#"{"type":"custom","id":"cu1","parentId":"bs1","timestamp":"2026-01-01T00:00:09Z","customType":"my_custom","data":{"k":"v"},"extraCustom":"kept"}"#,
+            r#"{"type":"child_usage_attributed","id":"ca1","parentId":"cu1","timestamp":"2026-01-01T00:00:10Z","targetId":"m1","childUsage":{"input":1,"output":2,"cacheRead":0,"cacheWrite":0,"totalTokens":3,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"aggregateUsage":{"input":1,"output":2,"cacheRead":0,"cacheWrite":0,"totalTokens":3,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"extra":8}"#,
+            r#"{"type":"label","id":"lb1","parentId":"ca1","timestamp":"2026-01-01T00:00:11Z","targetId":"m1","label":"good","extra":9}"#,
+            r#"{"type":"session_info","id":"si1","parentId":"lb1","timestamp":"2026-01-01T00:00:12Z","name":"my-session","extra":10}"#,
+            r#"{"type":"session_state","id":"ss1","parentId":"si1","timestamp":"2026-01-01T00:00:13Z","state":{"status":"active"},"extra":11}"#,
+            r#"{"type":"git_state","id":"gs1","parentId":"ss1","timestamp":"2026-01-01T00:00:14Z","git":{"branch":"main"},"extra":12}"#,
+            r#"{"type":"custom_message","id":"cm1","parentId":"gs1","timestamp":"2026-01-01T00:00:15Z","customType":"note","content":"hello","display":true,"extraCm":"kept2"}"#,
+            r#"{"type":"request_started","id":"u1","parentId":"cm1","timestamp":"2026-01-01T00:00:16Z","request_id":"r1","session_id":"s1"}"#,
+        ];
+        for json in samples {
+            let parsed = entry(json);
+            let out = serde_json::to_string(&parsed).expect("serialize entry");
+            assert_no_duplicate_keys(&out);
+            let original: Value = serde_json::from_str(json).unwrap();
+            let reparsed: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(original, reparsed, "round trip mismatch: {out}");
+        }
+    }
+
+    #[test]
+    fn manual_overlapping_rest_keys_never_emit_duplicates_or_shadow_explicit_fields() {
+        let mut payload_rest = JsonMap::new();
+        payload_rest.insert("type".to_string(), Value::String("spoofed".to_string()));
+        payload_rest.insert("id".to_string(), Value::String("stale-id".to_string()));
+        payload_rest.insert(
+            "customType".to_string(),
+            Value::String("spoofed-type".to_string()),
+        );
+        payload_rest.insert("extraA".to_string(), Value::from(1));
+
+        let mut base_rest = JsonMap::new();
+        base_rest.insert("customType".to_string(), Value::String("dup".to_string()));
+        base_rest.insert("extraA".to_string(), Value::from(999));
+        base_rest.insert("extraB".to_string(), Value::from(2));
+
+        let entry = FileEntry::Custom {
+            payload: CustomEntry {
+                custom_type: "real_custom".to_string(),
+                data: Some(serde_json::json!({ "ok": true })),
+                rest: payload_rest,
+            },
+            base: EntryBase {
+                id: Some("real-id".to_string()),
+                parent_id: Some("p0".to_string()),
+                timestamp: Some("2026-01-01T00:00:00Z".to_string()),
+                rest: base_rest,
+            },
+        };
+        let out = serde_json::to_string(&entry).expect("serialize");
+        assert_no_duplicate_keys(&out);
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["type"], "custom");
+        assert_eq!(parsed["id"], "real-id");
+        assert_eq!(parsed["customType"], "real_custom");
+        assert_eq!(parsed["extraA"], 1);
+        assert_eq!(parsed["extraB"], 2);
     }
 }

@@ -1,0 +1,1 @@
+- Fixed `FileEntry` deserialization and serialization in `pa-types` so re-serializing forked session entries never emits duplicate JSON keys that caused `SessionFile::open` to drop rows and truncate history before `/compact`.
