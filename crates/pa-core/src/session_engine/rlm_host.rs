@@ -228,8 +228,16 @@ pub trait RlmSubagentHost: Send + Sync {
         })
     }
     fn delete_subagent(&self, target: String) -> RlmHostFuture<RlmDeleteSubagentResult>;
-    /// A timeout returns snapshots, never errors.
-    fn collect(&self, targets: Vec<String>, timeout_ms: u64) -> RlmHostFuture<Vec<RlmChildResult>>;
+    /// A timeout returns snapshots, never errors. `wait_any` returns on the
+    /// FIRST selected settlement instead of waiting for every target (the
+    /// default wait-for-all behavior); it only matters with a positive
+    /// timeout.
+    fn collect(
+        &self,
+        targets: Vec<String>,
+        timeout_ms: u64,
+        wait_any: bool,
+    ) -> RlmHostFuture<Vec<RlmChildResult>>;
     /// Rename the current session (`session_id` absent) or one direct
     /// child (TS `rlm.rename`); answers the applied name.
     fn rename(&self, name: String, session_id: Option<String>) -> RlmHostFuture<String>;
@@ -295,6 +303,7 @@ impl RlmSubagentHost for NoRlmChildren {
         &self,
         targets: Vec<String>,
         _timeout_ms: u64,
+        _wait_any: bool,
     ) -> RlmHostFuture<Vec<RlmChildResult>> {
         Box::pin(async move { no_children_collect(&targets) })
     }
@@ -929,7 +938,12 @@ fn register_collect(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmHostBrid
                         "rlm.collect timeout_ms must be a non-negative integer up to {RLM_COLLECT_MAX_TIMEOUT_MS}"
                     );
                 };
-                let results = host.collect(targets, timeout_ms).await?;
+                let wait_any = match data.get("wait_any") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(wait_any)) => *wait_any,
+                    Some(_) => anyhow::bail!("rlm.collect wait_any must be a bool"),
+                };
+                let results = host.collect(targets, timeout_ms, wait_any).await?;
                 Ok(json!({ "results": results }))
             })
         }),
@@ -1044,8 +1058,8 @@ mod tests {
     use tokio::sync::Mutex;
 
     /// A host recording every call, answering with fixed handles.
-    /// One recorded collect call: its targets and timeout.
-    type CollectCall = (Vec<String>, u64);
+    /// One recorded collect call: its targets, timeout, and `wait_any` flag.
+    type CollectCall = (Vec<String>, u64, bool);
     /// One recorded rename: the normalized name and the optional child id.
     type RecordedRename = (String, Option<String>);
 
@@ -1152,10 +1166,11 @@ mod tests {
             &self,
             targets: Vec<String>,
             timeout_ms: u64,
+            wait_any: bool,
         ) -> RlmHostFuture<Vec<RlmChildResult>> {
             let collects = Arc::clone(&self.collects);
             Box::pin(async move {
-                collects.lock().await.push((targets, timeout_ms));
+                collects.lock().await.push((targets, timeout_ms, wait_any));
                 Ok(vec![RlmChildResult {
                     rlm_child_id: "sub-1".into(),
                     session_name: Some("worker".into()),
@@ -1799,18 +1814,39 @@ mod tests {
         assert_eq!(collected["results"][0]["answer_preview"], "all done");
         assert_eq!(
             *collects.lock().await,
-            vec![(vec!["sub-1".to_string()], 250u64)]
+            vec![(vec!["sub-1".to_string()], 250u64, false)]
         );
-        // Defaults: absent targets mean every child, absent timeout is 0.
+        // Defaults: absent targets mean every child, absent timeout is 0,
+        // absent wait_any is false.
         call(&wiring, "rlm.collect", json!({})).await.unwrap();
         assert_eq!(
             collects
                 .lock()
                 .await
                 .last()
-                .map(|(targets, timeout)| (targets.clone(), *timeout)),
-            Some((vec![], 0))
+                .map(|(targets, timeout, wait_any)| (targets.clone(), *timeout, *wait_any)),
+            Some((vec![], 0, false))
         );
+        // wait_any parses and reaches the host; a non-bool is refused.
+        call(
+            &wiring,
+            "rlm.collect",
+            json!({ "targets": ["sub-1"], "wait_any": true }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            collects
+                .lock()
+                .await
+                .last()
+                .map(|(_, _, wait_any)| *wait_any),
+            Some(true)
+        );
+        let error = call(&wiring, "rlm.collect", json!({ "wait_any": "yes" }))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "rlm.collect wait_any must be a bool");
         // Validation: target shapes and timeout bound.
         let error = call(&wiring, "rlm.collect", json!({ "targets": "sub-1" }))
             .await
