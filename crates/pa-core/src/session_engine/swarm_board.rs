@@ -233,10 +233,12 @@ fn normalize_path(path: &Path) -> PathBuf {
                     // the first.
                     normalized.push(component.as_os_str());
                 } else if !normalized.pop() {
-                    // Nothing to pop: a leading `..` on a relative path
-                    // stays; at the filesystem root, `..` is the root
-                    // itself and drops.
-                    if !normalized.is_absolute() {
+                    // Nothing to pop: a leading `..` on a genuinely
+                    // relative path (nothing accumulated yet) stays; a
+                    // non-empty path with no parent is a root — `/`, a
+                    // Windows drive root, or a rooted-no-drive path —
+                    // where `..` is the root itself and drops.
+                    if normalized.as_os_str().is_empty() {
                         normalized.push(component.as_os_str());
                     }
                 }
@@ -1586,15 +1588,15 @@ mod tests {
         });
         grandchild.flush_now().unwrap();
         let grandchild_file = grandchild.get_session_file().unwrap();
-        let grandchild_header = crate::session::manager::read_session_header(&grandchild_file);
+        let grandchild_header = crate::session::manager::read_session_header(grandchild_file);
 
-        std::fs::remove_file(&root_file).unwrap();
+        std::fs::remove_file(root_file).unwrap();
 
         // The walk breaks at the (deleted) root, not the child: the stale
         // in-memory header never re-points the walk at the grandchild's
         // own parent link.
         assert_eq!(
-            swarm_board_path_with_header(&grandchild_file, grandchild_header),
+            swarm_board_path_with_header(grandchild_file, grandchild_header),
             Some(
                 agent
                     .join("session-artifacts")
