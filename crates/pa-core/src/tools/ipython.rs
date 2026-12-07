@@ -82,6 +82,7 @@ pub struct ExecuteResult {
     /// the host marked the execution, and this result terminates the tool
     /// batch (the "turn ended" note on the tool-result text).
     pub ended_turn: bool,
+    pub opened_paths: Vec<String>,
 }
 
 /// The wire form of one sent agent message (TS `KernelSentAgentMessage`):
@@ -527,6 +528,10 @@ pub async fn execute_ipython(
         details["backgroundOutput"] = json!(background);
     }
     settled_cell_details(&mut details, &r);
+
+    if !r.opened_paths.is_empty() {
+        details["openedPaths"] = json!(r.opened_paths);
+    }
 
     // The flagged cell ends the turn: the batch rule terminates the run's
     // turn once every call in the message has executed.

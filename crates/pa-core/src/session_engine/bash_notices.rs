@@ -388,6 +388,7 @@ mod tests {
             error: None,
             duration_ms,
             detached: None,
+            opened_paths: Vec::new(),
         }
     }
 

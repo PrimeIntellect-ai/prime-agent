@@ -245,6 +245,8 @@ pub struct ExecuteResult {
     /// early (a wake, or the wait budget) and the cell keeps running. `None`
     /// when the cell settled within the call.
     pub detached: Option<DetachedCell>,
+    /// Files the cell opened (only when the kernel tracks file opens).
+    pub opened_paths: Vec<String>,
 }
 
 /// Why a running cell's wait returned early. The cell is never signalled;

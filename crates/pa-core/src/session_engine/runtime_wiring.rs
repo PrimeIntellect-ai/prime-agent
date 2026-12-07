@@ -268,6 +268,7 @@ pub fn kernel_provisioner(
     ready_gate: Option<crate::kernel::provisioner::KernelReadyGate>,
     daemonless: bool,
     refine_child: bool,
+    context_search_policy: crate::settings::ContextSearchPolicy,
 ) -> Arc<KernelProvisioner> {
     let mut env = HashMap::with_capacity(4);
     env.insert(
@@ -304,6 +305,14 @@ pub fn kernel_provisioner(
         env.insert("RLM_HARNESS_READ_ONLY".to_string(), "1".to_string());
     }
     env.extend(websearch_env);
+    // The `claude` policy attaches the context covering the files a cell
+    // opened, which the kernel reports only when asked.
+    match context_search_policy {
+        crate::settings::ContextSearchPolicy::Default => {}
+        crate::settings::ContextSearchPolicy::Claude => {
+            env.insert("PRIME_AGENT_TRACK_FILE_OPENS".to_string(), "1".to_string());
+        }
+    }
     Arc::new(KernelProvisioner::new(
         cwd,
         IpythonKernelProvisionerOptions {
@@ -529,6 +538,7 @@ pub(crate) fn convert_execute_result(
         inbox_messages: result.inbox_messages.unwrap_or_default(),
         detached: result.detached,
         ended_turn: result.ended_turn,
+        opened_paths: result.opened_paths,
     }
 }
 
