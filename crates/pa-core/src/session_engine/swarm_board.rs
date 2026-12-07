@@ -225,9 +225,20 @@ fn normalize_path(path: &Path) -> PathBuf {
     for component in path.components() {
         match component {
             std::path::Component::ParentDir => {
-                // A leading `..` (nothing above it to drop) stays.
-                if !normalized.pop() {
+                if matches!(
+                    normalized.components().next_back(),
+                    Some(std::path::Component::ParentDir)
+                ) {
+                    // Consecutive `..` stack: the second does not cancel
+                    // the first.
                     normalized.push(component.as_os_str());
+                } else if !normalized.pop() {
+                    // Nothing to pop: a leading `..` on a relative path
+                    // stays; at the filesystem root, `..` is the root
+                    // itself and drops.
+                    if !normalized.is_absolute() {
+                        normalized.push(component.as_os_str());
+                    }
                 }
             }
             std::path::Component::CurDir => {}
@@ -1526,6 +1537,19 @@ mod tests {
         cycle.flush_now().unwrap();
         // The walk terminates (no hang) and still answers a path.
         assert!(swarm_board_path(Some(&cycle_file)).is_some());
+    }
+
+    /// Consecutive `..` components stack (the second never cancels the
+    /// first), `.` drops, and a `..` at the filesystem root is the root.
+    #[test]
+    fn normalize_path_stacks_consecutive_parent_dirs() {
+        assert_eq!(normalize_path(Path::new("../..")), Path::new("../.."));
+        assert_eq!(normalize_path(Path::new("a/../../b")), Path::new("../b"));
+        assert_eq!(
+            normalize_path(Path::new("/a/b/../../../c")),
+            Path::new("/c")
+        );
+        assert_eq!(normalize_path(Path::new("a/./b/../c")), Path::new("a/c"));
     }
 
     /// A relative `parentSession` link resolves against the child's own
