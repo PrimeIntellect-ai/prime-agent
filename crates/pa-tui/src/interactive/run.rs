@@ -1473,14 +1473,18 @@ async fn run_interactive_surface(
                         // newer `/settings` selection or `/reload` already
                         // took effect while startup was resolving.
                         if !session.theme_override_applied {
-                            view.theme = loaded.theme;
-                            if let Some(warning) = loaded.warning {
-                                view.push_entry(crate::chat::ChatEntry::Status {
-                                    text: format!("\u{26a0} {warning}"),
-                                    kind: crate::chat::StatusKind::Warning,
-                                });
+                            if session.theme_preview_active {
+                                session.pending_startup_theme = Some(loaded);
+                            } else {
+                                view.theme = loaded.theme;
+                                if let Some(warning) = loaded.warning {
+                                    view.push_entry(crate::chat::ChatEntry::Status {
+                                        text: format!("\u{26a0} {warning}"),
+                                        kind: crate::chat::StatusKind::Warning,
+                                    });
+                                }
+                                session.dirty = true;
                             }
-                            session.dirty = true;
                         }
                     }
                     None => theme_resolution = None,

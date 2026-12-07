@@ -307,18 +307,46 @@ impl SessionUi {
             | crate::settings_menu::SettingsMenuAction::SubmenuClosed => {}
             crate::settings_menu::SettingsMenuAction::Cancel => {
                 view.overlay = None;
+                self.theme_preview_active = false;
+                if let Some(loaded) = self.pending_startup_theme.take() {
+                    if !self.theme_override_applied {
+                        view.theme = loaded.theme;
+                        if let Some(warning) = loaded.warning {
+                            view.push_entry(crate::chat::ChatEntry::Status {
+                                text: format!("\u{26a0} {warning}"),
+                                kind: StatusKind::Warning,
+                            });
+                        }
+                    }
+                }
             }
             crate::settings_menu::SettingsMenuAction::PreviewTheme { name } => {
-                // Switch live without persisting.
-                self.theme_override_applied = true;
+                // Switch live without persisting or invalidating an in-flight
+                // startup custom theme resolution.
+                self.theme_preview_active = true;
                 let theme_ctx = self.resolved_theme_context();
                 view.theme = crate::app::load_theme_with_warning(&name, &theme_ctx).theme;
             }
             crate::settings_menu::SettingsMenuAction::RestoreTheme { name } => {
-                // Preview the row's theme back.
-                self.theme_override_applied = true;
-                let theme_ctx = self.resolved_theme_context();
-                view.theme = crate::app::load_theme_with_warning(&name, &theme_ctx).theme;
+                // Closing the theme submenu without committing restores the
+                // active theme without marking `theme_override_applied`; if an
+                // in-flight startup resolve already landed during preview, apply
+                // it now rather than falling back to a cold-cache `prime`.
+                self.theme_preview_active = false;
+                if let Some(loaded) = self.pending_startup_theme.take() {
+                    if !self.theme_override_applied {
+                        view.theme = loaded.theme;
+                        if let Some(warning) = loaded.warning {
+                            view.push_entry(crate::chat::ChatEntry::Status {
+                                text: format!("\u{26a0} {warning}"),
+                                kind: StatusKind::Warning,
+                            });
+                        }
+                    }
+                } else {
+                    let theme_ctx = self.resolved_theme_context();
+                    view.theme = crate::app::load_theme_with_warning(&name, &theme_ctx).theme;
+                }
             }
             crate::settings_menu::SettingsMenuAction::Change { id, value } => {
                 self.apply_settings_change(id, &value, view).await;
@@ -623,6 +651,8 @@ impl SessionUi {
                     }
                 }
                 self.theme_override_applied = true;
+                self.theme_preview_active = false;
+                self.pending_startup_theme = None;
                 let theme_ctx = self.resolved_theme_context();
                 let loaded = crate::app::load_theme_with_warning(value, &theme_ctx);
                 view.theme = loaded.theme;
@@ -893,6 +923,7 @@ impl SessionUi {
                     .and_then(|settings| settings.theme());
                 if let Some(name) = theme_name {
                     self.theme_override_applied = true;
+                    self.pending_startup_theme = None;
                     let loaded = crate::app::load_theme_with_warning(&name, &theme_context);
                     view.theme = loaded.theme;
                     theme_warning = loaded.warning;

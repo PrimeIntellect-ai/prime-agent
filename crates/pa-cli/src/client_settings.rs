@@ -15,6 +15,7 @@ pub struct CliClientSettings {
     cli_theme_paths: Vec<PathBuf>,
     no_themes: bool,
     theme_context_cache: Arc<std::sync::Mutex<Option<pa_tui::theme::ThemeLoadContext>>>,
+    theme_context_generation: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl CliClientSettings {
@@ -35,6 +36,7 @@ impl CliClientSettings {
             cli_theme_paths,
             no_themes,
             theme_context_cache: Arc::new(std::sync::Mutex::new(None)),
+            theme_context_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
     }
 
@@ -178,15 +180,44 @@ impl ClientSettings for CliClientSettings {
         if let Some(cached) = self.cached_theme_context() {
             return cached;
         }
-        self.refresh_theme_context()
+        let observed = self
+            .theme_context_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let resolved = self.resolve_theme_context();
+        let mut cache = self
+            .theme_context_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Only populate on a cold cache if no `/reload` advanced the generation
+        // while this startup warm was resolving.
+        if cache.is_none()
+            && self
+                .theme_context_generation
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == observed
+        {
+            *cache = Some(resolved.clone());
+        }
+        cache.clone().unwrap_or(resolved)
     }
 
     fn refresh_theme_context(&self) -> pa_tui::theme::ThemeLoadContext {
+        let generation = self
+            .theme_context_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
         let resolved = self.resolve_theme_context();
-        *self
+        let mut cache = self
             .theme_context_cache
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(resolved.clone());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self
+            .theme_context_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == generation
+        {
+            *cache = Some(resolved.clone());
+        }
         resolved
     }
 
@@ -604,5 +635,25 @@ mod tests {
         );
         let warmed = settings.theme_context();
         assert_eq!(settings.cached_theme_context(), Some(warmed));
+    }
+
+    #[test]
+    fn refresh_theme_context_bumps_generation_preventing_stale_warm_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = CliClientSettings::new(dir.path().to_path_buf(), dir.path().join("agent"));
+        assert_eq!(
+            settings
+                .theme_context_generation
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        let refreshed = settings.refresh_theme_context();
+        assert_eq!(
+            settings
+                .theme_context_generation
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(settings.cached_theme_context(), Some(refreshed));
     }
 }

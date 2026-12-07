@@ -80,6 +80,8 @@ impl SessionUi {
             branch_summary_skip_prompt: options.branch_summary_skip_prompt,
             last_status_index: None,
             theme_override_applied: false,
+            theme_preview_active: false,
+            pending_startup_theme: None,
             show_images: options.show_images,
             fullscreen_mouse: options.fullscreen_mouse,
             service_tier: None,
