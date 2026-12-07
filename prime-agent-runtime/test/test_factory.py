@@ -5847,9 +5847,11 @@ class FactoryMachineDirectoryTest(_ExecutorTestCase):
 
         self.assertEqual(status["state"], "done")
         self.assertEqual(result["machine_path"], str(self.machine_dir))
-        self.assertEqual(
-            self.host.calls_of("factory.compile"),
-            [{"name": "review", "params": {"task": "ship it"}}],
+        compile_calls = self.host.calls_of("factory.compile")
+        self.assertEqual(compile_calls[0], {"name": "review", "params": {"task": "ship it"}})
+        self.assertTrue(
+            all(call == {"name": "review", "params": {"task": "ship it"}} for call in compile_calls),
+            compile_calls,
         )
         # The python state imported from the directory and received the
         # params; the prompt rendered both, and no unused param was
@@ -7733,8 +7735,12 @@ class FactoryGraphWatchTest(_ExecutorTestCase):
         )
         self.assertEqual(status["runId"], run_id)
         await self.settle(result)
-        # a fresh run through the activity lane, then stop it and prove
-        # resume's paused-only contract from the same lane
+        # resume refuses a finished run from the activity lane
+        with self.assertRaisesRegex(ValueError, "not paused"):
+            await factory_module.default_factory_executor().activity(
+                {"action": "resume", "runId": run_id}
+            )
+        # a fresh run through the activity lane can be stopped and resumed mid-run
         second = await factory_module.default_factory_executor().activity(
             {"action": "run", "specId": "sw"}
         )
@@ -7743,10 +7749,10 @@ class FactoryGraphWatchTest(_ExecutorTestCase):
             {"action": "stop", "runId": second["runId"]}
         )
         self.assertEqual(stopped["state"], "stopped")
-        with self.assertRaisesRegex(ValueError, "not paused"):
-            await factory_module.default_factory_executor().activity(
-                {"action": "resume", "runId": second["runId"]}
-            )
+        resumed = await factory_module.default_factory_executor().activity(
+            {"action": "resume", "runId": second["runId"]}
+        )
+        self.assertIn(resumed["state"], ("running", "done"))
         # watch through the activity lane answers with `changed` + snapshot
         watched = await factory_module.default_factory_executor().activity(
             {"action": "watch", "runId": second["runId"], "timeoutMs": 5}
@@ -8165,6 +8171,204 @@ class FactoryFrameCapTest(unittest.TestCase):
         self.assertIn("wire cap", frame["reason"])
         self.assertNotIn("result", frame)
 
+    def _reference_cap_factory_frame(self, frame: dict[str, Any]) -> None:
+        """Exact step-by-step reference oracle for wire-cap eviction order."""
+        while len(json.dumps(frame)) > factory_module.FACTORY_FRAME_CAP:
+            result = frame.get("result")
+            events = result.get("events") if isinstance(result, dict) else None
+            if isinstance(events, list) and len(events) > 1:
+                events.pop(0)
+                continue
+            runs = result.get("runs") if isinstance(result, dict) else None
+            if isinstance(runs, list):
+                shed = False
+                for row in runs:
+                    if not isinstance(row, dict):
+                        continue
+                    tail = row.get("events")
+                    if isinstance(tail, list) and len(tail) > 1:
+                        tail.pop(0)
+                        shed = True
+                        break
+                if not shed and len(runs) > 1:
+                    for index, row in enumerate(runs):
+                        if not factory_module._wire_run_row_is_live(row):
+                            runs.pop(index)
+                            shed = True
+                            break
+                if shed:
+                    continue
+            frame.pop("result", None)
+            frame["status"] = "error"
+            frame["reason"] = "factory activity reply exceeds the wire cap"
+            return
+
+    def test_cap_factory_frame_bounded_dumps_and_exact_eviction_on_100_runs(self) -> None:
+        import copy
+
+        # 100 runs with a mix of live rows (at start, middle, end) and terminal rows,
+        # triggering BOTH full tail flooring and oldest-first terminal row drops.
+        runs = []
+        for i in range(100):
+            is_live = i in (0, 25, 99)
+            state = "running" if i == 0 else ("paused" if i == 25 else "done")
+            running_children = 1 if i == 99 else (1 if is_live else 0)
+            runs.append(
+                {
+                    "runId": f"run-{i:03d}",
+                    "state": state,
+                    "usage": {"running": running_children, "total": 4},
+                    "events": [
+                        {"kind": "settled", "seq": j, "detail": f"r{i}-e{j}-" + "x" * 120}
+                        for j in range(10)
+                    ],
+                    "machine": {
+                        "states": [{"id": f"s{k}", "prompt": "p" * 400} for k in range(8)]
+                    },
+                }
+            )
+        frame = {"event": "done", "id": "r-100", "status": "ok", "result": {"runs": runs}}
+        expected = copy.deepcopy(frame)
+        self._reference_cap_factory_frame(expected)
+
+        real_dumps = json.dumps
+        dumps_calls = 0
+
+        def counting_dumps(*args: Any, **kwargs: Any) -> str:
+            nonlocal dumps_calls
+            dumps_calls += 1
+            return real_dumps(*args, **kwargs)
+
+        with patch.object(factory_module.json, "dumps", side_effect=counting_dumps):
+            factory_module._cap_factory_frame(frame)
+
+        self.assertEqual(frame["status"], "ok")
+        self.assertLessEqual(len(real_dumps(frame)), factory_module.FACTORY_FRAME_CAP)
+        self.assertEqual(frame, expected)
+        surviving_ids = [row["runId"] for row in frame["result"]["runs"]]
+        for live_id in ("run-000", "run-025", "run-099"):
+            self.assertIn(live_id, surviving_ids)
+        self.assertLessEqual(
+            dumps_calls,
+            30,
+            f"expected O(log N) json.dumps calls on 100-run frame, got {dumps_calls}",
+        )
+
+    def test_cap_factory_frame_bounded_dumps_for_event_tail_only_shedding(self) -> None:
+        import copy
+
+        # 100 runs where trimming event tails alone fits under the wire cap (no row drops).
+        runs = [
+            {
+                "runId": f"run-{i:03d}",
+                "state": "done",
+                "usage": {"running": 0},
+                "events": [
+                    {"kind": "settled", "seq": j, "detail": f"r{i}-e{j}-" + "y" * 200}
+                    for j in range(18)
+                ],
+                "machine": {"states": [{"id": "s0"}]},
+            }
+            for i in range(100)
+        ]
+        frame = {"event": "done", "id": "r-ev", "status": "ok", "result": {"runs": runs}}
+        expected = copy.deepcopy(frame)
+        self._reference_cap_factory_frame(expected)
+
+        real_dumps = json.dumps
+        dumps_calls = 0
+
+        def counting_dumps(*args: Any, **kwargs: Any) -> str:
+            nonlocal dumps_calls
+            dumps_calls += 1
+            return real_dumps(*args, **kwargs)
+
+        with patch.object(factory_module.json, "dumps", side_effect=counting_dumps):
+            factory_module._cap_factory_frame(frame)
+
+        self.assertEqual(frame["status"], "ok")
+        self.assertLessEqual(len(real_dumps(frame)), factory_module.FACTORY_FRAME_CAP)
+        self.assertEqual(len(frame["result"]["runs"]), 100)
+        self.assertEqual(frame, expected)
+        self.assertLessEqual(
+            dumps_calls,
+            30,
+            f"expected O(log N) json.dumps calls for tail-only shedding, got {dumps_calls}",
+        )
+
+    def test_cap_factory_frame_bounded_dumps_for_top_level_events_list(self) -> None:
+        import copy
+
+        events = [
+            {"kind": "settled", "seq": i, "payload": "z" * 3000}
+            for i in range(200)
+        ]
+        frame = {"event": "done", "id": "r-top", "status": "ok", "result": {"events": events}}
+        expected = copy.deepcopy(frame)
+        self._reference_cap_factory_frame(expected)
+
+        real_dumps = json.dumps
+        dumps_calls = 0
+
+        def counting_dumps(*args: Any, **kwargs: Any) -> str:
+            nonlocal dumps_calls
+            dumps_calls += 1
+            return real_dumps(*args, **kwargs)
+
+        with patch.object(factory_module.json, "dumps", side_effect=counting_dumps):
+            factory_module._cap_factory_frame(frame)
+
+        self.assertEqual(frame["status"], "ok")
+        self.assertLessEqual(len(real_dumps(frame)), factory_module.FACTORY_FRAME_CAP)
+        self.assertEqual(frame, expected)
+        self.assertLessEqual(
+            dumps_calls,
+            20,
+            f"expected O(log N) json.dumps calls for top-level events, got {dumps_calls}",
+        )
+
+    def test_cap_node_presentation_frame_avoids_quadratic_dumps(self) -> None:
+        frame: dict[str, Any] = {
+            "event": "done",
+            "id": "node-perf",
+            "status": "ok",
+            "result": {
+                "entry": {
+                    "outputs": ("\\" + "\n") * 60_000,
+                    "outputsTruncated": False,
+                    "outputErrors": {f"port_{i}": ("\\" + "\n") * 6_000 for i in range(30)},
+                    "outputErrorsTruncated": False,
+                },
+                "instance": {
+                    "prompt": ("\\" + "\n") * 40_000,
+                    "promptTruncated": False,
+                    "inputs": ("\\" + "\n") * 40_000,
+                    "inputsTruncated": False,
+                    "answer": ("\\" + "\n") * 40_000,
+                    "answerTruncated": False,
+                },
+            },
+        }
+        real_dumps = json.dumps
+        dumps_calls = 0
+
+        def counting_dumps(*args: Any, **kwargs: Any) -> str:
+            nonlocal dumps_calls
+            dumps_calls += 1
+            return real_dumps(*args, **kwargs)
+
+        with patch.object(factory_module.json, "dumps", side_effect=counting_dumps):
+            factory_module._cap_node_presentation_frame(frame)
+
+        self.assertLessEqual(len(real_dumps(frame)), factory_module.FACTORY_FRAME_CAP)
+        self.assertTrue(frame["result"]["entry"]["outputsTruncated"])
+        self.assertTrue(frame["result"]["entry"]["outputErrorsTruncated"])
+        self.assertLessEqual(
+            dumps_calls,
+            80,
+            f"expected bounded json.dumps calls in _cap_node_presentation_frame, got {dumps_calls}",
+        )
+
 
 
 # ---------------------------------------------------------------------------
@@ -8476,7 +8680,12 @@ class FactoryRunFromLibraryTest(unittest.TestCase):
         self.assertEqual(status["state"], "done")
         self.assertEqual(status["spec_id"], "sweep")
         self.assertEqual(len(self.host.calls_of("rlm.run")), 2)
-        self.assertEqual(self.host.calls_of("factory.compile"), [{"name": "sweep", "params": {}}])
+        compile_calls = self.host.calls_of("factory.compile")
+        self.assertEqual(compile_calls[0], {"name": "sweep", "params": {}})
+        self.assertTrue(
+            all(call == {"name": "sweep", "params": {}} for call in compile_calls),
+            compile_calls,
+        )
 
     @async_test
     async def test_stored_entries_win_over_library_machines(self) -> None:

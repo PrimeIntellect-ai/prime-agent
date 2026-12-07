@@ -194,12 +194,12 @@ fn multi_row_drag_copies_each_line() {
         HeadlessStep::Mouse(release(answer_col + 8, answer_row + 1)),
     ];
     let (_, copies) = run_plan(steps, true);
-    // `  row 0` from column 2; two blank spacer rows; ` answer 1` up to column 8 — the leading pad
-    // is TS-faithful (only the trailing side trims).
+    // Shared outer margin across the selected rows is stripped while interior blank spacer rows
+    // stay intact.
     assert_eq!(
         copies,
-        vec!["row 0\n\n\n answer".to_string()],
-        "the spanned rows copied with their column slices"
+        vec!["row 0\n\n\nanswer".to_string()],
+        "the spanned rows copied with shared outer margin stripped"
     );
 }
 
@@ -255,4 +255,57 @@ fn selection_reports_are_consumed_when_tracking_is_disabled() {
         copies.is_empty(),
         "no copy with tracking disabled: {copies:?}"
     );
+}
+
+#[test]
+fn double_click_copies_word_and_triple_click_copies_line() {
+    let (row0, col0, ..) = top_layout();
+    let x = col0 + 1;
+    let y = row0 + 1;
+    let steps = vec![
+        HeadlessStep::ScrollTop,
+        // Click 1: plain click copies nothing.
+        HeadlessStep::Mouse(press(x, y)),
+        HeadlessStep::Mouse(release(x, y)),
+        // Click 2: double-click copies the word under the cursor.
+        HeadlessStep::Mouse(press(x, y)),
+        HeadlessStep::Mouse(release(x, y)),
+        // Click 3: triple-click copies the whole line without outer margin.
+        HeadlessStep::Mouse(press(x, y)),
+        HeadlessStep::Mouse(release(x, y)),
+    ];
+    let (_, copies) = run_plan(steps, true);
+    assert_eq!(
+        copies,
+        vec!["row".to_string(), "row 0".to_string()],
+        "double-click copies word, triple-click copies full line"
+    );
+}
+
+#[test]
+fn escape_and_typing_dismiss_persisted_selection() {
+    let (row0, col0, ..) = top_layout();
+    let steps = vec![
+        HeadlessStep::ScrollTop,
+        HeadlessStep::Mouse(press(col0 + 1, row0 + 1)),
+        HeadlessStep::Mouse(drag(col0 + 6, row0 + 1)),
+        HeadlessStep::Mouse(release(col0 + 6, row0 + 1)),
+        // A stray non-drag release does not recopy the persisted selection.
+        HeadlessStep::Mouse(release(col0 + 6, row0 + 1)),
+        // Escape dismisses the selection without opening the tree selector.
+        HeadlessStep::Key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        )),
+        // Typing afterwards inserts into the editor normally.
+        HeadlessStep::Type("hi".to_string()),
+    ];
+    let (frames, copies) = run_plan(steps, true);
+    assert_eq!(
+        copies,
+        vec!["row 0".to_string()],
+        "copied once on drag release"
+    );
+    let last = frames.last().expect("final frame");
+    assert!(last.contains("hi"), "typed text landed in editor: {last}");
 }

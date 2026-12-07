@@ -1,0 +1,1 @@
+- Background shells stopped via `handle.kill()` now carry explicit stop provenance in `bash.completed` notices and render neutrally as `Background shell command stopped · exit N` in the TUI instead of red `Background shell command failed`, while preserving raw exit codes and keeping natural nonzero exits and external kills as failures.

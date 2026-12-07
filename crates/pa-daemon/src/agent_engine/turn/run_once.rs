@@ -72,7 +72,7 @@ impl AgentSessionEngine {
         first_attempt: bool,
         boundary_passed: &std::sync::Arc<std::sync::atomic::AtomicBool>,
         pending_model_changes: &std::sync::Arc<
-            std::sync::Mutex<Vec<pa_types::session::ModelChangeEntry>>,
+            std::sync::Mutex<Vec<(u64, pa_types::session::ModelChangeEntry)>>,
         >,
         aborted: &dyn Fn() -> bool,
         emit: &mut dyn FnMut(EngineEvent) -> bool,
@@ -87,10 +87,18 @@ impl AgentSessionEngine {
         // boundary frame already passed.
         let boundary_passed = std::sync::Arc::clone(boundary_passed);
         let live = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        // Shared with the subscriber so an abort that raced `<pickup, AgentStart>`
+        // (before `Agent::inner.run` was installed) immediately cancels the
+        // newly-installed run the moment `AgentStart` fires, before any
+        // provider stream call begins.
+        let abort_armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(aborted()));
+        let subscription_abort_armed = std::sync::Arc::clone(&abort_armed);
+        let subscription_agent = std::sync::Arc::clone(agent);
         let subscription = {
             let live = std::sync::Arc::clone(&live);
             let tx = tx.clone();
             let pending_model_changes = pending_model_changes.clone();
+            let model_switch_generation = std::sync::Arc::clone(&self.model_switch_generation);
             let boundary_passed = std::sync::Arc::clone(&boundary_passed);
             let autonomous_state = std::sync::Arc::clone(&self.autonomous);
             let autonomous_driver = std::sync::Arc::clone(
@@ -104,15 +112,21 @@ impl AgentSessionEngine {
                     let live = live.load(std::sync::atomic::Ordering::SeqCst);
                     let tx = tx.clone();
                     let pending_model_changes = pending_model_changes.clone();
+                    let model_switch_generation = std::sync::Arc::clone(&model_switch_generation);
                     let boundary_passed = std::sync::Arc::clone(&boundary_passed);
                     let autonomous_state = std::sync::Arc::clone(&autonomous_state);
                     let autonomous_driver = std::sync::Arc::clone(&autonomous_driver);
                     let goal_runtime = goal_runtime.clone();
                     let goal_budget_crossed = goal_budget_crossed.clone();
+                    let abort_armed = std::sync::Arc::clone(&subscription_abort_armed);
+                    let subscription_agent = std::sync::Arc::clone(&subscription_agent);
                     Box::pin(async move {
                         use pa_agent::types::AgentEvent;
                         if !live {
                             return Ok(());
+                        }
+                        if abort_armed.load(std::sync::atomic::Ordering::SeqCst) {
+                            subscription_agent.abort();
                         }
                         if let AgentEvent::MessageEnd {
                             message:
@@ -224,10 +238,17 @@ impl AgentSessionEngine {
                                                 EngineEvent::AssistantMessage(value)
                                             };
                                             let _ = tx.send(event);
-                                            for change in pending_model_changes.lock()
+                                            for (change_generation, change) in pending_model_changes
+                                                .lock()
                                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                                .drain(..) {
-                                                let _ = tx.send(EngineEvent::ModelChange(change));
+                                                .drain(..)
+                                            {
+                                                if model_switch_generation
+                                                    .load(std::sync::atomic::Ordering::SeqCst)
+                                                    == change_generation
+                                                {
+                                                    let _ = tx.send(EngineEvent::ModelChange(change));
+                                                }
                                             }
                                         }
                                     }
@@ -352,6 +373,10 @@ impl AgentSessionEngine {
                 // the turn serialized every client read seam (the 2026-09-22
                 // dogfood failure); the Arc clone keeps reads free.
                 let session = self.session.lock().await.clone();
+                if aborted() {
+                    abort_raced_admission.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return Ok(());
+                }
                 let engine = session.expect("session built");
                 if std::env::var_os("PA_COMPACTION_TRACE").is_some() {
                     let state = engine.session.agent().state().await;
@@ -400,16 +425,34 @@ impl AgentSessionEngine {
                 agent.continue_run().await
             }
         });
-        let mut aborted = false;
+        let mut aborted_turn = false;
         let mut admission_error: Option<anyhow::Error> = None;
         let mut settled = false;
         loop {
+            // Register the abort-notify permit BEFORE checking `aborted()` so
+            // an `abort_in_flight_turn` firing between the check and `select!`
+            // still wakes this loop immediately.
+            let abort_wake = self.turn_abort_notify.notified();
+            tokio::pin!(abort_wake);
+            abort_wake.as_mut().enable();
+            if aborted() {
+                abort_armed.store(true, std::sync::atomic::Ordering::SeqCst);
+                aborted_turn = true;
+                break;
+            }
             tokio::select! {
+                () = &mut abort_wake => {
+                    if aborted() {
+                        abort_armed.store(true, std::sync::atomic::Ordering::SeqCst);
+                        aborted_turn = true;
+                    }
+                }
                 event = rx.recv() => {
                     match event {
                         Some(event) => {
                             if !emit(event) {
-                                aborted = true;
+                                abort_armed.store(true, std::sync::atomic::Ordering::SeqCst);
+                                aborted_turn = true;
                             }
                         }
                         None => break,
@@ -423,20 +466,24 @@ impl AgentSessionEngine {
                     }
                     while let Ok(event) = rx.try_recv() {
                         if !emit(event) {
-                            aborted = true;
+                            abort_armed.store(true, std::sync::atomic::Ordering::SeqCst);
+                            aborted_turn = true;
                             break;
                         }
                     }
                 }
             }
-            if aborted || settled {
+            if aborted_turn || settled {
                 break;
             }
         }
-        if aborted && !settled {
-            // The emit callback cancelled the turn: stop the still-running
-            // admission and wait out its abort path. A settled admission
-            // must not be re-polled (pinned futures panic after completion).
+        if aborted_turn && !settled {
+            // The emit callback or an eager turn abort cancelled the turn:
+            // arm the subscriber guard (in case `AgentStart` has not run yet),
+            // stop any already-active run, and wait out its abort path. A
+            // settled admission must not be re-polled (pinned futures panic
+            // after completion).
+            abort_armed.store(true, std::sync::atomic::Ordering::SeqCst);
             agent.abort();
             let _ = (&mut admitted).await;
         }
@@ -446,7 +493,7 @@ impl AgentSessionEngine {
             let _ = emit(event);
         }
         let () = subscription.unsubscribe().await;
-        if aborted {
+        if aborted_turn {
             return Ok(TurnOnce::Aborted);
         }
         // The admission consult fired: the turn never started — the aborted

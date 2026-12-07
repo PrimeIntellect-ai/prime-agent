@@ -1,0 +1,1 @@
+- Fixed `pa-daemon` provider failover on routed image turns to route backup retries to the candidate provider and preserve mid-turn `set_model` selections.

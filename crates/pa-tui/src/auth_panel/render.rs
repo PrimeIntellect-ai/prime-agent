@@ -194,12 +194,13 @@ impl AuthPanel {
                         placeholder,
                     )),
                     // A masked render never contains the secret: only the bullet projection
-                    // rides the plain field.
+                    // (one bullet per character, so a character-indexed cursor stays in range)
+                    // rides the plain field, with the caret at the cursor itself.
                     PasteStyle::Masked => lines.push(search_field_plain_row(
                         theme,
                         width,
                         &"\u{2022}".repeat(field.value().chars().count()),
-                        field.value().chars().count(),
+                        field.cursor(),
                         true,
                         placeholder,
                     )),

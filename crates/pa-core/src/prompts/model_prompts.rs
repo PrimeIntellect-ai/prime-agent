@@ -623,4 +623,30 @@ files = ["shared.md", "user-only.md"]
                 .any(|error| error.contains("expected a regular file")));
         }
     }
+
+    #[test]
+    fn shipped_always_await_bash_applies_only_to_glm_5_3() {
+        let dir = tempfile::tempdir().unwrap();
+        for selector in ["prime-inference/internal/glm-5.3-fast", "z-ai/glm-5.3:high"] {
+            let resolution = load_model_prompts(Some(selector), dir.path());
+            assert!(resolution.errors.is_empty());
+            let extras = resolution
+                .extras
+                .expect("glm-5.3* should get shipped prompts");
+            assert!(extras.contains("r = await bash("));
+            assert!(!extras.contains("in a later `ipython` call"));
+        }
+        for selector in [
+            "prime-inference/internal/deepseek-v4.1-flash",
+            "prime-inference/google/gemini-4-neon",
+            "prime-inference/anthropic/claude-opus-5.5",
+        ] {
+            let resolution = load_model_prompts(Some(selector), dir.path());
+            assert!(resolution.errors.is_empty());
+            assert!(
+                resolution.extras.is_none(),
+                "{selector} must not get glm prompt"
+            );
+        }
+    }
 }

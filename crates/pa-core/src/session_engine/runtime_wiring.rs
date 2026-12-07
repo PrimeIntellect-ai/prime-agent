@@ -259,6 +259,7 @@ pub fn kernel_provisioner(
     websearch_env: Vec<(String, String)>,
     session_artifact_dir: Option<std::path::PathBuf>,
     cell_timeout_ms: Option<u64>,
+    bash_await_timeout_ms: Option<u64>,
     cell_wake: Arc<crate::kernel::cell_wake::CellWake>,
     on_background_cell: Option<crate::kernel::shared::BackgroundCellCallback>,
     on_restore: Option<crate::kernel::provisioner::RestoreCallback>,
@@ -267,6 +268,7 @@ pub fn kernel_provisioner(
     on_bootstrap_result: Option<crate::kernel::provisioner::KernelBootstrapResultHandler>,
     ready_gate: Option<crate::kernel::provisioner::KernelReadyGate>,
     daemonless: bool,
+    refine_child: bool,
 ) -> Arc<KernelProvisioner> {
     let mut env = HashMap::with_capacity(4);
     env.insert(
@@ -297,7 +299,18 @@ pub fn kernel_provisioner(
             env.insert(key.to_string(), value.to_string_lossy().to_string());
         }
     }
+    // A refinement child proposes harness edits in its final message and
+    // its parent commits them: the kernel's harness writes refuse.
+    if refine_child {
+        env.insert("RLM_HARNESS_READ_ONLY".to_string(), "1".to_string());
+    }
     env.extend(websearch_env);
+    if let Some(bash_await_timeout_ms) = bash_await_timeout_ms.filter(|ms| *ms > 0) {
+        env.insert(
+            "PRIME_AGENT_BASH_AWAIT_TIMEOUT_MS".to_string(),
+            bash_await_timeout_ms.to_string(),
+        );
+    }
     Arc::new(KernelProvisioner::new(
         cwd,
         IpythonKernelProvisionerOptions {
@@ -431,12 +444,25 @@ impl KernelExecutor for KernelManagerExecutor {
     fn execute(
         &self,
         code: &str,
-        options: KernelExecuteOptions<'_>,
+        options: KernelExecuteOptions,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<crate::tools::ipython::ExecuteResult>> + Send>>
     {
         let manager = self.manager.clone();
         let code = code.to_string();
         let signal = options.signal;
+        let on_stream: Option<crate::kernel::shared::StreamCallback> =
+            options.on_stream.map(|cb| {
+                let forwarded: crate::kernel::shared::StreamCallback = Arc::new(
+                    move |chunk: &str, stream: crate::kernel::shared::StreamName| {
+                        let name = match stream {
+                            crate::kernel::shared::StreamName::Stdout => "stdout",
+                            crate::kernel::shared::StreamName::Stderr => "stderr",
+                        };
+                        cb(chunk, name);
+                    },
+                );
+                forwarded
+            });
         let on_late_sent_agent_message = options.on_late_sent_agent_message;
         // The session decides whether cells are budgeted at all; the model's
         // per-call `timeout` only replaces the default budget.
@@ -452,6 +478,7 @@ impl KernelExecutor for KernelManagerExecutor {
                     &code,
                     crate::kernel::shared::ExecuteOptions {
                         signal: signal.map(crate::kernel::cancellation::AbortSignal::from_token),
+                        on_stream,
                         on_late_sent_agent_message,
                         cell_timeout_ms,
                         wake: cell_wake,
@@ -514,6 +541,7 @@ pub(crate) fn convert_execute_result(
             .map(|attachment| KernelAttachment {
                 mime_type: attachment.mime_type,
                 data: attachment.data,
+                path: attachment.path,
             })
             .collect(),
         diffs: result.diffs.unwrap_or_default(),

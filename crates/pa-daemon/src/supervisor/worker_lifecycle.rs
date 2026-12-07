@@ -17,6 +17,7 @@ use super::{
 };
 use crate::lease::is_process_alive;
 use crate::protocol::{response_failure, response_success, DaemonResponse};
+use pa_types::platform::process::RecordedProcess;
 
 /// Which admission path publishes a fresh worker's passive family.
 pub(crate) enum RosterFamilySeedOwner {
@@ -279,10 +280,6 @@ impl Supervisor {
             // The scripted-parent verification seam: a dropped key leaves
             // spawned children scriptless.
             "childScript",
-            // The refine-child flag (`refineChild`): a
-            // dropped key respawns the refinement child as a regular agent
-            // session.
-            "refineChild",
             // The decision-child flag (`rlm.spawn kind="decision"`): a
             // dropped key respawns the decision child as a regular agent
             // session.
@@ -621,17 +618,18 @@ impl Supervisor {
     /// The plain kill's stop aftermath, run on every route outcome: TS's root-kill block wraps
     /// the forward in a `finally`, so a hung worker still completes the stop. The stop's only
     /// `Err` is the tombstone persist, so the worker stays untouched and the kill retryable.
+    /// Returns `true` once the worker is stopped, retired from the registry, and finalized.
     pub(super) async fn finish_plain_kill_stop(
         self: &Arc<Self>,
         resident: &Arc<ResidentWorker>,
         rest: &Map<String, Value>,
-    ) {
+    ) -> bool {
         if let Err(error) = self.stop_worker(resident).await {
             self.log_line(&format!(
                 "session worker {} stop after kill failed: {error:#}; the stop never durably started and stays retryable",
                 resident.worker_id
             ));
-            return;
+            return false;
         }
         // The archived-stop finalize (the plain kill's durable half): the killed tree's
         // scheduled jobs cancel durably and the root file carries the `archived` state, so
@@ -643,7 +641,7 @@ impl Supervisor {
             .and_then(crate::rlm_ledger::RlmLedgerDeleteReason::from_wire)
             .map(|_| crate::stop_cleanup::DeletedChild);
         self.finalize_worker_stop(resident, deleted_child.as_ref())
-            .await;
+            .await
     }
 
     /// The worker-driven idle passivation (TS's `idleEvictionMinutes`
@@ -868,11 +866,7 @@ impl Supervisor {
                 // Metadata retirement historically treats failed liveness probes
                 // as gone. Journal deletion needs positive owner-death evidence:
                 // an unobservable process may still be writing durable work.
-                if recovery_journal_owner_is_gone(
-                    crate::lease::is_process_alive(pid).ok(),
-                    start_id.as_deref(),
-                    crate::lease::get_process_start_id(pid).as_deref(),
-                ) {
+                if RecordedProcess::probe(pid, start_id.as_deref()) == RecordedProcess::Gone {
                     let _ = std::fs::remove_file(&recovery_journal_path);
                 }
                 match std::fs::remove_file(&resident.descriptor_path) {
@@ -922,11 +916,9 @@ impl Supervisor {
         let _ = tokio::task::spawn_blocking(move || {
             // Stop escalation and adopted-process watch failures do not
             // prove death. The proof and reap must use the same owner pid.
-            if !recovery_journal_owner_is_gone(
-                crate::lease::is_process_alive(worker_pid as u32).ok(),
-                start_id.as_deref(),
-                crate::lease::get_process_start_id(worker_pid as u32).as_deref(),
-            ) {
+            if RecordedProcess::probe(worker_pid as u32, start_id.as_deref())
+                != RecordedProcess::Gone
+            {
                 return;
             }
             pa_core::kernel::orphan_journal::reap_worker_orphan_processes(
@@ -935,23 +927,6 @@ impl Supervisor {
             );
         })
         .await;
-    }
-}
-
-/// A dead process or a verified replacement identity proves the old writer
-/// is gone. Failed probes and missing live identities preserve the journal.
-pub(super) fn recovery_journal_owner_is_gone(
-    process_alive: Option<bool>,
-    expected_start_id: Option<&str>,
-    current_start_id: Option<&str>,
-) -> bool {
-    match process_alive {
-        Some(false) => true,
-        Some(true) => match (expected_start_id, current_start_id) {
-            (Some(expected), Some(current)) => expected != current,
-            _ => false,
-        },
-        None => false,
     }
 }
 
@@ -966,11 +941,7 @@ pub(super) async fn worker_process_gone(pid: u64, start_id: Option<String>) -> b
     }
     // On macOS the start-id probe shells out to `ps`: keep it off the executor.
     tokio::task::spawn_blocking(move || {
-        recovery_journal_owner_is_gone(
-            crate::lease::is_process_alive(pid).ok(),
-            start_id.as_deref(),
-            crate::lease::get_process_start_id(pid).as_deref(),
-        )
+        RecordedProcess::probe(pid, start_id.as_deref()) == RecordedProcess::Gone
     })
     .await
     .unwrap_or(false)
@@ -1129,26 +1100,6 @@ mod tests {
         let pid = child.id();
         let _ = child.wait();
         pid
-    }
-
-    #[test]
-    fn recovery_journal_retirement_requires_positive_owner_death_evidence() {
-        for (alive, expected, current, gone) in [
-            (Some(false), None, None, true),
-            (Some(true), Some("old"), Some("new"), true),
-            (Some(true), Some("same"), Some("same"), false),
-            (Some(true), None, Some("current"), false),
-            (Some(true), Some("expected"), None, false),
-            (Some(true), None, None, false),
-            (None, Some("old"), Some("new"), false),
-            (None, None, None, false),
-        ] {
-            assert_eq!(
-                recovery_journal_owner_is_gone(alive, expected, current),
-                gone,
-                "liveness={alive:?}, expected={expected:?}, current={current:?}"
-            );
-        }
     }
 
     #[tokio::test]

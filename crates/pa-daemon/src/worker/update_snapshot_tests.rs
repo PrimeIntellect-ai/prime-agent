@@ -429,6 +429,7 @@ fn the_rider_serializes_only_when_a_notice_is_parked() {
         injected_prompts: crate::types::QueueLaneIndices::default(),
         inbox_notice: crate::types::QueueLaneIndices::default(),
         active: None,
+        queued_input_suspended: None,
     };
     let wire = serde_json::to_value(&parked).unwrap();
     assert_eq!(
@@ -452,6 +453,7 @@ fn the_rider_serializes_only_when_a_notice_is_parked() {
         },
         inbox_notice: crate::types::QueueLaneIndices::default(),
         active: None,
+        queued_input_suspended: None,
     };
     let wire = serde_json::to_value(&parked_continuation).unwrap();
     assert_eq!(
@@ -472,6 +474,7 @@ fn the_rider_serializes_only_when_a_notice_is_parked() {
             follow_up: vec![0],
         },
         active: None,
+        queued_input_suspended: None,
     };
     let wire = serde_json::to_value(&parked_inbox).unwrap();
     assert_eq!(

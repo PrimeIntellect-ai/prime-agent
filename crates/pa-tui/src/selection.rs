@@ -3,12 +3,40 @@
 //! selection over the dock's selectable spans. Markdown table cell selection is not ported; table
 //! rows select as plain text.
 
+use std::time::{Duration, Instant};
+
 use crate::view::AgentView;
-use crate::width::{char_width, line_width, slice_line_by_column};
+use crate::width::{escape_len, grapheme_width, line_width, str_width};
 use crate::{Line, Span};
 use ratatui::style::{Modifier, Style};
 
 pub(crate) const HEADER_ROWS: usize = 1;
+
+/// Maximum interval between consecutive clicks at the same cell to promote
+/// single-click -> word -> line selection.
+const CLICK_REPEAT_INTERVAL: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum SelectionGranularity {
+    #[default]
+    Cell,
+    Word,
+    Line,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SelectionSurface {
+    TranscriptFirst,
+    FrameFirst,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ClickRecord {
+    time: Instant,
+    row: usize,
+    col: usize,
+    count: u8,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SelectionPoint {
@@ -68,22 +96,114 @@ fn selection_span(
     Some((from, to))
 }
 
-/// Highlight `[from, to)` columns of a row with reverse video: the selected
-/// run drops its styling, so the highlight reads as default-color inverted text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WordCharClass {
+    Whitespace,
+    Word,
+    Punct,
+}
+
+fn word_grapheme_class(g: &str) -> WordCharClass {
+    if g.chars().all(char::is_whitespace) {
+        WordCharClass::Whitespace
+    } else if g
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_alphanumeric() || c == '_')
+        && !g.contains('\u{20e3}')
+    {
+        WordCharClass::Word
+    } else {
+        WordCharClass::Punct
+    }
+}
+
+/// Visible column span `[from, to)` of the word/token covering `col`, or `None` when `col` sits
+/// outside the row's visible content (blank line, leading margin, or trailing padding).
+fn word_span_at(text: &str, col: usize) -> Option<(usize, usize)> {
+    use unicode_segmentation::UnicodeSegmentation;
+    let (content_start, content_end) = visible_content_span(text, usize::MAX)?;
+    if col < content_start || col >= content_end {
+        return None;
+    }
+    let mut cells: Vec<(usize, usize, WordCharClass)> = Vec::new();
+    let mut cursor = 0usize;
+    for g in text.graphemes(true) {
+        let w = grapheme_width(g);
+        if w > 0 {
+            cells.push((cursor, cursor + w, word_grapheme_class(g)));
+            cursor += w;
+        }
+    }
+    let hit = cells
+        .iter()
+        .position(|(start, end, _)| col >= *start && col < *end)?;
+    let target = cells[hit].2;
+    let mut first = hit;
+    while first > 0 && cells[first - 1].2 == target && cells[first - 1].0 >= content_start {
+        first -= 1;
+    }
+    let mut last = hit;
+    while last + 1 < cells.len() && cells[last + 1].2 == target && cells[last + 1].1 <= content_end
+    {
+        last += 1;
+    }
+    Some((cells[first].0, cells[last].1))
+}
+
+/// Highlight `[from, to)` columns of a row clamped to its visible content span with per-span
+/// reverse video: preserves each span's foreground/background colors, text modifiers, and inline
+/// escape markers while skipping blank rows, leading indentation, and trailing padding.
 pub(crate) fn highlight_line(line: &Line, from: usize, to: usize) -> Line {
+    use unicode_segmentation::UnicodeSegmentation;
     let width = line_width(line);
-    let from = from.min(width);
-    let to = to.min(width);
+    let Some((content_start, content_end)) = visible_content_span(&row_text(line), width) else {
+        return line.clone();
+    };
+    let from = from.max(content_start).min(content_end);
+    let to = to.min(content_end);
     if to <= from {
         return line.clone();
     }
-    let mut out = slice_line_by_column(line, 0, from);
-    let mut selected = slice_line_by_column(line, from, to - from);
-    for span in &mut selected {
-        span.style = Style::default().add_modifier(Modifier::REVERSED);
+    let mut out: Line = Vec::with_capacity(line.len() + 2);
+    let mut col = 0usize;
+    let push_chunk = |out: &mut Line, style: Style, chunk: &str| {
+        if chunk.is_empty() {
+            return;
+        }
+        if let Some(last) = out.last_mut() {
+            if last.style == style {
+                last.content.push_str(chunk);
+                return;
+            }
+        }
+        out.push(Span::styled(chunk.to_string(), style));
+    };
+    for span in line {
+        let mut rest = span.content.as_str();
+        while !rest.is_empty() {
+            if let Some(len) = escape_len(rest) {
+                let style = if col > from && col < to {
+                    span.style.add_modifier(Modifier::REVERSED)
+                } else {
+                    span.style
+                };
+                push_chunk(&mut out, style, &rest[..len]);
+                rest = &rest[len..];
+                continue;
+            }
+            let g = rest.graphemes(true).next().expect("non-empty rest");
+            let w = grapheme_width(g);
+            let style = if col >= from && col < to {
+                span.style.add_modifier(Modifier::REVERSED)
+            } else {
+                span.style
+            };
+            push_chunk(&mut out, style, g);
+            col += w;
+            rest = &rest[g.len()..];
+        }
     }
-    out.extend(selected);
-    out.extend(slice_line_by_column(line, to, width - to));
     out
 }
 
@@ -98,13 +218,14 @@ fn row_text(line: &[Span]) -> String {
 /// Slice plain text by visible column (the text counterpart of
 /// [`crate::width::slice_line_by_column`]).
 fn slice_text_by_column(text: &str, start: usize, length: usize) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
     let mut out = String::new();
     let end = start.saturating_add(length);
     let mut col = 0usize;
-    for c in text.chars() {
-        let width = char_width(c);
+    for g in text.graphemes(true) {
+        let width = grapheme_width(g);
         if col >= start && col + width <= end {
-            out.push(c);
+            out.push_str(g);
         }
         col += width;
         if col >= end {
@@ -117,17 +238,18 @@ fn slice_text_by_column(text: &str, start: usize, length: usize) -> String {
 /// The visible non-whitespace span of a row: the selectable run a dock row offers a frame
 /// selection.
 fn visible_content_span(text: &str, max_width: usize) -> Option<(usize, usize)> {
+    use unicode_segmentation::UnicodeSegmentation;
     if max_width == 0 {
         return None;
     }
     let mut from = None;
     let mut to = 0usize;
     let mut col = 0usize;
-    for c in text.chars() {
-        let width = char_width(c);
+    for g in text.graphemes(true) {
+        let width = grapheme_width(g);
         let start = col;
         col += width;
-        if width > 0 && !c.is_whitespace() && start < max_width {
+        if width > 0 && !g.chars().all(char::is_whitespace) && start < max_width {
             from.get_or_insert(start);
             to = col.min(max_width);
         }
@@ -159,28 +281,183 @@ fn dock_regions(rows: &[String], first_dock_row: usize, width: usize) -> Vec<Fra
 pub(crate) struct SelectionState {
     anchor: Option<SelectionPoint>,
     head: Option<SelectionPoint>,
+    /// Original press anchor for word/line drags so reversing direction across the start point
+    /// stays anchored on the initial word or line.
+    anchor_origin: Option<SelectionPoint>,
+    anchor_word: Option<(usize, usize)>,
+    granularity: SelectionGranularity,
+    dragging: bool,
     mode: Option<SelectionMode>,
     frame: Option<FrameSnapshot>,
     frame_text: Vec<String>,
     frame_regions: Vec<FrameRegion>,
+    last_click: Option<ClickRecord>,
 }
 
 impl SelectionState {
-    fn clear(&mut self) {
+    fn clear_active(&mut self) {
         self.anchor = None;
         self.head = None;
+        self.anchor_origin = None;
+        self.anchor_word = None;
+        self.granularity = SelectionGranularity::Cell;
+        self.dragging = false;
         self.mode = None;
         self.frame = None;
     }
 
-    /// Whether a drag is in progress (an anchor armed, not yet ended):
-    /// transient overlays sit a drag out so a selection never reads their rows.
+    fn clear(&mut self) {
+        self.clear_active();
+        self.last_click = None;
+    }
+
+    fn next_click_granularity(
+        &mut self,
+        row: usize,
+        col: usize,
+        now: Instant,
+    ) -> SelectionGranularity {
+        let count = match self.last_click {
+            Some(last)
+                if now.saturating_duration_since(last.time) <= CLICK_REPEAT_INTERVAL
+                    && row.abs_diff(last.row) <= 1
+                    && col.abs_diff(last.col) <= 1 =>
+            {
+                (last.count + 1).min(3)
+            }
+            _ => 1,
+        };
+        self.last_click = Some(ClickRecord {
+            time: now,
+            row,
+            col,
+            count,
+        });
+        match count {
+            1 => SelectionGranularity::Cell,
+            2 => SelectionGranularity::Word,
+            _ => SelectionGranularity::Line,
+        }
+    }
+
+    /// Whether a pointer drag is in progress: transient overlays sit a drag out so a drag never
+    /// reads their rows, while a finalized (persisted) selection allows toasts to render.
     pub(crate) fn is_dragging(&self) -> bool {
-        self.anchor.is_some() && self.mode.is_some()
+        self.dragging
     }
 
     fn has_selection(&self) -> bool {
         ordered_selection(self.anchor, self.head).is_some()
+    }
+
+    fn start_at(
+        &mut self,
+        line: usize,
+        col: usize,
+        row_str: &str,
+        granularity: SelectionGranularity,
+        mode: SelectionMode,
+    ) {
+        match granularity {
+            SelectionGranularity::Cell => {
+                let point = SelectionPoint { line, col };
+                self.anchor = Some(point);
+                self.head = Some(point);
+                self.anchor_origin = Some(point);
+                self.anchor_word = None;
+            }
+            SelectionGranularity::Word => {
+                if let Some((word_start, word_end)) = word_span_at(row_str, col) {
+                    self.anchor = Some(SelectionPoint {
+                        line,
+                        col: word_start,
+                    });
+                    self.head = Some(SelectionPoint {
+                        line,
+                        col: word_end,
+                    });
+                    self.anchor_origin = Some(SelectionPoint {
+                        line,
+                        col: word_start,
+                    });
+                    self.anchor_word = Some((word_start, word_end));
+                } else {
+                    let point = SelectionPoint { line, col };
+                    self.anchor = Some(point);
+                    self.head = Some(point);
+                    self.anchor_origin = Some(point);
+                    self.anchor_word = None;
+                }
+            }
+            SelectionGranularity::Line => {
+                self.anchor = Some(SelectionPoint { line, col: 0 });
+                self.head = Some(SelectionPoint {
+                    line,
+                    col: usize::MAX,
+                });
+                self.anchor_origin = Some(SelectionPoint { line, col: 0 });
+                self.anchor_word = None;
+            }
+        }
+        self.granularity = granularity;
+        self.dragging = true;
+        self.mode = Some(mode);
+    }
+
+    fn extend_to(&mut self, line: usize, col: usize, row_str: &str) {
+        match self.granularity {
+            SelectionGranularity::Cell => {
+                self.head = Some(SelectionPoint { line, col });
+            }
+            SelectionGranularity::Word => {
+                let Some(origin) = self.anchor_origin.or(self.anchor) else {
+                    return;
+                };
+                let (anchor_start, anchor_end) =
+                    self.anchor_word.unwrap_or((origin.col, origin.col));
+                let (head_start, head_end) = word_span_at(row_str, col).unwrap_or((col, col));
+                if line > origin.line || (line == origin.line && col >= anchor_start) {
+                    self.anchor = Some(SelectionPoint {
+                        line: origin.line,
+                        col: anchor_start,
+                    });
+                    self.head = Some(SelectionPoint {
+                        line,
+                        col: head_end,
+                    });
+                } else {
+                    self.anchor = Some(SelectionPoint {
+                        line: origin.line,
+                        col: anchor_end,
+                    });
+                    self.head = Some(SelectionPoint {
+                        line,
+                        col: head_start,
+                    });
+                }
+            }
+            SelectionGranularity::Line => {
+                let Some(origin) = self.anchor_origin.or(self.anchor) else {
+                    return;
+                };
+                if line >= origin.line {
+                    self.anchor = Some(SelectionPoint {
+                        line: origin.line,
+                        col: 0,
+                    });
+                    self.head = Some(SelectionPoint {
+                        line,
+                        col: usize::MAX,
+                    });
+                } else {
+                    self.anchor = Some(SelectionPoint {
+                        line: origin.line,
+                        col: usize::MAX,
+                    });
+                    self.head = Some(SelectionPoint { line, col: 0 });
+                }
+            }
+        }
     }
 
     fn frame_regions_for_line(regions: &[FrameRegion], line: usize) -> Vec<&FrameRegion> {
@@ -278,29 +555,63 @@ impl SelectionState {
         self.frame_text = rows;
     }
 
-    /// The text of a finished transcript selection: per-line column slices,
-    /// trailing whitespace trimmed; `None` when only whitespace.
+    /// The text of a finished transcript selection: strips the shared outer margin across
+    /// selected rows (preserving relative indentation and interior blank lines), trims trailing
+    /// padding, and drops boundary rows with no highlighted content.
     fn extract_transcript_text(
         rows: &[Line],
         start: SelectionPoint,
         end: SelectionPoint,
     ) -> Option<String> {
-        let lines = (start.line..=end.line)
+        struct RowSlice {
+            text: String,
+            width: usize,
+            from: usize,
+            to: usize,
+            content_start: Option<usize>,
+            has_content: bool,
+        }
+        let entries: Vec<RowSlice> = (start.line..=end.line)
             .filter_map(|line| {
                 let (from, to) = selection_span(line, start, end)?;
-                let row = row_text(rows.get(line - start.line)?);
-                let width = row.chars().map(char_width).sum();
-                let from = from.min(width);
-                let to = to.min(width);
-                Some(
-                    slice_text_by_column(&row, from, to - from)
-                        .trim_end()
-                        .to_string(),
-                )
+                let text = row_text(rows.get(line - start.line)?);
+                let width = str_width(&text);
+                let content = visible_content_span(&text, width);
+                let has_content = content.is_some_and(|(cs, ce)| from.max(cs) < to.min(ce));
+                Some(RowSlice {
+                    text,
+                    width,
+                    from,
+                    to,
+                    content_start: content.map(|(cs, _)| cs),
+                    has_content,
+                })
             })
-            .collect::<Vec<_>>();
+            .collect();
+        let first = entries.iter().position(|row| row.has_content)?;
+        let last = entries.iter().rposition(|row| row.has_content)?;
+        let slice = &entries[first..=last];
+        let common_margin = slice
+            .iter()
+            .filter(|row| row.has_content)
+            .filter_map(|row| row.content_start)
+            .min()
+            .unwrap_or(0);
+        let lines: Vec<String> = slice
+            .iter()
+            .map(|row| {
+                if !row.has_content {
+                    return String::new();
+                }
+                let from = row.from.max(common_margin).min(row.width);
+                let to = row.to.min(row.width);
+                slice_text_by_column(&row.text, from, to.saturating_sub(from))
+                    .trim_end()
+                    .to_string()
+            })
+            .collect();
         let text = lines.join("\n");
-        (text.trim().length_is_not_zero()).then_some(text)
+        (!text.trim().is_empty()).then_some(text)
     }
 
     /// The text of a finished frame selection: the snapshot's rows sliced to the covered regions.
@@ -321,18 +632,7 @@ impl SelectionState {
             })
             .collect::<Vec<_>>();
         let text = lines.join("\n");
-        (text.trim().length_is_not_zero()).then_some(text)
-    }
-}
-
-/// `str::trim` is checked without allocating the trimmed copy.
-trait TrimLength {
-    fn length_is_not_zero(&self) -> bool;
-}
-
-impl TrimLength for str {
-    fn length_is_not_zero(&self) -> bool {
-        !self.trim().is_empty()
+        (!text.trim().is_empty()).then_some(text)
     }
 }
 
@@ -343,9 +643,13 @@ impl AgentView {
         if self.selection.mode != Some(SelectionMode::Transcript) {
             return;
         }
-        for point in [&mut self.selection.anchor, &mut self.selection.head]
-            .into_iter()
-            .flatten()
+        for point in [
+            &mut self.selection.anchor,
+            &mut self.selection.head,
+            &mut self.selection.anchor_origin,
+        ]
+        .into_iter()
+        .flatten()
         {
             // The tail-relative points sit in the TAIL_SELECTION_ORIGIN band, within an `isize` of
             // the integer's ceiling, so the shift works in usize: neither conversion can overflow.
@@ -364,9 +668,13 @@ impl AgentView {
         if self.selection.mode != Some(SelectionMode::Transcript) {
             return;
         }
-        for point in [&mut self.selection.anchor, &mut self.selection.head]
-            .into_iter()
-            .flatten()
+        for point in [
+            &mut self.selection.anchor,
+            &mut self.selection.head,
+            &mut self.selection.anchor_origin,
+        ]
+        .into_iter()
+        .flatten()
         {
             point.line = crate::view::lazy::TAIL_SELECTION_ORIGIN
                 .saturating_sub(total.saturating_sub(point.line));
@@ -378,9 +686,13 @@ impl AgentView {
         if self.selection.mode != Some(SelectionMode::Transcript) {
             return;
         }
-        for point in [&mut self.selection.anchor, &mut self.selection.head]
-            .into_iter()
-            .flatten()
+        for point in [
+            &mut self.selection.anchor,
+            &mut self.selection.head,
+            &mut self.selection.anchor_origin,
+        ]
+        .into_iter()
+        .flatten()
         {
             point.line = total.saturating_sub(
                 crate::view::lazy::TAIL_SELECTION_ORIGIN.saturating_sub(point.line),
@@ -407,20 +719,123 @@ impl AgentView {
         Some(self.selection_window_start() + row - HEADER_ROWS)
     }
 
+    /// Begin a click-driven selection with multi-click promotion (single -> cell, double -> word,
+    /// triple -> line) on the prioritized surface.
+    pub(crate) fn begin_click_selection(
+        &mut self,
+        screen_row: usize,
+        screen_col: usize,
+        surface: SelectionSurface,
+        now: Instant,
+    ) -> SelectionGranularity {
+        let granularity = self
+            .selection
+            .next_click_granularity(screen_row, screen_col, now);
+        match surface {
+            SelectionSurface::TranscriptFirst => {
+                if !self.begin_selection_with_granularity(screen_row, screen_col, granularity) {
+                    self.begin_frame_selection_with_granularity(
+                        screen_row,
+                        screen_col,
+                        granularity,
+                    );
+                }
+            }
+            SelectionSurface::FrameFirst => {
+                if !self.begin_frame_selection_with_granularity(screen_row, screen_col, granularity)
+                {
+                    self.begin_selection_with_granularity(screen_row, screen_col, granularity);
+                }
+            }
+        }
+        granularity
+    }
+
     /// Begin a transcript selection at a screen position: `false` —
     /// selection cleared — when the position is outside the transcript window.
     pub fn begin_selection(&mut self, screen_row: usize, screen_col: usize) -> bool {
-        let Some(line) = self.transcript_line_for_screen_row(screen_row, false) else {
-            self.selection.clear();
-            return false;
+        self.begin_selection_with_granularity(screen_row, screen_col, SelectionGranularity::Cell)
+    }
+
+    /// Resolve `(logical_line, plain_text)` for a transcript screen row using live transcript
+    /// rows so word boundaries stay accurate even after scrolling before the next redraw.
+    fn resolve_transcript_row(
+        &mut self,
+        screen_row: usize,
+        clamp_to_window: bool,
+    ) -> Option<(usize, String)> {
+        let line = self.transcript_line_for_screen_row(screen_row, clamp_to_window)?;
+        let fallback_row = if clamp_to_window {
+            screen_row.clamp(
+                HEADER_ROWS,
+                HEADER_ROWS + self.window_rows.saturating_sub(1),
+            )
+        } else {
+            screen_row
         };
-        let point = SelectionPoint {
+        if self.layout_width == 0 {
+            let text = self
+                .selection
+                .frame_text
+                .get(fallback_row)
+                .cloned()
+                .unwrap_or_default();
+            return Some((line, text));
+        }
+        let sparse = crate::image_component::with_fullscreen_image_fallback(|| {
+            self.sparse_selection_rows(line, 1)
+                .and_then(|rows| rows.into_iter().next())
+        });
+        if let Some(row) = sparse {
+            return Some((line, row_text(&row)));
+        }
+        self.resolve_sparse_geometry();
+        let resolved_line = self.transcript_line_for_screen_row(screen_row, clamp_to_window)?;
+        let row = crate::image_component::with_fullscreen_image_fallback(|| {
+            let layout = self.layout_pass(self.layout_width);
+            self.transcript_window(&layout, resolved_line, 1)
+                .into_iter()
+                .next()
+        });
+        let text = row.map_or_else(
+            || {
+                self.selection
+                    .frame_text
+                    .get(fallback_row)
+                    .cloned()
+                    .unwrap_or_default()
+            },
+            |r| row_text(&r),
+        );
+        Some((resolved_line, text))
+    }
+
+    fn begin_selection_with_granularity(
+        &mut self,
+        screen_row: usize,
+        screen_col: usize,
+        granularity: SelectionGranularity,
+    ) -> bool {
+        let (line, row_str) = if granularity == SelectionGranularity::Word {
+            let Some(resolved) = self.resolve_transcript_row(screen_row, false) else {
+                self.selection.clear_active();
+                return false;
+            };
+            resolved
+        } else {
+            let Some(line) = self.transcript_line_for_screen_row(screen_row, false) else {
+                self.selection.clear_active();
+                return false;
+            };
+            (line, String::new())
+        };
+        self.selection.start_at(
             line,
-            col: screen_col,
-        };
-        self.selection.anchor = Some(point);
-        self.selection.head = Some(point);
-        self.selection.mode = Some(SelectionMode::Transcript);
+            screen_col,
+            &row_str,
+            granularity,
+            SelectionMode::Transcript,
+        );
         self.selection.frame = None;
         true
     }
@@ -428,20 +843,30 @@ impl AgentView {
     /// Extend the active selection to a screen position, clamping into the window like the drag
     /// path.
     fn extend_selection(&mut self, screen_row: usize, screen_col: usize) {
-        if self.selection.anchor.is_none() || self.selection.mode != Some(SelectionMode::Transcript)
+        if !self.selection.dragging
+            || self.selection.anchor.is_none()
+            || self.selection.mode != Some(SelectionMode::Transcript)
         {
             return;
         }
-        let Some(line) = self.transcript_line_for_screen_row(screen_row, true) else {
-            return;
+        let (line, row_str) = if self.selection.granularity == SelectionGranularity::Word {
+            let Some(resolved) = self.resolve_transcript_row(screen_row, true) else {
+                return;
+            };
+            resolved
+        } else {
+            let Some(line) = self.transcript_line_for_screen_row(screen_row, true) else {
+                return;
+            };
+            (line, String::new())
         };
-        self.selection.head = Some(SelectionPoint {
-            line,
-            col: screen_col,
-        });
+        self.selection.extend_to(line, screen_col, &row_str);
     }
 
     pub fn extend_active_selection(&mut self, screen_row: usize, screen_col: usize) {
+        if !self.selection.dragging {
+            return;
+        }
         match self.selection.mode {
             Some(SelectionMode::Frame) => self.extend_frame_selection(screen_row, screen_col),
             Some(SelectionMode::Transcript) => self.extend_selection(screen_row, screen_col),
@@ -452,9 +877,22 @@ impl AgentView {
     /// Begin a frame selection at a screen position: `false` — selection
     /// cleared — when the position is not inside a selectable region.
     pub fn begin_frame_selection(&mut self, screen_row: usize, screen_col: usize) -> bool {
+        self.begin_frame_selection_with_granularity(
+            screen_row,
+            screen_col,
+            SelectionGranularity::Cell,
+        )
+    }
+
+    fn begin_frame_selection_with_granularity(
+        &mut self,
+        screen_row: usize,
+        screen_col: usize,
+        granularity: SelectionGranularity,
+    ) -> bool {
         let height = self.frame_rows;
         if height == 0 {
-            self.selection.clear();
+            self.selection.clear_active();
             return false;
         }
         let row = screen_row.min(height - 1);
@@ -462,23 +900,40 @@ impl AgentView {
             line: row,
             col: screen_col,
         };
-        if !SelectionState::is_frame_selectable(point, &self.selection.frame_regions) {
-            self.selection.clear();
+        let selectable = match granularity {
+            SelectionGranularity::Cell | SelectionGranularity::Word => {
+                SelectionState::is_frame_selectable(point, &self.selection.frame_regions)
+            }
+            SelectionGranularity::Line => {
+                !SelectionState::frame_regions_for_line(&self.selection.frame_regions, row)
+                    .is_empty()
+            }
+        };
+        if !selectable {
+            self.selection.clear_active();
             return false;
         }
+        let row_str = self
+            .selection
+            .frame_text
+            .get(row)
+            .cloned()
+            .unwrap_or_default();
         self.selection.frame = Some(FrameSnapshot {
             rows: self.selection.frame_text.clone(),
             regions: self.selection.frame_regions.clone(),
         });
-        self.selection.anchor = Some(point);
-        self.selection.head = Some(point);
-        self.selection.mode = Some(SelectionMode::Frame);
+        self.selection
+            .start_at(row, screen_col, &row_str, granularity, SelectionMode::Frame);
         true
     }
 
     /// Extend a frame selection, clamping into the snapshot's regions.
     fn extend_frame_selection(&mut self, screen_row: usize, screen_col: usize) {
-        if self.selection.anchor.is_none() || self.selection.mode != Some(SelectionMode::Frame) {
+        if !self.selection.dragging
+            || self.selection.anchor.is_none()
+            || self.selection.mode != Some(SelectionMode::Frame)
+        {
             return;
         }
         let Some(snapshot) = self.selection.frame.clone() else {
@@ -488,21 +943,29 @@ impl AgentView {
             return;
         }
         let row = screen_row.min(snapshot.rows.len() - 1);
-        let clamped = SelectionState::clamp_frame_point(
-            SelectionPoint {
-                line: row,
-                col: screen_col,
-            },
-            &snapshot.regions,
-        );
-        if let Some(clamped) = clamped {
-            self.selection.head = Some(clamped);
-        }
+        let col = if self.selection.granularity == SelectionGranularity::Line {
+            screen_col
+        } else {
+            let Some(clamped) = SelectionState::clamp_frame_point(
+                SelectionPoint {
+                    line: row,
+                    col: screen_col,
+                },
+                &snapshot.regions,
+            ) else {
+                return;
+            };
+            clamped.col
+        };
+        let row_str = snapshot.rows.get(row).map_or("", String::as_str);
+        self.selection.extend_to(row, col, row_str);
     }
 
-    /// Finish the active selection and return its plain text: `None` when
-    /// nothing but whitespace is spanned. The selection is cleared either way.
+    /// Finish an active drag and return its plain text: `None` when nothing but whitespace is
+    /// spanned. A non-empty selection stays highlighted on screen until dismissed; an empty one
+    /// clears while preserving multi-click history.
     pub fn end_active_selection(&mut self) -> Option<String> {
+        self.selection.dragging = false;
         let text = match self.selection.mode {
             Some(SelectionMode::Transcript) => {
                 let sel = ordered_selection(self.selection.anchor, self.selection.head);
@@ -529,7 +992,9 @@ impl AgentView {
             }
             None => None,
         };
-        self.selection.clear();
+        if text.is_none() {
+            self.selection.clear_active();
+        }
         text
     }
 
@@ -541,10 +1006,14 @@ impl AgentView {
         self.selection.has_selection()
     }
 
+    pub(crate) fn is_dragging_selection(&self) -> bool {
+        self.selection.is_dragging()
+    }
+
     /// The auto-scroll direction a drag at `screen_row` arms: dragging past
     /// the window edge the head moved towards scrolls that way.
     pub fn selection_auto_scroll_direction(&self, screen_row: usize) -> Option<isize> {
-        if self.selection.mode != Some(SelectionMode::Transcript) {
+        if !self.selection.dragging || self.selection.mode != Some(SelectionMode::Transcript) {
             return None;
         }
         let (anchor, head) = (self.selection.anchor?, self.selection.head?);
@@ -565,7 +1034,7 @@ impl AgentView {
     /// Scroll one step for an auto-scrolling selection, extending the head
     /// onto the edge row; `false` when the window did not move.
     pub fn scroll_selection(&mut self, direction: isize, screen_col: usize) -> bool {
-        if self.selection.mode != Some(SelectionMode::Transcript) {
+        if !self.selection.dragging || self.selection.mode != Some(SelectionMode::Transcript) {
             return false;
         }
         let previous = self.selection_window_start();
@@ -609,6 +1078,15 @@ impl AgentView {
         let rows: Vec<String> = frame.iter().map(|line| row_text(line)).collect();
         self.selection.note_frame(rows, first_dock_row, width);
         if self.selection.mode != Some(SelectionMode::Frame) {
+            return;
+        }
+        if self
+            .selection
+            .frame
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.rows.len() != frame.len())
+        {
+            self.selection.clear_active();
             return;
         }
         let Some((start, end)) = ordered_selection(self.selection.anchor, self.selection.head)
@@ -667,11 +1145,15 @@ mod tests {
         assert!(highlighted, "the dragged columns render reversed");
         let text = v.end_active_selection().expect("copied text");
         assert_eq!(text, "select");
-        assert!(!v.has_selection(), "release cleared the selection");
+        assert!(v.has_selection(), "release keeps the selection highlighted");
+        assert!(!v.is_dragging_selection(), "release ends the drag");
+        v.clear_selection();
+        assert!(!v.has_selection(), "explicit clear dismisses the selection");
     }
 
     /// A multi-row drag anchors to transcript lines: the span follows the
-    /// lines through the window, and the copy carries each row's slice.
+    /// lines through the window, and the copy carries each row's slice with shared outer margin
+    /// stripped.
     #[test]
     fn drag_down_multiple_rows_copies_each_line() {
         let mut v = view();
@@ -695,25 +1177,7 @@ mod tests {
         // The press's draw records the transcript text the release copies.
         v.render_frame(80, 12);
         let text = v.end_active_selection().expect("copied text");
-        // Every line in the range copies its column slice, trailing whitespace trimmed: first row
-        // from the anchor column, spacer rows as empty lines, last row up to the head column.
-        let mut expected = Vec::new();
-        for row in first..=second {
-            let text_row = rendered_row(&frame, row);
-            let (from, to) = if row == first {
-                (3, usize::MAX)
-            } else if row == second {
-                (0, 9)
-            } else {
-                (0, usize::MAX)
-            };
-            expected.push(
-                slice_text_by_column(&text_row, from, to)
-                    .trim_end()
-                    .to_string(),
-            );
-        }
-        assert_eq!(text, expected.join("\n"));
+        assert_eq!(text, "rst row\n\nsecond r");
     }
 
     #[test]
@@ -742,7 +1206,7 @@ mod tests {
         v.extend_active_selection(row, 80);
         // The copy keeps the text the drag saw, even though the mutation grew
         // an unseen entry above the window.
-        let expected = rendered_row(&frame, row).trim_end().to_string();
+        let expected = rendered_row(&frame, row).trim().to_string();
         v.prepare_entry_mutation(0);
         if let ChatEntry::Assistant(message) = &mut v.chat[0] {
             message
@@ -805,7 +1269,7 @@ mod tests {
             .unwrap();
         assert!(v.begin_selection(row, 0));
         v.extend_active_selection(row, 80);
-        let expected = rendered_row(&frame, row).trim_end().to_string();
+        let expected = rendered_row(&frame, row).trim().to_string();
         let index = v.chat.len() - 1;
         v.prepare_entry_mutation(index);
         if let ChatEntry::Assistant(message) = &mut v.chat[index] {
@@ -833,7 +1297,7 @@ mod tests {
             .unwrap();
         assert!(v.begin_selection(row, 0));
         v.extend_active_selection(row, 80);
-        let expected = rendered_row(&frame, row).trim_end().to_string();
+        let expected = rendered_row(&frame, row).trim().to_string();
         v.push_entry(ChatEntry::Status {
             text: "new content".into(),
             kind: crate::chat::StatusKind::Info,
@@ -1112,6 +1576,310 @@ mod tests {
             v.hyperlink_at(row, col.saturating_sub(1)),
             None,
             "before the link"
+        );
+    }
+
+    #[test]
+    fn highlight_line_preserves_span_styles_and_clamps_to_visible_content() {
+        use ratatui::style::Color;
+        let green = Style::default()
+            .fg(Color::Green)
+            .add_modifier(Modifier::BOLD);
+        let link_style = Style::default()
+            .fg(Color::Blue)
+            .add_modifier(Modifier::UNDERLINED);
+        let row: Line = vec![
+            Span::raw("  "),
+            Span::styled("code", green),
+            Span::raw(" "),
+            Span::styled(
+                format!(
+                    "{}url{}",
+                    crate::hyperlinks::osc8_open("https://example.com"),
+                    crate::hyperlinks::OSC8_CLOSE
+                ),
+                link_style,
+            ),
+            Span::raw("     "),
+        ];
+        // Selecting the whole row clamps to `[2, 10)` ("code url"), never reversing margin or
+        // trailing padding, while keeping each span's own fg/modifiers and OSC 8 escapes.
+        let out = highlight_line(&row, 0, usize::MAX);
+        let reversed: Vec<(&str, Style)> = out
+            .iter()
+            .filter(|s| s.style.add_modifier.contains(Modifier::REVERSED))
+            .map(|s| (s.content.as_str(), s.style))
+            .collect();
+        assert_eq!(
+            reversed.iter().map(|(c, _)| *c).collect::<String>(),
+            format!(
+                "code {}url",
+                crate::hyperlinks::osc8_open("https://example.com")
+            )
+        );
+        assert_eq!(reversed[0].1, green.add_modifier(Modifier::REVERSED));
+        assert_eq!(
+            reversed.last().unwrap().1,
+            link_style.add_modifier(Modifier::REVERSED)
+        );
+        // Leading and trailing whitespace stay unreversed.
+        assert!(!out[0].style.add_modifier.contains(Modifier::REVERSED));
+        assert_eq!(out[0].content, "  ");
+        assert!(!out
+            .last()
+            .unwrap()
+            .style
+            .add_modifier
+            .contains(Modifier::REVERSED));
+        assert!(out.last().unwrap().content.ends_with("     "));
+        // Hyperlink metadata survives highlighting.
+        let ranges = crate::hyperlinks::frame_link_ranges(&[out]);
+        assert_eq!(
+            crate::hyperlinks::url_at(&ranges, 0, 8),
+            Some("https://example.com".to_string())
+        );
+        // Blank rows are untouched.
+        let blank: Line = vec![Span::raw("        ")];
+        assert_eq!(highlight_line(&blank, 0, 8), blank);
+    }
+
+    #[test]
+    fn multi_line_copy_strips_shared_margin_and_keeps_relative_indent() {
+        let rows: Vec<Line> = vec![
+            vec![Span::raw(" 1. Header          ")],
+            vec![Span::raw("   - child item     ")],
+            vec![Span::raw("     nested detail  ")],
+            vec![Span::raw("                    ")],
+            vec![Span::raw(" 2. Next section    ")],
+        ];
+        let text = SelectionState::extract_transcript_text(
+            &rows,
+            SelectionPoint { line: 0, col: 0 },
+            SelectionPoint { line: 4, col: 20 },
+        );
+        assert_eq!(
+            text.as_deref(),
+            Some("1. Header\n  - child item\n    nested detail\n\n2. Next section")
+        );
+        // Starting past the end of row 0 omits row 0 instead of emitting a leading blank line.
+        let trimmed = SelectionState::extract_transcript_text(
+            &rows,
+            SelectionPoint { line: 0, col: 15 },
+            SelectionPoint { line: 2, col: 20 },
+        );
+        assert_eq!(trimmed.as_deref(), Some("- child item\n  nested detail"));
+    }
+
+    #[test]
+    fn double_and_triple_click_select_word_and_line_and_persist() {
+        let mut v = view();
+        v.push_entry(ChatEntry::Status {
+            text: "alpha beta gamma".to_string(),
+            kind: crate::chat::StatusKind::Info,
+        });
+        v.push_entry(ChatEntry::Status {
+            text: "delta epsilon".to_string(),
+            kind: crate::chat::StatusKind::Info,
+        });
+        let frame = v.render_frame(80, 12);
+        let row = (1..frame.len())
+            .find(|r| rendered_row(&frame, *r).contains("alpha beta gamma"))
+            .expect("first row rendered");
+        let beta_col = rendered_row(&frame, row).find("beta").unwrap() + 1;
+        let t0 = Instant::now();
+
+        // Click 1: single click without drag copies nothing.
+        assert_eq!(
+            v.begin_click_selection(row, beta_col, SelectionSurface::TranscriptFirst, t0),
+            SelectionGranularity::Cell
+        );
+        assert_eq!(v.end_active_selection(), None);
+
+        // Click 2 within repeat interval: selects word "beta" and keeps it highlighted.
+        assert_eq!(
+            v.begin_click_selection(
+                row,
+                beta_col,
+                SelectionSurface::TranscriptFirst,
+                t0 + Duration::from_millis(120),
+            ),
+            SelectionGranularity::Word
+        );
+        assert_eq!(v.end_active_selection().as_deref(), Some("beta"));
+        assert!(v.has_selection());
+        assert!(!v.is_dragging_selection());
+
+        // Click 3 within repeat interval: selects the whole line cleanly without outer margin.
+        assert_eq!(
+            v.begin_click_selection(
+                row,
+                beta_col,
+                SelectionSurface::TranscriptFirst,
+                t0 + Duration::from_millis(240),
+            ),
+            SelectionGranularity::Line
+        );
+        assert_eq!(
+            v.end_active_selection().as_deref(),
+            Some("alpha beta gamma")
+        );
+        assert!(v.has_selection());
+
+        // Double-click in trailing padding selects nothing, and a third click still selects the
+        // line.
+        v.clear_selection();
+        let pad_col = 40;
+        let t1 = t0 + Duration::from_secs(2);
+        assert_eq!(
+            v.begin_click_selection(row, pad_col, SelectionSurface::TranscriptFirst, t1),
+            SelectionGranularity::Cell
+        );
+        assert_eq!(v.end_active_selection(), None);
+        assert_eq!(
+            v.begin_click_selection(
+                row,
+                pad_col,
+                SelectionSurface::TranscriptFirst,
+                t1 + Duration::from_millis(100),
+            ),
+            SelectionGranularity::Word
+        );
+        assert_eq!(v.end_active_selection(), None);
+        assert_eq!(
+            v.begin_click_selection(
+                row,
+                pad_col,
+                SelectionSurface::TranscriptFirst,
+                t1 + Duration::from_millis(200),
+            ),
+            SelectionGranularity::Line
+        );
+        assert_eq!(
+            v.end_active_selection().as_deref(),
+            Some("alpha beta gamma")
+        );
+    }
+
+    #[test]
+    fn persisted_selection_keeps_highlight_while_toast_renders() {
+        let mut v = view();
+        v.push_entry(ChatEntry::Status {
+            text: "copy this line".to_string(),
+            kind: crate::chat::StatusKind::Info,
+        });
+        let frame = v.render_frame(80, 12);
+        let row = (1..frame.len())
+            .find(|r| rendered_row(&frame, *r).contains("copy this line"))
+            .unwrap();
+        let col = rendered_row(&frame, row).find("copy").unwrap();
+        assert!(v.begin_selection(row, col));
+        v.extend_active_selection(row, col + 9);
+        assert_eq!(v.end_active_selection().as_deref(), Some("copy this"));
+        v.toasts.push("Copied selection to clipboard");
+        let frame = v.render_frame(80, 12);
+        let has_toast = frame
+            .iter()
+            .any(|line| row_text(line).contains("Copied selection to clipboard"));
+        assert!(has_toast, "toast renders once drag ends");
+        let reversed: String = frame[row]
+            .iter()
+            .filter(|span| span.style.add_modifier.contains(Modifier::REVERSED))
+            .map(|span| span.content.as_str())
+            .collect();
+        assert_eq!(reversed, "copy this", "highlight persists alongside toast");
+    }
+
+    #[test]
+    fn highlight_and_copy_match_grapheme_width_for_keycap_emoji() {
+        let row: Line = vec![Span::raw("#\u{fe0f}\u{20e3} abc   ")];
+        let out = highlight_line(&row, 0, usize::MAX);
+        let reversed: String = out
+            .iter()
+            .filter(|span| span.style.add_modifier.contains(Modifier::REVERSED))
+            .map(|span| span.content.as_str())
+            .collect();
+        assert_eq!(
+            reversed, "#\u{fe0f}\u{20e3} abc",
+            "keycap emoji width matches grapheme_width so final char stays highlighted"
+        );
+        let copied = SelectionState::extract_transcript_text(
+            &[row],
+            SelectionPoint { line: 0, col: 0 },
+            SelectionPoint {
+                line: 0,
+                col: usize::MAX,
+            },
+        );
+        assert_eq!(copied.as_deref(), Some("#\u{fe0f}\u{20e3} abc"));
+    }
+
+    #[test]
+    fn word_auto_scroll_uses_newly_revealed_row_word_boundaries() {
+        let mut v = view();
+        for index in 0..20 {
+            let text = if index % 2 == 0 {
+                format!("aa bbbbbbbbbbbb_{index}")
+            } else {
+                format!("cccccccccccc_{index} dd")
+            };
+            v.push_entry(ChatEntry::Status {
+                text,
+                kind: crate::chat::StatusKind::Info,
+            });
+        }
+        v.render_frame(80, 12);
+        v.scroll_by(-6);
+        let frame = v.render_frame(80, 12);
+        let last_row = HEADER_ROWS + v.window_rows - 1;
+        let anchor_row = (HEADER_ROWS..last_row)
+            .find(|r| rendered_row(&frame, *r).contains("aa bbbbbbbbbbbb_"))
+            .expect("an even row rendered above the bottom edge");
+        let col = rendered_row(&frame, anchor_row).find("aa").unwrap();
+        let t0 = Instant::now();
+        assert_eq!(
+            v.begin_click_selection(anchor_row, col, SelectionSurface::TranscriptFirst, t0),
+            SelectionGranularity::Cell
+        );
+        assert_eq!(v.end_active_selection(), None);
+        assert_eq!(
+            v.begin_click_selection(
+                anchor_row,
+                col,
+                SelectionSurface::TranscriptFirst,
+                t0 + Duration::from_millis(100),
+            ),
+            SelectionGranularity::Word
+        );
+        // Drag to bottom edge, then auto-scroll without a redraw onto the next content row whose
+        // first word differs in length from the stale cached bottom row.
+        v.extend_active_selection(last_row, col + 1);
+        let stale_first = rendered_row(&frame, last_row)
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        // Status entries alternate content/spacer rows, so 2 lines reaches the next content row
+        // (and if `last_row` started on a spacer row, 1 line reaches a content row).
+        let steps = if stale_first.is_empty() { 1 } else { 2 };
+        for _ in 0..steps {
+            assert!(v.scroll_selection(1, col + 1));
+        }
+        let text = v.end_active_selection().expect("copied text");
+        let expected_frame = v.render_frame(80, 12);
+        let revealed = rendered_row(&expected_frame, last_row).trim().to_string();
+        let expected_first_word = revealed
+            .split_whitespace()
+            .next()
+            .expect("auto-scroll landed on a content row");
+        assert_ne!(
+            expected_first_word.len(),
+            stale_first.len(),
+            "revealed row has a different first-word length than stale cached row"
+        );
+        let last_line = text.lines().last().expect("last selected line");
+        assert_eq!(
+            last_line, expected_first_word,
+            "auto-scroll word selection must resolve boundaries from the revealed row"
         );
     }
 }

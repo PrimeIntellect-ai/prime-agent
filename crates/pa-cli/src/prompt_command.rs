@@ -98,7 +98,9 @@ pub(crate) fn load_session_resources(
 
 /// The model a fresh daemon session runs on: `--model` resolved like the
 /// CLI flag, else the daemon's startup chain (the saved default, then the
-/// featured default, then the first available or catalog model).
+/// preferred default, then the first available model; when no provider has
+/// configured auth, falls back to the preferred default in the full catalog
+/// before its first entry).
 fn session_model(
     selector: Option<&str>,
     settings: &SettingsManager,
@@ -117,17 +119,15 @@ fn session_model(
     }
     let available: Vec<pa_types::ai::Model> =
         registry.get_available().into_iter().cloned().collect();
-    pa_core::models::find_initial_model(&pa_core::models::InitialModelOptions {
+    pa_core::models::find_startup_model(&pa_core::models::InitialModelOptions {
         cli_provider: None,
         cli_model: None,
-        scoped_models: &[],
-        is_continuing: false,
         default_provider: settings.get_default_provider(),
         default_model_id: settings.get_default_model(),
         all_models: all,
         available_models: &available,
+        live_models: &[],
     })
-    .or_else(|| all.first().cloned())
     .ok_or_else(|| anyhow::anyhow!("No models available."))
 }
 
@@ -161,6 +161,7 @@ fn assemble_breakdown(
             // A fresh daemon root session.
             rlm_depth: 0,
             factory_child: None,
+            refine_child: false,
             daemonless: false,
             can_spawn: true,
         },

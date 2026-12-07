@@ -12,6 +12,9 @@ pub(crate) enum ClickAction {
     /// Toggle the card at this chat-entry index (an expandable
     /// transcript row).
     ToggleCardExpansion(usize),
+    /// Toggle the edit diff rows of the python card at this chat-entry
+    /// index (its diff summary and diff rows).
+    ToggleEditDiffs(usize),
     /// Place the caret at the clicked cell: `row` indexes the editor's
     /// visible content rows, `col` is relative to the row's text start.
     PlaceCaret {
@@ -36,8 +39,13 @@ pub(crate) enum ClickAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct WindowSection {
     pub(super) entry: usize,
+    /// The entry's own row shown at window row `from`.
+    pub(super) first: usize,
     pub(super) from: usize,
     pub(super) to: usize,
+    /// Cached entry-local `[start, end)` span of a python card's edit summary
+    /// and diff rows (projected once at compose time; `(0, 0)` when absent).
+    pub(super) edit_diff_rows: (usize, usize),
 }
 
 /// The editor content rows' dock geometry, recorded at compose time:
@@ -134,8 +142,21 @@ impl ClickSurface {
         }
     }
 
-    pub(super) fn record_window_section(&mut self, entry: usize, from: usize, to: usize) {
-        self.window_sections.push(WindowSection { entry, from, to });
+    pub(super) fn record_window_section(
+        &mut self,
+        entry: usize,
+        first: usize,
+        from: usize,
+        to: usize,
+        edit_diff_rows: std::ops::Range<usize>,
+    ) {
+        self.window_sections.push(WindowSection {
+            entry,
+            first,
+            from,
+            to,
+            edit_diff_rows: (edit_diff_rows.start, edit_diff_rows.end),
+        });
     }
 
     pub(super) fn note_frame(
@@ -160,7 +181,8 @@ impl ClickSurface {
 
 impl AgentView {
     /// The click target covering one screen cell of the last composed frame: `None` when not
-    /// clickable; no transcript geometry is resolved here.
+    /// clickable; no transcript geometry is resolved here (a python card row counts only that
+    /// card's own rows, to find its edit diff rows).
     pub(crate) fn click_target_at(
         &self,
         screen_row: usize,
@@ -251,6 +273,7 @@ impl AgentView {
             target,
             Some(
                 ClickAction::ToggleCardExpansion(_)
+                    | ClickAction::ToggleEditDiffs(_)
                     | ClickAction::OpenDockGroup(_)
                     | ClickAction::OpenAgentsView
             )
@@ -271,9 +294,9 @@ impl AgentView {
     /// visible tool card, bash card, or TS `Clickable` custom row
     /// (agent message, shell completion, compaction summary,
     /// refinement outcome, skill invocation, injected prompt) toggles
-    /// that row's own expansion; an inbox-notice row toggles its whole
-    /// run's. Other rows (user, assistant, status, slash, panels) are not
-    /// clickable.
+    /// that row's own expansion; a python card's edit summary and diff
+    /// rows toggle only its diff rows. Other rows (user, assistant,
+    /// status, slash, panels) are not clickable.
     fn transcript_click_target(&self, window_row: usize) -> Option<ClickAction> {
         let section = self
             .click
@@ -281,10 +304,11 @@ impl AgentView {
             .iter()
             .find(|section| window_row >= section.from && window_row < section.to)?;
         let entry = self.chat.get(section.entry)?;
-        if matches!(entry, ChatEntry::InboxNotice(_)) {
-            return Some(ClickAction::ToggleCardExpansion(
-                self.inbox_run_head(section.entry),
-            ));
+        if matches!(entry, ChatEntry::Tool(_)) {
+            let row = section.first + window_row - section.from;
+            if row >= section.edit_diff_rows.0 && row < section.edit_diff_rows.1 {
+                return Some(ClickAction::ToggleEditDiffs(section.entry));
+            }
         }
         (matches!(
             entry,
@@ -785,5 +809,83 @@ mod tests {
         );
         assert_eq!(view.click_target_at(12 + 2 + 6, 1), None);
         assert_eq!(view.click_target_at(12 + 2, 1), None);
+    }
+
+    #[test]
+    fn edit_summary_spacer_row_is_excluded_and_hover_uses_cached_rows() {
+        let mut view = view();
+        let card = ToolCallCard {
+            id: "py-edit-1".to_string(),
+            name: "python_repl".to_string(),
+            args: serde_json::json!({
+                "code": "await edit.run('a.rs', 'old', 'new')"
+            }),
+            result: Some(crate::tool_card::ToolResultView {
+                content: vec![serde_json::json!({ "type": "text", "text": "Edited a.rs" })],
+                details: serde_json::json!({
+                    "diffs": [{
+                        "path": "a.rs",
+                        "diff": "-old\n+new",
+                    }]
+                }),
+                is_error: false,
+            }),
+            ..Default::default()
+        };
+        view.push_entry(ChatEntry::Tool(Box::new(card)));
+        // Expand the card so the code block is visible and `render_diffs`
+        // inserts its leading blank spacer row before `╰─ a.rs +1 -1`.
+        view.toggle_card_expansion(0);
+        let frame = view.render_frame(60, 24);
+
+        let row_text = |screen_row: usize| -> String {
+            frame[screen_row]
+                .iter()
+                .map(|span| span.content.as_str())
+                .collect()
+        };
+        let section = view
+            .click
+            .window_sections
+            .iter()
+            .find(|section| section.entry == 0)
+            .copied()
+            .expect("python edit card section visible");
+        let summary_row = (section.from..section.to)
+            .map(|window_row| view.click.window_screen_start + window_row)
+            .find(|&screen_row| row_text(screen_row).contains("╰─ a.rs"))
+            .expect("edit summary row rendered");
+        let spacer_row = summary_row - 1;
+        assert!(
+            row_text(spacer_row).trim().is_empty(),
+            "expected blank spacer row immediately above edit summary, got {:?}",
+            row_text(spacer_row)
+        );
+
+        // Reset the test measure counter after frame composition: subsequent
+        // hover sweeps and click hit-tests must not re-measure the card.
+        super::super::geometry::EDIT_DIFF_MEASURES.with(|count| count.set(0));
+
+        assert_eq!(
+            view.click_target_at(spacer_row, 2),
+            Some(ClickAction::ToggleCardExpansion(0)),
+            "blank spacer row above edit summary must not toggle edit diffs"
+        );
+        assert_eq!(
+            view.click_target_at(summary_row, 4),
+            Some(ClickAction::ToggleEditDiffs(0)),
+            "edit summary row itself must toggle edit diffs"
+        );
+        // Sweep hover across the card header, spacer, and summary rows.
+        assert!(view.note_hover(spacer_row, 2));
+        assert!(view.note_hover(summary_row, 4));
+        assert!(!view.note_hover(summary_row, 8));
+        assert!(view.note_hover(spacer_row, 2));
+
+        let measures = super::super::geometry::EDIT_DIFF_MEASURES.with(std::cell::Cell::get);
+        assert_eq!(
+            measures, 0,
+            "hover and click hit-tests must use cached WindowSection edit_diff_rows without re-measuring"
+        );
     }
 }

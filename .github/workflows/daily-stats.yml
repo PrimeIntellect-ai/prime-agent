@@ -27,7 +27,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: python3 -m unittest discover -s scripts -p test_daily_stats.py -v
@@ -49,7 +49,7 @@ jobs:
       # A manual preview never receives the Slack credential.
       PUBLISH: ${{ github.ref == 'refs/heads/main' && vars.PRIME_AGENT_STATS_ENABLED == 'true' && (github.event_name == 'schedule' || inputs.publish == true) }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Select completed UTC day
@@ -90,7 +90,7 @@ jobs:
           printf '%s\n' "$REPORT_DAY" "$GITHUB_RUN_ID" > "$RUNNER_TEMP/stats-attempt/attempt.txt"
       - name: Save attempt before contacting Slack
         if: env.PUBLISH == 'true' && steps.delivery.outputs.attempted != 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: prime-agent-stats-${{ steps.day.outputs.date }}
           path: ${{ runner.temp }}/stats-attempt/attempt.txt

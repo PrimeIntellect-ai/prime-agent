@@ -1,0 +1,1 @@
+- The terminal chat no longer shows rows for agent messages, inbox notices, sent-message receipts, or bare `rlm.end_turn()` cells; the model still receives every message.

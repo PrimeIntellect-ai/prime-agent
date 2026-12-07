@@ -15,7 +15,8 @@ use crate::mode::{AppMode, MissingSubsystem, RunOptions};
 use pa_agent::stream::{LlmContext, StreamFn, StreamRequestOptions};
 use pa_core::session_engine::goal_continuation::{ContinuationTrigger, GoalContinuationDecision};
 use pa_core::session_engine::provider_adapter::{
-    json_round_trip, map_thinking_level, stream_once, switchable_stream_fn, ProviderTarget,
+    image_downgrade_hook, json_round_trip, map_thinking_level,
+    stream_once_with_image_downgrade_hook, switchable_stream_fn, ProviderTarget,
 };
 use pa_core::session_engine::session_events::agent_event_json;
 
@@ -258,15 +259,12 @@ pub(crate) fn headless_daemon_create(
     if let Some(model) = &config.model {
         create_config["model"] = serde_json::json!(model);
     }
-    // ACP and A2A keep `--api-key` and `--models` off their resident
-    // creates, whose config is persisted; the run-scoped print session
-    // carries them like the interactive create.
+    // ACP and A2A keep `--api-key` off their resident creates, whose config
+    // is persisted; the run-scoped print session carries it like the
+    // interactive create.
     if !resident {
         if let Some(api_key) = &config.api_key {
             create_config["apiKey"] = serde_json::json!(api_key);
-        }
-        if let Some(models) = &config.models {
-            create_config["models"] = serde_json::json!(models);
         }
     }
     if let Some(thinking) = config.thinking {
@@ -993,6 +991,7 @@ pub(crate) async fn build_headless_engine_with(
             rlm_depth,
             factory_child,
             factory_contract,
+            refine_child: false,
             daemonless: true,
             model_info: Some(model.clone()),
             // The kernel boots in the background at creation; a spawned
@@ -1034,6 +1033,7 @@ fn route_authoritative_stream_fn(
                 .lock()
                 .expect("armed image target lock")
                 .clone();
+            let used_armed = armed.is_some();
             let target = armed
                 .or_else(|| {
                     provider_target
@@ -1048,8 +1048,36 @@ fn route_authoritative_stream_fn(
                 service_tier,
                 headers,
             } = target;
+            let on_image_downgrade = if used_armed {
+                let armed_slot = std::sync::Arc::clone(&armed_target);
+                let downgrade_provider = model.provider.clone();
+                let downgrade_model_id = model.id.clone();
+                Some(std::sync::Arc::new(move || {
+                    if let Ok(mut slot) = armed_slot.lock() {
+                        if let Some(current) = slot.as_mut() {
+                            if current.model.provider == downgrade_provider
+                                && current.model.id == downgrade_model_id
+                            {
+                                current.model.input.retain(|mode| {
+                                    !matches!(mode, pa_types::ai::ModelInput::Image)
+                                });
+                            }
+                        }
+                    }
+                }) as std::sync::Arc<dyn Fn() + Send + Sync>)
+            } else {
+                Some(image_downgrade_hook(&provider_target, &model))
+            };
             Box::pin(async move {
-                stream_once(&model, api_key, service_tier, headers, context, options)
+                stream_once_with_image_downgrade_hook(
+                    &model,
+                    api_key,
+                    service_tier,
+                    headers,
+                    context,
+                    options,
+                    on_image_downgrade,
+                )
             })
         },
     )
@@ -1333,9 +1361,15 @@ async fn select_model(
             flag_provider.is_none_or(|provider| model.provider.eq_ignore_ascii_case(provider))
         })
         .collect();
-    pa_core::models::find_preferred_default_model(&candidates)
-        .or_else(|| candidates.first())
-        .cloned()
+    let live_models: Vec<Model> = registry
+        .live_prime_inference_models()
+        .into_iter()
+        .filter(|model| {
+            flag_provider.is_none_or(|provider| model.provider.eq_ignore_ascii_case(provider))
+        })
+        .collect();
+    pa_core::models::find_preferred_default_model(&candidates, &live_models)
+        .or_else(|| pa_core::models::first_fallback_model(&candidates))
         .ok_or_else(|| match flag_provider {
             Some(provider) => format!("No available models for provider \"{provider}\". Check models.json and provider authentication."),
             None => "No authenticated models available. Configure a provider or select a model explicitly.".to_string(),

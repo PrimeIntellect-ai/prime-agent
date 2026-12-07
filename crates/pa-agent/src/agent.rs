@@ -218,7 +218,8 @@ fn batch_preview(batch: &[AgentMessage]) -> String {
                             .iter()
                             .filter_map(|part| match part {
                                 crate::types::UserPart::Text(text) => Some(text.text.as_str()),
-                                crate::types::UserPart::Image(_) => None,
+                                crate::types::UserPart::Image(_)
+                                | crate::types::UserPart::Video(_) => None,
                             })
                             .collect();
                         (!text.is_empty()).then(|| text.join(" "))
@@ -955,6 +956,10 @@ impl Agent {
             pending_tool_calls: shared.state.pending_tool_calls.clone(),
             error_message: shared.state.error_message.clone(),
         }
+    }
+
+    pub async fn system_prompt(&self) -> String {
+        self.inner.shared.lock().await.state.system_prompt.clone()
     }
 
     pub async fn set_system_prompt(&self, system_prompt: impl Into<String>) {
@@ -1870,5 +1875,36 @@ mod tests {
             .await
             .expect("the next prompt runs");
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn batch_preview_skips_video_parts_and_preserves_wire_shape() {
+        let video = crate::types::UserPart::Video(crate::types::VideoContent {
+            data: "bXA0".to_string(),
+            mime_type: "video/mp4".to_string(),
+        });
+        assert_eq!(
+            serde_json::to_value(&video).unwrap(),
+            serde_json::json!({
+                "type": "video",
+                "data": "bXA0",
+                "mimeType": "video/mp4",
+            })
+        );
+        let round_tripped: crate::types::UserPart =
+            serde_json::from_value(serde_json::to_value(&video).unwrap()).unwrap();
+        assert_eq!(round_tripped, video);
+        let message =
+            AgentMessage::Standard(crate::types::Message::User(crate::types::UserMessage {
+                content: crate::types::UserContent::Parts(vec![
+                    crate::types::UserPart::Text(crate::types::TextContent {
+                        text: "clip ready".to_string(),
+                        text_signature: None,
+                    }),
+                    video,
+                ]),
+                timestamp: 1,
+            }));
+        assert_eq!(batch_preview(&[message]), "clip ready");
     }
 }

@@ -954,6 +954,79 @@ pub(crate) fn parse_utf8_char(buffer: &[u8]) -> io::Result<Option<char>> {
     }
 }
 
+/// Byte-level dedup for terminals that report one unmodified printable
+/// keypress twice: first as `CSI <codepoint>u`, then again as the raw
+/// UTF-8 character.
+///
+/// Both encodings parse into the same unmodified `KeyCode::Char` press,
+/// so the twin is only distinguishable here, before the raw byte
+/// sequences become `KeyEvent`s. This tracks the last emitted unmodified
+/// `CSI <cp>u` and drops one matching single-character sequence that
+/// follows it inside the dedup window. `Parser::advance` feeds it every
+/// completed sequence via [`push_sequence`](Self::push_sequence) and
+/// clears it on parse errors via [`reset`](Self::reset).
+#[derive(Debug, Default)]
+pub(crate) struct KittyPrintableDedup {
+    pending: Option<(u32, std::time::Instant)>,
+}
+
+/// A raw twin arrives adjacent to its CSI-u report; the same character
+/// arriving later is real input, not a duplicate report.
+const KITTY_PRINTABLE_DEDUP_WINDOW: std::time::Duration = std::time::Duration::from_millis(25);
+
+impl KittyPrintableDedup {
+    /// Observe one completed input sequence (the exact bytes that parsed
+    /// into an event). Returns `false` when the sequence is the raw twin
+    /// of an armed `CSI <cp>u` press and its event must be dropped. Every
+    /// non-arming sequence clears the pending state, so at most one twin
+    /// drops per CSI-u report.
+    pub(crate) fn push_sequence(&mut self, sequence: &[u8]) -> bool {
+        if let Some(codepoint) = parse_unmodified_kitty_printable_codepoint(sequence) {
+            self.pending = Some((codepoint, std::time::Instant::now()));
+            return true;
+        }
+        let emit = !self.is_raw_twin(sequence);
+        self.pending = None;
+        emit
+    }
+
+    /// Clear pending state after a parse failure.
+    pub(crate) fn reset(&mut self) {
+        self.pending = None;
+    }
+
+    fn is_raw_twin(&self, sequence: &[u8]) -> bool {
+        match self.pending {
+            Some((codepoint, armed_at)) if armed_at.elapsed() <= KITTY_PRINTABLE_DEDUP_WINDOW => {
+                raw_char_codepoint(sequence) == Some(codepoint)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Extract the codepoint from an unmodified `CSI <cp>u` report: ASCII
+/// digits only, with no `;` modifier/event-type or `:` alternate-key
+/// section. Control codepoints below 32 never arm.
+fn parse_unmodified_kitty_printable_codepoint(sequence: &[u8]) -> Option<u32> {
+    let digits = sequence.strip_prefix(b"\x1B[")?.strip_suffix(b"u")?;
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let codepoint = digits.iter().try_fold(0u32, |acc, byte| {
+        acc.checked_mul(10)?.checked_add(u32::from(*byte - b'0'))
+    })?;
+    (codepoint >= 32).then_some(codepoint)
+}
+
+/// Extract the codepoint of a single-character UTF-8 raw sequence.
+fn raw_char_codepoint(sequence: &[u8]) -> Option<u32> {
+    let text = std::str::from_utf8(sequence).ok()?;
+    let mut chars = text.chars();
+    let ch = chars.next()?;
+    chars.next().is_none().then_some(u32::from(ch))
+}
+
 #[cfg(test)]
 mod tests {
     use crate::event::{KeyEventState, KeyModifiers, MouseButton, MouseEvent};
@@ -1669,5 +1742,95 @@ mod tests {
                 KeyEventKind::Release,
             )))),
         );
+    }
+
+    #[test]
+    fn kitty_printable_dedup_drops_raw_twin_of_csi_u_report() {
+        let mut dedup = KittyPrintableDedup::default();
+        assert!(dedup.push_sequence(b"\x1B[97u"));
+        assert!(!dedup.push_sequence(b"a"));
+        // Pending is consumed after dropping one twin, so a subsequent raw char emits.
+        assert!(dedup.push_sequence(b"a"));
+    }
+
+    #[test]
+    fn kitty_printable_dedup_keeps_raw_doubled_characters() {
+        for sample in ["--version", "~/a//b", "will", "coffee", "aaaa", "1,000,000"] {
+            let mut dedup = KittyPrintableDedup::default();
+            for ch in sample.chars() {
+                let mut buf = [0u8; 4];
+                let bytes = ch.encode_utf8(&mut buf).as_bytes();
+                assert!(
+                    dedup.push_sequence(bytes),
+                    "raw char {ch:?} in {sample:?} must not be dropped"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn kitty_printable_dedup_keeps_consecutive_csi_u_reports() {
+        let mut dedup = KittyPrintableDedup::default();
+        assert!(dedup.push_sequence(b"\x1B[97u"));
+        assert!(dedup.push_sequence(b"\x1B[97u"));
+    }
+
+    #[test]
+    fn kitty_printable_dedup_keeps_twin_after_window_expires() {
+        let mut dedup = KittyPrintableDedup::default();
+        dedup.pending = Some((
+            u32::from('a'),
+            std::time::Instant::now() - std::time::Duration::from_millis(50),
+        ));
+        assert!(dedup.push_sequence(b"a"));
+    }
+
+    #[test]
+    fn kitty_printable_dedup_ignores_modified_typed_control_and_alternate_csi_u() {
+        for non_arming in [
+            &b"\x1B[97;5u"[..],
+            &b"\x1B[97;1:3u"[..],
+            &b"\x1B[13u"[..],
+            &b"\x1B[97:98u"[..],
+            &b"\x1B[u"[..],
+        ] {
+            let mut dedup = KittyPrintableDedup::default();
+            assert!(dedup.push_sequence(non_arming));
+            assert!(dedup.push_sequence(b"a"));
+        }
+    }
+
+    #[test]
+    fn kitty_printable_dedup_matches_del_and_multibyte_utf8_twins() {
+        let mut dedup = KittyPrintableDedup::default();
+        assert!(dedup.push_sequence(b"\x1B[127u"));
+        assert!(!dedup.push_sequence(b"\x7F"));
+
+        let mut dedup = KittyPrintableDedup::default();
+        assert!(dedup.push_sequence(b"\x1B[233u"));
+        assert!(!dedup.push_sequence("é".as_bytes()));
+    }
+
+    #[test]
+    fn kitty_printable_dedup_clears_pending_on_other_sequences_and_reset() {
+        let mut dedup = KittyPrintableDedup::default();
+        assert!(dedup.push_sequence(b"\x1B[97u"));
+        assert!(dedup.push_sequence(b"\x1B[B"));
+        assert!(dedup.push_sequence(b"a"));
+
+        assert!(dedup.push_sequence(b"\x1B[98u"));
+        assert!(dedup.push_sequence(b"a"));
+        assert!(dedup.push_sequence(b"b"));
+
+        assert!(dedup.push_sequence(b"\x1B[99u"));
+        dedup.reset();
+        assert!(dedup.push_sequence(b"c"));
+    }
+
+    #[test]
+    fn kitty_printable_dedup_rejects_multi_character_raw_sequences() {
+        let mut dedup = KittyPrintableDedup::default();
+        assert!(dedup.push_sequence(b"\x1B[97u"));
+        assert!(dedup.push_sequence(b"ab"));
     }
 }

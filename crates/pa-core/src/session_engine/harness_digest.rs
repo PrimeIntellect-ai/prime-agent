@@ -242,7 +242,7 @@ pub fn latest_context_digest_details(messages: &[AgentMessage]) -> Option<Latest
                         .iter()
                         .find_map(|part| match part {
                             UserPart::Text(text) => Some(text.text.as_str()),
-                            UserPart::Image(_) => None,
+                            UserPart::Image(_) | UserPart::Video(_) => None,
                         })
                         .unwrap_or(""),
                 };
@@ -547,7 +547,7 @@ fn loop_user_text(content: &pa_agent::types::UserContent) -> String {
             .iter()
             .filter_map(|part| match part {
                 pa_agent::types::UserPart::Text(text) => Some(text.text.clone()),
-                pa_agent::types::UserPart::Image(_) => None,
+                pa_agent::types::UserPart::Image(_) | pa_agent::types::UserPart::Video(_) => None,
             })
             .collect::<Vec<_>>()
             .join(" "),

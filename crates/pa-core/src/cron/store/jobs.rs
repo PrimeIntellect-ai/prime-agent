@@ -26,11 +26,25 @@ impl AgentCronJobStore {
         jobs
     }
 
+    /// List all stored cron jobs, failing closed on I/O errors or corrupt JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the cron jobs state cannot be read or parsed.
+    pub fn try_list(&self) -> anyhow::Result<Vec<AgentCronJob>> {
+        let mut jobs = self.try_read_jobs()?;
+        jobs.sort_by(|left, right| {
+            compare_optional_iso(left.next_run_at.as_deref(), right.next_run_at.as_deref())
+        });
+        Ok(jobs)
+    }
+
     /// Create a cron job from the input schedule and prompt.
     ///
     /// # Errors
     ///
-    /// Returns an error when the prompt is empty or the schedule text cannot be parsed.
+    /// Returns an error when the prompt is empty, the schedule text cannot be
+    /// parsed, or the cron store cannot be read, locked, or written.
     pub fn create(&self, input: &CreateAgentCronJobInput) -> anyhow::Result<AgentCronJob> {
         let prompt = input.prompt.trim();
         if prompt.is_empty() {
@@ -60,7 +74,7 @@ impl AgentCronJobStore {
             last_error: None,
             run_count: 0,
         };
-        let mut jobs = self.read_jobs();
+        let mut jobs = self.try_read_jobs()?;
         jobs.push(job.clone());
         self.write_jobs(&jobs)?;
         Ok(job)
@@ -71,12 +85,12 @@ impl AgentCronJobStore {
     ///
     /// # Errors
     ///
-    /// Returns an error when the state lock or write fails.
+    /// Returns an error when the state cannot be read, locked, or written.
     pub fn rebind_session_jobs(&self, input: &SessionBinding) -> anyhow::Result<Vec<AgentCronJob>> {
         let target_session_file = resolve_path(&input.session_file);
         let mut rebound_jobs = Vec::new();
         let jobs: Vec<AgentCronJob> = self
-            .read_jobs()
+            .try_read_jobs()?
             .into_iter()
             .map(|job| {
                 if job.active_session_id != input.active_session_id
@@ -119,7 +133,7 @@ impl AgentCronJobStore {
         let target_session_file = input.session_file.as_ref().map(|file| resolve_path(file));
         let mut cancelled = Vec::new();
         let jobs: Vec<AgentCronJob> = self
-            .read_jobs()
+            .try_read_jobs()?
             .into_iter()
             .map(|job| {
                 let matches = input
@@ -158,7 +172,7 @@ impl AgentCronJobStore {
         let now_iso = iso_from_millis(now);
         let mut cancelled = None;
         let jobs: Vec<AgentCronJob> = self
-            .read_jobs()
+            .try_read_jobs()?
             .into_iter()
             .map(|job| {
                 if job.id != id || job.status == JobStatus::Cancelled {
@@ -184,7 +198,7 @@ impl AgentCronJobStore {
     ///
     /// # Errors
     ///
-    /// The current implementation never returns `Err`.
+    /// Returns an error when the state cannot be read, locked, or written.
     pub fn record_run_result(
         &self,
         id: &str,
@@ -194,7 +208,7 @@ impl AgentCronJobStore {
         let now_iso = iso_from_millis(now);
         let mut updated = None;
         let jobs: Vec<AgentCronJob> = self
-            .read_jobs()
+            .try_read_jobs()?
             .into_iter()
             .map(|mut job| {
                 if job.id != id {
@@ -244,7 +258,7 @@ impl AgentCronJobStore {
         let now_iso = iso_from_millis(now);
         let mut updated = None;
         let jobs: Vec<AgentCronJob> = self
-            .read_jobs()
+            .try_read_jobs()?
             .into_iter()
             .map(|mut job| {
                 if job.id != id {
@@ -326,6 +340,28 @@ impl AgentCronJobStore {
         claimed_at: u64,
     ) -> anyhow::Result<Vec<AgentCronDispatch>> {
         self.mutate_states(|state| claim_due_in_state(state, due_at, claimed_at))
+    }
+
+    /// Look up an active claimed job, failing closed on I/O errors or corrupt JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the cron jobs state cannot be read or parsed.
+    pub fn try_get_claimed_job(&self, id: &str) -> anyhow::Result<Option<AgentCronJob>> {
+        for state in self.try_read_states()? {
+            if !state
+                .dispatches
+                .iter()
+                .any(|dispatch| dispatch.job_id == id)
+            {
+                continue;
+            }
+            return Ok(state
+                .jobs
+                .into_iter()
+                .find(|job| job.id == id && job.status == JobStatus::Active));
+        }
+        Ok(None)
     }
 
     pub fn get_claimed_job(&self, id: &str) -> Option<AgentCronJob> {
@@ -447,12 +483,17 @@ impl AgentCronJobStore {
             .find(|job| job.id == id && is_due_job(job, now))
     }
 
-    pub fn next_active_run_at(&self) -> Option<u64> {
-        self.read_jobs()
+    /// Earliest scheduled run timestamp across all active cron jobs.
+    ///
+    /// # Errors
+    /// Returns an error if any cron job store file cannot be read or parsed.
+    pub fn try_next_active_run_at(&self) -> anyhow::Result<Option<u64>> {
+        Ok(self
+            .try_read_jobs()?
             .iter()
             .filter(|job| job.status == JobStatus::Active)
             .filter_map(|job| job.next_run_at.as_deref().and_then(parse_iso_millis))
-            .min()
+            .min())
     }
 }
 
@@ -640,5 +681,106 @@ mod tests {
             .defer_next_run(&job.id, now + 2_000_000)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn corrupt_store_fails_closed_without_clobbering_or_reporting_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jobs.json");
+        let store = AgentCronJobStore::new(path.clone());
+        let now = 1_700_000_000_000;
+        let corrupt = b"{not valid json";
+        std::fs::write(&path, corrupt).unwrap();
+
+        assert!(store.try_list().is_err());
+        assert!(store.try_get_claimed_job("job-1").is_err());
+        assert!(
+            store.create(&input("tick", "every 10m", now)).is_err(),
+            "create must fail closed on corrupt store"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            corrupt,
+            "create must not overwrite corrupt store"
+        );
+        assert!(
+            store.cancel("job-1", now).is_err(),
+            "cancel must fail closed instead of reporting job absent"
+        );
+        assert!(
+            store
+                .cancel_jobs_for_session(
+                    &CancelJobsFilter {
+                        session_id: Some("session-1".to_string()),
+                        ..Default::default()
+                    },
+                    now,
+                )
+                .is_err(),
+            "cancel_jobs_for_session must fail closed"
+        );
+        assert!(
+            store
+                .rebind_session_jobs(&SessionBinding {
+                    active_session_id: "live-2".to_string(),
+                    session_id: "session-1".to_string(),
+                    session_file: "/w/session.jsonl".to_string(),
+                    cwd: "/w".to_string(),
+                })
+                .is_err(),
+            "rebind_session_jobs must fail closed"
+        );
+        assert!(store.claim_due(now, now).is_err());
+        assert!(store.recover_interrupted_dispatches(now).is_err());
+        assert!(store
+            .record_run_result("job-1", &RecordRunOptions::default())
+            .is_err());
+        assert!(store.record_skip_result("job-1", now).is_err());
+        assert!(store.defer_next_run("job-1", now + 60_000).is_err());
+        assert!(store
+            .record_dispatch_result(
+                "dispatch-1",
+                &DispatchResultOptions {
+                    now: Some(now),
+                    outcome: "ran",
+                    error: None,
+                },
+            )
+            .is_err());
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            corrupt,
+            "corrupt file must remain untouched across all mutating operations"
+        );
+    }
+
+    #[test]
+    fn unreadable_store_path_fails_closed_on_mutations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jobs.json");
+        std::fs::create_dir(&path).unwrap();
+        let store = AgentCronJobStore::new(path);
+        let now = 1_700_000_000_000;
+
+        assert!(store.try_list().is_err());
+        assert!(store.try_get_claimed_job("job-1").is_err());
+        assert!(store.create(&input("tick", "every 10m", now)).is_err());
+        assert!(store.cancel("job-1", now).is_err());
+        assert!(store.claim_due(now, now).is_err());
+        assert!(store.recover_interrupted_dispatches(now).is_err());
+    }
+
+    #[test]
+    fn corrupt_single_job_entry_is_not_silently_dropped_on_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jobs.json");
+        let store = AgentCronJobStore::new(path.clone());
+        let now = 1_700_000_000_000;
+        let payload = br#"{"jobs":[{"id":"broken-only-id"}],"dispatches":[]}"#;
+        std::fs::write(&path, payload).unwrap();
+
+        assert!(store.try_list().is_err());
+        assert!(store.create(&input("tick", "every 10m", now)).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
     }
 }

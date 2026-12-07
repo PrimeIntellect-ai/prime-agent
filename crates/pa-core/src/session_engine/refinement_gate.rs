@@ -42,7 +42,8 @@ pub(crate) fn without_refinements(messages: Vec<AgentMessage>) -> Vec<AgentMessa
 }
 
 /// Resolve at every provider request, including tool continuations and retries.
-/// I/O runs off the async worker. Filtering precedes conversion while provenance is typed.
+/// I/O runs off the async worker. Filtering precedes conversion while provenance is typed;
+/// the `images.blockImages` gate applies to the converted provider rows.
 pub(crate) fn convert_to_llm(
     settings: crate::settings::SettingsManager,
 ) -> pa_agent::agent_loop::ConvertToLlmFn {
@@ -50,7 +51,11 @@ pub(crate) fn convert_to_llm(
     std::sync::Arc::new(move |messages| {
         let settings = std::sync::Arc::clone(&settings);
         Box::pin(async move {
-            let enabled = tokio::task::spawn_blocking(move || enabled(Some(&settings))).await?;
+            let (enabled, images_blocked) = tokio::task::spawn_blocking(move || {
+                let live = settings.reopen();
+                (live.get_harness_refinements(), live.get_block_images())
+            })
+            .await?;
             let messages = if enabled {
                 messages
             } else {
@@ -69,7 +74,12 @@ pub(crate) fn convert_to_llm(
                     })
                     .collect()
             };
-            Ok(super::messages::loop_convert_to_llm(messages))
+            let converted = super::messages::loop_convert_to_llm(messages);
+            Ok(if images_blocked {
+                super::image_gate::without_images(converted)
+            } else {
+                converted
+            })
         })
     })
 }
@@ -105,6 +115,32 @@ mod tests {
         assert_eq!(convert(messages.clone()).await.unwrap(), expected);
         settings.set_harness_refinements(true).unwrap();
         assert_eq!(convert(messages).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn live_request_gate_replaces_images_while_images_are_blocked() {
+        use pa_agent::types::{ImageContent, Message, TextContent, UserContent, UserPart};
+        let tmp = tempfile::tempdir().unwrap();
+        let mut settings = SettingsManager::create(tmp.path(), tmp.path().join("agent"));
+        let convert = convert_to_llm(settings.reopen());
+        let user = |part: UserPart| {
+            Message::User(pa_agent::types::UserMessage {
+                content: UserContent::Parts(vec![part]),
+                timestamp: 0,
+            })
+        };
+        let with_image = user(UserPart::Image(ImageContent {
+            data: "aGk=".to_string(),
+            mime_type: "image/png".to_string(),
+        }));
+        let row = vec![pa_agent::types::AgentMessage::Standard(with_image.clone())];
+        assert_eq!(convert(row.clone()).await.unwrap(), vec![with_image]);
+        settings.set_block_images(true).unwrap();
+        let placeholder = user(UserPart::Text(TextContent {
+            text: "Image reading is disabled.".to_string(),
+            text_signature: None,
+        }));
+        assert_eq!(convert(row).await.unwrap(), vec![placeholder]);
     }
 
     #[tokio::test]

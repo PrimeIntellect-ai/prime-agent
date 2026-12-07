@@ -12,7 +12,7 @@ use output::render_output;
 use serde_json::Value;
 
 use super::ipython_details::{
-    format_duration, is_agent_message_receipt, is_edit_confirmation, parse_sent_agent_message,
+    format_duration, is_agent_message_receipt, is_edit_confirmation, is_end_turn_cell,
     read_background_shell, transcript_reads_summary, BackgroundShell, BashCommands, IpythonDetails,
     IpythonError,
 };
@@ -23,7 +23,6 @@ use crate::code_preview::{
     parse_ipython_bash_cell, preview_bash_command, preview_ipython_code, python_statement_lines,
     CodePreviewLanguage,
 };
-use crate::custom_message::AgentMessageDirection;
 use crate::error_summary::{normalize_error_details, summarize_error_details};
 use crate::theme::{Theme, ThemeColor};
 use crate::width::{str_width, truncate_line, wrap_line};
@@ -110,16 +109,41 @@ fn cell_code(card: &ToolCallCard) -> &str {
         .unwrap_or_default()
 }
 
+/// Whether the card is a bare `rlm.end_turn()` cell: turn bookkeeping that
+/// renders no rows (and so takes no spacing) unless it failed.
+pub(crate) fn renders_nothing(card: &ToolCallCard) -> bool {
+    let details = card.result.as_ref().map_or_else(
+        || IpythonDetails::parse(&Value::Null),
+        |result| IpythonDetails::parse(&result.details),
+    );
+    is_hidden_end_turn(card, cell_code(card).trim_end(), &details)
+}
+
+fn is_hidden_end_turn(card: &ToolCallCard, code: &str, details: &IpythonDetails) -> bool {
+    // A failed or aborted end_turn keeps its card: the error is the news.
+    is_end_turn_cell(code)
+        && !matches!(
+            CardStatus::of(card, details),
+            CardStatus::Error | CardStatus::Aborted
+        )
+}
+
 /// Render the ipython cell card: the fixed summary line, the edit
 /// summaries, then the expanded code and output rows when the card's
-/// `detail` is `all`. Edit diff rows and the sent agent messages' bodies
-/// follow the conversation `level`, never a card's own click toggle.
+/// `detail` is `all`. Edit diff rows show when `edit_diffs` is set (the
+/// conversation level's, or a click on the card's diff summary). A bare
+/// `rlm.end_turn()` cell renders no rows.
 #[must_use]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the card render inputs plus its own edit-diff toggle"
+)]
 pub fn render(
     card: &ToolCallCard,
     frame: usize,
     detail: Detail,
     level: Detail,
+    edit_diffs: bool,
     theme: &Theme,
     width: usize,
     show_images: bool,
@@ -130,6 +154,7 @@ pub fn render(
         frame,
         detail,
         level,
+        edit_diffs,
         theme,
         width,
         show_images,
@@ -138,11 +163,16 @@ pub fn render(
     lines.into_lines()
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the card render inputs plus its own edit-diff toggle"
+)]
 pub(super) fn count(
     card: &ToolCallCard,
     frame: usize,
     detail: Detail,
     level: Detail,
+    edit_diffs: bool,
     theme: &Theme,
     width: usize,
     show_images: bool,
@@ -153,6 +183,7 @@ pub(super) fn count(
         frame,
         detail,
         level,
+        edit_diffs,
         theme,
         width,
         show_images,
@@ -161,24 +192,57 @@ pub(super) fn count(
     lines.len()
 }
 
-// One more than clippy's limit: the paint/count sink rides beside the
-// render inputs so both traversals share this single layout.
+/// The card's rows that hold its edit summaries and diff rows (the click
+/// target that toggles the diff rows); empty when the cell edited nothing.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the card render inputs plus its own edit-diff toggle"
+)]
+pub(crate) fn edit_diff_rows(
+    card: &ToolCallCard,
+    frame: usize,
+    detail: Detail,
+    level: Detail,
+    edit_diffs: bool,
+    theme: &Theme,
+    width: usize,
+    show_images: bool,
+) -> std::ops::Range<usize> {
+    layout(
+        card,
+        frame,
+        detail,
+        level,
+        edit_diffs,
+        theme,
+        width,
+        show_images,
+        &mut RowOutput::count(),
+    )
+}
+
+// The paint/count sink rides beside the render inputs so all traversals
+// share this single layout, which returns the edit-diff rows' range.
 #[allow(clippy::too_many_arguments)]
 fn layout(
     card: &ToolCallCard,
     frame: usize,
     detail: Detail,
     level: Detail,
+    edit_diffs: bool,
     theme: &Theme,
     width: usize,
     show_images: bool,
     lines: &mut RowOutput,
-) {
+) -> std::ops::Range<usize> {
     let code = cell_code(card).trim_end();
     let details = card.result.as_ref().map_or_else(
         || IpythonDetails::parse(&Value::Null),
         |result| IpythonDetails::parse(&result.details),
     );
+    if is_hidden_end_turn(card, code, &details) {
+        return 0..0;
+    }
     let background = card
         .result
         .as_ref()
@@ -195,30 +259,22 @@ fn layout(
             code,
         )
     });
-    // Edit summaries, sent-message receipts, and transcript reads show even
-    // when the cell is collapsed; code and output open up only when
-    // expanded. The sent messages are agent messages of their own, so their
-    // bodies follow the conversation level, not a click on the card.
+    // Edit summaries and transcript reads show even when the cell is
+    // collapsed; code and output open up only when expanded. Sent agent
+    // messages render no receipt rows: messaging stays out of the terminal.
     let expanded = detail.tool_output_expanded();
     let has_code = expanded && render_code(lines, code, theme, width);
-    render_diffs(
-        lines,
-        &details.diffs,
-        has_code,
-        level.edit_diffs_expanded(),
-        theme,
-        width,
-    );
-    render_sent_agent_messages(lines, &details, level.tool_output_expanded(), theme, width);
+    let diff_rows = render_diffs(lines, &details.diffs, has_code, edit_diffs, theme, width);
     render_inbox_messages(lines, &details, level, theme, width);
     render_transcript_reads(lines, &details, expanded, theme, width);
     if !expanded {
-        return;
+        return diff_rows;
     }
     render_output(card, &details, lines, has_code, show_images, theme, width);
     // Image blocks render below the card when shown (TS adds these rows
     // for every tool shell).
     lines.images(card.result.as_ref(), show_images, theme);
+    diff_rows
 }
 
 /// The fixed marker + summary line (TS `collapsedLine`).
@@ -544,64 +600,10 @@ fn render_code(lines: &mut RowOutput, code: &str, theme: &Theme, width: usize) -
     true
 }
 
-/// TS `renderSentAgentMessages`: one summary row per sent receipt, the
-/// `╰─`-guttered body only in the expanded view (the TS sent rows are
-/// the receipt summary alone).
-fn render_sent_agent_messages(
-    lines: &mut RowOutput,
-    details: &IpythonDetails,
-    expanded: bool,
-    theme: &Theme,
-    width: usize,
-) {
-    for sent in &details.sent_agent_messages {
-        let Some(sent) = parse_sent_agent_message(sent) else {
-            continue;
-        };
-        if expanded {
-            lines.blank();
-        }
-        let direction = if sent.delivered {
-            AgentMessageDirection::Sent
-        } else {
-            AgentMessageDirection::Queued
-        };
-        // TS: truncateToWidth(summary, max(1, width - 1), "…") then the
-        // one-space `addPlain` margin.
-        lines.push(|| {
-            let summary = crate::custom_message::render::agent_message_summary_line(
-                direction,
-                &sent.counterpart,
-                theme,
-            );
-            let mut row: Line = vec![Span::raw(" ")];
-            row.extend(truncate_line(
-                &summary,
-                width.saturating_sub(1).max(1),
-                "\u{2026}",
-            ));
-            row
-        });
-        if expanded {
-            if lines.is_counting() {
-                lines.add_count(crate::custom_message::agent_message_body_count(
-                    &sent.message,
-                    width,
-                ));
-            } else {
-                for row in
-                    crate::custom_message::render::agent_message_body(&sent.message, theme, width)
-                {
-                    lines.push(|| row);
-                }
-            }
-        }
-    }
-}
-
 /// The messages the cell's `rlm.inbox.read` calls returned, each through the
-/// transcript row renderer of the notice it replaced; like the sent
-/// messages, their bodies follow the conversation level.
+/// transcript row renderer of the notice it replaced. The transcript itself
+/// renders no mail rows; an explicit read shows what the model read, and its
+/// bodies follow the conversation level.
 fn render_inbox_messages(
     lines: &mut RowOutput,
     details: &IpythonDetails,
@@ -634,8 +636,8 @@ fn render_inbox_messages(
     }
 }
 
-/// One summary row for the cell's `rlm.session.messages` reads, shaped like
-/// the sent agent-message rows; the expanded view sets it off from the code.
+/// One summary row for the cell's `rlm.session.messages` reads; the expanded
+/// view sets it off from the code.
 fn render_transcript_reads(
     lines: &mut RowOutput,
     details: &IpythonDetails,

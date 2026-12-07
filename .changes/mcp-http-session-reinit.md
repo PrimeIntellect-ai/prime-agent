@@ -1,0 +1,1 @@
+- Fixed kernel HTTP MCP tool calls failing with "Session not found" after an idle server expires the session: the client now re-initializes the session, refreshes tools, and retries the call once instead of requiring manual `mcp.reload()`.

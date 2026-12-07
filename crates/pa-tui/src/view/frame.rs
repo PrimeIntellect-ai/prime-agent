@@ -211,7 +211,10 @@ impl AgentView {
         // revalidated against THIS frame's click surface.
         if let Some((row, col)) = self.hover_pos {
             match self.click_target_at(row, col) {
-                Some(click::ClickAction::ToggleCardExpansion(_)) => {
+                Some(
+                    click::ClickAction::ToggleCardExpansion(_)
+                    | click::ClickAction::ToggleEditDiffs(_),
+                ) => {
                     if let Some(line) = frame.get_mut(row) {
                         apply_hover_affordance(line, &self.theme);
                     }

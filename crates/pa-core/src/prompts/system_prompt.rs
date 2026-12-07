@@ -100,6 +100,9 @@ pub struct BuildSystemPromptOptions<'a> {
     /// Set when this child runs one factory state: it hands its outputs to
     /// the factory, so it does not reply to the parent.
     pub factory_child: Option<FactoryChild>,
+    /// Whether this child is a refinement child: its parent applies its
+    /// final message as the refinement proposal.
+    pub refine_child: bool,
     /// Whether the session runs without a daemon (no scheduler, no
     /// heartbeat firing). The wake-up facts the daemonless line states
     /// must match the embedding's wiring.
@@ -285,7 +288,9 @@ fn environment_section(options: &BuildSystemPromptOptions) -> String {
         format!("Working directory: {cwd}"),
         format!("Conversation log: {messages_path}"),
     ];
-    lines.push(if options.model_input.contains(&ModelInput::Image) {
+    lines.push(if options.settings.get_block_images() {
+        "Image input: images are disabled by settings; `attach_image` errors.".to_string()
+    } else if options.model_input.contains(&ModelInput::Image) {
         "Image input: this model can see images; `attach_image` loads them into context."
             .to_string()
     } else {
@@ -302,10 +307,10 @@ fn session_role_section(options: &BuildSystemPromptOptions, has_ipython: bool) -
     )];
     if options.daemonless {
         lines.push(if options.can_spawn {
-            "This session has no daemon: heartbeats never fire, and background `bash()` completions wake you with a queued `[bash-done]` turn; the run waits for live background commands and your subagents before it exits. Subagent replies and exit notices still wake you."
+            "This session has no daemon: heartbeats never fire, and background `bash()` completions wake you with a queued completion notice; the run waits for live background commands and your subagents before it exits. Subagent replies and exit notices still wake you."
                 .to_string()
         } else {
-            "This session has no daemon: `rlm.spawn` is unavailable, heartbeats never fire, and background `bash()` completions wake you with a queued `[bash-done]` turn."
+            "This session has no daemon: `rlm.spawn` is unavailable, heartbeats never fire, and background `bash()` completions wake you with a queued completion notice."
                 .to_string()
         });
     }
@@ -313,25 +318,31 @@ fn session_role_section(options: &BuildSystemPromptOptions, has_ipython: bool) -
         let agent_inbox = !options.daemonless && options.settings.get_agent_inbox_enabled();
         if agent_inbox {
             lines.push(
-                "This session has an agent inbox: bash completions, agent messages, child exits, heartbeats, and factory milestones wait in it, and a short `[inbox …]` notice announces new ones. When the notice says messages are waiting, read them with `msgs = await rlm.inbox.read()`. Your own `bash-done` messages need no reply; when nothing else needs action, end the turn silently."
+                "This session has an agent inbox: bash completions, agent messages, child exits, heartbeats, and factory milestones deliver inline at low volume and route to the pull-mode inbox under bursts or large swarms (announced by a `<harness_notice kind=\"inbox\" ...>` wake). When a notice says messages are waiting, read them with `msgs = await rlm.inbox.read()`. Your own `bash-done` messages need no reply; when nothing else needs action, end the turn silently."
                     .to_string(),
             );
         }
-        lines.push(format!(
-            "`await bash(cmd)` waits at most 1 second. If the command is still running, it returns a snapshot: `r.running` is True, `r.exit_code` is None, `r.output` is the output so far, and `r.handle` is the live handle. A completed result has `r.running` False and an integer `r.exit_code`. The command keeps running after a snapshot; end the turn and collect the final result {}.",
-            if agent_inbox {
-                "when its `[inbox …]` notice arrives"
-            } else {
-                "on the `[bash-done]` notification"
+        let bash_wait_lead = match options.settings.get_bash_await_timeout_ms() {
+            Some(ms) if ms % 1_000 == 0 => {
+                let secs = ms / 1_000;
+                let unit = if secs == 1 { "second" } else { "seconds" };
+                format!("`await bash(cmd)` waits up to {secs} {unit} for the command to finish.")
             }
+            Some(ms) => {
+                format!("`await bash(cmd)` waits up to {ms} ms for the command to finish.")
+            }
+            None => "`await bash(cmd)` waits for the command to finish, tightening the wait window when multiple background jobs or subagents are active.".to_string(),
+        };
+        lines.push(format!(
+            "{bash_wait_lead} A completed result returns `BashResult` (`r.running` False, integer `r.exit_code`). If the command is still running when the wait window expires, it returns a `BashSnapshot` (`r.running` is True, `r.exit_code` is None, `r.output` is the output so far, and `r.handle` is the live handle) while the command keeps running; end the turn and wait for the harness completion notice (delivered inline at low volume, or via `rlm.inbox.read()` during high-concurrency bursts)."
         ));
         lines.push(
             if options.daemonless {
                 "Do not run long blocking work in a cell; start long Python work as an asyncio task and check on it in later cells."
             } else if agent_inbox {
-                "Waits inside a cell are fine with `await asyncio.sleep(...)` or by awaiting a handle. Blocking code such as `time.sleep(...)` holds the kernel once the cell is backgrounded, so no other cell can run. A user message or inbox arrival ends the wait early: the cell auto-backgrounds (it keeps running; nothing is killed) and its `[cell-done]` completion notice arrives in the inbox. A cell that outlives its wait budget auto-backgrounds the same way."
+                "Waits inside a cell are fine with `await asyncio.sleep(...)` or by awaiting a handle. Blocking code such as `time.sleep(...)` holds the kernel once the cell is backgrounded, so no other cell can run. A user message or incoming harness notice ends the wait early: the cell auto-backgrounds (it keeps running; nothing is killed) and its completion notice is delivered when it finishes (inline at low volume, or via `rlm.inbox.read()` during bursts). A cell that outlives its wait budget auto-backgrounds the same way."
             } else {
-                "Waits inside a cell are fine with `await asyncio.sleep(...)` or by awaiting a handle. Blocking code such as `time.sleep(...)` holds the kernel once the cell is backgrounded, so no other cell can run. A user message or another incoming message ends the wait early: the cell auto-backgrounds (it keeps running; nothing is killed) and its completion arrives as a `[cell-done]` notification. A cell that outlives its wait budget auto-backgrounds the same way."
+                "Waits inside a cell are fine with `await asyncio.sleep(...)` or by awaiting a handle. Blocking code such as `time.sleep(...)` holds the kernel once the cell is backgrounded, so no other cell can run. A user message or another incoming message ends the wait early: the cell auto-backgrounds (it keeps running; nothing is killed) and its completion notice is delivered directly when it finishes. A cell that outlives its wait budget auto-backgrounds the same way."
             }
             .to_string(),
         );
@@ -359,6 +370,10 @@ fn session_role_section(options: &BuildSystemPromptOptions, has_ipython: bool) -
             );
             lines.push(
                 "- `factory.inputs() -> dict[str, Any]`: this state's bound inputs (and the machine's params) as values".to_string(),
+            );
+        } else if options.refine_child {
+            lines.push(
+                "Your final message is the refinement proposal your parent applies; do not message the parent.".to_string(),
             );
         } else if has_ipython {
             lines.push(
@@ -486,6 +501,7 @@ mod tests {
                 generic_mcp_servers: Vec::new(),
                 rlm_depth: 0,
                 factory_child: None,
+                refine_child: false,
                 daemonless: false,
                 can_spawn: false,
             }
@@ -644,11 +660,11 @@ mod tests {
 
     #[test]
     fn the_cell_wait_line_names_where_the_completion_arrives() {
-        const INBOX: &str = "its `[cell-done]` completion notice arrives in the inbox";
-        const NOTIFICATION: &str = "its completion arrives as a `[cell-done]` notification";
+        const INBOX: &str = "its completion notice is delivered when it finishes (inline at low volume, or via `rlm.inbox.read()` during bursts)";
+        const DIRECT: &str = "its completion notice is delivered directly when it finishes";
         let mut fixture = Fixture::new();
         let inbox = build_system_prompt(&fixture.options());
-        assert!(inbox.contains(INBOX) && !inbox.contains(NOTIFICATION));
+        assert!(inbox.contains(INBOX) && !inbox.contains(DIRECT));
 
         fixture.settings = SettingsManager::in_memory(&crate::settings::Settings {
             agent_inbox: Some(crate::settings::types::AgentInboxSettings {
@@ -659,9 +675,20 @@ mod tests {
         });
         let no_inbox = build_system_prompt(&fixture.options());
         assert!(
-            no_inbox.contains(NOTIFICATION) && !no_inbox.contains(INBOX),
-            "an inbox-disabled session gets the cell-done notification"
+            no_inbox.contains(DIRECT) && !no_inbox.contains(INBOX),
+            "an inbox-disabled session gets direct completion notices"
         );
+    }
+
+    #[test]
+    fn blocked_images_replace_the_vision_line_on_an_image_capable_model() {
+        let mut fixture = Fixture::new();
+        fixture.settings.set_block_images(true).unwrap();
+        let mut options = fixture.options();
+        options.model_input = &[ModelInput::Text, ModelInput::Image];
+        let prompt = build_system_prompt(&options);
+        assert!(prompt.contains("Image input: images are disabled by settings"));
+        assert!(!prompt.contains("this model can see images"));
     }
 
     #[test]

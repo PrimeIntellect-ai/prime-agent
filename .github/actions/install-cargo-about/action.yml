@@ -3,14 +3,23 @@ description: Put the pinned cargo-about release on PATH (assemble_artifacts.py r
 runs:
   using: composite
   steps:
+    - name: Restore cargo-about cache
+      id: cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/cargo-about-0.9.3
+        key: cargo-about-v1-${{ runner.os }}-${{ runner.arch }}-0.9.3
     - name: Download and verify cargo-about
       shell: bash
+      env:
+        CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
       run: |
         set -euo pipefail
         version=0.9.3
         install_dir="${RUNNER_TEMP}/cargo-about-${version}"
         path_entry="${install_dir}"
         hash_check="sha256sum --check --strict"
+        bin_name="cargo-about"
         case "$(uname -s)-$(uname -m)" in
           Linux-x86_64)
             asset=x86_64-unknown-linux-musl
@@ -25,6 +34,7 @@ runs:
           MINGW*-x86_64)
             asset=x86_64-pc-windows-msvc
             sha256=9e2942533ef1c592c4a70bdb384cae1550a3f5fc9ae40379b6662e3d2f16fe02
+            bin_name="cargo-about.exe"
             # Git Bash's tar reads a drive-letter path as a remote host.
             install_dir="$(cygpath -u "${install_dir}")"
             path_entry="$(cygpath -w "${install_dir}")" ;;
@@ -32,12 +42,40 @@ runs:
             echo "::error::no pinned cargo-about build for $(uname -s)-$(uname -m)"
             exit 1 ;;
         esac
-        mkdir -p "${install_dir}"
-        archive="${install_dir}/cargo-about.tar.gz"
-        curl --fail --show-error --silent --location --retry 3 \
-          "https://github.com/EmbarkStudios/cargo-about/releases/download/${version}/cargo-about-${version}-${asset}.tar.gz" \
-          --output "${archive}"
-        echo "${sha256}  ${archive}" | ${hash_check}
-        tar -xzf "${archive}" --directory "${install_dir}" --strip-components=1
-        "${install_dir}/cargo-about" --version
+        if [ "${CACHE_HIT}" != "true" ] || [ ! -x "${install_dir}/${bin_name}" ]; then
+          mkdir -p "${install_dir}"
+          archive="${install_dir}/cargo-about.tar.gz"
+          url="https://github.com/EmbarkStudios/cargo-about/releases/download/${version}/cargo-about-${version}-${asset}.tar.gz"
+          downloaded=false
+          delay=2
+          for attempt in 1 2 3 4 5; do
+            if curl --fail --show-error --silent --location \
+                --retry 5 --retry-delay 2 --retry-all-errors \
+                --connect-timeout 15 --max-time 120 \
+                "${url}" --output "${archive}"; then
+              downloaded=true
+              break
+            fi
+            rm -f "${archive}"
+            if [ "${attempt}" -lt 5 ]; then
+              echo "::warning::cargo-about download attempt ${attempt}/5 failed; retrying in ${delay}s"
+              sleep "${delay}"
+              delay=$((delay * 2))
+            fi
+          done
+          if [ "${downloaded}" != "true" ]; then
+            echo "::error::failed to download cargo-about ${version} (${asset}) after 5 attempts"
+            exit 1
+          fi
+          echo "${sha256}  ${archive}" | ${hash_check}
+          tar -xzf "${archive}" --directory "${install_dir}" --strip-components=1
+          rm -f "${archive}"
+        fi
+        "${install_dir}/${bin_name}" --version
         echo "${path_entry}" >> "${GITHUB_PATH}"
+    - name: Save cargo-about cache
+      if: steps.cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/cargo-about-0.9.3
+        key: cargo-about-v1-${{ runner.os }}-${{ runner.arch }}-0.9.3

@@ -298,9 +298,9 @@ impl Worker {
     /// `refine { instructions?, rollbackId?, global? }` (TS `session.refine`): the
     /// mechanical rollback applies inline (answering its `RefinementResult`); every
     /// planning refinement is the refinement child's — the command spawns it and
-    /// returns immediately (fire-and-wake), and the child's proposal applies on
-    /// its reply's arrival (the reply's wake emits the durable outcome and notice
-    /// rows and the `refine_complete` event).
+    /// returns immediately (fire-and-wake), and the child's proposal applies when
+    /// it settles (the apply emits the durable outcome and notice rows and the
+    /// `refine_complete` event).
     pub(crate) async fn handle_refine(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("refine") {
             return response;
@@ -364,7 +364,7 @@ impl Worker {
             }
         };
         // The spawned child answers immediately; its proposal's outcome rows
-        // and completion event arrive on its reply's wake.
+        // and completion event arrive when it settles.
         if result.get("refinementChildSpawned") == Some(&serde_json::json!(true)) {
             return response_success(None, "refine", Some(result));
         }
@@ -416,14 +416,19 @@ impl Worker {
     }
 
     /// `reload`: re-read the session's live inputs — the MCP manager
-    /// re-reads its settings and auth state. Request auth needs no
-    /// re-read: the live session's stream re-resolves it from the
-    /// credential store on every provider call, so a `/login` from
-    /// another process serves the next request with or without a reload.
-    /// Settings and the model catalog resolve per use and need no
-    /// re-read. The reload touches the MCP auth store, whose snapshot
-    /// takes a blocking lock — it parks on a blocking thread, the same
-    /// posture as `get_mcp_connections`.
+    /// re-reads its settings and auth state, and both model catalog layers
+    /// (provider catalog + the account's scoped Prime Inference snapshot,
+    /// which carries its authorized private routes) force-refresh bypassing
+    /// the 1-hour TTL so `/model` and `rlm.find_models()` immediately see
+    /// newly published models. Request auth needs no re-read: the live
+    /// session's stream re-resolves it from the credential store on every
+    /// provider call, so a `/login` from another process serves the next
+    /// request with or without a reload. Offline or failed catalog fetches
+    /// preserve the last-good snapshot and return a clean non-fatal
+    /// `catalogWarning` note instead of failing the reload. The reload
+    /// touches the MCP auth store, whose snapshot takes a blocking lock —
+    /// it parks on a blocking thread, the same posture as
+    /// `get_mcp_connections`.
     pub(crate) async fn handle_reload(&self) -> DaemonResponse {
         if let Err(response) = self.require_created("reload") {
             return response;
@@ -455,7 +460,29 @@ impl Worker {
                 }
             }
         }
-        response_success(None, "reload", None)
+        let agent_dir = self.config.agent_dir.clone();
+        let models_json = agent_dir.join("models.json");
+        let mut registry = pa_core::models::ModelRegistry::create(
+            pa_core::auth::AuthStorage::create(&agent_dir),
+            models_json,
+        );
+        let before_available: Vec<_> = registry.get_available().into_iter().cloned().collect();
+        let before_payload = crate::model_catalog::catalog_payload(&registry, &before_available);
+
+        let catalog_report = registry.force_refresh_catalog().await;
+        let after_available: Vec<_> = registry.get_available().into_iter().cloned().collect();
+        let after_payload = crate::model_catalog::catalog_payload(&registry, &after_available);
+        if let Some(engine) = &self.agent_engine {
+            engine.replace_rlm_model_registry(std::sync::Arc::new(registry));
+        }
+        if after_payload != before_payload {
+            self.events
+                .send(crate::worker::OutboundFrame::model_catalog_changed());
+        }
+        let data = catalog_report
+            .warning_note()
+            .map(|warning| json!({ "catalogWarning": warning }));
+        response_success(None, "reload", data)
     }
 }
 
@@ -1495,9 +1522,90 @@ mod tests {
         );
     }
 
+    /// Install a tiny loopback HTTP catalog server for `agent_dir` so reload
+    /// unit tests stay hermetic and never reach the public internet.
+    async fn install_hermetic_catalog(agent_dir: &std::path::Path) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let anthropic = pa_models::transports::compiled_models()
+            .iter()
+            .find(|m| m.provider == "anthropic")
+            .expect("compiled anthropic")
+            .clone();
+        let provider_body = json!({
+            "schemaVersion": 1,
+            "models": [{
+                "id": "reload-unit-probe",
+                "name": "reload-unit-probe",
+                "api": anthropic.api,
+                "provider": anthropic.provider,
+                "baseUrl": anthropic.base_url,
+                "reasoning": false,
+                "input": ["text"],
+                "cost": {"input": 1.0, "output": 1.0, "cacheRead": 0.0, "cacheWrite": 0.0},
+                "contextWindow": 128_000,
+                "maxTokens": 4_096,
+            }]
+        })
+        .to_string();
+        let pi_data: Vec<Value> = pa_models::transports::prime_inference_offline_entries()
+            .iter()
+            .map(|m| {
+                json!({
+                    "id": m.id,
+                    "display_name": m.name,
+                    "pricing": {
+                        "input_usd_per_mtok": m.cost.input.as_f64(),
+                        "output_usd_per_mtok": m.cost.output.as_f64(),
+                    },
+                    "specs": {
+                        "context_window": m.context_window,
+                        "max_output_tokens": m.max_tokens,
+                        "supports_reasoning": m.reasoning,
+                        "modalities": {"input": ["text"], "output": ["text"]},
+                    },
+                })
+            })
+            .collect();
+        let pi_body = json!({"data": pi_data}).to_string();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let provider_body = provider_body.clone();
+                let pi_body = pi_body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]);
+                    let body = if head.contains("/catalog") {
+                        provider_body
+                    } else {
+                        pi_body
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let catalog = pa_models::ModelCatalog::with_urls(
+            Some(agent_dir.join("models")),
+            None,
+            &format!("http://127.0.0.1:{port}/catalog"),
+            &format!("http://127.0.0.1:{port}/api/v1"),
+        );
+        pa_core::models::install_catalog(&agent_dir.join("models.json"), Arc::new(catalog));
+    }
+
     #[tokio::test]
     async fn reload_answers_success() {
         let worker = created_worker().await;
+        install_hermetic_catalog(&worker.config.agent_dir).await;
         let response = worker
             .dispatch("reload", &json!({ "activeSessionId": "custom-session" }))
             .await;
@@ -1515,13 +1623,15 @@ mod tests {
         // A TempDir keeps the worker's files from piling up in /tmp.
         let dir = tempfile::TempDir::new().unwrap();
         let dir_path = dir.path().to_path_buf();
+        let agent_dir = dir_path.join("agent");
+        install_hermetic_catalog(&agent_dir).await;
         let config = crate::worker::WorkerConfig {
             socket_path: dir_path.join("worker.sock"),
             supervisor_socket_path: std::path::PathBuf::new(),
             token: "token".to_string(),
             worker_instance_id: String::new(),
             active_session_id: "custom-session".to_string(),
-            agent_dir: dir_path.join("agent"),
+            agent_dir,
             recovery_journal_path: dir_path.join("recovery.jsonl"),
             telemetry_disabled: None,
             script: Some(json!({ "engine": "faux", "responses": ["ack"] })),

@@ -24,7 +24,16 @@ fn cell_card(code: &str, details: Value, is_error: bool, partial: bool) -> ToolC
 
 /// Render a card whose own detail matches the conversation level, with images shown.
 fn render_card(card: &ToolCallCard, detail: Detail) -> Vec<Line> {
-    render(card, 0, detail, detail, &theme(), 100, true)
+    render(
+        card,
+        0,
+        detail,
+        detail,
+        detail.edit_diffs_expanded(),
+        &theme(),
+        100,
+        true,
+    )
 }
 
 fn text_of(line: &Line) -> String {
@@ -120,20 +129,19 @@ fn expanded_error_cell_shows_traceback() {
 }
 
 #[test]
-fn sent_agent_messages_render_below_the_code() {
+fn sent_agent_messages_render_no_receipt_rows() {
+    // Messaging stays out of the terminal: the card keeps its summary and
+    // code, but neither a receipt row nor the receipt dict renders.
     let details = json!({
         "status": "ok",
         "durationMs": 3,
+        "result": "{'id': 'agentmsg_1', 'deliveryStatus': 'delivered'}",
         "sentAgentMessages": [{
             "id": "agentmsg_1",
             "message": "Ping.\nThen report back.",
             "deliveryStatus": "delivered",
             "receiverRole": "parent",
-            "target": {
-                "activeSessionId": "worker-active",
-                "sessionId": "worker-session",
-                "sessionName": "Worker",
-            },
+            "target": { "sessionName": "Worker" },
         }],
     });
     let card = cell_card(
@@ -142,32 +150,21 @@ fn sent_agent_messages_render_below_the_code() {
         false,
         false,
     );
-    let collapsed = render_card(&card, Detail::Overview);
-    let flat: Vec<String> = collapsed.iter().map(text_of).collect();
-    assert_eq!(flat.len(), 2, "top line + receipt summary: {flat:?}");
+    assert_eq!(render_card(&card, Detail::Overview).len(), 1);
+    let flat: Vec<String> = render_card(&card, Detail::All)
+        .iter()
+        .map(text_of)
+        .collect();
     assert!(
-        flat[1]
-            .trim_end()
-            .starts_with(" \u{2709} Agent message \u{b7} \u{2191} Worker"),
+        flat[1].starts_with(" \u{2570}\u{2500} await agent_message.send("),
         "got: {flat:?}"
     );
-    assert!(!flat[1].contains("Ping."), "no body when collapsed");
-
-    let expanded = render_card(&card, Detail::All);
-    let flat: Vec<String> = expanded.iter().map(text_of).collect();
-    let summary = flat
-        .iter()
-        .position(|row| row.contains("Agent message \u{b7} \u{2191} Worker"))
-        .expect("summary row");
-    assert_eq!(flat[summary - 1], "", "blank between code and receipt");
-    assert_eq!(
-        flat[summary].trim_end(),
-        " \u{2709} Agent message \u{b7} \u{2191} Worker"
+    assert!(
+        !flat
+            .iter()
+            .any(|row| row.contains("Agent message") || row.contains("agentmsg_1")),
+        "got: {flat:?}"
     );
-    assert_eq!(flat[summary + 1], " \u{2570}\u{2500} Ping.");
-    assert_eq!(flat[summary + 2], "    Then report back.");
-    assert!(!flat.iter().any(|row| row.contains("agentmsg_1")));
-    assert!(!flat.iter().any(|row| row.contains("deliveryStatus")));
 }
 
 #[test]
@@ -249,7 +246,16 @@ fn inbox_read_messages_render_with_their_transcript_rows() {
 
     for detail in [Detail::Overview, Detail::Details, Detail::All] {
         assert_eq!(
-            count(&card, 0, detail, detail, &theme(), 100, true),
+            count(
+                &card,
+                0,
+                detail,
+                detail,
+                detail.edit_diffs_expanded(),
+                &theme(),
+                100,
+                true
+            ),
             render_card(&card, detail).len(),
             "count matches render at {detail:?}"
         );
@@ -257,51 +263,60 @@ fn inbox_read_messages_render_with_their_transcript_rows() {
 }
 
 #[test]
-fn sent_agent_message_receipts_share_the_viewer_relative_arrow() {
-    // Both receipt kinds render the shared `Agent message` label with
-    // the outgoing `↑` arrow (the operator's 2026-09-25 directive).
-    for delivery in ["delivered", "queued"] {
-        let details = json!({
-            "status": "ok",
-            "sentAgentMessages": [{
-                "id": "agentmsg_2",
-                "message": "Ping.",
-                "deliveryStatus": delivery,
-                "receiverRole": "child",
-                "target": { "activeSessionId": "worker-active", "sessionId": "worker-session" },
-            }],
-        });
-        let card = cell_card("send()", details, false, false);
-        let lines = render_card(&card, Detail::Overview);
-        let text = text_of(&lines[1]);
-        assert!(
-            text.contains("\u{2709} Agent message \u{b7} \u{2191} worker-active"),
-            "got: {text}"
-        );
+fn a_bare_end_turn_cell_renders_no_card() {
+    let done = json!({ "status": "ok", "durationMs": 1 });
+    for code in [
+        "await rlm.end_turn()",
+        "rlm.end_turn()",
+        "  await   rlm.end_turn() ;  # hand back\n",
+        "# done\nawait rlm.end_turn()",
+    ] {
+        let card = cell_card(code, done.clone(), false, false);
+        for detail in [Detail::Overview, Detail::All] {
+            assert_eq!(render_card(&card, detail), Vec::<Line>::new(), "{code:?}");
+            assert_eq!(
+                count(
+                    &card,
+                    0,
+                    detail,
+                    detail,
+                    detail.edit_diffs_expanded(),
+                    &theme(),
+                    100,
+                    true
+                ),
+                0
+            );
+        }
     }
-    let details = json!({
-        "status": "ok",
-        "sentAgentMessages": [{
-            "id": "agentmsg_3",
-            "message": "Ping.",
-            "deliveryStatus": "queued",
-            "target": { "sessionId": "peer-session" },
-        }],
-    });
-    let card = cell_card("send()", details, false, false);
-    let lines = render_card(&card, Detail::Overview);
-    assert!(
-        text_of(&lines[1]).contains("Agent message \u{b7} \u{2191} peer-session"),
-        "got: {}",
-        text_of(&lines[1])
+    for code in [
+        "await rlm.end_turn()\nx = 1",
+        "x = run()\nawait rlm.end_turn()",
+        "if x:\n    pass\nawait rlm.end_turn()",
+        "x = 1; await rlm.end_turn()",
+        "print(1)",
+    ] {
+        let card = cell_card(code, done.clone(), false, false);
+        assert_eq!(render_card(&card, Detail::Overview).len(), 1, "{code:?}");
+    }
+    // A failed or aborted end_turn keeps its card: the error is the news.
+    let failed = cell_card(
+        "await rlm.end_turn()",
+        json!({
+            "status": "error",
+            "error": { "ename": "RuntimeError", "evalue": "unsupported", "traceback": [] },
+        }),
+        true,
+        false,
     );
-    let details = json!({
-        "status": "ok",
-        "sentAgentMessages": [{ "id": "agentmsg_4" }, { "message": 1 }],
-    });
-    let card = cell_card("send()", details, false, false);
-    let lines = render_card(&card, Detail::Overview);
-    assert_eq!(lines.len(), 1, "malformed receipts skipped: {lines:?}");
+    assert_eq!(render_card(&failed, Detail::Overview).len(), 1);
+    let aborted = cell_card(
+        "await rlm.end_turn()",
+        json!({ "status": "aborted", "durationMs": 4 }),
+        false,
+        false,
+    );
+    assert_eq!(render_card(&aborted, Detail::Overview).len(), 1);
 }
 
 #[test]
@@ -351,6 +366,7 @@ fn running_cell_summary_ticks_live_elapsed() {
         0,
         Detail::Overview,
         Detail::Overview,
+        false,
         &theme(),
         100,
         true,
@@ -388,6 +404,7 @@ fn running_cell_long_preview_keeps_live_duration_visible() {
         0,
         Detail::Overview,
         Detail::Overview,
+        false,
         &theme(),
         80,
         true,
@@ -451,6 +468,7 @@ fn aborted_cell_never_renders_done_from_a_stale_exit_code() {
         0,
         Detail::Overview,
         Detail::Overview,
+        false,
         &theme(),
         100,
         true,
@@ -513,7 +531,16 @@ fn shown_image_counts_render_below_the_cell() {
 #[test]
 fn hidden_image_counts_stay_hidden_with_no_rows() {
     let card = image_cell_card();
-    let lines = render(&card, 0, Detail::All, Detail::All, &theme(), 100, false);
+    let lines = render(
+        &card,
+        0,
+        Detail::All,
+        Detail::All,
+        true,
+        &theme(),
+        100,
+        false,
+    );
     let flat: Vec<String> = lines.iter().map(text_of).collect();
     assert!(
         flat.iter().any(|row| row.contains("1 image hidden")),
@@ -601,6 +628,7 @@ fn transcript_reads_render_one_summary_row_below_the_summary() {
             0,
             Detail::Overview,
             Detail::Overview,
+            false,
             &theme(),
             100,
             true,
@@ -614,8 +642,27 @@ fn transcript_reads_render_one_summary_row_below_the_summary() {
         );
         for detail in [Detail::Overview, Detail::All] {
             assert_eq!(
-                count(&card, 0, detail, detail, &theme(), 100, true),
-                render(&card, 0, detail, detail, &theme(), 100, true).len(),
+                count(
+                    &card,
+                    0,
+                    detail,
+                    detail,
+                    detail.edit_diffs_expanded(),
+                    &theme(),
+                    100,
+                    true
+                ),
+                render(
+                    &card,
+                    0,
+                    detail,
+                    detail,
+                    detail.edit_diffs_expanded(),
+                    &theme(),
+                    100,
+                    true
+                )
+                .len(),
                 "the row count matches the painted rows"
             );
         }
@@ -676,13 +723,23 @@ fn edit_diffs_collapse_to_a_file_summary_line_in_overview() {
         0,
         Detail::Overview,
         Detail::Overview,
+        false,
         &theme(),
         40,
         true,
     );
     assert_eq!(trimmed_rows(&lines), summary);
     // A click-expanded card keeps the conversation level's collapsed diff.
-    let toggled = render(&card, 0, Detail::All, Detail::Overview, &theme(), 40, true);
+    let toggled = render(
+        &card,
+        0,
+        Detail::All,
+        Detail::Overview,
+        false,
+        &theme(),
+        40,
+        true,
+    );
     assert!(!trimmed_rows(&toggled)
         .iter()
         .any(|row| row.contains("10 + x = 2")));
@@ -696,6 +753,7 @@ fn edit_diffs_expand_to_numbered_rows_in_details() {
         0,
         Detail::Details,
         Detail::Details,
+        true,
         &theme(),
         40,
         true,
@@ -724,6 +782,7 @@ fn edit_diffs_expand_to_numbered_rows_in_details() {
             0,
             Detail::Details,
             Detail::Details,
+            true,
             &theme(),
             40,
             true
@@ -744,6 +803,7 @@ fn an_aborted_cell_freezes_its_duration_from_card_timestamps() {
         0,
         Detail::Overview,
         Detail::Overview,
+        false,
         &theme(),
         100,
         true,
@@ -753,6 +813,7 @@ fn an_aborted_cell_freezes_its_duration_from_card_timestamps() {
         10,
         Detail::Overview,
         Detail::Overview,
+        false,
         &theme(),
         100,
         true,
@@ -762,4 +823,40 @@ fn an_aborted_cell_freezes_its_duration_from_card_timestamps() {
         "a settled timer never repaints a different duration"
     );
     assert!(text_of(&first[0]).contains("3.0s"), "got: {first:?}");
+}
+
+#[test]
+fn edit_diff_rows_excludes_blank_spacer_below_code() {
+    let card = edit_cell_card();
+    let lines = render(
+        &card,
+        0,
+        Detail::All,
+        Detail::Overview,
+        false,
+        &theme(),
+        60,
+        true,
+    );
+    let diff_rows = edit_diff_rows(
+        &card,
+        0,
+        Detail::All,
+        Detail::Overview,
+        false,
+        &theme(),
+        60,
+        true,
+    );
+    assert!(!diff_rows.is_empty());
+    assert!(
+        text_of(&lines[diff_rows.start]).contains("╰─ src/app.py"),
+        "diff_rows must begin on the edit summary row, got {:?}",
+        text_of(&lines[diff_rows.start])
+    );
+    assert!(
+        text_of(&lines[diff_rows.start - 1]).trim().is_empty(),
+        "the blank spacer row before the summary must sit outside diff_rows, got {:?}",
+        text_of(&lines[diff_rows.start - 1])
+    );
 }

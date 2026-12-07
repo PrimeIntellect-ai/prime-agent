@@ -113,23 +113,36 @@ pub fn working_icon(frame: usize) -> &'static str {
 }
 
 /// Render one tool-call card through its tool shell. `detail` is the card's own level (a click
-/// flips it); `level` is the conversation level, which the python card's edit diffs and sent
-/// agent messages follow. `show_images` (the `terminal.showImages` setting) renders metadata
-/// rows or `[Image: ...]` placeholders.
+/// flips it); `level` is the conversation level, which the python card's expanded output and
+/// transcript reads follow; `edit_diffs` shows the python card's edit diff rows (the level's,
+/// or a click's flip). `show_images` (the `terminal.showImages` setting) renders metadata rows
+/// or `[Image: ...]` placeholders.
 #[must_use]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the card render inputs plus its own edit-diff toggle"
+)]
 pub fn render_tool_card(
     card: &ToolCallCard,
     frame: usize,
     detail: Detail,
     level: Detail,
+    edit_diffs: bool,
     theme: &Theme,
     width: usize,
     show_images: bool,
 ) -> Vec<Line> {
     let mut rows = match card.name.as_str() {
-        name if pa_types::ai::is_python_tool_name(name) => {
-            ipython::render(card, frame, detail, level, theme, width, show_images)
-        }
+        name if pa_types::ai::is_python_tool_name(name) => ipython::render(
+            card,
+            frame,
+            detail,
+            level,
+            edit_diffs,
+            theme,
+            width,
+            show_images,
+        ),
         "bash" => bash::render(card, frame, detail, theme, width, show_images),
         _ => generic::render(card, frame, detail, theme, width, show_images),
     };
@@ -370,20 +383,38 @@ fn eligible_images(
         })
 }
 
+/// Whether the card renders no rows at all (a bare `rlm.end_turn()` python cell): the
+/// transcript spacing treats it as absent.
+pub(crate) fn renders_nothing(card: &ToolCallCard) -> bool {
+    pa_types::ai::is_python_tool_name(&card.name) && ipython::renders_nothing(card)
+}
+
 /// Exact row geometry for every tool shell without painting output rows.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the card render inputs plus its own edit-diff toggle"
+)]
 pub(crate) fn count_tool_card(
     card: &ToolCallCard,
     frame: usize,
     detail: Detail,
     level: Detail,
+    edit_diffs: bool,
     theme: &Theme,
     width: usize,
     show_images: bool,
 ) -> usize {
     match card.name.as_str() {
-        name if pa_types::ai::is_python_tool_name(name) => {
-            ipython::count(card, frame, detail, level, theme, width, show_images)
-        }
+        name if pa_types::ai::is_python_tool_name(name) => ipython::count(
+            card,
+            frame,
+            detail,
+            level,
+            edit_diffs,
+            theme,
+            width,
+            show_images,
+        ),
         "bash" => bash::count(card, frame, detail, theme, width, show_images),
         _ => generic::count(card, frame, detail, theme, width, show_images),
     }

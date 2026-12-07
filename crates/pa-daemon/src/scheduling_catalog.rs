@@ -609,25 +609,40 @@ impl Supervisor {
                 .await;
             if !owned_elsewhere {
                 let store = Self::passive_job_store(&passive.info);
-                // A passive row that cannot be managed falls through to the live-worker route.
-                if let Ok(Some(heartbeat)) = store.manage_heartbeat(
+                // A passive row that cannot be managed falls through to the live-worker route;
+                // a corrupt or unreadable store fails closed with its error.
+                match store.manage_heartbeat(
                     active_session_id,
                     job_id,
                     heartbeat_manage_action(action),
                     crate::util::now_ms(),
                 ) {
-                    self.broadcast_heartbeats_changed();
-                    return (
-                        vec![response_line(&response_success(
-                            Some(command_id),
-                            type_name,
-                            Some(json!({
-                                "heartbeat": serde_json::to_value(&heartbeat)
-                                    .unwrap_or(Value::Null),
-                            })),
-                        ))],
-                        false,
-                    );
+                    Ok(Some(heartbeat)) => {
+                        self.broadcast_heartbeats_changed();
+                        return (
+                            vec![response_line(&response_success(
+                                Some(command_id),
+                                type_name,
+                                Some(json!({
+                                    "heartbeat": serde_json::to_value(&heartbeat)
+                                        .unwrap_or(Value::Null),
+                                })),
+                            ))],
+                            false,
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        return (
+                            vec![response_line(&response_failure(
+                                Some(command_id),
+                                type_name,
+                                &error.to_string(),
+                                None,
+                            ))],
+                            false,
+                        );
+                    }
                 }
             }
         }

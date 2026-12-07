@@ -433,7 +433,7 @@ fn user_text(message: &pa_agent::types::Message) -> String {
             .iter()
             .filter_map(|part| match part {
                 pa_agent::types::UserPart::Text(text) => Some(text.text.clone()),
-                pa_agent::types::UserPart::Image(_) => None,
+                pa_agent::types::UserPart::Image(_) | pa_agent::types::UserPart::Video(_) => None,
             })
             .collect::<Vec<_>>()
             .join(" "),
@@ -932,6 +932,49 @@ async fn a_busy_streaming_image_delivery_never_touches_the_router() {
     session.agent().abort();
     session.agent().wait_for_idle().await;
     let _ = held.await;
+}
+
+#[tokio::test]
+async fn blocked_images_refuse_primary_and_batched_image_prompts_at_admission() {
+    let mut session = scripted_session().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut settings = crate::settings::SettingsManager::create(tmp.path(), tmp.path());
+    settings.set_block_images(true).unwrap();
+    session.refinement_settings = Some(settings);
+    let image = pa_agent::types::ImageContent {
+        data: "aGk=".to_string(),
+        mime_type: "image/png".to_string(),
+    };
+    let primary = session
+        .prompt_with_images(
+            "describe this",
+            vec![image.clone()],
+            PromptOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        primary.to_string(),
+        super::image_gate::IMAGES_BLOCKED_MESSAGE
+    );
+    let batched = session
+        .prompt(
+            "text only",
+            PromptOptions {
+                batch: vec![PromptBatchRow {
+                    text: "and this".to_string(),
+                    images: vec![image],
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        batched.to_string(),
+        super::image_gate::IMAGES_BLOCKED_MESSAGE
+    );
+    assert!(session.agent().state().await.messages.is_empty());
 }
 
 /// The comparison covers the whole request - system prompt, tools, and

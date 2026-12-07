@@ -223,8 +223,6 @@ impl AgentView {
             | ChatEntry::InjectedPrompt(_)
             | ChatEntry::RefinementOutcome(_)
             | ChatEntry::CustomPanel(_) => true,
-            // A collapsed run's counter line counts the notices AFTER its head.
-            ChatEntry::InboxNotice(_) => false,
             ChatEntry::Assistant(message) => !message.streaming,
             ChatEntry::Tool(card) => {
                 !matches!(
@@ -262,9 +260,6 @@ impl AgentView {
             | ChatEntry::CompactionSummary { .. } => !first,
             ChatEntry::AgentMessage(_) | ChatEntry::ShellCompletion(_) | ChatEntry::Tool(_) => {
                 self.conversation_leading(index, self.entry_detail(index).tool_output_expanded())
-            }
-            ChatEntry::InboxNotice(_) => {
-                self.conversation_leading(index, self.inbox_run_expanded(index))
             }
             // The bash card's own mount rule (TS `Spacer(1)` unless the
             // chat's last child is an agent message).
@@ -306,8 +301,8 @@ impl AgentView {
         let mut offsets = Vec::with_capacity(self.chat.len() + 1);
         offsets.push(splash.len());
         let mut first = true;
-        let mut preceded_by_tool_activity = false;
         for (index, entry) in self.chat.iter().enumerate() {
+            let preceded_by_tool_activity = self.preceded_by_tool_activity(index);
             let spacing = self.entry_spacing(index, entry, first, preceded_by_tool_activity);
             let cacheable = Self::entry_cacheable(entry);
             let cached_height = self.entry_heights[index][detail]
@@ -318,9 +313,8 @@ impl AgentView {
                 self.entry_heights[index][detail] = Some((spacing, count));
             }
             offsets.push(offsets.last().copied().unwrap_or(0) + count);
-            // TS `precededByToolActivity` = the compact set.
-            preceded_by_tool_activity = Self::is_compact_neighbor(entry);
-            first = false;
+            // A zero-row card (a bare `rlm.end_turn()` cell) does not start the transcript.
+            first = first && Self::renders_nothing(entry);
         }
         let tail = self.render_transcript_tail(width);
         let total = offsets.last().copied().unwrap_or(splash.len()) + tail.len();
@@ -463,7 +457,14 @@ impl AgentView {
             // The entry's visible span feeds the click surface's window
             // map — bounded by the rows on screen.
             if from < rows.len() {
-                self.click.record_window_section(index, from, rows.len());
+                let edit_diff_rows = self.entry_edit_diff_rows(index);
+                self.click.record_window_section(
+                    index,
+                    start.saturating_sub(offset),
+                    from,
+                    rows.len(),
+                    edit_diff_rows,
+                );
             }
         }
         Self::slice_rows(

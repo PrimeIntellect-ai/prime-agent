@@ -228,7 +228,7 @@ async fn a_delivery_consumes_what_it_shows_and_leaves_counted_items_waiting() {
     assert!(
         text.contains(
             "3 new bash-done messages; 2 shown below and marked read; total waiting: 1. \
-             Read them with msgs = await rlm.inbox.read().\n\n\
+             Call `await rlm.inbox.read()` to drain waiting messages.\n\n\
              [bash-done pid:2 exit:0]\n[bash-done pid:3 exit:0]"
         ),
         "{text}"

@@ -17,7 +17,6 @@ mod flush;
 mod frame;
 mod geometry;
 mod handoff;
-mod inbox_run;
 mod layout;
 pub(crate) mod lazy;
 mod panels;
@@ -175,9 +174,8 @@ pub struct AgentView {
     /// Entries whose card a click flipped away from the level's
     /// tool-output expansion (see `view/expansion.rs`).
     toggled_cards: std::collections::BTreeSet<usize>,
-    /// The inbox-notice run head of each chat entry, filled lazily from the
-    /// front (see `view/inbox_run.rs`); a mutation at an index truncates it there.
-    inbox_run_heads: std::cell::RefCell<Vec<usize>>,
+    /// Entries whose edit diff rows a click flipped away from the level's edit-diff expansion.
+    toggled_diffs: std::collections::BTreeSet<usize>,
     /// Per-assistant-entry markdown block caches: a streaming message re-renders every frame, so
     /// settled blocks replay from the cache. `RefCell` because the layout pass borrows immutably.
     md_caches:
@@ -236,10 +234,35 @@ fn chunk_selection(
 }
 
 impl AgentView {
-    /// Agent messages, tool calls, bash executions, shell completions, and
-    /// the inbox notices render flush against each other.
+    /// Agent messages, tool calls, bash executions, and shell completions
+    /// render flush against each other.
     pub(super) fn is_compact_neighbor(entry: &ChatEntry) -> bool {
         entry.is_envelope_row() || matches!(entry, ChatEntry::BashExecution(_))
+    }
+
+    /// TS `precededByToolActivity`: the nearest entry before `index` that renders rows is
+    /// a compact neighbor.
+    pub(super) fn preceded_by_tool_activity(&self, index: usize) -> bool {
+        self.chat[..index]
+            .iter()
+            .rev()
+            .find(|entry| !Self::renders_nothing(entry))
+            .is_some_and(Self::is_compact_neighbor)
+    }
+
+    /// The entry paints at the transcript's top: no entry before it renders rows.
+    pub(super) fn paints_first(&self, index: usize) -> bool {
+        self.chat[..index]
+            .iter()
+            .rev()
+            .find(|entry| !Self::renders_nothing(entry))
+            .is_none()
+    }
+
+    /// A tool card with no rows (a bare `rlm.end_turn()` cell): the spacing rules look
+    /// through it as if it were absent.
+    pub(super) fn renders_nothing(entry: &ChatEntry) -> bool {
+        matches!(entry, ChatEntry::Tool(card) if crate::tool_card::renders_nothing(card))
     }
 
     /// One paste routed by the open overlay: the overlay's own input takes it, the input-less
@@ -382,7 +405,7 @@ impl AgentView {
             sparse_enabled: true,
             sparse_entries: std::collections::BTreeSet::new(),
             toggled_cards: std::collections::BTreeSet::new(),
-            inbox_run_heads: std::cell::RefCell::new(Vec::new()),
+            toggled_diffs: std::collections::BTreeSet::new(),
             md_caches: std::cell::RefCell::new(std::collections::HashMap::new()),
             layout_width: 0,
             layout_options: None,
@@ -432,7 +455,7 @@ impl AgentView {
         self.md_caches.borrow_mut().remove(&index);
         self.sparse_entries.remove(&index);
         self.toggled_cards.remove(&index);
-        self.inbox_run_heads.get_mut().truncate(index);
+        self.toggled_diffs.remove(&index);
         self.entry_heights.pop();
         self.entry_layout.pop();
         self.chat.pop()
@@ -521,10 +544,8 @@ impl AgentView {
         }
         let mut entry = item_to_entry(item);
         if let ChatEntry::BashExecution(card) = &mut entry {
-            card.suppress_leading_space = matches!(
-                self.chat.last(),
-                Some(ChatEntry::AgentMessage(_) | ChatEntry::InboxNotice(_))
-            );
+            card.suppress_leading_space =
+                matches!(self.chat.last(), Some(ChatEntry::AgentMessage(_)));
         }
         self.push_entry(entry);
     }
@@ -614,20 +635,16 @@ impl AgentView {
             .iter()
             .filter_map(|i| shift(*i))
             .collect();
-        // A toggled run head the splice removes hands its expansion to the
-        // run's first surviving notice.
-        let orphaned_runs = self.toggled_cards.range(range.clone()).any(|&index| {
-            matches!(self.chat[index], ChatEntry::InboxNotice(_))
-                && self.inbox_run(index).end > range.end
-        });
         self.toggled_cards = self
             .toggled_cards
             .iter()
             .filter_map(|i| shift(*i))
             .collect();
-        if orphaned_runs {
-            self.toggled_cards.insert(range.start + inserted);
-        }
+        self.toggled_diffs = self
+            .toggled_diffs
+            .iter()
+            .filter_map(|i| shift(*i))
+            .collect();
         self.entry_layout.splice(
             range.clone(),
             std::iter::repeat_n([None, None, None], inserted),
@@ -636,9 +653,7 @@ impl AgentView {
             range.clone(),
             std::iter::repeat_n([None, None, None], inserted),
         );
-        self.inbox_run_heads.get_mut().truncate(range.start);
         self.chat.splice(range, entries);
-        self.follow_inbox_run_heads();
     }
 
     /// The first and last chat entries the last frame showed.
@@ -658,7 +673,7 @@ impl AgentView {
         self.sparse_enabled = true;
         self.sparse_entries.clear();
         self.toggled_cards.clear();
-        self.inbox_run_heads.get_mut().clear();
+        self.toggled_diffs.clear();
         self.sparse_window = None;
         self.chat.clear();
         self.entry_layout.clear();

@@ -56,7 +56,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # The pinned SHA is the toolchain pin: this action version has no
@@ -90,7 +90,7 @@ jobs:
     outputs:
       sha: ${{ steps.resolve.outputs.sha }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Resolve prime-agent-catalog main
@@ -160,7 +160,7 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends \
             build-essential curl ca-certificates python3 git binutils
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Trust the mounted checkout for release packaging
@@ -173,7 +173,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # The glibc235 marker scopes the cache to the Ubuntu 22.04 build
           # baseline: cargo fingerprints do not encode the host libc, so a
@@ -292,7 +292,7 @@ jobs:
           cat "target/${{ matrix.target }}/src-dist/manifest.json"
       - name: Upload the source tarball artifacts
         if: matrix.target == 'x86_64-unknown-linux-gnu' && !contains(github.ref_name, '-')
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: artifacts-source
           path: |
@@ -304,7 +304,7 @@ jobs:
         # The glob carries the decoder alongside the payload files — it is
         # a workflow artifact, never a tarball member: assemble never stages
         # it and hard-fails if one appears.
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: artifacts-${{ matrix.target }}
           path: |
@@ -347,7 +347,7 @@ jobs:
       # assembler additionally enforces plain-file payloads.
       COPYFILE_DISABLE: "1"
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # The pinned SHA is the toolchain pin: this action version has no
@@ -356,7 +356,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}
       # Only the shipped binary links here: the job packages `prime-agent`
@@ -418,7 +418,7 @@ jobs:
             --candidate "${archives[0]}" \
             --report "target/${{ matrix.target }}/dist/legacy-upgrade.json"
       - name: Upload artifacts
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: artifacts-${{ matrix.target }}
           path: |
@@ -455,7 +455,7 @@ jobs:
           - target: x86_64-pc-windows-msvc
             runs-on: windows-2022
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # The pinned SHA is the toolchain pin: this action version has no
@@ -464,9 +464,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}
+          save-if: false
       # The Windows runner images ship `python` (python3 is not a stable alias
       # there); the release scripts run under whichever spelling exists.
       - name: Resolve the Python interpreter
@@ -483,9 +484,26 @@ jobs:
       # whose dev builds stay dynamic; cargo's unit fingerprints carry
       # RUSTFLAGS, so a cache restored from the dynamic-link era rebuilds
       # instead of reusing a dynamically linked tree.
+      - name: Exclude build paths from Windows Defender
+        shell: pwsh
+        run: |
+          $paths = @(
+            "${{ github.workspace }}",
+            "${{ github.workspace }}\target",
+            "$env:USERPROFILE\.cargo"
+          )
+          foreach ($p in $paths) {
+            try {
+              Add-MpPreference -ExclusionPath $p -ErrorAction Stop
+              Write-Host "Excluded from Defender: $p"
+            } catch {
+              Write-Warning "Skipping Defender exclusion for ${p}: $_"
+            }
+          }
       - name: Build (release, locked)
         env:
           RUSTFLAGS: -C target-feature=+crt-static
+          CARGO_PROFILE_RELEASE_DEBUG: "0"
         run: cargo build --release --locked --target ${{ matrix.target }} -j 4 -p pa-cli --bin prime-agent
       - name: "Livecheck gate: --version prints the tag version"
         shell: bash
@@ -522,7 +540,7 @@ jobs:
             --out-dir "target/${{ matrix.target }}/dist"
           cat "target/${{ matrix.target }}/dist/manifest.json"
       - name: Upload artifacts
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: artifacts-${{ matrix.target }}
           path: |
@@ -559,7 +577,7 @@ jobs:
       actions: read
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Resolve the continuous run that built this beta's parent
@@ -597,7 +615,7 @@ jobs:
           echo "parent=${parent}" >> "${GITHUB_OUTPUT}"
           echo "run-id=${run_id}" >> "${GITHUB_OUTPUT}"
       - name: Download the continuous build's artifacts (by run id)
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           run-id: ${{ steps.resolve.outputs.run-id }}
           github-token: ${{ github.token }}
@@ -620,25 +638,25 @@ jobs:
             --expect-commit "${{ steps.resolve.outputs.parent }}" \
             --out-dir restamped
       - name: Upload the restamped set as this run's build artifacts
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: artifacts-aarch64-apple-darwin
           path: restamped/artifacts-aarch64-apple-darwin/*
           if-no-files-found: error
       - name: Upload the restamped set as this run's build artifacts (aarch64-unknown-linux-gnu)
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: artifacts-aarch64-unknown-linux-gnu
           path: restamped/artifacts-aarch64-unknown-linux-gnu/*
           if-no-files-found: error
       - name: Upload the restamped set as this run's build artifacts (x86_64-apple-darwin)
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: artifacts-x86_64-apple-darwin
           path: restamped/artifacts-x86_64-apple-darwin/*
           if-no-files-found: error
       - name: Upload the restamped set as this run's build artifacts (x86_64-unknown-linux-gnu)
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: artifacts-x86_64-unknown-linux-gnu
           path: restamped/artifacts-x86_64-unknown-linux-gnu/*
@@ -679,12 +697,12 @@ jobs:
       # Checkout is isolated under verification-source and is used ONLY for
       # trusted promotion checks. The build input remains downloaded artifacts;
       # there is no rebuild and no source in the artifact staging tree.
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           path: verification-source
       - name: Download all build artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: incoming
       # actions/download-artifact@v8 places a single artifact's files directly
@@ -818,7 +836,8 @@ jobs:
           case "$RELEASE_VERSION" in *-beta*) channel=beta ;; esac
           # Keep a working TS fallback when an existing npm installation
           # cannot run the native target. The packer verifies its pinned hash.
-          curl --fail --location --silent --show-error --retry 3 \
+          curl --fail --location --silent --show-error \
+            --retry 5 --retry-delay 2 --retry-all-errors \
             https://pub-728493de92a943e2a9b2d17b4719f318.r2.dev/releases/v0.9.8/prime-agent-0.9.8.tgz \
             --output /tmp/prime-agent-typescript-fallback.tgz
           python3 verification-source/scripts/release/npm_bridge.py \
@@ -926,7 +945,7 @@ jobs:
           print(f"channel manifest {out.name}: {document['version']}, {len(rows)} artifacts")
           PY
       - name: Install syft
-        uses: anchore/sbom-action/download-syft@3ad7283483fc7af8ff2b4ea19663c2d5ca935e26 # v0.24.2
+        uses: ./verification-source/.github/actions/install-syft
       - name: Generate SPDX SBOM per target (unpacked artifact tree)
         run: |
           set -euo pipefail
@@ -1213,7 +1232,7 @@ jobs:
       # [reserved] Apple notarization step goes here once certificates land:
       # sign + notarize each darwin tarball's inner binary before attach.
       - name: Attest build provenance (SLSA)
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             release-out/prime-agent-*.tar.gz
@@ -1221,7 +1240,7 @@ jobs:
             release-out/*.debug.gz
       - name: Attach to GitHub release
         if: ${{ !contains(github.ref_name, '-') }}
-        uses: softprops/action-gh-release@153bb8e04406b158c6c84fc1615b65b24149a1fe # v2.6.1
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ github.ref_name }}
           name: ${{ github.ref_name }}
@@ -1235,7 +1254,7 @@ jobs:
             release-out/*.json
       - name: Upload the nightly refresh payload (the rolling release step consumes it)
         if: contains(github.ref_name, '-')
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nightly-refresh-payload
           path: |
@@ -1281,20 +1300,21 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/release
       - name: Download the nightly refresh payload
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nightly-refresh-payload
           path: release-out
       - name: Refresh the rolling nightly release
         env:
           GH_TOKEN: ${{ github.token }}
-          # gh resolves the repo from the git remote - absent: this job never
-          # checks out - or GH_REPO, and never from GITHUB_REPOSITORY, so
-          # without this row every `gh release ...` call below dies with
-          # "failed to run git: not a git repository" (probe-pinned: the gate
-          # fix alone let the job run and its first gh call failed exactly
-          # so).
+          # Keep GH_REPO explicit so gh calls never depend on git remote
+          # discovery (and local workflow tests can run this step outside a git
+          # checkout).
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
@@ -1325,6 +1345,7 @@ jobs:
           if gh release view nightly --json assets > "$state/release.json"; then
             jq -e '.assets | type == "array" and all(.[]; .name | type == "string")' "$state/release.json" >/dev/null
             jq -r '.assets[].name' "$state/release.json" > "$state/assets"
+            current=""
             # The newest-wins guard protects the CURRENT beta.json, and it
             # fails CLOSED: a release that carries a beta.json we cannot read
             # is never clobbered (Bugbot: a discarded download failure fell
@@ -1387,6 +1408,14 @@ jobs:
                 exit 0
               fi
             fi
+            # Prune old versioned beta assets BEFORE uploading so the rolling
+            # release stays well below GitHub's hard 1,000-asset cap and
+            # self-heals even if it is already at the cap.
+            python3 scripts/release/prune_nightly_assets.py \
+              --repo "$GH_REPO" \
+              --tag nightly \
+              --target-version "$RELEASE_VERSION" \
+              --current-version "$current"
             gh release upload nightly \
               release-out/prime-agent-*.tar.gz \
               release-out/prime-agent-*.tgz \

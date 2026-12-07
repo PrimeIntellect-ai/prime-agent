@@ -1,0 +1,1 @@
+- Emitted reusable system guidance as an initial `developer` input item instead of top-level `instructions` for GPT-6.2 `openai-codex-responses` requests so the prefix stays eligible for prompt caching.
