@@ -34,7 +34,8 @@ pub(crate) use queue::{
     admit_kernel_notice, checkpoint_queue_recovery, clear_withdrawn_progress_note,
     consume_shown_inbox_items_locked, continues_session_work,
     deliver_inbox_arrival_row_for_route_locked, enqueue_priority, gather_delivery_batch,
-    parse_custom_message, parse_prompt_images, queue_lanes, queued_bash_completion_notices,
+    is_background_wake, parse_custom_message, parse_prompt_images, queue_lanes,
+    queued_bash_completion_notices,
     queued_cell_completion_deliveries, refresh_inbox_wake_rows_locked, restore_queue_snapshot,
     restored_turn_policy, row_wakes_a_cell, withdraw_bash_completion_notice,
     withdraw_drained_inbox_notice, QueueCheckpoint, QueueLanes, QueuedItem, TurnPolicy, TurnSettle,
@@ -357,14 +358,21 @@ impl Worker {
         let core = Arc::new(Mutex::new(core));
         // TS `_steeringStopPending`: a queued steer stops the running turn
         // at its next boundary — the follow-up lane never stops the run.
+        // A background wake row (a detached bash or cell completion
+        // notice, T-0307) is the one exception: it only continues the
+        // session's own work, so counting it cut a running turn at its
+        // post-tool-call boundary and an ACP prompt settled `end_turn`
+        // over a tool-call-only final message — the split-turn
+        // `h = bash(...)` / `await h` pattern's empty root reply. The
+        // wake delivers at the turn's natural end instead.
         let queued_steering_probe: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>> = Some({
             let core = Arc::clone(&core);
             std::sync::Arc::new(move || {
-                !core
-                    .lock()
+                core.lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .steering
-                    .is_empty()
+                    .iter()
+                    .any(|item| !is_background_wake(item))
             })
         });
         // Shared worker recovery journal: the turn runner persists queue

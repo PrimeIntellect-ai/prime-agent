@@ -554,7 +554,7 @@ pub(crate) fn admit_kernel_notice(
             message: content,
             custom_message: Some(crate::session_commands::custom_message_value(&row)),
             agent_message: None,
-            queue_key: None,
+            queue_key: Some(KERNEL_NOTICE_QUEUE_KEY.to_string()),
             admission_id: None,
             images: Vec::new(),
             done: None,
@@ -582,6 +582,11 @@ pub(crate) fn admit_kernel_notice(
 /// queued short row covers every arrival of the busy window (a later
 /// arrival replaces it instead of stacking).
 pub(crate) const INBOX_ARRIVAL_QUEUE_KEY: &str = "inbox:arrival";
+/// The marker of a queued kernel-notice row (a detached bash or cell
+/// completion wake admitted by [`admit_kernel_notice`]): the row only
+/// continues the session's own work, so a running turn must not stop
+/// for it at its post-tool-call boundary (T-0307).
+pub(crate) const KERNEL_NOTICE_QUEUE_KEY: &str = "kernel:notice";
 /// The coalescing key of the periodic unread reminder.
 pub(crate) const INBOX_REMINDER_QUEUE_KEY: &str = "inbox:reminder";
 
@@ -595,10 +600,24 @@ pub(crate) fn continues_session_work(item: &QueuedItem) -> bool {
         && match item.queue_key.as_deref() {
             Some(key) => matches!(
                 key,
-                AUTONOMOUS_QUEUE_KEY | INBOX_ARRIVAL_QUEUE_KEY | INBOX_REMINDER_QUEUE_KEY
+                AUTONOMOUS_QUEUE_KEY
+                    | INBOX_ARRIVAL_QUEUE_KEY
+                    | INBOX_REMINDER_QUEUE_KEY
+                    | KERNEL_NOTICE_QUEUE_KEY
             ),
             None => item.custom_message.is_some(),
         }
+}
+
+/// A queued background wake row: a kernel notice (a detached bash or
+/// cell completion) that only continues the session's own work. It
+/// never brings a new delivery, so it must not stop a running turn at
+/// its post-tool-call boundary — it delivers at the turn's natural end
+/// instead.
+pub(crate) fn is_background_wake(item: &QueuedItem) -> bool {
+    item.admission_id.is_none()
+        && item.agent_message.is_none()
+        && item.queue_key.as_deref() == Some(KERNEL_NOTICE_QUEUE_KEY)
 }
 
 /// Admit one inbox arrival (the daemon's inbox routing of a

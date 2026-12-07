@@ -1,0 +1,1 @@
+- Fix ACP prompts terminating with an empty reply when a `bash` handle is awaited across prompt turns (T-0307): a queued kernel-notice wake row (a detached bash or cell completion) no longer stops a running turn at its post-tool-call boundary, so the prompt's turn runs to the model's text answer and the notice delivers at the turn's natural end instead.
