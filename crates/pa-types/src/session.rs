@@ -241,21 +241,18 @@ pub struct CustomEntry {
     pub custom_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<Value>,
-    #[serde(flatten)]
-    pub rest: JsonMap,
 }
 
 /// `type: "child_usage_attributed"`: a legacy RLM child usage delta folded
 /// into a parent assistant message. Read for old transcripts; never written.
+/// Extra fields old writers recorded (the `origin` label) survive verbatim
+/// in [`EntryBase::rest`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChildUsageAttributionEntry {
     pub target_id: String,
     pub child_usage: Usage,
     pub aggregate_usage: Usage,
-    /// Fields old writers recorded (the `origin` label), kept verbatim.
-    #[serde(flatten)]
-    pub rest: JsonMap,
 }
 
 /// `type: "label"`: a tree-node label set from the UI.
@@ -335,8 +332,6 @@ pub struct CustomMessageEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<Value>,
     pub display: bool,
-    #[serde(flatten)]
-    pub rest: JsonMap,
 }
 
 /// One line of a session JSONL file: the header on line one, then tree entries sharing `id`,
@@ -417,9 +412,16 @@ pub enum FileEntry {
     },
 }
 
-/// Internally-tagged deserialization form of [`FileEntry`] over the known
-/// types; [`FileEntry`] falls back to [`FileEntry::Unknown`] for the rest.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+/// Internally-tagged form of [`FileEntry`] over the known types;
+/// [`FileEntry`] falls back to [`FileEntry::Unknown`] for the rest.
+///
+/// The known variants serialize through this enum's derive as well: the
+/// payload and base structs flatten the same way on both sides, so a new
+/// field on any payload is picked up automatically. [`FileEntry`] itself
+/// cannot take the derive — the internally-tagged derive would prepend
+/// `type: "unknown"` to the catch-all row and duplicate the preserved
+/// `type` key that row already carries.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(
     tag = "type",
     rename_all = "snake_case",
@@ -555,245 +557,49 @@ impl From<KnownFileEntry> for FileEntry {
     }
 }
 
-const BASE_KEYS: [&str; 4] = ["type", "id", "parentId", "timestamp"];
+impl TryFrom<FileEntry> for KnownFileEntry {
+    type Error = FileEntry;
 
-fn strip_payload_keys_from_base<T: Serialize>(payload: &T, base: &mut EntryBase) {
-    base.rest.shift_remove("type");
-    if let Ok(Value::Object(fields)) = serde_json::to_value(payload) {
-        for key in fields.keys() {
-            base.rest.shift_remove(key);
-        }
-    }
-}
-
-fn strip_overlap_after_deserialize(entry: &mut FileEntry) {
-    match entry {
-        FileEntry::Header { header } => {
-            header.rest.shift_remove("type");
-        }
-        FileEntry::Message { base, .. } => {
-            base.rest.shift_remove("type");
-            base.rest.shift_remove("message");
-        }
-        FileEntry::Custom { payload, base } => {
-            for key in BASE_KEYS {
-                payload.rest.shift_remove(key);
+    fn try_from(entry: FileEntry) -> Result<Self, Self::Error> {
+        let known = match entry {
+            FileEntry::Header { header } => Self::Header { header },
+            FileEntry::Message { message, base } => Self::Message { message, base },
+            FileEntry::ToolStarted { payload, base } => Self::ToolStarted { payload, base },
+            FileEntry::ToolProgress { payload, base } => Self::ToolProgress { payload, base },
+            FileEntry::ThinkingLevelChange { payload, base } => {
+                Self::ThinkingLevelChange { payload, base }
             }
-            for key in ["type", "customType", "data"] {
-                base.rest.shift_remove(key);
+            FileEntry::ServiceTierChange { payload, base } => {
+                Self::ServiceTierChange { payload, base }
             }
-            for key in payload.rest.keys() {
-                base.rest.shift_remove(key);
+            FileEntry::ModelChange { payload, base } => Self::ModelChange { payload, base },
+            FileEntry::Compaction { payload, base } => Self::Compaction { payload, base },
+            FileEntry::BranchSummary { payload, base } => Self::BranchSummary { payload, base },
+            FileEntry::Custom { payload, base } => Self::Custom { payload, base },
+            FileEntry::ChildUsageAttributed { payload, base } => {
+                Self::ChildUsageAttributed { payload, base }
             }
-        }
-        FileEntry::CustomMessage { payload, base } => {
-            for key in BASE_KEYS {
-                payload.rest.shift_remove(key);
-            }
-            for key in ["type", "customType", "content", "details", "display"] {
-                base.rest.shift_remove(key);
-            }
-            for key in payload.rest.keys() {
-                base.rest.shift_remove(key);
-            }
-        }
-        FileEntry::ToolStarted { payload, base } => strip_payload_keys_from_base(payload, base),
-        FileEntry::ToolProgress { payload, base } => strip_payload_keys_from_base(payload, base),
-        FileEntry::ThinkingLevelChange { payload, base } => {
-            strip_payload_keys_from_base(payload, base);
-        }
-        FileEntry::ServiceTierChange { payload, base } => {
-            strip_payload_keys_from_base(payload, base);
-        }
-        FileEntry::ModelChange { payload, base } => strip_payload_keys_from_base(payload, base),
-        FileEntry::Compaction { payload, base } => strip_payload_keys_from_base(payload, base),
-        FileEntry::BranchSummary { payload, base } => strip_payload_keys_from_base(payload, base),
-        FileEntry::ChildUsageAttributed { payload, base } => {
-            strip_payload_keys_from_base(payload, base);
-        }
-        FileEntry::Label { payload, base } => strip_payload_keys_from_base(payload, base),
-        FileEntry::SessionInfo { payload, base } => strip_payload_keys_from_base(payload, base),
-        FileEntry::SessionState { payload, base } => strip_payload_keys_from_base(payload, base),
-        FileEntry::GitState { payload, base } => strip_payload_keys_from_base(payload, base),
-        FileEntry::Unknown { .. } => {}
+            FileEntry::Label { payload, base } => Self::Label { payload, base },
+            FileEntry::SessionInfo { payload, base } => Self::SessionInfo { payload, base },
+            FileEntry::SessionState { payload, base } => Self::SessionState { payload, base },
+            FileEntry::GitState { payload, base } => Self::GitState { payload, base },
+            FileEntry::CustomMessage { payload, base } => Self::CustomMessage { payload, base },
+            unknown @ FileEntry::Unknown { .. } => return Err(unknown),
+        };
+        Ok(known)
     }
-}
-
-fn insert_base_fields(map: &mut JsonMap, base: &EntryBase) {
-    map.insert("id".to_string(), Value::from(base.id.clone()));
-    map.insert("parentId".to_string(), Value::from(base.parent_id.clone()));
-    map.insert("timestamp".to_string(), Value::from(base.timestamp.clone()));
-}
-
-fn merge_rest(map: &mut JsonMap, rest: &JsonMap, skip: &[&str]) {
-    for (key, value) in rest {
-        if !skip.contains(&key.as_str()) {
-            map.entry(key.clone()).or_insert_with(|| value.clone());
-        }
-    }
-}
-
-fn serialize_tagged_payload<T: Serialize, S: serde::Serializer>(
-    tag: &str,
-    payload: &T,
-    base: &EntryBase,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    let mut map = JsonMap::new();
-    map.insert("type".to_string(), Value::String(tag.to_string()));
-    let payload_value = serde_json::to_value(payload).map_err(serde::ser::Error::custom)?;
-    if let Value::Object(fields) = payload_value {
-        for (key, value) in fields {
-            if !BASE_KEYS.contains(&key.as_str()) {
-                map.entry(key).or_insert(value);
-            }
-        }
-    }
-    insert_base_fields(&mut map, base);
-    merge_rest(&mut map, &base.rest, &[]);
-    map.serialize(serializer)
-}
-
-fn serialize_header_entry<S: serde::Serializer>(
-    header: &SessionHeader,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    let mut map = JsonMap::new();
-    map.insert("type".to_string(), Value::String("session".to_string()));
-    if let Some(version) = header.version {
-        map.insert("version".to_string(), Value::from(version));
-    }
-    map.insert("id".to_string(), Value::String(header.id.clone()));
-    map.insert(
-        "timestamp".to_string(),
-        Value::String(header.timestamp.clone()),
-    );
-    map.insert("cwd".to_string(), Value::String(header.cwd.clone()));
-    if let Some(parent_session) = &header.parent_session {
-        map.insert(
-            "parentSession".to_string(),
-            Value::String(parent_session.clone()),
-        );
-    }
-    if let Some(rlm_depth) = header.rlm_depth {
-        map.insert("rlmDepth".to_string(), Value::from(rlm_depth));
-    }
-    if let Some(git) = &header.git {
-        map.insert(
-            "git".to_string(),
-            serde_json::to_value(git).map_err(serde::ser::Error::custom)?,
-        );
-    }
-    merge_rest(&mut map, &header.rest, &[]);
-    map.serialize(serializer)
-}
-
-fn serialize_custom_entry<S: serde::Serializer>(
-    payload: &CustomEntry,
-    base: &EntryBase,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    let mut map = JsonMap::new();
-    map.insert("type".to_string(), Value::String("custom".to_string()));
-    map.insert(
-        "customType".to_string(),
-        Value::String(payload.custom_type.clone()),
-    );
-    if let Some(data) = &payload.data {
-        map.insert("data".to_string(), data.clone());
-    }
-    merge_rest(&mut map, &payload.rest, &BASE_KEYS);
-    insert_base_fields(&mut map, base);
-    merge_rest(&mut map, &base.rest, &[]);
-    map.serialize(serializer)
-}
-
-fn serialize_custom_message_entry<S: serde::Serializer>(
-    payload: &CustomMessageEntry,
-    base: &EntryBase,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    let mut map = JsonMap::new();
-    map.insert(
-        "type".to_string(),
-        Value::String("custom_message".to_string()),
-    );
-    map.insert(
-        "customType".to_string(),
-        Value::String(payload.custom_type.clone()),
-    );
-    map.insert(
-        "content".to_string(),
-        serde_json::to_value(&payload.content).map_err(serde::ser::Error::custom)?,
-    );
-    if let Some(details) = &payload.details {
-        map.insert("details".to_string(), details.clone());
-    }
-    map.insert("display".to_string(), Value::Bool(payload.display));
-    merge_rest(&mut map, &payload.rest, &BASE_KEYS);
-    insert_base_fields(&mut map, base);
-    merge_rest(&mut map, &base.rest, &[]);
-    map.serialize(serializer)
 }
 
 impl Serialize for FileEntry {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
-            FileEntry::Header { header } => serialize_header_entry(header, serializer),
-            FileEntry::Message { message, base } => {
-                let mut map = JsonMap::new();
-                map.insert("type".to_string(), Value::String("message".to_string()));
-                map.insert(
-                    "message".to_string(),
-                    serde_json::to_value(message).map_err(serde::ser::Error::custom)?,
-                );
-                insert_base_fields(&mut map, base);
-                merge_rest(&mut map, &base.rest, &[]);
-                map.serialize(serializer)
-            }
-            FileEntry::Custom { payload, base } => {
-                serialize_custom_entry(payload, base, serializer)
-            }
-            FileEntry::CustomMessage { payload, base } => {
-                serialize_custom_message_entry(payload, base, serializer)
-            }
-            FileEntry::ToolStarted { payload, base } => {
-                serialize_tagged_payload("tool_started", payload, base, serializer)
-            }
-            FileEntry::ToolProgress { payload, base } => {
-                serialize_tagged_payload("tool_progress", payload, base, serializer)
-            }
-            FileEntry::ThinkingLevelChange { payload, base } => {
-                serialize_tagged_payload("thinking_level_change", payload, base, serializer)
-            }
-            FileEntry::ServiceTierChange { payload, base } => {
-                serialize_tagged_payload("service_tier_change", payload, base, serializer)
-            }
-            FileEntry::ModelChange { payload, base } => {
-                serialize_tagged_payload("model_change", payload, base, serializer)
-            }
-            FileEntry::Compaction { payload, base } => {
-                serialize_tagged_payload("compaction", payload, base, serializer)
-            }
-            FileEntry::BranchSummary { payload, base } => {
-                serialize_tagged_payload("branch_summary", payload, base, serializer)
-            }
-            FileEntry::ChildUsageAttributed { payload, base } => {
-                serialize_tagged_payload("child_usage_attributed", payload, base, serializer)
-            }
-            FileEntry::Label { payload, base } => {
-                serialize_tagged_payload("label", payload, base, serializer)
-            }
-            FileEntry::SessionInfo { payload, base } => {
-                serialize_tagged_payload("session_info", payload, base, serializer)
-            }
-            FileEntry::SessionState { payload, base } => {
-                serialize_tagged_payload("session_state", payload, base, serializer)
-            }
-            FileEntry::GitState { payload, base } => {
-                serialize_tagged_payload("git_state", payload, base, serializer)
-            }
+            // The catch-all row serializes verbatim: the internally-tagged
+            // derive would prepend `type: "unknown"` and duplicate the
+            // preserved `type` key the row already carries.
             FileEntry::Unknown { rest } => rest.serialize(serializer),
+            known => KnownFileEntry::try_from(known.clone())
+                .expect("every non-Unknown FileEntry is a KnownFileEntry")
+                .serialize(serializer),
         }
     }
 }
@@ -802,11 +608,7 @@ impl<'de> Deserialize<'de> for FileEntry {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = Value::deserialize(deserializer)?;
         match KnownFileEntry::deserialize(&value) {
-            Ok(entry) => {
-                let mut entry = FileEntry::from(entry);
-                strip_overlap_after_deserialize(&mut entry);
-                Ok(entry)
-            }
+            Ok(entry) => Ok(FileEntry::from(entry)),
             Err(_) => match value {
                 Value::Object(rest) => Ok(FileEntry::Unknown { rest }),
                 other => Err(<D::Error as serde::de::Error>::custom(format!(
@@ -1135,41 +937,46 @@ mod tests {
     }
 
     #[test]
-    fn manual_overlapping_rest_keys_never_emit_duplicates_or_shadow_explicit_fields() {
-        let mut payload_rest = JsonMap::new();
-        payload_rest.insert("type".to_string(), Value::String("spoofed".to_string()));
-        payload_rest.insert("id".to_string(), Value::String("stale-id".to_string()));
-        payload_rest.insert(
-            "customType".to_string(),
-            Value::String("spoofed-type".to_string()),
-        );
-        payload_rest.insert("extraA".to_string(), Value::from(1));
-
-        let mut base_rest = JsonMap::new();
-        base_rest.insert("customType".to_string(), Value::String("dup".to_string()));
-        base_rest.insert("extraA".to_string(), Value::from(999));
-        base_rest.insert("extraB".to_string(), Value::from(2));
-
-        let entry = FileEntry::Custom {
-            payload: CustomEntry {
-                custom_type: "real_custom".to_string(),
-                data: Some(serde_json::json!({ "ok": true })),
-                rest: payload_rest,
-            },
-            base: EntryBase {
-                id: Some("real-id".to_string()),
-                parent_id: Some("p0".to_string()),
-                timestamp: Some("2026-01-01T00:00:00Z".to_string()),
-                rest: base_rest,
-            },
+    fn double_flatten_payloads_never_capture_each_others_keys() {
+        // The duplicate-key source was deserialization: a payload struct
+        // carrying its own `#[serde(flatten)] rest` next to `EntryBase.rest`
+        // claims no keys, so both maps captured each other's fields on load
+        // and the derived serialization wrote them twice. The payload `rest`
+        // fields are gone: unknown fields now live only in `EntryBase.rest`.
+        let json = r#"{"type":"custom","id":"cu1","parentId":null,"timestamp":"2026-01-01T00:00:00Z","customType":"my_custom","data":{"k":"v"},"extraCustom":"kept"}"#;
+        let FileEntry::Custom { payload, base } = entry(json) else {
+            panic!("expected a custom entry");
         };
-        let out = serde_json::to_string(&entry).expect("serialize");
+        assert_eq!(payload.custom_type, "my_custom");
+        let mut only_unknowns = JsonMap::new();
+        only_unknowns.insert("extraCustom".to_string(), Value::from("kept"));
+        assert_eq!(
+            base.rest, only_unknowns,
+            "only genuinely unknown fields survive in EntryBase.rest"
+        );
+        let out = serde_json::to_string(&entry(json)).expect("serialize entry");
         assert_no_duplicate_keys(&out);
-        let parsed: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(parsed["type"], "custom");
-        assert_eq!(parsed["id"], "real-id");
-        assert_eq!(parsed["customType"], "real_custom");
-        assert_eq!(parsed["extraA"], 1);
-        assert_eq!(parsed["extraB"], 2);
+        let reparsed: Value = serde_json::from_str(&out).unwrap();
+        let original: Value = serde_json::from_str(json).unwrap();
+        assert_eq!(original, reparsed, "round trip mismatch: {out}");
+    }
+
+    #[test]
+    fn old_child_usage_attribution_fields_survive_verbatim_in_base_rest() {
+        let json = r#"{"type":"child_usage_attributed","id":"ca1","parentId":null,"timestamp":"2026-01-01T00:00:00Z","targetId":"m1","childUsage":{"input":1,"output":2,"cacheRead":0,"cacheWrite":0,"totalTokens":3,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"aggregateUsage":{"input":1,"output":2,"cacheRead":0,"cacheWrite":0,"totalTokens":3,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"origin":"engine"}"#;
+        let FileEntry::ChildUsageAttributed { payload, base } = entry(json) else {
+            panic!("expected a child usage attribution entry");
+        };
+        assert_eq!(payload.target_id, "m1");
+        assert_eq!(
+            base.rest.get("origin"),
+            Some(&Value::String("engine".to_string())),
+            "the old writer's origin label survives verbatim in EntryBase.rest"
+        );
+        let out = serde_json::to_string(&entry(json)).expect("serialize entry");
+        assert_no_duplicate_keys(&out);
+        let reparsed: Value = serde_json::from_str(&out).unwrap();
+        let original: Value = serde_json::from_str(json).unwrap();
+        assert_eq!(original, reparsed, "round trip mismatch: {out}");
     }
 }
