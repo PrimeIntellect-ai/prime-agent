@@ -433,6 +433,16 @@ pub fn convert_tools(tools: &[Tool], compat: &ResolvedCompat) -> Vec<Value> {
         .collect()
 }
 
+/// Whether the usage object carries the `OpenRouter` usage-accounting fields (`cost`,
+/// `is_byok`, `cost_details`). Their presence marks the response as the `OpenRouter` (or a
+/// gateway-forwarded) usage API, whose documented shape treats `cached_tokens` and
+/// `cache_write_tokens` as independent counters.
+fn openrouter_usage_fields(raw_usage: &Value) -> bool {
+    raw_usage.get("cost").is_some()
+        || raw_usage.get("is_byok").is_some()
+        || raw_usage.get("cost_details").is_some()
+}
+
 pub(crate) fn parse_chunk_usage(
     raw_usage: &Value,
     model: &Model,
@@ -456,13 +466,19 @@ pub(crate) fn parse_chunk_usage(
     // - cacheWrite: tokens written to cache in this request
     // OpenRouter documents cached_tokens (reads) and cache_write_tokens as independent counters,
     // both included in prompt_tokens (#4454). Other gateways fold current writes into
-    // cached_tokens; that combined shape cannot satisfy the independent one, whose ordinary
-    // input (prompt_tokens - reads - writes) would go negative. Read the counters as independent
-    // whenever that is arithmetically possible, and only unfold writes from the read count when
-    // it is not.
-    let independent_counters = reported_cached_tokens
-        .checked_add(cache_write_tokens)
-        .is_some_and(|reads_and_writes| reads_and_writes <= prompt_tokens);
+    // cached_tokens. The two shapes overlap arithmetically: a folded report also fits the
+    // independent one whenever the writes do not exceed the uncached prompt, so arithmetic
+    // alone cannot classify it. Read the counters as independent only with positive evidence:
+    // the folded shape is impossible (a folded count includes the writes, so cached_tokens <
+    // cache_write_tokens cannot be folded), or the response carries OpenRouter's
+    // usage-accounting fields (cost / is_byok / cost_details), whose documented counter shape
+    // is the independent one. Otherwise unfold writes from the read count, which never bills
+    // the written tokens as reads.
+    let independent_counters = reported_cached_tokens < cache_write_tokens
+        || (reported_cached_tokens
+            .checked_add(cache_write_tokens)
+            .is_some_and(|reads_and_writes| reads_and_writes <= prompt_tokens)
+            && openrouter_usage_fields(raw_usage));
     let cache_read_tokens = if independent_counters {
         reported_cached_tokens
     } else {
@@ -828,6 +844,48 @@ mod tests {
             (usage.input, usage.cache_read, usage.cache_write),
             (100, 4000, 7000)
         );
+    }
+
+    /// A gateway that folds current writes into `cached_tokens` still fits the independent
+    /// arithmetic whenever the writes do not exceed the uncached prompt; without `OpenRouter`
+    /// usage fields the counters must be unfolded so the writes are never billed as reads
+    /// (cursor review on #4465).
+    #[test]
+    fn folded_counters_within_the_prompt_budget_unfold_writes() {
+        let priced = cache_priced_model();
+        // 10 combined reads+writes with 10 writes and 90 ordinary input tokens.
+        let raw = json!({
+            "prompt_tokens": 100,
+            "completion_tokens": 10,
+            "prompt_tokens_details": {"cached_tokens": 10, "cache_write_tokens": 10}
+        });
+        let usage = parse_chunk_usage(&raw, &priced, None);
+        assert_eq!(
+            (usage.input, usage.cache_read, usage.cache_write),
+            (90, 0, 10)
+        );
+        // 90 ordinary + 10 written, nothing at the read rate: $0.000205 input-side.
+        assert!((usage.cost.total.as_f64() - 0.000_205).abs() < 1e-12);
+    }
+
+    /// The same folded-looking numbers carry `OpenRouter` usage-accounting fields: its
+    /// documented shape is independent, so the reported read count is kept as-is.
+    #[test]
+    fn openrouter_usage_fields_keep_independent_counters_within_the_budget() {
+        let priced = cache_priced_model();
+        let raw = json!({
+            "prompt_tokens": 101_000,
+            "completion_tokens": 50,
+            "prompt_tokens_details": {"cached_tokens": 100_000, "cache_write_tokens": 1_000},
+            "cost": 0.05
+        });
+        let usage = parse_chunk_usage(&raw, &priced, None);
+        assert_eq!(
+            (usage.input, usage.cache_read, usage.cache_write),
+            (0, 100_000, 1_000)
+        );
+        // The reported cost replaces the catalog estimate.
+        assert!((usage.cost.total.as_f64() - 0.05).abs() < 1e-12);
     }
 
     /// `OpenRouter`'s documented usage shape with cache writes and no reads: the written tokens
