@@ -77,6 +77,19 @@ class RlmBoardForwardingTest(unittest.TestCase):
         )
         self.assertEqual(result["post"]["seq"], 1)
 
+    def test_post_omits_the_metadata_key_when_none(self) -> None:
+        host_request = AsyncMock(
+            return_value={"post": {"seq": 1}, "updated": False}
+        )
+        with patch.object(rlm_module, "host_request", host_request):
+            asyncio.run(board_module.post("ops", "hello"))
+        # An omitted metadata must preserve the stored row's metadata on a
+        # keyed upsert, so the key never rides the payload as null.
+        host_request.assert_awaited_once_with(
+            "rlm.board.post",
+            {"topic": "ops", "message": "hello", "key": None},
+        )
+
     def test_read_forwards_filters_and_defaults(self) -> None:
         host_request = AsyncMock(return_value={"posts": [], "latest_seq": 0})
         with patch.object(rlm_module, "host_request", host_request):
@@ -95,6 +108,17 @@ class RlmBoardForwardingTest(unittest.TestCase):
         host_request.assert_awaited_once_with(
             "rlm.board.claim",
             {"key": "lane", "ttl_ms": 1500, "note": "working"},
+        )
+
+    def test_claim_never_rounds_a_positive_ttl_down_to_zero(self) -> None:
+        host_request = AsyncMock(
+            return_value={"acquired": True, "claim": {"key": "lane", "owner": "root"}}
+        )
+        with patch.object(rlm_module, "host_request", host_request):
+            asyncio.run(board_module.claim("lane", ttl_s=0.0004))
+        host_request.assert_awaited_once_with(
+            "rlm.board.claim",
+            {"key": "lane", "ttl_ms": 1, "note": ""},
         )
 
     def test_release_vote_and_tally_forward(self) -> None:

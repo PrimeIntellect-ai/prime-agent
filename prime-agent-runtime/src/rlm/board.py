@@ -42,9 +42,11 @@ async def post(
     """Post to the shared board; every session of the tree reads it.
 
     A ``key`` matching an existing post in the same ``topic`` updates that
-    post in place (same ``seq``); otherwise a new post appends. Returns the
-    stored post (``seq``, ``author``, ``author_session_id``, ``created_at_ms``)
-    and whether it updated an existing row.
+    post in place (a fresh ``seq``, so ``since_seq`` pollers observe the
+    revision); otherwise a new post appends. An omitted ``metadata``
+    preserves the stored post's metadata on update. Returns the stored post
+    (``seq``, ``author``, ``author_session_id``, ``created_at_ms``) and
+    whether it updated an existing row.
     """
     topic = _required_str(topic, "topic")
     if not isinstance(message, str) or not message.strip():
@@ -55,10 +57,10 @@ async def post(
         raise TypeError(f"metadata must be a dict or None, got {type(metadata).__name__}")
     from . import host_request
 
-    return await host_request(
-        "rlm.board.post",
-        {"topic": topic, "message": message, "key": key, "metadata": metadata},
-    )
+    payload: dict[str, Any] = {"topic": topic, "message": message, "key": key}
+    if metadata is not None:
+        payload["metadata"] = metadata
+    return await host_request("rlm.board.post", payload)
 
 
 async def read(
@@ -70,7 +72,11 @@ async def read(
     """Read one page of posts in ``seq`` order.
 
     ``topic`` filters, ``since_seq`` is exclusive, and ``limit`` is bounded
-    to ``[1..500]``. Returns ``{"posts": [...], "latest_seq": n}`` — pass
+    to ``[1..500]``. Returns ``{"posts": [...], "latest_seq": n}``.
+    ``latest_seq`` is the board-wide high-water mark, not the last post of
+    this page: when the page is full (``len(posts) == limit``), paginate
+    with the last returned post's ``seq`` (``posts[-1]["seq"]``) as the next
+    call's ``since_seq`` until the remaining pages are drained, then use
     ``latest_seq`` as the next call's ``since_seq`` to poll for new posts.
     """
     if topic is not None:
@@ -107,7 +113,9 @@ async def claim(key: str, *, ttl_s: float = 300.0, note: str = "") -> dict[str, 
 
     return await host_request(
         "rlm.board.claim",
-        {"key": key, "ttl_ms": round(ttl_s * 1000), "note": note},
+        # A positive TTL below 0.5 ms must still serialize to at least 1 ms:
+        # the host rejects a non-positive ttl_ms outright.
+        {"key": key, "ttl_ms": max(1, round(ttl_s * 1000)), "note": note},
     )
 
 

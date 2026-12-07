@@ -4,8 +4,9 @@
 //! coordinate without racing.
 //!
 //! Three bounded stores ride the one file: a capped post log (a keyed post
-//! upserts in place), expiring claims (one owner per key, atomic under the
-//! exclusive file lock), and one vote per session per proposal with tallies.
+//! upserts in place with a fresh `seq`), expiring claims (one owner per
+//! key, atomic under the exclusive file lock), and one vote per session
+//! per proposal with tallies.
 //! Every mutation runs under a [`LockDir`] on the board file and persists
 //! through [`atomic_write_with`](crate::settings::storage::atomic_write_with),
 //! so concurrent processes never lose updates; read paths take the same lock
@@ -20,7 +21,10 @@
 //! rule `harness_digest::session_artifact_dir_for_log` applies.
 
 use std::collections::{BTreeMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -40,12 +44,9 @@ pub const SWARM_BOARD_MAX_POSTS: usize = 2_000;
 /// Upper bound for one `rlm.board.read` page.
 pub const SWARM_BOARD_READ_LIMIT_MAX: usize = 500;
 
-/// Bound on the parent-session chain walk (a malformed cycle must stop,
-/// not loop); real trees are bounded by the spawn depth limit.
-const SWARM_BOARD_MAX_PARENT_HOPS: usize = 64;
-
-/// A held board lock older than this is treated as abandoned (a crashed
-/// holder) and reclaimed.
+/// A board lock older than this whose owner record is missing or dead is
+/// treated as abandoned (a crashed holder) and reclaimed; a live owner
+/// holds indefinitely, so a slow operation can never lose its lock.
 const SWARM_BOARD_LOCK_STALE: Duration = Duration::from_secs(10);
 
 /// Contention retry for the exclusive board lock: fresh foreign locks are
@@ -63,7 +64,9 @@ fn now_ms() -> i64 {
 // The durable stores
 
 /// One board post. A `key` provided on two posts in the same topic makes
-/// the second an in-place update of the first (same `seq`).
+/// the second an in-place update of the first: the row is rewritten with a
+/// fresh `seq` and moved to the tail, so `since_seq` pollers observe the
+/// revision.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct BoardPost {
@@ -162,6 +165,40 @@ impl BoardAuthor {
     fn label(&self) -> &str {
         self.name.as_deref().unwrap_or(&self.session_id)
     }
+
+    /// A resolver that always answers this fixed author (tests and
+    /// embeddings without a live session manager).
+    #[must_use]
+    pub fn fixed_resolver(self) -> BoardAuthorResolver {
+        Arc::new(move || {
+            let author = self.clone();
+            Box::pin(async move { author })
+        })
+    }
+}
+
+/// Resolves the acting session's [`BoardAuthor`] per request, so a rename
+/// that lands mid-session is recorded on every later board operation
+/// instead of the name captured at wiring time.
+pub type BoardAuthorResolver =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = BoardAuthor> + Send>> + Send + Sync>;
+
+/// A resolver over the live session manager: each board request reads the
+/// manager's current session name, so `rlm.rename` is reflected on later
+/// posts, claims, and votes.
+#[must_use]
+pub fn live_board_author(
+    session: Arc<tokio::sync::Mutex<crate::session::manager::SessionManager>>,
+    session_id: String,
+) -> BoardAuthorResolver {
+    Arc::new(move || {
+        let session = Arc::clone(&session);
+        let session_id = session_id.clone();
+        Box::pin(async move {
+            let name = session.lock().await.get_session_name();
+            BoardAuthor { name, session_id }
+        })
+    })
 }
 
 // Path resolution
@@ -169,13 +206,15 @@ impl BoardAuthor {
 /// The shared board file for one session tree: walk the session file's
 /// `parentSession` chain — one hop per `rlmDepth >= 1` header, so a
 /// forked depth-0 session keeps its own board — to the root session, then
-/// join the board name onto its artifact dir. `None` when the session has
-/// no durable file (an unpersisted session has no tree to share).
+/// join the board name onto its artifact dir. The walk is unbounded (a
+/// valid tree of any depth resolves its true root) and a visited-set guard
+/// terminates a malformed cycle. `None` when the session has no durable
+/// file (an unpersisted session has no tree to share).
 #[must_use]
 pub fn swarm_board_path(session_file: Option<&Path>) -> Option<PathBuf> {
     let mut file = session_file?.to_path_buf();
     let mut seen: HashSet<PathBuf> = HashSet::new();
-    for _ in 0..SWARM_BOARD_MAX_PARENT_HOPS {
+    loop {
         if !seen.insert(file.clone()) {
             break;
         }
@@ -208,9 +247,17 @@ fn load_board(board: &Path) -> anyhow::Result<BoardStore> {
     }
 }
 
-/// Acquire the board's exclusive cross-process lock.
+/// Acquire the board's exclusive cross-process lock. The parent (the
+/// session's artifact dir) is created first, so the very first request on
+/// a fresh root session — a read as much as a write — never fails with
+/// `NotFound` on the missing directory. The lock is owned (a live PID
+/// rides its owner record), so a slow holder is never reclaimed as stale;
+/// only a missing or dead owner is.
 fn lock_board(board: &Path) -> anyhow::Result<LockDir> {
-    LockDir::acquire_retrying(
+    if let Some(parent) = board.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    LockDir::acquire_owned_retrying(
         board,
         SWARM_BOARD_LOCK_STALE,
         SWARM_BOARD_LOCK_ATTEMPTS,
@@ -219,20 +266,20 @@ fn lock_board(board: &Path) -> anyhow::Result<LockDir> {
     .map_err(|error| anyhow::anyhow!("lock swarm board {}: {error}", board.display()))
 }
 
-/// Run one mutation under the exclusive lock and persist the result (the
-/// board file's parent is the artifact dir, which exists for any session
-/// that resolved a board path).
+/// Run one mutation under the exclusive lock and persist the result. The
+/// ownership check right before the persist is the stale-lock guard: if
+/// the lock was somehow lost mid-operation, the mutation fails instead of
+/// clobbering a newer commit with this stale store.
 fn update_board<T>(
     board: &Path,
     operation: impl FnOnce(&mut BoardStore, i64) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let _lock = lock_board(board)?;
+    let lock = lock_board(board)?;
     let now = now_ms();
     let mut store = load_board(board)?;
     let result = operation(&mut store, now)?;
-    if let Some(parent) = board.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    lock.ensure_owned()
+        .map_err(|error| anyhow::anyhow!("lock swarm board {}: {error}", board.display()))?;
     let content = serde_json::to_string(&store)?;
     atomic_write_with(board, &content, AtomicWriteOptions::default())?;
     Ok(result)
@@ -251,7 +298,10 @@ fn read_board<T>(
 // The operations
 
 /// Append a post (or update the keyed post in place) and answer the stored
-/// post with whether it updated an existing row.
+/// post with whether it updated an existing row. A keyed update rewrites
+/// the row with a fresh `seq` and moves it to the tail (the log stays
+/// sorted by `seq`, and `since_seq` pollers observe the revision); an
+/// omitted `metadata` preserves the stored row's metadata.
 ///
 /// # Errors
 ///
@@ -274,22 +324,28 @@ pub fn board_post(
         "rlm.board message must not be empty"
     );
     update_board(board, move |store, now| {
-        // The keyed upsert: the newest post with the same topic+key
-        // updates in place, keeping its seq.
+        // The keyed upsert: the newest post with the same topic+key is
+        // rewritten with a fresh seq and moved to the tail, so the log
+        // stays sorted and pollers see the revision.
         let mut updated = None;
         if let Some(key) = key {
-            if let Some(post) = store
+            if let Some(index) = store
                 .posts
-                .iter_mut()
-                .rev()
-                .find(|post| post.topic == topic && post.key.as_deref() == Some(key))
+                .iter()
+                .rposition(|post| post.topic == topic && post.key.as_deref() == Some(key))
             {
+                let mut post = store.posts.remove(index);
                 post.message = message.to_string();
-                post.metadata.clone_from(&metadata);
+                if let Some(metadata) = &metadata {
+                    post.metadata = Some(metadata.clone());
+                }
                 post.author = author.label().to_string();
                 post.author_session_id.clone_from(&author.session_id);
                 post.created_at_ms = now;
-                updated = Some(post.clone());
+                post.seq = store.next_seq;
+                store.next_seq = store.next_seq.saturating_add(1);
+                store.posts.push(post.clone());
+                updated = Some(post);
             }
         }
         let was_updated = updated.is_some();
@@ -308,20 +364,23 @@ pub fn board_post(
             };
             store.next_seq = store.next_seq.saturating_add(1);
             store.posts.push(post.clone());
-            // Cap the log: keep the newest posts.
-            if store.posts.len() > SWARM_BOARD_MAX_POSTS {
-                let overflow = store.posts.len() - SWARM_BOARD_MAX_POSTS;
-                store.posts.drain(..overflow);
-            }
             post
         };
+        // Cap the log: keep the newest posts.
+        if store.posts.len() > SWARM_BOARD_MAX_POSTS {
+            let overflow = store.posts.len() - SWARM_BOARD_MAX_POSTS;
+            store.posts.drain(..overflow);
+        }
         Ok(json!({ "post": post, "updated": was_updated }))
     })
 }
 
 /// Read one page of posts in `seq` order: `topic` filters, `since_seq` is
-/// exclusive, `limit` bounds the page. Answers the posts and `latest_seq`
-/// (the last assigned sequence number, the polling cursor).
+/// exclusive, `limit` bounds the page. Answers the posts and `latest_seq`.
+/// `latest_seq` is the board-wide high-water mark, not the last post of
+/// this page: when the page is full, continue from the last returned
+/// post's `seq` until the remaining pages are drained, then poll for new
+/// posts with `latest_seq` as the next `since_seq`.
 ///
 /// # Errors
 ///
@@ -515,11 +574,12 @@ pub fn board_tally(
 /// Register the `rlm.board.*` host requests over one session tree's board.
 /// `board` is the resolved shared path; when it is `None` (an unpersisted
 /// session) every request answers the instructive refusal instead of
-/// silently writing elsewhere. The synchronous file I/O runs on the
-/// blocking executor.
+/// silently writing elsewhere. `resolve_author` supplies the acting
+/// session's identity per request, so a rename mid-session is recorded.
+/// The synchronous file I/O runs on the blocking executor.
 pub fn register_board_host_handlers(
     board: Option<&Path>,
-    author: &BoardAuthor,
+    resolve_author: BoardAuthorResolver,
     handlers: &mut HostRequestHandlers,
 ) {
     for request_type in [
@@ -531,14 +591,15 @@ pub fn register_board_host_handlers(
         "rlm.board.tally",
     ] {
         let board = board.map(Path::to_path_buf);
-        let author = author.clone();
+        let resolve_author = Arc::clone(&resolve_author);
         handlers.register(
             request_type,
             host_handler(move |payload| {
                 let board = board.clone();
-                let author = author.clone();
+                let resolve_author = Arc::clone(&resolve_author);
                 let data = payload.data;
                 Box::pin(async move {
+                    let author = resolve_author().await;
                     tokio::task::spawn_blocking(move || {
                         handle_board_host_request(request_type, &data, board.as_deref(), &author)
                     })
@@ -674,8 +735,9 @@ mod tests {
         path
     }
 
-    /// Posts append with monotonic seqs; a keyed post upserts in place and a
-    /// different topic's keyed post never collides.
+    /// Posts append with monotonic seqs; a keyed post upserts in place with
+    /// a fresh seq at the tail, and a different topic's keyed post never
+    /// collides.
     #[test]
     fn post_appends_and_keyed_upserts_in_place() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -706,9 +768,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!(updated["updated"], true);
-        assert_eq!(updated["post"]["seq"], 3, "the keyed upsert keeps its seq");
+        assert_eq!(
+            updated["post"]["seq"], 4,
+            "the keyed upsert takes a fresh seq"
+        );
         assert_eq!(updated["post"]["message"], "the keyed status, revised");
         assert_eq!(updated["post"]["author_session_id"], "child-2");
+
+        // A since_seq poller observes the revision: seq 3 was consumed, the
+        // rewrite lands as 4.
+        let polled = board_read(&board, Some("ops"), 3, 10).unwrap();
+        assert_eq!(polled["posts"].as_array().unwrap().len(), 1);
+        assert_eq!(polled["posts"][0]["seq"], 4);
+        assert_eq!(polled["posts"][0]["message"], "the keyed status, revised");
+        assert_eq!(polled["latest_seq"], 4);
+
+        // The revision moved to the tail: the log stays sorted by seq.
+        let all = board_read(&board, None, 0, 10).unwrap();
+        let seqs: Vec<u64> = all["posts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|post| post["seq"].as_u64().unwrap())
+            .collect();
+        assert_eq!(seqs, [1, 2, 4]);
 
         // The same key in another topic is a different post.
         let other_topic = board_post(
@@ -721,7 +804,99 @@ mod tests {
         )
         .unwrap();
         assert_eq!(other_topic["updated"], false);
-        assert_eq!(other_topic["post"]["seq"], 4);
+        assert_eq!(other_topic["post"]["seq"], 5);
+    }
+
+    /// An omitted `metadata` on a keyed upsert preserves the stored row's
+    /// metadata; a provided one overwrites it.
+    #[test]
+    fn keyed_upsert_preserves_metadata_when_omitted() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let board = board_file(dir.path());
+        board_post(
+            &board,
+            &author("root"),
+            "ops",
+            "the keyed status",
+            Some("status"),
+            Some(json!({ "step": 1 })),
+        )
+        .unwrap();
+        // Omitted metadata: the stored metadata survives the update.
+        let updated = board_post(
+            &board,
+            &author("root"),
+            "ops",
+            "revised",
+            Some("status"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(updated["updated"], true);
+        assert_eq!(updated["post"]["metadata"], json!({ "step": 1 }));
+        // Provided metadata: the stored metadata is replaced.
+        let replaced = board_post(
+            &board,
+            &author("root"),
+            "ops",
+            "revised again",
+            Some("status"),
+            Some(json!({ "step": 2 })),
+        )
+        .unwrap();
+        assert_eq!(replaced["post"]["metadata"], json!({ "step": 2 }));
+    }
+
+    /// The very first board request on a fresh root session — a read as
+    /// much as a write — succeeds even though the artifact directory does
+    /// not exist yet: the lock creates the parent before acquiring.
+    #[test]
+    fn first_request_on_a_fresh_root_creates_the_artifact_dir() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let board = dir
+            .path()
+            .join("session-artifacts")
+            .join("fresh-root")
+            .join(SWARM_BOARD_FILE_NAME);
+        assert!(
+            !board.parent().unwrap().exists(),
+            "the artifact dir does not exist yet"
+        );
+        let read = board_read(&board, None, 0, 10).unwrap();
+        assert_eq!(read["posts"].as_array().unwrap().len(), 0);
+        assert_eq!(read["latest_seq"], 0);
+        let posted = board_post(&board, &author("root"), "ops", "first post", None, None).unwrap();
+        assert_eq!(posted["post"]["seq"], 1);
+        assert_eq!(
+            board_claim(&board, &author("root"), "lane-1", 60_000, "").unwrap()["acquired"],
+            true
+        );
+        board_vote(&board, &author("root"), "p-1", "yes", "").unwrap();
+        assert_eq!(
+            board_tally(&board, "p-1", None).unwrap()["counts"],
+            json!({ "yes": 1 })
+        );
+        assert!(board.is_file(), "the board file was created");
+    }
+
+    /// The board lock is owned: it records its live owner, so a slow holder
+    /// is never reclaimed as stale, and the ownership check guards the
+    /// persist.
+    #[test]
+    fn board_lock_records_its_live_owner() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let board = dir.path().join(SWARM_BOARD_FILE_NAME);
+        {
+            let lock = lock_board(&board).unwrap();
+            let lock_dir = crate::platform::LockDir::path_for(&board);
+            assert!(
+                lock_dir.join("owner").is_file(),
+                "the board lock records its live owner"
+            );
+            lock.ensure_owned().unwrap();
+        }
+        // Released on drop: a fresh acquisition succeeds.
+        drop(lock_board(&board).unwrap());
     }
 
     /// The post cap keeps the newest posts and `latest_seq` keeps counting.
@@ -916,16 +1091,21 @@ mod tests {
     }
 
     /// N concurrent contenders on one key: exactly one winner, every loser
-    /// sees the winner's claim, and the board file stays parseable.
+    /// sees the winner's claim, and the board file stays parseable. The
+    /// handles are collected before any join, and a barrier starts every
+    /// contender together, so the workers truly contend for the lock.
     #[test]
     fn concurrent_claims_have_exactly_one_winner() {
         let dir = tempfile::TempDir::new().unwrap();
         let board = board_file(dir.path());
         let contenders = 16;
-        let results: Vec<Value> = (0..contenders)
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(contenders));
+        let handles: Vec<_> = (0..contenders)
             .map(|n| {
                 let board = board.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
                 std::thread::spawn(move || {
+                    barrier.wait();
                     board_claim(
                         &board,
                         &author(&format!("session-{n}")),
@@ -936,6 +1116,9 @@ mod tests {
                     .unwrap()
                 })
             })
+            .collect();
+        let results: Vec<Value> = handles
+            .into_iter()
             .map(|handle| handle.join().expect("contender thread"))
             .collect();
         let winners: Vec<&Value> = results
@@ -961,17 +1144,22 @@ mod tests {
     }
 
     /// Concurrent posts from many processes never lose an update: every
-    /// post lands with its own seq.
+    /// post lands with its own seq. The handles are collected before any
+    /// join, and a barrier starts every writer together, so the workers
+    /// truly contend for the lock.
     #[test]
     fn concurrent_posts_never_lose_an_update() {
         let dir = tempfile::TempDir::new().unwrap();
         let board = board_file(dir.path());
         let writers = 8;
         let per_writer = 10;
-        (0..writers)
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(writers));
+        let handles: Vec<_> = (0..writers)
             .map(|n| {
                 let board = board.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
                 std::thread::spawn(move || {
+                    barrier.wait();
                     for i in 0..per_writer {
                         board_post(
                             &board,
@@ -985,6 +1173,9 @@ mod tests {
                     }
                 })
             })
+            .collect();
+        handles
+            .into_iter()
             .for_each(|handle| handle.join().expect("writer thread"));
         let read = board_read(&board, Some("fan-in"), 0, SWARM_BOARD_READ_LIMIT_MAX).unwrap();
         let posts = read["posts"].as_array().unwrap();
@@ -1101,6 +1292,73 @@ mod tests {
         );
     }
 
+    /// The parent walk is unbounded: a valid tree deeper than any fixed hop
+    /// count resolves its true root, and a malformed cycle terminates.
+    #[test]
+    fn deep_chains_resolve_the_true_root_and_cycles_terminate() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = dir.path().join("agent");
+        let sessions = agent.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+
+        // A chain of 100 sessions, each parented at the previous one. The
+        // chain's root lives in the top-level sessions dir (the artifact
+        // dir the board resolves for it), each link in its own dir.
+        let mut file = None;
+        let mut root_file = None;
+        let mut root_id = None;
+        for depth in 0..100u64 {
+            let manager_dir = if depth == 0 {
+                sessions.clone()
+            } else {
+                agent
+                    .join("session-artifacts")
+                    .join(format!("link-{depth}"))
+            };
+            let mut manager =
+                crate::session::manager::SessionManager::persisted(dir.path(), &manager_dir);
+            manager.new_session(&crate::session::manager::NewSessionOptions {
+                parent_session: file.clone(),
+                rlm_depth: Some(depth),
+                ..Default::default()
+            });
+            manager.flush_now().unwrap();
+            let this_file = manager.get_session_file().unwrap().display().to_string();
+            if depth == 0 {
+                root_file = Some(this_file.clone());
+                root_id = Some(manager.get_session_id().to_string());
+            }
+            file = Some(this_file);
+        }
+        let root_file = PathBuf::from(root_file.unwrap());
+        let root_id = root_id.unwrap();
+        let expected = agent
+            .join("session-artifacts")
+            .join(&root_id)
+            .join(SWARM_BOARD_FILE_NAME);
+        assert_eq!(swarm_board_path(Some(&root_file)), Some(expected.clone()));
+        assert_eq!(
+            swarm_board_path(Some(&PathBuf::from(file.unwrap()))),
+            Some(expected),
+            "the deep leaf resolves the chain's true root"
+        );
+
+        // A malformed cycle (a session parented at itself) terminates
+        // instead of looping.
+        let cycle_dir = agent.join("session-artifacts").join("cycle");
+        let cycle_file = cycle_dir.join("cycle-self.jsonl");
+        let mut cycle = crate::session::manager::SessionManager::persisted(dir.path(), &cycle_dir);
+        cycle.new_session(&crate::session::manager::NewSessionOptions {
+            id: Some("cycle-self".to_string()),
+            parent_session: Some(cycle_file.display().to_string()),
+            rlm_depth: Some(1),
+            ..Default::default()
+        });
+        cycle.flush_now().unwrap();
+        // The walk terminates (no hang) and still answers a path.
+        assert!(swarm_board_path(Some(&cycle_file)).is_some());
+    }
+
     /// The host surface: registration, payload validation, the authoring
     /// identity, and the no-board refusal.
     #[tokio::test]
@@ -1111,8 +1369,9 @@ mod tests {
         let author = BoardAuthor {
             name: Some("root-session".to_string()),
             session_id: "sess-root".to_string(),
-        };
-        register_board_host_handlers(Some(&board), &author, &mut handlers);
+        }
+        .fixed_resolver();
+        register_board_host_handlers(Some(&board), author, &mut handlers);
         let call = |request_type: &str, data: Value| {
             let handler = handlers.get(request_type).unwrap().clone();
             let payload = crate::kernel::shared::HostRequestPayload { data };
@@ -1184,7 +1443,7 @@ mod tests {
             name: None,
             session_id: "sess-ephemeral".to_string(),
         };
-        register_board_host_handlers(None, &ephemeral, &mut refusal);
+        register_board_host_handlers(None, ephemeral.fixed_resolver(), &mut refusal);
         let handler = refusal.get("rlm.board.read").unwrap().clone();
         let error = handler(crate::kernel::shared::HostRequestPayload { data: json!({}) })
             .await

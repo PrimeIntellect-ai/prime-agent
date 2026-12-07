@@ -168,16 +168,16 @@ pub fn wire_session_runtime(
         .as_deref()
         .or_else(|| session.get_session_file())
         .and_then(|file| super::swarm_board::swarm_board_path(Some(file)));
-    let board_author = super::swarm_board::BoardAuthor {
-        name: session.get_session_name(),
-        session_id: session.get_session_id().to_string(),
-    };
+    // The board's author identity resolves per request off the live
+    // session manager, so `rlm.rename` mid-session is reflected on later
+    // board posts instead of the name captured at wiring time.
+    let board_session_id = session.get_session_id().to_string();
     let session = Arc::new(tokio::sync::Mutex::new(session));
     let mut handlers = HostRequestHandlers::default();
     runtime.register_host_handlers(session.clone(), &mut handlers);
     super::swarm_board::register_board_host_handlers(
         board_path.as_deref(),
-        &board_author,
+        super::swarm_board::live_board_author(Arc::clone(&session), board_session_id),
         &mut handlers,
     );
     let model_registry = rlm.model_registry.unwrap_or_else(|| {
@@ -681,6 +681,51 @@ mod tests {
             &handlers,
         );
         assert_eq!(visible.len(), 3);
+    }
+
+    /// A rename mid-session is reflected on later board posts: the board
+    /// author resolves per request off the live session manager, not the
+    /// name captured at wiring time.
+    #[tokio::test]
+    async fn board_author_follows_a_rename() {
+        use crate::kernel::shared::HostRequestPayload;
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("agent").join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let mut manager = SessionManager::persisted(dir.path(), &sessions);
+        manager.new_session(&crate::session::manager::NewSessionOptions::default());
+        manager.flush_now().unwrap();
+        let session_id = manager.get_session_id().to_string();
+        let wiring = wire_session_runtime(manager, dir.path(), RlmWiring::default(), None, None);
+        let post = wiring
+            .handlers
+            .get("rlm.board.post")
+            .expect("the board handlers register")
+            .clone();
+
+        // An unnamed session's posts carry the session id as the author.
+        let first = post(HostRequestPayload {
+            data: json!({ "topic": "ops", "message": "before the rename" }),
+        })
+        .await
+        .unwrap();
+        assert_eq!(first["post"]["author"], json!(session_id));
+
+        // `rlm.rename` appends the session-info name row the resolver reads.
+        wiring
+            .session
+            .lock()
+            .await
+            .append_session_info("renamed")
+            .unwrap();
+        let second = post(HostRequestPayload {
+            data: json!({ "topic": "ops", "message": "after the rename" }),
+        })
+        .await
+        .unwrap();
+        assert_eq!(second["post"]["author"], json!("renamed"));
     }
 
     #[test]
