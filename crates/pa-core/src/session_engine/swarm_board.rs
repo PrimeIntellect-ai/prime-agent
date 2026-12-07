@@ -306,25 +306,24 @@ fn lock_board(board: &Path) -> anyhow::Result<BoardLock> {
         .map_err(|error| {
             anyhow::anyhow!("open swarm board lock {}: {error}", lock_path.display())
         })?;
-    // Contention (WouldBlock) waits out the retry budget; any other error
-    // surfaces immediately as the lock-acquisition failure.
+    // Contention waits out the retry budget. The platform wall's
+    // contention signal differs across builds (`WouldBlock`, or the
+    // wrapped try-lock error), so every try-lock failure is treated as
+    // contention and the last error surfaces when the budget runs out.
+    let mut contention = None;
     for attempt in 1..=SWARM_BOARD_LOCK_ATTEMPTS {
         match crate::platform::try_lock_exclusive(&file) {
             Ok(()) => return Ok(BoardLock { file }),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(error) => {
-                return Err(anyhow::anyhow!(
-                    "lock swarm board {}: {error}",
-                    board.display()
-                ));
-            }
+            Err(error) => contention = Some(error),
         }
         if attempt < SWARM_BOARD_LOCK_ATTEMPTS {
             std::thread::sleep(SWARM_BOARD_LOCK_INTERVAL);
         }
     }
+    let error =
+        contention.unwrap_or_else(|| std::io::Error::other("the swarm board lock is unavailable"));
     Err(anyhow::anyhow!(
-        "lock swarm board {}: locked by a live holder",
+        "lock swarm board {}: {error}",
         board.display()
     ))
 }
@@ -955,17 +954,16 @@ mod tests {
                 "the advisory-lock sidecar exists beside the board file"
             );
             // A second open contends: the OS lock rides the guard's open
-            // file description, held until the guard drops.
+            // file description, held until the guard drops. (The platform
+            // wall's contention error kind differs across builds, so any
+            // failure here is the contention.)
             let rival = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .open(&lock_path)
                 .unwrap();
-            assert_eq!(
-                crate::platform::try_lock_exclusive(&rival)
-                    .unwrap_err()
-                    .kind(),
-                std::io::ErrorKind::WouldBlock,
+            assert!(
+                crate::platform::try_lock_exclusive(&rival).is_err(),
                 "a live holder is never reclaimable: the rival must contend"
             );
         }
