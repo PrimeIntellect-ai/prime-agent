@@ -122,9 +122,6 @@ pub struct AgentSessionEngine {
     /// so an inspecting sibling sees why an errored session dropped to
     /// idle.
     pub(crate) last_turn_error: std::sync::Mutex<Option<(String, i64)>>,
-    /// The latest known context token count, folded from the latest
-    /// assistant usage; the summary's `contextTokens`.
-    pub(crate) context_tokens: std::sync::Mutex<Option<u64>>,
     pub(crate) late_agent_message_sink:
         std::sync::Mutex<Option<pa_core::LateSentAgentMessageHandler>>,
     /// Whether this run's usage crossed the goal's token budget: the boundary

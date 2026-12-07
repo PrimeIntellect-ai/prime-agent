@@ -819,7 +819,6 @@ async fn a_turns_tool_executions_count_onto_the_summary() {
                 subagents_running: false,
                 progress_note: None,
                 last_turn_error: None,
-                context_tokens: None,
                 context_window: None,
             },
         )

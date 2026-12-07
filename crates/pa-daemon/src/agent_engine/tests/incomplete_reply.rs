@@ -287,7 +287,6 @@ fn run_request_with_settings(
 /// The multi-prompt form of [`run_request_with_settings`]: one admitted
 /// prompt per entry, the events of the LAST prompt returned (a seed turn
 /// first gives a later compaction pre-cut history to summarize).
-#[allow(clippy::type_complexity)]
 fn run_prompts_with_settings(
     script: &serde_json::Value,
     messages: &[&str],
@@ -427,9 +426,164 @@ fn a_bloated_empty_reply_compacts_once_and_recovers() {
         "the retry that carried the recovery"
     );
     assert_eq!(events.last(), Some(&EngineEvent::Done(Ok(()))));
-    // The recovered turn cleared the error slot and folded its usage.
+    // The recovered turn cleared the error slot.
     assert_eq!(engine.last_turn_error(), None);
-    assert!(engine.context_tokens().is_some());
+}
+
+/// The kernel-backed companion of the recovery above (PR #4466 review):
+/// while a Python kernel runs, the post-compaction `ipython_state` notice
+/// trails the clean-stop empty reply in the rebuilt context, so the
+/// recovery drop must scan past the notice — the retry must not re-send
+/// the reply (or its thinking block). Skipped without a kernel python.
+#[test]
+fn a_bloated_empty_reply_recovery_drops_the_reply_behind_the_kernel_notice() {
+    // The kernel python: an ambient `PRIME_AGENT_KERNEL_PYTHON` pin (a
+    // scratch venv built from this checkout) wins, else the account
+    // venv's (skipped without one, like the abort battery).
+    let kernel_python = std::env::var_os("PRIME_AGENT_KERNEL_PYTHON")
+        .map(std::path::PathBuf::from)
+        .or_else(crate::test_support::live_kernel_python);
+    let Some(kernel_python) = kernel_python else {
+        return;
+    };
+    let _env = crate::test_support::KernelEnvOverride::apply(&[
+        (
+            "PRIME_AGENT_KERNEL_PYTHON",
+            Some(kernel_python.display().to_string()),
+        ),
+        ("PRIME_AGENT_CODING_AGENT_DIR", None),
+        ("PRIME_API_KEY", None),
+    ]);
+    // A wider faux window than the shared battery's: the empty-reply
+    // guard still fires (the bloated context crosses half the window)
+    // while the turn-boundary threshold arm stays silent afterwards, so
+    // the live context the retry re-issued is what the run ends on.
+    let (engine, events) = run_prompts_with_settings(
+        &json!({
+            "engine": "faux",
+            "contextWindow": 256_000,
+            "responses": [
+                // The first turn boots the kernel and leaves it running.
+                {"content": [
+                    {"type": "text", "text": "Booting the kernel."},
+                    {"type": "toolCall", "name": "python_repl", "id": "toolu_kernel01",
+                     "arguments": {"code": "kernel_alive = 41"}}
+                ]},
+                {"text": "seed reply"},
+                thinking_only_stop(),
+                // One summarizer call: the cut splits the failed turn, so
+                // the compaction summarizes the turn prefix (the history
+                // arm uses the no-prior-history stand-in).
+                {"text": "the summary"},
+                {"text": "recovered on the compacted context"}
+            ]
+        }),
+        &["boot the kernel", &bloated_prompt()],
+        &empty_reply_settings(),
+    );
+    // The first turn's cell ran: the kernel is live (the notice below
+    // only lands while a kernel runs).
+    {
+        let guard = engine.session.blocking_lock();
+        let core = guard.as_ref().expect("the built session");
+        assert!(
+            core.kernel_provisioner_weak()
+                .upgrade()
+                .is_some_and(|provisioner| provisioner.has_running_kernel()),
+            "the kernel cell never started a kernel (kernel python {kernel_python:?})"
+        );
+    }
+    let compactions = compaction_events_of(&events, "empty_reply");
+    assert_eq!(compactions.len(), 2, "one start/end pair: {events:?}");
+    assert_eq!(compactions[1]["willRetry"], true);
+    assert_eq!(events.last(), Some(&EngineEvent::Done(Ok(()))));
+    // The kernel survived the compaction: its notice landed on the wire.
+    assert!(
+        events.iter().any(|event| matches!(event,
+            EngineEvent::CustomMessage(message)
+                if message["customType"] == "ipython_state")),
+        "the running kernel's notice follows the compaction: {events:?}"
+    );
+    // The retried context: the empty reply is gone, the notice and the
+    // recovered reply stay. Without the behind-the-notice drop, the
+    // thinking-only reply would still sit under the notice.
+    let messages = {
+        let guard = engine.session.blocking_lock();
+        let core = guard.as_ref().expect("the built session");
+        engine
+            .runtime
+            .block_on(async { core.session.agent().state().await.messages })
+    };
+    let empty_reply_gone = !messages.iter().any(|message| {
+        matches!(
+            message,
+            pa_agent::types::AgentMessage::Standard(
+                pa_agent::types::Message::Assistant(assistant)
+            ) if assistant.content.iter().all(|block| matches!(
+                block,
+                pa_agent::types::AssistantContent::Thinking(thinking)
+                    if thinking.thinking == "The answer is a short analogy."
+            ))
+        )
+    });
+    assert!(
+        empty_reply_gone,
+        "the empty reply is gone from the retried context: {messages:?}"
+    );
+    assert!(
+        messages.iter().any(|message| {
+            matches!(
+                message,
+                pa_agent::types::AgentMessage::Custom(custom)
+                    if custom.payload.get("customType").and_then(Value::as_str)
+                        == Some("ipython_state")
+            )
+        }),
+        "the kernel notice stays in the retried context: {messages:?}"
+    );
+    let recovered = messages.iter().rev().find_map(|message| match message {
+        pa_agent::types::AgentMessage::Standard(pa_agent::types::Message::Assistant(assistant)) => {
+            Some(assistant)
+        }
+        _ => None,
+    });
+    let recovered = recovered.expect("a recovered reply");
+    assert!(recovered.content.iter().any(|block| matches!(
+        block,
+        pa_agent::types::AssistantContent::Text(text)
+            if text.text == "recovered on the compacted context"
+    )));
+}
+
+/// Retiring the session runtime (a `new_session`/`switch_session`/
+/// `import_jsonl` replacement) clears the recorded turn error: the
+/// replacement session's summary must not keep reporting the previous
+/// session's `lastError` until its first turn settles.
+#[test]
+fn retiring_the_session_clears_the_recorded_turn_error() {
+    let (engine, events) = run_request_with_settings(
+        &json!({
+            "engine": "faux",
+            "responses": [
+                {"text": "", "stopReason": "error", "errorMessage": "529 overloaded"},
+            ]
+        }),
+        "flaky turn",
+        &json!({ "retry": { "baseDelayMs": 1 } }),
+    );
+    assert!(matches!(events.last(), Some(EngineEvent::Done(Err(_)))));
+    assert!(
+        engine.last_turn_error().is_some(),
+        "the failed turn records its error"
+    );
+    engine
+        .runtime
+        .block_on(async { engine.retire_session_runtime().await });
+    assert_eq!(
+        engine.last_turn_error(),
+        None,
+        "the retired session's error does not leak into the replacement"
+    );
 }
 
 /// A normal-context empty reply never spuriously compacts: the ordinary

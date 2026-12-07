@@ -401,15 +401,6 @@ impl SessionEngine for AgentSessionEngine {
             .clone()
     }
 
-    /// The session's latest known context token count (the latest
-    /// assistant usage fold); `None` before the first reply that billed.
-    fn context_tokens(&self) -> Option<u64> {
-        *self
-            .context_tokens
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
     fn configure_service_tier(&self, tier: Option<pa_types::ai::ServiceTier>) {
         *self.service_tier.write().expect("service tier lock") = tier;
         if let Some(target) = self

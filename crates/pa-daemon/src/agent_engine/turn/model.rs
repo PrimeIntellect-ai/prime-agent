@@ -230,13 +230,13 @@ impl AgentSessionEngine {
             use pa_core::session_engine::provider_retry::{
                 incomplete_reply_failure, incomplete_reply_reason,
             };
-            // The latest settled reply's usage is the freshest context
-            // signal the summary surfaces.
-            self.note_context_usage(&assistant);
             if let Some(reason) = incomplete_reply_reason(&assistant, owes_answer, overflow_window)
             {
-                settle_context_slot.set(Some(super::run_loop::reply_context_tokens(
-                    &assistant.usage,
+                // The failed reply's context size decides the empty-reply
+                // compaction pass below (TS `calculateContextTokens` over
+                // the reply's usage).
+                settle_context_slot.set(Some(pa_types::usage::calculate_context_tokens(
+                    &serde_json::to_value(&assistant.usage).unwrap_or_default(),
                 )));
                 incomplete_reply_failure(assistant, reason)
             } else {

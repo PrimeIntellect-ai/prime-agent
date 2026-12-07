@@ -10,16 +10,6 @@ use super::{
 /// truncates with an ellipsis.
 const LAST_ERROR_MAX_CHARS: usize = 512;
 
-/// The context token count of one reply's usage (TS `calculateContextTokens`:
-/// `totalTokens` when positive, else the four-field sum).
-pub(super) fn reply_context_tokens(usage: &pa_agent::types::Usage) -> u64 {
-    if usage.total_tokens > 0 {
-        usage.total_tokens
-    } else {
-        usage.input + usage.output + usage.cache_read + usage.cache_write
-    }
-}
-
 impl AgentSessionEngine {
     /// Record the failed turn's error for the summary surfaces (see
     /// [`Self::last_turn_error`]): capped at [`LAST_ERROR_MAX_CHARS`],
@@ -45,22 +35,6 @@ impl AgentSessionEngine {
             .last_turn_error
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-    }
-
-    /// Fold one settled reply's usage into the tracked context token
-    /// count (the summary's `contextTokens`); a reply that billed
-    /// nothing leaves the last known count standing.
-    pub(in crate::agent_engine) fn note_context_usage(
-        &self,
-        message: &pa_agent::types::AssistantMessage,
-    ) {
-        let tokens = reply_context_tokens(&message.usage);
-        if tokens > 0 {
-            *self
-                .context_tokens
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tokens);
-        }
     }
 }
 

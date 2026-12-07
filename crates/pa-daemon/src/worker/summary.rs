@@ -438,8 +438,6 @@ pub(crate) struct SummaryInputs {
     /// directive 2026-12-06), when a turn settled with an error no later
     /// clean turn cleared.
     pub(crate) last_turn_error: Option<(String, i64)>,
-    /// The session's latest known context token count.
-    pub(crate) context_tokens: Option<u64>,
     /// The active model's context window, when known.
     pub(crate) context_window: Option<u64>,
 }
@@ -485,7 +483,6 @@ impl SummaryInputs {
             subagents_running: engine.has_running_subagents(),
             progress_note: engine.progress_note(),
             last_turn_error: engine.last_turn_error(),
-            context_tokens: engine.context_tokens(),
             context_window,
         }
     }
@@ -643,7 +640,17 @@ pub(crate) fn session_summary(core: &SessionCore, inputs: SummaryInputs) -> Sess
             .as_ref()
             .map(|(error, _)| error.clone()),
         last_error_at: inputs.last_turn_error.as_ref().map(|(_, at)| *at),
-        context_tokens: inputs.context_tokens,
+        // `contextTokens` derives from the same store fold the connection
+        // state's `contextUsage` serves (`store_context_usage`): the last
+        // valid assistant usage plus trailing estimates, so the field
+        // tracks the context after a compaction and into a replaced
+        // session instead of a turn-local counter (`None` when the window
+        // is unknown, or right after a compaction before a usable
+        // post-compaction usage).
+        context_tokens: store.and_then(|store| {
+            crate::session_stats::store_context_usage(store, inputs.context_window)
+                .and_then(|usage| usage.get("tokens").and_then(Value::as_u64))
+        }),
         context_window: inputs.context_window.filter(|window| *window > 0),
     }
 }

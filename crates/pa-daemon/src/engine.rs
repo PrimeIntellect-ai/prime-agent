@@ -406,13 +406,6 @@ pub trait SessionEngine: Send + Sync {
         None
     }
 
-    /// The session's latest known context token count (the latest
-    /// assistant usage fold); engines without usage tracking report
-    /// `None`.
-    fn context_tokens(&self) -> Option<u64> {
-        None
-    }
-
     /// Clears the stored note at the run boundary; engines without a note
     /// store do nothing.
     fn clear_progress_note(&self) {}
