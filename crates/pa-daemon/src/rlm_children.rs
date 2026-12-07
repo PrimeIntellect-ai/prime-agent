@@ -404,6 +404,10 @@ struct SupervisorChildSessionsInner {
     /// prevents delayed replies or stale reads from reverting a child record
     /// back to a dead worker ID or suppressing `completed_without_reply`.
     superseded_active_session_ids: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// First spawn-time `activeSessionId` per `rlm_child_id` recorded on the
+    /// first worker rebind so keyed tables like `refine_flights` keep matching
+    /// even after one or more worker replacements.
+    original_active_session_ids: std::sync::Mutex<std::collections::HashMap<String, String>>,
     /// The parent session's live name (the worker's summary, the TS
     /// `sessionName` of every spawn row's `from` endpoint): `None` until
     /// the worker publishes a summary, and refreshed by every rename.
@@ -658,6 +662,7 @@ impl SupervisorChildSessions {
                 superseded_active_session_ids: std::sync::Mutex::new(
                     std::collections::HashSet::new(),
                 ),
+                original_active_session_ids: std::sync::Mutex::new(std::collections::HashMap::new()),
                 parent_session_name: std::sync::Mutex::new(None),
                 identity: std::sync::Mutex::new(ParentIdentity::with_default_depth()),
                 children,
@@ -1028,6 +1033,12 @@ impl SupervisorChildSessions {
                             &mut guard.active_session_id,
                             child_active_session_id.to_string(),
                         );
+                        self.inner
+                            .original_active_session_ids
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .entry(guard.rlm_child_id.clone())
+                            .or_insert_with(|| previous.clone());
                         superseded.insert(previous);
                     }
                     found = Some(Arc::clone(record));
@@ -1300,6 +1311,7 @@ fn reconcile_child_active_session_id(
     record: &mut ChildRecord,
     summary: &Value,
     superseded: &std::sync::Mutex<std::collections::HashSet<String>>,
+    original_ids: &std::sync::Mutex<std::collections::HashMap<String, String>>,
 ) {
     let Some(live_id) = summary
         .get("activeSessionId")
@@ -1328,6 +1340,11 @@ fn reconcile_child_active_session_id(
             return;
         }
         let previous = std::mem::replace(&mut record.active_session_id, live_id.to_string());
+        original_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(record.rlm_child_id.clone())
+            .or_insert_with(|| previous.clone());
         set.insert(previous);
     }
 }
@@ -1508,6 +1525,7 @@ impl SupervisorChildSessionsInner {
             &mut record,
             summary,
             &self.superseded_active_session_ids,
+            &self.original_active_session_ids,
         );
         if let Some(note) = summary.get("progressNote").and_then(Value::as_str) {
             record.progress_note = Some(note.to_string());

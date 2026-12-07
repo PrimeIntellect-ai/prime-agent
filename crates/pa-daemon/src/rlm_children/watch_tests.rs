@@ -4863,6 +4863,7 @@ async fn superseded_child_rebinds_active_session_id_and_suppresses_spurious_no_r
             "sessionId": "different-durable-id",
         }),
         &sessions.inner.superseded_active_session_ids,
+        &sessions.inner.original_active_session_ids,
     );
     assert_eq!(record.lock().await.active_session_id, "child-old");
 
@@ -4938,6 +4939,24 @@ async fn superseded_child_rebinds_active_session_id_and_suppresses_spurious_no_r
             "reply from replacement worker must rebind active_session_id"
         );
     }
+
+    // Refine-flight key preservation: even after chained rebinds
+    // (`child-old` -> `child-new` -> `child-restarted`), `deliver_refine_outcome`
+    // must still hand the outcome back under the original flight key `child-old`.
+    let mut outcomes = refine_outcomes(&sessions);
+    {
+        let mut guard = record.lock().await;
+        guard.refine_child = true;
+        guard.run.apply(RunEvent::IdleRead {
+            final_turn_error: Some("proposal failed".to_string()),
+        });
+    }
+    assert!(sessions.inner.deliver_refine_outcome(&record).await);
+    let (flight_key, _outcome) = next_refine_outcome(&mut outcomes, Duration::from_secs(2)).await;
+    assert_eq!(
+        flight_key, "child-old",
+        "rebound refine child must deliver under its original flight key"
+    );
 
     server.abort();
 }

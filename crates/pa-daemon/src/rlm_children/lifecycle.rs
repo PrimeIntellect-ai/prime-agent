@@ -962,18 +962,25 @@ impl SupervisorChildSessionsInner {
     /// collect), and any other end fails the refinement with the run's
     /// reason. `false` for any other child.
     pub(super) async fn deliver_refine_outcome(&self, record: &Arc<Mutex<ChildRecord>>) -> bool {
-        let (active_session_id, session_file, finished, error) = {
+        let (rlm_child_id, active_session_id, session_file, finished, error) = {
             let record = record.lock().await;
             if !record.refine_child {
                 return false;
             }
             (
+                record.rlm_child_id.clone(),
                 record.active_session_id.clone(),
                 record.session_file.clone(),
                 matches!(record.run.verdict(), Some(RunVerdict::Done)),
                 record.run.error().map(str::to_string),
             )
         };
+        let active_session_id = self
+            .original_active_session_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&rlm_child_id)
+            .unwrap_or(active_session_id);
         let outcome = if finished {
             let cut_off_at_output_limit = match session_file.as_ref() {
                 Some(path) => {
