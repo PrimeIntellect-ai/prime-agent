@@ -996,22 +996,25 @@ impl SupervisorChildSessions {
         child_active_session_id: &str,
         child_session_id: Option<&str>,
     ) {
-        if !child_active_session_id.is_empty()
-            && self
-                .inner
-                .superseded_active_session_ids
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains(child_active_session_id)
-        {
-            return;
-        }
         let durable_id = child_session_id.filter(|id| !id.is_empty());
         let matched = {
             let children = self.inner.children.lock().await;
             let mut found = None;
             for record in children.iter() {
                 let mut guard = record.lock().await;
+                // Check and update `superseded_active_session_ids` under the
+                // record lock so a concurrent `reconcile_child_active_session_id`
+                // cannot supersede `child_active_session_id` in between.
+                let mut superseded = self
+                    .inner
+                    .superseded_active_session_ids
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !child_active_session_id.is_empty()
+                    && superseded.contains(child_active_session_id)
+                {
+                    return;
+                }
                 let matches_active = !child_active_session_id.is_empty()
                     && guard.active_session_id == child_active_session_id;
                 let matches_durable =
@@ -1025,11 +1028,7 @@ impl SupervisorChildSessions {
                             &mut guard.active_session_id,
                             child_active_session_id.to_string(),
                         );
-                        self.inner
-                            .superseded_active_session_ids
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .insert(previous);
+                        superseded.insert(previous);
                     }
                     found = Some(Arc::clone(record));
                     break;
