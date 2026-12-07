@@ -216,6 +216,17 @@ pub trait RlmSubagentHost: Send + Sync {
         request: RlmCreateSessionRequest,
     ) -> RlmHostFuture<RlmCreateSessionHandle>;
     fn list_subagents(&self) -> RlmHostFuture<Vec<RlmSubagentEntry>>;
+    /// Current count of active (unsettled/running) direct subagents.
+    fn active_subagent_count(&self) -> RlmHostFuture<usize> {
+        let list = self.list_subagents();
+        Box::pin(async move {
+            Ok(list
+                .await?
+                .into_iter()
+                .filter(|entry| entry.status == "running")
+                .count())
+        })
+    }
     fn delete_subagent(&self, target: String) -> RlmHostFuture<RlmDeleteSubagentResult>;
     /// A timeout returns snapshots, never errors.
     fn collect(&self, targets: Vec<String>, timeout_ms: u64) -> RlmHostFuture<Vec<RlmChildResult>>;
@@ -269,6 +280,9 @@ impl RlmSubagentHost for NoRlmChildren {
     }
     fn list_subagents(&self) -> RlmHostFuture<Vec<RlmSubagentEntry>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+    fn active_subagent_count(&self) -> RlmHostFuture<usize> {
+        Box::pin(async { Ok(0) })
     }
     fn delete_subagent(&self, target: String) -> RlmHostFuture<RlmDeleteSubagentResult> {
         Box::pin(async move {
@@ -571,6 +585,7 @@ pub fn register_rlm_host_handlers(handlers: &mut HostRequestHandlers, bridge: &A
     register_run(handlers, bridge);
     register_create_session(handlers, bridge);
     register_list_subagents(handlers, bridge);
+    register_active_subagent_count(handlers, bridge);
     register_delete_subagent(handlers, bridge);
     register_collect(handlers, bridge);
     register_rename(handlers, bridge);
@@ -834,6 +849,20 @@ fn register_list_subagents(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmH
             Box::pin(async move {
                 let subagents = host.list_subagents().await?;
                 Ok(json!({ "subagents": subagents }))
+            })
+        }),
+    );
+}
+
+fn register_active_subagent_count(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmHostBridge>) {
+    let host = Arc::clone(&bridge.host);
+    handlers.register(
+        "rlm.active_subagent_count",
+        host_handler(move |_payload| {
+            let host = Arc::clone(&host);
+            Box::pin(async move {
+                let count = host.active_subagent_count().await?;
+                Ok(json!({ "count": count }))
             })
         }),
     );
@@ -1722,6 +1751,10 @@ mod tests {
         let targets = Arc::clone(&host.targets);
         let collects = Arc::clone(&host.collects);
         let wiring = wired(dir.path(), Some(host));
+        let active_count = call(&wiring, "rlm.active_subagent_count", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(active_count, json!({ "count": 1 }));
         let listed = call(&wiring, "rlm.list_subagents", json!({}))
             .await
             .unwrap();

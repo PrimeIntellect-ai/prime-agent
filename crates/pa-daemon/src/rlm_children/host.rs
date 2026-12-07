@@ -544,6 +544,11 @@ impl RlmSubagentHost for SupervisorChildSessions {
         })
     }
 
+    fn active_subagent_count(&self) -> RlmHostFuture<usize> {
+        let count = self.active_child_count();
+        Box::pin(async move { Ok(count) })
+    }
+
     fn list_subagents(&self) -> RlmHostFuture<Vec<RlmSubagentEntry>> {
         let this = Arc::clone(&self.inner);
         Box::pin(async move {

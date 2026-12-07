@@ -159,6 +159,8 @@ pub struct AgentSessionEngine {
     /// arriving during `<pickup, AgentStart>` or silent provider waits are
     /// never dropped even before `Agent::inner.run` is installed.
     pub(crate) turn_abort_notify: std::sync::Arc<tokio::sync::Notify>,
+    /// Per-session frequency-based inbox router (inline vs pull-mode).
+    pub(crate) inbox_router: std::sync::Arc<pa_core::session_engine::inbox::InboxRouter>,
     pub(crate) quota_park: std::sync::Arc<std::sync::Mutex<Option<QuotaParkState>>>,
     /// Whether the settled turn parked: the park's pause, not the goal's death.
     pub(crate) quota_parked_this_run: std::sync::Arc<std::sync::atomic::AtomicBool>,
