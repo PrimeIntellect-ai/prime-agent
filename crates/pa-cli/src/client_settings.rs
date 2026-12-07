@@ -167,13 +167,15 @@ impl ClientSettings for CliClientSettings {
         self.manager().get_theme().map(str::to_string)
     }
 
-    fn theme_context(&self) -> pa_tui::theme::ThemeLoadContext {
-        if let Some(cached) = self
-            .theme_context_cache
+    fn cached_theme_context(&self) -> Option<pa_tui::theme::ThemeLoadContext> {
+        self.theme_context_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
-        {
+    }
+
+    fn theme_context(&self) -> pa_tui::theme::ThemeLoadContext {
+        if let Some(cached) = self.cached_theme_context() {
             return cached;
         }
         self.refresh_theme_context()
@@ -590,5 +592,17 @@ mod tests {
         assert!(refreshed_names.contains(&"second".to_string()));
         let after_names = pa_tui::theme::available_theme_names(&settings.theme_context());
         assert!(after_names.contains(&"second".to_string()));
+    }
+
+    #[test]
+    fn cached_theme_context_is_none_until_warmed_and_never_resolves_synchronously() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = CliClientSettings::new(dir.path().to_path_buf(), dir.path().join("agent"));
+        assert!(
+            settings.cached_theme_context().is_none(),
+            "cold cache must return None so UI callers never trigger synchronous package resolution"
+        );
+        let warmed = settings.theme_context();
+        assert_eq!(settings.cached_theme_context(), Some(warmed));
     }
 }

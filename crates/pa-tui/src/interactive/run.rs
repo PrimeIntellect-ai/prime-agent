@@ -1469,16 +1469,19 @@ async fn run_interactive_surface(
                 match maybe_theme {
                     Some(loaded) => {
                         // The background resolve landed: swap the painted
-                        // `prime` placeholder for the resolved theme (or keep
-                        // the fallback and surface its warning).
-                        view.theme = loaded.theme;
-                        if let Some(warning) = loaded.warning {
-                            view.push_entry(crate::chat::ChatEntry::Status {
-                                text: format!("\u{26a0} {warning}"),
-                                kind: crate::chat::StatusKind::Warning,
-                            });
+                        // `prime` placeholder for the resolved theme unless a
+                        // newer `/settings` selection or `/reload` already
+                        // took effect while startup was resolving.
+                        if !session.theme_override_applied {
+                            view.theme = loaded.theme;
+                            if let Some(warning) = loaded.warning {
+                                view.push_entry(crate::chat::ChatEntry::Status {
+                                    text: format!("\u{26a0} {warning}"),
+                                    kind: crate::chat::StatusKind::Warning,
+                                });
+                            }
+                            session.dirty = true;
                         }
-                        session.dirty = true;
                     }
                     None => theme_resolution = None,
                 }
@@ -1999,12 +2002,20 @@ fn startup_theme(
     crate::theme::LoadedTheme,
     Option<tokio::sync::mpsc::UnboundedReceiver<crate::theme::LoadedTheme>>,
 ) {
-    if let Some(settings) = settings.filter(|_| crate::theme::theme_name_needs_context(name)) {
-        let resolution = crate::app::spawn_theme_resolution(settings, name.to_string());
-        return (
-            crate::theme::LoadedTheme::prime_fallback(crate::theme::detect_color_mode()),
-            Some(resolution),
-        );
+    if let Some(settings) = settings {
+        if crate::theme::theme_name_needs_context(name) {
+            let resolution = crate::app::spawn_theme_resolution(settings, name.to_string());
+            return (
+                crate::theme::LoadedTheme::prime_fallback(crate::theme::detect_color_mode()),
+                Some(resolution),
+            );
+        }
+        // Built-in themes paint immediately with zero I/O, while warming the
+        // package/theme context off-thread so opening `/settings` reads a warm
+        // cache without ever blocking the UI task.
+        tokio::task::spawn_blocking(move || {
+            let _ = settings.theme_context();
+        });
     }
     (
         crate::app::load_theme_with_warning(name, &crate::theme::ThemeLoadContext::default()),

@@ -1259,8 +1259,10 @@ async fn run_agents_view_surface(
                                 // theme (or keep the fallback and surface its
                                 // warning).
                                 mode.theme = loaded.theme;
-                                if let Some(warning) = loaded.warning {
-                                    mode.set_status_tone(&warning, StatusTone::Warning);
+                                if mode.status.is_none() {
+                                    if let Some(warning) = loaded.warning {
+                                        mode.set_status_tone(&warning, StatusTone::Warning);
+                                    }
                                 }
                                 redraw = true;
                             }

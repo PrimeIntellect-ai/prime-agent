@@ -7,9 +7,16 @@ use super::{
     SessionUi, StatusKind, Value, UI_REQUEST_TIMEOUT_MS,
 };
 
-/// The `/reload` task's report: an optional non-fatal catalog refresh
-/// warning on success, or the fatal reload failure message.
-pub(crate) type ReloadNote = Result<Option<String>, String>;
+/// The `/reload` task's success payload: optional catalog refresh warning plus
+/// the freshly resolved theme context computed off the UI thread.
+pub(crate) struct ReloadOutcome {
+    pub(crate) catalog_warning: Option<String>,
+    pub(crate) theme_context: crate::theme::ThemeLoadContext,
+}
+
+/// The `/reload` task's report: the resolved reload outcome on success, or the
+/// fatal reload failure message.
+pub(crate) type ReloadNote = Result<ReloadOutcome, String>;
 
 /// The question a pending confirm answers (callers await inline in TS;
 /// the TUI loop parks the continuation instead).
@@ -29,17 +36,7 @@ impl SessionUi {
     fn resolved_theme_context(&self) -> crate::theme::ThemeLoadContext {
         self.client_settings
             .as_ref()
-            .map_or_else(crate::theme::ThemeLoadContext::default, |settings| {
-                settings.theme_context()
-            })
-    }
-
-    async fn refresh_theme_context(&self) -> crate::theme::ThemeLoadContext {
-        let Some(settings) = self.client_settings.clone() else {
-            return crate::theme::ThemeLoadContext::default();
-        };
-        tokio::task::spawn_blocking(move || settings.refresh_theme_context())
-            .await
+            .and_then(|settings| settings.cached_theme_context())
             .unwrap_or_default()
     }
 
@@ -313,11 +310,13 @@ impl SessionUi {
             }
             crate::settings_menu::SettingsMenuAction::PreviewTheme { name } => {
                 // Switch live without persisting.
+                self.theme_override_applied = true;
                 let theme_ctx = self.resolved_theme_context();
                 view.theme = crate::app::load_theme_with_warning(&name, &theme_ctx).theme;
             }
             crate::settings_menu::SettingsMenuAction::RestoreTheme { name } => {
                 // Preview the row's theme back.
+                self.theme_override_applied = true;
                 let theme_ctx = self.resolved_theme_context();
                 view.theme = crate::app::load_theme_with_warning(&name, &theme_ctx).theme;
             }
@@ -623,6 +622,7 @@ impl SessionUi {
                         return;
                     }
                 }
+                self.theme_override_applied = true;
                 let theme_ctx = self.resolved_theme_context();
                 let loaded = crate::app::load_theme_with_warning(value, &theme_ctx);
                 view.theme = loaded.theme;
@@ -831,8 +831,9 @@ impl SessionUi {
         let client = self.client.clone();
         let active_session_id = self.active_session_id.clone();
         let notes = self.reload_notes.clone();
+        let client_settings = self.client_settings.clone();
         let task = tokio::spawn(async move {
-            let outcome = client
+            let daemon_result = client
                 .request_ok(DaemonCommand::Reload {
                     id: None,
                     active_session_id,
@@ -845,6 +846,23 @@ impl SessionUi {
                         .map(str::to_string)
                 })
                 .map_err(|error| format!("{error:#}"));
+            let outcome = match daemon_result {
+                Ok(catalog_warning) => {
+                    let theme_context = match client_settings {
+                        Some(settings) => {
+                            tokio::task::spawn_blocking(move || settings.refresh_theme_context())
+                                .await
+                                .unwrap_or_default()
+                        }
+                        None => crate::theme::ThemeLoadContext::default(),
+                    };
+                    Ok(ReloadOutcome {
+                        catalog_warning,
+                        theme_context,
+                    })
+                }
+                Err(error) => Err(error),
+            };
             let _ = notes.send(outcome);
         });
         self.reload = Some(task);
@@ -856,7 +874,10 @@ impl SessionUi {
         self.reload = None;
         view.close_overlay_if(|overlay| matches!(overlay, Overlay::Reload(_)));
         match outcome {
-            Ok(catalog_warning) => {
+            Ok(ReloadOutcome {
+                catalog_warning,
+                theme_context,
+            }) => {
                 // The view rebuilds from the durable session store, so client status rows
                 // drop exactly like the TS re-mount.
                 self.rebuild_transcript(view).await;
@@ -870,9 +891,9 @@ impl SessionUi {
                     .client_settings
                     .as_ref()
                     .and_then(|settings| settings.theme());
-                let theme_ctx = self.refresh_theme_context().await;
                 if let Some(name) = theme_name {
-                    let loaded = crate::app::load_theme_with_warning(&name, &theme_ctx);
+                    self.theme_override_applied = true;
+                    let loaded = crate::app::load_theme_with_warning(&name, &theme_context);
                     view.theme = loaded.theme;
                     theme_warning = loaded.warning;
                 }

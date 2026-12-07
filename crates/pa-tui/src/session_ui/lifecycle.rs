@@ -79,6 +79,7 @@ impl SessionUi {
             tree_filter_mode: crate::tree_list::filter_mode_from_str(&options.tree_filter_mode),
             branch_summary_skip_prompt: options.branch_summary_skip_prompt,
             last_status_index: None,
+            theme_override_applied: false,
             show_images: options.show_images,
             fullscreen_mouse: options.fullscreen_mouse,
             service_tier: None,
@@ -1424,7 +1425,15 @@ mod backfill_tests {
                 "prime",
                 crate::theme::ColorMode::TrueColor,
             ));
-            session.apply_reload_outcome(Ok(None), &mut view).await;
+            session
+                .apply_reload_outcome(
+                    Ok(crate::session_ui::settings::ReloadOutcome {
+                        catalog_warning: None,
+                        theme_context: crate::theme::ThemeLoadContext::default(),
+                    }),
+                    &mut view,
+                )
+                .await;
 
             let statuses: Vec<(&str, crate::chat::StatusKind)> = view
                 .chat

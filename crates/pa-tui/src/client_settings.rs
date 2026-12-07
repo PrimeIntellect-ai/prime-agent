@@ -46,6 +46,11 @@ pub trait ClientSettings: Send + Sync {
     fn theme_context(&self) -> crate::theme::ThemeLoadContext {
         crate::theme::ThemeLoadContext::default()
     }
+    /// Return an already-cached custom theme context without blocking on
+    /// filesystem or package resolution (`None` on a cold cache).
+    fn cached_theme_context(&self) -> Option<crate::theme::ThemeLoadContext> {
+        Some(self.theme_context())
+    }
     /// Re-resolve custom theme paths from disk/packages and refresh any cache.
     /// Intended for off-thread calls on `/settings` open and `/reload`.
     fn refresh_theme_context(&self) -> crate::theme::ThemeLoadContext {

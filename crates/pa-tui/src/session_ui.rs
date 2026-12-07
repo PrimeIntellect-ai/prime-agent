@@ -187,6 +187,9 @@ pub(crate) struct SessionUi {
     /// The transcript index of the last `note` status row: consecutive
     /// notes rewrite it in place; any later entry invalidates it.
     last_status_index: Option<usize>,
+    /// True once `/settings` (preview/change) or `/reload` applied a theme so a
+    /// delayed startup theme resolution never overwrites the user's choice.
+    pub(crate) theme_override_applied: bool,
     show_images: bool,
     fullscreen_mouse: bool,
     speed_display_enabled: bool,
