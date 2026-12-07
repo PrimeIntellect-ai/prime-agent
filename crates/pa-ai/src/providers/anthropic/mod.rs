@@ -245,6 +245,22 @@ pub(crate) fn is_always_on_adaptive_thinking_model(model_id: &str) -> bool {
         || model_id.contains("opus-5.5")
 }
 
+/// The `thinking` payload a model needs when thinking is OFF.
+///
+/// `None` for a model that thinks every turn: it takes no field, and an
+/// explicit `disabled` is a 400. Sonnet 5.5 rejects `disabled` too but does
+/// accept `between_tools`, which is how it turns thinking off between tool
+/// calls - the value Anthropic's own error names.
+pub(crate) fn thinking_disabled_payload(model_id: &str) -> Option<serde_json::Value> {
+    if is_always_on_adaptive_thinking_model(model_id) {
+        return None;
+    }
+    if model_id.contains("sonnet-5-5") || model_id.contains("sonnet-5.5") {
+        return Some(json!({ "type": "between_tools" }));
+    }
+    Some(json!({ "type": "disabled" }))
+}
+
 /// Check if a model supports adaptive thinking (Opus 4.6+, Sonnet 4.6+, Haiku 5+). Haiku 5.x
 /// rejects `thinking: {type: "enabled", budget_tokens}` with a 400, like the other 5.x families.
 pub(crate) fn supports_adaptive_thinking(model_id: &str) -> bool {
@@ -488,9 +504,10 @@ pub fn stream_simple_anthropic(
     }
 
     let budgets = options.and_then(|options| options.thinking_budgets.as_ref());
+    let ceiling = crate::stream::thinking_max_tokens_ceiling(model, context);
     let adjusted = match adjust_max_tokens_for_thinking(
         base.max_tokens.unwrap_or(0),
-        model.max_tokens,
+        ceiling,
         reasoning.expect("checked above"),
         budgets,
     ) {
@@ -635,5 +652,69 @@ mod subscription_identity_tests {
         assert_eq!(header("x-app"), Some("cli"));
         let beta = header("anthropic-beta").expect("the OAuth request sends the claude-code beta");
         assert!(beta.contains("claude-code-20250219"));
+    }
+
+    #[tokio::test]
+    async fn thinking_budget_folding_clamps_to_available_context_window() {
+        use crate::types::{
+            Context, Message, ModelThinkingLevel, SimpleStreamOptions, StreamOptions, UserMessage,
+            UserMessageContent,
+        };
+        use serde_json::{Map, Value};
+
+        let mut model = test_model();
+        model.id = "claude-sonnet-4-5".into();
+        model.reasoning = true;
+        model.context_window = 20_000;
+        model.max_tokens = 65_536;
+        model.base_url = "http://127.0.0.1:9".into();
+
+        // ~10_000 estimated input tokens -> 10_000 room left in a 20_000 context window.
+        let context = Context {
+            system_prompt: None,
+            messages: vec![Message::User(UserMessage {
+                content: UserMessageContent::Text("x".repeat(40_000)),
+                timestamp: 0,
+                rest: Map::default(),
+            })],
+            tools: None,
+        };
+
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(None::<Value>));
+        let signal = tokio_util::sync::CancellationToken::new();
+        let options = SimpleStreamOptions {
+            base: StreamOptions {
+                api_key: Some("sk-ant-test".into()),
+                signal: Some(signal.clone()),
+                on_payload: Some(std::sync::Arc::new({
+                    let captured = std::sync::Arc::clone(&captured);
+                    move |payload: Value, _model: &Model| {
+                        *captured.lock().unwrap() = Some(payload);
+                        signal.cancel();
+                        None
+                    }
+                })),
+                ..Default::default()
+            },
+            reasoning: Some(ModelThinkingLevel::High),
+            thinking_budgets: None,
+        };
+
+        crate::stream::stream_simple(&model, &context, Some(options))
+            .expect("anthropic-messages provider is registered")
+            .collect()
+            .await;
+
+        let payload = captured.lock().unwrap().take().expect("payload captured");
+        assert_eq!(
+            payload["max_tokens"].as_u64(),
+            Some(10_000),
+            "combined max_tokens must not overflow available context window: {payload}"
+        );
+        assert_eq!(
+            payload["thinking"]["budget_tokens"].as_u64(),
+            Some(10_000 - 1_024),
+            "thinking budget shrinks to keep valid response room: {payload}"
+        );
     }
 }

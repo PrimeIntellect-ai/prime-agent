@@ -7,9 +7,9 @@ use super::{
     SessionUi, StatusKind, Value, UI_REQUEST_TIMEOUT_MS,
 };
 
-/// The `/reload` task's report: the daemon reloaded the session's live
-/// inputs, or the failure message.
-pub(crate) type ReloadNote = Result<(), String>;
+/// The `/reload` task's report: an optional non-fatal catalog refresh
+/// warning on success, or the fatal reload failure message.
+pub(crate) type ReloadNote = Result<Option<String>, String>;
 
 /// The question a pending confirm answers (callers await inline in TS;
 /// the TUI loop parks the continuation instead).
@@ -816,7 +816,11 @@ impl SessionUi {
                     rest: Map::default(),
                 })
                 .await
-                .map(|_| ())
+                .map(|data| {
+                    data.get("catalogWarning")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
                 .map_err(|error| format!("{error:#}"));
             let _ = notes.send(outcome);
         });
@@ -829,7 +833,7 @@ impl SessionUi {
         self.reload = None;
         view.close_overlay_if(|overlay| matches!(overlay, Overlay::Reload(_)));
         match outcome {
-            Ok(()) => {
+            Ok(catalog_warning) => {
                 // The view rebuilds from the durable session store, so client status rows
                 // drop exactly like the TS re-mount.
                 self.rebuild_transcript(view).await;
@@ -845,13 +849,26 @@ impl SessionUi {
                         view.theme = crate::app::load_theme(&name);
                     }
                 }
-                // The model catalog re-fetch lands through the run loop's channel.
+                // Mark the client's cached model catalog stale and pull the
+                // daemon's freshly force-refreshed snapshot.
+                self.models_fetched_at = None;
                 self.spawn_model_catalog_refresh();
                 // The same refresh re-fetches the slash-command catalog (skills may have
                 // changed).
                 self.spawn_command_catalog_refresh();
                 // Tracked, so a back-to-back status rewrites it in place.
-                self.note("Reloaded keybindings, skills, prompts, themes", view);
+                match catalog_warning {
+                    Some(warning) => {
+                        self.note_as(
+                            &format!("Reloaded keybindings, skills, prompts, themes ({warning})"),
+                            StatusKind::Warning,
+                            view,
+                        );
+                    }
+                    None => {
+                        self.note("Reloaded keybindings, skills, prompts, themes", view);
+                    }
+                }
             }
             Err(error) => {
                 self.error_row(&format!("Reload failed: {error}"), view);

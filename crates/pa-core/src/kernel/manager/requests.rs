@@ -311,7 +311,7 @@ impl ReplKernelManager {
     async fn execute_inner(
         &self,
         request: Request,
-        opts: ExecuteOptions,
+        mut opts: ExecuteOptions,
         started: Instant,
         hard_bounded: bool,
     ) -> anyhow::Result<InternalExecuteResult> {
@@ -369,6 +369,7 @@ impl ReplKernelManager {
                 })
                 .unwrap_or_default()
         };
+        let on_stream = Mutex::new(opts.on_stream.take());
         let execution = Arc::new(ActiveExecution {
             request_id: request_id.clone(),
             started,
@@ -378,6 +379,7 @@ impl ReplKernelManager {
             buffers: Mutex::new(buffers),
             result_tx: Mutex::new(Some(result_tx)),
             opts,
+            on_stream,
             detached: AtomicBool::new(false),
             stop_signal,
             settled_tx: tokio::sync::watch::channel(false).0,
@@ -658,8 +660,11 @@ impl ReplKernelManager {
                 Wait::Detach(reason) => {
                     // The call stops waiting; the cell does not. Its
                     // completion resolves through the same channel and
-                    // goes to the background sink.
+                    // goes to the background sink. Drop the foreground stream
+                    // callback immediately so the caller's live-update channel
+                    // closes instead of blocking on background settlement.
                     execution.detached.store(true, Ordering::SeqCst);
+                    lock(&execution.on_stream).take();
                     // The residency hold: from the caller's return until
                     // the terminal outcome is admitted, the cell is live
                     // background work the passivation gates must see.

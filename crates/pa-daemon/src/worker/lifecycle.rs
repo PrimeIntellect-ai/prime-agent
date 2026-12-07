@@ -401,7 +401,7 @@ impl Worker {
         if let Err(response) = self.require_created("resume_queue") {
             return response;
         }
-        let queued_at_transition = {
+        let (queued_at_transition, was_suspended) = {
             let mut recovery = self.recovery.lock().unwrap();
             let mut core = self.core.lock().unwrap();
             let has_queued_work = !core.steering.is_empty() || !core.follow_up.is_empty();
@@ -437,9 +437,13 @@ impl Worker {
             }
             // Busy and already-resumed calls retain legacy behavior
             // without replacing the saved admission snapshot.
+            let was_suspended = core.queued_input_suspended;
             core.queued_input_suspended = false;
-            has_queued_work
+            (has_queued_work, was_suspended)
         };
+        if was_suspended {
+            let _ = crate::worker::summary::emit_action_update_fresh(&self.core, &self.events);
+        }
         // Only effects run after unlock; a concurrent later abort must not have
         // its suspension cleared again here.
         self.wake_queued_input();
@@ -456,11 +460,16 @@ impl Worker {
     /// Clear the queued-input suspension and wake the turn runner so parked
     /// lanes drain; an owed continuation re-evaluates here too.
     pub(crate) fn resume_queued_input(&self) {
-        {
+        let cleared = {
             let mut core = self.core.lock().unwrap();
-            if core.queued_input_suspended {
+            let was = core.queued_input_suspended;
+            if was {
                 core.queued_input_suspended = false;
             }
+            was
+        };
+        if cleared {
+            let _ = crate::worker::summary::emit_action_update_fresh(&self.core, &self.events);
         }
         self.wake_queued_input();
     }
@@ -491,6 +500,7 @@ impl Worker {
             let mut core = self.core.lock().unwrap();
             core.queued_input_suspended = true;
         }
+        let _ = crate::worker::summary::emit_action_update_fresh(&self.core, &self.events);
         let outcome = self
             .compaction
             .run(custom_instructions, &self.idle_notify)
@@ -636,10 +646,12 @@ impl Worker {
         }
     }
 
-    /// The idle predicate: no turn running, and no queued input left to
-    /// run (or input paused).
+    /// The idle predicate: no turn running, no owed refinement outcome
+    /// pending emission (unless shutdown is requested), and no queued input
+    /// left to run (or input paused).
     fn is_idle(&self, core: &SessionCore) -> bool {
         !core.busy
+            && (!self.engine.refine_outcome_owed() || core.shutdown_requested)
             && (core.steering.is_empty() && core.follow_up.is_empty() || self.input_pauses.paused())
     }
 
@@ -673,12 +685,20 @@ impl Worker {
             if !children.any_running().await {
                 // A settle funnel queues its terminal-notice follow-up BEFORE it
                 // marks the run settled, so one more idle wait drains the owed
-                // notices before the barrier answers.
+                // notices (and any parked refinement outcomes) before the
+                // barrier answers.
                 self.wait_until_idle().await;
                 // A notice can start new child work during that drain (a settle
                 // hook spawning a descendant): re-read before answering, so the
-                // barrier holds for the new work too.
-                if !children.any_running().await {
+                // barrier holds for the new work too. The same verdict reads
+                // the owed debt: a refinement child parks its outcome BEFORE
+                // the settle funnel marks it settled, so this read order
+                // (settled, then owed) cannot miss a park whose settle this
+                // verdict observed.
+                if !children.any_running().await
+                    && (!self.engine.refine_outcome_owed()
+                        || self.core.lock().unwrap().shutdown_requested)
+                {
                     return;
                 }
                 continue;
@@ -815,15 +835,19 @@ impl Worker {
             .autonomous_status()
             .await
             .unwrap_or_else(pa_core::autonomous::disabled_autonomous_status);
-        // The bash quiescence count rides the status data as an additive
-        // key (the ACP quiescence observation reads it; a degraded status
-        // still answers).
+        // The bash quiescence count and any terminal turn error ride the
+        // status data as additive keys (the ACP settlement reads them; a
+        // degraded status still answers).
+        let last_turn_error = self.core.lock().unwrap().last_turn_error.clone();
         let mut data = serde_json::to_value(&status).unwrap_or(Value::Null);
         if let Some(object) = data.as_object_mut() {
             object.insert(
                 "outstandingBackgroundJobs".to_string(),
                 json!(self.outstanding_background_jobs()),
             );
+            if let Some(error) = last_turn_error {
+                object.insert("lastTurnError".to_string(), json!(error));
+            }
         }
         response_success(None, "wait_for_headless_completion", Some(data))
     }

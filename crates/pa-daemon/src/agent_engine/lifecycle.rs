@@ -140,25 +140,33 @@ impl AgentSessionEngine {
             bash_consumed_sink: std::sync::Mutex::new(None),
             inbox: std::sync::Mutex::new(None),
             inbox_read_hook: std::sync::Mutex::new(None),
+            inbox_router: std::sync::Arc::new(
+                pa_core::session_engine::inbox::InboxRouter::default(),
+            ),
             goal_queue_purge: std::sync::Mutex::new(None),
             background_skip_wake_armed: std::sync::atomic::AtomicBool::new(false),
             stale_goal_terminal_pending: std::sync::Mutex::new(None),
+            turn_abort_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
             queue_modes,
             registered_jobs_probe: std::sync::Mutex::new(None),
             session_file,
             selection: std::sync::RwLock::new(selection.clone()),
             restored_model: std::sync::Mutex::new(None),
             model_resolution_warning: std::sync::Mutex::default(),
-            startup_scope: std::sync::Mutex::new(None),
+            startup_is_continuing: std::sync::atomic::AtomicBool::new(false),
             initial_selection: std::sync::RwLock::new(selection),
             effective_thinking: std::sync::RwLock::new(None),
             service_tier: std::sync::RwLock::new(None),
+            transport: std::sync::Arc::new(std::sync::RwLock::new(
+                pa_core::settings::TransportSetting::Auto,
+            )),
             session: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
             core_state: std::sync::Mutex::new(super::core_state::CoreSessionState::Unbuilt),
             threshold_yielded: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             threshold_checks_enabled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
                 false,
             )),
+            too_short_skip_snapshot: std::sync::Mutex::new(None),
             session_build: tokio::sync::Mutex::new(()),
             pending_branch: std::sync::Mutex::new(None),
             prompt_context_boundary: std::sync::Mutex::new(None),
@@ -167,7 +175,8 @@ impl AgentSessionEngine {
             request_auth_registry: std::sync::Mutex::new(None),
             selection_api_key_provider: std::sync::RwLock::new(None),
             image_route: std::sync::Mutex::new(None),
-            reload_lock: std::sync::Mutex::new(()),
+            reload_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            model_switch_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             own_summary: std::sync::Arc::new(std::sync::Mutex::new(None)),
             create_resources: std::sync::RwLock::default(),
             autonomous: std::sync::Arc::new(tokio::sync::Mutex::new(
@@ -177,6 +186,8 @@ impl AgentSessionEngine {
             children,
             refine_flights: std::sync::Mutex::default(),
             pending_refine_outcomes: std::sync::Mutex::default(),
+            refine_outcomes_owed: std::sync::atomic::AtomicUsize::new(0),
+            refine_idle_notify: std::sync::Mutex::new(None),
             refine_spawn_lock: tokio::sync::Mutex::new(()),
             usage_store: std::sync::Mutex::new(None),
             quota_park: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -615,6 +626,20 @@ impl AgentSessionEngine {
             return;
         };
         drop(manager);
+        if !self.park_policy().pause_until_reset {
+            // Opt-out overrides any persisted park: cancel a still-pending wake
+            // (leaving already-fired jobs intact) and only record the clear once
+            // no active wake remains.
+            let wake_cleared = persisted
+                .job_id
+                .as_deref()
+                .is_none_or(|job_id| self.cancel_quota_resume_job(job_id));
+            if wake_cleared {
+                self.append_quota_resume_entry_for(Some(persistence), "disabled")
+                    .await;
+            }
+            return;
+        }
         let now_ms = crate::util::now_ms();
         if persisted.resume_at_ms <= now_ms {
             // The wake time passed: the durable wake job owns the resume.
@@ -623,15 +648,25 @@ impl AgentSessionEngine {
         // A missing wake job is rebuilt and recorded for the next restart;
         // a user-cancelled one is honored by leaving the session unparked.
         let job_id = match &persisted.job_id {
-            Some(job_id) if self.quota_wake_job_active(job_id) => persisted.job_id.clone(),
-            Some(job_id)
-                if self.cron_wiring().is_some_and(|wiring| {
-                    wiring.store.list().iter().any(|job| &job.id == job_id)
-                }) =>
-            {
-                return;
-            }
-            Some(_) | None => self.create_quota_resume_job(persisted.resume_at_ms).await,
+            Some(job_id) => match self.cron_wiring() {
+                Some(wiring) => match wiring.store.try_list() {
+                    Ok(jobs) => match jobs.iter().find(|job| &job.id == job_id) {
+                        Some(job) if job.status == pa_core::cron::JobStatus::Active => {
+                            persisted.job_id.clone()
+                        }
+                        Some(_) => return,
+                        None => self.create_quota_resume_job(persisted.resume_at_ms).await,
+                    },
+                    Err(error) => {
+                        eprintln!(
+                            "pa-daemon: failed to read cron store during quota park restore; keeping persisted wake job: {error}"
+                        );
+                        persisted.job_id.clone()
+                    }
+                },
+                None => self.create_quota_resume_job(persisted.resume_at_ms).await,
+            },
+            None => self.create_quota_resume_job(persisted.resume_at_ms).await,
         };
         if job_id != persisted.job_id {
             // Write through the BUILT session (the installed slot is
@@ -953,32 +988,34 @@ impl AgentSessionEngine {
                 engine.resolve_request_auth(model)
             })
         };
-        let stream_fn = switchable_stream_fn_with_live_auth(
+        // The `transport` setting reaches every request that did not pin one:
+        // side questions choose SSE explicitly and keep it, and `Auto` leaves
+        // the choice to the provider. Compaction and summaries never reach
+        // this stream; they call the provider directly over SSE.
+        *self.transport.write().expect("transport lock") =
+            pa_core::settings::SettingsManager::create(self.cwd(), &self.config.agent_dir)
+                .get_transport();
+        let inner_stream_fn = switchable_stream_fn_with_live_auth(
             std::sync::Arc::clone(&self.provider_target),
             live_auth,
         );
-        {
-            // The build's slot install serializes with the other slot
-            // writers' fence (`set_model`, the failover switch and
-            // restore, the image-route apply/clear): the lock is
-            // acquired by yielding, never by blocking this worker: the
-            // holders run synchronous store I/O, so a blocking acquire
-            // on an async path would stall the executor for that span.
-            let _reload_serialized = loop {
-                match self.reload_lock.try_lock() {
-                    Ok(guard) => break guard,
-                    Err(std::sync::TryLockError::WouldBlock) => {}
-                    // The poisoned error CARRIES the acquired guard (the
-                    // panicking holder is gone, the lock is free): recover
-                    // it — a fresh .lock() here would wait on the guard
-                    // this match's scrutinee still holds.
-                    Err(std::sync::TryLockError::Poisoned(poison)) => break poison.into_inner(),
+        let transport = std::sync::Arc::clone(&self.transport);
+        let stream_fn: pa_agent::stream::StreamFn =
+            std::sync::Arc::new(move |model, context, mut options| {
+                let setting = transport
+                    .read()
+                    .expect("transport lock")
+                    .provider_transport();
+                if options.transport.is_none() && setting != pa_agent::types::Transport::Auto {
+                    options.transport = Some(setting);
                 }
-                // Park, never hot-spin: the lock's holders run
-                // synchronous store I/O, and yield_now would leave this
-                // task immediately runnable through all of it.
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            };
+                inner_stream_fn(model, context, options)
+            });
+        {
+            // The build's slot install serializes with the other model-state
+            // writers' fence (`set_model`, the failover switch and restore,
+            // the image-route apply/clear).
+            let _reload_serialized = self.reload_lock.lock().await;
             let mut target = self.provider_target.write().expect("provider target lock");
             // The daemon's only stream is the live-auth seam, which
             // re-resolves request auth on every provider call; the

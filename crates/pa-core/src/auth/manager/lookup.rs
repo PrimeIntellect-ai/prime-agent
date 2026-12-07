@@ -5,8 +5,7 @@
 use super::{
     now_epoch_ms, parse_storage_data, refresh_flight, resolve_config_value,
     resolve_config_value_uncached, AuthApiKeyResult, AuthCredential, AuthSourceCandidate,
-    AuthStorage, AuthStorageData, OAuthRefreshFailure, RejectedAuthRecovery,
-    PRIME_INFERENCE_PROVIDER_ID,
+    AuthStorage, OAuthRefreshFailure, RejectedAuthRecovery, PRIME_INFERENCE_PROVIDER_ID,
 };
 
 /// Why a stored OAuth credential is rotated (the refresh-failure log field).
@@ -107,7 +106,7 @@ impl AuthStorage {
                                 .duration_since(std::time::UNIX_EPOCH)
                                 .map_or(i64::MAX, |d| d.as_millis() as i64);
                             if now_ms >= *expires {
-                                let refreshed = match self.refresh_oauth(provider_id) {
+                                let refreshed = match self.refresh_oauth(provider_id, now_ms) {
                                     Ok(refreshed) => refreshed,
                                     Err(failure) => {
                                         // The provider request still falls
@@ -201,43 +200,66 @@ impl AuthStorage {
             .api_key
     }
 
-    /// The stored OAuth credential when it is fresh — a peer's completed
-    /// refresh or a concurrent `/login` — else `None` (the expired
-    /// credential stays stored for a later retry).
-    fn stored_unexpired_credential(&self, provider_id: &str) -> Option<AuthCredential> {
+    /// The stored OAuth credential when it stays valid past `valid_until`
+    /// (and is unexpired) — a peer's completed refresh or a concurrent `/login`
+    /// — else `None` (the expired credential stays stored for a later retry).
+    fn stored_valid_credential(
+        &self,
+        provider_id: &str,
+        valid_until: i64,
+    ) -> Option<AuthCredential> {
+        let min_expires = valid_until.max(now_epoch_ms());
         self.data.credential(provider_id).filter(|credential| {
             matches!(
                 credential,
-                AuthCredential::Oauth { expires, .. } if now_epoch_ms() < *expires
+                AuthCredential::Oauth { expires, .. } if min_expires < *expires
             )
         })
     }
 
-    /// Refresh an expired OAuth credential, returning the new credential on success.
+    /// Refresh `provider_id`'s OAuth credential when it expires at or before
+    /// `valid_until` (epoch ms), through the same single-flight gate,
+    /// cross-process refresh lock, and locked write as an expired credential's
+    /// refresh. Returns the stored credential when it stays valid past
+    /// `valid_until`, the new one after a refresh, and `None` when a needed
+    /// refresh fails or the provider has no OAuth login.
+    pub fn refresh_oauth_ahead(
+        &mut self,
+        provider_id: &str,
+        valid_until: i64,
+    ) -> Option<AuthCredential> {
+        self.refresh_oauth(provider_id, valid_until).ok().flatten()
+    }
+
+    /// Refresh an OAuth credential that expires at or before `valid_until`,
+    /// returning the new credential on success.
     ///
     /// Load-then-lock shape: the token fetch never runs under the document lock
     /// (TS refreshes inside `withLockAsync`; its single-threaded runtime pays nothing,
     /// but a fetch under this port's lock would stall every same-process auth read
     /// and write). The phases:
     ///
-    /// 1. LOAD: the document through the read arm (no document lock); the expired
-    ///    credential captured here is the refresh's identity guard.
+    /// 1. LOAD: the document through the read arm (no document lock); the credential
+    ///    captured here is the refresh's identity guard.
     /// 2. FETCH: the token call outside the document lock, behind [`refresh_flight`]'s
     ///    process-local single-flight gate AND the backend's cross-process refresh lock
     ///    (a dedicated lock file beside the document), held through WRITE and reload;
     ///    expiry is re-checked under the lock so a concurrent process that refreshed
-    ///    first is served instead of spending a second single-use refresh token. A
-    ///    credential that CHANGED under the re-read (a logout removed it, a new login
-    ///    replaced it) is authoritative: the refresh stops without fetching.
+    ///    first is served instead of spending a second single-use refresh token. If a
+    ///    peer rotated to a newer OAuth grant that still expires at or before
+    ///    `valid_until`, the freshly reloaded `AuthStorageData` (carrying the rotated
+    ///    refresh token) is passed to `oauth.refresh` rather than stale pre-lock data.
+    ///    A logout or non-OAuth replacement is authoritative and stops without fetching.
     /// 3. WRITE: the locked read-modify-write, holding the document lock only for the
     ///    re-read, insert, and atomic write. A peer that refreshed meanwhile keeps its
     ///    fresher credential, and the commit lands only when the current entry is
-    ///    still the credential this refresh set out to rotate: a logout or a new
+    ///    still the credential this refresh fetched against: a logout or a new
     ///    login that landed while the (possibly aborted, detached) fetch ran is never
     ///    overwritten or resurrected by the fetched grant.
     fn refresh_oauth(
         &mut self,
         provider_id: &str,
+        valid_until: i64,
     ) -> Result<Option<AuthCredential>, OAuthRefreshFailure> {
         // LOAD: no document lock.
         let Ok(content) = self.storage.read() else {
@@ -249,13 +271,13 @@ impl AuthStorage {
             // stale token; TS's catch path returns nothing and lets the
             // environment/fallback arms serve instead.
             self.reload();
-            return Ok(self.stored_unexpired_credential(provider_id));
+            return Ok(self.stored_valid_credential(provider_id, valid_until));
         };
         let Ok(data) = parse_storage_data(content.as_deref()) else {
             // A document that does not parse is the same shape: only a
             // current credential serves, never the expired in-memory copy.
             self.reload();
-            return Ok(self.stored_unexpired_credential(provider_id));
+            return Ok(self.stored_valid_credential(provider_id, valid_until));
         };
         let Some(credential) = data.credential(provider_id) else {
             self.reload();
@@ -265,11 +287,16 @@ impl AuthStorage {
             self.reload();
             return Ok(None);
         };
-        if now_epoch_ms() < *expires {
+        if valid_until.max(now_epoch_ms()) < *expires {
             self.reload();
             return Ok(Some(credential));
         }
-        self.rotate_oauth(provider_id, credential, RefreshTrigger::Expired)
+        self.rotate_oauth(
+            provider_id,
+            credential,
+            RefreshTrigger::Expired,
+            valid_until,
+        )
     }
 
     /// Recover from a provider rejection of the credential this store served.
@@ -296,7 +323,12 @@ impl AuthStorage {
         }
         match self.data.credential(provider_id) {
             Some(credential @ AuthCredential::Oauth { .. }) => self
-                .rotate_oauth(provider_id, credential, RefreshTrigger::Rejected)
+                .rotate_oauth(
+                    provider_id,
+                    credential,
+                    RefreshTrigger::Rejected,
+                    now_epoch_ms(),
+                )
                 .map(|_| RejectedAuthRecovery::Kept),
             Some(AuthCredential::ApiKey { .. } | AuthCredential::McpStaticToken { .. }) | None => {
                 Ok(RejectedAuthRecovery::Kept)
@@ -310,6 +342,7 @@ impl AuthStorage {
         provider_id: &str,
         credential: AuthCredential,
         trigger: RefreshTrigger,
+        valid_until: i64,
     ) -> Result<Option<AuthCredential>, OAuthRefreshFailure> {
         // The credential this refresh set out to rotate: its identity
         // guards the re-check and the commit, so a credential that
@@ -334,7 +367,7 @@ impl AuthStorage {
                 // catch path) instead of racing a second token spend.
                 tracing::debug!(%error, provider = provider_id, "auth refresh lock unavailable");
                 self.reload();
-                return Ok(self.stored_unexpired_credential(provider_id));
+                return Ok(self.stored_valid_credential(provider_id, valid_until));
             }
         };
         // The gate may have just released a flight that wrote a fresh
@@ -349,29 +382,42 @@ impl AuthStorage {
         // on it; only a current unexpired stored credential serves.
         let Ok(content) = self.storage.read() else {
             self.reload();
-            return Ok(self.stored_unexpired_credential(provider_id));
+            return Ok(self.stored_valid_credential(provider_id, valid_until));
         };
-        let current = parse_storage_data(content.as_deref())
-            .ok()
-            .and_then(|data| data.credential(provider_id));
-        let still_original = current.as_ref() == Some(&original_credential);
-        if let Some(credential) = current.filter(|credential| {
-            !still_original
-                && matches!(
-                    credential,
-                    AuthCredential::Oauth { expires, .. } if now_epoch_ms() < *expires
-                )
-        }) {
-            self.reload();
-            return Ok(Some(credential));
-        }
-        if !still_original {
+        let Ok(latest_data) = parse_storage_data(content.as_deref()) else {
             self.reload();
             return Ok(None);
+        };
+        let Some(latest_credential) = latest_data.credential(provider_id) else {
+            self.reload();
+            return Ok(None);
+        };
+        let AuthCredential::Oauth { expires, .. } = &latest_credential else {
+            self.reload();
+            return Ok(None);
+        };
+        let still_original = latest_credential == original_credential;
+        let min_expires = valid_until.max(now_epoch_ms());
+        match trigger {
+            RefreshTrigger::Rejected => {
+                if !still_original {
+                    self.reload();
+                    return Ok((min_expires < *expires).then_some(latest_credential));
+                }
+            }
+            RefreshTrigger::Expired => {
+                if min_expires < *expires {
+                    self.reload();
+                    return Ok(Some(latest_credential));
+                }
+            }
         }
-        let mut data = AuthStorageData::default();
-        data.insert(provider_id, &original_credential);
-        let new_credential = match self.oauth.refresh(provider_id, &data) {
+        // Pass the freshly reloaded `latest_data` so that if a peer rotated a
+        // single-use refresh token to a still-short-lived grant while we waited
+        // on the lock, we refresh with the latest refresh token rather than the
+        // stale pre-lock one.
+        let target_credential = latest_credential;
+        let new_credential = match self.oauth.refresh(provider_id, &latest_data) {
             Ok(new_credential) => new_credential,
             Err(mut reason) => {
                 // Refresh failed: keep credentials for a later retry; a peer
@@ -379,14 +425,14 @@ impl AuthStorage {
                 // so reload and serve it before failing (the TS catch path).
                 self.reload();
                 if let Some(credential) = self
-                    .stored_unexpired_credential(provider_id)
-                    .filter(|credential| *credential != original_credential)
+                    .stored_valid_credential(provider_id, valid_until)
+                    .filter(|credential| *credential != target_credential)
                 {
                     return Ok(Some(credential));
                 }
                 if let AuthCredential::Oauth {
                     access, refresh, ..
-                } = &original_credential
+                } = &target_credential
                 {
                     for secret in [Some(access), refresh.as_ref()].into_iter().flatten() {
                         if !secret.is_empty() {
@@ -409,19 +455,20 @@ impl AuthStorage {
                 return Err(failure);
             }
         };
-        // WRITE: the locked read-modify-write, guarded by the original
-        // credential's identity: the current entry decides whether the
+        // WRITE: the locked read-modify-write, guarded by the credential this
+        // refresh fetched against: the current entry decides whether the
         // fetched grant lands at all.
         let mut refreshed: Option<AuthCredential> = None;
         let result = self.storage.with_lock(&mut |current| {
             let mut data = parse_storage_data(current.as_deref())?;
             let current_credential = data.credential(provider_id);
-            let still_original = current_credential.as_ref() == Some(&original_credential);
+            let still_target = current_credential.as_ref() == Some(&target_credential);
             if let Some(credential) = current_credential.filter(|credential| {
-                !still_original
+                !still_target
                     && matches!(
                         credential,
-                        AuthCredential::Oauth { expires, .. } if now_epoch_ms() < *expires
+                        AuthCredential::Oauth { expires, .. }
+                            if valid_until.max(now_epoch_ms()) < *expires
                     )
             }) {
                 // A peer refreshed or a concurrent `/login` landed a
@@ -430,7 +477,7 @@ impl AuthStorage {
                 refreshed = Some(credential);
                 return Ok(((), None));
             }
-            if !still_original {
+            if !still_target {
                 // The credential changed while this fetch ran — a logout
                 // removed the grant, a new login replaced it: the current
                 // entry is authoritative and the fetched grant is
@@ -447,7 +494,7 @@ impl AuthStorage {
             // fresh stored credential before failing (an expired stored
             // credential is not a refresh outcome).
             self.reload();
-            return Ok(self.stored_unexpired_credential(provider_id));
+            return Ok(self.stored_valid_credential(provider_id, valid_until));
         }
         // Reload from what we wrote: the in-memory snapshot must not serve the
         // pre-refresh credential (a rotated refresh token is single-use).

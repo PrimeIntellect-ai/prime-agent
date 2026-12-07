@@ -1,0 +1,1 @@
+- Stabilized `a2a_mode_e2e::send_stream_get_and_list` against `TurnStreamCoalescer` burst coalescing under CI CPU load by using two text blocks separated by a synchronous `text_end` flush boundary.

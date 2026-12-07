@@ -14,6 +14,7 @@ const SUMMARY_PREFIX: &str = "    \u{2570}\u{2500} ";
 const DIFF_INDENT: &str = " ";
 
 /// Edits grouped by path in first-seen order, after a spacer row when code is shown.
+/// Returns the row range of the summary and diff lines (excluding the blank spacer row).
 pub(super) fn render_diffs(
     lines: &mut RowOutput,
     diffs: &[Value],
@@ -21,7 +22,7 @@ pub(super) fn render_diffs(
     expanded: bool,
     theme: &Theme,
     width: usize,
-) {
+) -> std::ops::Range<usize> {
     let mut by_path: Vec<(&str, Vec<&str>)> = Vec::new();
     for entry in diffs {
         let (Some(path), Some(diff)) = (
@@ -36,14 +37,16 @@ pub(super) fn render_diffs(
         }
     }
     if by_path.is_empty() {
-        return;
+        return 0..0;
     }
     if has_code {
         lines.push(|| vec![Span::raw(" ")]);
     }
+    let start = lines.len();
     for (path, edits) in &by_path {
         render_file(lines, path, edits, expanded, theme, width);
     }
+    start..lines.len()
 }
 
 /// The summary line, then (expanded) each edit's rows with a `⋮` separator between edits.

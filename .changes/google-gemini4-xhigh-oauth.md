@@ -1,0 +1,1 @@
+- Added `GoogleThinkingLevel::Xhigh` (`"XHIGH"`), OAuth bearer authentication (`GEMINI_ACCESS_TOKEN` / `ya29.` / `Bearer `) with optional `x-goog-user-project`, compiled Gemini 4 model entries (`gemini-4-neon`, `gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-4-argon`), and set the `google` default model to `gemini-4-neon`.

@@ -425,12 +425,12 @@ async fn prime_inference_cache_is_scope_keyed_and_isolated() {
     assert_eq!(stored["scope"], expected_scope, "scope fingerprint on disk");
 }
 
-/// The scoped snapshot is the private-route authorization: a normal
-/// response without a private route revokes it, while an empty or thin
-/// authenticated response fails the public coverage gate and keeps the
-/// last-good snapshot, so it can never wipe the public routes.
+/// The scoped snapshot is the private-route authorization: a normal public
+/// response without a private route revokes it, while empty, malformed,
+/// private-only (zero public routes), or failed fetches fail validation and
+/// keep the last-good snapshot, so they can never wipe the public routes.
 #[tokio::test]
-async fn private_routes_revoke_through_normal_responses_but_public_routes_survive_thin_ones() {
+async fn private_routes_revoke_through_normal_responses_but_public_routes_survive_invalid_ones() {
     let dir = tempfile::tempdir().unwrap();
     let compiled = pa_models::transports::prime_inference_offline_entries();
     let entry = |id: &str| {
@@ -450,10 +450,16 @@ async fn private_routes_revoke_through_normal_responses_but_public_routes_surviv
     let server = common::MockServer::start(vec![
         common::ok_json(json!({"data": entitled}).to_string(), None),
         common::ok_json(json!({"data": []}).to_string(), None),
+        common::ok_json("{not valid json", None),
         common::ok_json(
-            json!({"data": [entry(&compiled[0].id), entry("internal/entitled")]}).to_string(),
+            json!({"data": [{"id": "bad/no-pricing"}]}).to_string(),
             None,
         ),
+        common::ok_json(
+            json!({"data": [entry("internal/entitled")]}).to_string(),
+            None,
+        ),
+        common::status(503, "Service Unavailable"),
         common::ok_json(json!({"data": public}).to_string(), None),
     ])
     .await;
@@ -470,13 +476,19 @@ async fn private_routes_revoke_through_normal_responses_but_public_routes_surviv
     let entitled = catalog.refresh(&creds, true).await.expect("entitled fetch");
     assert!(has(&entitled, "internal/entitled"));
 
-    for thin in ["empty", "thin"] {
+    for bad in [
+        "empty",
+        "malformed-json",
+        "all-malformed",
+        "private-only",
+        "http-503",
+    ] {
         let _ = catalog.refresh(&creds, true).await;
         let kept = catalog.get(&creds).expect("last-good snapshot kept");
         assert_eq!(
             kept.len(),
             compiled.len() + 1,
-            "{thin} response kept every route"
+            "{bad} response kept every route"
         );
     }
 
@@ -716,4 +728,544 @@ async fn the_hourly_loop_refreshes_through_the_credentials_closure() {
     let gated = catalog.refresh(false).await;
     assert!(gated.is_some_and(|models| { models.iter().any(|model| model.id == "hourly-model") }));
     assert_eq!(server.request_count(), 2, "one fetch per layer per window");
+}
+
+fn pi_payload_with_null_specs_row(id: &str) -> String {
+    let compiled = pa_models::transports::prime_inference_offline_entries();
+    let mut data: Vec<Value> = compiled
+        .iter()
+        .map(|model| {
+            json!({
+                "id": model.id,
+                "display_name": model.name,
+                "pricing": {"input_usd_per_mtok": 1.0, "output_usd_per_mtok": 2.0},
+                "specs": {
+                    "context_window": 200_000,
+                    "max_output_tokens": 32_768,
+                    "supports_reasoning": true,
+                    "modalities": {"input": ["text"], "output": ["text"]},
+                },
+            })
+        })
+        .collect();
+    data.push(json!({
+        "id": id,
+        "display_name": "Test Reparse Model",
+        "pricing": {"input_usd_per_mtok": 1.0, "output_usd_per_mtok": 2.0},
+        "specs": null,
+    }));
+    json!({"data": data}).to_string()
+}
+
+fn write_provider_catalog_snapshot(
+    dir: &std::path::Path,
+    id: &str,
+    name: &str,
+    context_window: u64,
+    max_tokens: u64,
+) {
+    let snapshot = json!({
+        "url": "https://example.com/catalog",
+        "scope": PUBLIC_SCOPE,
+        "fetchedAt": 1,
+        "payload": {
+            "schemaVersion": 1,
+            "models": [{
+                "id": id,
+                "name": name,
+                "api": "openai-completions",
+                "provider": "openai",
+                "baseUrl": "https://api.openai.com/v1",
+                "reasoning": true,
+                "input": ["text"],
+                "cost": {"input": 1, "output": 2, "cacheRead": 0, "cacheWrite": 0},
+                "contextWindow": context_window,
+                "maxTokens": max_tokens,
+            }],
+        },
+    });
+    std::fs::write(
+        dir.join("provider-model-catalog.v1.json"),
+        serde_json::to_string(&snapshot).unwrap(),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn prime_inference_get_reparses_when_provider_catalog_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = pi_payload_with_null_specs_row("openai/test-reparse-model");
+    let server = common::MockServer::start(vec![common::ok_json(payload, None)]).await;
+    let catalog = PrimeInferenceCatalog::with_base_url(
+        Some(dir.path().to_path_buf()),
+        &server.url("/api/v1"),
+    );
+    let creds = PrimeInferenceCredentials {
+        api_key: "key-reparse".into(),
+        team_id: Some("team-reparse".into()),
+    };
+
+    catalog.refresh(&creds, true).await.expect("initial fetch");
+    let before = catalog.get(&creds).expect("cached snapshot");
+    let row = before
+        .iter()
+        .find(|m| m.id == "openai/test-reparse-model")
+        .expect("gateway row present");
+    assert_eq!((row.context_window, row.max_tokens), (131_072, 32_768));
+
+    write_provider_catalog_snapshot(
+        dir.path(),
+        "test-reparse-model",
+        "Test Reparse Model",
+        500_000,
+        64_000,
+    );
+
+    let after = catalog.get(&creds).expect("reparsed snapshot");
+    let row = after
+        .iter()
+        .find(|m| m.id == "openai/test-reparse-model")
+        .expect("gateway row present after catalog write");
+    assert_eq!((row.context_window, row.max_tokens), (500_000, 64_000));
+    assert_eq!(server.request_count(), 1, "no extra PI HTTP fetch");
+
+    write_provider_catalog_snapshot(
+        dir.path(),
+        "test-reparse-model",
+        "Hourly Gated Reparse Model",
+        600_000,
+        80_000,
+    );
+    let gated = catalog
+        .refresh(&creds, false)
+        .await
+        .expect("hourly-gated refresh returns reparsed snapshot");
+    let row = gated
+        .iter()
+        .find(|m| m.id == "openai/test-reparse-model")
+        .expect("gateway row present after hourly-gated refresh");
+    assert_eq!((row.context_window, row.max_tokens), (600_000, 80_000));
+    assert_eq!(server.request_count(), 1, "hourly gate skipped HTTP fetch");
+
+    std::fs::remove_file(dir.path().join("provider-model-catalog.v1.json")).unwrap();
+    let removed = catalog.get(&creds).expect("reparsed after removal");
+    let row = removed
+        .iter()
+        .find(|m| m.id == "openai/test-reparse-model")
+        .expect("gateway row present after catalog removal");
+    assert_eq!((row.context_window, row.max_tokens), (131_072, 32_768));
+    assert_eq!(server.request_count(), 1, "still no extra PI HTTP fetch");
+}
+
+#[tokio::test]
+async fn prime_inference_not_modified_refresh_reparses_when_provider_catalog_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = pi_payload_with_null_specs_row("openai/test-reparse-model");
+    let server = common::MockServer::start(vec![
+        common::ok_json(payload, Some("\"pi-e1\"")),
+        common::not_modified(),
+    ])
+    .await;
+    write_provider_catalog_snapshot(dir.path(), "test-reparse-model", "Initial", 400_000, 32_000);
+    let catalog = PrimeInferenceCatalog::with_base_url(
+        Some(dir.path().to_path_buf()),
+        &server.url("/api/v1"),
+    );
+    let creds = PrimeInferenceCredentials {
+        api_key: "key-304".into(),
+        team_id: Some("team-304".into()),
+    };
+
+    let initial = catalog.refresh(&creds, true).await.expect("initial fetch");
+    let row = initial
+        .iter()
+        .find(|m| m.id == "openai/test-reparse-model")
+        .expect("gateway row present");
+    assert_eq!((row.context_window, row.max_tokens), (400_000, 32_000));
+
+    write_provider_catalog_snapshot(
+        dir.path(),
+        "test-reparse-model",
+        "Updated Provider Catalog Entry",
+        500_000,
+        64_000,
+    );
+
+    let refreshed = catalog
+        .refresh(&creds, true)
+        .await
+        .expect("304 returns reparsed snapshot");
+    let row = refreshed
+        .iter()
+        .find(|m| m.id == "openai/test-reparse-model")
+        .expect("gateway row present after 304");
+    assert_eq!((row.context_window, row.max_tokens), (500_000, 64_000));
+    assert_eq!(server.request_count(), 2);
+    assert!(
+        server.recorded_requests()[1].contains("if-none-match: \"pi-e1\""),
+        "second request used stored ETag: {}",
+        server.recorded_requests()[1]
+    );
+}
+
+fn pi_roster_payload(bundled_count: usize, null_spec_extra: usize, prefix: &str) -> String {
+    let compiled = pa_models::transports::prime_inference_offline_entries();
+    let mut data: Vec<Value> = compiled
+        .iter()
+        .take(bundled_count)
+        .map(|model| {
+            json!({
+                "id": model.id,
+                "display_name": model.name,
+                "pricing": {"input_usd_per_mtok": 1.0, "output_usd_per_mtok": 2.0},
+                "specs": {
+                    "context_window": 200_000,
+                    "max_output_tokens": 32_768,
+                    "supports_reasoning": true,
+                    "modalities": {"input": ["text"], "output": ["text"]},
+                },
+            })
+        })
+        .collect();
+    if bundled_count > 0 {
+        data.push(json!({
+            "id": "google/gemini-4-neon",
+            "display_name": "Gemini 4 Neon",
+            "pricing": {"input_usd_per_mtok": 1.25, "output_usd_per_mtok": 10.0},
+            "specs": null,
+        }));
+        data.push(json!({
+            "id": "anthropic/claude-opus-5.5",
+            "display_name": "Claude Opus 5.5",
+            "pricing": {"input_usd_per_mtok": 5.0, "output_usd_per_mtok": 25.0},
+        }));
+    }
+    for i in 0..null_spec_extra {
+        data.push(json!({
+            "id": format!("{prefix}/model-{i}"),
+            "pricing": {"input_usd_per_mtok": 1.0, "output_usd_per_mtok": 2.0},
+            "specs": null,
+        }));
+    }
+    json!({"data": data}).to_string()
+}
+
+#[tokio::test]
+async fn prime_inference_small_valid_roster_with_null_specs_caches_and_invalid_responses_keep_last_good(
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let server = common::MockServer::start(vec![
+        common::ok_json(pi_roster_payload(3, 0, "small"), None),
+        common::ok_json(pi_roster_payload(20, 28, "newvendor"), None),
+        common::ok_json("{not valid json", None),
+        common::ok_json(json!({"data": []}).to_string(), None),
+        common::ok_json(
+            json!({"data": [{"id": "bad/missing-pricing"}]}).to_string(),
+            None,
+        ),
+        common::ok_json(
+            json!({"data": [{
+                "id": "internal/private-only",
+                "pricing": {"input_usd_per_mtok": 1.0, "output_usd_per_mtok": 2.0}
+            }]})
+            .to_string(),
+            None,
+        ),
+        common::status(503, "Service Unavailable"),
+        common::ok_json(pi_roster_payload(0, 60, "zerooverlap"), None),
+    ])
+    .await;
+
+    let catalog = PrimeInferenceCatalog::with_base_url(
+        Some(dir.path().to_path_buf()),
+        &server.url("/api/v1"),
+    );
+    let creds = PrimeInferenceCredentials {
+        api_key: "key-small-roster".into(),
+        team_id: Some("team-small".into()),
+    };
+
+    let small = catalog
+        .refresh(&creds, true)
+        .await
+        .expect("small valid roster returned");
+    assert_eq!(small.len(), 5);
+    for id in ["google/gemini-4-neon", "anthropic/claude-opus-5.5"] {
+        let model = small
+            .iter()
+            .find(|m| m.id == id)
+            .expect("served row present");
+        assert_eq!((model.context_window, model.max_tokens), (131_072, 32_768));
+    }
+    assert!(dir
+        .path()
+        .join("prime-inference-models-cache.json")
+        .exists());
+    let reloaded = PrimeInferenceCatalog::with_base_url(
+        Some(dir.path().to_path_buf()),
+        &server.url("/api/v1"),
+    );
+    assert_eq!(reloaded.get(&creds).expect("reloaded from disk").len(), 5);
+
+    let fifty = catalog
+        .refresh(&creds, true)
+        .await
+        .expect("50-row roster returned");
+    assert_eq!(fifty.len(), 50);
+
+    for label in [
+        "malformed-json",
+        "empty-data",
+        "all-malformed-rows",
+        "private-only",
+        "http-503",
+    ] {
+        let res = catalog.refresh(&creds, true).await;
+        assert_eq!(
+            res.as_ref().map(Vec::len),
+            Some(50),
+            "{label} keeps last-good result"
+        );
+        assert_eq!(
+            catalog.get(&creds).as_ref().map(Vec::len),
+            Some(50),
+            "{label} keeps cache"
+        );
+    }
+
+    let sixty = catalog
+        .refresh(&creds, true)
+        .await
+        .expect("60 zero-overlap rows returned");
+    assert_eq!(sixty.len(), 60);
+    assert_eq!(catalog.get(&creds).expect("60 rows cached").len(), 60);
+}
+
+fn pi_reload_payload(extra: Option<&str>) -> String {
+    let compiled = pa_models::transports::prime_inference_offline_entries();
+    let entry = |id: &str| {
+        json!({
+            "id": id,
+            "display_name": id,
+            "pricing": {"input_usd_per_mtok": 1.0, "output_usd_per_mtok": 2.0},
+            "specs": {
+                "context_window": 200_000, "max_output_tokens": 32_768,
+                "supports_reasoning": true,
+                "modalities": {"input": ["text"], "output": ["text"]},
+            },
+        })
+    };
+    let mut data: Vec<Value> = compiled.iter().map(|m| entry(&m.id)).collect();
+    if let Some(id) = extra {
+        data.push(entry(id));
+    }
+    json!({"data": data}).to_string()
+}
+
+#[tokio::test]
+async fn force_refresh_report_bypasses_ttl_and_reports_offline_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let pi_with = pi_reload_payload;
+
+    let server = common::MockServer::start(vec![
+        // Initial warm-up
+        common::ok_json(catalog_json(&["provider-v1"]), None),
+        common::ok_json(pi_with(Some("live/initial-marker")), None),
+        // Forced refresh within TTL publishes new models on both layers
+        common::ok_json(catalog_json(&["provider-v2"]), None),
+        common::ok_json(pi_with(Some("z-ai/glm-5.4")), None),
+        // Offline / server error on subsequent forced refresh
+        common::status(503, "Service Unavailable"),
+        common::status(503, "Service Unavailable"),
+    ])
+    .await;
+
+    let catalog = pa_models::ModelCatalog::with_urls(
+        Some(dir.path().join("models")),
+        Some(dir.path().to_path_buf()),
+        &server.url("/catalog"),
+        &server.url("/api/v1"),
+    );
+    let credentials = pa_models::PrimeCredentials {
+        api_key: "sk-reload".into(),
+        team_id: Some("team-reload".into()),
+    };
+
+    // Initial warm-up
+    let warm = catalog
+        .refresh_with_credentials_report(pa_models::RefreshTrigger::Startup, Some(&credentials))
+        .await;
+    assert!(warm.is_ok(), "warm refresh must succeed: {warm:?}");
+    assert!(warm.warning_note().is_none());
+    assert_eq!(server.request_count(), 2);
+
+    // Non-forced refresh inside the 1-hour TTL is gated (no network requests).
+    let gated = catalog
+        .refresh_with_credentials_report(pa_models::RefreshTrigger::PickerOpen, Some(&credentials))
+        .await;
+    assert!(gated.is_ok());
+    assert_eq!(server.request_count(), 2, "gated refresh must not fetch");
+
+    // Forced refresh bypasses the 1-hour TTL and picks up newly published models.
+    let forced = catalog
+        .refresh_with_credentials_report(pa_models::RefreshTrigger::Reload, Some(&credentials))
+        .await;
+    assert!(forced.is_ok(), "forced refresh must succeed: {forced:?}");
+    assert!(forced.warning_note().is_none());
+    assert_eq!(server.request_count(), 4);
+    let resolved = catalog.resolve(Some(&credentials));
+    assert!(resolved.iter().any(|m| m.id == "provider-v2"));
+    assert!(resolved.iter().any(|m| m.id == "z-ai/glm-5.4"));
+
+    // Forced refresh when upstream fails keeps last-good snapshots and reports a warning.
+    let failed = catalog
+        .refresh_with_credentials_report(pa_models::RefreshTrigger::Reload, Some(&credentials))
+        .await;
+    assert!(!failed.is_ok());
+    assert!(failed.provider_error.is_some());
+    assert!(failed.provider_kept_cache);
+    assert!(failed.prime_inference_error.is_some());
+    assert!(failed.prime_inference_kept_cache);
+    assert!(!failed.prime_inference_cache_cleared);
+    assert!(
+        failed
+            .warning_note()
+            .as_deref()
+            .is_some_and(|note| note.contains("kept cached catalog")),
+        "expected non-fatal offline warning: {failed:?}"
+    );
+    let after_failure = catalog.resolve(Some(&credentials));
+    assert!(
+        after_failure.iter().any(|m| m.id == "provider-v2"),
+        "last-good provider catalog preserved"
+    );
+    assert!(
+        after_failure.iter().any(|m| m.id == "z-ai/glm-5.4"),
+        "last-good Prime Inference catalog preserved"
+    );
+}
+
+#[tokio::test]
+async fn reload_401_clears_cached_prime_inference_and_warns_accurately() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = common::MockServer::start(vec![
+        common::ok_json(catalog_json(&["provider-v1"]), None),
+        common::ok_json(pi_reload_payload(Some("internal/revoked-route")), None),
+        common::ok_json(catalog_json(&["provider-v1"]), None),
+        common::status(401, "Unauthorized"),
+        common::ok_json(catalog_json(&["provider-v1"]), None),
+        common::status(401, "Unauthorized"),
+    ])
+    .await;
+
+    let catalog = pa_models::ModelCatalog::with_urls(
+        Some(dir.path().join("models")),
+        Some(dir.path().to_path_buf()),
+        &server.url("/catalog"),
+        &server.url("/api/v1"),
+    );
+    let credentials = pa_models::PrimeCredentials {
+        api_key: "sk-revoked".into(),
+        team_id: Some("team-revoked".into()),
+    };
+
+    let warm = catalog
+        .refresh_with_credentials_report(pa_models::RefreshTrigger::Startup, Some(&credentials))
+        .await;
+    assert!(warm.is_ok(), "warm refresh must succeed: {warm:?}");
+    assert!(catalog
+        .resolve(Some(&credentials))
+        .iter()
+        .any(|m| m.id == "internal/revoked-route"));
+
+    // 401 clears the credential-scoped Prime Inference cache and must not claim it was kept.
+    let revoked = catalog
+        .refresh_with_credentials_report(pa_models::RefreshTrigger::Reload, Some(&credentials))
+        .await;
+    assert!(!revoked.is_ok());
+    assert!(revoked.provider_error.is_none());
+    assert!(revoked.prime_inference_error.is_some());
+    assert!(!revoked.prime_inference_kept_cache);
+    assert!(revoked.prime_inference_cache_cleared);
+    let revoked_note = revoked.warning_note().expect("401 must surface a warning");
+    assert!(
+        !revoked_note.contains("kept cached catalog"),
+        "{revoked_note}"
+    );
+    assert!(
+        revoked_note.contains("cleared cached Prime Inference catalog"),
+        "{revoked_note}"
+    );
+    assert!(catalog
+        .live_prime_inference_snapshot(&credentials)
+        .is_none());
+    assert!(!catalog
+        .resolve(Some(&credentials))
+        .iter()
+        .any(|m| m.id == "internal/revoked-route"));
+
+    // Repeating reload while still 401 has no cached PI snapshot left to clear.
+    let still_revoked = catalog
+        .refresh_with_credentials_report(pa_models::RefreshTrigger::Reload, Some(&credentials))
+        .await;
+    assert!(!still_revoked.prime_inference_kept_cache);
+    assert!(!still_revoked.prime_inference_cache_cleared);
+    let still_note = still_revoked
+        .warning_note()
+        .expect("repeated 401 must surface a warning");
+    assert!(!still_note.contains("kept cached catalog"), "{still_note}");
+    assert!(
+        still_note.contains("no cached catalog available"),
+        "{still_note}"
+    );
+}
+
+#[tokio::test]
+async fn reload_mixed_provider_failure_and_prime_inference_403_warns_accurately() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = common::MockServer::start(vec![
+        common::ok_json(catalog_json(&["provider-v1"]), None),
+        common::ok_json(pi_reload_payload(Some("internal/revoked-route")), None),
+        common::status(503, "Service Unavailable"),
+        common::status(403, "Forbidden"),
+    ])
+    .await;
+
+    let catalog = pa_models::ModelCatalog::with_urls(
+        Some(dir.path().join("models")),
+        Some(dir.path().to_path_buf()),
+        &server.url("/catalog"),
+        &server.url("/api/v1"),
+    );
+    let credentials = pa_models::PrimeCredentials {
+        api_key: "sk-revoked".into(),
+        team_id: Some("team-revoked".into()),
+    };
+
+    let warm = catalog
+        .refresh_with_credentials_report(pa_models::RefreshTrigger::Startup, Some(&credentials))
+        .await;
+    assert!(warm.is_ok(), "warm refresh must succeed: {warm:?}");
+
+    let mixed = catalog
+        .refresh_with_credentials_report(pa_models::RefreshTrigger::Reload, Some(&credentials))
+        .await;
+    assert!(mixed.provider_error.is_some());
+    assert!(mixed.provider_kept_cache);
+    assert!(mixed.prime_inference_error.is_some());
+    assert!(!mixed.prime_inference_kept_cache);
+    assert!(mixed.prime_inference_cache_cleared);
+    let mixed_note = mixed
+        .warning_note()
+        .expect("mixed failure must surface a warning");
+    assert!(!mixed_note.contains("kept cached catalog"), "{mixed_note}");
+    assert!(
+        mixed_note.contains("kept cached provider catalog")
+            && mixed_note.contains("cleared cached Prime Inference catalog"),
+        "{mixed_note}"
+    );
+    assert!(!catalog
+        .resolve(Some(&credentials))
+        .iter()
+        .any(|m| m.id == "internal/revoked-route"));
 }

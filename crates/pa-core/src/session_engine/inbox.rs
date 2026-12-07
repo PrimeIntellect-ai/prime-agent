@@ -9,7 +9,7 @@
 //! message (`bash.consumed`), so a collected job leaves nothing
 //! waiting.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -393,7 +393,11 @@ impl SessionInbox {
     #[must_use]
     pub fn with_persistence_error_clause(&self, text: String) -> String {
         if self.persistence_error().is_some() {
-            format!("{text} {INBOX_PERSISTENCE_ERROR_CLAUSE}")
+            if let Some(prefix) = text.strip_suffix("</harness_notice>") {
+                format!("{prefix} {INBOX_PERSISTENCE_ERROR_CLAUSE}</harness_notice>")
+            } else {
+                format!("{text} {INBOX_PERSISTENCE_ERROR_CLAUSE}")
+            }
         } else {
             text
         }
@@ -786,9 +790,94 @@ pub fn utc_hh_mm(ms: u64) -> String {
     )
 }
 
+/// Frequency-based routing configuration resolved from `agentInbox` settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InboxRoutingConfig {
+    pub enabled: bool,
+    pub mode: crate::settings::types::AgentInboxMode,
+    pub swarm_agent_threshold: usize,
+    pub burst_threshold: usize,
+    pub burst_window_ms: u64,
+}
+
+impl Default for InboxRoutingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            mode: crate::settings::types::AgentInboxMode::Auto,
+            swarm_agent_threshold:
+                crate::settings::types::DEFAULT_AGENT_INBOX_SWARM_AGENT_THRESHOLD,
+            burst_threshold: crate::settings::types::DEFAULT_AGENT_INBOX_BURST_THRESHOLD,
+            burst_window_ms: crate::settings::types::DEFAULT_AGENT_INBOX_BURST_WINDOW_MS,
+        }
+    }
+}
+
+/// Per-session sliding-window router choosing whether an inbox wake row may
+/// inline 1-2 items under quiet / small-family conditions
+/// (`< swarm_agent_threshold` active agents and low arrival rate) or stay
+/// summary-only pull-mode under large swarms or rapid bursts.
+#[derive(Debug, Default)]
+pub struct InboxRouter {
+    recent_arrivals_ms: Mutex<VecDeque<u64>>,
+}
+
+impl InboxRouter {
+    /// Record one arrival timestamp in the sliding burst window and return the
+    /// number of arrivals observed within `burst_window_ms`.
+    pub fn record_arrival(&self, now_ms: u64, burst_window_ms: u64) -> usize {
+        let mut window = self
+            .recent_arrivals_ms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cutoff = now_ms.saturating_sub(burst_window_ms);
+        while window.front().is_some_and(|&ts| ts < cutoff) {
+            window.pop_front();
+        }
+        window.push_back(now_ms);
+        window.len()
+    }
+
+    /// Whether an inbox wake row may show 1-2 items inline at `now_ms` without
+    /// modifying the sliding window: returns `false` under explicit `pull`
+    /// mode, large swarms (`>= swarm_agent_threshold`), or arrival bursts
+    /// (`>= burst_threshold` in `burst_window_ms`).
+    #[must_use]
+    pub fn allow_inline(
+        &self,
+        now_ms: u64,
+        active_agents: usize,
+        config: &InboxRoutingConfig,
+    ) -> bool {
+        if !config.enabled {
+            return true;
+        }
+        if config.mode == crate::settings::types::AgentInboxMode::Pull {
+            return false;
+        }
+        if active_agents >= config.swarm_agent_threshold {
+            return false;
+        }
+        let recent_count = {
+            let mut window = self
+                .recent_arrivals_ms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cutoff = now_ms.saturating_sub(config.burst_window_ms);
+            while window.front().is_some_and(|&ts| ts < cutoff) {
+                window.pop_front();
+            }
+            window.len()
+        };
+        recent_count < config.burst_threshold.max(1)
+    }
+}
+
 /// The arrival notice for one batch of messages: the short steering row
-/// that replaces the notices' full rows (see [`arrival_summary`] for the
-/// count wording), then the waiting count and the read instruction.
+/// that replaces the notices' full rows in pull mode (see [`arrival_summary`]
+/// for the count wording), wrapped in closed `<harness_notice ...>...</harness_notice>`
+/// tags (never bare `[inbox ...]` bracket headers) so models do not
+/// self-continue fake user/inbox turns.
 #[must_use]
 pub fn arrival_notice(batch: &[InboxMessage], total_waiting: usize) -> (String, String) {
     let Some((window, summary)) = arrival_summary(batch) else {
@@ -797,7 +886,7 @@ pub fn arrival_notice(batch: &[InboxMessage], total_waiting: usize) -> (String, 
     (
         format!("Inbox: {summary}"),
         format!(
-            "[inbox {window} UTC] {summary}; total waiting: {total_waiting}. Read them with msgs = await rlm.inbox.read()."
+            "<harness_notice kind=\"inbox\" time=\"{window} UTC\">{summary}; total waiting: {total_waiting}. Call `await rlm.inbox.read()` to drain waiting messages.</harness_notice>"
         ),
     )
 }
@@ -843,12 +932,15 @@ pub fn arrival_summary(batch: &[InboxMessage]) -> Option<(String, String)> {
     Some((window, summary))
 }
 
-/// The periodic reminder text while the inbox stays unread: a minimal
-/// count-only nudge (the oldest-wait detail stays on `count()`).
+/// The periodic reminder text while the pull-mode inbox stays unread: a
+/// minimal count-only nudge wrapped in closed `<harness_notice>` tags (the
+/// oldest-wait detail stays on `count()`).
 #[must_use]
 pub fn reminder_notice(count: usize) -> String {
     let noun = if count == 1 { "message" } else { "messages" };
-    format!("[inbox reminder] {count} {noun} still waiting. Read them with msgs = await rlm.inbox.read().")
+    format!(
+        "<harness_notice kind=\"inbox_reminder\">{count} {noun} still waiting. Call `await rlm.inbox.read()` to drain them.</harness_notice>"
+    )
 }
 
 // The notice rows' wire vocabulary — the customType, the notice-class
@@ -1553,7 +1645,10 @@ mod tests {
         let fields = inbox_notice_fields(&bash).expect("the completion routes");
         assert_eq!(fields.class, INBOX_CLASS_BASH_DONE);
         assert_eq!(fields.sender.as_deref(), Some("sleep 1"));
-        assert!(fields.text.contains("[bash-done pid:4321 exit:7]"));
+        assert!(fields
+            .text
+            .contains("kind=\"bash_completed\" pid=\"4321\" exit_code=\"7\""));
+        assert!(!fields.text.contains("[bash-done"));
         assert_eq!(
             fields.meta,
             json!({"pid": 4321, "command": "sleep 1", "exitCode": 7, "exitClass": "failure"})
@@ -1574,7 +1669,8 @@ mod tests {
         assert!(fields.text.contains("budget-exceeded"));
     }
 
-    /// The arrival notice: one count row per batch. One message names
+    /// The arrival notice: one count row per batch wrapped in closed
+    /// `<harness_notice>` tags without `[inbox ...]`. One message names
     /// its class and the total waiting; a same-class burst its count; a
     /// mixed burst the window and the per-class breakdown.
     #[test]
@@ -1586,8 +1682,9 @@ mod tests {
         assert_eq!(preview, "Inbox: 1 new message (bash-done)");
         assert_eq!(
             text,
-            "[inbox 14:03 UTC] 1 new message (bash-done); total waiting: 3. Read them with msgs = await rlm.inbox.read()."
+            "<harness_notice kind=\"inbox\" time=\"14:03 UTC\">1 new message (bash-done); total waiting: 3. Call `await rlm.inbox.read()` to drain waiting messages.</harness_notice>"
         );
+        assert!(!text.contains("[inbox"));
         let same_class = [
             message("inbox-1", INBOX_CLASS_BASH_DONE, at - 60_000, "a"),
             message("inbox-2", INBOX_CLASS_BASH_DONE, at, "b"),
@@ -1596,8 +1693,9 @@ mod tests {
         assert_eq!(preview, "Inbox: 2 new bash-done messages");
         assert_eq!(
             text,
-            "[inbox 14:02-14:03 UTC] 2 new bash-done messages; total waiting: 2. Read them with msgs = await rlm.inbox.read()."
+            "<harness_notice kind=\"inbox\" time=\"14:02-14:03 UTC\">2 new bash-done messages; total waiting: 2. Call `await rlm.inbox.read()` to drain waiting messages.</harness_notice>"
         );
+        assert!(!text.contains("[inbox"));
         let batch = [
             message("inbox-1", INBOX_CLASS_BASH_DONE, at - 60_000, "a"),
             message("inbox-2", INBOX_CLASS_FACTORY_PROGRESS, at - 30_000, "b"),
@@ -1610,7 +1708,7 @@ mod tests {
         );
         assert_eq!(
             text,
-            "[inbox 14:02-14:03 UTC] 3 new messages (2 bash-done, 1 factory-progress); total waiting: 3. Read them with msgs = await rlm.inbox.read()."
+            "<harness_notice kind=\"inbox\" time=\"14:02-14:03 UTC\">3 new messages (2 bash-done, 1 factory-progress); total waiting: 3. Call `await rlm.inbox.read()` to drain waiting messages.</harness_notice>"
         );
     }
 
@@ -1717,17 +1815,21 @@ mod tests {
     }
 
     /// The reminder names the waiting count only (a minimal nudge, no
-    /// content and no oldest-wait detail).
+    /// content and no oldest-wait detail) without bracket tags.
     #[test]
     fn reminder_notice_names_the_wait() {
+        let many = reminder_notice(3);
         assert_eq!(
-            reminder_notice(3),
-            "[inbox reminder] 3 messages still waiting. Read them with msgs = await rlm.inbox.read()."
+            many,
+            "<harness_notice kind=\"inbox_reminder\">3 messages still waiting. Call `await rlm.inbox.read()` to drain them.</harness_notice>"
         );
+        assert!(!many.contains("[inbox"));
+        let one = reminder_notice(1);
         assert_eq!(
-            reminder_notice(1),
-            "[inbox reminder] 1 message still waiting. Read them with msgs = await rlm.inbox.read()."
+            one,
+            "<harness_notice kind=\"inbox_reminder\">1 message still waiting. Call `await rlm.inbox.read()` to drain them.</harness_notice>"
         );
+        assert!(!one.contains("[inbox"));
     }
 
     /// A targeted read takes exactly the messages the filter matches
@@ -1832,6 +1934,46 @@ mod tests {
         assert_eq!(drained[0].text, "after the fragment");
     }
 
+    #[test]
+    fn router_switches_between_inline_and_pull_by_swarm_size_burst_and_overrides() {
+        let router = InboxRouter::default();
+        let cfg = InboxRoutingConfig::default();
+
+        // Low volume & small family (< 16 active agents): inline wake rows allowed.
+        assert_eq!(router.record_arrival(1_000, cfg.burst_window_ms), 1);
+        assert!(router.allow_inline(1_000, 0, &cfg));
+        assert_eq!(router.record_arrival(2_000, cfg.burst_window_ms), 2);
+        assert!(router.allow_inline(2_000, 4, &cfg));
+        assert_eq!(router.record_arrival(3_000, cfg.burst_window_ms), 3);
+        assert!(router.allow_inline(3_000, 15, &cfg));
+
+        // 4th arrival inside the 5s window triggers pull-mode burst routing.
+        assert_eq!(router.record_arrival(4_000, cfg.burst_window_ms), 4);
+        assert!(!router.allow_inline(4_000, 2, &cfg));
+
+        // Once the burst window expires, inline wake rows resume without mutating state.
+        assert!(router.allow_inline(20_000, 2, &cfg));
+        assert_eq!(router.record_arrival(20_000, cfg.burst_window_ms), 1);
+        assert!(router.allow_inline(20_000, 2, &cfg));
+
+        // Large swarm (>= 16 active agents) routes directly to pull-mode.
+        assert!(!router.allow_inline(30_000, 16, &cfg));
+
+        // Kill switch (`enabled: false`) forces inline even for large swarms.
+        let disabled = InboxRoutingConfig {
+            enabled: false,
+            ..cfg
+        };
+        assert!(router.allow_inline(50_000, 32, &disabled));
+
+        // Explicit `mode: Pull` forces pull even when completely quiet.
+        let forced_pull = InboxRoutingConfig {
+            mode: crate::settings::types::AgentInboxMode::Pull,
+            ..cfg
+        };
+        assert!(!router.allow_inline(60_000, 0, &forced_pull));
+    }
+
     /// The notice row: `content` is the notice text byte-identical (the
     /// persistence clause included), the details carry the inbox-system
     /// sender and the notice class, and the row parses as the engine's
@@ -1840,9 +1982,11 @@ mod tests {
     #[test]
     fn inbox_notice_row_carries_the_text_and_the_sender_identity() {
         let arrival = format!(
-            "[inbox 14:03 UTC] 1 new message (bash-done); total waiting: 3. Read them with msgs = await rlm.inbox.read(). {INBOX_PERSISTENCE_ERROR_CLAUSE}"
+            "<harness_notice kind=\"inbox\" time=\"14:03 UTC\">1 new message (bash-done); total waiting: 3. Call `await rlm.inbox.read()` to drain waiting messages. {INBOX_PERSISTENCE_ERROR_CLAUSE}</harness_notice>"
         );
-        let reminder = format!("{} {INBOX_PERSISTENCE_ERROR_CLAUSE}", reminder_notice(3));
+        let reminder = format!(
+            "<harness_notice kind=\"inbox_reminder\">3 messages still waiting. Call `await rlm.inbox.read()` to drain them. {INBOX_PERSISTENCE_ERROR_CLAUSE}</harness_notice>"
+        );
         for (class, count, text, covers_cell_done) in [
             (INBOX_NOTICE_CLASS_ARRIVAL, 1, arrival, true),
             (INBOX_NOTICE_CLASS_REMINDER, 3, reminder, false),
@@ -2154,5 +2298,25 @@ mod tests {
             2,
             "every successful read ran the drain hook; the refused one did not"
         );
+    }
+
+    #[test]
+    fn inbox_notice_fields_preserves_stopped_provenance_and_output_tail() {
+        let mut notice = KernelNotice::bash_completion_with_provenance(999, "sleep 30", 1, true);
+        notice
+            .row
+            .details
+            .as_mut()
+            .expect("details")
+            .as_object_mut()
+            .expect("object")
+            .insert("outputTail".to_string(), json!("TAIL_MARKER"));
+
+        let fields = inbox_notice_fields(&notice).expect("bash-done routes to inbox");
+        assert!(fields
+            .text
+            .contains("kind=\"bash_completed\" pid=\"999\" exit_code=\"1\" stopped=\"true\""));
+        assert_eq!(fields.meta["outputTail"], json!("TAIL_MARKER"));
+        assert_eq!(fields.meta["stopped"], json!(true));
     }
 }

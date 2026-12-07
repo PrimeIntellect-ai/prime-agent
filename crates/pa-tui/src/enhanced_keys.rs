@@ -207,7 +207,6 @@ struct TerminalEnvironment<'a> {
     term_program: Option<&'a str>,
     kitty_window_id: Option<&'a str>,
     ghostty_resources_dir: Option<&'a str>,
-    wezterm_pane: Option<&'a str>,
     tmux: Option<&'a str>,
     sty: Option<&'a str>,
     zellij: Option<&'a str>,
@@ -216,6 +215,11 @@ struct TerminalEnvironment<'a> {
 }
 
 fn keyboard_capability(env: &TerminalEnvironment<'_>) -> KeyboardCapability {
+    // The Windows reader consumes console INPUT_RECORDs, not Kitty sequences.
+    // A terminal marker cannot grant protocol support to that input backend.
+    if !cfg!(unix) {
+        return KeyboardCapability::Unsupported;
+    }
     let term = env.term.unwrap_or_default();
     if env.tmux.is_some()
         || env.sty.is_some()
@@ -230,10 +234,11 @@ fn keyboard_capability(env: &TerminalEnvironment<'_>) -> KeyboardCapability {
     if matches!(term, "dumb" | "linux") {
         return KeyboardCapability::Unsupported;
     }
+    // WezTerm disables kitty keyboard protocol by default (`enable_kitty_keyboard = false`),
+    // so it must probe instead of skipping to `Supported`.
     if env.kitty_window_id.is_some()
         || env.ghostty_resources_dir.is_some()
-        || env.wezterm_pane.is_some()
-        || matches!(env.term_program, Some("kitty" | "ghostty" | "WezTerm"))
+        || matches!(env.term_program, Some("kitty" | "ghostty"))
     {
         return KeyboardCapability::Supported;
     }
@@ -245,7 +250,6 @@ fn local_keyboard_capability() -> KeyboardCapability {
     let term_program = std::env::var("TERM_PROGRAM").ok();
     let kitty_window_id = std::env::var("KITTY_WINDOW_ID").ok();
     let ghostty_resources_dir = std::env::var("GHOSTTY_RESOURCES_DIR").ok();
-    let wezterm_pane = std::env::var("WEZTERM_PANE").ok();
     let tmux = std::env::var("TMUX").ok();
     let sty = std::env::var("STY").ok();
     let zellij = std::env::var("ZELLIJ").ok();
@@ -256,7 +260,6 @@ fn local_keyboard_capability() -> KeyboardCapability {
         term_program: term_program.as_deref(),
         kitty_window_id: kitty_window_id.as_deref(),
         ghostty_resources_dir: ghostty_resources_dir.as_deref(),
-        wezterm_pane: wezterm_pane.as_deref(),
         tmux: tmux.as_deref(),
         sty: sty.as_deref(),
         zellij: zellij.as_deref(),
@@ -428,8 +431,8 @@ const DRAIN_IDLE: Duration = Duration::from_millis(50);
 const EXIT_DRAIN_MAX: Duration = Duration::from_millis(400);
 
 /// Whether the kitty keyboard protocol is active. The LF mapping (`\n` is
-/// shift+enter under kitty, enter in legacy mode) and the kitty-printable
-/// dedup only apply while kitty events can arrive.
+/// shift+enter under kitty, enter in legacy mode) and legacy meta-escape
+/// repair switch on this flag.
 pub(crate) fn kitty_active() -> bool {
     KITTY_ACTIVE.load(Ordering::SeqCst)
 }
@@ -663,6 +666,16 @@ mod tests {
 
     #[test]
     fn only_direct_terminal_markers_skip_the_probe() {
+        let expected_supported = if cfg!(unix) {
+            KeyboardCapability::Supported
+        } else {
+            KeyboardCapability::Unsupported
+        };
+        let expected_unknown = if cfg!(unix) {
+            KeyboardCapability::Unknown
+        } else {
+            KeyboardCapability::Unsupported
+        };
         for env in [
             TerminalEnvironment {
                 kitty_window_id: Some("42"),
@@ -673,15 +686,11 @@ mod tests {
                 ..Default::default()
             },
             TerminalEnvironment {
-                wezterm_pane: Some("3"),
-                ..Default::default()
-            },
-            TerminalEnvironment {
                 term_program: Some("ghostty"),
                 ..Default::default()
             },
         ] {
-            assert_eq!(keyboard_capability(&env), KeyboardCapability::Supported);
+            assert_eq!(keyboard_capability(&env), expected_supported);
         }
         for env in [
             TerminalEnvironment {
@@ -717,7 +726,7 @@ mod tests {
             },
             TerminalEnvironment {
                 ssh_connection: Some("remote"),
-                wezterm_pane: Some("3"),
+                kitty_window_id: Some("42"),
                 ..Default::default()
             },
             TerminalEnvironment {
@@ -726,7 +735,7 @@ mod tests {
                 ..Default::default()
             },
         ] {
-            assert_eq!(keyboard_capability(&env), KeyboardCapability::Unknown);
+            assert_eq!(keyboard_capability(&env), expected_unknown);
         }
     }
 
@@ -779,6 +788,20 @@ mod tests {
         release_for_exit();
         enable_kitty(&mut std::io::stdout());
         assert!(!KITTY_ACTIVE.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn wezterm_probes_instead_of_assuming_kitty_support() {
+        let env = TerminalEnvironment {
+            term_program: Some("WezTerm"),
+            ..Default::default()
+        };
+        let expected = if cfg!(unix) {
+            KeyboardCapability::Unknown
+        } else {
+            KeyboardCapability::Unsupported
+        };
+        assert_eq!(keyboard_capability(&env), expected);
     }
 
     #[test]

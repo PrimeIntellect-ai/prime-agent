@@ -68,7 +68,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             code = 'h = bash(' + repr(command) + ")\nprint('PRINT_BASH_STARTED=' + __import__('json').dumps({'pid': h.pid}))"
         elif count == 3:
             notice = [t for m in body.get('messages', []) if m.get('role') == 'user'
-                      for t in texts(m.get('content')) if '[bash-done pid:' in t]
+                      for t in texts(m.get('content'))
+                      if '<harness_notice kind="bash_completed" pid="' in t]
             if not notice:
                 self.server.errors.append('wake request lacks actual bash completion notice')
             code = "print('PRINT_BASH_FINISHED=' + __import__('json').dumps({'completed': 'BG_DONE' in h.output()}))"
@@ -158,11 +159,12 @@ def observe(binary, root, observed):
         finished = probe_from(provider.requests, DONE)
         assert len(notices) == 1, notices
         notice = notices[0]
+        started_pid = started['pid']
         observed.update(first_turn_ended_before_release=provider.first_turn_ended,
             request_count=len(provider.requests), finished=finished,
             raw_notice=notice, notice={'exit_code': notice.get('details', {}).get('exitCode'),
                 'display': notice.get('display'),
-                'matches_started_pid': f"[bash-done pid:{started['pid']} exit:0]" in '\n'.join(texts(notice.get('content')))})
+                'matches_started_pid': f'<harness_notice kind="bash_completed" pid="{started_pid}" exit_code="0">' in '\n'.join(texts(notice.get('content')))})
         validate(observed)
     finally:
         provider.release.set()

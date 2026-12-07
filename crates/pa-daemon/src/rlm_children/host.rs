@@ -308,6 +308,8 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     retirement: Retirement::live(),
                     session_file: created.session_file.clone(),
                     last_emitted_status: None,
+                    last_published_outcome: None,
+                    outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
                     rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
                 };
                 let record = Arc::new(Mutex::new(record));
@@ -542,6 +544,11 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 model,
             })
         })
+    }
+
+    fn active_subagent_count(&self) -> RlmHostFuture<usize> {
+        let count = self.active_child_count();
+        Box::pin(async move { Ok(count) })
     }
 
     fn list_subagents(&self) -> RlmHostFuture<Vec<RlmSubagentEntry>> {

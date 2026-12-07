@@ -20,6 +20,19 @@ pub const PUBLIC_SCOPE: &str = "public";
 /// Parser turning a fetched payload into the cache's value type.
 pub type CatalogParse<T> = Arc<dyn Fn(&serde_json::Value, &str) -> Result<T, String> + Send + Sync>;
 
+/// Why the cache is invoking its parser: callers that emit one-shot fetch
+/// diagnostics log only on [`ParseOrigin::FreshFetch`], never on disk reloads
+/// or in-memory reparses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParseOrigin {
+    Disk,
+    Reparse,
+    FreshFetch,
+}
+
+pub(crate) type OriginCatalogParse<T> =
+    Arc<dyn Fn(&serde_json::Value, &str, ParseOrigin) -> Result<T, String> + Send + Sync>;
+
 #[derive(Clone)]
 struct Snapshot<T> {
     scope: String,
@@ -41,8 +54,39 @@ struct SnapshotFile {
     payload: serde_json::Value,
 }
 
+/// Outcome of one [`CatalogCache::refresh_with_status`] call.
+#[derive(Debug, Clone)]
+pub struct RefreshResult<T> {
+    /// The snapshot served after the refresh (fresh, 304, gated cache hit, or
+    /// last-good fallback).
+    pub value: Option<T>,
+    /// Non-`None` when the network fetch or payload validation failed; `value`
+    /// retains the last-good snapshot in that case (except 401/403 revocation).
+    pub error: Option<String>,
+    /// True when HTTP 401/403 cleared an existing credential-scoped cached snapshot.
+    pub cache_cleared: bool,
+}
+
+impl<T> RefreshResult<T> {
+    fn ok(value: Option<T>) -> Self {
+        Self {
+            value,
+            error: None,
+            cache_cleared: false,
+        }
+    }
+
+    fn err(value: Option<T>, error: String, cache_cleared: bool) -> Self {
+        Self {
+            value,
+            error: Some(error),
+            cache_cleared,
+        }
+    }
+}
+
 struct InFlight<T> {
-    result: OnceLock<Option<T>>,
+    result: OnceLock<RefreshResult<T>>,
     notify: tokio::sync::Notify,
 }
 
@@ -61,6 +105,7 @@ struct CacheState<T> {
     pending: Option<Arc<InFlight<T>>>,
     last_attempt: Option<u64>,
     generation: u64,
+    snapshot_generation: u64,
 }
 
 /// Options for [`CatalogCache::refresh`].
@@ -79,7 +124,7 @@ pub struct CatalogCache<T> {
     url: Arc<str>,
     cache_path: Option<PathBuf>,
     fetcher: Arc<CatalogFetcher>,
-    parse: CatalogParse<T>,
+    parse: OriginCatalogParse<T>,
     state: Mutex<CacheState<T>>,
 }
 
@@ -100,6 +145,20 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
         fetcher: Arc<CatalogFetcher>,
         parse: CatalogParse<T>,
     ) -> Self {
+        Self::with_origin_parse(
+            url,
+            cache_path,
+            fetcher,
+            Arc::new(move |payload, scope, _origin| parse(payload, scope)),
+        )
+    }
+
+    pub(crate) fn with_origin_parse(
+        url: &str,
+        cache_path: Option<PathBuf>,
+        fetcher: Arc<CatalogFetcher>,
+        parse: OriginCatalogParse<T>,
+    ) -> Self {
         Self {
             url: Arc::from(url),
             cache_path,
@@ -111,6 +170,7 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
                 pending: None,
                 last_attempt: None,
                 generation: 0,
+                snapshot_generation: 0,
             }),
         }
     }
@@ -140,6 +200,7 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
         }
         state.scope = Some(scope.to_string());
         state.generation += 1;
+        state.snapshot_generation += 1;
         state.pending = None;
         state.snapshot = None;
         state.last_attempt = None;
@@ -152,6 +213,38 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
             }
             // Invalid or missing disk state falls back to the bundled catalog.
             Err(_) => None,
+        }
+    }
+
+    /// Re-run the parser on the current in-memory snapshot's raw payload and
+    /// replace its parsed models in place. Concurrent `clear()`, scope
+    /// changes, or fresh snapshot writes supersede the reparse; a parse
+    /// failure leaves the last-good models untouched.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the cache mutex is poisoned.
+    pub fn reparse(&self) {
+        let (payload, scope, expected_gen, expected_snapshot_gen) = {
+            let state = self.state.lock().unwrap();
+            let Some(snapshot) = state.snapshot.as_ref() else {
+                return;
+            };
+            (
+                snapshot.payload.clone(),
+                snapshot.scope.clone(),
+                state.generation,
+                state.snapshot_generation,
+            )
+        };
+        let Ok(models) = (self.parse)(&payload, &scope, ParseOrigin::Reparse) else {
+            return;
+        };
+        let mut state = self.state.lock().unwrap();
+        if state.generation == expected_gen && state.snapshot_generation == expected_snapshot_gen {
+            if let Some(snapshot) = state.snapshot.as_mut() {
+                snapshot.models = models;
+            }
         }
     }
 
@@ -173,17 +266,23 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
     ///
     /// Panics if the cache mutex is poisoned (a panicking thread held it).
     pub fn clear(&self, scope: &str) {
+        let _ = self.clear_scope(scope);
+    }
+
+    fn clear_scope(&self, scope: &str) -> bool {
         let mut state = self.state.lock().unwrap();
         if state.scope.as_deref() != Some(scope) {
-            return;
+            return false;
         }
-        state.snapshot = None;
+        let had_snapshot = state.snapshot.take().is_some();
+        state.snapshot_generation += 1;
         if let Some(path) = &self.cache_path {
             if let Err(error) = std::fs::remove_file(path) {
                 // Read-only cache directories do not prevent model discovery.
                 tracing::debug!(path = %path.display(), %error, "catalog cache clear failed");
             }
         }
+        had_snapshot
     }
 
     /// Refresh the snapshot for `scope`: coalesces with an in-flight refresh,
@@ -195,14 +294,26 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
     /// Panics if the cache mutex is poisoned; in debug builds, also if a refresh
     /// settles its shared result twice (the current code never does).
     pub async fn refresh(&self, scope: &str, opts: RefreshOptions) -> Option<T> {
+        self.refresh_with_status(scope, opts).await.value
+    }
+
+    /// [`CatalogCache::refresh`] returning both the served snapshot and any
+    /// non-fatal network/parse error so explicit callers (such as `/reload`)
+    /// can report offline fallback while preserving last-good data.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the cache mutex is poisoned; in debug builds, also if a refresh
+    /// settles its shared result twice (the current code never does).
+    pub async fn refresh_with_status(&self, scope: &str, opts: RefreshOptions) -> RefreshResult<T> {
         enum Gate<T> {
             Coalesced(Arc<InFlight<T>>),
             Gated,
-            Start(Arc<InFlight<T>>, Option<Snapshot<T>>, u64),
+            Start(Arc<InFlight<T>>, Option<String>, u64),
         }
         let cached = self.get(scope);
         if is_catalog_offline() {
-            return cached;
+            return RefreshResult::ok(cached);
         }
         // The mutex guard must never live across an await: decide under the
         // lock, then act outside it.
@@ -228,14 +339,18 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
                     state.last_attempt = Some(now_ms());
                     let inflight = Arc::new(InFlight::new());
                     state.pending = Some(Arc::clone(&inflight));
-                    Gate::Start(inflight, state.snapshot.clone(), state.generation)
+                    let etag = state
+                        .snapshot
+                        .as_ref()
+                        .and_then(|snapshot| snapshot.etag.clone());
+                    Gate::Start(inflight, etag, state.generation)
                 }
             }
         };
-        let (inflight, previous, generation) = match gate {
+        let (inflight, etag, generation) = match gate {
             Gate::Coalesced(pending) => return await_inflight(pending).await,
-            Gate::Gated => return cached,
-            Gate::Start(inflight, previous, generation) => (inflight, previous, generation),
+            Gate::Gated => return RefreshResult::ok(cached),
+            Gate::Start(inflight, etag, generation) => (inflight, etag, generation),
         };
         // The driver owns the gate's settlement: a caller that drops
         // `refresh` mid-fetch must not leave the shared `pending` gate
@@ -246,7 +361,7 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
             cache: self,
             inflight: Arc::clone(&inflight),
         };
-        let result = self.drive_refresh(scope, &opts, previous, generation).await;
+        let result = self.drive_refresh(scope, &opts, etag, generation).await;
         {
             let mut state = self.state.lock().unwrap();
             if state
@@ -277,34 +392,54 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
         &self,
         scope: &str,
         opts: &RefreshOptions,
-        previous: Option<Snapshot<T>>,
+        etag: Option<String>,
         generation: u64,
-    ) -> Option<T> {
-        let etag = previous.as_ref().and_then(|snapshot| snapshot.etag.clone());
+    ) -> RefreshResult<T> {
         let fetch = self
             .fetcher
             .fetch_with(&self.url, etag.as_deref(), &opts.headers);
         match fetch.await {
             Ok(FetchOutcome::NotModified) => {
                 if !self.is_current(scope, generation, opts) {
-                    return None;
+                    return RefreshResult::ok(None);
                 }
-                let mut snapshot = previous?;
-                snapshot.fetched_at = now_ms();
-                let models = snapshot.models.clone();
-                self.store_snapshot(scope, &snapshot);
-                Some(models)
+                let updated = {
+                    let mut state = self.state.lock().unwrap();
+                    if state.scope.as_deref() != Some(scope) || state.generation != generation {
+                        return RefreshResult::ok(None);
+                    }
+                    let Some(snapshot) = state.snapshot.as_mut() else {
+                        return RefreshResult::ok(None);
+                    };
+                    snapshot.fetched_at = now_ms();
+                    snapshot.clone()
+                };
+                self.persist_snapshot(&updated);
+                RefreshResult::ok(Some(updated.models))
             }
             Ok(FetchOutcome::Fresh { body, etag }) => {
                 let payload: serde_json::Value = match serde_json::from_slice(&body) {
                     Ok(payload) => payload,
-                    Err(_) => return self.keep_last_good(scope, generation, opts),
+                    Err(error) => {
+                        return RefreshResult::err(
+                            self.keep_last_good(scope, generation, opts),
+                            format!("invalid catalog JSON: {error}"),
+                            false,
+                        );
+                    }
                 };
-                let Ok(models) = (self.parse)(&payload, scope) else {
-                    return self.keep_last_good(scope, generation, opts);
+                let models = match (self.parse)(&payload, scope, ParseOrigin::FreshFetch) {
+                    Ok(models) => models,
+                    Err(error) => {
+                        return RefreshResult::err(
+                            self.keep_last_good(scope, generation, opts),
+                            error,
+                            false,
+                        );
+                    }
                 };
                 if !self.is_current(scope, generation, opts) {
-                    return None;
+                    return RefreshResult::ok(None);
                 }
                 let snapshot = Snapshot {
                     scope: scope.to_string(),
@@ -315,17 +450,18 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
                 };
                 let served = snapshot.models.clone();
                 self.store_snapshot(scope, &snapshot);
-                Some(served)
+                RefreshResult::ok(Some(served))
             }
             Err(error) => {
+                let message = error.to_string();
                 if self.is_current(scope, generation, opts)
                     && scope != PUBLIC_SCOPE
                     && matches!(error.status(), Some(401 | 403))
                 {
-                    self.clear(scope);
-                    return None;
+                    let cache_cleared = self.clear_scope(scope);
+                    return RefreshResult::err(None, message, cache_cleared);
                 }
-                self.keep_last_good(scope, generation, opts)
+                RefreshResult::err(self.keep_last_good(scope, generation, opts), message, false)
             }
         }
     }
@@ -347,14 +483,13 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
             if state.scope.as_deref() != Some(scope) {
                 return;
             }
-            state.snapshot = Some(Snapshot {
-                scope: snapshot.scope.clone(),
-                fetched_at: snapshot.fetched_at,
-                etag: snapshot.etag.clone(),
-                payload: snapshot.payload.clone(),
-                models: snapshot.models.clone(),
-            });
+            state.snapshot = Some(snapshot.clone());
+            state.snapshot_generation += 1;
         }
+        self.persist_snapshot(snapshot);
+    }
+
+    fn persist_snapshot(&self, snapshot: &Snapshot<T>) {
         if let Some(path) = &self.cache_path {
             let stored = SnapshotFile {
                 url: self.url.to_string(),
@@ -382,7 +517,7 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
         if stored.url.as_str() != self.url.as_ref() || stored.scope != scope {
             return Err("catalog cache belongs to another source or scope".into());
         }
-        let models = (self.parse)(&stored.payload, scope)?;
+        let models = (self.parse)(&stored.payload, scope, ParseOrigin::Disk)?;
         Ok(Snapshot {
             scope: stored.scope,
             fetched_at: stored.fetched_at,
@@ -419,12 +554,16 @@ impl<T: Clone + Send + Sync + 'static> Drop for SettleOnDrop<'_, T> {
                 state.pending = None;
             }
         }
-        let _ = self.inflight.result.set(None);
+        let _ = self.inflight.result.set(RefreshResult::err(
+            None,
+            "catalog refresh cancelled".to_string(),
+            false,
+        ));
         self.inflight.notify.notify_waiters();
     }
 }
 
-async fn await_inflight<T: Clone>(inflight: Arc<InFlight<T>>) -> Option<T> {
+async fn await_inflight<T: Clone>(inflight: Arc<InFlight<T>>) -> RefreshResult<T> {
     loop {
         let notified = inflight.notify.notified();
         if let Some(result) = inflight.result.get() {
@@ -520,6 +659,93 @@ mod tests {
         assert!(
             leftovers.is_empty(),
             "temp files left behind: {leftovers:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn origin_parse_marks_only_fresh_fetches_not_disk_304_or_reparse() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let body = r#"{"items":[1]}"#;
+            let ok_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let not_mod_resp = "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string();
+            let responses = [ok_resp, not_mod_resp];
+            for response in responses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                stream.write_all(response.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("catalog.json");
+        let url = format!("http://{addr}/catalog");
+        let origins: Arc<Mutex<Vec<ParseOrigin>>> = Arc::new(Mutex::new(Vec::new()));
+        let make_cache = |origins: Arc<Mutex<Vec<ParseOrigin>>>| {
+            let parse: OriginCatalogParse<Vec<u64>> = Arc::new(move |payload, _scope, origin| {
+                origins.lock().unwrap().push(origin);
+                let items = payload
+                    .get("items")
+                    .and_then(serde_json::Value::as_array)
+                    .ok_or_else(|| "missing items".to_string())?;
+                Ok(items.iter().filter_map(serde_json::Value::as_u64).collect())
+            });
+            CatalogCache::with_origin_parse(
+                &url,
+                Some(cache_path.clone()),
+                Arc::new(CatalogFetcher::new()),
+                parse,
+            )
+        };
+
+        let cache = make_cache(Arc::clone(&origins));
+        let fresh = cache
+            .refresh(
+                PUBLIC_SCOPE,
+                RefreshOptions {
+                    force: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("200 fresh");
+        assert_eq!(fresh, vec![1]);
+
+        let not_modified = cache
+            .refresh(
+                PUBLIC_SCOPE,
+                RefreshOptions {
+                    force: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("304 keeps snapshot");
+        assert_eq!(not_modified, vec![1]);
+
+        cache.reparse();
+
+        let reloaded = make_cache(Arc::clone(&origins));
+        assert_eq!(reloaded.get(PUBLIC_SCOPE), Some(vec![1]));
+        server.await.unwrap();
+
+        assert_eq!(
+            *origins.lock().unwrap(),
+            vec![
+                ParseOrigin::FreshFetch,
+                ParseOrigin::Reparse,
+                ParseOrigin::Disk,
+            ]
         );
     }
 }

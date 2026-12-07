@@ -1,0 +1,1 @@
+- Recovered once from upstream HTTP 400/422 unsupported-multimodal rejections (such as `not a multimodal model`) by retrying with image blocks downgraded to text placeholders and stripping `ModelInput::Image` from the live session target.

@@ -285,3 +285,66 @@ async fn a_retried_delete_after_the_tombstone_is_gated_on_the_worker_process() {
     assert!(error.contains(&format!("(pid {live_pid})")), "{error}");
     assert_eq!(std::fs::read(ledger.ledger_path()).unwrap(), ledger_before);
 }
+
+/// A worker that disconnects right as the delete `kill` routes (after `Abort`,
+/// past the pre-route gone check): `route_command_ready` returns `Err`,
+/// `finish_plain_kill_stop` stops and finalizes the worker cleanly, and the
+/// supervisor answers success instead of stranding the delete caller on a
+/// route-failure error.
+#[tokio::test]
+async fn a_delete_whose_worker_disconnects_mid_route_succeeds_after_finish_plain_kill_stop() {
+    let Fixture {
+        _dir,
+        supervisor,
+        child_file,
+        ledger,
+    } = fixture().await;
+    let mut sleeper = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .expect("spawn sleep");
+    let pid = sleeper.id();
+    let (descriptor, descriptor_path) = child_descriptor(
+        &supervisor,
+        &child_file,
+        pid,
+        crate::lease::get_process_start_id(pid).as_deref(),
+    );
+    let resident = ResidentWorker::new("w-child".to_string(), descriptor, descriptor_path.clone());
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<WorkerRequest>(4);
+    resident
+        .install_command_channel(resident.begin_connection(), cmd_tx)
+        .await;
+    let pump_resident = Arc::clone(&resident);
+    // Simulate the worker disconnecting/exiting mid-kill: drop the pending reply
+    // without answering and terminate the worker process before closing `cmd_rx`.
+    let pump = tokio::spawn(async move {
+        if let Some(request) = cmd_rx.recv().await {
+            assert_eq!(request.command_type, "kill");
+            let _ = sleeper.kill();
+            let _ = sleeper.wait();
+            pump_resident
+                .pending
+                .lock()
+                .await
+                .remove(&request.request_id);
+        } else {
+            let _ = sleeper.kill();
+            let _ = sleeper.wait();
+        }
+        drop(cmd_rx);
+    });
+    resident.transition(crate::registry::WorkerTransition::SessionReady);
+    supervisor.registry.insert(Arc::clone(&resident)).await;
+
+    let response = route_delete(&supervisor).await;
+    pump.await.expect("pump");
+
+    assert_eq!(response["success"], json!(true), "{response}");
+    assert!(supervisor.registry.get("w-child").await.is_none());
+    assert!(
+        !descriptor_path.exists(),
+        "the disconnected worker's descriptor retires"
+    );
+    assert!(ledger.live_edges().expect("edges").is_empty());
+}

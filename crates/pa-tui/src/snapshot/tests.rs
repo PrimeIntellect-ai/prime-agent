@@ -35,6 +35,7 @@ fn rendered_card_text(view: &crate::view::AgentView) -> Vec<String> {
         0,
         crate::chat::Detail::Overview,
         crate::chat::Detail::Overview,
+        false,
         &view.theme,
         100,
         true,
@@ -339,7 +340,6 @@ fn slim_attach() -> Value {
                 "sessionActions": { "queuedCount": 0, "steering": [], "followUps": [] },
                 "compactionCount": 0,
                 "goal": null,
-                "scopedModels": [],
                 "activeToolNames": [],
             },
             "messages": [
@@ -844,6 +844,7 @@ fn reconstructs_the_queue_from_session_actions() {
                 follow_up: Vec::new(),
             },
             injected_prompts: crate::queued::QueueLaneIndices::default(),
+            suspended: false,
         },
         "an attach re-syncs the queue strip and the inbox rider from the snapshot"
     );
@@ -999,6 +1000,7 @@ fn decodes_session_action_update_as_the_queue_projection() {
             rlm_child_status: crate::queued::QueueLaneIndices::default(),
             inbox_notice: crate::queued::QueueLaneIndices::default(),
             injected_prompts: crate::queued::QueueLaneIndices::default(),
+            suspended: false,
         }
     );
 }
@@ -1027,6 +1029,7 @@ fn decodes_the_child_status_provenance_from_the_live_queue_update() {
             },
             inbox_notice: crate::queued::QueueLaneIndices::default(),
             injected_prompts: crate::queued::QueueLaneIndices::default(),
+            suspended: false,
         }
     );
 }
@@ -1061,6 +1064,7 @@ fn decodes_the_injected_provenance_from_the_live_queue_update() {
                 steering: Vec::new(),
                 follow_up: vec![0],
             },
+            suspended: false,
         }
     );
 }
@@ -1089,6 +1093,7 @@ fn decodes_the_inbox_notice_provenance_from_the_live_queue_update() {
                 follow_up: Vec::new(),
             },
             injected_prompts: crate::queued::QueueLaneIndices::default(),
+            suspended: false,
         }
     );
 }
@@ -1117,6 +1122,7 @@ fn decodes_the_preparing_turn_label_as_the_starting_row() {
             rlm_child_status: crate::queued::QueueLaneIndices::default(),
             inbox_notice: crate::queued::QueueLaneIndices::default(),
             injected_prompts: crate::queued::QueueLaneIndices::default(),
+            suspended: false,
         })
     );
     let committed = json!({
@@ -1141,6 +1147,7 @@ fn decodes_the_preparing_turn_label_as_the_starting_row() {
             rlm_child_status: crate::queued::QueueLaneIndices::default(),
             inbox_notice: crate::queued::QueueLaneIndices::default(),
             injected_prompts: crate::queued::QueueLaneIndices::default(),
+            suspended: false,
         })
     );
     let other_kind = json!({
@@ -1165,6 +1172,7 @@ fn decodes_the_preparing_turn_label_as_the_starting_row() {
             rlm_child_status: crate::queued::QueueLaneIndices::default(),
             inbox_notice: crate::queued::QueueLaneIndices::default(),
             injected_prompts: crate::queued::QueueLaneIndices::default(),
+            suspended: false,
         })
     );
 }
@@ -2042,7 +2050,6 @@ fn attach_snapshot_carries_the_goal_state() {
                     "timeUsedSeconds": 1,
                     "continuationsUsed": 0
                 },
-                "scopedModels": [],
                 "activeToolNames": []
             },
             "messages": [],
@@ -2183,6 +2190,7 @@ fn elided_image_tool_results_render_their_marker_metadata() {
         0,
         crate::chat::Detail::All,
         crate::chat::Detail::All,
+        true,
         &crate::theme::Theme::builtin("prime", crate::theme::ColorMode::TrueColor),
         100,
         true,
@@ -2374,4 +2382,59 @@ fn windowed_prompt_time_prefers_the_readable_tail_over_an_older_scalar() {
             Some(2000)
         );
     }
+}
+
+#[test]
+fn queued_input_suspended_decodes_from_attach_snapshot_and_action_update() {
+    let attach = json!({
+        "activeSessionId": "s-1",
+        "snapshot": {
+            "messages": [],
+            "state": {
+                "sessionId": "s-1",
+                "queuedInputSuspended": true,
+                "sessionActions": {
+                    "queuedCount": 0,
+                    "steering": [],
+                    "followUps": [],
+                    "queuedInputSuspended": true,
+                },
+            },
+        },
+    });
+    let reconstructed = reconstruct(&attach_data_from_response(attach).unwrap());
+    assert!(reconstructed.queued.suspended);
+
+    let update = event_to_update(&json!({
+        "type": "session_action_update",
+        "actions": {
+            "queuedCount": 0,
+            "steering": [],
+            "followUps": [],
+            "queuedInputSuspended": true,
+        },
+    }));
+    assert!(matches!(
+        update,
+        Some(TurnUpdate::QueueUpdated {
+            suspended: true,
+            ..
+        })
+    ));
+
+    let cleared = event_to_update(&json!({
+        "type": "session_action_update",
+        "actions": {
+            "queuedCount": 0,
+            "steering": [],
+            "followUps": [],
+        },
+    }));
+    assert!(matches!(
+        cleared,
+        Some(TurnUpdate::QueueUpdated {
+            suspended: false,
+            ..
+        })
+    ));
 }

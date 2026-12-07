@@ -816,9 +816,10 @@ pub fn stream_simple_bedrock(
             );
         }
 
+        let ceiling = crate::stream::thinking_max_tokens_ceiling(model, context);
         let adjusted = match crate::providers::simple_options::adjust_max_tokens_for_thinking(
             base.max_tokens.unwrap_or(0),
-            model.max_tokens,
+            ceiling,
             reasoning.expect("checked above"),
             thinking_budgets.as_ref(),
         ) {
@@ -1174,6 +1175,61 @@ mod tests {
             let payload = captured.lock().unwrap().take().expect("payload captured");
             assert_eq!(payload["additionalModelRequestFields"], expected, "{id}");
         }
+    }
+
+    #[tokio::test]
+    async fn thinking_budget_folding_clamps_to_available_context_window() {
+        let model = Model {
+            base_url: "http://127.0.0.1:9".into(),
+            context_window: 20_000,
+            max_tokens: 65_536,
+            ..test_model("anthropic.claude-sonnet-4-5-20250929-v1:0")
+        };
+        // ~10_000 estimated input tokens -> 10_000 room left in a 20_000 context window.
+        let context = Context {
+            system_prompt: None,
+            messages: vec![crate::types::Message::User(crate::types::UserMessage {
+                content: crate::types::UserMessageContent::Text("x".repeat(40_000)),
+                timestamp: 0,
+                rest: Map::default(),
+            })],
+            tools: None,
+        };
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(None::<Value>));
+        let signal = tokio_util::sync::CancellationToken::new();
+        let options = SimpleStreamOptions {
+            base: StreamOptions {
+                signal: Some(signal.clone()),
+                on_payload: Some(std::sync::Arc::new({
+                    let captured = std::sync::Arc::clone(&captured);
+                    move |payload: Value, _model: &Model| {
+                        *captured.lock().unwrap() = Some(payload);
+                        signal.cancel();
+                        None
+                    }
+                })),
+                ..Default::default()
+            },
+            reasoning: Some(ModelThinkingLevel::High),
+            thinking_budgets: None,
+        };
+
+        crate::stream::stream_simple(&model, &context, Some(options))
+            .expect("bedrock-converse-stream provider is registered")
+            .collect()
+            .await;
+
+        let payload = captured.lock().unwrap().take().expect("payload captured");
+        assert_eq!(
+            payload["inferenceConfig"]["maxTokens"].as_u64(),
+            Some(10_000),
+            "combined maxTokens must not overflow available context window: {payload}"
+        );
+        assert_eq!(
+            payload["additionalModelRequestFields"]["thinking"]["budget_tokens"].as_u64(),
+            Some(10_000 - 1_024),
+            "thinking budget shrinks to keep valid response room: {payload}"
+        );
     }
 
     fn test_model(id: &str) -> Model {

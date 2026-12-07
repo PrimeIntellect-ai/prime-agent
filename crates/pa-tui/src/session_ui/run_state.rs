@@ -156,6 +156,23 @@ mod tests {
     }
 
     #[test]
+    fn an_admitted_prompt_survives_another_submits_failure() {
+        // The invariant the state machine keeps on purpose: an admitted prompt's
+        // run has not started yet, so a DIFFERENT submit's failure must not clear
+        // it (the daemon will still start it, and `Started` follows).
+        assert_eq!(
+            after(&[
+                RunEvent::Submitted,
+                RunEvent::Admitted,
+                RunEvent::SubmitFailed {
+                    others_in_flight: false,
+                },
+            ]),
+            RunState::Admitted,
+            "admission outranks another submit's failure"
+        );
+    }
+    #[test]
     fn a_failed_or_lost_submit_never_strands_the_loader() {
         assert_eq!(
             after(&[RunEvent::Submitted, FAILED]),

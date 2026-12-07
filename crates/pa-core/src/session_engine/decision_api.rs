@@ -184,10 +184,12 @@ fn unusable_message(reference: &str) -> String {
 /// the registry exactly like `imageModel` routing. The model selection and
 /// the registry that resolved it live for the engine's lifetime; the
 /// request auth does not — every decision reloads the registry's auth
-/// store and resolves the credential again.
+/// store and resolves the credential again, and rereads the settings for
+/// `images.blockImages`.
 pub struct ResolvedDecisionModel {
     model: pa_types::ai::Model,
     registry: Arc<Mutex<ModelRegistry>>,
+    settings: crate::settings::SettingsManager,
 }
 
 impl ResolvedDecisionModel {
@@ -286,6 +288,7 @@ pub fn resolve_decision_model(
     Ok(ResolvedDecisionModel {
         model,
         registry: Arc::new(Mutex::new(registry)),
+        settings,
     })
 }
 
@@ -713,6 +716,9 @@ pub async fn serve_decision_request(
         bail!("a decision request needs a request object");
     };
     let request = parse_decision_request(request)?;
+    if !request.images.is_empty() && resolved.settings.reopen().get_block_images() {
+        bail!("{}", super::image_gate::IMAGES_BLOCKED_MESSAGE);
+    }
     if !request.images.is_empty() && !resolved.model.input.contains(&ModelInput::Image) {
         bail!(
             "{} does not accept image input, so decisions cannot carry images. Drop \
@@ -906,6 +912,29 @@ mod tests {
              carry images. Drop the images, or set decisionModel to a \
              vision-capable model."
         );
+    }
+
+    #[tokio::test]
+    async fn decisions_refuse_images_while_images_are_blocked() {
+        let dir = tempfile::tempdir().unwrap();
+        fixture_agent_dir(
+            dir.path(),
+            Some("fixture-decisions/decision-model"),
+            r#"["text", "image"]"#,
+        )
+        .unwrap();
+        let resolved = resolve_decision_model(dir.path(), dir.path()).unwrap();
+        crate::settings::SettingsManager::create(dir.path(), dir.path())
+            .set_block_images(true)
+            .unwrap();
+        let request = json!({ "state": {}, "questions": { "action": {
+            "type": "choice", "criteria": { "left": "go left", "right": "go right" }
+        } }, "images": [ "data:image/png;base64,AA==" ] });
+        let error = serve_decision_request(request, &resolved)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, super::super::image_gate::IMAGES_BLOCKED_MESSAGE);
     }
 
     /// Each decision resolves its request credential at serve time: a

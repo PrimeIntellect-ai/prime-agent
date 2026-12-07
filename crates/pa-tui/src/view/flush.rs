@@ -39,12 +39,12 @@ impl AgentView {
             repaint: false,
         };
         sink.feed(out, &layout.splash)?;
-        let mut preceded_by_tool_activity = false;
+        let mut first = true;
         for (index, entry) in self.chat.iter().enumerate() {
-            let rows =
-                self.render_entry(index, entry, width, index == 0, preceded_by_tool_activity);
+            let preceded_by_tool_activity = self.preceded_by_tool_activity(index);
+            let rows = self.render_entry(index, entry, width, first, preceded_by_tool_activity);
             sink.feed(out, &rows)?;
-            preceded_by_tool_activity = Self::is_compact_neighbor(entry);
+            first = first && Self::renders_nothing(entry);
         }
         sink.feed(out, &layout.tail)?;
         let dock = self.render_dock(width);

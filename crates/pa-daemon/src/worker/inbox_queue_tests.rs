@@ -115,7 +115,8 @@ async fn an_idle_arrival_queues_one_short_notice_and_keeps_the_message() {
     assert_eq!(rows.len(), 1, "exactly one notice row: {rows:?}");
     let (message, preview, visible) = &rows[0];
     assert!(
-        message.starts_with("[inbox ") && message.contains("1 new message (bash-done)"),
+        message.starts_with("<harness_notice kind=\"inbox\" ")
+            && message.contains("1 new message (bash-done)"),
         "the short notice steers: {message}"
     );
     assert!(message.contains("rlm.inbox.read()"));
@@ -323,7 +324,7 @@ async fn the_reminder_repeats_while_the_inbox_stays_unread() {
     assert_eq!(rows.len(), 1, "one reminder row, replaced: {rows:?}");
     let (message, _, _) = &rows[0];
     assert!(
-        message.starts_with("[inbox reminder] 1 message still waiting"),
+        message.starts_with("<harness_notice kind=\"inbox_reminder\">1 message still waiting"),
         "the reminder repeats the waiting count: {message}"
     );
     assert!(message.contains("rlm.inbox.read()"));
@@ -561,7 +562,7 @@ async fn a_refill_inside_the_drain_window_rerenders_the_queued_reminder() {
         assert!(
             reminder
                 .message
-                .starts_with("[inbox reminder] 1 message still waiting"),
+                .starts_with("<harness_notice kind=\"inbox_reminder\">1 message still waiting"),
             "the reminder re-rendered over the live count: {reminder:?}"
         );
         // THE TWIN-SYNC (the stale-twin trap): the re-render rewrote the
@@ -606,7 +607,7 @@ async fn a_refill_inside_the_drain_window_rerenders_the_queued_reminder() {
     assert!(
         steering.iter().chain(follow_up.iter()).any(|record| record
             .message
-            .starts_with("[inbox reminder] 1 message still waiting")),
+            .starts_with("<harness_notice kind=\"inbox_reminder\">1 message still waiting")),
         "the durable snapshot carries the re-rendered reminder: {steering:?} {follow_up:?}"
     );
     let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
@@ -931,7 +932,7 @@ async fn a_withdrawal_inside_a_covered_batch_rerenders_the_queued_rows() {
     assert!(
         rows[1]
             .0
-            .starts_with("[inbox reminder] 1 message still waiting"),
+            .starts_with("<harness_notice kind=\"inbox_reminder\">1 message still waiting"),
         "the reminder re-rendered with the live count: {rows:?}"
     );
     // THE TWIN-SYNC PIN (the stale-twin trap): the re-render rewrote the
@@ -1361,7 +1362,7 @@ async fn a_journal_failure_marks_the_notice_memory_only() {
     assert!(
         rows[0]
             .0
-            .ends_with(pa_core::session_engine::inbox::INBOX_PERSISTENCE_ERROR_CLAUSE),
+            .contains(pa_core::session_engine::inbox::INBOX_PERSISTENCE_ERROR_CLAUSE),
         "the arrival notice carries the clause: {rows:?}"
     );
     // The reminder wakes with the clause too.
@@ -1382,7 +1383,7 @@ async fn a_journal_failure_marks_the_notice_memory_only() {
     assert!(
         rows[1]
             .0
-            .ends_with(pa_core::session_engine::inbox::INBOX_PERSISTENCE_ERROR_CLAUSE),
+            .contains(pa_core::session_engine::inbox::INBOX_PERSISTENCE_ERROR_CLAUSE),
         "the reminder carries the clause: {rows:?}"
     );
     // A healed journal keeps the clause: the failed records were never
@@ -1511,12 +1512,12 @@ async fn a_withdrawals_rerender_keeps_the_persistence_error_clause() {
     assert!(
         rows[1]
             .0
-            .starts_with("[inbox reminder] 1 message still waiting"),
+            .starts_with("<harness_notice kind=\"inbox_reminder\">1 message still waiting"),
         "the reminder re-rendered with the live count: {rows:?}"
     );
     for (message, _, _) in &rows {
         assert!(
-            message.ends_with(pa_core::session_engine::inbox::INBOX_PERSISTENCE_ERROR_CLAUSE),
+            message.contains(pa_core::session_engine::inbox::INBOX_PERSISTENCE_ERROR_CLAUSE),
             "the re-rendered rows keep the memory-only clause: {rows:?}"
         );
     }
@@ -1861,7 +1862,10 @@ async fn a_reminder_row_moved_to_follow_up_still_coalesces() {
     );
     let steering = steering_rows(&worker);
     assert!(
-        steering.len() == 1 && steering[0].0.starts_with("[inbox reminder]"),
+        steering.len() == 1
+            && steering[0]
+                .0
+                .starts_with("<harness_notice kind=\"inbox_reminder\">"),
         "the fresh reminder row steers: {steering:?}"
     );
     let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
@@ -2145,16 +2149,22 @@ async fn a_retired_session_leaves_no_inbox_for_the_rebuild() {
 /// A worker over the faux engine (so the agent-message route has an
 /// engine and a store) with its inbox attached; `created` is set
 /// directly so no demand-seam build races the store install.
-fn faux_worker_with_inbox() -> (Arc<Worker>, Arc<SessionInbox>, std::path::PathBuf) {
+fn faux_worker_with_inbox_settings(
+    settings_json: Option<serde_json::Value>,
+) -> (Arc<Worker>, Arc<SessionInbox>, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("pa-worker-inbox-faux-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let agent_dir = dir.join("agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    if let Some(settings) = settings_json {
+        std::fs::write(agent_dir.join("settings.json"), settings.to_string()).unwrap();
+    }
     let config = WorkerConfig {
         socket_path: dir.join("worker.sock"),
         supervisor_socket_path: PathBuf::new(),
         token: "token".to_string(),
         worker_instance_id: String::new(),
         active_session_id: "target-session".to_string(),
-        agent_dir: dir.join("agent"),
+        agent_dir,
         recovery_journal_path: dir.join("recovery.jsonl"),
         telemetry_disabled: None,
         script: Some(json!({ "engine": "faux", "responses": ["ack"] })),
@@ -2170,6 +2180,10 @@ fn faux_worker_with_inbox() -> (Arc<Worker>, Arc<SessionInbox>, std::path::PathB
         .expect("the faux engine")
         .set_inbox(std::sync::Arc::clone(&inbox));
     (worker, inbox, dir)
+}
+
+fn faux_worker_with_inbox() -> (Arc<Worker>, Arc<SessionInbox>, std::path::PathBuf) {
+    faux_worker_with_inbox_settings(None)
 }
 
 /// The wrapped wire row of one child-status notice (the daemon's
@@ -2681,8 +2695,10 @@ async fn a_replace_of_an_arrival_row_is_refused_and_the_next_arrival_coalesces()
         "the next arrival coalesces into the one daemon-authored row: {rows:?}"
     );
     assert!(
-        rows.iter().all(|(text, _, _)| text.starts_with("[inbox ")
-            && text.contains("2 new messages (1 bash-done, 1 factory-progress)")),
+        rows.iter().all(
+            |(text, _, _)| text.starts_with("<harness_notice kind=\"inbox\" ")
+                && text.contains("2 new messages (1 bash-done, 1 factory-progress)")
+        ),
         "the row stays the coalesced notice, never a user instruction: {rows:?}"
     );
     let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
@@ -2796,8 +2812,8 @@ async fn the_wake_row_refresh_follows_the_live_store() {
         "the twin re-rendered its content and kept its admission identity"
     );
     assert!(
-        rows.iter()
-            .any(|(text, _, _)| text.starts_with("[inbox reminder] 1 message still waiting")),
+        rows.iter().any(|(text, _, _)| text
+            .starts_with("<harness_notice kind=\"inbox_reminder\">1 message still waiting")),
         "the reminder re-rendered with the live count: {rows:?}"
     );
     // A restart restores the row without its batch: the refresh rebuilds
@@ -3147,4 +3163,187 @@ fn the_wake_predicate_classifies_the_queued_rows() {
         .unwrap()
         .remove("wakesCell");
     assert!(row_wakes_a_cell(&item(Some(restored))));
+}
+
+/// Default `auto` routing uses the held, coalescing inbox path: quiet 1-2 item
+/// arrivals keep full verbatim agent messages inline in the wake row, honor
+/// `idleDebounceMs`, and switch to pull-only summary rows once rapid arrivals
+/// cross `burstThreshold`.
+#[tokio::test]
+async fn auto_routing_coalesces_with_hold_keeps_agent_messages_verbatim_and_switches_to_pull_on_burst(
+) {
+    let (worker, inbox, dir) = faux_worker_with_inbox_settings(Some(json!({
+        "agentInbox": { "burstThreshold": 4 }
+    })));
+    worker.dispatch("clear_queue", &json!({})).await;
+    worker.core.lock().unwrap().busy = true;
+
+    // 1st delivery (long agent message): enters durable inbox, coalesces into
+    // one wake row, and stays verbatim without truncation.
+    let long_body = format!("START_LINE\n{}\nEND_LINE", "z".repeat(4_500));
+    assert!(deliver_agent_message(&worker, &long_body).await.success);
+    assert_eq!(inbox.count().0, 1);
+    assert_eq!(arrival_rows(&worker), 1);
+    let rows = steering_rows(&worker);
+    assert!(rows[0].0.contains("START_LINE"));
+    assert!(rows[0].0.contains(&long_body));
+    assert!(!rows[0].0.contains("chars omitted"));
+
+    // 2nd delivery coalesces into the same wake row (still <= 2 items, quiet).
+    assert!(deliver_agent_message(&worker, "second ping").await.success);
+    assert_eq!(inbox.count().0, 2);
+    assert_eq!(arrival_rows(&worker), 1, "arrivals coalesce into one wake");
+
+    // Crossing `burstThreshold` (4 in burst window) forces pull-only summary
+    // even if only 1-2 items remain after a drain.
+    assert!(deliver_agent_message(&worker, "third ping").await.success);
+    assert!(deliver_agent_message(&worker, "burst four").await.success);
+    assert_eq!(inbox.count().0, 4);
+    assert_eq!(arrival_rows(&worker), 1);
+    let rows = steering_rows(&worker);
+    let arrival_msg = rows.last().expect("arrival row").0.as_str();
+    assert!(
+        arrival_msg.starts_with("<harness_notice kind=\"inbox\" "),
+        "pull-mode notice uses closed harness_notice tag: {arrival_msg}"
+    );
+    assert!(
+        !arrival_msg.contains("[inbox"),
+        "pull-mode notice must not emit bracket header: {arrival_msg}"
+    );
+    assert!(
+        !arrival_msg.contains("burst four"),
+        "burst arrival row must stay summary-only: {arrival_msg}"
+    );
+    assert!(arrival_msg.contains("rlm.inbox.read()"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Explicit `mode: "pull"` keeps even a single quiet arrival summary-only in
+/// the inbox store so every notice waits for `rlm.inbox.read()`.
+#[tokio::test]
+async fn pull_mode_keeps_single_quiet_arrival_summary_only() {
+    let (worker, inbox, dir) = faux_worker_with_inbox_settings(Some(json!({
+        "agentInbox": { "mode": "pull" }
+    })));
+    worker.dispatch("clear_queue", &json!({})).await;
+    worker.core.lock().unwrap().busy = true;
+
+    assert!(
+        deliver_agent_message(&worker, "quiet body marker")
+            .await
+            .success
+    );
+    assert_eq!(inbox.count().0, 1);
+    assert_eq!(arrival_rows(&worker), 1);
+    let rows = steering_rows(&worker);
+    assert!(
+        rows[0].0.starts_with("<harness_notice kind=\"inbox\" "),
+        "pull mode emits closed harness_notice: {}",
+        rows[0].0
+    );
+    assert!(
+        !rows[0].0.contains("quiet body marker"),
+        "pull mode must not inline item body: {}",
+        rows[0].0
+    );
+    assert!(rows[0].0.contains("rlm.inbox.read()"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The `agentInbox.enabled: false` kill switch restores direct verbatim
+/// delivery without routing through the inbox store.
+#[tokio::test]
+async fn agent_inbox_disabled_kill_switch_delivers_long_message_verbatim() {
+    let (worker, inbox, dir) = faux_worker_with_inbox_settings(Some(json!({
+        "agentInbox": { "enabled": false }
+    })));
+    worker.dispatch("clear_queue", &json!({})).await;
+    worker.core.lock().unwrap().busy = true;
+
+    let long_body = format!("BEGIN_{}_END", "x".repeat(2_000));
+    assert!(deliver_agent_message(&worker, &long_body).await.success);
+    assert_eq!(inbox.count().0, 0);
+    let rows = steering_rows(&worker);
+    assert_eq!(rows.len(), 1);
+    assert!(
+        rows[0].0.contains(&long_body),
+        "kill switch keeps full body"
+    );
+    assert!(
+        !rows[0].0.contains("chars omitted"),
+        "kill switch must not truncate: {}",
+        rows[0].0
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Burst pull-mode routing decided during arrival must survive a longer
+/// `successHoldMs` wait even if the shorter `burstWindowMs` ages out before
+/// wake delivery (`allow_inline` flips back to `true`).
+#[tokio::test]
+async fn burst_pull_routing_survives_success_hold_after_burst_window_expires() {
+    let (worker, inbox, arrivals, _notify) = routing_state();
+    worker.dispatch("clear_queue", &json!({})).await;
+
+    let n1 = pa_core::session_engine::inbox::InboxNotice {
+        class: pa_types::inbox_notice::INBOX_CLASS_BASH_DONE,
+        sender: None,
+        text: "first ok output".to_string(),
+        meta: json!({ "command": "echo one", "exitCode": 0 }),
+    };
+    let n2 = pa_core::session_engine::inbox::InboxNotice {
+        class: pa_types::inbox_notice::INBOX_CLASS_BASH_DONE,
+        sender: None,
+        text: "second ok output".to_string(),
+        meta: json!({ "command": "echo two", "exitCode": 0 }),
+    };
+    let mut core = worker.core.lock().unwrap();
+    admit_inbox_notice_locked_with_route(
+        &mut core,
+        &inbox,
+        &arrivals,
+        n1,
+        std::time::Duration::from_secs(30),
+        true,
+        Lane::Steering,
+        || false,
+        None,
+    )
+    .expect("admit first notice");
+    admit_inbox_notice_locked_with_route(
+        &mut core,
+        &inbox,
+        &arrivals,
+        n2,
+        std::time::Duration::from_secs(30),
+        false,
+        Lane::Steering,
+        || false,
+        None,
+    )
+    .expect("admit burst notice");
+    let mut row = core.steering.pop_front().expect("queued arrival row");
+    deliver_inbox_arrival_row_for_route_locked(&mut core, &mut row, &arrivals, &inbox, true);
+    assert!(
+        core.inbox_shown_unaccepted.is_empty(),
+        "burst batch must not auto-mark bash completions read on delivery"
+    );
+    assert!(
+        row.message.contains("rlm.inbox.read()"),
+        "expected pull-mode summary notice, got: {}",
+        row.message
+    );
+    assert!(
+        core.inbox_batch_allow_inline,
+        "batch latch resets after delivery"
+    );
+    drop(core);
+    assert_eq!(
+        inbox.count().0,
+        2,
+        "both burst bash completions remain unread in inbox"
+    );
 }

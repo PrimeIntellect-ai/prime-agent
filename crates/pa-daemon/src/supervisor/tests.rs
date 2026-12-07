@@ -1462,7 +1462,10 @@ async fn a_failed_stop_persist_gates_the_kill_stop_belt() {
         ("rlmLedgerDelete".to_string(), json!("user")),
         ("rlmChildId".to_string(), json!("child-1")),
     ]);
-    supervisor.finish_plain_kill_stop(&resident, &rest).await;
+    assert!(
+        !supervisor.finish_plain_kill_stop(&resident, &rest).await,
+        "a failed stop_worker returns false so callers know the stop stays retryable"
+    );
 
     // The stop never started: the resident stays owned (retryable)
     // and the live child's artifacts survive the belt.
@@ -2785,6 +2788,110 @@ async fn a_restarted_supervisors_registration_seeds_the_roster_family() {
     assert_eq!(row.summary["runtimeKind"], "subagent");
     assert_eq!(row.worker_id, None, "the seeded row, never a worker's");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn supervisor_catalog_skip_warning_writes_to_daemon_log_once_per_fresh_fetch() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let compiled = pa_models::transports::compiled_models();
+    let anthropic = compiled
+        .iter()
+        .find(|m| m.provider == "anthropic")
+        .expect("compiled anthropic");
+    let body = serde_json::to_string(&serde_json::json!({
+        "schemaVersion": 1,
+        "models": [
+            {
+                "id": "good-sup-model",
+                "name": "good-sup-model",
+                "api": anthropic.api,
+                "provider": anthropic.provider,
+                "baseUrl": anthropic.base_url,
+                "reasoning": false,
+                "input": ["text"],
+                "cost": {"input": 1, "output": 2, "cacheRead": 0, "cacheWrite": 0},
+                "contextWindow": 128_000,
+                "maxTokens": 4_096,
+            },
+            {
+                "id": "bad-sup-neg-cost",
+                "name": "bad-sup-neg-cost",
+                "api": anthropic.api,
+                "provider": anthropic.provider,
+                "baseUrl": anthropic.base_url,
+                "reasoning": false,
+                "input": ["text"],
+                "cost": {"input": -1, "output": 2, "cacheRead": 0, "cacheWrite": 0},
+                "contextWindow": 128_000,
+                "maxTokens": 4_096,
+            }
+        ]
+    }))
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let ok_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"sup-v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let not_mod_resp = "HTTP/1.1 304 Not Modified\r\nETag: \"sup-v1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string();
+        for response in [ok_resp, not_mod_resp] {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.shutdown().await.unwrap();
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let agent_dir = dir.path().join("agent");
+    let socket_path = dir.path().join("daemon.sock");
+    let catalog_url = format!("http://{addr}/catalog");
+    let catalog = Arc::new(pa_models::ModelCatalog::with_urls(
+        Some(agent_dir.join("models")),
+        Some(dir.path().to_path_buf()),
+        &catalog_url,
+        "http://catalog.test/api/v1",
+    ));
+    pa_core::models::install_catalog(&agent_dir.join("models.json"), Arc::clone(&catalog));
+
+    let supervisor = Supervisor::new(SupervisorOptions {
+        socket_path: socket_path.clone(),
+        agent_dir: agent_dir.clone(),
+    })
+    .expect("supervisor");
+    supervisor.wire_catalog_warning_sink();
+
+    let fresh = catalog.refresh(true).await.expect("fresh 200");
+    assert_eq!(fresh.len(), 1);
+    let not_mod = catalog.refresh(true).await.expect("304 keeps snapshot");
+    assert_eq!(not_mod.len(), 1);
+    server.await.unwrap();
+
+    let log_path = crate::paths::daemon_log_path(&socket_path, &agent_dir);
+    let log_text = std::fs::read_to_string(&log_path).expect("daemon log written");
+    let matching: Vec<&str> = log_text
+        .lines()
+        .filter(|line| line.contains("pa-models: catalog refresh skipped"))
+        .collect();
+    assert_eq!(
+        matching.len(),
+        1,
+        "expected exactly one skip warning in daemon log: {log_text}"
+    );
+    assert!(
+        matching[0].contains(
+            "pa-models: catalog refresh skipped 1 invalid of 2 entries (kept=1, sample_ids=[\"bad-sup-neg-cost\"])"
+        ),
+        "unexpected daemon log line: {}",
+        matching[0]
+    );
 }
 
 /// A usage ledger over a fresh temp agent dir (the saved-row builders stamp from it).

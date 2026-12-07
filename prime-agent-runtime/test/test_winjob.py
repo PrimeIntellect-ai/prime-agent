@@ -266,7 +266,7 @@ class WinJobTest(unittest.TestCase):
         self.assertEqual(proc.poll(), 7)  # cached: no further kernel32 calls
         self.assertEqual(proc.wait(), 7)
         self.k32.WaitForSingleObject.assert_not_called()
-        proc.kill()  # exit cached: killing is a no-op
+        self.assertFalse(proc.kill())  # exit cached: killing is a no-op
         self.k32.TerminateProcess.assert_not_called()
 
         waiter = _winjob.JobProcess(201, 202, 4242, mock.Mock())
@@ -281,8 +281,14 @@ class WinJobTest(unittest.TestCase):
 
         killer = _winjob.JobProcess(201, 202, 4242, mock.Mock())
         self.k32.TerminateProcess.return_value = 1
-        killer.kill()
+        self.assertTrue(killer.kill())
         self.k32.TerminateProcess.assert_called_once_with(201, 1)
+
+        # TerminateProcess failing because the process just exited returns False without raising.
+        raced = _winjob.JobProcess(201, 202, 4242, mock.Mock())
+        self.k32.TerminateProcess.return_value = 0
+        self.k32.WaitForSingleObject.return_value = 0  # WAIT_OBJECT_0
+        self.assertFalse(raced.kill())
 
     def test_job_process_poll_wait_failed_raises(self):
         # WAIT_FAILED must surface, never masquerade as "still running".

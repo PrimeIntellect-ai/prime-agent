@@ -358,6 +358,11 @@ fn a_bounded_bash_await_degrades_and_the_notice_wakes_the_session() {
     let socket = dir.join("daemon.sock");
     let url = spawn_mock(&NEXT);
     std::fs::write(
+        agent_dir.join("settings.json"),
+        json!({ "bashAwaitTimeoutMs": 1000 }).to_string(),
+    )
+    .expect("write settings.json");
+    std::fs::write(
         agent_dir.join("models.json"),
         json!({
             "providers": {
@@ -446,24 +451,23 @@ fn a_bounded_bash_await_degrades_and_the_notice_wakes_the_session() {
     // result; a still-running await that reads as a successful empty call is
     // what invites the repeat-await loop.
     assert!(
-        after_turn.contains("The command runs in the background")
+        after_turn.contains("The command continues running in the background")
             && after_turn.contains("do not await it again this turn")
-            && after_turn
-                .contains("end the turn and collect the final result on the completion notice"),
+            && after_turn.contains("end the turn and wait for the harness completion notice"),
         "the tool result lacks the background directive: {after_turn}"
     );
 
     // Event ORDER, part 2 — the command finishes past the turn, and its
-    // notice wakes the idle session: the completion message lands in the
-    // durable inbox, and the woken reply can only follow the short
-    // steering notice that caused it.
+    // notice wakes the idle session after the success hold: the completion
+    // message lands in the durable inbox, its wake row shows the item inline
+    // and marks it read, and the woken reply follows the notice.
     let settled = wait_until(Duration::from_mins(1), || {
         let messages = client.messages(&active_id);
-        (messages.contains("[inbox ") && messages.contains("1 new message (bash-done)"))
+        (messages.contains(r#"kind=\"inbox\""#) && messages.contains("1 new message (bash-done)"))
             .then_some(messages)
     });
     let notice = settled
-        .find("[inbox ")
+        .find(r#"kind=\"inbox\""#)
         .expect("the inbox arrival notice never landed");
     assert!(
         notice > turn_end,

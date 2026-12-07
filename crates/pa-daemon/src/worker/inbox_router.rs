@@ -13,6 +13,7 @@
 mod tests;
 
 use pa_core::session_engine::inbox::{arrival_notice, arrival_summary, InboxMessage, InboxNotice};
+use pa_core::session_engine::messages::escape_harness_notice_body;
 use pa_core::settings::{Settings, SettingsManager};
 use pa_types::inbox_notice::INBOX_CLASS_BASH_DONE;
 use serde_json::Value;
@@ -52,10 +53,18 @@ fn is_success(class: &str, meta: &Value) -> bool {
 }
 
 /// The items a delivered row shows, so its delivery consumes them (rule
-/// 3): every item of a row at or under the inline limit, in full; above
-/// it, each successful bash completion as one line (its result stays on
-/// the handle). Everything else is only counted and waits for a read.
-pub(crate) fn shown_items(batch: &[InboxMessage]) -> Vec<&InboxMessage> {
+/// 3): when `allow_inline` is true, every item of a row at or under the
+/// inline limit in full, and above it each successful bash completion as
+/// one line (its result stays on the handle). When `allow_inline` is false
+/// (swarm, burst, or explicit `mode: "pull"`), nothing is inlined and every
+/// item waits for `rlm.inbox.read()`.
+pub(crate) fn shown_items_for_route(
+    batch: &[InboxMessage],
+    allow_inline: bool,
+) -> Vec<&InboxMessage> {
+    if !allow_inline {
+        return Vec::new();
+    }
     batch
         .iter()
         .filter(|message| {
@@ -66,29 +75,45 @@ pub(crate) fn shown_items(batch: &[InboxMessage]) -> Vec<&InboxMessage> {
 
 /// Rule 3: the queued wake row for one batch, as `(preview, text)`: the
 /// summary line (counts by class and the `rlm.inbox.read()`
-/// instruction), and for one or two items their content (the message
-/// text plus a capped output tail). The model receives
-/// [`delivered_notice_text`] instead.
-pub(crate) fn notice_text(batch: &[InboxMessage], total_waiting: usize) -> (String, String) {
+/// instruction), and when `allow_inline` is true for one or two items their
+/// content (the message text plus a capped output tail). The model receives
+/// [`delivered_notice_text_for_route`] instead.
+pub(crate) fn notice_text_for_route(
+    batch: &[InboxMessage],
+    total_waiting: usize,
+    allow_inline: bool,
+) -> (String, String) {
     let (preview, summary) = arrival_notice(batch, total_waiting);
-    if batch.len() > INLINE_ITEM_LIMIT {
+    if !allow_inline || batch.len() > INLINE_ITEM_LIMIT {
         return (preview, summary);
     }
     let items = batch.iter().map(full_item).collect::<Vec<_>>().join("\n\n");
-    (preview, format!("{summary}\n\n{items}"))
+    if let Some(prefix) = summary.strip_suffix("</harness_notice>") {
+        (preview, format!("{prefix}\n\n{items}\n</harness_notice>"))
+    } else {
+        (preview, format!("{summary}\n\n{items}"))
+    }
+}
+
+/// Convenience wrapper with `allow_inline = true`.
+pub(crate) fn notice_text(batch: &[InboxMessage], total_waiting: usize) -> (String, String) {
+    notice_text_for_route(batch, total_waiting, true)
 }
 
 /// The row text the model receives at delivery, after the delivery
-/// consumed the [`shown_items`]: the summary says how many are shown and
-/// counts only what still waits (naming `rlm.inbox.read()` only then),
-/// then the shown items, in full for a small row or one line each.
-pub(crate) fn delivered_notice_text(
+/// consumed the [`shown_items_for_route`]: the summary says how many are
+/// shown and counts only what still waits (naming `rlm.inbox.read()` only
+/// then), then the shown items, in full for a small row or one line each.
+/// When `allow_inline` is false (swarm/burst/pull mode), returns the
+/// compact summary-only pull row.
+pub(crate) fn delivered_notice_text_for_route(
     batch: &[InboxMessage],
     total_waiting: usize,
+    allow_inline: bool,
 ) -> (String, String) {
-    let shown = shown_items(batch);
+    let shown = shown_items_for_route(batch, allow_inline);
     if shown.is_empty() {
-        return notice_text(batch, total_waiting);
+        return notice_text_for_route(batch, total_waiting, allow_inline);
     }
     let Some((window, summary)) = arrival_summary(batch) else {
         return (String::new(), String::new());
@@ -107,40 +132,139 @@ pub(crate) fn delivered_notice_text(
             format!("{} shown below", shown.len()),
             shown
                 .into_iter()
-                .map(|message| {
-                    let header = message.text.lines().next().unwrap_or_default();
-                    match message.meta.get("command").and_then(Value::as_str) {
-                        Some(command) => format!("{header} {command}"),
-                        None => header.to_string(),
-                    }
-                })
+                .map(one_line_item)
                 .collect::<Vec<_>>()
                 .join("\n"),
         )
     };
     let read = if total_waiting > 0 {
-        " Read them with msgs = await rlm.inbox.read()."
+        " Call `await rlm.inbox.read()` to drain waiting messages."
     } else {
         ""
     };
     (
         format!("Inbox: {summary}"),
         format!(
-            "[inbox {window} UTC] {summary}; {marker} and marked read; total waiting: {total_waiting}.{read}\n\n{items}"
+            "<harness_notice kind=\"inbox\" time=\"{window} UTC\">{summary}; {marker} and marked read; total waiting: {total_waiting}.{read}\n\n{items}\n</harness_notice>"
         ),
     )
 }
 
-/// One item in full: the message text plus its capped output tail.
+/// Convenience wrapper with `allow_inline = true`.
+#[cfg(test)]
+pub(crate) fn delivered_notice_text(
+    batch: &[InboxMessage],
+    total_waiting: usize,
+) -> (String, String) {
+    delivered_notice_text_for_route(batch, total_waiting, true)
+}
+
+/// If `text` is itself a closed `<harness_notice ...>...</harness_notice>`
+/// block (e.g. a bash or cell completion), split out its opening attributes and
+/// inner body so embedding it inside the outer `<harness_notice kind="inbox">`
+/// envelope never nests or prematurely closes `</harness_notice>`.
+fn unwrap_harness_notice(text: &str) -> Option<(&str, &str)> {
+    let trimmed = text.trim();
+    let rest = trimmed.strip_prefix("<harness_notice ")?;
+    let close_open = rest.find('>')?;
+    let attrs = rest[..close_open].trim();
+    let inner = rest[close_open + 1..].strip_suffix("</harness_notice>")?;
+    Some((attrs, inner.trim_matches('\n')))
+}
+
+fn escape_inbox_item_body(input: &str) -> String {
+    const TAG_NAME: &[u8] = b"inbox_item";
+    let notice_safe = escape_harness_notice_body(input);
+    let bytes = notice_safe.as_bytes();
+    let mut out = String::with_capacity(notice_safe.len());
+    let mut last = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let after_lt = i + 1;
+            let name_start = if bytes.get(after_lt) == Some(&b'/') {
+                after_lt + 1
+            } else {
+                after_lt
+            };
+            let name_end = name_start + TAG_NAME.len();
+            if name_end <= bytes.len() && bytes[name_start..name_end].eq_ignore_ascii_case(TAG_NAME)
+            {
+                out.push_str(&notice_safe[last..i]);
+                out.push_str("&lt;");
+                last = after_lt;
+                i = name_end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if last == 0 {
+        return notice_safe;
+    }
+    out.push_str(&notice_safe[last..]);
+    out
+}
+
+/// Compact one-line summary for a shown item when a batch exceeds
+/// [`INLINE_ITEM_LIMIT`]. Unwraps nested `<harness_notice>` headers into a
+/// self-closing `<inbox_item ... />` and neutralizes any closing tag text.
+fn one_line_item(message: &InboxMessage) -> String {
+    let header = if let Some((attrs, _)) = unwrap_harness_notice(&message.text) {
+        format!("<inbox_item {attrs} />")
+    } else {
+        escape_harness_notice_body(message.text.lines().next().unwrap_or_default())
+    };
+    match message.meta.get("command").and_then(Value::as_str) {
+        Some(command) => format!("{header} {}", escape_harness_notice_body(command)),
+        None => header,
+    }
+}
+
+/// One item in full: the message text plus its capped output tail (omitted if
+/// the text already embeds that tail). Inner `<harness_notice>` items are
+/// unwrapped into `<inbox_item>` blocks so the outer `<harness_notice kind="inbox">`
+/// tag is never closed early.
 fn full_item(message: &InboxMessage) -> String {
-    match message
+    let tail = message
         .meta
         .get("outputTail")
         .and_then(Value::as_str)
         .filter(|tail| !tail.is_empty())
-    {
-        Some(tail) => format!("{}\n{}", message.text, capped_tail(tail)),
-        None => message.text.clone(),
+        .map(capped_tail);
+    if let Some((attrs, inner)) = unwrap_harness_notice(&message.text) {
+        let escaped_inner = escape_inbox_item_body(inner);
+        let body = match tail {
+            Some(tail) => {
+                let escaped_tail = escape_inbox_item_body(tail);
+                if escaped_inner.contains(&escaped_tail) {
+                    escaped_inner
+                } else if escaped_inner.is_empty() {
+                    escaped_tail
+                } else {
+                    format!("{escaped_inner}\n{escaped_tail}")
+                }
+            }
+            None => escaped_inner,
+        };
+        if body.is_empty() {
+            format!("<inbox_item {attrs}></inbox_item>")
+        } else {
+            format!("<inbox_item {attrs}>\n{body}\n</inbox_item>")
+        }
+    } else {
+        let escaped_text = escape_harness_notice_body(&message.text);
+        match tail {
+            Some(tail) => {
+                let escaped_tail = escape_harness_notice_body(tail);
+                if escaped_text.contains(&escaped_tail) {
+                    escaped_text
+                } else {
+                    format!("{escaped_text}\n{escaped_tail}")
+                }
+            }
+            None => escaped_text,
+        }
     }
 }
 
