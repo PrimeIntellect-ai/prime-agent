@@ -177,7 +177,7 @@ pub fn wire_session_runtime(
     runtime.register_host_handlers(session.clone(), &mut handlers);
     super::swarm_board::register_board_host_handlers(
         board_path.as_deref(),
-        super::swarm_board::live_board_author(Arc::clone(&session), board_session_id),
+        &super::swarm_board::live_board_author(Arc::clone(&session), board_session_id),
         &mut handlers,
     );
     let model_registry = rlm.model_registry.unwrap_or_else(|| {

@@ -579,7 +579,7 @@ pub fn board_tally(
 /// The synchronous file I/O runs on the blocking executor.
 pub fn register_board_host_handlers(
     board: Option<&Path>,
-    resolve_author: BoardAuthorResolver,
+    resolve_author: &BoardAuthorResolver,
     handlers: &mut HostRequestHandlers,
 ) {
     for request_type in [
@@ -591,7 +591,7 @@ pub fn register_board_host_handlers(
         "rlm.board.tally",
     ] {
         let board = board.map(Path::to_path_buf);
-        let resolve_author = Arc::clone(&resolve_author);
+        let resolve_author = Arc::clone(resolve_author);
         handlers.register(
             request_type,
             host_handler(move |payload| {
@@ -1174,9 +1174,9 @@ mod tests {
                 })
             })
             .collect();
-        handles
-            .into_iter()
-            .for_each(|handle| handle.join().expect("writer thread"));
+        for handle in handles {
+            handle.join().expect("writer thread");
+        }
         let read = board_read(&board, Some("fan-in"), 0, SWARM_BOARD_READ_LIMIT_MAX).unwrap();
         let posts = read["posts"].as_array().unwrap();
         assert_eq!(posts.len(), writers * per_writer);
@@ -1352,7 +1352,6 @@ mod tests {
             id: Some("cycle-self".to_string()),
             parent_session: Some(cycle_file.display().to_string()),
             rlm_depth: Some(1),
-            ..Default::default()
         });
         cycle.flush_now().unwrap();
         // The walk terminates (no hang) and still answers a path.
@@ -1371,7 +1370,7 @@ mod tests {
             session_id: "sess-root".to_string(),
         }
         .fixed_resolver();
-        register_board_host_handlers(Some(&board), author, &mut handlers);
+        register_board_host_handlers(Some(&board), &author, &mut handlers);
         let call = |request_type: &str, data: Value| {
             let handler = handlers.get(request_type).unwrap().clone();
             let payload = crate::kernel::shared::HostRequestPayload { data };
@@ -1443,7 +1442,7 @@ mod tests {
             name: None,
             session_id: "sess-ephemeral".to_string(),
         };
-        register_board_host_handlers(None, ephemeral.fixed_resolver(), &mut refusal);
+        register_board_host_handlers(None, &ephemeral.fixed_resolver(), &mut refusal);
         let handler = refusal.get("rlm.board.read").unwrap().clone();
         let error = handler(crate::kernel::shared::HostRequestPayload { data: json!({}) })
             .await
