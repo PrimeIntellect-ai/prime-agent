@@ -141,7 +141,11 @@ fn queue_arrival_row(core: &mut SessionCore, due_in: std::time::Duration) {
         priority: QueuePriority::Human,
         preview: None,
         message: "[inbox] 1 new message".to_string(),
-        custom_message: None,
+        // The arrival row's custom twin carries the delivery bit the
+        // turn-stop rule reads (a bash-done-only batch: no delivery).
+        custom_message: Some(serde_json::json!({
+            "details": { "deliversAgentMessage": false }
+        })),
         agent_message: None,
         queue_key: Some(INBOX_ARRIVAL_QUEUE_KEY.to_string()),
         admission_id: None,

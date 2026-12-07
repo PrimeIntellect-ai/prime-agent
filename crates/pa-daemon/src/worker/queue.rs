@@ -636,14 +636,36 @@ pub(crate) fn inbox_wake_delivers_agent_message(
 /// The arrival row's agent-message delivery bit, riding the custom
 /// twin's details (journaled with the row): whether the row's batch
 /// holds an agent message — a new delivery the wake must surface. Read
-/// off the row, never the live batch.
+/// off the row, never the live batch. A legacy row journaled before the
+/// bit existed is conservatively a delivery (never lose one).
 fn arrival_delivers_agent_message(item: &QueuedItem) -> bool {
     item.custom_message
         .as_ref()
         .and_then(|row| row.get("details"))
         .and_then(|details| details.get("deliversAgentMessage"))
         .and_then(Value::as_bool)
-        .unwrap_or(false)
+        .unwrap_or(true)
+}
+
+/// The arrival row's delivery bit over a batch: the batch itself holds
+/// an agent message, or the row already carried the bit and the agent
+/// message still waits in the durable inbox. The carryover keeps a
+/// recovered row's classification alive across the restart that lost
+/// its batch (a coalescing pickup or refresh recomputes over the
+/// post-restart batch, which cannot see the pre-restart message).
+fn batch_delivers_agent_message(
+    batch: &[pa_core::session_engine::inbox::InboxMessage],
+    carried: bool,
+    inbox: &std::sync::Arc<pa_core::session_engine::inbox::SessionInbox>,
+) -> bool {
+    batch
+        .iter()
+        .any(|message| message.class == pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE)
+        || (carried
+            && inbox
+                .count()
+                .2
+                .contains_key(pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE))
 }
 
 /// A queued background wake row: a kernel notice (a detached bash or
@@ -828,12 +850,9 @@ pub(crate) fn admit_inbox_notice_locked_with_route(
         // reads one, the quiescence observation reads the other.
         let wakes_cell = batch_wakes_a_cell(&arrivals);
         let covers_cell_done = batch_covers_cell_done(&arrivals);
-        let (count, _, classes) = inbox.count();
-        let delivers_agent_message = arrivals
-            .iter()
-            .any(|message| message.class == pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE)
-            || (replaced_delivers
-                && classes.contains_key(pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE));
+        let (count, _, _) = inbox.count();
+        let delivers_agent_message =
+            batch_delivers_agent_message(&arrivals, replaced_delivers, inbox);
         let (preview, text) = notice_text_for_route(&arrivals, count, batch_allow_inline);
         // A follow-up arrival never demotes a queued steering notice: the
         // batch keeps the most urgent lane it has already ridden.
@@ -952,15 +971,14 @@ pub(crate) fn refresh_inbox_wake_rows_locked(
             .filter(|item| item.queue_key.as_deref() == Some(INBOX_ARRIVAL_QUEUE_KEY))
         {
             if item.message != text || item.preview.as_deref() != Some(preview.as_str()) {
+                let carried = arrival_delivers_agent_message(item);
                 rerender_inbox_notice(
                     item,
                     &text,
                     batch.len(),
                     wakes_cell,
                     covers_cell_done,
-                    batch.iter().any(|message| {
-                        message.class == pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE
-                    }),
+                    batch_delivers_agent_message(&batch, carried, inbox),
                 );
                 item.preview = Some(preview.clone());
                 changed = true;
@@ -1046,9 +1064,7 @@ pub(crate) fn deliver_inbox_arrival_row_for_route_locked(
         batch.len(),
         batch_wakes_a_cell(&batch),
         batch_covers_cell_done(&batch),
-        batch
-            .iter()
-            .any(|message| message.class == pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE),
+        batch_delivers_agent_message(&batch, arrival_delivers_agent_message(item), inbox),
     );
     item.preview = Some(preview);
     core_guard.inbox_shown_unaccepted = shown;
@@ -1187,7 +1203,7 @@ fn rerender_inbox_notice(
     covers_cell_done: bool,
     delivers_agent_message: bool,
 ) -> bool {
-    if item.message == text {
+    if item.message == text && arrival_delivers_agent_message(item) == delivers_agent_message {
         return false;
     }
     item.message = text.to_string();
