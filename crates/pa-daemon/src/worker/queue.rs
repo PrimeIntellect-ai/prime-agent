@@ -585,7 +585,7 @@ pub(crate) const INBOX_ARRIVAL_QUEUE_KEY: &str = "inbox:arrival";
 /// The marker of a queued kernel-notice row (a detached bash or cell
 /// completion wake admitted by [`admit_kernel_notice`]): the row only
 /// continues the session's own work, so a running turn must not stop
-/// for it at its post-tool-call boundary (T-0307).
+/// for it at its post-tool-call boundary.
 pub(crate) const KERNEL_NOTICE_QUEUE_KEY: &str = "kernel:notice";
 /// The coalescing key of the periodic unread reminder.
 pub(crate) const INBOX_REMINDER_QUEUE_KEY: &str = "inbox:reminder";
@@ -609,15 +609,58 @@ pub(crate) fn continues_session_work(item: &QueuedItem) -> bool {
         }
 }
 
+/// Whether a queued inbox wake row (an arrival or a reminder) brings a
+/// new delivery: the live inbox holds a waiting agent message. The
+/// `agent_start` frame's continuation rule reads the same distinction.
+pub(crate) fn inbox_wake_delivers_agent_message(
+    item: &QueuedItem,
+    inbox: Option<&std::sync::Arc<pa_core::session_engine::inbox::SessionInbox>>,
+) -> bool {
+    matches!(
+        item.queue_key.as_deref(),
+        Some(INBOX_ARRIVAL_QUEUE_KEY | INBOX_REMINDER_QUEUE_KEY)
+    ) && inbox.is_some_and(|inbox| {
+        inbox
+            .count()
+            .2
+            .contains_key(pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE)
+    })
+}
+
 /// A queued background wake row: a kernel notice (a detached bash or
-/// cell completion) that only continues the session's own work. It
-/// never brings a new delivery, so it must not stop a running turn at
-/// its post-tool-call boundary — it delivers at the turn's natural end
+/// cell completion), or an inbox wake with no agent message waiting —
+/// a row that only continues the session's own work. It never brings a
+/// new delivery, so it must not stop a running turn at its
+/// post-tool-call boundary; it delivers at the turn's natural end
 /// instead.
-pub(crate) fn is_background_wake(item: &QueuedItem) -> bool {
-    item.admission_id.is_none()
-        && item.agent_message.is_none()
-        && item.queue_key.as_deref() == Some(KERNEL_NOTICE_QUEUE_KEY)
+pub(crate) fn is_background_wake(
+    item: &QueuedItem,
+    inbox: Option<&std::sync::Arc<pa_core::session_engine::inbox::SessionInbox>>,
+) -> bool {
+    if item.admission_id.is_some() || item.agent_message.is_some() {
+        return false;
+    }
+    match item.queue_key.as_deref() {
+        Some(KERNEL_NOTICE_QUEUE_KEY) => true,
+        Some(INBOX_ARRIVAL_QUEUE_KEY | INBOX_REMINDER_QUEUE_KEY) => {
+            !inbox_wake_delivers_agent_message(item, inbox)
+        }
+        _ => false,
+    }
+}
+
+/// Whether the queued steering lane holds a row that stops the running
+/// turn at its next boundary: every row except a background wake brings
+/// a new delivery. The engine's turn-stop probe and the turn runner's
+/// `run_cut_at_tool_boundary` flag both read this one predicate, so the
+/// two checks can never disagree.
+pub(crate) fn steering_cuts_run(
+    core: &SessionCore,
+    inbox: Option<&std::sync::Arc<pa_core::session_engine::inbox::SessionInbox>>,
+) -> bool {
+    core.steering
+        .iter()
+        .any(|item| !is_background_wake(item, inbox))
 }
 
 /// Admit one inbox arrival (the daemon's inbox routing of a

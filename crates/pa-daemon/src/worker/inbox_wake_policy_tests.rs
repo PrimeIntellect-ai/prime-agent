@@ -93,6 +93,86 @@ fn deliver(
     delivered
 }
 
+/// The turn-stop rule the probe and `run_cut_at_tool_boundary` share:
+/// a background wake row (a kernel notice, or an inbox arrival whose
+/// inbox holds no agent message) never stops a running turn, while a
+/// prompt and an arrival with a waiting agent message still do.
+#[tokio::test(start_paused = true)]
+async fn a_background_wake_never_cuts_the_running_turn() {
+    let (worker, inbox, arrivals, notify) = routing_state();
+    worker.core.lock().unwrap().busy = true;
+    // A bash-done-only arrival row: the session's own work, no cut.
+    admit(&worker, &notify, &inbox, &arrivals, bash_done(1, 0));
+    {
+        let core = worker.core.lock().unwrap();
+        assert!(
+            !steering_cuts_run(&core, Some(&inbox)),
+            "a bash-done-only arrival row must not stop the running turn"
+        );
+    }
+    // An agent message waits behind the same coalesced row: the wake
+    // brings a new delivery, so it cuts the run again.
+    admit(
+        &worker,
+        &notify,
+        &inbox,
+        &arrivals,
+        notice(
+            pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE,
+            "hello",
+            0,
+        ),
+    );
+    assert_eq!(steering_rows(&worker).len(), 1, "still one coalesced row");
+    {
+        let core = worker.core.lock().unwrap();
+        assert!(
+            steering_cuts_run(&core, Some(&inbox)),
+            "an arrival row with a waiting agent message must stop the running turn"
+        );
+    }
+    // A kernel-notice row (the inbox-off route) is a background wake
+    // whatever the inbox holds, and an admitted prompt still cuts.
+    let mut core = worker.core.lock().unwrap();
+    core.steering.clear();
+    core.steering.push_back(QueuedItem {
+        priority: QueuePriority::Background,
+        preview: None,
+        message: "[bash-done pid:2 exit:0]".to_string(),
+        custom_message: None,
+        agent_message: None,
+        queue_key: Some(KERNEL_NOTICE_QUEUE_KEY.to_string()),
+        admission_id: None,
+        images: Vec::new(),
+        done: None,
+        queue_visible: true,
+        policy: TurnPolicy::Queued,
+        forced_batch: false,
+    });
+    assert!(
+        !steering_cuts_run(&core, Some(&inbox)),
+        "a kernel-notice row must not stop the running turn"
+    );
+    core.steering.push_back(QueuedItem {
+        priority: QueuePriority::Human,
+        preview: None,
+        message: "user prompt".to_string(),
+        custom_message: None,
+        agent_message: None,
+        queue_key: None,
+        admission_id: Some("admission".to_string()),
+        images: Vec::new(),
+        done: None,
+        queue_visible: true,
+        policy: TurnPolicy::Queued,
+        forced_batch: false,
+    });
+    assert!(
+        steering_cuts_run(&core, Some(&inbox)),
+        "an admitted prompt must stop the running turn"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_idle_success_is_held_and_delivers_at_the_hold_expiry() {
     let (worker, inbox, arrivals, _) = routing_state();
