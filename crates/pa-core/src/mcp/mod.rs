@@ -320,6 +320,11 @@ impl McpManager {
     }
 }
 
+/// Refresh OAuth credentials ahead of the kernel's 30s `_EXPIRY_SKEW_SECONDS`
+/// window (plus a small clock/IPC margin) so `mcp.refresh` never returns Ok({})
+/// while the kernel still considers the token expired.
+const MCP_REFRESH_SKEW_MS: i64 = 35_000;
+
 fn provider_id(server: &str) -> String {
     format!("mcp:{server}")
 }
@@ -407,6 +412,27 @@ impl McpManager {
     /// The shared auth store the login flow persists into.
     pub(crate) fn auth_storage_handle(&self) -> Arc<tokio::sync::Mutex<AuthStorage>> {
         Arc::clone(&self.auth_storage)
+    }
+
+    /// The durable connection-record store the login flow persists into.
+    pub(crate) fn connection_store_handle(
+        &self,
+    ) -> Arc<std::sync::Mutex<connection_store::McpConnectionStore>> {
+        Arc::clone(&self.connection_store)
+    }
+
+    /// Remove a connection record by server id (used by CLI logout to stay in sync
+    /// with `auth.json`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when writing `mcp-connections.json` fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the connection store mutex is poisoned.
+    pub fn remove_connection_record(&self, server: &str) -> anyhow::Result<()> {
+        self.connection_store.lock().unwrap().remove(server)
     }
 
     /// Wire (or clear) the interactive login behind the `mcp.begin_login`
@@ -664,12 +690,35 @@ impl McpManager {
                     }
                     // Re-read the file first: a login from another process wrote the credential
                     // after this manager cached its store; the daemon worker's store must not serve
-                    // the stale snapshot.
-                    let mut store = auth.lock().await;
-                    store.reload();
-                    let key = store.get_api_key(&provider_id(&server));
-                    drop(store);
-                    if key.is_none() {
+                    // the stale snapshot. Refresh OAuth credentials ahead of the kernel's 30s
+                    // `_EXPIRY_SKEW_SECONDS` window so `mcp.refresh` never returns Ok({}) while
+                    // the kernel still considers the token expired.
+                    let provider = provider_id(&server);
+                    let refreshed = tokio::task::spawn_blocking(move || {
+                        let mut store = auth.blocking_lock();
+                        store.reload();
+                        if matches!(
+                            store.get_all().credential(&provider),
+                            Some(crate::auth::types::AuthCredential::Oauth { .. })
+                        ) {
+                            let now_ms = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map_or(i64::MAX, |elapsed| elapsed.as_millis() as i64);
+                            let valid_until = now_ms.saturating_add(MCP_REFRESH_SKEW_MS);
+                            matches!(
+                                store.refresh_oauth_ahead(&provider, valid_until),
+                                Some(crate::auth::types::AuthCredential::Oauth { access, .. })
+                                    if !access.is_empty()
+                            )
+                        } else {
+                            store.get_api_key(&provider).is_some()
+                        }
+                    })
+                    .await
+                    .map_err(|error| {
+                        anyhow::anyhow!("Could not refresh credentials for {server}: {error}")
+                    })?;
+                    if !refreshed {
                         return Err(anyhow::anyhow!(
                             "Could not refresh credentials for {server}"
                         ));
@@ -812,7 +861,9 @@ impl McpManager {
                     // The views read the auth store through a blocking
                     // snapshot; keep that off the async runtime.
                     let views = tokio::task::spawn_blocking(move || {
-                        let manager = manager.lock().unwrap();
+                        let mut manager = manager.lock().unwrap();
+                        let _auth_reload = manager.reload_auth_storage();
+                        manager.refresh();
                         manager.service_catalog_views()
                     })
                     .await
@@ -855,7 +906,9 @@ impl McpManager {
                     }
                     let limit = bounded_limit(payload.data.get("limit"), 10, 50)?;
                     let views = tokio::task::spawn_blocking(move || {
-                        let manager = manager.lock().unwrap();
+                        let mut manager = manager.lock().unwrap();
+                        let _auth_reload = manager.reload_auth_storage();
+                        manager.refresh();
                         manager.service_catalog_views()
                     })
                     .await
@@ -873,7 +926,9 @@ impl McpManager {
                 let manager = std::sync::Arc::clone(&manager);
                 Box::pin(async move {
                     let connections = tokio::task::spawn_blocking(move || {
-                        let manager = manager.lock().unwrap();
+                        let mut manager = manager.lock().unwrap();
+                        let _auth_reload = manager.reload_auth_storage();
+                        manager.refresh();
                         let acp_servers = manager.get_acp_servers();
                         manager.service_catalog_connection_views(&acp_servers)
                     })

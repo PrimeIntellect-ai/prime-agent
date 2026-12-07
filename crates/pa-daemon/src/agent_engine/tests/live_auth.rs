@@ -282,9 +282,9 @@ fn an_explicit_key_serves_only_the_provider_it_was_configured_for() {
 }
 
 /// An explicit key without a provider binds to the model the create's
-/// selection settles on: the startup scope picks the provider.
+/// selection settles on: the saved-model restore picks the provider.
 #[test]
-fn an_explicit_key_without_a_provider_binds_after_the_startup_scope() {
+fn an_explicit_key_without_a_provider_binds_after_the_restore() {
     let dir = tempfile::TempDir::new().unwrap();
     let agent_dir = dir.path().join("agent");
     write_credential_backed_faux_provider(&agent_dir);
@@ -305,24 +305,23 @@ fn an_explicit_key_without_a_provider_binds_after_the_startup_scope() {
     })
     .expect("engine");
     engine.configure_create_model(EngineModelSelection {
-        api_key: Some("sk-scoped".to_string()),
+        api_key: Some("sk-explicit".to_string()),
         ..Default::default()
     });
     assert_eq!(engine.resolve_model().unwrap().provider, "battery");
-    let mut primary = engine.resolve_model().unwrap();
-    primary.provider = "primary".to_string();
-    engine.configure_startup_scope(
-        vec![pa_core::models::ScopedModel {
-            model: primary.clone(),
-            thinking_level: None,
-        }],
-        vec!["primary/mock-1".to_string()],
-        false,
-    );
-    assert_eq!(engine.resolve_model().unwrap().provider, "primary");
+    let session_file = dir.path().join("session.jsonl");
+    engine.set_session_file(session_file.clone());
+    *engine.restored_model.lock().unwrap() = Some(RestoredSessionModel {
+        session_file,
+        model: Some(("primary".to_string(), "mock-1".to_string())),
+        fallback_message: None,
+    });
+    engine.configure_startup(false);
+    let primary = engine.resolve_model().unwrap();
+    assert_eq!(primary.provider, "primary");
     assert_eq!(
         engine.resolve_request_auth(&primary).api_key.as_deref(),
-        Some("sk-scoped")
+        Some("sk-explicit")
     );
 }
 
@@ -1481,4 +1480,62 @@ fn a_mid_session_xai_login_never_switches_a_create_config_key_session() {
     adapted_registration.unregister();
     // Restore the built-in the shadowed registration replaced.
     pa_ai::registry::register_builtin_api_providers();
+}
+
+#[test]
+fn missing_api_key_preflight_points_at_shipped_readme() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let engine = AgentSessionEngine::new(AgentEngineConfig {
+        cwd: dir.path().to_path_buf(),
+        agent_dir: dir.path().join("agent"),
+        provider: Some("openai-codex".to_string()),
+        model: Some("gpt-5.1".to_string()),
+        api_key: None,
+        thinking: None,
+        session_dir: None,
+        session_file: None,
+        faux_script: None,
+        supervisor_link: None,
+        telemetry_disabled: Some(true),
+        cron_store: None,
+        queued_steering_probe: None,
+    })
+    .unwrap();
+    let mut events = Vec::new();
+    admit(&engine, "hello".to_string(), &mut events);
+    let error = events
+        .iter()
+        .find_map(|event| match event {
+            EngineEvent::Done(Err(error)) => Some(error.as_str()),
+            _ => None,
+        })
+        .expect("missing-key preflight should emit Done(Err)");
+    assert!(
+        error.starts_with(
+            "No API key found for openai-codex.\n\nUse /login to log into a provider via OAuth or API key. See:\n"
+        ),
+        "unexpected error message: {error}"
+    );
+    assert!(
+        !error.contains("providers.md") && !error.contains("models.md"),
+        "removed docs paths must not appear: {error}"
+    );
+    let after_see = error.split_once("See:\n").expect("See: section").1;
+    let paths: Vec<&str> = after_see
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    assert_eq!(paths.len(), 1, "expected one shipped README path: {error}");
+    let readme = std::path::Path::new(paths[0]);
+    assert_eq!(
+        readme.file_name().and_then(|name| name.to_str()),
+        Some("README.md"),
+        "expected README.md path: {error}"
+    );
+    assert!(
+        readme.is_file(),
+        "pointed documentation file must exist on disk: {}",
+        readme.display()
+    );
 }

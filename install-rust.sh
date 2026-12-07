@@ -730,14 +730,22 @@ trap 'ui_interrupted; exit 143' HUP TERM
 # connection fails with the URL named instead of hanging forever. The loop
 # replaces curl's --retry-all-errors, which older curls (macOS) lack; a
 # retry resumes the partial file (-C -) instead of starting over. The last
-# curl error lands in fetch_error for the caller's message.
+# curl error lands in fetch_error for the caller's message. The request
+# and every redirect hop must be https, so an https base cannot hand the
+# download to plaintext; PRIME_AGENT_ALLOW_HTTP=1 (the HTTPS rule's local
+# channel knob) also allows http.
 # Usage: fetch <url> <output file> <max seconds> [bar]
 fetch() {
   fetch_attempt=1
   fetch_error=""
+  fetch_proto="=https"
+  if [ "${PRIME_AGENT_ALLOW_HTTP:-}" = "1" ]; then
+    fetch_proto="=http,https"
+  fi
   rm -f "$2"
   if [ "${4:-}" = bar ] && [ -n "$ui_pid" ]; then
-    ui_progress_total="$(curl -fsSIL --connect-timeout 10 --max-time 15 "$1" 2>/dev/null \
+    ui_progress_total="$(curl -fsSIL --proto "$fetch_proto" --proto-redir "$fetch_proto" \
+      --connect-timeout 10 --max-time 15 "$1" 2>/dev/null \
       | tr -d '\r' | awk 'tolower($1) == "content-length:" { size = $2 } END { print size }')"
     case "$ui_progress_total" in ""|*[!0-9]*) ui_progress_total="" ;; esac
     # The renderer reads the size through a fixed link in its own dir. Git
@@ -749,7 +757,8 @@ fetch() {
     ui_set_active "$ui_step"
   fi
   while :; do
-    if curl -fsSL -C - --connect-timeout 10 --max-time "$3" \
+    if curl -fsSL --proto "$fetch_proto" --proto-redir "$fetch_proto" \
+         -C - --connect-timeout 10 --max-time "$3" \
          --speed-limit 1024 --speed-time 30 "$1" -o "$2" 2>"$2.err"; then
       rm -f "$2.err"
       return 0
@@ -1168,8 +1177,8 @@ else
      && { [ "$WINDOWS" != "yes" ] || [ "$MODE" = "channel" ]; }; then
     step_start "Setting up Python (one-time)"
     python_step="yes"
-    if uv_install_out="$(curl -fsSL --connect-timeout 10 --max-time 60 --retry 2 \
-          https://astral.sh/uv/install.sh)" \
+    if uv_install_out="$(curl -fsSL --proto '=https' --proto-redir '=https' \
+          --connect-timeout 10 --max-time 60 --retry 2 https://astral.sh/uv/install.sh)" \
        && printf '%s\n' "$uv_install_out" \
           | env -u UV_UNMANAGED_INSTALL UV_INSTALL_DIR="$uv_bin_dir" sh >/dev/null 2>&1 \
        && [ -x "${uv_bin_dir}/${uv_name}" ]; then
@@ -3169,8 +3178,8 @@ else
   # alias — the store-alias fallback above), which also overrides any
   # inherited value pointing into the shared session store.
   if [ -n "$uv_bin_dir" ] \
-     && curl_out="$(curl -LsSf --connect-timeout 10 --max-time 60 --retry 2 \
-          https://astral.sh/uv/install.sh)" \
+     && curl_out="$(curl -LsSf --proto '=https' --proto-redir '=https' \
+          --connect-timeout 10 --max-time 60 --retry 2 https://astral.sh/uv/install.sh)" \
      && printf '%s\n' "$curl_out" \
         | env -u UV_UNMANAGED_INSTALL UV_INSTALL_DIR="$uv_bin_dir" sh >&3 2>&1; then
     if [ -x "${uv_bin_dir}/${uv_name}" ]; then

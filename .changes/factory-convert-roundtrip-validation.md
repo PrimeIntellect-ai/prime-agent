@@ -1,0 +1,1 @@
+- Made `pa-factory` spec conversion refuse one-member joins, states targeted by both a join and a plain transition, and any output that fails round-trip machine validation before writing files to disk.

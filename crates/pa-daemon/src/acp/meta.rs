@@ -9,6 +9,9 @@ use serde_json::{json, Value};
 /// Reverse-domain namespace for every prime-agent `_meta` payload.
 pub const PRIME_AGENT_META_NAMESPACE: &str = "ai.primeintellect.prime-agent";
 
+/// Verifiers semantic-edges `_meta` key (`verifiers.v1.semantic.ACP_SEMANTIC_EDGES_METADATA_KEY`).
+pub use pa_core::session_engine::semantic_edges::ACP_SEMANTIC_EDGES_METADATA_KEY;
+
 /// A client-requested cwd that differs from the agent's actual startup cwd.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PrimeAgentCwdMeta {
@@ -252,6 +255,15 @@ pub fn prime_agent_meta(payload: &PrimeAgentSessionMeta) -> Value {
     json!({ PRIME_AGENT_META_NAMESPACE: payload })
 }
 
+/// Build the `_meta` envelope carrying Verifiers semantic edges when at least
+/// one edge has been recorded. Returns `None` for an empty edge set so empty
+/// responses stay minimal.
+pub fn semantic_edges_meta(
+    edge_set: &pa_core::session_engine::semantic_edges::SemanticEdgeSet,
+) -> Option<Value> {
+    (!edge_set.is_empty()).then(|| json!({ ACP_SEMANTIC_EDGES_METADATA_KEY: edge_set }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -355,6 +367,31 @@ mod tests {
                 "remainingAutonomousContinuations": 2,
                 "outstandingBackgroundJobs": 3,
             })
+        );
+    }
+
+    #[test]
+    fn semantic_edges_meta_omits_empty_and_wraps_non_empty() {
+        use pa_core::session_engine::semantic_edges::{SemanticEdge, SemanticEdgeSet};
+        assert_eq!(semantic_edges_meta(&SemanticEdgeSet::default()), None);
+        let set = SemanticEdgeSet {
+            edges: vec![SemanticEdge {
+                source_request_id: "r1".to_string(),
+                target_request_id: "r2".to_string(),
+                edge_type: "continuation".to_string(),
+            }],
+        };
+        assert_eq!(
+            semantic_edges_meta(&set),
+            Some(json!({
+                "ai.prime.acp/semantic-edges-v1": {
+                    "edges": [{
+                        "source_request_id": "r1",
+                        "target_request_id": "r2",
+                        "type": "continuation",
+                    }]
+                }
+            }))
         );
     }
 }

@@ -163,14 +163,13 @@ fn attach_data(id: &str) -> Value {
         }),
         json!({
             "role": "custom",
-            "customType": "agent_message",
+            "customType": "rlm_child_terminal_notice",
             "display": true,
             "content": "steering note",
             "details": {
-                "id": "am_1",
-                "message": "steering note",
-                "from": { "sessionName": "fleet" },
-                "fromRelationship": "parent",
+                "childId": "sub-1",
+                "sessionName": "fleet",
+                "kind": "completed_without_reply",
             },
             "timestamp": 17_000u64,
         }),
@@ -189,6 +188,11 @@ fn attach_data(id: &str) -> Value {
     ];
     for index in 3u64..8 {
         let mut details = json!({ "status": "ok" });
+        if index == 6 {
+            details["diffs"] = json!([
+                { "path": "src/app.py", "diff": "-1 old_value = 1\n+1 new_value = 2" }
+            ]);
+        }
         if index == 5 {
             details["sentAgentMessages"] = json!([
                 {
@@ -443,7 +447,7 @@ fn a_click_toggles_only_the_clicked_component() {
         !last.contains("before the message"),
         "the thinking blocks stay hidden - the level never moved: {last}"
     );
-    // Run B: the click lands on the `print(5)` card (its own sent-message receipt).
+    // Run B: the click lands on the `print(5)` card.
     let frames = run_plan(
         vec![
             HeadlessStep::WaitIdle { timeout_ms: 30_000 },
@@ -469,14 +473,6 @@ fn a_click_toggles_only_the_clicked_component() {
     assert!(
         !last.contains("\u{2570}\u{2500} steering note"),
         "the agent message stays collapsed: {last}"
-    );
-    assert!(
-        last.contains("Agent message \u{b7} \u{2191}"),
-        "the card's sent-message row renders: {last}"
-    );
-    assert!(
-        !last.contains("\u{2570}\u{2500} a queued receipt"),
-        "the card's sent message stays collapsed: {last}"
     );
     assert!(
         !last.contains("before the message"),
@@ -529,6 +525,88 @@ fn hover_motion_reports_do_not_disturb_the_click_grammar() {
     assert!(
         last.contains("print(7)"),
         "the card keeps its own summary row: {last}"
+    );
+}
+
+/// A click on a python card's edit summary opens only its diff rows, and a second click closes
+/// them; the header click keeps toggling only the code and output.
+#[test]
+fn a_click_on_the_edit_summary_toggles_only_the_diff_rows() {
+    let ready = || {
+        vec![
+            HeadlessStep::WaitIdle { timeout_ms: 30_000 },
+            HeadlessStep::WaitRender {
+                needle: "print(7)".to_string(),
+                timeout_ms: 5_000,
+            },
+        ]
+    };
+    let click = |(_, row, col): (usize, usize, usize)| {
+        [
+            HeadlessStep::Mouse(press(col + 1, row + 1)),
+            HeadlessStep::Mouse(release(col + 1, row + 1)),
+        ]
+    };
+    let summary = "src/app.py +1 -1";
+    let diff_row = "new_value = 2";
+    let code_row = "\u{2570}\u{2500} print(6)";
+    let frames = run_plan(ready(), Vec::new());
+    let collapsed = frames.last().expect("a frame before the clicks");
+    assert!(
+        collapsed.contains(summary) && !collapsed.contains(diff_row),
+        "the overview level shows only the summary line: {collapsed}"
+    );
+    let summary_at = locate(&frames, summary).expect("the summary line renders");
+    let header_at = locate(&frames, "print(6)").expect("the card header renders");
+
+    let mut steps = ready();
+    steps.extend(click(summary_at));
+    steps.push(HeadlessStep::WaitRender {
+        needle: diff_row.to_string(),
+        timeout_ms: 5_000,
+    });
+    let frames = run_plan(steps.clone(), Vec::new());
+    let opened = frames.last().expect("a frame after the summary click");
+    assert!(
+        opened.contains(diff_row) && opened.contains("old_value = 1"),
+        "the summary click opened the diff rows: {opened}"
+    );
+    assert!(
+        !opened.contains(code_row) && !opened.contains("out 6"),
+        "the card's code and output stay collapsed: {opened}"
+    );
+
+    steps.extend(click(
+        locate(&frames, summary).expect("the summary line stays"),
+    ));
+    steps.push(HeadlessStep::WaitGone {
+        needle: diff_row.to_string(),
+        timeout_ms: 5_000,
+    });
+    let frames = run_plan(steps, Vec::new());
+    let closed = frames
+        .last()
+        .expect("a frame after the second summary click");
+    assert!(
+        closed.contains(summary) && !closed.contains(diff_row),
+        "the second summary click closed the diff rows: {closed}"
+    );
+
+    let mut steps = ready();
+    steps.extend(click(header_at));
+    steps.push(HeadlessStep::WaitRender {
+        needle: code_row.to_string(),
+        timeout_ms: 5_000,
+    });
+    let frames = run_plan(steps, Vec::new());
+    let expanded = frames.last().expect("a frame after the header click");
+    assert!(
+        expanded.contains(code_row) && expanded.contains("out 6"),
+        "the header click opened the code and output: {expanded}"
+    );
+    assert!(
+        expanded.contains(summary) && !expanded.contains(diff_row),
+        "the header click left the diff rows closed: {expanded}"
     );
 }
 

@@ -111,3 +111,23 @@ The parser test runs like the poll test above:
 record. The inbox console also uses those records for pasted characters absent from the active
 keyboard layout. Report the character as a press, like the surrogate path, so consumers that drop
 key releases retain it. Ordinary key-up records still report releases.
+
+# Rust 1.98 compiler warning cleanup (2026-12-01)
+
+Removed the two dead `winapi`/`crossterm_winapi` `#[cfg]` guards in `src/lib.rs`, gated test-only `InternalEventFilter` with `#[cfg(test)]` in `src/event/filter.rs`, and dropped redundant closure parens in `src/terminal/sys/unix.rs` so `crossterm` builds with zero warnings.
+
+# Kitty-printable twin dedup at the byte layer (2026-11-30, issue #3250)
+
+A duplicate-reporting kitty terminal sends both `CSI <cp>u` and the raw UTF-8 character for one
+unmodified printable keypress. crossterm folds both forms into the same `KeyCode::Char` press, so
+the raw byte stream inside the Unix `Parser` is the only place the two forms are distinguishable.
+Guessing by event equality in `pa-tui` dropped real doubled characters arriving in one read
+(dictation, IME commits, batched key repeats, and multiplexer writes).
+
+`KittyPrintableDedup` in `src/event/sys/unix/parse.rs` arms on an unmodified digit-only `CSI <cp>u`
+(`cp >= 32`, no `;` or `:`), drops one matching single-character raw sequence within 25ms, and
+clears pending state on every other completed sequence or parse error. Both Unix `Parser::advance`
+loops (`src/event/source/unix/mio.rs` and `src/event/source/unix/tty.rs`) feed it each completed
+sequence's raw bytes. Run its tests like the poll test above:
+`TERM=xterm-256color cargo test --features event-stream --lib -- kitty_printable_dedup` and
+`TERM=xterm-256color cargo test --features event-stream --lib -- parser_dedups_kitty_twins`.

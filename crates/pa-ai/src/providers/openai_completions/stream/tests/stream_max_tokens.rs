@@ -10,16 +10,23 @@ use std::sync::{Arc, Mutex};
 /// compat the captured bodies show). The `maxTokensExplicit` flag is what
 /// the models.json parse attaches to a configured value.
 fn glm_model() -> Value {
+    glm_model_at(131_072, true)
+}
+
+/// A GLM fixture with an explicit output ceiling and explicitness flag
+/// (discussion [#4104](https://github.com/PrimeIntellect-ai/prime-agent/discussions/4104):
+/// the `DeepSeek` shape advertises 8 192).
+fn glm_model_at(max_tokens: u64, explicit: bool) -> Value {
     json!({
         "id": "glm-5.2", "name": "GLM 5.2", "api": "openai-completions",
         "provider": "glm-h200", "reasoning": true, "input": ["text"],
         "cost": { "input": 0.0, "output": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0 },
-        "contextWindow": 393_216, "maxTokens": 131_072,
+        "contextWindow": 393_216, "maxTokens": max_tokens,
         "compat": {
             "supportsDeveloperRole": false, "supportsReasoningEffort": false,
             "maxTokensField": "max_tokens", "thinkingFormat": "qwen-chat-template"
         },
-        "maxTokensExplicit": true,
+        "maxTokensExplicit": explicit,
     })
 }
 
@@ -142,4 +149,69 @@ async fn an_explicitly_configured_max_tokens_reaches_the_wire_unchanged() {
     // unchanged — the captured body must not show the silent 32000.
     let body = wire_body_for(glm_model()).await;
     assert_eq!(body["max_tokens"], json!(131_072));
+}
+
+/// Stream one minimal completion through the facade (`stream_simple`, the
+/// seam every request crosses) with an explicit per-request output budget
+/// and return the JSON body the provider put on the wire.
+async fn facade_wire_body_for(model: Value, max_tokens: u64) -> Value {
+    let body = sse_body(&[json!({
+        "id": "m", "object": "chat.completion.chunk", "model": model["id"],
+        "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
+        "usage": { "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 }
+    })]);
+    let (addr, captured) = serve_sse_capturing(body).await;
+    let mut model = model;
+    model["baseUrl"] = json!(format!("http://{addr}"));
+    let model: Model = serde_json::from_value(model).unwrap();
+    let simple = crate::types::SimpleStreamOptions {
+        base: crate::types::StreamOptions {
+            api_key: Some("test".into()),
+            max_tokens: Some(max_tokens),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut reader = crate::stream_simple(
+        &model,
+        &Context {
+            system_prompt: None,
+            messages: vec![],
+            tools: None,
+        },
+        Some(simple),
+    )
+    .unwrap();
+    loop {
+        match reader.next_event().await.unwrap() {
+            AssistantMessageEvent::Done { .. } => break,
+            AssistantMessageEvent::Error { error, .. } => {
+                panic!("stream failed: {:?}", error.error_message)
+            }
+            _ => {}
+        }
+    }
+    let request = captured.lock().unwrap().clone();
+    request_body_json(&request)
+}
+
+#[tokio::test]
+async fn an_excessive_request_budget_clamps_to_the_advertised_max_tokens() {
+    // Discussion #4104: a DeepSeek-style catalog entry advertising an
+    // 8 192 output ceiling. A per-request budget above it (the compaction
+    // summary's `0.8 x reserveTokens`, a pinned turn budget) fails
+    // provider validation with a HarnessError, so the facade clamps the
+    // budget to the advertised ceiling before the request leaves.
+    let body = facade_wire_body_for(glm_model_at(8_192, false), 32_000).await;
+    assert_eq!(body["max_tokens"], json!(8_192));
+    // The catalog default (min(model maxTokens, 32000)) is already at or
+    // below the ceiling: an unset budget sends at most the ceiling.
+    let body = wire_body_for(glm_model_at(8_192, false)).await;
+    assert_eq!(body["max_tokens"], json!(8_192));
+    // A request below the ceiling is never raised to it.
+    let body = facade_wire_body_for(glm_model_at(8_192, false), 4_096).await;
+    assert_eq!(body["max_tokens"], json!(4_096));
+    // A model declaring no max output leaves the request alone.
+    let body = facade_wire_body_for(glm_model_at(0, false), 32_000).await;
+    assert_eq!(body["max_tokens"], json!(32_000));
 }

@@ -123,52 +123,48 @@ impl SessionUi {
         }
         let left_press = event.press && left;
         let mut open_pressed_link = false;
-        if overlay_focused {
-            // The frame surface first (its rows are the selectable spans), then the window.
+        if left_press && !event.motion {
             self.stop_selection_auto_scroll();
-            if left_press && !event.motion {
+            let had_selection = view.has_selection();
+            let surface = if overlay_focused {
+                crate::selection::SelectionSurface::FrameFirst
+            } else {
+                crate::selection::SelectionSurface::TranscriptFirst
+            };
+            let granularity =
+                view.begin_click_selection(row, col, surface, std::time::Instant::now());
+            self.dismissed_selection_on_press =
+                had_selection && granularity == crate::selection::SelectionGranularity::Cell;
+            if !self.dismissed_selection_on_press
+                && granularity == crate::selection::SelectionGranularity::Cell
+            {
                 self.record_pressed_click(view, &event);
-                if !view.begin_frame_selection(row, col) {
-                    view.begin_selection(row, col);
-                }
-                self.dirty = true;
-            } else if left_press && event.motion {
-                self.left_mouse_dragged = true;
-                view.extend_active_selection(row, col);
-                self.dirty = true;
-            } else if !event.press && view.has_selection() {
-                let text = view.end_active_selection();
-                if let Some(text) = text {
-                    self.copy_selection(&text, view);
-                }
-                self.dirty = true;
-            } else if !event.press {
-                view.clear_selection();
-                open_pressed_link = left && !event.motion && !release_was_drag;
-            }
-        } else if left_press && !event.motion {
-            self.stop_selection_auto_scroll();
-            self.record_pressed_click(view, &event);
-            if !view.begin_selection(row, col) {
-                view.begin_frame_selection(row, col);
+            } else {
+                self.pressed_click = None;
             }
             self.dirty = true;
         } else if left_press && event.motion {
             self.left_mouse_dragged = true;
             view.extend_active_selection(row, col);
-            self.update_selection_auto_scroll(view, row, col);
-            self.dirty = true;
-        } else if !event.press && view.has_selection() {
-            self.stop_selection_auto_scroll();
-            let text = view.end_active_selection();
-            if let Some(text) = text {
-                self.copy_selection(&text, view);
+            if !overlay_focused {
+                self.update_selection_auto_scroll(view, row, col);
             }
             self.dirty = true;
-        } else if !event.press {
+        } else if left && !event.press {
             self.stop_selection_auto_scroll();
-            view.clear_selection();
-            open_pressed_link = left && !event.motion && !release_was_drag;
+            if view.is_dragging_selection() {
+                let text = view.end_active_selection();
+                if let Some(text) = text {
+                    self.copy_selection(&text, view);
+                } else {
+                    open_pressed_link =
+                        !event.motion && !release_was_drag && !self.dismissed_selection_on_press;
+                }
+                self.dirty = true;
+            } else {
+                open_pressed_link =
+                    !event.motion && !release_was_drag && !self.dismissed_selection_on_press;
+            }
         }
         // A plain left release opens the pressed link first, then the link under the release; with
         // no link there, it fires the click target recorded at the press.
@@ -178,17 +174,21 @@ impl SessionUi {
                 .take()
                 .or_else(|| view.hyperlink_at(row, col));
             if let Some(url) = url {
+                view.clear_selection();
                 self.open_hyperlink(&url);
             } else if !event.shift && !event.alt && !event.ctrl {
                 // The dispatch is gated on the release's modifiers: modified clicks stay
                 // selection-only.
-                self.dispatch_plain_click(view, row);
+                if self.dispatch_plain_click(view, row) {
+                    view.clear_selection();
+                }
             }
         }
         // Clear the press state on every left release so a later release can
         // never open a stale press; the click target rides the same cleanup.
         if left && !event.press {
             self.left_mouse_dragged = false;
+            self.dismissed_selection_on_press = false;
             self.pressed_hyperlink = None;
             self.pressed_click = None;
         }
@@ -281,6 +281,10 @@ impl SessionUi {
 
     /// A bracketed paste goes to the focused input.
     pub(crate) fn handle_paste(&mut self, text: &str, view: &mut AgentView) {
+        if view.has_selection() {
+            view.clear_selection();
+            self.dirty = true;
+        }
         // The overlays own the whole frame while open (like their key
         // dispatch): the paste lands in the overlay's own input or is
         // consumed by the input-less ones, never in the hidden editor
@@ -341,8 +345,36 @@ impl SessionUi {
         }
         // Any non-Escape key re-arms the double-Esc tree shortcut (one shot per input chain);
         // Escape itself never resets, so repeated Escape converges to the inert empty state.
-        if id.is_some_and(|id| id != "escape") {
+        if id.as_deref().is_some_and(|id| id != "escape") {
             self.escape_tree_shortcut_spent = false;
+        }
+        // Dismiss a persisted mouse selection before overlays, editor, or app actions: Escape
+        // consumes the press; viewport scroll keys keep the highlight anchored; all other keys
+        // clear the highlight and continue normally.
+        if view.has_selection() {
+            let clear_key = id.as_deref() == Some("escape")
+                || (view.overlay.is_none()
+                    && id.as_deref().is_some_and(|id| {
+                        view.editor.keybindings().matches(id, "app.input.clear")
+                    }));
+            if clear_key {
+                view.clear_selection();
+                self.clear_ctrl_c_hint();
+                self.dirty = true;
+                return Ok(());
+            }
+            let viewport_scroll = view.overlay.is_none()
+                && id.as_deref().is_some_and(|id| {
+                    let kb = view.editor.keybindings();
+                    kb.matches(id, "tui.viewport.pageUp")
+                        || kb.matches(id, "tui.viewport.pageDown")
+                        || kb.matches(id, "tui.viewport.top")
+                        || kb.matches(id, "tui.viewport.follow")
+                });
+            if !viewport_scroll {
+                view.clear_selection();
+                self.dirty = true;
+            }
         }
         // The open overlay owns the frame: its keys go before the editor, viewport keys, and
         // Ctrl+C. The onboarding pane drives its own input loop, and the reload box takes no keys.

@@ -228,3 +228,104 @@ async fn print_model_provider_only_settings_default_does_not_scope() {
         ("my-gateway", "my-group/my-model")
     );
 }
+
+#[tokio::test]
+async fn print_model_provider_flag_never_picks_live_prime_inference_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = RuntimeConfig {
+        cwd: dir.path().join("project"),
+        agent_dir: dir.path().join("agent"),
+        ..Default::default()
+    };
+    std::fs::create_dir_all(&config.cwd).unwrap();
+    std::fs::create_dir_all(config.agent_dir.join("models")).unwrap();
+    std::fs::write(config.agent_dir.join("settings.json"), "{}").unwrap();
+    std::fs::write(
+        config.agent_dir.join("models.json"),
+        json!({"providers": {
+            "anthropic": {
+                "baseUrl": "https://api.anthropic.com",
+                "api": "anthropic-messages",
+                "models": [
+                    {"id": "claude-sonnet-4-5"},
+                    {"id": "claude-opus-4-7"}
+                ]
+            }
+        }})
+        .to_string(),
+    )
+    .unwrap();
+
+    let pi_key = dir.path().to_string_lossy().into_owned();
+    let live_entries: Vec<serde_json::Value> =
+        pa_models::transports::prime_inference_offline_entries()
+            .iter()
+            .filter(|model| model.id != pa_core::models::PRIME_INFERENCE_DEFAULT_MODEL_ID)
+            .map(|model| {
+                json!({
+                    "id": model.id,
+                    "display_name": model.name,
+                    "pricing": {
+                        "input_usd_per_mtok": model.cost.input.as_f64(),
+                        "output_usd_per_mtok": model.cost.output.as_f64(),
+                    },
+                    "specs": {
+                        "context_window": model.context_window,
+                        "max_output_tokens": model.max_tokens,
+                        "supports_reasoning": model.reasoning,
+                        "modalities": {"input": ["text"], "output": ["text"]},
+                    },
+                })
+            })
+            .collect();
+    assert!(
+        !live_entries.is_empty(),
+        "fixture requires at least one non-default live Prime Inference model"
+    );
+    let snapshot = json!({
+        "url": format!("{}/models", pa_core::models::PRIME_INFERENCE_BASE_URL),
+        "scope": pa_models::prime_inference::scope_key(&pi_key, ""),
+        "fetchedAt": 1_000_000_000_000u64,
+        "payload": {"data": live_entries},
+    });
+    std::fs::write(
+        config
+            .agent_dir
+            .join("models/prime-inference-models-cache.json"),
+        snapshot.to_string(),
+    )
+    .unwrap();
+
+    let auth_data: AuthStorageData = serde_json::from_value(json!({
+        "anthropic": {"type": "api_key", "key": "synthetic-anthropic-key"},
+        "prime-inference": {"type": "api_key", "key": pi_key},
+    }))
+    .unwrap();
+    let auth = AuthStorage::in_memory_without_env(&auth_data, Arc::new(NoOAuth));
+    let mut registry = ModelRegistry::create(auth, config.agent_dir.join("models.json"));
+    let live = registry.live_prime_inference_models();
+    assert!(
+        !live.is_empty(),
+        "seeded cache must populate live Prime Inference models"
+    );
+
+    // (a) With `--provider anthropic` and no explicit/saved model, select_model
+    // resolves to the anthropic default, never a live Prime Inference model.
+    config.provider = Some("anthropic".into());
+    let scoped = select_model(&mut registry, &config, None).await.unwrap();
+    assert_eq!(scoped.provider, "anthropic");
+    assert_eq!(scoped.id, "claude-opus-4-7");
+
+    // (b) Without `--provider`, the live Prime Inference preference still wins
+    // when the compiled default (glm-5.3) is unserved, while skipping
+    // `claude-fable-*` even when it sorts first in the live catalog.
+    config.provider = None;
+    let expected_live = live
+        .iter()
+        .find(|model| !model.id.to_ascii_lowercase().contains("claude-fable-"))
+        .expect("fixture includes at least one non-Fable live Prime Inference model");
+    let unscoped = select_model(&mut registry, &config, None).await.unwrap();
+    assert_eq!(unscoped.provider, "prime-inference");
+    assert!(!unscoped.id.to_ascii_lowercase().contains("claude-fable-"));
+    assert_eq!(unscoped.id, expected_live.id);
+}

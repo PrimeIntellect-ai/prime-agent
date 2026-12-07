@@ -1,0 +1,1 @@
+- Budgeted outgoing continuation `max_tokens` clamping from the last settled same-model provider usage plus estimated unsent delta, preventing unnecessary output-token clamping on multi-turn sessions.

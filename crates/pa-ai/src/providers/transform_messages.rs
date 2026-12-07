@@ -40,7 +40,7 @@ fn replace_images_with_placeholder(
     result
 }
 
-fn downgrade_unsupported_images(messages: &[Message], model: &Model) -> Vec<Message> {
+pub(crate) fn downgrade_unsupported_images(messages: &[Message], model: &Model) -> Vec<Message> {
     if model.supports_image_input() {
         return messages.to_vec();
     }

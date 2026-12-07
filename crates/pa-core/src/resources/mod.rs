@@ -397,9 +397,47 @@ mod tests {
         );
     }
 
+    struct IsolatedHome {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        previous_home: Option<std::ffi::OsString>,
+        previous_userprofile: Option<std::ffi::OsString>,
+    }
+
+    impl IsolatedHome {
+        fn enter(home: &Path) -> Self {
+            let lock = crate::packages::test_support::ENV_MUTEX
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            fs::create_dir_all(home).unwrap();
+            let previous_home = std::env::var_os("HOME");
+            let previous_userprofile = std::env::var_os("USERPROFILE");
+            std::env::set_var("HOME", home);
+            std::env::set_var("USERPROFILE", home);
+            Self {
+                _lock: lock,
+                previous_home,
+                previous_userprofile,
+            }
+        }
+    }
+
+    impl Drop for IsolatedHome {
+        fn drop(&mut self) {
+            match &self.previous_home {
+                Some(value) => std::env::set_var("HOME", value),
+                None => std::env::remove_var("HOME"),
+            }
+            match &self.previous_userprofile {
+                Some(value) => std::env::set_var("USERPROFILE", value),
+                None => std::env::remove_var("USERPROFILE"),
+            }
+        }
+    }
+
     #[test]
     fn resources_load_end_to_end() {
         let tmp = tempfile::tempdir().unwrap();
+        let _home = IsolatedHome::enter(&tmp.path().join("home"));
         let agent_dir = tmp.path().join("agent");
         let cwd = tmp.path().join("proj");
         fs::create_dir_all(agent_dir.join("skills").join("alpha")).unwrap();
@@ -441,6 +479,7 @@ mod tests {
     #[test]
     fn package_provided_skills_and_prompts_load_into_a_session() {
         let tmp = tempfile::tempdir().unwrap();
+        let _home = IsolatedHome::enter(&tmp.path().join("home"));
         let agent_dir = tmp.path().join("agent");
         let cwd = tmp.path().join("proj");
         fs::create_dir_all(&agent_dir).unwrap();
@@ -487,6 +526,7 @@ mod tests {
     #[test]
     fn project_python_skills_are_markdown_only_before_kernel_bootstrap() {
         let tmp = tempfile::tempdir().unwrap();
+        let _home = IsolatedHome::enter(&tmp.path().join("home"));
         let cwd = tmp.path().join("project");
         let agent_dir = tmp.path().join("agent");
         let project_skill = cwd.join(".prime/agent/skills/project-code");
@@ -555,6 +595,7 @@ mod tests {
     #[test]
     fn project_auto_skills_win_name_collisions_over_user_auto() {
         let tmp = tempfile::tempdir().unwrap();
+        let _home = IsolatedHome::enter(&tmp.path().join("home"));
         let agent_dir = tmp.path().join("agent");
         let cwd = tmp.path().join("proj");
         fs::create_dir_all(agent_dir.join("skills").join("alpha")).unwrap();
@@ -637,9 +678,12 @@ mod tests {
     #[test]
     fn skill_statuses_explain_every_discovered_skill() {
         let tmp = tempfile::tempdir().unwrap();
+        let _home = IsolatedHome::enter(&tmp.path().join("home"));
         let agent_dir = tmp.path().join("agent");
         let bundled = tmp.path().join("bundled");
         let cwd = tmp.path().join("proj");
+        // Stop ancestor `.agents/skills` discovery inside this temp workspace.
+        fs::create_dir_all(cwd.join(".git")).unwrap();
         let project_skills = cwd.join(".prime/agent/skills");
         let user_skills = agent_dir.join("skills");
         let bundled_goal = write_skill_dir(&bundled.join("goal"), &named("goal"), Some("goal"));
@@ -743,6 +787,7 @@ mod tests {
     #[test]
     fn the_global_settings_line_lets_a_user_skill_replace_a_bundled_one() {
         let tmp = tempfile::tempdir().unwrap();
+        let _home = IsolatedHome::enter(&tmp.path().join("home"));
         let agent_dir = tmp.path().join("agent");
         let bundled = tmp.path().join("bundled");
         let cwd = tmp.path().join("proj");

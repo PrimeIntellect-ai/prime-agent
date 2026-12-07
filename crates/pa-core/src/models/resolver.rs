@@ -15,7 +15,8 @@ pub fn default_model_per_provider(provider: &str) -> Option<&'static str> {
         "openai-codex" => "gpt-5.5",
         "prime-inference" => PRIME_INFERENCE_DEFAULT_MODEL_ID,
         "deepseek" => "deepseek-v4-pro",
-        "google" | "google-vertex" => "gemini-3.1-pro-preview",
+        "google" => "gemini-4-neon",
+        "google-vertex" => "gemini-3.1-pro-preview",
         "openrouter" => "moonshotai/kimi-k2.6",
         "vercel-ai-gateway" => "zai/glm-5.1",
         "xai" => "grok-4.20-0309-reasoning",
@@ -35,13 +36,6 @@ pub fn default_model_per_provider(provider: &str) -> Option<&'static str> {
         }
         _ => return None,
     })
-}
-
-/// A resolved model plus an explicit thinking level from the pattern.
-#[derive(Debug, Clone)]
-pub struct ScopedModel {
-    pub model: Model,
-    pub thinking_level: Option<ThinkingLevel>,
 }
 
 /// True when a model id looks like an alias (no date suffix).
@@ -183,17 +177,59 @@ fn wire_skeleton() -> Model {
     .expect("skeleton model serializes")
 }
 
-/// Preferred default: prime-inference glm-5.3 first, then per-provider defaults.
+/// True when `model` belongs to the `claude-fable-*` family, which must never
+/// be chosen implicitly by an alphabetical or first-entry fallback. Explicit
+/// user selections (CLI flags or an available saved default) are unaffected.
+fn is_excluded_fallback_model(model: &Model) -> bool {
+    model.id.to_ascii_lowercase().contains("claude-fable-")
+}
+
+/// First model eligible for an implicit fallback (excludes `claude-fable-*` so
+/// alphabetical catalog order never silently selects Fable).
 #[must_use]
-pub fn find_preferred_default_model(available_models: &[Model]) -> Option<&Model> {
+pub fn first_fallback_model(models: &[Model]) -> Option<Model> {
+    models
+        .iter()
+        .find(|model| !is_excluded_fallback_model(model))
+        .cloned()
+}
+
+/// Preferred default: prime-inference glm-5.3 first, then live prime-inference
+/// models present in `available_models` (excluding `claude-fable-*`), then
+/// per-provider defaults.
+#[must_use]
+pub fn find_preferred_default_model(
+    available_models: &[Model],
+    live_models: &[Model],
+) -> Option<Model> {
     if let Some(model) = available_models.iter().find(|model| {
         model.provider == "prime-inference" && model.id == PRIME_INFERENCE_DEFAULT_MODEL_ID
     }) {
-        return Some(model);
+        return Some(model.clone());
+    }
+    // The compiled Prime Inference default (glm-5.3) may be absent from
+    // the live endpoint — a serving gap, not a user choice. Any fallback-
+    // eligible live Prime Inference model present in `available_models` (never
+    // Fable) beats another provider's default: routing a Prime Inference
+    // install to a provider it may have no credentials for (the Nova 2 Lite
+    // pick on Bedrock) is always wrong, while requiring membership in
+    // `available_models` ensures this preference never overrides an explicit
+    // provider scope.
+    if let Some(configured) = live_models
+        .iter()
+        .filter(|model| model.provider == "prime-inference" && !is_excluded_fallback_model(model))
+        .find_map(|live| {
+            available_models
+                .iter()
+                .find(|model| model.provider == live.provider && model.id == live.id)
+        })
+    {
+        return Some(configured.clone());
     }
     available_models
         .iter()
         .find(|model| default_model_per_provider(&model.provider).is_some_and(|id| model.id == id))
+        .cloned()
 }
 
 pub(crate) fn is_valid_thinking_level(value: &str) -> bool {
@@ -280,108 +316,6 @@ fn parse_model_pattern<'a>(
 fn fuzzy_exact<'a>(pattern: &str, available_models: &'a [Model]) -> Option<&'a Model> {
     find_exact_model_reference_match(pattern, available_models)
         .or_else(|| fuzzy_match_model(pattern, available_models))
-}
-
-/// Glob match (`?*[]` patterns, case-insensitive) against provider/id and id.
-fn glob_matches(pattern: &str, model: &Model) -> bool {
-    let full_id = format!("{}/{}", model.provider, model.id);
-    let matcher = globset::Glob::new(pattern)
-        .ok()
-        .and_then(|glob| glob.compile_matcher().into());
-    match matcher {
-        Some(matcher) => matcher.is_match(&full_id) || matcher.is_match(&model.id),
-        None => false,
-    }
-}
-
-/// Whether the scope would select this reference if it became available.
-/// Only the reference may join the authorized candidates; unrelated models
-/// from the full catalog must not change fuzzy selection.
-#[must_use]
-pub fn scope_patterns_select_reference(
-    patterns: &[String],
-    provider: &str,
-    model_id: &str,
-    available_models: &[Model],
-    all_models: &[Model],
-) -> bool {
-    let mut candidates = available_models.to_vec();
-    if !candidates
-        .iter()
-        .any(|model| model.provider == provider && model.id == model_id)
-    {
-        let Some(reference) = all_models
-            .iter()
-            .find(|model| model.provider == provider && model.id == model_id)
-            .cloned()
-            .or_else(|| build_fallback_model(provider, model_id, all_models))
-        else {
-            return false;
-        };
-        candidates.push(reference);
-    }
-    resolve_model_scope_from_models(patterns, &candidates)
-        .iter()
-        .any(|scoped| scoped.model.provider == provider && scoped.model.id == model_id)
-}
-
-fn pattern_matches<'a>(
-    pattern: &str,
-    available_models: &'a [Model],
-) -> (Vec<&'a Model>, Option<ThinkingLevel>, Option<String>) {
-    if pattern.contains('*') || pattern.contains('?') || pattern.contains('[') {
-        let (glob_pattern, thinking_level) = match pattern.rfind(':') {
-            Some(idx) if is_valid_thinking_level(&pattern[idx + 1..]) => {
-                (&pattern[..idx], parse_thinking_level(&pattern[idx + 1..]))
-            }
-            _ => (pattern, None),
-        };
-        let case_fold = glob_pattern.to_lowercase();
-        let matching = available_models
-            .iter()
-            .filter(|model| glob_matches(&case_fold, model) || glob_matches(glob_pattern, model))
-            .collect();
-        return (matching, thinking_level, None);
-    }
-    let parsed = parse_model_pattern(pattern, available_models, false);
-    (
-        parsed.model.into_iter().collect(),
-        parsed.thinking_level,
-        parsed.warning,
-    )
-}
-
-/// Resolve model patterns to scoped models: exact/fuzzy for plain patterns,
-/// glob expansion for wildcard patterns; `pattern:level` applies a level.
-#[must_use]
-pub fn resolve_model_scope_from_models(
-    patterns: &[String],
-    available_models: &[Model],
-) -> Vec<ScopedModel> {
-    let mut scoped: Vec<ScopedModel> = Vec::new();
-    for pattern in patterns {
-        let (matching, thinking_level, warning) = pattern_matches(pattern, available_models);
-        if let Some(warning) = &warning {
-            eprintln!("Warning: {warning}");
-        }
-        if matching.is_empty() {
-            eprintln!("Warning: No models match pattern \"{pattern}\"");
-            continue;
-        }
-        for model in matching {
-            if !scoped.iter().any(|sm| models_equal(&sm.model, model)) {
-                scoped.push(ScopedModel {
-                    model: model.clone(),
-                    thinking_level,
-                });
-            }
-        }
-    }
-    scoped
-}
-
-fn models_equal(a: &Model, b: &Model) -> bool {
-    a.provider == b.provider && a.id == b.id
 }
 
 #[derive(Debug, Default)]
@@ -577,18 +511,12 @@ pub fn failover_candidates(current: &Model, available: &[Model]) -> Vec<Model> {
     candidates.into_iter().cloned().collect()
 }
 
-/// Inputs to the startup-model lookup (TS `findInitialModel`, composed with
-/// the `--models`-scope handling from `prepareSessionOptions`).
+/// Inputs to the startup-model lookup (TS `findInitialModel`).
 #[derive(Clone, Copy)]
 pub struct InitialModelOptions<'a> {
     pub cli_provider: Option<&'a str>,
     /// Explicit `--model` flag (a `provider/model` reference is inferred).
     pub cli_model: Option<&'a str>,
-    /// Models resolved from `--models` patterns (against the available
-    /// catalog, TS `resolveModelScope`).
-    pub scoped_models: &'a [ScopedModel],
-    /// A continued/resumed session skips the scoped-model step (TS `isContinuing`).
-    pub is_continuing: bool,
     /// Saved default provider (settings `defaultProvider`).
     pub default_provider: Option<&'a str>,
     /// Saved default model id (settings `defaultModel`).
@@ -596,17 +524,20 @@ pub struct InitialModelOptions<'a> {
     /// The full catalog (custom + built-in, auth not filtered).
     pub all_models: &'a [Model],
     pub available_models: &'a [Model],
+    /// The live-served models a credentialed fetch reached this process,
+    /// in server order. Empty when only the static snapshot is known:
+    /// a saved default missing from the catalog then survives on the
+    /// provider template rather than 404ing against the endpoint.
+    pub live_models: &'a [Model],
 }
 
 /// The startup model, in the TS priority order:
 /// 1. CLI flags (`--provider` + `--model`, resolved against the full catalog;
 ///    an unresolved flagged model resolves to `None`, the caller's error)
-/// 2. The `--models` scope: the saved default when it is in scope, else the
-///    first scoped model (skipped for a continued session)
-/// 3. The saved settings default, rebuilt from the provider template when the
+/// 2. The saved settings default, rebuilt from the provider template when the
 ///    saved id is missing from the catalog
-/// 4. The featured default (prime-inference glm-5.3, then per-provider ids)
-/// 5. The first available model.
+/// 3. The featured default (prime-inference glm-5.3, then per-provider ids)
+/// 4. The first available model.
 #[must_use]
 pub fn find_initial_model(options: &InitialModelOptions<'_>) -> Option<Model> {
     if let (Some(provider), Some(pattern)) = (options.cli_provider, options.cli_model) {
@@ -614,20 +545,6 @@ pub fn find_initial_model(options: &InitialModelOptions<'_>) -> Option<Model> {
         // A flagged model that cannot resolve fails the whole lookup; the
         // caller surfaces the error (TS exits the process at this point).
         return resolved.model;
-    }
-    if !options.scoped_models.is_empty() && !options.is_continuing {
-        let saved_in_scope = options
-            .default_provider
-            .zip(options.default_model_id)
-            .and_then(|(provider, id)| {
-                options
-                    .scoped_models
-                    .iter()
-                    .find(|scoped| scoped.model.provider == provider && scoped.model.id == id)
-            });
-        return saved_in_scope
-            .or_else(|| options.scoped_models.first())
-            .map(|scoped| scoped.model.clone());
     }
     if let (Some(provider), Some(id)) = (options.default_provider, options.default_model_id) {
         if let Some(found) = options
@@ -637,24 +554,89 @@ pub fn find_initial_model(options: &InitialModelOptions<'_>) -> Option<Model> {
         {
             return Some(found.clone());
         }
-        // A saved id missing from this build's snapshot survives on the
-        // provider template — except private Prime Inference ids, whose
-        // template route is authorized per team.
+        // The default the live endpoint does not serve: substitute the
+        // first live-served model of the same provider rather than send
+        // a request that will 404. A configured twin (endpoint and compat
+        // overrides from the catalog) is preferred over the raw live entry,
+        // which carries only the endpoint's own view of the model.
+        // A private Prime Inference default that lost its entitlement is a
+        // different failure: the team lost the route, not the endpoint the
+        // model. It falls through to the normal chain (preferred default,
+        // then first available) exactly like the template-rebuild skip
+        // below, so the user lands on a model they configured rather than
+        // an arbitrary live entry.
         if !is_private_prime_inference_reference(provider, id) {
-            if let Some(rebuilt) = build_fallback_model(provider, id, options.available_models) {
+            let provider_has_live = options
+                .live_models
+                .iter()
+                .any(|model| model.provider == provider);
+            if provider_has_live {
+                if let Some(served) =
+                    first_live_served_model(provider, options.live_models, options.available_models)
+                {
+                    return Some(served.clone());
+                }
+            } else if let Some(rebuilt) =
+                build_fallback_model(provider, id, options.available_models)
+            {
                 return Some(rebuilt);
             }
         }
     }
-    find_preferred_default_model(options.available_models)
-        .cloned()
-        .or_else(|| options.available_models.first().cloned())
+    find_preferred_default_model(options.available_models, options.live_models)
+        .or_else(|| first_fallback_model(options.available_models))
+}
+
+/// The substitute for a default the live catalog does not serve: preferring
+/// the provider's canonical default if served, else the configured twin in
+/// `available_models` of the first fallback-eligible model of `provider` in
+/// server order, else the first fallback-eligible served one. `claude-fable-*`
+/// is never chosen as an implicit substitute.
+fn first_live_served_model<'a>(
+    provider: &str,
+    live_models: &'a [Model],
+    available_models: &'a [Model],
+) -> Option<&'a Model> {
+    let served: Vec<&Model> = live_models
+        .iter()
+        .filter(|model| model.provider == provider && !is_excluded_fallback_model(model))
+        .collect();
+    if let Some(default_id) = default_model_per_provider(provider) {
+        if let Some(default_served) = served.iter().copied().find(|model| model.id == default_id) {
+            return available_models
+                .iter()
+                .find(|available| {
+                    available.provider == default_served.provider
+                        && available.id == default_served.id
+                })
+                .or(Some(default_served));
+        }
+    }
+    served
+        .iter()
+        .copied()
+        .find_map(|model| {
+            available_models
+                .iter()
+                .find(|available| available.provider == model.provider && available.id == model.id)
+        })
+        .or_else(|| served.first().copied())
+}
+
+/// Startup model resolution: the initial-model chain (`find_initial_model`),
+/// then the preferred default across `all_models` when no provider has auth
+/// yet, then the first fallback-eligible model in `all_models`.
+#[must_use]
+pub fn find_startup_model(options: &InitialModelOptions<'_>) -> Option<Model> {
+    find_initial_model(options)
+        .or_else(|| find_preferred_default_model(options.all_models, &[]))
+        .or_else(|| first_fallback_model(options.all_models))
 }
 
 /// The private-model predicate without a full `Model` value (TS
 /// `isPrivatePrimeInferenceModel({ provider, id })`).
 #[must_use]
-pub(super) fn is_private_prime_inference_reference(provider: &str, model_id: &str) -> bool {
+fn is_private_prime_inference_reference(provider: &str, model_id: &str) -> bool {
     provider == "prime-inference"
         && super::prime_inference::is_private_prime_inference_model_id(model_id)
 }
@@ -681,100 +663,6 @@ mod tests {
             model("prime-inference", "z-ai/glm-5.3", "GLM"),
             model("openrouter", "openai/gpt-4o", "GPT-4o"),
         ]
-    }
-
-    #[test]
-    fn a_display_name_pattern_selects_a_cataloged_private_default() {
-        let all = private_prime_inference_models();
-        assert!(scope_patterns_select_reference(
-            &["GLM 5.2 Fast".to_string()],
-            "prime-inference",
-            "internal/glm-5.2-fast",
-            &all,
-            &all,
-        ));
-    }
-
-    #[test]
-    fn a_fuzzy_scope_uses_the_catalog_winner_not_a_singleton_default() {
-        let mut all = private_prime_inference_models();
-        all.push(model("prime-inference", "z-ai/glm-5.3", "GLM 5.3"));
-        let patterns = vec!["glm".to_string()];
-        let scoped = resolve_model_scope_from_models(&patterns, &all);
-        assert_eq!(
-            scoped
-                .iter()
-                .map(|entry| (entry.model.provider.as_str(), entry.model.id.as_str()))
-                .collect::<Vec<_>>(),
-            [("prime-inference", "z-ai/glm-5.3")]
-        );
-        assert!(!scope_patterns_select_reference(
-            &patterns,
-            "prime-inference",
-            "internal/glm-5.2-fast",
-            &all,
-            &all,
-        ));
-        assert!(scope_patterns_select_reference(
-            &patterns,
-            "prime-inference",
-            "z-ai/glm-5.3",
-            &all,
-            &all,
-        ));
-    }
-
-    #[test]
-    fn an_unlisted_private_reference_competes_with_the_full_catalog() {
-        let mut all = private_prime_inference_models();
-        all.push(model("prime-inference", "z-ai/glm-5.3", "GLM 5.3"));
-        for (pattern, selected) in [
-            ("glm", false),
-            ("prime-inference/internal/glm-5.9-turbo", true),
-            ("prime-inference/internal/*:high", true),
-        ] {
-            assert_eq!(
-                scope_patterns_select_reference(
-                    &[pattern.to_string()],
-                    "prime-inference",
-                    "internal/glm-5.9-turbo",
-                    &all,
-                    &all,
-                ),
-                selected,
-                "pattern {pattern}"
-            );
-        }
-    }
-
-    #[test]
-    fn unavailable_competitors_do_not_hide_a_missing_scoped_default() {
-        let available = vec![model("prime-inference", "a-glm-5.2", "Public GLM 5.2")];
-        let mut all = private_prime_inference_models();
-        all.extend(available.iter().cloned());
-        all.push(model("custom", "zz-glm-5.2", "Unavailable GLM 5.2"));
-        let patterns = vec!["glm-5.2".to_string()];
-        assert_eq!(
-            resolve_model_scope_from_models(&patterns, &available)
-                .iter()
-                .map(|entry| entry.model.id.as_str())
-                .collect::<Vec<_>>(),
-            ["a-glm-5.2"]
-        );
-        assert!(scope_patterns_select_reference(
-            &patterns,
-            "prime-inference",
-            "internal/glm-5.2-fast",
-            &available,
-            &all,
-        ));
-        assert!(!scope_patterns_select_reference(
-            &patterns,
-            "prime-inference",
-            "internal/glm-5.2-fast",
-            &all,
-            &all,
-        ));
     }
 
     #[test]
@@ -823,17 +711,6 @@ mod tests {
         // Aliases beat dated versions in fuzzy matching.
         let fuzzy = fuzzy_match_model("claude-sonnet", &catalog);
         assert_eq!(fuzzy.map(|m| m.id.as_str()), Some("claude-sonnet-4-5"));
-    }
-
-    #[test]
-    fn scoped_patterns_and_thinking_levels() {
-        let catalog = catalog();
-        let patterns = vec!["claude-sonnet".to_string(), "z-ai/glm-5.3:high".to_string()];
-        let scoped = resolve_model_scope_from_models(&patterns, &catalog);
-        assert_eq!(scoped.len(), 2);
-        assert_eq!(scoped[0].model.id, "claude-sonnet-4-5");
-        assert!(scoped[0].thinking_level.is_none());
-        assert_eq!(scoped[1].thinking_level, Some(ThinkingLevel::High));
     }
 
     #[test]
@@ -925,12 +802,11 @@ mod tests {
         let options = InitialModelOptions {
             cli_provider: Some("anthropic"),
             cli_model: Some("claude-sonnet-4-5"),
-            scoped_models: &[],
-            is_continuing: false,
             default_provider: Some("openrouter"),
             default_model_id: Some("openai/gpt-4o"),
             all_models: &catalog,
             available_models: &catalog,
+            live_models: &[],
         };
         let model = find_initial_model(&options).expect("flagged model resolves");
         assert_eq!(model.provider, "anthropic");
@@ -943,12 +819,11 @@ mod tests {
         let options = InitialModelOptions {
             cli_provider: None,
             cli_model: None,
-            scoped_models: &[],
-            is_continuing: false,
             default_provider: Some("anthropic"),
             default_model_id: Some("claude-sonnet-4-5"),
             all_models: &catalog,
             available_models: &catalog,
+            live_models: &[],
         };
         let model = find_initial_model(&options).expect("saved default resolves");
         assert_eq!(model.provider, "anthropic");
@@ -961,12 +836,11 @@ mod tests {
         let options = InitialModelOptions {
             cli_provider: None,
             cli_model: None,
-            scoped_models: &[],
-            is_continuing: false,
             default_provider: Some("anthropic"),
             default_model_id: Some("claude-future-model"),
             all_models: &catalog,
             available_models: &catalog,
+            live_models: &[],
         };
         let model = find_initial_model(&options).expect("template rebuild resolves");
         assert_eq!(model.provider, "anthropic");
@@ -979,12 +853,11 @@ mod tests {
         let options = InitialModelOptions {
             cli_provider: None,
             cli_model: None,
-            scoped_models: &[],
-            is_continuing: false,
             default_provider: None,
             default_model_id: None,
             all_models: &catalog,
             available_models: &catalog,
+            live_models: &[],
         };
         let model = find_initial_model(&options).expect("featured default resolves");
         assert_eq!(model.provider, "prime-inference");
@@ -1007,33 +880,268 @@ mod tests {
         };
         assert_eq!(find_initial_model(&empty), None);
     }
-
     #[test]
-    fn initial_model_scope_prefers_saved_default_in_scope() {
-        let catalog = catalog();
-        let scoped = resolve_model_scope_from_models(
-            &["claude-sonnet".to_string(), "glm".to_string()],
-            &catalog,
-        );
+    fn a_default_the_live_catalog_lacks_falls_back_to_the_first_served_model() {
+        // The saved default names a model the endpoint does not serve; the
+        // first live-served model of the same provider substitutes.
+        let live = vec![model(
+            "prime-inference",
+            "internal/glm-5.3-fast",
+            "GLM Fast",
+        )];
         let options = InitialModelOptions {
             cli_provider: None,
             cli_model: None,
-            scoped_models: &scoped,
-            is_continuing: false,
             default_provider: Some("prime-inference"),
             default_model_id: Some("z-ai/glm-5.3"),
-            all_models: &catalog,
-            available_models: &catalog,
+            all_models: &live,
+            available_models: &live,
+            live_models: &live,
         };
-        let model = find_initial_model(&options).expect("scoped model resolves");
-        assert_eq!(model.provider, "prime-inference");
-        assert_eq!(model.id, "z-ai/glm-5.3");
-        let continued = InitialModelOptions {
-            is_continuing: true,
+        let resolved = find_initial_model(&options).expect("the live fallback resolves");
+        assert_eq!(
+            resolved.id, "internal/glm-5.3-fast",
+            "the first live model substitutes"
+        );
+    }
+
+    #[test]
+    fn no_default_with_glm_53_unserved_prefers_a_live_prime_inference_model() {
+        // The compiled default is absent from the live endpoint (a serving
+        // gap); with no saved default, a fallback-eligible live Prime Inference
+        // model wins over another provider's default — never route an install
+        // to a provider it may have no credentials for, and never silently pick
+        // `claude-fable-*` even when it sorts first.
+        let live = vec![
+            model(
+                "prime-inference",
+                "anthropic/claude-fable-5",
+                "Claude Fable 5",
+            ),
+            model("prime-inference", "google/gemini-4-neon", "Gemini 4 Neon"),
+        ];
+        let available = vec![
+            model("amazon-bedrock", "amazon.nova-2-lite-v1:0", "Nova 2 Lite"),
+            model(
+                "prime-inference",
+                "anthropic/claude-fable-5",
+                "Claude Fable 5",
+            ),
+            model("prime-inference", "google/gemini-4-neon", "Gemini 4 Neon"),
+        ];
+        let options = InitialModelOptions {
+            cli_provider: None,
+            cli_model: None,
+            default_provider: None,
+            default_model_id: None,
+            all_models: &available,
+            available_models: &available,
+            live_models: &live,
+        };
+        let resolved = find_initial_model(&options).expect("the live preference resolves");
+        assert_eq!(
+            resolved.provider, "prime-inference",
+            "a live Prime Inference model beats another provider's default"
+        );
+        assert_eq!(
+            resolved.id, "google/gemini-4-neon",
+            "Fable sorting first must be skipped in favor of a non-Fable live model"
+        );
+    }
+
+    #[test]
+    fn provider_scoped_chain_never_overrides_with_live_prime_inference_model() {
+        // When `available_models` is scoped to a specific provider (e.g.
+        // `--provider anthropic`), live Prime Inference models outside that
+        // scope must never override the scoped provider's default.
+        let live = vec![model("prime-inference", "anthropic/claude-fable-5", "Live")];
+        let available = vec![
+            model("anthropic", "claude-sonnet-4-5", "Sonnet"),
+            model("anthropic", "claude-opus-4-7", "Opus"),
+        ];
+        let preferred = find_preferred_default_model(&available, &live)
+            .expect("the anthropic default resolves");
+        assert_eq!(preferred.provider, "anthropic");
+        assert_eq!(preferred.id, "claude-opus-4-7");
+
+        let options = InitialModelOptions {
+            cli_provider: None,
+            cli_model: None,
+            default_provider: None,
+            default_model_id: None,
+            all_models: &available,
+            available_models: &available,
+            live_models: &live,
+        };
+        let resolved = find_initial_model(&options).expect("the scoped default resolves");
+        assert_eq!(resolved.provider, "anthropic");
+        assert_eq!(resolved.id, "claude-opus-4-7");
+    }
+
+    #[test]
+    fn a_private_default_the_team_no_longer_entitles_skips_the_live_fallback() {
+        // A private default that lost its entitlement is a team miss, not an
+        // endpoint miss: the chain falls to the preferred default (or the
+        // first available), never an arbitrary live entry.
+        let live = vec![
+            model("prime-inference", "anthropic/claude-something", "Live"),
+            model("prime-inference", "z-ai/glm-5.3", "Compiled Default"),
+        ];
+        let available = vec![model("prime-inference", "z-ai/glm-5.3", "Compiled Default")];
+        let options = InitialModelOptions {
+            cli_provider: None,
+            cli_model: None,
+            default_provider: Some("prime-inference"),
+            default_model_id: Some("internal/glm-5.3-fast"),
+            all_models: &live,
+            available_models: &available,
+            live_models: &live,
+        };
+        let resolved = find_initial_model(&options).expect("the preferred default resolves");
+        assert_eq!(
+            resolved.id, "z-ai/glm-5.3",
+            "a lost private entitlement lands on the preferred default, not a live entry"
+        );
+    }
+
+    #[test]
+    fn unavailable_configured_model_never_falls_back_alphabetically_to_claude_fable() {
+        let live = vec![
+            model(
+                "prime-inference",
+                "anthropic/claude-fable-5",
+                "Claude Fable 5",
+            ),
+            model(
+                "prime-inference",
+                "anthropic/claude-fable-5.1",
+                "Claude Fable 5.1",
+            ),
+            model(
+                "prime-inference",
+                "anthropic/claude-opus-5.5",
+                "Claude Opus 5.5",
+            ),
+            model("prime-inference", "google/gemini-4-neon", "Gemini 4 Neon"),
+        ];
+        let options = InitialModelOptions {
+            cli_provider: None,
+            cli_model: None,
+            default_provider: Some("prime-inference"),
+            default_model_id: Some("retired/unavailable-model"),
+            all_models: &live,
+            available_models: &live,
+            live_models: &live,
+        };
+        let initial = find_initial_model(&options).expect("non-Fable fallback resolves");
+        assert_eq!(initial.provider, "prime-inference");
+        assert_eq!(
+            initial.id, "anthropic/claude-opus-5.5",
+            "unavailable configured default must skip claude-fable-* sorting first"
+        );
+        let startup = find_startup_model(&options).expect("startup fallback resolves");
+        assert_eq!(startup.id, "anthropic/claude-opus-5.5");
+
+        let fable_only = vec![
+            model(
+                "prime-inference",
+                "anthropic/claude-fable-5",
+                "Claude Fable 5",
+            ),
+            model(
+                "prime-inference",
+                "anthropic/claude-fable-5.1",
+                "Claude Fable 5.1",
+            ),
+        ];
+        let fable_only_options = InitialModelOptions {
+            all_models: &fable_only,
+            available_models: &fable_only,
+            live_models: &fable_only,
             ..options
         };
-        let model = find_initial_model(&continued).expect("saved default resolves");
-        assert_eq!(model.provider, "prime-inference");
-        assert_eq!(model.id, "z-ai/glm-5.3");
+        assert_eq!(
+            find_initial_model(&fable_only_options),
+            None,
+            "unavailable configured model must never silently choose Fable"
+        );
+        assert_eq!(
+            find_startup_model(&fable_only_options),
+            None,
+            "startup resolver must never silently choose Fable"
+        );
+
+        let unauth_options = InitialModelOptions {
+            cli_provider: None,
+            cli_model: None,
+            default_provider: None,
+            default_model_id: None,
+            all_models: &live,
+            available_models: &[],
+            live_models: &[],
+        };
+        let unauth = find_startup_model(&unauth_options).expect("non-Fable unauth fallback");
+        assert_eq!(unauth.id, "anthropic/claude-opus-5.5");
+    }
+
+    #[test]
+    fn explicit_claude_fable_selection_is_preserved() {
+        let live = vec![
+            model(
+                "prime-inference",
+                "anthropic/claude-fable-5",
+                "Claude Fable 5",
+            ),
+            model("prime-inference", "google/gemini-4-neon", "Gemini 4 Neon"),
+        ];
+        let saved = find_startup_model(&InitialModelOptions {
+            cli_provider: None,
+            cli_model: None,
+            default_provider: Some("prime-inference"),
+            default_model_id: Some("anthropic/claude-fable-5"),
+            all_models: &live,
+            available_models: &live,
+            live_models: &live,
+        })
+        .expect("explicit saved Fable resolves");
+        assert_eq!(saved.id, "anthropic/claude-fable-5");
+
+        let flagged = find_startup_model(&InitialModelOptions {
+            cli_provider: Some("prime-inference"),
+            cli_model: Some("anthropic/claude-fable-5"),
+            default_provider: None,
+            default_model_id: None,
+            all_models: &live,
+            available_models: &live,
+            live_models: &live,
+        })
+        .expect("explicit flagged Fable resolves");
+        assert_eq!(flagged.id, "anthropic/claude-fable-5");
+    }
+
+    #[test]
+    fn find_startup_model_prefers_default_over_first_catalog_entry_without_auth() {
+        let all = vec![
+            model(
+                "amazon-bedrock",
+                "anthropic.claude-3-haiku",
+                "Bedrock Haiku",
+            ),
+            model("prime-inference", "z-ai/glm-5.3", "GLM 5.3"),
+        ];
+        let options = InitialModelOptions {
+            cli_provider: None,
+            cli_model: None,
+            default_provider: None,
+            default_model_id: None,
+            all_models: &all,
+            available_models: &[],
+            live_models: &[],
+        };
+        let resolved = find_startup_model(&options).expect("startup model resolves");
+        assert_eq!(
+            (resolved.provider.as_str(), resolved.id.as_str()),
+            ("prime-inference", "z-ai/glm-5.3")
+        );
     }
 }

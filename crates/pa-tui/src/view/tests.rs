@@ -81,7 +81,7 @@ fn injected_terminal_links_are_not_clickable() {
         })),
         ChatEntry::ShellCompletion(Box::new(crate::custom_message::ShellCompletionRow {
             label: "Background shell command finished".to_string(),
-            failed: false,
+            outcome: crate::custom_message::ShellCompletionOutcome::Finished,
             content: format!("[bash-done] {injected}"),
         })),
         ChatEntry::CompactionSummary {
@@ -1149,7 +1149,7 @@ fn agent_message_row() -> ChatEntry {
 fn shell_completion_row() -> ChatEntry {
     ChatEntry::ShellCompletion(Box::new(crate::custom_message::ShellCompletionRow {
         label: "Background shell command finished".to_string(),
-        failed: false,
+        outcome: crate::custom_message::ShellCompletionOutcome::Finished,
         content: "[bash-done]".to_string(),
     }))
 }
@@ -1736,10 +1736,6 @@ fn a_landing_result_with_receipts_settles_the_card() {
         "the settled cell renders its own rows: {text}"
     );
     assert!(
-        text.contains("Agent message"),
-        "the landed receipt's notice row renders: {text}"
-    );
-    assert!(
         !text.contains("tool calls"),
         "no condensed block forms on the landing: {text}"
     );
@@ -1753,6 +1749,52 @@ fn a_landing_result_with_receipts_settles_the_card() {
         collapsed_body, details_body,
         "the collapsed view renders the activity exactly as details does"
     );
+}
+
+fn python_cell(code: &str) -> ChatEntry {
+    ChatEntry::Tool(Box::new(ToolCallCard {
+        id: format!("cell-{code}"),
+        name: "python_repl".to_string(),
+        args: serde_json::json!({ "code": code }),
+        started: true,
+        result: Some(ToolResultView {
+            content: Vec::new(),
+            details: serde_json::json!({"status": "ok", "durationMs": 1}),
+            is_error: false,
+        }),
+        ..Default::default()
+    }))
+}
+
+/// A bare `rlm.end_turn()` cell leaves the transcript exactly as if it were
+/// absent: no rows, no spacer, and no effect on its neighbors' spacing.
+#[test]
+fn a_bare_end_turn_cell_is_invisible_to_the_transcript() {
+    let user = || ChatEntry::User {
+        text: "go".to_string(),
+    };
+    let sequences = [
+        vec![user(), python_cell("x = 1")],
+        vec![thinking_only(), python_cell("x = 1")],
+        vec![user(), thinking_only(), settled_tool_card("card0"), user()],
+    ];
+    for detail in [Detail::Overview, Detail::Details, Detail::All] {
+        for base in &sequences {
+            for at in 0..=base.len() {
+                let mut with_cell = base.clone();
+                with_cell.insert(at, python_cell("await rlm.end_turn()"));
+                let mut expected = view_with(base.clone());
+                expected.detail = detail;
+                let mut actual = view_with(with_cell);
+                actual.detail = detail;
+                assert_eq!(
+                    transcript_text(&mut actual, 80),
+                    transcript_text(&mut expected, 80),
+                    "{detail:?}, end_turn cell at {at} of {base:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

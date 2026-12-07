@@ -86,16 +86,25 @@ fn to_credentials(
     binding: &ResourceBinding,
     previous_refresh: Option<&str>,
 ) -> AuthCredential {
+    let lifetime_ms = token
+        .expires_in
+        .map_or(3600 * 1000, |seconds| seconds.saturating_mul(1000));
+    let buffer_ms = if lifetime_ms <= 0 {
+        0
+    } else {
+        TOKEN_EXPIRY_BUFFER_MS.min(lifetime_ms / 4)
+    };
     AuthCredential::Oauth {
         access: token.access_token,
         refresh: token
             .refresh_token
-            .or_else(|| previous_refresh.map(str::to_string)),
-        expires: now_ms()
-            + token
-                .expires_in
-                .map_or(3600 * 1000, |seconds| seconds * 1000)
-            - TOKEN_EXPIRY_BUFFER_MS,
+            .filter(|token| !token.is_empty())
+            .or_else(|| {
+                previous_refresh
+                    .filter(|token| !token.is_empty())
+                    .map(str::to_string)
+            }),
+        expires: now_ms().saturating_add(lifetime_ms - buffer_ms),
         account_id: None,
         endpoint: endpoint.map(str::to_string),
         token_endpoint: Some(token_endpoint.to_string()),
@@ -1871,6 +1880,68 @@ mod tests {
             } => {
                 assert_eq!(access, "exact-access");
                 assert!(audience_mode.is_none());
+            }
+            other => panic!("oauth credential expected, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_preserves_prior_refresh_token_on_empty_string_and_keeps_short_lived_tokens_valid(
+    ) {
+        let http = ScriptedHttp::new(vec![
+            (ORIGIN_URL, 404, None, ""),
+            (
+                "https://srv.test/.well-known/oauth-protected-resource/mcp",
+                404,
+                None,
+                "",
+            ),
+            (ORIGIN_META_URL, 200, None, &json_response(&origin_meta())),
+            (
+                ORIGIN_TOKEN,
+                200,
+                None,
+                &json_response(&serde_json::json!({
+                    "access_token": "short-lived-access",
+                    "refresh_token": "",
+                    "expires_in": 300
+                })),
+            ),
+        ]);
+        let prior = AuthCredential::Oauth {
+            access: "expired".to_string(),
+            refresh: Some("prior-refresh".to_string()),
+            expires: 0,
+            account_id: None,
+            endpoint: Some(ORIGIN_URL.to_string()),
+            token_endpoint: Some(ORIGIN_TOKEN.to_string()),
+            client_id: Some("client-1".to_string()),
+            resource: None,
+            issuer: None,
+            audience_mode: None,
+            enterprise_url: None,
+        };
+        let refreshed = mcp_refresh_token(&http, &config("origin", ORIGIN_URL), &prior)
+            .await
+            .unwrap();
+        match refreshed {
+            AuthCredential::Oauth {
+                access,
+                refresh,
+                expires,
+                ..
+            } => {
+                assert_eq!(access, "short-lived-access");
+                assert_eq!(
+                    refresh.as_deref(),
+                    Some("prior-refresh"),
+                    "an empty refresh_token in the response must not wipe the prior refresh token"
+                );
+                assert!(
+                    expires > now_ms(),
+                    "a 300s access token must not be stored already-expired (expires={expires}, now={})",
+                    now_ms()
+                );
             }
             other => panic!("oauth credential expected, got {other:?}"),
         }

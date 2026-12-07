@@ -428,10 +428,10 @@ fn parse_update_options(args: &[String]) -> Option<crate::self_update::SelfUpdat
         if invocation
             .source
             .as_deref()
-            .is_some_and(|source| !pa_core::update::install::install_source_is_valid(source))
+            .is_some_and(|source| !pa_core::update::is_secure_update_url(source))
         {
             fail(
-                "--source must be an http(s) URL.",
+                "--source must be an https URL (plain http only to loopback).",
                 Some(format!("Run \"{APP_NAME} help update\" for usage.")),
             );
             return None;
@@ -1092,12 +1092,19 @@ mod update_options_tests {
         // --source requirement is checked once the install type is known).
         let invocation = parse(&["--archive", "/tmp/payload"]).unwrap();
         assert_eq!(invocation.source, None);
-        // The source must be an http(s) URL and must not appear alone.
+        // The source must be an https URL and must not appear alone.
         assert!(parse(&[
             "--archive",
             "/tmp/payload",
             "--source",
             "file:///tmp/payload"
+        ])
+        .is_none());
+        assert!(parse(&[
+            "--archive",
+            "/tmp/payload",
+            "--source",
+            "http://mirror.example.com"
         ])
         .is_none());
         assert!(parse(&["--source", "https://example.com"]).is_none());

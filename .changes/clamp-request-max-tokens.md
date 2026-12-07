@@ -1,0 +1,1 @@
+- Fixed requests (including compaction summary requests) asking for more output tokens than the model's advertised `maxTokens` ceiling: the budget now clamps to the ceiling instead of failing with a provider HarnessError (DeepSeek's 8,192 limit, discussion #4104).

@@ -325,15 +325,15 @@ mod tests {
 
         let entry = |display: bool| FileEntry::CustomMessage {
             payload: pa_types::session::CustomMessageEntry {
-                custom_type: "agent_message".to_string(),
+                custom_type: crate::custom_message::RLM_CHILD_TERMINAL_NOTICE_CUSTOM_TYPE
+                    .to_string(),
                 content: pa_types::ai::UserContent::Text(
-                    "[agent-message from child:lane]\n\nhi".to_string(),
+                    "[child-exited: no-reply child:lane]\n\nhi".to_string(),
                 ),
                 details: Some(serde_json::json!({
-                    "id": "agentmsg_t1",
-                    "message": "hi",
-                    "from": { "sessionName": "lane" },
-                    "fromRelationship": "child",
+                    "childId": "sub-1",
+                    "sessionName": "lane",
+                    "kind": "completed_without_reply",
                 })),
                 display,
                 rest: serde_json::Map::new(),
@@ -352,7 +352,7 @@ mod tests {
         match chat_entry {
             crate::chat::ChatEntry::AgentMessage(row) => {
                 assert_eq!(row.counterpart, "lane");
-                assert_eq!(row.message, "hi");
+                assert_eq!(row.message, "[child-exited: no-reply child:lane]\n\nhi");
             }
             other => panic!("agent row: {other:?}"),
         }

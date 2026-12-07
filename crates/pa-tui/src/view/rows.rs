@@ -29,6 +29,9 @@ impl AgentView {
         let mut tool_separator = false;
         while idx > 0 {
             idx -= 1;
+            if Self::renders_nothing(&self.chat[idx]) {
+                continue;
+            }
             match &self.chat[idx] {
                 ChatEntry::Assistant(message) => {
                     match self.assistant_spacing_content(message) {
@@ -39,8 +42,7 @@ impl AgentView {
                         SpacingContent::Visible => {
                             // TS `hasTrailingSpace` on the visible body (`precededByToolActivity`
                             // is the full compact set).
-                            let preceded_by_tool =
-                                idx > 0 && Self::is_compact_neighbor(&self.chat[idx - 1]);
+                            let preceded_by_tool = self.preceded_by_tool_activity(idx);
                             if tool_separator
                                 || message.has_trailing_space(self.detail, preceded_by_tool)
                             {
@@ -201,19 +203,24 @@ impl AgentView {
             ChatEntry::Tool(card) => {
                 // TS `ToolExecutionComponent`: the leading spacer rides on `shouldAddLeadingSpace`
                 // (consecutive cards stay flush).
-                let mut rows: Vec<Line> = Vec::new();
-                if self.conversation_leading(index, detail.tool_output_expanded()) {
-                    rows.push(Vec::new());
-                }
-                rows.extend(crate::tool_card::render_tool_card(
+                let card_rows = crate::tool_card::render_tool_card(
                     card,
                     self.pulse_frame,
                     detail,
                     self.detail,
+                    self.entry_edit_diffs(index),
                     &self.theme,
                     width,
                     self.show_images,
-                ));
+                );
+                // A card that renders nothing (a bare `rlm.end_turn()` cell) takes no spacer.
+                let mut rows: Vec<Line> = Vec::new();
+                if !card_rows.is_empty()
+                    && self.conversation_leading(index, detail.tool_output_expanded())
+                {
+                    rows.push(Vec::new());
+                }
+                rows.extend(card_rows);
                 rows
             }
             ChatEntry::BashExecution(card) => {
@@ -243,7 +250,6 @@ impl AgentView {
                 width,
                 self.conversation_leading(index, detail.tool_output_expanded()),
             ),
-            ChatEntry::InboxNotice(row) => self.render_inbox_notice_entry(index, row, width),
             // TS `addMessageToChat`'s user case: `Spacer(1)` when the chat is non-empty, then the
             // card.
             ChatEntry::SkillInvocation(row) => {

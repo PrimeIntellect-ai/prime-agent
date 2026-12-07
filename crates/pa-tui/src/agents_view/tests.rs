@@ -6,6 +6,7 @@
 use super::*;
 
 mod activity_lines;
+mod child_states;
 mod click_surface;
 mod cost_aggregates;
 mod delete_stop;

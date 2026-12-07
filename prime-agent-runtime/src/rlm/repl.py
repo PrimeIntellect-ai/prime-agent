@@ -7,6 +7,7 @@ next to this file. Cells execute with top-level await in one persistent
 
 from __future__ import annotations
 
+import _thread
 import ast
 import asyncio
 import codecs
@@ -32,6 +33,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from . import file_guard
 from .factory import schedule_activity
 from .bash import _kill_live_handles, _rehydrate_persistent_shells
 
@@ -147,17 +149,34 @@ def _send(event: dict[str, Any]) -> None:
     partial frame on the wire, and the next frame's bytes complete a corrupt
     line that the host answers by replacing the kernel. The interrupt path
     targets the main thread, so other threads need no mask; platforms without
-    `pthread_sigmask` cancel the task instead of raising into the write.
+    `pthread_sigmask` (Windows) park the Python SIGINT handler across the
+    write and re-deliver any deferred interrupt once the frame finishes.
     """
     data = (json.dumps(event, separators=(",", ":")) + "\n").encode()
-    mask_sigint = threading.current_thread() is threading.main_thread() and hasattr(
-        signal, "pthread_sigmask"
+    on_main = threading.current_thread() is threading.main_thread()
+    mask_sigint = on_main and hasattr(signal, "pthread_sigmask")
+    defer_sigint = (
+        on_main
+        and not mask_sigint
+        and hasattr(signal, "signal")
+        and hasattr(signal, "SIGINT")
     )
+    deferred = False
+    deferred_frame: types.FrameType | None = None
+    previous_handler: Any = None
     with _write_lock:
         view = memoryview(data)
         previous_mask = (
             signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT}) if mask_sigint else None
         )
+        if defer_sigint:
+
+            def _defer_sigint(signum: int, frame: types.FrameType | None) -> None:
+                nonlocal deferred, deferred_frame
+                deferred = True
+                deferred_frame = frame
+
+            previous_handler = signal.signal(signal.SIGINT, _defer_sigint)
         try:
             while view:
                 view = view[os.write(_protocol_fd, view) :]
@@ -169,6 +188,13 @@ def _send(event: dict[str, Any]) -> None:
         finally:
             if previous_mask is not None:
                 signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+            if defer_sigint and previous_handler is not None:
+                signal.signal(signal.SIGINT, previous_handler)
+    if deferred:
+        if callable(previous_handler):
+            previous_handler(signal.SIGINT, deferred_frame)
+        elif previous_handler is not getattr(signal, "SIG_IGN", None):
+            _thread.interrupt_main()
 
 
 def _check_payload(event: str, data: dict[str, Any]) -> None:
@@ -623,24 +649,18 @@ def _request_interrupt(target: str | None) -> None:
             return
         else:
             return
-    # SIGINT must land on the main thread, where cells execute. Windows has no
-    # signal.pthread_kill: fall back to cancelling the active task on the loop
-    # (sync-blocked cells and the finishing repr/drain cannot be broken there;
-    # best-effort parity).
+    # SIGINT must land on the main thread, where cells execute. POSIX sends it
+    # via signal.pthread_kill; Windows lacks pthread_kill, so _thread.interrupt_main
+    # trips the same main-thread _sigint_handler (breaking pure-Python sync cells,
+    # Windows time.sleep, and the finishing repr/drain while preserving
+    # _sigint_targets revalidation and snapshot/restore SIGINT parking).
     if hasattr(signal, "pthread_kill"):
         signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
-        if _loop is not None:
-            # Wake the selector so a cancel scheduled by the handler runs promptly.
-            _loop.call_soon_threadsafe(lambda: None)
-        return
-    if _loop is not None and task is not None:
-
-        def cancel_active() -> None:
-            if _active.get(rid) is task and not task.done():
-                _interrupted.add(rid)
-                task.cancel()
-
-        _loop.call_soon_threadsafe(cancel_active)
+    else:
+        _thread.interrupt_main()
+    if _loop is not None:
+        # Wake the selector so a cancel scheduled by the handler runs promptly.
+        _loop.call_soon_threadsafe(lambda: None)
 
 
 def _consume_pending_interrupt(rid: str) -> bool:
@@ -826,7 +846,8 @@ async def _handle_execute(req: dict[str, Any], ns: dict[str, Any]) -> None:
     # release: the provisioner sends it after every restore attempt
     # (a refused restore included), so arming on it would collect
     # persisted runs before the host's gates permitted any command.
-    if not req.get("runtime_bootstrap"):
+    runtime_bootstrap = bool(req.get("runtime_bootstrap"))
+    if not runtime_bootstrap:
         # The first executed command the host dispatches is the
         # factory arm's release: no restore ran (a fresh namespace)
         # or the restore already proved itself, and the host only
@@ -845,6 +866,7 @@ async def _handle_execute(req: dict[str, Any], ns: dict[str, Any]) -> None:
     execution = _CellExecution()
     cell_token = _current_cell.set(cell_id)
     execution_token = _current_cell_execution.set(execution)
+    suppress_token = file_guard.enter_suppress() if runtime_bootstrap else None
     try:
         codes, has_trailing = _compile_cell(req["code"], filename)
         assert _loop is not None
@@ -876,6 +898,8 @@ async def _handle_execute(req: dict[str, Any], ns: dict[str, Any]) -> None:
             _send(error)
         _send({"event": "done", "id": cell_id, "status": status})
     finally:
+        if suppress_token is not None:
+            file_guard.exit_suppress(suppress_token)
         execution.owner = None
         execution.finished.set()
         with _interrupt_lock:
@@ -1406,22 +1430,24 @@ async def _handle_state(req: dict[str, Any], ns: dict[str, Any]) -> None:
             # realpath resolves symlinks, so aliased paths cannot silently clobber the payload.
             if os.path.realpath(req["path"]) == os.path.realpath(req["manifest_path"]):
                 return {"error": "path and manifest_path must differ"}
-            return _snapshot_state(
+            with file_guard.suppress():
+                return _snapshot_state(
+                    ns,
+                    req["path"],
+                    req["manifest_path"],
+                    req.get("max_bytes", DEFAULT_SNAPSHOT_MAX_BYTES),
+                    req.get("max_variable_bytes", DEFAULT_SNAPSHOT_MAX_VARIABLE_BYTES),
+                    prune,
+                    committed,
+                )
+        with file_guard.suppress():
+            return _restore_state(
                 ns,
                 req["path"],
-                req["manifest_path"],
+                committed,
                 req.get("max_bytes", DEFAULT_SNAPSHOT_MAX_BYTES),
                 req.get("max_variable_bytes", DEFAULT_SNAPSHOT_MAX_VARIABLE_BYTES),
-                prune,
-                committed,
             )
-        return _restore_state(
-            ns,
-            req["path"],
-            committed,
-            req.get("max_bytes", DEFAULT_SNAPSHOT_MAX_BYTES),
-            req.get("max_variable_bytes", DEFAULT_SNAPSHOT_MAX_VARIABLE_BYTES),
-        )
 
     assert _loop is not None
     task = _loop.create_task(run())
@@ -1503,15 +1529,16 @@ def _flush_final_snapshot(ns: dict[str, Any]) -> None:
     if target is None:
         return
     try:
-        _snapshot_state(
-            ns,
-            target["path"],
-            target["manifest_path"],
-            target["max_bytes"],
-            target["max_variable_bytes"],
-            False,
-            None,
-        )
+        with file_guard.suppress():
+            _snapshot_state(
+                ns,
+                target["path"],
+                target["manifest_path"],
+                target["max_bytes"],
+                target["max_variable_bytes"],
+                False,
+                None,
+            )
     except BaseException:  # noqa: BLE001 - never block or crash the shutdown path
         pass
 
@@ -1693,27 +1720,15 @@ def _cap_bash_activity_frame(frame: dict[str, Any]) -> None:
     from the oldest end: a tail keeps its newest lines, a list keeps its
     newest rows.
     """
+    from .bash import _cap_activity_rows, _cap_tail_text
+
     tail = frame.get("tail")
     if isinstance(tail, str):
-        while len(json.dumps(frame)) > 16_384:
-            excess = len(json.dumps(frame)) - 16_384
-            keep = max(0, len(tail) - excess // 6 - 1)
-            if keep >= len(tail):
-                # The frame cannot fit no matter how the payload shrinks
-                # (oversized request metadata): emit the smallest frame
-                # instead of looping forever on the reader thread.
-                frame["tail"] = ""
-                break
-            tail = tail[-keep:] if keep else ""
-            frame["tail"] = tail
+        frame["tail"] = _cap_tail_text(frame, tail, min_keep=0)
         return
     rows = frame.get("activities")
-    while len(json.dumps(frame)) > 16_384 and isinstance(rows, list) and len(rows) > 1:
-        victim = next(
-            (index for index, row in enumerate(rows) if row.get("status") != "running"),
-            0,
-        )
-        rows.pop(victim)
+    if isinstance(rows, list):
+        _cap_activity_rows(frame, rows)
 
 
 
@@ -2005,6 +2020,7 @@ def main() -> None:
     if hasattr(signal, "pthread_sigmask"):
         signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
     signal.signal(signal.SIGINT, _sigint_handler)
+    file_guard.install()
     threading.Thread(target=_read_requests, args=(stdin_fd, queue), daemon=True).start()
 
     _send({"event": "ready", "protocol": PROTOCOL_VERSION, "python": platform.python_version()})

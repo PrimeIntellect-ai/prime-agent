@@ -177,26 +177,29 @@ fn now_ms_x1000() -> u64 {
         .saturating_mul(1000)
 }
 
-fn next_report_seq() -> u64 {
-    let floor = now_ms_x1000();
-    let mut current = REPORT_SEQ.load(Ordering::Relaxed);
+fn next_report_seq_with(seq: &AtomicU64, floor: u64) -> u64 {
+    let mut current = seq.load(Ordering::Relaxed);
     if current == 0 {
         // First use this process: seed at the floor. The CAS loser must
         // ADVANCE through the same loop as everyone else — returning
         // `seeded + 1` without storing it let the next caller mint the
         // same value (a duplicate seq herdr may drop).
-        match REPORT_SEQ.compare_exchange(0, floor, Ordering::Relaxed, Ordering::Relaxed) {
+        match seq.compare_exchange(0, floor, Ordering::Relaxed, Ordering::Relaxed) {
             Ok(_) => return floor,
             Err(seeded) => current = seeded,
         }
     }
     loop {
         let next = (current + 1).max(floor);
-        match REPORT_SEQ.compare_exchange(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+        match seq.compare_exchange(current, next, Ordering::Relaxed, Ordering::Relaxed) {
             Ok(_) => return next,
             Err(seen) => current = seen,
         }
     }
+}
+
+fn next_report_seq() -> u64 {
+    next_report_seq_with(&REPORT_SEQ, now_ms_x1000())
 }
 
 /// One pending report: the latest state wins (the TS single-slot queue —
@@ -1092,13 +1095,46 @@ mod tests {
 
     #[test]
     fn the_seq_never_restarts_below_a_used_value() {
-        // The process-global seq is monotonic and floor-clamped: within
-        // one test run the successive values strictly increase.
+        // Deterministic seed, backward wall-clock immunity, and forward floor
+        // clamping on an isolated atomic (immune to sibling test threads and
+        // non-monotonic SystemTime adjustments).
+        let isolated = AtomicU64::new(0);
+        assert_eq!(next_report_seq_with(&isolated, 5_000), 5_000);
+        // Wall clock stepping backwards never lowers the sequence.
+        assert_eq!(next_report_seq_with(&isolated, 4_000), 5_001);
+        assert_eq!(next_report_seq_with(&isolated, 5_000), 5_002);
+        // A higher wall-clock floor jumps cleanly forward without colliding.
+        assert_eq!(next_report_seq_with(&isolated, 9_000), 9_000);
+        assert_eq!(next_report_seq_with(&isolated, 9_000), 9_001);
+
+        // Concurrent callers on an unseeded counter never collide and strictly
+        // increase past the seed floor.
+        let shared = std::sync::Arc::new(AtomicU64::new(0));
+        let mut threads = Vec::new();
+        for _ in 0..4 {
+            let shared = std::sync::Arc::clone(&shared);
+            threads.push(std::thread::spawn(move || {
+                (0..128)
+                    .map(|_| next_report_seq_with(&shared, 10_000))
+                    .collect::<Vec<_>>()
+            }));
+        }
+        let mut all: Vec<u64> = threads
+            .into_iter()
+            .flat_map(|handle| handle.join().unwrap())
+            .collect();
+        all.sort_unstable();
+        assert_eq!(all.first().copied(), Some(10_000));
+        assert!(all.windows(2).all(|pair| pair[0] < pair[1]));
+
+        // Process-global seq remains strictly monotonic across successive calls.
         let first = next_report_seq();
         let second = next_report_seq();
         let third = next_report_seq();
-        assert!(first < second && second < third, "{first} {second} {third}");
-        assert!(first >= now_ms_x1000() - 1, "seeded at now_ms*1000");
+        assert!(
+            first > 0 && first < second && second < third,
+            "{first} {second} {third}"
+        );
     }
 
     /// A fake Herdr socket: one listener that records every request line

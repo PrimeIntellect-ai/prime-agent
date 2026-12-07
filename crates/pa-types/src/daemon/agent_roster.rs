@@ -131,10 +131,109 @@ pub struct SessionActivityOptions {
     pub idle_label: String,
 }
 
+/// Parent-tracked child outcome projected onto a subagent's roster summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChildOutcomeSummary {
+    /// `"running"` | `"completed"` | `"error"` | `"cancelled"`.
+    pub task_state: String,
+    pub replied_since_task: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl ChildOutcomeSummary {
+    /// Stamp the canonical camelCase child-outcome fields onto a roster summary object.
+    pub fn stamp_onto_summary(&self, object: &mut JsonMap) {
+        object.insert(
+            "taskState".to_string(),
+            Value::String(self.task_state.clone()),
+        );
+        object.insert(
+            "repliedSinceTask".to_string(),
+            Value::Bool(self.replied_since_task),
+        );
+        match &self.answer_preview {
+            Some(preview) => {
+                object.insert("answerPreview".to_string(), Value::String(preview.clone()));
+            }
+            None => {
+                object.remove("answerPreview");
+            }
+        }
+        match &self.error {
+            Some(error) => {
+                object.insert("error".to_string(), Value::String(error.clone()));
+            }
+            None => {
+                object.remove("error");
+            }
+        }
+    }
+}
+
+/// Child-specific outcome derived from the shared activity table and the
+/// projected camelCase wire fields (`taskState`, `repliedSinceTask`,
+/// `answerPreview`, `error`, plus `workerState == "failed"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChildRosterOutcome {
+    Running,
+    Completed { answer_preview: Option<String> },
+    Error { detail: Option<String> },
+    Cancelled { detail: Option<String> },
+}
+
+/// Structured child state derived from the one activity table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildRosterState {
+    pub outcome: ChildRosterOutcome,
+    pub replied_since_task: Option<bool>,
+}
+
+fn non_empty_summary_str<'a>(summary: &'a Value, name: &str) -> Option<&'a str> {
+    summary
+        .get(name)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+/// The single live-running branch check shared by [`session_activity_detail`]
+/// and [`classify_child_roster_state`] so the two can never disagree on running.
+fn live_running_activity(summary: &Value) -> Option<&'static str> {
+    let active = |name: &str| summary.get(name).and_then(Value::as_bool) == Some(true);
+    if active("isCompacting") {
+        return Some("compacting");
+    }
+    if active("isStreaming") {
+        return Some(if active("isRunningTools") {
+            "running tools"
+        } else {
+            "thinking"
+        });
+    }
+    if active("isRunningTools") {
+        return Some("running tools");
+    }
+    if active("isBashRunning") {
+        return Some("running bash");
+    }
+    if active("hasRunningSubagents") {
+        return Some("subagents running");
+    }
+    if summary.get("activity").and_then(Value::as_str) == Some("working") {
+        return Some("working");
+    }
+    None
+}
+
 /// The one activity branch table: what a session is doing right now, read from the wire summary's
-/// runtime flags. The agents view status label and the CLI sessions table activity column both
-/// derive from it. The TS action branch rides with the agents-view port (roster rows carry an empty
-/// action snapshot); `statusLabel` and `lastHeardFromAt` stay with the caller.
+/// runtime flags and projected child-outcome fields. The agents view and the CLI sessions table
+/// both derive from it. The TS action branch rides with the agents-view port (roster rows carry an
+/// empty action snapshot); `statusLabel` and `lastHeardFromAt` stay with the caller.
+#[must_use]
 pub fn session_activity_detail(summary: &Value, options: &SessionActivityOptions) -> String {
     let str_field = |name: &str| summary.get(name).and_then(Value::as_str);
     let active = |name: &str| summary.get(name).and_then(Value::as_bool) == Some(true);
@@ -145,61 +244,75 @@ pub fn session_activity_detail(summary: &Value, options: &SessionActivityOptions
             return worker_state.to_string();
         }
     }
-    if summary
-        .get("isCompacting")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return "compacting".to_string();
-    }
-    if summary
-        .get("isStreaming")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return if active("isRunningTools") {
-            "running tools"
-        } else {
-            "thinking"
+    if let Some(running) = live_running_activity(summary) {
+        if running != "working" {
+            return running.to_string();
         }
-        .to_string();
-    }
-    // Tool/bash activity classifies the session as running; the label must
-    // agree with that classification instead of claiming it needs input.
-    if active("isRunningTools") {
-        return "running tools".to_string();
-    }
-    if active("isBashRunning") {
-        return "running bash".to_string();
-    }
-    // The session's own turn ended, but its subagents still work: the
-    // worker reports `activity: "working"` for it, and the label says why.
-    if active("hasRunningSubagents") {
-        return "subagents running".to_string();
     }
     if str_field("lifecycle") == Some("archived") {
         return "archived".to_string();
     }
-    if summary
-        .get("hasActiveHeartbeat")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
+    if active("hasActiveHeartbeat") {
         return options.heartbeat_label.clone();
-    }
-    if str_field("runtimeKind") == Some("subagent") && active("repliedSinceTask") {
-        return "replied".to_string();
     }
     if str_field("activity") == Some("working") {
         return "working".to_string();
     }
+    if str_field("taskState") == Some("running") {
+        return "running".to_string();
+    }
     if str_field("taskState") == Some("error") {
         return "error".to_string();
+    }
+    if str_field("taskState") == Some("cancelled") {
+        return "cancelled".to_string();
+    }
+    if str_field("runtimeKind") == Some("subagent") && active("repliedSinceTask") {
+        return "replied".to_string();
     }
     if str_field("taskState") == Some("completed") {
         return "completed".to_string();
     }
     options.idle_label.clone()
+}
+
+/// Classify a spawned child's projected roster summary using the same activity
+/// table as [`session_activity_detail`]. Reads only the daemon's projected
+/// camelCase wire fields (`taskState`, `repliedSinceTask`, `answerPreview`,
+/// `error`) plus `workerState == "failed"`.
+#[must_use]
+pub fn classify_child_roster_state(summary: &Value) -> Option<ChildRosterState> {
+    let task_state = non_empty_summary_str(summary, "taskState");
+    let replied_since_task = summary.get("repliedSinceTask").and_then(Value::as_bool);
+    let answer_preview = non_empty_summary_str(summary, "answerPreview").map(str::to_string);
+    let error = non_empty_summary_str(summary, "error").map(str::to_string);
+    let worker_failed = non_empty_summary_str(summary, "workerState") == Some("failed");
+
+    if task_state == Some("running") {
+        return Some(ChildRosterState {
+            outcome: ChildRosterOutcome::Running,
+            replied_since_task,
+        });
+    }
+    if live_running_activity(summary).is_some()
+        && (task_state.is_some() || answer_preview.is_some() || error.is_some())
+    {
+        return Some(ChildRosterState {
+            outcome: ChildRosterOutcome::Running,
+            replied_since_task,
+        });
+    }
+    let outcome = match task_state {
+        Some("completed") => ChildRosterOutcome::Completed { answer_preview },
+        Some("error") => ChildRosterOutcome::Error { detail: error },
+        Some("cancelled") => ChildRosterOutcome::Cancelled { detail: error },
+        _ if worker_failed => ChildRosterOutcome::Error { detail: error },
+        _ => return None,
+    };
+    Some(ChildRosterState {
+        outcome,
+        replied_since_task,
+    })
 }
 
 /// One roster entry: the slim session summary with the supervisor's classification;
@@ -405,5 +518,92 @@ mod tests {
         assert!(slim.get("streamingMessage").is_none());
         assert!(slim.get("sessionActions").is_none());
         assert!(slim.get("diagnostics").is_none());
+    }
+
+    #[test]
+    fn child_outcome_stamp_and_activity_table_stay_in_sync() {
+        let options = SessionActivityOptions {
+            heartbeat_label: "heartbeat".to_string(),
+            idle_label: String::new(),
+        };
+        let mut summary = activity_summary(json!({
+            "runtimeKind": "subagent",
+            "rlmChildId": "c1",
+        }));
+
+        // Running child with prior stale fields clears them and classifies Running in both tables.
+        let running = ChildOutcomeSummary {
+            task_state: "running".to_string(),
+            replied_since_task: false,
+            answer_preview: None,
+            error: None,
+        };
+        running.stamp_onto_summary(summary.as_object_mut().unwrap());
+        assert_eq!(session_activity_detail(&summary, &options), "running");
+        assert_eq!(
+            classify_child_roster_state(&summary),
+            Some(ChildRosterState {
+                outcome: ChildRosterOutcome::Running,
+                replied_since_task: Some(false),
+            })
+        );
+
+        // Completed with answer and explicit reply.
+        let done = ChildOutcomeSummary {
+            task_state: "completed".to_string(),
+            replied_since_task: true,
+            answer_preview: Some("3 files checked".to_string()),
+            error: None,
+        };
+        done.stamp_onto_summary(summary.as_object_mut().unwrap());
+        assert_eq!(session_activity_detail(&summary, &options), "replied");
+        assert_eq!(
+            classify_child_roster_state(&summary),
+            Some(ChildRosterState {
+                outcome: ChildRosterOutcome::Completed {
+                    answer_preview: Some("3 files checked".to_string()),
+                },
+                replied_since_task: Some(true),
+            })
+        );
+
+        // Error takes precedence over replied in session_activity_detail too.
+        let failed = ChildOutcomeSummary {
+            task_state: "error".to_string(),
+            replied_since_task: true,
+            answer_preview: None,
+            error: Some("provider 500".to_string()),
+        };
+        failed.stamp_onto_summary(summary.as_object_mut().unwrap());
+        assert!(summary.get("answerPreview").is_none());
+        assert_eq!(session_activity_detail(&summary, &options), "error");
+        assert_eq!(
+            classify_child_roster_state(&summary),
+            Some(ChildRosterState {
+                outcome: ChildRosterOutcome::Error {
+                    detail: Some("provider 500".to_string()),
+                },
+                replied_since_task: Some(true),
+            })
+        );
+
+        // Cancelled maps consistently in both tables.
+        let cancelled = ChildOutcomeSummary {
+            task_state: "cancelled".to_string(),
+            replied_since_task: false,
+            answer_preview: None,
+            error: Some("cancelled by parent".to_string()),
+        };
+        cancelled.stamp_onto_summary(summary.as_object_mut().unwrap());
+        assert_eq!(session_activity_detail(&summary, &options), "cancelled");
+        assert_eq!(
+            classify_child_roster_state(&summary),
+            Some(ChildRosterState {
+                outcome: ChildRosterOutcome::Cancelled {
+                    detail: Some("cancelled by parent".to_string()),
+                },
+                replied_since_task: Some(false),
+            })
+        );
     }
 }

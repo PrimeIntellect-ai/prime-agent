@@ -217,7 +217,14 @@ impl AgentSessionEngine {
         let Some(binding) = self.kernel_cron_binding() else {
             return;
         };
-        for job in wiring.store.list() {
+        let jobs = match wiring.store.try_list() {
+            Ok(jobs) => jobs,
+            Err(error) => {
+                eprintln!("failed to read cron store while cancelling goal wake job: {error}");
+                return;
+            }
+        };
+        for job in jobs {
             if job.status != pa_core::cron::JobStatus::Active
                 || !matches!(
                     job.label.as_deref(),

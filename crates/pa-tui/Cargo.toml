@@ -33,6 +33,7 @@ uuid = { version = "1", features = ["v4"] }
 [[bin]]
 name = "pa-tui-replay"
 path = "src/bin/pa-tui-replay.rs"
+test = false
 
 [dev-dependencies]
 tempfile = "3"

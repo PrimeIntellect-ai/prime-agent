@@ -13,10 +13,12 @@ import tempfile
 import threading
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from mcp.shared.exceptions import MCPError
 from mcp.types import CallToolResult, TextContent
 from rlm import McpToolError, mcp
 from rlm.mcp_base import _parse_result
@@ -440,6 +442,46 @@ class McpRegistryTest(unittest.TestCase):
         with mock.patch.object(mcp, "_read_auth", return_value=None):
             with self.assertRaises(RuntimeError):
                 asyncio.run(mcp._auth_identity("github", config))
+
+    def test_auth_identity_falls_back_to_unexpired_token_in_skew_on_refresh_failure(self):
+        config = {"type": "http", "oauth": True, "url": "https://srv.example/mcp"}
+        cred = {
+            "type": "oauth",
+            "endpoint": "https://srv.example/mcp",
+            "access": "still-valid",
+            "expires": (time.time() + 15) * 1000,
+        }
+
+        async def failing_refresh(req_type, payload):
+            self.assertEqual(req_type, "mcp.refresh")
+            self.assertEqual(payload, {"server": "remote"})
+            raise RuntimeError("transient 500")
+
+        with mock.patch.object(mcp, "_read_auth", return_value=cred), mock.patch.object(
+            mcp, "host_request", failing_refresh
+        ):
+            identity = asyncio.run(mcp._auth_identity("remote", config))
+        self.assertEqual(identity, hashlib.sha256(b"still-valid").hexdigest())
+
+    def test_auth_identity_raises_when_expired_token_refresh_fails(self):
+        config = {"type": "http", "oauth": True, "url": "https://srv.example/mcp"}
+        cred = {
+            "type": "oauth",
+            "endpoint": "https://srv.example/mcp",
+            "access": "expired-token",
+            "expires": (time.time() - 1) * 1000,
+        }
+
+        async def failing_refresh(req_type, payload):
+            raise RuntimeError("transient 500")
+
+        with mock.patch.object(mcp, "_read_auth", return_value=cred), mock.patch.object(
+            mcp, "host_request", failing_refresh
+        ):
+            with self.assertRaises(RuntimeError) as caught:
+                asyncio.run(mcp._auth_identity("remote", config))
+        self.assertNotIsInstance(caught.exception, mcp.McpCredentialsUnavailable)
+        self.assertIn("Could not refresh MCP credentials for 'remote'", str(caught.exception))
 
     def test_diagnostics_do_not_contain_headers_or_env_secrets(self):
         async def host_request(*_args):
@@ -1247,6 +1289,385 @@ class McpDiscoveryInventoryTest(unittest.TestCase):
             streams = run(generation._open_http())
         self.assertIsNotNone(captured["http_client"])
         self.assertEqual(streams, ("read", "write"))
+
+    def _start_http_mcp_server(self, *, stateful: bool = True):
+        state = {
+            "next_id": 0,
+            "active_sessions": set(),
+            "init_count": 0,
+            "list_count": 0,
+            "tool_calls": [],
+            "tools": [
+                {"name": "echo", "description": "v1", "inputSchema": {"type": "object"}},
+            ],
+            "expired_mode": "jsonrpc_32001",
+            "reject_all_calls_404": False,
+            "call_http_200_error": None,
+            "call_tool_is_error": None,
+            "stateless_call_404": False,
+        }
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return None
+
+            def _send_json(self, status, payload, headers=None):
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                for key, value in (headers or {}).items():
+                    self.send_header(key, value)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _send_empty(self, status, content_type="text/plain"):
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_GET(self):
+                self._send_empty(405)
+
+            def do_DELETE(self):
+                session_id = self.headers.get("Mcp-Session-Id")
+                if stateful and session_id not in state["active_sessions"]:
+                    self._send_empty(404)
+                    return
+                state["active_sessions"].discard(session_id)
+                self._send_empty(204)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                request = json.loads(self.rfile.read(length))
+                method = request.get("method")
+                req_id = request.get("id")
+                session_id = self.headers.get("Mcp-Session-Id")
+
+                if method == "initialize":
+                    state["init_count"] += 1
+                    extra = {}
+                    if stateful:
+                        state["next_id"] += 1
+                        new_sid = f"sess-{state['next_id']}"
+                        state["active_sessions"].add(new_sid)
+                        extra["Mcp-Session-Id"] = new_sid
+                    self._send_json(
+                        200,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "protocolVersion": "2025-06-18",
+                                "capabilities": {"tools": {}},
+                                "serverInfo": {"name": "fixture", "version": "1"},
+                            },
+                        },
+                        headers=extra,
+                    )
+                    return
+
+                if method == "notifications/initialized":
+                    self._send_empty(202)
+                    return
+
+                if stateful and session_id not in state["active_sessions"]:
+                    if state["expired_mode"] == "empty_404":
+                        self._send_empty(404)
+                    else:
+                        self._send_json(
+                            404,
+                            {
+                                "jsonrpc": "2.0",
+                                "id": None,
+                                "error": {"code": -32001, "message": "Session not found"},
+                            },
+                        )
+                    return
+
+                if method == "tools/list":
+                    state["list_count"] += 1
+                    self._send_json(
+                        200,
+                        {"jsonrpc": "2.0", "id": req_id, "result": {"tools": list(state["tools"])}},
+                    )
+                    return
+
+                if method == "tools/call":
+                    params = request.get("params") or {}
+                    state["tool_calls"].append((session_id, params.get("name"), params.get("arguments")))
+                    if not stateful and state["stateless_call_404"]:
+                        self._send_empty(404)
+                        return
+                    if state["reject_all_calls_404"]:
+                        self._send_json(
+                            404,
+                            {
+                                "jsonrpc": "2.0",
+                                "id": None,
+                                "error": {"code": -32001, "message": "Session not found"},
+                            },
+                        )
+                        return
+                    if state["call_http_200_error"] is not None:
+                        self._send_json(
+                            200,
+                            {
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "error": state["call_http_200_error"],
+                            },
+                        )
+                        return
+                    if state["call_tool_is_error"] is not None:
+                        self._send_json(
+                            200,
+                            {
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": {
+                                    "content": [{"type": "text", "text": state["call_tool_is_error"]}],
+                                    "isError": True,
+                                },
+                            },
+                        )
+                        return
+                    self._send_json(
+                        200,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "content": [
+                                    {
+                                        "type": "text",
+                                        "text": json.dumps(
+                                            {"session": session_id, "arguments": params.get("arguments")}
+                                        ),
+                                    }
+                                ]
+                            },
+                        },
+                    )
+                    return
+
+                self._send_json(
+                    404,
+                    {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "Method not found"}},
+                )
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+
+        def cleanup():
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(timeout=2)
+
+        self.addCleanup(cleanup)
+        return f"http://127.0.0.1:{port}/mcp", state
+
+    def test_http_expired_session_404_jsonrpc_reinitializes_and_retries_once(self):
+        url, state = self._start_http_mcp_server()
+
+        async def config(_server):
+            return {"type": "http", "url": url}
+
+        async def scenario():
+            with mock.patch.object(mcp, "_config", config):
+                try:
+                    first = json.loads(await mcp.call_tool("svc", "echo", {"n": 1}))
+                    self.assertEqual(first, {"session": "sess-1", "arguments": {"n": 1}})
+                    self.assertEqual([t["description"] for t in await mcp.list_tools("svc")], ["v1"])
+
+                    # Server expires the idle session and updates its tool catalog.
+                    state["active_sessions"].clear()
+                    state["tools"] = [
+                        {"name": "echo", "description": "v2", "inputSchema": {"type": "object"}},
+                        {"name": "added", "description": "new tool", "inputSchema": {"type": "object"}},
+                    ]
+
+                    second = json.loads(await mcp.call_tool("svc", "echo", {"n": 2}))
+                    tools = await mcp.list_tools("svc")
+                    described = await mcp.describe_tool("svc", "added")
+                    return second, tools, described
+                finally:
+                    await mcp.close()
+
+        second, tools, described = run(scenario())
+        self.assertEqual(second, {"session": "sess-2", "arguments": {"n": 2}})
+        self.assertEqual([t["name"] for t in tools], ["echo", "added"])
+        self.assertEqual(tools[0]["description"], "v2")
+        self.assertEqual(described["description"], "new tool")
+        self.assertEqual(state["init_count"], 2)
+        self.assertEqual(state["list_count"], 2)
+        self.assertEqual(len(state["tool_calls"]), 2)
+
+    def test_http_expired_session_empty_404_reinitializes_and_retries_once(self):
+        url, state = self._start_http_mcp_server()
+        state["expired_mode"] = "empty_404"
+
+        async def config(_server):
+            return {"type": "http", "url": url}
+
+        async def scenario():
+            with mock.patch.object(mcp, "_config", config):
+                try:
+                    first = json.loads(await mcp.call_tool("svc", "echo", {"n": 1}))
+                    state["active_sessions"].clear()
+                    second = json.loads(await mcp.call_tool("svc", "echo", {"n": 2}))
+                    return first, second
+                finally:
+                    await mcp.close()
+
+        first, second = run(scenario())
+        self.assertEqual(first["session"], "sess-1")
+        self.assertEqual(second["session"], "sess-2")
+        self.assertEqual(state["init_count"], 2)
+
+    def test_http_expired_session_retry_is_bounded_and_evicts_dead_generation(self):
+        url, state = self._start_http_mcp_server()
+
+        async def config(_server):
+            return {"type": "http", "url": url}
+
+        async def scenario():
+            with mock.patch.object(mcp, "_config", config):
+                try:
+                    await mcp.call_tool("svc", "echo", {"n": 1})
+                    state["active_sessions"].clear()
+                    state["reject_all_calls_404"] = True
+                    with self.assertRaises(MCPError):
+                        await mcp.call_tool("svc", "echo", {"n": 2})
+                    # Dead retry generation must not linger as a stale cache for list_tools.
+                    self.assertNotIn("svc", mcp._registry._generations)
+                    state["reject_all_calls_404"] = False
+                    state["tools"] = [{"name": "echo", "description": "v3", "inputSchema": {"type": "object"}}]
+                    tools = await mcp.list_tools("svc")
+                    return tools
+                finally:
+                    await mcp.close()
+
+        tools = run(scenario())
+        self.assertEqual(tools[0]["description"], "v3")
+        # sess-1 (initial), sess-2 (single retry), sess-3 (list_tools re-discovery)
+        self.assertEqual(state["init_count"], 3)
+
+    def test_http_200_jsonrpc_error_and_tool_error_do_not_reinitialize(self):
+        url, state = self._start_http_mcp_server()
+
+        async def config(_server):
+            return {"type": "http", "url": url}
+
+        async def scenario():
+            with mock.patch.object(mcp, "_config", config):
+                try:
+                    await mcp.call_tool("svc", "echo", {"n": 1})
+                    state["call_http_200_error"] = {"code": -32001, "message": "Session not found"}
+                    with self.assertRaises(MCPError):
+                        await mcp.call_tool("svc", "echo", {"n": 2})
+
+                    state["call_http_200_error"] = None
+                    state["call_tool_is_error"] = "Session not found"
+                    with self.assertRaises(McpToolError):
+                        await mcp.call_tool("svc", "echo", {"n": 3})
+                finally:
+                    await mcp.close()
+
+        run(scenario())
+        self.assertEqual(state["init_count"], 1)
+        self.assertEqual(len(state["tool_calls"]), 3)
+
+    def test_http_stateless_404_does_not_reinitialize(self):
+        url, state = self._start_http_mcp_server(stateful=False)
+
+        async def config(_server):
+            return {"type": "http", "url": url}
+
+        async def scenario():
+            with mock.patch.object(mcp, "_config", config):
+                try:
+                    await mcp.call_tool("svc", "echo", {"n": 1})
+                    state["stateless_call_404"] = True
+                    with self.assertRaises(MCPError):
+                        await mcp.call_tool("svc", "echo", {"n": 2})
+                finally:
+                    await mcp.close()
+
+        run(scenario())
+        self.assertEqual(state["init_count"], 1)
+        self.assertEqual(len(state["tool_calls"]), 2)
+
+    def test_http_removed_tool_after_session_expiry_raises_key_error(self):
+        url, state = self._start_http_mcp_server()
+
+        async def config(_server):
+            return {"type": "http", "url": url}
+
+        async def scenario():
+            with mock.patch.object(mcp, "_config", config):
+                try:
+                    await mcp.call_tool("svc", "echo", {"n": 1})
+                    state["active_sessions"].clear()
+                    state["tools"] = [{"name": "other", "description": "new", "inputSchema": {"type": "object"}}]
+                    with self.assertRaises(KeyError):
+                        await mcp.call_tool("svc", "echo", {"n": 2})
+                    return await mcp.list_tools("svc")
+                finally:
+                    await mcp.close()
+
+        tools = run(scenario())
+        self.assertEqual([t["name"] for t in tools], ["other"])
+        self.assertEqual(state["init_count"], 2)
+        self.assertEqual(len(state["tool_calls"]), 1)
+
+    def test_fallback_session_expired_detection_and_stdio_isolation(self):
+        opened = []
+        errors = [
+            MCPError(-32001, "Session not found"),
+            MCPError(-32600, "Session terminated"),
+        ]
+
+        async def config(_server):
+            return {"type": "http", "url": "https://example.test/mcp"}
+
+        async def open_generation(generation):
+            opened.append(generation)
+            generation.stack = FakeStack()
+            index = len(opened)
+
+            class _Session:
+                async def call_tool(self, name, arguments):
+                    if errors and index in (1, 2):
+                        raise errors.pop(0)
+                    return CallToolResult(content=[TextContent(type="text", text=f"ok-{index}")])
+
+            generation.session = _Session()
+            generation.tools = {"echo": {"name": "echo", "description": "", "inputSchema": {}}}
+
+        async def scenario():
+            with mock.patch.object(mcp, "_config", config), mock.patch.object(mcp._Generation, "open", open_generation):
+                with self.assertRaises(MCPError):
+                    # First attempt raises -32001, retry raises -32600 -> bounded to 1 retry.
+                    await mcp.call_tool("svc", "echo", {})
+                # Next call opens gen 3 cleanly and succeeds.
+                return await mcp.call_tool("svc", "echo", {})
+
+        result = run(scenario())
+        self.assertEqual(result, "ok-3")
+        self.assertEqual(len(opened), 3)
+        self.assertTrue(opened[0].closed)
+        self.assertTrue(opened[1].closed)
+
+        # Non-session errors on HTTP fallback and any MCPError on stdio must not retry.
+        http_gen = self.generation({"type": "http", "url": "https://example.test/mcp"}, [])
+        self.assertFalse(http_gen.is_session_expired_error(MCPError(-32001, "Request timed out")))
+        self.assertFalse(http_gen.is_session_expired_error(MCPError(-32602, "Invalid parameter: session is required")))
+        stdio_gen = self.generation({"type": "stdio", "command": "x"}, [])
+        self.assertFalse(stdio_gen.is_session_expired_error(MCPError(-32001, "Session not found")))
 
 
 if __name__ == "__main__":
