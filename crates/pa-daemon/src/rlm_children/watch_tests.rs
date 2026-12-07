@@ -2449,10 +2449,10 @@ async fn collect_wait_any_without_selected_targets_returns_before_the_timeout() 
     );
 }
 
-/// `wait_any=true` answers an already-settled child without blocking
-/// behind a stalled sibling worker: the cached settlement check runs
-/// before any refresh, and every refresh inside the wait loop is bounded
-/// by the collect deadline.
+/// `wait_any=true` answers an already-settled child at once from its
+/// cached settlement: the wait loop checks the cached run state before
+/// it parks and never polls the workers, so a selected sibling whose
+/// worker never answers cannot hold the return.
 #[tokio::test]
 async fn collect_wait_any_answers_a_settled_child_behind_a_stalled_worker() {
     let running_a = Arc::new(AtomicBool::new(false));
@@ -2484,122 +2484,6 @@ async fn collect_wait_any_answers_a_settled_child_behind_a_stalled_worker() {
     assert_eq!(by_id("sub-a").status, "done");
     assert!(by_id("sub-a").settled);
     assert_eq!(by_id("sub-b").status, "running");
-}
-
-/// The post-settlement answer recovery is bounded: a settled child whose
-/// worker never answers must not hold the `wait_any` return until the
-/// collect deadline — the recovery budget cuts the re-read and the row
-/// keeps its snapshot (a later collect retries the recovery).
-#[tokio::test]
-async fn collect_wait_any_bounds_the_answer_recovery_behind_a_stalled_worker() {
-    let (sessions, _stall_reads) = sessions_with_independent_children(vec![], &["stall-a"]).await;
-    push_flagged_child(&sessions, "sub-a", "stall-a").await;
-    // Settled with no answer captured, and its worker never answers a
-    // get_state round trip.
-    sessions.settle_test_child("stall-a").await;
-
-    let started = Instant::now();
-    let results = sessions
-        .collect(vec!["sub-a".to_string()], 10_000, true)
-        .await
-        .expect("collect wait_any bounded recovery");
-    assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "wait_any waited {:?} for a stalled answer recovery instead of returning on the settlement",
-        started.elapsed()
-    );
-    let row = results
-        .iter()
-        .find(|row| row.rlm_child_id == "sub-a")
-        .expect("sub-a row");
-    assert_eq!(row.status, "done");
-    assert!(row.settled);
-}
-
-/// A settled child whose answer capture missed (the settle verdict landed
-/// before the worker's answer hand-off, and the watcher already exited)
-/// recovers its answer on a `wait_any` collect: the cached-settlement
-/// return re-reads settled rows that still lack an answer.
-#[tokio::test]
-async fn collect_wait_any_recovers_a_missed_answer_capture() {
-    let running_a = Arc::new(AtomicBool::new(false));
-    let (sessions, _stall_reads) =
-        sessions_with_independent_children(vec![("wait-a", Arc::clone(&running_a))], &[]).await;
-    push_flagged_child(&sessions, "sub-a", "wait-a").await;
-    // Settled with no answer captured.
-    sessions.settle_test_child("wait-a").await;
-
-    let results = sessions
-        .collect(vec!["sub-a".to_string()], 2_000, true)
-        .await
-        .expect("collect wait_any answer recovery");
-    let row = results
-        .iter()
-        .find(|row| row.rlm_child_id == "sub-a")
-        .expect("sub-a row");
-    assert_eq!(row.status, "done");
-    assert!(row.settled);
-    assert_eq!(
-        row.answer_preview.as_deref(),
-        Some("the child final answer")
-    );
-}
-
-/// A settlement landing MID-REFRESH interrupts the refresh pass: the
-/// settle wake arms before the pass and races it, so a stalled worker's
-/// `get_state` round trip cannot hold the first-settlement return.
-#[tokio::test]
-async fn collect_wait_any_wakes_from_a_stalled_refresh_on_a_siblings_settlement() {
-    let running_b = Arc::new(AtomicBool::new(true));
-    let (sessions, stall_reads) =
-        sessions_with_independent_children(vec![("wait-b", Arc::clone(&running_b))], &["stall-a"])
-            .await;
-    push_flagged_child(&sessions, "sub-a", "stall-a").await;
-    push_flagged_child(&sessions, "sub-b", "wait-b").await;
-
-    let mut collect = {
-        let sessions = sessions.clone();
-        tokio::spawn(async move {
-            sessions
-                .collect(vec!["sub-a".to_string(), "sub-b".to_string()], 10_000, true)
-                .await
-                .expect("collect wait_any mid-refresh wake")
-        })
-    };
-    // Wait until the collect is provably blocked inside sub-a's stalled
-    // get_state round trip (the fake counts the read it never answers)
-    // before settling sub-b: the armed settle wake must interrupt that
-    // in-flight refresh, not a pre-refresh settlement check.
-    let stalled_at = Instant::now() + Duration::from_secs(5);
-    while stall_reads.load(Ordering::SeqCst) == 0 {
-        assert!(
-            Instant::now() < stalled_at,
-            "the collect never reached the stalled refresh"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    running_b.store(false, Ordering::SeqCst);
-    sessions.settle_test_child("wait-b").await;
-
-    let woken = Instant::now();
-    let results = tokio::time::timeout(Duration::from_secs(2), &mut collect)
-        .await
-        .expect("the mid-refresh settlement must wake the collect")
-        .expect("collect wait_any mid-refresh wake");
-    assert!(
-        woken.elapsed() < Duration::from_secs(1),
-        "wait_any waited {:?} behind a stalled refresh after a selected child settled",
-        woken.elapsed()
-    );
-    let by_id = |id: &str| {
-        results
-            .iter()
-            .find(|row| row.rlm_child_id == id)
-            .unwrap_or_else(|| panic!("missing {id} in {results:?}"))
-    };
-    assert_eq!(by_id("sub-b").status, "done");
-    assert!(by_id("sub-b").settled);
-    assert_eq!(by_id("sub-a").status, "running");
 }
 
 /// Wait until the settle watcher parks in the child's subtree idle wait.

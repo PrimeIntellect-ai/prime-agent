@@ -730,21 +730,15 @@ class RlmSpawnManyTest(unittest.TestCase):
 
     def test_preflights_optional_kwargs_before_any_spawn_runs(self) -> None:
         # With max_concurrency=1 an invalid later spec must fail the whole
-        # batch before the earlier child is ever admitted.
+        # batch before the earlier child is ever admitted. These are the
+        # shape checks only: host policy (thinking levels, name limits,
+        # the decision child's model) surfaces from spawn itself.
         bad_specs = [
             [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "worker-1", "cwd": 123}],
-            [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "worker-1", "cwd": "  "}],
             [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "worker-1", "model": 7}],
-            [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "worker-1", "model": " "}],
             [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "worker-1", "thinking": 3}],
-            [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "worker-1", "thinking": "sideways"}],
-            [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "worker-1", "kind": "worker"}],
-            [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "worker-1", "kind": "decision", "model": "mock/mock-1"}],
+            [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "worker-1", "kind": ["decision"]}],
             [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "   "}],
-            [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "w" * 65}],
-            [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "all"}],
-            [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "Broadcast"}],
-            [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "*"}],
         ]
         for specs in bad_specs:
             with self.subTest(specs=specs):

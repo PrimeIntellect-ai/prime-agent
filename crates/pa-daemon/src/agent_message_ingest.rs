@@ -254,7 +254,7 @@ mod tests {
             Some(json!({
                 "paused": false,
                 "maxMessageChars": 16384,
-                "maxPendingPerSession": DEFAULT_AGENT_MESSAGE_MAX_PENDING_PER_SESSION,
+                "maxPendingPerSession": 20,
                 "rateLimitCapacity": 3,
                 "rateLimitRefillMs": 1000,
             }))

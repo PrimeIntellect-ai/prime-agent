@@ -17,12 +17,6 @@ use super::{
     RENAME_TIMEOUT_MS, STATE_TIMEOUT_MS,
 };
 
-/// The shared budget a `wait_any` collect spends re-reading settled rows
-/// still missing their answer before it returns: the recovery is
-/// retryable on a later collect, so a slow or stalled worker never
-/// stalls the first-settlement return beyond this.
-const ANSWER_RECOVERY_BUDGET_MS: u64 = 1_000;
-
 #[derive(Clone, Copy)]
 pub(super) enum PromptWait {
     Release,
@@ -809,91 +803,29 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 if records.is_empty() && deleted_results.is_empty() {
                     return Ok(Vec::new());
                 }
-                // The first settlement wins: a selected target that is
-                // already settled answers at once, and a running one parks
-                // on the settle barrier — waking on the FIRST settlement
-                // notification instead of waiting out every target.
+                // The first settlement wins: every admitted child already
+                // has a settle watcher (`watch_child_settle` in
+                // lifecycle.rs) that refreshes the worker, applies the
+                // settle, and fires `settle_notify`, so this loop only
+                // parks on the barrier and re-checks the cached
+                // settlement — it never polls the workers itself. The
+                // barrier arms BEFORE each re-check, so a settlement
+                // landing mid-recheck still wakes the parked wait. A row
+                // whose settle raced the answer capture answers with its
+                // cached snapshot; a later collect re-reads the answer
+                // (the wait-for-all path refreshes every record).
+                let settle_deadline = tokio::time::Instant::from_std(deadline);
                 while !any_selected_settled(&records, deleted_results.len()).await {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        break;
-                    }
-                    // The wake arms BEFORE the refresh pass and races it: a
-                    // settlement landing mid-refresh interrupts a stalled
-                    // worker round trip instead of blocking the
-                    // first-settlement return behind it.
                     let notified = this.settle_notify.notified();
                     tokio::pin!(notified);
                     notified.as_mut().enable();
                     if any_selected_settled(&records, deleted_results.len()).await {
                         break;
                     }
-                    let mut refresh_done = false;
-                    {
-                        // The refresh pass re-reads every selected child,
-                        // each round trip bounded by the collect deadline:
-                        // a stalled worker cannot push the collect past
-                        // `timeout_ms` while another selected child is
-                        // already settled.
-                        let refresh = async {
-                            for record in &records {
-                                let remaining = deadline.saturating_duration_since(Instant::now());
-                                if remaining.is_zero() {
-                                    break;
-                                }
-                                let _ =
-                                    tokio::time::timeout(remaining, this.refresh_record(record))
-                                        .await;
-                            }
-                        };
-                        tokio::pin!(refresh);
-                        tokio::select! {
-                            () = &mut refresh => { refresh_done = true; }
-                            () = notified.as_mut() => {}
-                        }
-                    }
-                    if any_selected_settled(&records, deleted_results.len()).await {
+                    if settle_deadline <= tokio::time::Instant::now() {
                         break;
                     }
-                    if refresh_done {
-                        // The pass finished with no settlement: park on the
-                        // still-armed barrier inside the deadline.
-                        let remaining = deadline.saturating_duration_since(Instant::now());
-                        let _ = tokio::time::timeout(remaining, notified.as_mut()).await;
-                    }
-                    // A wake that fired mid-refresh loops straight to the
-                    // re-check: the settlement returns the collect, and a
-                    // spurious (unselected) wake re-arms a fresh barrier.
-                }
-                // A settled row whose answer capture missed (the settle
-                // raced the worker's answer hand-off, and the watcher has
-                // exited) recovers here: the wait loop can return on cached
-                // settlement without any refresh. Only settled rows missing
-                // their answer re-read — a running child has no answer to
-                // capture, and its refresh must not block the return. The
-                // recovery is retryable (a later collect re-reads a row
-                // still missing its answer), so the whole pass runs inside
-                // a small budget shared across the selected rows and
-                // always inside the collect deadline: a slow or stalled
-                // worker never stalls the first-settlement return.
-                let recovery_deadline =
-                    Instant::now() + Duration::from_millis(ANSWER_RECOVERY_BUDGET_MS);
-                for record in &records {
-                    let needs_answer = {
-                        let record = record.lock().await;
-                        !record.run.is_running()
-                            && (!record.answer_captured || record.answer_preview.is_none())
-                    };
-                    if !needs_answer {
-                        continue;
-                    }
-                    let budget = deadline
-                        .min(recovery_deadline)
-                        .saturating_duration_since(Instant::now());
-                    if budget.is_zero() {
-                        break;
-                    }
-                    let _ = tokio::time::timeout(budget, this.refresh_record(record)).await;
+                    let _ = tokio::time::timeout_at(settle_deadline, notified.as_mut()).await;
                 }
                 for record in &records {
                     let result = {

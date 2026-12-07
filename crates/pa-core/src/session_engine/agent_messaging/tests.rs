@@ -81,14 +81,11 @@ fn target_and_capacity_guards() {
             "Broadcast agent messaging is not supported"
         );
     }
-    let limit = DEFAULT_AGENT_MESSAGE_MAX_PENDING_PER_SESSION;
-    assert_agent_message_queue_capacity(3, limit).unwrap();
-    let error = assert_agent_message_queue_capacity(limit, limit).unwrap_err();
+    assert_agent_message_queue_capacity(3, 20).unwrap();
+    let error = assert_agent_message_queue_capacity(20, 20).unwrap_err();
     assert_eq!(
         error.to_string(),
-        format!(
-            "Target session has too many pending messages: {limit} unfinished, limit is {limit}"
-        )
+        "Target session has too many pending messages: 20 unfinished, limit is 20"
     );
 }
 

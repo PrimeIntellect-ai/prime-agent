@@ -333,37 +333,19 @@ _SPAWN_MANY_KWARGS = frozenset(
     }
 )
 
-# The thinking levels `spawn` accepts, mirrored from the host's
-# `rlm.run` validation so `spawn_many` can preflight them locally.
-_THINKING_LEVELS = frozenset(
-    {"off", "minimal", "low", "medium", "high", "xhigh", "max"}
-)
-
-
 def _validate_spawn_spec(index: int, spec: Mapping[str, Any]) -> None:
     """Preflight one ``spawn_many`` spec's optional kwargs.
 
-    Mirrors the locally checkable constraints of the host's ``rlm.run``
-    validation (types and values, nothing that needs the daemon), so an
-    invalid spec fails the whole batch before the first spawn runs.
+    Shape checks only (every optional kwarg is a string when given), so
+    an invalid spec fails the whole batch before the first spawn runs.
+    Policy stays in the host: thinking levels, name limits, the decision
+    child's model, and anything needing the daemon surface from
+    ``spawn`` itself.
     """
-    for kwarg in ("model", "thinking", "cwd"):
+    for kwarg in ("model", "thinking", "cwd", "kind"):
         value = spec.get(kwarg)
-        if value is not None and (not isinstance(value, str) or not value.strip()):
-            raise TypeError(f"specs[{index}] {kwarg} must be a non-empty str")
-    thinking = spec.get("thinking")
-    if thinking is not None and thinking.strip().lower() not in _THINKING_LEVELS:
-        raise TypeError(
-            f"specs[{index}] thinking must be one of: {', '.join(sorted(_THINKING_LEVELS))}"
-        )
-    kind = spec.get("kind")
-    if kind is not None and kind != "decision":
-        raise TypeError(f'specs[{index}] kind must be "decision" when given')
-    if kind == "decision" and spec.get("model") is not None:
-        raise TypeError(
-            f"specs[{index}] sets model on a decision child; "
-            "the decision child's model comes from the decisionModel setting"
-        )
+        if value is not None and not isinstance(value, str):
+            raise TypeError(f"specs[{index}] {kwarg} must be a str")
 
 
 async def spawn_many(
@@ -375,8 +357,11 @@ async def spawn_many(
 
     Each spec is a mapping with the required ``prompt`` and ``name`` plus
     any ``spawn`` keyword (``model``, ``thinking``, ``cwd``, ``kind``).
-    Every spec — optional kwargs and name uniqueness within the batch
-    included — is validated before the first spawn runs. At most
+    Each spec's shape is validated before the first spawn runs (a
+    sequence of mappings, known keys, string fields, and names unique
+    within the batch); everything else — thinking levels, name policy,
+    model allowlists, live sibling collisions — is validated by the host
+    and surfaces from the individual ``spawn`` calls. At most
     ``max_concurrency`` spawns are in flight at once, the returned handles
     keep the input order, and a failed spawn raises (errors are never
     swallowed) after the still-pending spawns are cancelled, so a failure
@@ -402,14 +387,9 @@ async def spawn_many(
             raise TypeError(f"specs[{index}] has unknown spawn kwargs: {sorted(unknown)}")
         if not isinstance(spec.get("prompt"), str):
             raise TypeError(f"specs[{index}] prompt must be str")
-        if not isinstance(spec.get("name"), str):
+        if not isinstance(spec.get("name"), str) or not spec["name"].strip():
             raise TypeError(f"specs[{index}] name must be a non-empty str")
         name = spec["name"].strip()
-        if not name or len(name) > 64 or name.lower() in {"all", "broadcast", "*"}:
-            raise TypeError(
-                f"specs[{index}] name must be a non-empty str of at most 64 characters "
-                "and not a broadcast target (all, broadcast, *)"
-            )
         _validate_spawn_spec(index, spec)
         if name in names:
             raise ValueError(
