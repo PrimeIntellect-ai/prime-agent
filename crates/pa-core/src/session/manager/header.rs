@@ -29,8 +29,13 @@ struct SessionHeaderWrapper {
 /// The file is read from its end in bounded chunks (the newest rows are
 /// at the tail), so a session file of any size costs only the bytes
 /// between its end and the latest name row, not a full scan.
+/// Scan backwards for the newest `session_info` row in `file_path`:
+/// - `Some(Some(name))`: newest `session_info` row set a non-blank name.
+/// - `Some(None)`: newest `session_info` row cleared the name (blank/missing);
+///   older `session_info` rows must NOT resurrect the cleared name.
+/// - `None`: no `session_info` row exists in the file (or file is unreadable).
 #[must_use]
-pub fn read_latest_session_name(file_path: &Path) -> Option<String> {
+pub fn read_latest_session_info_name(file_path: &Path) -> Option<Option<String>> {
     use std::io::{Read, Seek, SeekFrom};
     #[derive(serde::Deserialize)]
     struct SessionInfoNameRow {
@@ -38,16 +43,17 @@ pub fn read_latest_session_name(file_path: &Path) -> Option<String> {
         entry_type: String,
         name: Option<String>,
     }
-    let name_in = |line: &[u8]| -> Option<String> {
+    let info_in = |line: &[u8]| -> Option<Option<String>> {
         let row =
             serde_json::from_str::<SessionInfoNameRow>(std::str::from_utf8(line).ok()?).ok()?;
-        let name = if row.entry_type == "session_info" {
+        if row.entry_type != "session_info" {
+            return None;
+        }
+        Some(
             row.name
-        } else {
-            None
-        };
-        name.filter(|name| !name.trim().is_empty())
-            .map(|name| name.trim().to_string())
+                .filter(|name| !name.trim().is_empty())
+                .map(|name| name.trim().to_string()),
+        )
     };
     let mut file = std::fs::File::open(file_path).ok()?;
     let mut pos = file.metadata().ok()?.len();
@@ -68,14 +74,19 @@ pub fn read_latest_session_name(file_path: &Path) -> Option<String> {
             pending = first.to_vec();
         }
         for segment in segments.rev() {
-            if let Some(name) = name_in(segment) {
-                return Some(name);
+            if let Some(latest) = info_in(segment) {
+                return Some(latest);
             }
         }
     }
     // The read reached the file's start: the pending bytes are the first
     // line, complete.
-    name_in(&pending)
+    info_in(&pending)
+}
+
+#[must_use]
+pub fn read_latest_session_name(file_path: &Path) -> Option<String> {
+    read_latest_session_info_name(file_path).flatten()
 }
 
 pub(super) fn is_valid_rlm_depth(value: Option<u64>) -> bool {

@@ -167,13 +167,10 @@ pub fn wire_session_runtime(
         .board_log_path
         .clone()
         .or_else(|| session.get_session_file().map(std::path::PathBuf::from));
-    let board_path = board_session_file.as_deref().and_then(|file| {
-        // A freshly created child wires its kernel before its first
-        // flush: seed the walk with the manager's in-memory header (a
-        // fallback only — the file's own header stays authoritative) so
-        // the board resolves the tree's root, not a child-local board.
-        super::swarm_board::swarm_board_path_with_header(file, session.get_header().cloned())
-    });
+    let board_path_resolver = super::swarm_board::live_board_path(
+        board_session_file.clone(),
+        session.get_header().cloned(),
+    );
     // The board's author identity resolves per request off the live
     // session state (the durable session file's name row first, the
     // manager's in-memory rows otherwise), so `rlm.rename` mid-session is
@@ -183,8 +180,8 @@ pub fn wire_session_runtime(
     let session = Arc::new(tokio::sync::Mutex::new(session));
     let mut handlers = HostRequestHandlers::default();
     runtime.register_host_handlers(session.clone(), &mut handlers);
-    super::swarm_board::register_board_host_handlers(
-        board_path.as_deref(),
+    super::swarm_board::register_board_host_handlers_with_resolver(
+        &board_path_resolver,
         &board_session_id,
         &super::swarm_board::live_board_author(
             Arc::clone(&session),

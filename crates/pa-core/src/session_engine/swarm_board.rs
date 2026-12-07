@@ -230,7 +230,7 @@ pub fn live_board_author(
         Box::pin(async move {
             let durable = match session_file {
                 Some(file) => tokio::task::spawn_blocking(move || {
-                    crate::session::manager::read_latest_session_name(&file)
+                    crate::session::manager::read_latest_session_info_name(&file)
                 })
                 .await
                 .ok()
@@ -238,7 +238,7 @@ pub fn live_board_author(
                 None => None,
             };
             let name = match durable {
-                Some(name) => Some(name),
+                Some(name) => name,
                 None => session.lock().await.get_session_name(),
             };
             BoardAuthor { name, session_id }
@@ -313,15 +313,17 @@ pub fn swarm_board_path(session_file: Option<&Path>) -> Option<PathBuf> {
 /// authoritative: a pathless manager's in-memory header never overrides
 /// the durable parent link a daemon worker's file carries.)
 #[must_use]
-pub fn swarm_board_path_with_header(
+fn resolve_swarm_board_path_with_status(
     session_file: &Path,
     header: Option<pa_types::session::SessionHeader>,
-) -> Option<PathBuf> {
+) -> Option<(PathBuf, bool)> {
     let mut file = session_file.to_path_buf();
     let mut pending = header;
     let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut confirmed_root = false;
     loop {
         if !seen.insert(file.clone()) {
+            confirmed_root = true;
             break;
         }
         let header = match crate::session::manager::read_session_header(&file) {
@@ -335,6 +337,9 @@ pub fn swarm_board_path_with_header(
             }
             None => match pending.take() {
                 Some(header) => header,
+                // Ancestor file is not readable yet (e.g. parent not flushed):
+                // return the best path so far, but mark `confirmed_root = false`
+                // so later board requests re-walk once the ancestor flushes.
                 None => break,
             },
         };
@@ -342,6 +347,7 @@ pub fn swarm_board_path_with_header(
             .parent_session
             .filter(|_| header.rlm_depth.unwrap_or(0) > 0)
         else {
+            confirmed_root = true;
             break;
         };
         // A relative parent link resolves against the current session
@@ -359,7 +365,46 @@ pub fn swarm_board_path_with_header(
         };
     }
     super::harness_digest::session_artifact_dir_for_log(&file)
-        .map(|dir| dir.join(SWARM_BOARD_FILE_NAME))
+        .map(|dir| (dir.join(SWARM_BOARD_FILE_NAME), confirmed_root))
+}
+
+#[must_use]
+pub fn swarm_board_path_with_header(
+    session_file: &Path,
+    header: Option<pa_types::session::SessionHeader>,
+) -> Option<PathBuf> {
+    resolve_swarm_board_path_with_status(session_file, header).map(|(path, _)| path)
+}
+
+/// Resolves the tree's board file path on demand, caching it permanently only
+/// once the ancestor walk reaches a confirmed depth-0 root (healing depth-2+
+/// children whose parent file had not flushed yet when the kernel wired).
+pub type BoardPathResolver = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
+
+#[must_use]
+pub fn live_board_path(
+    session_file: Option<PathBuf>,
+    fallback_header: Option<pa_types::session::SessionHeader>,
+) -> BoardPathResolver {
+    let cached: Arc<std::sync::Mutex<Option<PathBuf>>> = Arc::new(std::sync::Mutex::new(None));
+    Arc::new(move || {
+        if let Some(confirmed) = cached
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            return Some(confirmed);
+        }
+        let file = session_file.as_deref()?;
+        let (path, confirmed_root) =
+            resolve_swarm_board_path_with_status(file, fallback_header.clone())?;
+        if confirmed_root {
+            *cached
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(path.clone());
+        }
+        Some(path)
+    })
 }
 
 // The locked file discipline
@@ -764,6 +809,22 @@ pub fn register_board_host_handlers(
     resolve_author: &BoardAuthorResolver,
     handlers: &mut HostRequestHandlers,
 ) {
+    let fixed = board.map(Path::to_path_buf);
+    let resolve_board: BoardPathResolver = Arc::new(move || fixed.clone());
+    register_board_host_handlers_with_resolver(
+        &resolve_board,
+        session_id,
+        resolve_author,
+        handlers,
+    );
+}
+
+pub fn register_board_host_handlers_with_resolver(
+    resolve_board: &BoardPathResolver,
+    session_id: &str,
+    resolve_author: &BoardAuthorResolver,
+    handlers: &mut HostRequestHandlers,
+) {
     for request_type in [
         "rlm.board.post",
         "rlm.board.read",
@@ -772,13 +833,13 @@ pub fn register_board_host_handlers(
         "rlm.board.vote",
         "rlm.board.tally",
     ] {
-        let board = board.map(Path::to_path_buf);
+        let resolve_board = Arc::clone(resolve_board);
         let resolve_author = Arc::clone(resolve_author);
         let session_id = session_id.to_string();
         handlers.register(
             request_type,
             host_handler(move |payload| {
-                let board = board.clone();
+                let resolve_board = Arc::clone(&resolve_board);
                 let resolve_author = Arc::clone(&resolve_author);
                 let session_id = session_id.clone();
                 let data = payload.data;
@@ -792,6 +853,7 @@ pub fn register_board_host_handlers(
                         None
                     };
                     tokio::task::spawn_blocking(move || {
+                        let board = resolve_board();
                         handle_board_host_request(
                             request_type,
                             &data,
@@ -1905,6 +1967,125 @@ mod tests {
             5,
             "the three valid authoring calls plus the two invalid authoring calls resolved \
              the author; read, tally, and release never did"
+        );
+    }
+
+    #[test]
+    fn live_board_path_heals_depth_two_child_once_parent_header_flushes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_file = dir.path().join("root.jsonl");
+        let parent_file = dir.path().join("parent.jsonl");
+        let child_file = dir.path().join("child.jsonl");
+
+        std::fs::write(
+            &root_file,
+            serde_json::json!({
+                "type": "session",
+                "version": 3,
+                "id": "root",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "cwd": dir.path().display().to_string(),
+                "rlmDepth": 0
+            })
+            .to_string()
+                + "\n",
+        )
+        .unwrap();
+
+        let child_header = pa_types::session::SessionHeader {
+            version: Some(3),
+            id: "child".to_string(),
+            timestamp: "2026-01-01T00:00:02Z".to_string(),
+            cwd: dir.path().display().to_string(),
+            parent_session: Some(parent_file.display().to_string()),
+            rlm_depth: Some(2),
+            git: None,
+            rest: serde_json::Map::default(),
+        };
+        let resolver = live_board_path(Some(child_file), Some(child_header));
+        let before = resolver().expect("provisional path before parent flush");
+        let expected_root_board =
+            super::super::harness_digest::session_artifact_dir_for_log(&root_file)
+                .unwrap()
+                .join(SWARM_BOARD_FILE_NAME);
+        assert_ne!(before, expected_root_board);
+
+        std::fs::write(
+            &parent_file,
+            serde_json::json!({
+                "type": "session",
+                "version": 3,
+                "id": "parent",
+                "timestamp": "2026-01-01T00:00:01Z",
+                "cwd": dir.path().display().to_string(),
+                "parentSession": root_file.display().to_string(),
+                "rlmDepth": 1
+            })
+            .to_string()
+                + "\n",
+        )
+        .unwrap();
+        assert_eq!(resolver().as_deref(), Some(expected_root_board.as_path()));
+    }
+
+    #[tokio::test]
+    async fn blank_session_info_clears_latest_session_name_for_live_board_author() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sess.jsonl");
+        let lines = [
+            serde_json::json!({
+                "type": "session",
+                "version": 3,
+                "id": "s1",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "cwd": dir.path().display().to_string()
+            }),
+            serde_json::json!({
+                "type": "session_info",
+                "id": "i1",
+                "parentId": null,
+                "timestamp": "2026-01-01T00:00:01Z",
+                "name": "old-name"
+            }),
+            serde_json::json!({
+                "type": "session_info",
+                "id": "i2",
+                "parentId": "i1",
+                "timestamp": "2026-01-01T00:00:02Z",
+                "name": "   "
+            }),
+        ];
+        std::fs::write(
+            &file,
+            lines
+                .iter()
+                .map(serde_json::Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            crate::session::manager::read_latest_session_info_name(&file),
+            Some(None)
+        );
+        assert_eq!(
+            crate::session::manager::read_latest_session_name(&file),
+            None
+        );
+
+        let mut manager = crate::session::manager::SessionManager::in_memory(dir.path());
+        manager.append_session_info("stale-in-memory-name").unwrap();
+        let resolver = live_board_author(
+            Arc::new(tokio::sync::Mutex::new(manager)),
+            Some(file),
+            "s1".to_string(),
+        );
+        let author = resolver().await;
+        assert_eq!(
+            author.name, None,
+            "a cleared rename on disk must not revert to an older or stale in-memory name"
         );
     }
 }
