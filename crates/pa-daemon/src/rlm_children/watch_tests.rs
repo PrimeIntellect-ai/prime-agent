@@ -2481,6 +2481,36 @@ async fn collect_wait_any_answers_a_settled_child_behind_a_stalled_worker() {
     assert_eq!(by_id("sub-b").status, "running");
 }
 
+/// The post-settlement answer recovery is bounded: a settled child whose
+/// worker never answers must not hold the `wait_any` return until the
+/// collect deadline — the recovery budget cuts the re-read and the row
+/// keeps its snapshot (a later collect retries the recovery).
+#[tokio::test]
+async fn collect_wait_any_bounds_the_answer_recovery_behind_a_stalled_worker() {
+    let sessions = sessions_with_independent_children(vec![], &["stall-a"]).await;
+    push_flagged_child(&sessions, "sub-a", "stall-a").await;
+    // Settled with no answer captured, and its worker never answers a
+    // get_state round trip.
+    sessions.settle_test_child("stall-a").await;
+
+    let started = Instant::now();
+    let results = sessions
+        .collect(vec!["sub-a".to_string()], 10_000, true)
+        .await
+        .expect("collect wait_any bounded recovery");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "wait_any waited {:?} for a stalled answer recovery instead of returning on the settlement",
+        started.elapsed()
+    );
+    let row = results
+        .iter()
+        .find(|row| row.rlm_child_id == "sub-a")
+        .expect("sub-a row");
+    assert_eq!(row.status, "done");
+    assert!(row.settled);
+}
+
 /// A settled child whose answer capture missed (the settle verdict landed
 /// before the worker's answer hand-off, and the watcher already exited)
 /// recovers its answer on a `wait_any` collect: the cached-settlement

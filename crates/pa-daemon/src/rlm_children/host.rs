@@ -17,6 +17,12 @@ use super::{
     RENAME_TIMEOUT_MS, STATE_TIMEOUT_MS,
 };
 
+/// The shared budget a `wait_any` collect spends re-reading settled rows
+/// still missing their answer before it returns: the recovery is
+/// retryable on a later collect, so a slow or stalled worker never
+/// stalls the first-settlement return beyond this.
+const ANSWER_RECOVERY_BUDGET_MS: u64 = 1_000;
+
 #[derive(Clone, Copy)]
 pub(super) enum PromptWait {
     Release,
@@ -864,8 +870,14 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 // exited) recovers here: the wait loop can return on cached
                 // settlement without any refresh. Only settled rows missing
                 // their answer re-read — a running child has no answer to
-                // capture, and its refresh must not block the return — and
-                // each round trip stays inside the collect deadline.
+                // capture, and its refresh must not block the return. The
+                // recovery is retryable (a later collect re-reads a row
+                // still missing its answer), so the whole pass runs inside
+                // a small budget shared across the selected rows and
+                // always inside the collect deadline: a slow or stalled
+                // worker never stalls the first-settlement return.
+                let recovery_deadline =
+                    Instant::now() + Duration::from_millis(ANSWER_RECOVERY_BUDGET_MS);
                 for record in &records {
                     let needs_answer = {
                         let record = record.lock().await;
@@ -875,11 +887,13 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     if !needs_answer {
                         continue;
                     }
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
+                    let budget = deadline
+                        .min(recovery_deadline)
+                        .saturating_duration_since(Instant::now());
+                    if budget.is_zero() {
                         break;
                     }
-                    let _ = tokio::time::timeout(remaining, this.refresh_record(record)).await;
+                    let _ = tokio::time::timeout(budget, this.refresh_record(record)).await;
                 }
                 for record in &records {
                     let result = {
