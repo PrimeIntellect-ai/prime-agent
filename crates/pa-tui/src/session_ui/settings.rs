@@ -644,14 +644,31 @@ impl SessionUi {
                 self.apply_thinking_level(value, view).await;
             }
             "theme" => {
+                // Submenu is closed regardless of whether persistence succeeds.
+                self.theme_preview_active = false;
                 if let Some(settings) = &self.client_settings {
                     if let Err(error) = settings.set_theme(value) {
+                        if let Some(loaded) = self.pending_startup_theme.take() {
+                            if !self.theme_override_applied {
+                                view.theme = loaded.theme;
+                                if let Some(warning) = loaded.warning {
+                                    view.push_entry(crate::chat::ChatEntry::Status {
+                                        text: format!("\u{26a0} {warning}"),
+                                        kind: StatusKind::Warning,
+                                    });
+                                }
+                            }
+                        } else if let Some(current_name) = settings.theme() {
+                            let theme_ctx = self.resolved_theme_context();
+                            view.theme =
+                                crate::app::load_theme_with_warning(&current_name, &theme_ctx)
+                                    .theme;
+                        }
                         self.error_row(&format!("{error:#}"), view);
                         return;
                     }
                 }
                 self.theme_override_applied = true;
-                self.theme_preview_active = false;
                 self.pending_startup_theme = None;
                 let theme_ctx = self.resolved_theme_context();
                 let loaded = crate::app::load_theme_with_warning(value, &theme_ctx);

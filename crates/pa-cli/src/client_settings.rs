@@ -217,8 +217,9 @@ impl ClientSettings for CliClientSettings {
             == generation
         {
             *cache = Some(resolved.clone());
+            return resolved;
         }
-        resolved
+        cache.clone().unwrap_or(resolved)
     }
 
     fn set_theme(&self, theme: &str) -> Result<()> {
