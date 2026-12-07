@@ -122,6 +122,11 @@ pub enum TrailingAssistantFilter {
     Any,
     /// The TS will-retry branch's post-rebuild drop.
     ErrorOnly,
+    /// The empty-reply recovery's post-rebuild drop: the failed reply
+    /// settled with a clean `Stop`, so the post-compaction `ipython_state`
+    /// notice trails it — the drop scans past trailing custom rows to the
+    /// reply underneath and removes it while keeping the notice.
+    AnyBehindCustom,
 }
 
 fn standard_message(message: &pa_agent::types::AgentMessage) -> Option<&pa_agent::types::Message> {

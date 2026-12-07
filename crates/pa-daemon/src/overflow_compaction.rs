@@ -3,14 +3,10 @@
 //! once, and the turn re-issues on the compacted context. One attempt per
 //! overflow; a new prompt or a settled non-error turn resets it.
 
-use serde_json::Value;
-
 use crate::agent_engine::AgentSessionEngine;
+use crate::auto_compaction::{ForcedCompactionRun, ForcedCompactionSpec};
 use crate::engine::EngineEvent;
-use pa_agent::abort::AbortController;
-use pa_core::session_engine::compact_session::CompactOutcome;
-use pa_core::session_engine::messages::CompactionOutcomeKind;
-use pa_core::session_engine::messages::CompactionOutcomeReason;
+use pa_core::session_engine::messages::{CompactionOutcomeKind, CompactionOutcomeReason};
 use pa_core::session_engine::provider_adapter::json_round_trip;
 use pa_core::session_engine::TrailingAssistantFilter;
 
@@ -240,158 +236,27 @@ impl AgentSessionEngine {
                 });
             }
         }
-        // Any compaction consumes a pending model request (overflow can
-        // fire first and take the request with it).
-        let custom_instructions = self
-            .session
-            .blocking_lock()
-            .as_deref()
-            .and_then(|engine| {
-                self.runtime
-                    .block_on(async { engine.turn_boundary.take_compaction().await })
-            })
-            .and_then(|pending| pending.instructions);
-        // The overflow run shares the auto-compaction abort slot: an
-        // `abort_compaction` command cancels the in-flight summarizer. The
-        // slot is set before the start event, so an abort sent on that event lands.
-        let controller = std::sync::Arc::new(AbortController::new());
-        let signal = controller.signal();
-        {
-            *self
-                .auto_compaction_abort
-                .lock()
-                .expect("auto compaction abort lock") = Some(std::sync::Arc::clone(&controller));
-        }
-        if !emit(EngineEvent::CompactionStart {
-            event: crate::compaction::compaction_start_event(
-                "overflow",
-                custom_instructions.as_deref(),
-            ),
-        }) {
-            self.clear_auto_compaction_abort(&controller);
-            return OverflowAttempt::Cancelled;
-        }
-        pa_core::session_engine::compaction_trace::trace(
-            "auto.overflow_start_emitted",
-            &serde_json::Value::Null,
-        );
-        let (model, api_key) = self.resolve_request_target(model);
-        // The lock covers the clone only; the summarizer call below must not ride it.
-        let engine = self.session.blocking_lock().clone();
-        let Some(engine) = engine else {
-            self.clear_auto_compaction_abort(&controller);
-            return OverflowAttempt::None;
-        };
-        let outcome = {
-            // The signal cancels the compaction only before its commit.
-            let outcome = self.runtime.block_on(engine.session.compact(
-                custom_instructions.as_deref(),
-                &model,
-                api_key,
-                Some(&signal),
-            ));
-            self.clear_auto_compaction_abort(&controller);
-            outcome
-        };
-        match outcome {
-            Ok(CompactOutcome::Ran(run)) => {
-                // Adoption telemetry: every completed compaction counts into
-                // the active run.
-                {
-                    let guard = self.session.blocking_lock();
-                    if let Some(telemetry) = guard
-                        .as_deref()
-                        .and_then(|engine| engine.telemetry.as_ref())
-                    {
-                        telemetry.note_compaction(Some(run.duration_ms));
-                    }
-                }
-                // The post-compaction kernel notice goes out before the
-                // settled end: its `message_start`/`message_end` pair
-                // precedes `compaction_end`.
-                if let Some(message) = &run.ipython_state {
-                    if !emit(EngineEvent::CustomMessage(
-                        crate::session_commands::custom_message_value(message),
-                    )) {
-                        return OverflowAttempt::Cancelled;
-                    }
-                }
-                // The compaction arms the compact-trigger review; the
-                // retried turn's settled boundary services it.
-                self.mark_compact_auto_refine_pending();
-                // The wire result is the `CompactionResult` shape; the
-                // end event carries `willRetry: true` (the turn re-issues).
-                let result = crate::compaction::compaction_result_value(&run.result, &run.entry);
-                let entry = serde_json::to_value(&run.entry).unwrap_or(Value::Null);
-                let event = crate::compaction::compaction_end_success(
-                    "overflow",
-                    &result,
-                    true,
-                    custom_instructions.as_deref(),
-                );
-                if !emit(EngineEvent::Compaction { entry, event }) {
-                    return OverflowAttempt::Cancelled;
-                }
-                pa_core::session_engine::compaction_trace::trace(
-                    "auto.overflow_end_emitted",
-                    &serde_json::Value::Null,
-                );
-                // The compaction rebuild re-adds the error turn from the
-                // kept tail: drop it again so the retried request is free
-                // of it (TS will-retry branch).
-                {
-                    let guard = self.session.blocking_lock();
-                    if let Some(engine) = guard.as_deref() {
-                        self.runtime.block_on(async {
-                            engine
-                                .session
-                                .drop_trailing_assistant(TrailingAssistantFilter::ErrorOnly)
-                                .await;
-                        });
-                    }
-                }
-                OverflowAttempt::Retry
-            }
-            // A skipped overflow recovery does not re-issue (TS excludes
-            // overflow from `resumeAfterFailure`).
-            Ok(CompactOutcome::Skipped(message)) => {
-                if !self.emit_unsuccessful_compaction(
-                    CompactionOutcomeReason::Overflow,
-                    CompactionOutcomeKind::Skipped,
-                    &format!("Auto-compaction skipped: {message}"),
-                    custom_instructions.as_deref(),
-                    emit,
-                ) {
-                    return OverflowAttempt::Cancelled;
-                }
-                OverflowAttempt::Finished
-            }
-            // An abort before the commit — the dropped summarizer request or
-            // the pre-commit signal check: the cancelled recovery does not re-issue.
-            Err(error) if pa_agent::abort::is_abort_error(&error) => {
-                if !self.emit_unsuccessful_compaction(
-                    CompactionOutcomeReason::Overflow,
-                    CompactionOutcomeKind::Cancelled,
-                    "Compaction cancelled",
-                    custom_instructions.as_deref(),
-                    emit,
-                ) {
-                    return OverflowAttempt::Cancelled;
-                }
-                OverflowAttempt::Finished
-            }
-            Err(error) => {
-                if !self.emit_unsuccessful_compaction(
-                    CompactionOutcomeReason::Overflow,
-                    CompactionOutcomeKind::Failed,
-                    &format!("Context overflow recovery failed: {error:#}"),
-                    custom_instructions.as_deref(),
-                    emit,
-                ) {
-                    return OverflowAttempt::Cancelled;
-                }
-                OverflowAttempt::Finished
-            }
+        // The shared forced-compaction body (the error row is the rebuilt
+        // context's last row — the kernel notice precedes error rows — so
+        // the post-rebuild drop keeps the strict `ErrorOnly` filter).
+        match self.run_forced_compaction(
+            model,
+            ForcedCompactionSpec {
+                reason: CompactionOutcomeReason::Overflow,
+                will_retry: true,
+                drop: TrailingAssistantFilter::ErrorOnly,
+                failure_prefix: "Context overflow recovery failed",
+                trace: Some("auto.overflow"),
+            },
+            emit,
+        ) {
+            ForcedCompactionRun::Committed => OverflowAttempt::Retry,
+            // A skipped or failed overflow recovery does not re-issue (TS
+            // excludes overflow from `resumeAfterFailure`); the cancelled
+            // recovery does not re-issue either.
+            ForcedCompactionRun::Unsuccessful => OverflowAttempt::Finished,
+            ForcedCompactionRun::NoSession => OverflowAttempt::None,
+            ForcedCompactionRun::Cancelled => OverflowAttempt::Cancelled,
         }
     }
 }
