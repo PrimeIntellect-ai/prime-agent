@@ -18,7 +18,9 @@ pub const AGENT_MESSAGE_ID_PREFIX: &str = "agentmsg_";
 /// id is what tells them apart.
 pub const SPAWN_KICKOFF_ID_PREFIX: &str = "spawn:";
 pub const DEFAULT_AGENT_MESSAGE_MAX_CHARS: usize = 16_384;
-pub const DEFAULT_AGENT_MESSAGE_MAX_PENDING_PER_SESSION: usize = 20;
+/// Bounded, but sized for a full swarm: a 100-agent fan-in replying
+/// directly to one orchestrator must never drop a reply at the queue bound.
+pub const DEFAULT_AGENT_MESSAGE_MAX_PENDING_PER_SESSION: usize = 128;
 /// The per-sender token bucket capacity: three deliveries burst before
 /// the refill paces them.
 pub const DEFAULT_AGENT_MESSAGE_RATE_LIMIT_CAPACITY: usize = 3;

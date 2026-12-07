@@ -1,0 +1,1 @@
+- Added multi-agent fan-in primitives: `rlm.collect(..., wait_any=True)` returns on the first selected child settlement, `rlm.spawn_many(specs, max_concurrency=8)` spawns bounded fan-outs in input order, and the per-session pending agent-message queue grew from 20 to 128 so a 100-agent swarm replying to one orchestrator never drops replies.

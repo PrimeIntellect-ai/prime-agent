@@ -305,10 +305,10 @@ async fn deliver_message_respects_the_pending_capacity() {
         )
         .await;
     assert!(!response.success, "deliver should fail: {response:?}");
-    assert_eq!(
-        response.error.as_deref(),
-        Some("Target session has too many pending messages: 20 unfinished, limit is 20")
+    let expected = format!(
+        "Target session has too many pending messages: {DEFAULT_AGENT_MESSAGE_MAX_PENDING_PER_SESSION} unfinished, limit is {DEFAULT_AGENT_MESSAGE_MAX_PENDING_PER_SESSION}"
     );
+    assert_eq!(response.error.as_deref(), Some(expected.as_str()));
 }
 
 /// TS `createAttachResult` key order: the slim response carries the messages

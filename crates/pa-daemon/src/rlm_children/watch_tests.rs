@@ -531,7 +531,7 @@ async fn collect_reports_factory_task_work_separately_from_turn_settlement() {
         .expect("spawn must succeed against the fake supervisor");
 
     let busy = sessions
-        .collect(vec![handle.rlm_child_id.clone()], 10_000)
+        .collect(vec![handle.rlm_child_id.clone()], 10_000, false)
         .await
         .expect("collect the still-busy factory task");
     assert!(
@@ -542,7 +542,7 @@ async fn collect_reports_factory_task_work_separately_from_turn_settlement() {
 
     child_state.background_jobs.store(0, Ordering::SeqCst);
     let settled = sessions
-        .collect(vec![handle.rlm_child_id.clone()], 10_000)
+        .collect(vec![handle.rlm_child_id.clone()], 10_000, false)
         .await
         .expect("collect after background completion delivery");
     assert!(
@@ -555,7 +555,7 @@ async fn collect_reports_factory_task_work_separately_from_turn_settlement() {
     *child_state.live_state.lock().unwrap() =
         Some(json!({ "isStreaming": true, "sessionActions": { "queuedCount": 0 } }));
     let follow_up = sessions
-        .collect(vec![handle.rlm_child_id], 10_000)
+        .collect(vec![handle.rlm_child_id], 10_000, false)
         .await
         .expect("collect during the follow-up turn");
     assert!(follow_up[0].settled, "the run never reopens: {follow_up:?}");
@@ -673,7 +673,7 @@ async fn factory_task_activity_is_written_inside_the_direct_observation() {
     let collect = {
         let sessions = sessions.clone();
         let child_id = handle.rlm_child_id.clone();
-        tokio::spawn(async move { sessions.collect(vec![child_id], 0).await })
+        tokio::spawn(async move { sessions.collect(vec![child_id], 0, false).await })
     };
     gate.copied.notified().await;
     // Hold the record so the refresh parks on its task-activity write while
@@ -710,7 +710,7 @@ async fn ordinary_child_collection_ignores_factory_task_observation() {
     let handle = spawn_child(&sessions).await;
 
     let results = sessions
-        .collect(vec![handle.rlm_child_id], 10_000)
+        .collect(vec![handle.rlm_child_id], 10_000, false)
         .await
         .expect("collect ordinary child");
     assert!(
@@ -749,7 +749,7 @@ async fn a_deleted_factory_child_confirms_task_quiescence() {
         .await
         .expect("confirm factory actor deletion");
     let results = sessions
-        .collect(vec![handle.rlm_child_id], 0)
+        .collect(vec![handle.rlm_child_id], 0, false)
         .await
         .expect("collect factory deletion receipt");
     assert_eq!(results[0].status, "cancelled");
@@ -782,7 +782,10 @@ async fn a_factory_child_settles_without_a_parent_notice() {
     sessions.notify_turn_done();
 
     // The factory's own signal still reports the settle.
-    let results = sessions.collect(Vec::new(), 10_000).await.expect("collect");
+    let results = sessions
+        .collect(Vec::new(), 10_000, false)
+        .await
+        .expect("collect");
     assert_eq!(results[0].status, "done");
     let notice =
         tokio::time::timeout(std::time::Duration::from_millis(500), follow_up_rx.recv()).await;
@@ -903,7 +906,10 @@ async fn a_collect_row_counts_the_childs_tool_calls() {
             session_name: "counted-child".to_string(),
         })
         .await;
-    let results = sessions.collect(Vec::new(), 0).await.expect("collect");
+    let results = sessions
+        .collect(Vec::new(), 0, false)
+        .await
+        .expect("collect");
     assert_eq!(results[0].status, "done");
     assert_eq!(
         results[0].tool_use_count,
@@ -974,7 +980,7 @@ async fn a_delayed_roster_reply_keeps_the_newer_settled_observation() {
         tokio::spawn(async move { sessions.list_subagents().await.unwrap() })
     };
     gate.copied.notified().await;
-    let collected = sessions.collect(Vec::new(), 0).await.unwrap();
+    let collected = sessions.collect(Vec::new(), 0, false).await.unwrap();
     assert_eq!(collected[0].tool_use_count, Some(4));
     gate.release.notify_one();
     let roster = listing.await.unwrap();
@@ -1445,7 +1451,7 @@ async fn a_collect_while_the_task_prompt_is_in_flight_does_not_settle_the_child(
     gate.copied.notified().await;
 
     let in_flight = sessions
-        .collect(vec![handle.rlm_child_id.clone()], 0)
+        .collect(vec![handle.rlm_child_id.clone()], 0, false)
         .await
         .expect("collect while the prompt is in flight");
     assert!(
@@ -1460,7 +1466,7 @@ async fn a_collect_while_the_task_prompt_is_in_flight_does_not_settle_the_child(
         .expect("the run settles once the prompt lands")
         .expect("follow_up channel open");
     let settled = sessions
-        .collect(vec![handle.rlm_child_id.clone()], 0)
+        .collect(vec![handle.rlm_child_id.clone()], 0, false)
         .await
         .expect("collect after the settle");
     assert_eq!(settled[0].status, "done");
@@ -1515,7 +1521,7 @@ async fn a_collect_reading_the_admission_idle_window_keeps_the_child_running() {
     );
 
     let results = sessions
-        .collect(vec![handle.rlm_child_id.clone()], 0)
+        .collect(vec![handle.rlm_child_id.clone()], 0, false)
         .await
         .expect("collect the admitted child");
     assert!(
@@ -1919,7 +1925,7 @@ async fn a_child_whose_final_turn_failed_settles_as_an_error() {
     let entries = sessions.list_subagents().await.expect("child roster");
     assert_eq!(entries[0].status, "error");
     let results = sessions
-        .collect(vec![handle.rlm_child_id.clone()], 0)
+        .collect(vec![handle.rlm_child_id.clone()], 0, false)
         .await
         .expect("collect the failed child");
     assert_eq!(
@@ -2176,11 +2182,225 @@ async fn collect_with_a_timeout_waits_for_a_running_grandchild() {
         finish.running.store(false, Ordering::SeqCst);
     });
     let results = sessions
-        .collect(vec![handle.rlm_child_id.clone()], 10_000)
+        .collect(vec![handle.rlm_child_id.clone()], 10_000, false)
         .await
         .expect("collect the child");
     assert_eq!(results[0].status, "done");
     assert!(!grandchild.running.load(Ordering::SeqCst));
+}
+
+/// A minimal supervisor for the `wait_any` collect tests: one independent
+/// running flag per child active-session id, so child A can settle while
+/// child B still runs. Only the commands a `collect` round trip uses are
+/// answered (`get_state`, `wait_for_idle`, `get_last_assistant_text`,
+/// `follow_up`).
+fn sessions_with_independent_children(
+    running: Vec<(&'static str, Arc<AtomicBool>)>,
+) -> SupervisorChildSessions {
+    let socket = std::env::temp_dir().join(format!(
+        "pa-rlm-wait-any-{}.sock",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let running: Vec<(String, Arc<AtomicBool>)> = running
+        .into_iter()
+        .map(|(id, flag)| (id.to_string(), flag))
+        .collect();
+    let fake_socket = socket.clone();
+    tokio::spawn(async move {
+        let listener = bind_transport(&fake_socket).await.unwrap();
+        loop {
+            let Ok(stream) = listener.accept().await else {
+                return;
+            };
+            let running = running.clone();
+            tokio::spawn(async move {
+                let (reader, mut writer) = stream.split();
+                let mut reader = BufReader::new(reader);
+                writer
+                    .write_all(
+                        b"{\"type\":\"daemon_hello\",\"protocol\":{\"name\":\"prime-agent.daemon\",\"version\":7}}\n",
+                    )
+                    .await
+                    .unwrap();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap() == 0 {
+                        return;
+                    }
+                    let value: Value = serde_json::from_str(line.trim()).unwrap();
+                    let id = value["id"].as_str().unwrap_or_default().to_string();
+                    let command = value["command"].clone();
+                    let command_type: &str = command["type"].as_str().unwrap_or_default();
+                    let target = command["activeSessionId"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    let flag = running
+                        .iter()
+                        .find(|(known, _)| known == &target)
+                        .map(|(_, flag)| Arc::clone(flag));
+                    let response = match command_type {
+                        "get_state" => response_success(
+                            Some(&id),
+                            command_type,
+                            Some(json!({
+                                "isStreaming": flag
+                                    .as_ref()
+                                    .is_some_and(|flag| flag.load(Ordering::SeqCst)),
+                                "hasRunningSubagents": false,
+                                "sessionActions": { "queuedCount": 0 },
+                            })),
+                        ),
+                        "wait_for_idle" => {
+                            if let Some(flag) = flag {
+                                while flag.load(Ordering::SeqCst) {
+                                    tokio::time::sleep(Duration::from_millis(20)).await;
+                                }
+                            }
+                            response_success(Some(&id), command_type, None)
+                        }
+                        "get_last_assistant_text" => response_success(
+                            Some(&id),
+                            command_type,
+                            Some(json!({ "text": "the child final answer" })),
+                        ),
+                        "follow_up" => response_success(
+                            Some(&id),
+                            command_type,
+                            Some(json!({ "queued": true })),
+                        ),
+                        other => response_failure(Some(&id), other, "unexpected command", None),
+                    };
+                    let mut line = serde_json::to_string(&response).unwrap();
+                    line.push('\n');
+                    if writer.write_all(line.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let sessions = SupervisorChildSessions::new(
+        Arc::new(crate::supervisor_link::SupervisorLink::new(socket)),
+        std::env::temp_dir(),
+        "parent-live".to_string(),
+        std::sync::Arc::new(crate::model_allowlist::ModelRefusalTelemetry::new(
+            std::env::temp_dir(),
+            /*telemetry_disabled*/ true,
+        )),
+        String::new(),
+    );
+    sessions.set_identity(ParentIdentity {
+        model: Some("mock/mock-1".to_string()),
+        cwd: Some(std::env::temp_dir().to_string_lossy().to_string()),
+        ..ParentIdentity::with_default_depth()
+    });
+    sessions
+}
+
+/// Push one admitted child whose worker reads running from its flag.
+async fn push_flagged_child(sessions: &SupervisorChildSessions, child_id: &str, active: &str) {
+    sessions
+        .push_test_child(RlmChildIdentity {
+            rlm_child_id: child_id.to_string(),
+            active_session_id: active.to_string(),
+            session_id: Some(format!("{child_id}-file")),
+            session_name: child_id.to_string(),
+        })
+        .await;
+}
+
+/// `wait_any=true` returns as soon as the FIRST selected child settles:
+/// child A's settle wakes the parked collect while child B still runs.
+#[tokio::test]
+async fn collect_wait_any_returns_on_the_first_settlement() {
+    let running_a = Arc::new(AtomicBool::new(true));
+    let running_b = Arc::new(AtomicBool::new(true));
+    let sessions = sessions_with_independent_children(vec![
+        ("wait-a", Arc::clone(&running_a)),
+        ("wait-b", Arc::clone(&running_b)),
+    ]);
+    push_flagged_child(&sessions, "sub-a", "wait-a").await;
+    push_flagged_child(&sessions, "sub-b", "wait-b").await;
+
+    let mut collect = {
+        let sessions = sessions.clone();
+        tokio::spawn(async move {
+            sessions
+                .collect(vec!["sub-a".to_string(), "sub-b".to_string()], 60_000, true)
+                .await
+                .expect("collect wait_any")
+        })
+    };
+    // Both children still run: the collect stays parked on the settle
+    // barrier instead of answering a snapshot.
+    tokio::time::timeout(Duration::from_millis(500), &mut collect)
+        .await
+        .expect_err("the collect must wait while every selected child runs");
+
+    running_a.store(false, Ordering::SeqCst);
+    sessions.settle_test_child("wait-a").await;
+    let woken = tokio::time::Instant::now();
+    let results = tokio::time::timeout(Duration::from_secs(10), &mut collect)
+        .await
+        .expect("the first settlement must wake the collect")
+        .expect("collect wait_any");
+    assert!(
+        woken.elapsed() < Duration::from_secs(5),
+        "wait_any returned on the first settlement, not the deadline"
+    );
+    let by_id = |id: &str| {
+        results
+            .iter()
+            .find(|row| row.rlm_child_id == id)
+            .unwrap_or_else(|| panic!("missing {id} in {results:?}"))
+    };
+    assert_eq!(by_id("sub-a").status, "done");
+    assert!(by_id("sub-a").settled);
+    assert_eq!(by_id("sub-b").status, "running");
+    assert!(!by_id("sub-b").settled);
+    assert!(running_b.load(Ordering::SeqCst));
+}
+
+/// The default `wait_any=false` keeps the wait-for-all behavior: settling
+/// child A alone does not answer the collect; child B's settle does.
+#[tokio::test]
+async fn collect_wait_any_false_waits_for_every_selected_child() {
+    let running_a = Arc::new(AtomicBool::new(true));
+    let running_b = Arc::new(AtomicBool::new(true));
+    let sessions = sessions_with_independent_children(vec![
+        ("wait-a", Arc::clone(&running_a)),
+        ("wait-b", Arc::clone(&running_b)),
+    ]);
+    push_flagged_child(&sessions, "sub-a", "wait-a").await;
+    push_flagged_child(&sessions, "sub-b", "wait-b").await;
+
+    let mut collect = {
+        let sessions = sessions.clone();
+        tokio::spawn(async move {
+            sessions
+                .collect(
+                    vec!["sub-a".to_string(), "sub-b".to_string()],
+                    60_000,
+                    false,
+                )
+                .await
+                .expect("collect wait-for-all")
+        })
+    };
+    running_a.store(false, Ordering::SeqCst);
+    sessions.settle_test_child("wait-a").await;
+    tokio::time::timeout(Duration::from_millis(500), &mut collect)
+        .await
+        .expect_err("one settled child must not answer a wait-for-all collect");
+
+    running_b.store(false, Ordering::SeqCst);
+    sessions.settle_test_child("wait-b").await;
+    let results = tokio::time::timeout(Duration::from_secs(10), &mut collect)
+        .await
+        .expect("the last settlement answers the collect")
+        .expect("collect wait-for-all");
+    assert!(results.iter().all(|row| row.settled));
 }
 
 /// Wait until the settle watcher parks in the child's subtree idle wait.
@@ -3358,7 +3578,7 @@ async fn collect_answers_a_just_deleted_target_with_the_cancelled_envelope() {
         .expect("delete the settled child");
 
     let results = sessions
-        .collect(vec![handle.rlm_child_id.clone()], 0)
+        .collect(vec![handle.rlm_child_id.clone()], 0, false)
         .await
         .expect("collect the deleted child by id");
     assert_eq!(results.len(), 1);
@@ -3372,7 +3592,7 @@ async fn collect_answers_a_just_deleted_target_with_the_cancelled_envelope() {
         Some("Deleted by parent orchestrator")
     );
     let results = sessions
-        .collect(vec!["f20-worker".to_string()], 0)
+        .collect(vec!["f20-worker".to_string()], 0, false)
         .await
         .expect("collect the deleted child by name");
     assert_eq!(results.len(), 1);
@@ -3380,7 +3600,7 @@ async fn collect_answers_a_just_deleted_target_with_the_cancelled_envelope() {
     assert_eq!(results[0].status, "cancelled");
     assert!(results[0].settled);
     let missing = sessions
-        .collect(vec!["ghost".to_string()], 0)
+        .collect(vec!["ghost".to_string()], 0, false)
         .await
         .expect_err("an unknown selector still errors");
     assert_eq!(
@@ -3485,7 +3705,7 @@ async fn a_failed_settle_captures_the_childs_last_assistant_text() {
         .await
         .expect("the unreachable give-up settles the child as failed");
     let results = sessions
-        .collect(vec![handle.rlm_child_id.clone()], 0)
+        .collect(vec![handle.rlm_child_id.clone()], 0, false)
         .await
         .expect("collect the failed child");
     assert_eq!(results[0].status, "error");
@@ -3532,7 +3752,7 @@ async fn a_none_first_answer_capture_recovers_on_a_later_collect() {
     // A later collect refreshes the row and the answer lands: the settle
     // verdict is one-shot, the capture is not.
     let results = sessions
-        .collect(vec![handle.rlm_child_id.clone()], 0)
+        .collect(vec![handle.rlm_child_id.clone()], 0, false)
         .await
         .expect("collect the settled child");
     assert_eq!(results[0].status, "done");
@@ -3571,7 +3791,7 @@ async fn collect_carries_the_full_answer_text_of_a_settled_child() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let results = sessions
-        .collect(vec![handle.rlm_child_id.clone()], 0)
+        .collect(vec![handle.rlm_child_id.clone()], 0, false)
         .await
         .expect("collect the settled child");
     assert_eq!(
@@ -3588,7 +3808,7 @@ async fn collect_carries_the_full_answer_text_of_a_settled_child() {
         .await
         .expect("delete the settled child");
     let deleted = sessions
-        .collect(vec![handle.rlm_child_id.clone()], 0)
+        .collect(vec![handle.rlm_child_id.clone()], 0, false)
         .await
         .expect("collect the deleted child");
     assert_eq!(
@@ -3631,7 +3851,7 @@ async fn collect_answers_the_cancelled_envelope_after_an_inactive_delete() {
     assert_eq!(outcome, "deleted");
 
     let results = sessions
-        .collect(vec![handle.rlm_child_id.clone()], 0)
+        .collect(vec![handle.rlm_child_id.clone()], 0, false)
         .await
         .expect("collect the inactive-deleted child");
     assert_eq!(results.len(), 1);

@@ -735,7 +735,12 @@ impl RlmSubagentHost for SupervisorChildSessions {
         })
     }
 
-    fn collect(&self, targets: Vec<String>, timeout_ms: u64) -> RlmHostFuture<Vec<RlmChildResult>> {
+    fn collect(
+        &self,
+        targets: Vec<String>,
+        timeout_ms: u64,
+        wait_any: bool,
+    ) -> RlmHostFuture<Vec<RlmChildResult>> {
         let this = Arc::clone(&self.inner);
         Box::pin(async move {
             // Resolve targets outside the registry lock: `resolve_record`
@@ -789,26 +794,64 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 }
             }
             let mut results = Vec::with_capacity(records.len());
-            for record in &records {
-                let admission_ready = timeout_ms == 0
-                    || wait_for_prompt_state(record, PromptWait::Admission, Some(deadline)).await;
-                if admission_ready {
+            if wait_any && timeout_ms > 0 {
+                // The first settlement wins: a selected target that is
+                // already settled answers at once, and a running one parks
+                // on the settle barrier — waking on the FIRST settlement
+                // notification instead of waiting out every target.
+                for record in &records {
                     this.refresh_record(record).await;
-                    let still_running = record.lock().await.run.is_running();
-                    if still_running {
-                        // Wait inside the shared budget, then re-read the child:
-                        // a timeout yields the current snapshot, never an error.
-                        let remaining = deadline.saturating_duration_since(Instant::now());
-                        let active_session_id = record.lock().await.active_session_id.clone();
-                        this.wait_for_child(&active_session_id, remaining).await;
+                }
+                while !any_selected_settled(&records, deleted_results.len()).await {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    // The wake registers before the re-check: a settle that
+                    // lands between the refresh pass and this registration
+                    // still returns the collect.
+                    let notified = this.settle_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if any_selected_settled(&records, deleted_results.len()).await {
+                        break;
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let _ = tokio::time::timeout(remaining, notified.as_mut()).await;
+                    for record in &records {
                         this.refresh_record(record).await;
                     }
                 }
-                let result = {
-                    let record = record.lock().await;
-                    SupervisorChildSessions::collect_result(&record)
-                };
-                results.push(result);
+                for record in &records {
+                    let result = {
+                        let record = record.lock().await;
+                        SupervisorChildSessions::collect_result(&record)
+                    };
+                    results.push(result);
+                }
+            } else {
+                for record in &records {
+                    let admission_ready = timeout_ms == 0
+                        || wait_for_prompt_state(record, PromptWait::Admission, Some(deadline))
+                            .await;
+                    if admission_ready {
+                        this.refresh_record(record).await;
+                        let still_running = record.lock().await.run.is_running();
+                        if still_running {
+                            // Wait inside the shared budget, then re-read the child:
+                            // a timeout yields the current snapshot, never an error.
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            let active_session_id = record.lock().await.active_session_id.clone();
+                            this.wait_for_child(&active_session_id, remaining).await;
+                            this.refresh_record(record).await;
+                        }
+                    }
+                    let result = {
+                        let record = record.lock().await;
+                        SupervisorChildSessions::collect_result(&record)
+                    };
+                    results.push(result);
+                }
             }
             // Live entries first, the deleted generations' envelopes after.
             results.extend(deleted_results);
@@ -964,6 +1007,20 @@ fn session_file_carries_spawn_kickoff(session_file: Option<&str>, spawn_row_id: 
                     == Some(pa_core::session_engine::agent_messaging::AGENT_MESSAGE_CUSTOM_TYPE)
                 && entry.pointer("/details/id").and_then(Value::as_str) == Some(spawn_row_id)
         })
+}
+
+/// Whether any selected collect target is settled: a deleted
+/// generation's tombstone, or a live child whose settle verdict landed.
+async fn any_selected_settled(records: &[Arc<Mutex<ChildRecord>>], deleted: usize) -> bool {
+    if deleted > 0 {
+        return true;
+    }
+    for record in records {
+        if !record.lock().await.run.is_running() {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]

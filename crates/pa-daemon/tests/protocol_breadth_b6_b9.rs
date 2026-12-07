@@ -305,7 +305,7 @@ fn wave_b7_agent_messages_wire_shapes() {
             json!({
                 "paused": false,
                 "maxMessageChars": 16384,
-                "maxPendingPerSession": 20,
+                "maxPendingPerSession": pa_core::session_engine::agent_messaging::DEFAULT_AGENT_MESSAGE_MAX_PENDING_PER_SESSION,
                 "rateLimitCapacity": 3,
                 "rateLimitRefillMs": 1000,
             })

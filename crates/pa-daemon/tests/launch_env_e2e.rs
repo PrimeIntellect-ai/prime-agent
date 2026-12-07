@@ -590,7 +590,7 @@ async fn an_rlm_spawn_child_inherits_the_parent_worker_env() {
     // clean the child up.
     children.notify_turn_done();
     let _ = children
-        .collect(vec![handle.rlm_child_id.clone()], 5_000)
+        .collect(vec![handle.rlm_child_id.clone()], 5_000, false)
         .await;
     let _ = children.delete_subagent(handle.rlm_child_id.clone()).await;
 }

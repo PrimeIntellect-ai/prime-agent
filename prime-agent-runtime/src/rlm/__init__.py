@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 import types
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -319,6 +321,65 @@ async def _spawn(
     return _spawn_handle_from_payload(payload)
 
 
+# The spawn kwargs `spawn_many` specs accept (everything `spawn` takes).
+_SPAWN_MANY_KWARGS = frozenset(
+    {
+        "prompt",
+        "name",
+        "model",
+        "thinking",
+        "cwd",
+        "kind",
+    }
+)
+
+
+async def spawn_many(
+    specs: Sequence[Mapping[str, Any]],
+    *,
+    max_concurrency: int = 8,
+) -> list[RLMSpawnHandle]:
+    """Spawn a fan-out of children from ``specs`` and await every admission.
+
+    Each spec is a mapping with the required ``prompt`` and ``name`` plus
+    any ``spawn`` keyword (``model``, ``thinking``, ``cwd``, ``kind``).
+    Every spec is validated before the first spawn runs. At most
+    ``max_concurrency`` spawns are in flight at once, the returned handles
+    keep the input order, and a failed spawn raises (errors are never
+    swallowed).
+    """
+    if isinstance(specs, (str, bytes)) or not isinstance(specs, Sequence):
+        raise TypeError(f"specs must be a sequence of mappings, got {type(specs).__name__}")
+    if (
+        not isinstance(max_concurrency, int)
+        or isinstance(max_concurrency, bool)
+        or max_concurrency < 1
+    ):
+        raise TypeError("max_concurrency must be an int of at least 1")
+    specs = list(specs)
+    if not specs:
+        raise ValueError("specs must not be empty")
+    for index, spec in enumerate(specs):
+        if not isinstance(spec, Mapping):
+            raise TypeError(f"specs[{index}] must be a mapping, got {type(spec).__name__}")
+        unknown = set(spec) - _SPAWN_MANY_KWARGS
+        if unknown:
+            raise TypeError(f"specs[{index}] has unknown spawn kwargs: {sorted(unknown)}")
+        if not isinstance(spec.get("prompt"), str):
+            raise TypeError(f"specs[{index}] prompt must be str")
+        if not isinstance(spec.get("name"), str) or not spec["name"]:
+            raise TypeError(f"specs[{index}] name must be a non-empty str")
+    semaphore = asyncio.Semaphore(max_concurrency)
+
+    async def spawn_one(spec: Mapping[str, Any]) -> RLMSpawnHandle:
+        async with semaphore:
+            return await spawn(**spec)
+
+    # gather keeps the input order and raises the first failure; the
+    # remaining spawns already admitted keep running as ordinary children.
+    return list(await asyncio.gather(*(spawn_one(spec) for spec in specs)))
+
+
 def _model_from_payload(payload: Any) -> RLMModel:
     if not isinstance(payload, dict):
         raise RuntimeError("rlm.find_models returned an invalid model entry")
@@ -531,6 +592,7 @@ async def collect(
     targets: Any = None,
     *,
     timeout_ms: int = 0,
+    wait_any: bool = False,
 ) -> list[RLMChildResult]:
     """Collect typed results from direct RLM children.
 
@@ -544,9 +606,16 @@ async def collect(
     a timeout returns current snapshots, never an error, and the parent
     session is never steered. Completed children keep their result until
     deleted, so a later ``collect`` re-reads them without waiting.
+
+    ``wait_any`` (default False) turns a positive-timeout wait into a
+    first-settlement wait: the call returns as soon as ANY selected child
+    settles, with the still-running children as live snapshots. It is sent
+    to the host only when True, so older hosts stay compatible.
     """
     if not isinstance(timeout_ms, int) or isinstance(timeout_ms, bool) or timeout_ms < 0:
         raise TypeError("timeout_ms must be a non-negative int")
+    if not isinstance(wait_any, bool):
+        raise TypeError("wait_any must be bool")
     if targets is None:
         selectors: list[str] = []
     elif isinstance(targets, (RLMSpawnHandle, RLMSubagent, str)):
@@ -557,7 +626,10 @@ async def collect(
         raise TypeError(
             f"targets must be None, a target, or a list of targets, got {type(targets).__name__}"
         )
-    payload = await host_request("rlm.collect", {"targets": selectors, "timeout_ms": timeout_ms})
+    request: dict[str, Any] = {"targets": selectors, "timeout_ms": timeout_ms}
+    if wait_any:
+        request["wait_any"] = True
+    payload = await host_request("rlm.collect", request)
     results = payload.get("results")
     if not isinstance(results, list):
         raise RuntimeError("rlm.collect returned an invalid results list")
@@ -1041,8 +1113,15 @@ class _RLMNamespace:
     ) -> str:
         return await rename(new_name, session_id=session_id)
 
-    async def collect(self, targets: Any = None, *, timeout_ms: int = 0) -> list[RLMChildResult]:
-        return await collect(targets, timeout_ms=timeout_ms)
+    async def collect(
+        self, targets: Any = None, *, timeout_ms: int = 0, wait_any: bool = False
+    ) -> list[RLMChildResult]:
+        return await collect(targets, timeout_ms=timeout_ms, wait_any=wait_any)
+
+    async def spawn_many(
+        self, specs: Sequence[Mapping[str, Any]], *, max_concurrency: int = 8
+    ) -> list[RLMSpawnHandle]:
+        return await spawn_many(specs, max_concurrency=max_concurrency)
 
     async def end_turn(self) -> dict[str, Any]:
         return await end_turn()
@@ -1108,6 +1187,7 @@ __all__ = [
     "rename",
     "rlm",
     "spawn",
+    "spawn_many",
 ]
 
 # Lazily re-export the MCP base class. Kept lazy so `import rlm` never requires
