@@ -4,7 +4,8 @@ Every session of one tree — the root and each descendant, daemon worker or
 inline child alike — resolves the same durable board, so siblings and
 parent/child workers coordinate without racing: a capped post log with keyed
 upserts, atomic cross-process claims with expiring leases, and one vote per
-session per proposal with live tallies.
+session per proposal with live tallies (voters per proposal and retained
+proposals both capped).
 """
 
 from __future__ import annotations
@@ -130,7 +131,10 @@ async def release(key: str) -> dict[str, Any]:
 
 async def vote(proposal_id: str, choice: str, *, rationale: str = "") -> dict[str, Any]:
     """Record or update this session's vote on a proposal (one vote per
-    session per proposal). Returns the stored vote with the live tally."""
+    session per proposal). The vote store is bounded: one proposal refuses
+    new voters past its voter cap, and the board retains a capped number
+    of proposals (the least-recently-voted evicted first). Returns the
+    stored vote with the live tally."""
     proposal_id = _required_str(proposal_id, "proposal_id")
     choice = _required_str(choice, "choice")
     if not isinstance(rationale, str):

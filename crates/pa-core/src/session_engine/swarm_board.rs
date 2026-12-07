@@ -6,7 +6,8 @@
 //! Three bounded stores ride the one file: a capped post log (a keyed post
 //! upserts in place with a fresh `seq`), expiring claims (one owner per
 //! key, atomic under the exclusive file lock), and one vote per session
-//! per proposal with tallies.
+//! per proposal with tallies (capped voters per proposal, capped retained
+//! proposals).
 //! Every mutation runs under an exclusive OS advisory lock on a sidecar of
 //! the board file and persists through
 //! [`atomic_write_with`](crate::settings::storage::atomic_write_with), so
@@ -22,12 +23,11 @@
 //! session and joins the board name onto its artifact dir — the same layout
 //! rule `harness_digest::session_artifact_dir_for_log` applies.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -45,10 +45,13 @@ pub const SWARM_BOARD_MAX_POSTS: usize = 2_000;
 /// Upper bound for one `rlm.board.read` page.
 pub const SWARM_BOARD_READ_LIMIT_MAX: usize = 500;
 
-/// Contention retry for the exclusive board lock: a held lock is retried
-/// for at most ~5s before the request fails.
-const SWARM_BOARD_LOCK_ATTEMPTS: u32 = 200;
-const SWARM_BOARD_LOCK_INTERVAL: Duration = Duration::from_millis(25);
+/// Cap on retained proposals: past it the least-recently-voted proposal is
+/// evicted, so a long-lived tree cannot grow the vote store without bound.
+pub const SWARM_BOARD_MAX_PROPOSALS: usize = 1_000;
+
+/// Cap on distinct voters recorded for one proposal: a new voter past the
+/// cap is refused with an explicit error (never a silently dropped vote).
+pub const SWARM_BOARD_MAX_VOTERS_PER_PROPOSAL: usize = 256;
 
 /// Epoch milliseconds now (a zero clock degrades to 0, never panics).
 fn now_ms() -> i64 {
@@ -147,6 +150,33 @@ impl BoardStore {
     fn latest_seq(&self) -> u64 {
         self.next_seq.saturating_sub(1)
     }
+
+    /// Make room for one new proposal under
+    /// [`SWARM_BOARD_MAX_PROPOSALS`] by evicting the
+    /// least-recently-voted proposals (a proposal's recency is its newest
+    /// vote's `voted_at_ms`). Called only when a vote introduces a
+    /// proposal the store does not carry yet, so an active proposal is
+    /// never the one evicted.
+    fn evict_overflow_proposals(&mut self) {
+        while self.votes.len() >= SWARM_BOARD_MAX_PROPOSALS {
+            let least_recent = self
+                .votes
+                .iter()
+                .filter_map(|(id, voters)| {
+                    voters
+                        .values()
+                        .map(|vote| vote.voted_at_ms)
+                        .max()
+                        .map(|voted_at| (voted_at, id.as_str()))
+                })
+                .min_by_key(|(voted_at, _)| *voted_at)
+                .map(|(_, id)| id.to_string());
+            let Some(least_recent) = least_recent else {
+                break;
+            };
+            self.votes.remove(&least_recent);
+        }
+    }
 }
 
 /// The acting session every board operation records: its durable session id
@@ -179,12 +209,14 @@ impl BoardAuthor {
 pub type BoardAuthorResolver =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = BoardAuthor> + Send>> + Send + Sync>;
 
-/// A resolver over the live session state: each board request reads the
-/// current session name, so `rlm.rename` is reflected on later posts,
-/// claims, and votes. The durable session file's latest `session_info`
-/// row is authoritative (a daemon worker's rename writes it through the
-/// worker's own store, which a pathless engine manager never sees); the
-/// manager's in-memory rows answer when the file carries no name.
+/// A resolver over the live session state: each authoring request (post,
+/// claim, vote) reads the current session name, so `rlm.rename` is
+/// reflected on later mutations. The durable session file's latest
+/// `session_info` row is authoritative (a daemon worker's rename writes it
+/// through the worker's own store, which a pathless engine manager never
+/// sees; the row is found by a bounded backward tail scan, not a full-file
+/// read); the manager's in-memory rows answer when the file carries no
+/// name. The read-only requests never resolve the author at all.
 #[must_use]
 pub fn live_board_author(
     session: Arc<tokio::sync::Mutex<crate::session::manager::SessionManager>>,
@@ -233,12 +265,21 @@ fn normalize_path(path: &Path) -> PathBuf {
                     // the first.
                     normalized.push(component.as_os_str());
                 } else if !normalized.pop() {
-                    // Nothing to pop: a leading `..` on a genuinely
-                    // relative path (nothing accumulated yet) stays; a
-                    // non-empty path with no parent is a root — `/`, a
-                    // Windows drive root, or a rooted-no-drive path —
-                    // where `..` is the root itself and drops.
-                    if normalized.as_os_str().is_empty() {
+                    // Nothing to pop. A leading `..` on a genuinely
+                    // relative path (nothing accumulated yet) stays. A
+                    // non-empty path with no parent either ends at a
+                    // filesystem root — `/`, `C:\`, or a rooted-no-drive
+                    // path — where `..` is the root itself and drops, or
+                    // is a bare Windows drive prefix (`C:` with no root
+                    // separator), which is NOT a root: the `..` stays so a
+                    // drive-relative parent link keeps climbing instead of
+                    // silently pointing at the drive.
+                    if normalized.as_os_str().is_empty()
+                        || !matches!(
+                            normalized.components().next_back(),
+                            Some(std::path::Component::RootDir)
+                        )
+                    {
                         normalized.push(component.as_os_str());
                     }
                 }
@@ -342,29 +383,6 @@ impl Drop for BoardLock {
     }
 }
 
-/// Same-process exclusion on top of the OS advisory lock: on BSD-lineage
-/// platforms (macOS among them) `flock` is per-process, so two opens in
-/// one process would not contend with each other — inline parent and
-/// child kernels, or overlapping `rlm.board` calls, could both pass the
-/// OS lock and lose updates. One process-local mutex per board path
-/// closes that gap and makes the drop-time unlock safe (same-process
-/// holders never overlap). On Linux it is redundant but harmless.
-static BOARD_LOCAL_LOCKS: std::sync::OnceLock<
-    std::sync::Mutex<HashMap<PathBuf, Arc<std::sync::Mutex<()>>>>,
-> = std::sync::OnceLock::new();
-
-/// This process's mutex for one board path.
-fn board_local_lock(board: &Path) -> Arc<std::sync::Mutex<()>> {
-    let registry = BOARD_LOCAL_LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-    let mut registry = registry
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    registry
-        .entry(board.to_path_buf())
-        .or_insert_with(|| Arc::new(std::sync::Mutex::new(())))
-        .clone()
-}
-
 /// The advisory-lock sidecar path for one board file.
 fn board_lock_path(board: &Path) -> PathBuf {
     let mut path = board.as_os_str().to_os_string();
@@ -404,43 +422,25 @@ fn lock_board(board: &Path) -> anyhow::Result<BoardLock> {
         .map_err(|error| {
             anyhow::anyhow!("open swarm board lock {}: {error}", lock_path.display())
         })?;
-    // A busy lock waits out the retry budget; any other failure
-    // (permissions, unsupported locks) surfaces immediately instead of
-    // occupying the worker for the budget.
-    for attempt in 1..=SWARM_BOARD_LOCK_ATTEMPTS {
-        match crate::platform::try_lock_exclusive(&file) {
-            Ok(()) => return Ok(BoardLock { file }),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(error) => {
-                return Err(anyhow::anyhow!(
-                    "lock swarm board {}: {error}",
-                    board.display()
-                ));
-            }
-        }
-        if attempt < SWARM_BOARD_LOCK_ATTEMPTS {
-            std::thread::sleep(SWARM_BOARD_LOCK_INTERVAL);
-        }
-    }
-    Err(anyhow::anyhow!(
-        "lock swarm board {}: locked by a live holder",
-        board.display()
-    ))
+    // The blocking form: the request already runs on the blocking
+    // executor, a holder only does one read plus an atomic rename, and
+    // the OS releases the lock on process death — so waiting exactly as
+    // long as the holder holds is both correct and simpler than a retry
+    // budget (the same shape `agent_traces.rs` uses).
+    crate::platform::lock_exclusive(&file)
+        .map_err(|error| anyhow::anyhow!("lock swarm board {}: {error}", board.display()))?;
+    Ok(BoardLock { file })
 }
 
-/// Run one mutation under the exclusive lock and persist the result. The
-/// process-local mutex serializes same-process callers first (BSD-lineage
-/// `flock` is per-process), then the OS advisory lock rides the guard's
-/// open fd until it drops, so the mutation cannot race another holder and
-/// no reclamation path exists to strip a live lock mid-operation.
+/// Run one mutation under the exclusive OS advisory lock and persist the
+/// result. `flock` locks per open file description, so two opens in one
+/// process contend exactly like two processes; the lock rides the guard's
+/// open fd until it drops, and no reclamation path exists to strip a live
+/// lock mid-operation.
 fn update_board<T>(
     board: &Path,
     operation: impl FnOnce(&mut BoardStore, i64) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let local = board_local_lock(board);
-    let _local_guard = local
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _lock = lock_board(board)?;
     let now = now_ms();
     let mut store = load_board(board)?;
@@ -450,16 +450,11 @@ fn update_board<T>(
     Ok(result)
 }
 
-/// Run one read under the exclusive lock without writing (the same
-/// process-local mutex first, then the OS advisory lock).
+/// Run one read under the exclusive lock without writing.
 fn read_board<T>(
     board: &Path,
     operation: impl FnOnce(&BoardStore) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let local = board_local_lock(board);
-    let _local_guard = local
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _lock = lock_board(board)?;
     let store = load_board(board)?;
     operation(&store)
@@ -681,12 +676,15 @@ pub fn board_tally_snapshot(store: &BoardStore, proposal_id: &str, quorum: Optio
 }
 
 /// Record or update this session's vote on a proposal and answer the vote
-/// with the live tally.
+/// with the live tally. The vote store stays bounded: at most
+/// [`SWARM_BOARD_MAX_VOTERS_PER_PROPOSAL`] voters per proposal and at most
+/// [`SWARM_BOARD_MAX_PROPOSALS`] retained proposals (the least-recently-voted
+/// evicted first).
 ///
 /// # Errors
 ///
-/// Errors when the lock or the board file fails, or the proposal id or
-/// choice is empty.
+/// Errors when the lock or the board file fails, the proposal id or choice
+/// is empty, or the proposal is already at its voter cap.
 pub fn board_vote(
     board: &Path,
     author: &BoardAuthor,
@@ -703,6 +701,19 @@ pub fn board_vote(
         "rlm.board vote choice must not be empty"
     );
     update_board(board, |store, now| {
+        if !store.votes.contains_key(proposal_id) {
+            // A new proposal: evict past the cap first, so the insert
+            // cannot push the store beyond it.
+            store.evict_overflow_proposals();
+        }
+        let voters = store.votes.entry(proposal_id.to_string()).or_default();
+        if !voters.contains_key(&author.session_id)
+            && voters.len() >= SWARM_BOARD_MAX_VOTERS_PER_PROPOSAL
+        {
+            anyhow::bail!(
+                "rlm.board vote proposal \"{proposal_id}\" is at its voter cap                  ({SWARM_BOARD_MAX_VOTERS_PER_PROPOSAL})"
+            );
+        }
         let vote = BoardVote {
             voter: author.label().to_string(),
             voter_session_id: author.session_id.clone(),
@@ -710,11 +721,7 @@ pub fn board_vote(
             rationale: rationale.to_string(),
             voted_at_ms: now,
         };
-        store
-            .votes
-            .entry(proposal_id.to_string())
-            .or_default()
-            .insert(author.session_id.clone(), vote.clone());
+        voters.insert(author.session_id.clone(), vote.clone());
         Ok(json!({ "vote": vote, "tally": board_tally_snapshot(store, proposal_id, None) }))
     })
 }
@@ -745,10 +752,15 @@ pub fn board_tally(
 /// `board` is the resolved shared path; when it is `None` (an unpersisted
 /// session) every request answers the instructive refusal instead of
 /// silently writing elsewhere. `resolve_author` supplies the acting
-/// session's identity per request, so a rename mid-session is recorded.
-/// The synchronous file I/O runs on the blocking executor.
+/// session's identity per request, so a rename mid-session is recorded —
+/// but only the authoring requests (`post`, `claim`, `vote`) resolve it:
+/// `read`, `tally`, and `release` never use the display name (release
+/// binds the caller by `session_id` alone), so a polling reader never
+/// re-resolves the author at all. The synchronous file I/O runs on the
+/// blocking executor.
 pub fn register_board_host_handlers(
     board: Option<&Path>,
+    session_id: &str,
     resolve_author: &BoardAuthorResolver,
     handlers: &mut HostRequestHandlers,
 ) {
@@ -762,16 +774,31 @@ pub fn register_board_host_handlers(
     ] {
         let board = board.map(Path::to_path_buf);
         let resolve_author = Arc::clone(resolve_author);
+        let session_id = session_id.to_string();
         handlers.register(
             request_type,
             host_handler(move |payload| {
                 let board = board.clone();
                 let resolve_author = Arc::clone(&resolve_author);
+                let session_id = session_id.clone();
                 let data = payload.data;
                 Box::pin(async move {
-                    let author = resolve_author().await;
+                    let author = if matches!(
+                        request_type,
+                        "rlm.board.post" | "rlm.board.claim" | "rlm.board.vote"
+                    ) {
+                        Some(resolve_author().await)
+                    } else {
+                        None
+                    };
                     tokio::task::spawn_blocking(move || {
-                        handle_board_host_request(request_type, &data, board.as_deref(), &author)
+                        handle_board_host_request(
+                            request_type,
+                            &data,
+                            board.as_deref(),
+                            author.as_ref(),
+                            &session_id,
+                        )
                     })
                     .await
                     .map_err(|error| anyhow::anyhow!("Swarm board request failed: {error}"))?
@@ -783,7 +810,9 @@ pub fn register_board_host_handlers(
 
 /// One `rlm.board.*` request: payload validation (the Python side validates
 /// the same contract; the host re-checks what a foreign caller could send)
-/// and dispatch onto the board file.
+/// and dispatch onto the board file. `author` is supplied only for the
+/// authoring requests (`post`, `claim`, `vote`); `release` binds the
+/// caller by `session_id` alone and the read-only requests use neither.
 ///
 /// # Errors
 ///
@@ -793,7 +822,8 @@ fn handle_board_host_request(
     request_type: &str,
     payload: &Value,
     board: Option<&Path>,
-    author: &BoardAuthor,
+    author: Option<&BoardAuthor>,
+    session_id: &str,
 ) -> anyhow::Result<Value> {
     let Some(board) = board else {
         anyhow::bail!(
@@ -814,10 +844,13 @@ fn handle_board_host_request(
             Some(_) => anyhow::bail!("{request_type} {name} must be a string when provided"),
         }
     };
+    let required_author = || -> anyhow::Result<&BoardAuthor> {
+        author.ok_or_else(|| anyhow::anyhow!("{request_type} requires the acting author"))
+    };
     match request_type {
         "rlm.board.post" => Ok(board_post(
             board,
-            author,
+            required_author()?,
             field("topic")?,
             field("message")?,
             optional_field("key")?.as_deref(),
@@ -854,16 +887,16 @@ fn handle_board_host_request(
             };
             Ok(board_claim(
                 board,
-                author,
+                required_author()?,
                 field("key")?,
                 ttl_ms,
                 optional_field("note")?.as_deref().unwrap_or(""),
             )?)
         }
-        "rlm.board.release" => Ok(board_release(board, &author.session_id, field("key")?)?),
+        "rlm.board.release" => Ok(board_release(board, session_id, field("key")?)?),
         "rlm.board.vote" => Ok(board_vote(
             board,
-            author,
+            required_author()?,
             field("proposal_id")?,
             field("choice")?,
             optional_field("rationale")?.as_deref().unwrap_or(""),
@@ -1280,6 +1313,107 @@ mod tests {
         assert_eq!(empty["votes"].as_array().unwrap().len(), 0);
     }
 
+    /// The vote store stays bounded: a proposal at its voter cap refuses a
+    /// new voter with an explicit error, while an existing voter's re-vote
+    /// still updates in place.
+    #[test]
+    fn vote_voter_cap_refuses_new_voters_and_keeps_re_votes() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = board_file(dir.path());
+        let mut full: BTreeMap<String, BoardVote> = BTreeMap::new();
+        for n in 0..SWARM_BOARD_MAX_VOTERS_PER_PROPOSAL {
+            full.insert(
+                format!("voter-{n}"),
+                BoardVote {
+                    voter: format!("voter-{n}"),
+                    voter_session_id: format!("voter-{n}"),
+                    choice: "yes".to_string(),
+                    rationale: String::new(),
+                    voted_at_ms: 5,
+                },
+            );
+        }
+        let mut store = BoardStore::default();
+        store.votes.insert("p".to_string(), full);
+        std::fs::write(&board, serde_json::to_string(&store).unwrap()).unwrap();
+
+        // A new voter past the cap is refused, never silently recorded.
+        let error = board_vote(&board, &author("newcomer"), "p", "no", "")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("voter cap"), "{error}");
+
+        // An existing voter's re-vote still updates in place.
+        let re_vote = board_vote(&board, &author("voter-0"), "p", "no", "").unwrap();
+        assert_eq!(re_vote["vote"]["choice"], "no");
+        let tally = board_tally(&board, "p", None).unwrap();
+        assert_eq!(
+            tally["counts"],
+            json!({ "yes": SWARM_BOARD_MAX_VOTERS_PER_PROPOSAL - 1, "no": 1 })
+        );
+    }
+
+    /// A new proposal past the proposal cap evicts the least-recently-voted
+    /// proposal, and an evicted proposal simply tallies zero (a later vote
+    /// recreates it).
+    #[test]
+    fn new_proposals_evict_the_least_recently_voted_past_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = board_file(dir.path());
+        let mut store = BoardStore::default();
+        for n in 0..SWARM_BOARD_MAX_PROPOSALS {
+            let voted_at = if n == 0 { 1 } else { 2 + n as i64 };
+            store.votes.insert(
+                format!("proposal-{n}"),
+                BTreeMap::from([(
+                    "voter".to_string(),
+                    BoardVote {
+                        voter: "voter".to_string(),
+                        voter_session_id: "voter".to_string(),
+                        choice: "yes".to_string(),
+                        rationale: String::new(),
+                        voted_at_ms: voted_at,
+                    },
+                )]),
+            );
+        }
+        std::fs::write(&board, serde_json::to_string(&store).unwrap()).unwrap();
+
+        // proposal-0 is the least recently voted: the new proposal evicts it.
+        let voted = board_vote(&board, &author("voter"), "fresh", "yes", "").unwrap();
+        assert_eq!(voted["tally"]["counts"], json!({ "yes": 1 }));
+        let on_disk: BoardStore =
+            serde_json::from_str(&std::fs::read_to_string(&board).unwrap()).unwrap();
+        assert_eq!(on_disk.votes.len(), SWARM_BOARD_MAX_PROPOSALS);
+        assert!(
+            !on_disk.votes.contains_key("proposal-0"),
+            "the stale one went"
+        );
+        assert!(on_disk.votes.contains_key("fresh"), "the new one stayed");
+        assert!(
+            on_disk.votes.contains_key("proposal-1"),
+            "recent ones stayed"
+        );
+
+        // The evicted proposal tallies zero; a later vote recreates it.
+        let tally = board_tally(&board, "proposal-0", None).unwrap();
+        assert_eq!(tally["total_voters"], 0);
+        board_vote(&board, &author("voter"), "proposal-0", "no", "").unwrap();
+        let tally = board_tally(&board, "proposal-0", None).unwrap();
+        assert_eq!(tally["counts"], json!({ "no": 1 }));
+    }
+
+    /// A bare Windows drive prefix is not a root: `..` after it stays
+    /// drive-relative instead of being dropped (a drive root like `C:\`
+    /// still drops it — `..` at a real root is the root itself).
+    #[cfg(windows)]
+    #[test]
+    fn normalize_path_keeps_parent_dirs_after_a_bare_drive_prefix() {
+        assert_eq!(normalize_path(Path::new("C:foo/..")), Path::new("C:"));
+        assert_eq!(normalize_path(Path::new("C:foo/../..")), Path::new("C:.."));
+        assert_eq!(normalize_path(Path::new("C:/a/../..")), Path::new("C:/"));
+    }
+
     /// N concurrent contenders on one key: exactly one winner, every loser
     /// sees the winner's claim, and the board file stays parseable. The
     /// handles are collected before any join, and a barrier starts every
@@ -1658,34 +1792,6 @@ mod tests {
         );
     }
 
-    /// Same-process board operations serialize through one process-local
-    /// lock per board path (BSD-lineage `flock` is per-process, so the OS
-    /// lock alone cannot exclude two opens in one process).
-    #[test]
-    fn same_process_board_operations_serialize_through_the_local_lock() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let board = dir.path().join(SWARM_BOARD_FILE_NAME);
-        let local = board_local_lock(&board);
-        let held = local.lock().unwrap();
-        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
-        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-        let contender = std::thread::spawn(move || {
-            started_tx.send(()).unwrap();
-            update_board(&board, |_, _| Ok(())).unwrap();
-            done_tx.send(()).unwrap();
-        });
-        started_rx.recv().unwrap();
-        // The contender cannot finish while this thread holds the local
-        // lock (no OS lock is held here: only the local lock gates entry).
-        assert!(
-            done_rx.recv_timeout(Duration::from_millis(200)).is_err(),
-            "the local lock blocks a same-process board operation"
-        );
-        drop(held);
-        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        contender.join().unwrap();
-    }
-
     /// The host surface: registration, payload validation, the authoring
     /// identity, and the no-board refusal.
     #[tokio::test]
@@ -1693,12 +1799,21 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let board = dir.path().join(SWARM_BOARD_FILE_NAME);
         let mut handlers = HostRequestHandlers::default();
-        let author = BoardAuthor {
-            name: Some("root-session".to_string()),
-            session_id: "sess-root".to_string(),
-        }
-        .fixed_resolver();
-        register_board_host_handlers(Some(&board), &author, &mut handlers);
+        let resolutions = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted: BoardAuthorResolver = {
+            let resolutions = std::sync::Arc::clone(&resolutions);
+            Arc::new(move || {
+                let resolutions = std::sync::Arc::clone(&resolutions);
+                Box::pin(async move {
+                    resolutions.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    BoardAuthor {
+                        name: Some("root-session".to_string()),
+                        session_id: "sess-root".to_string(),
+                    }
+                })
+            })
+        };
+        register_board_host_handlers(Some(&board), "sess-root", &counted, &mut handlers);
         let call = |request_type: &str, data: Value| {
             let handler = handlers.get(request_type).unwrap().clone();
             let payload = crate::kernel::shared::HostRequestPayload { data };
@@ -1770,11 +1885,26 @@ mod tests {
             name: None,
             session_id: "sess-ephemeral".to_string(),
         };
-        register_board_host_handlers(None, &ephemeral.fixed_resolver(), &mut refusal);
+        register_board_host_handlers(
+            None,
+            "sess-ephemeral",
+            &ephemeral.fixed_resolver(),
+            &mut refusal,
+        );
         let handler = refusal.get("rlm.board.read").unwrap().clone();
         let error = handler(crate::kernel::shared::HostRequestPayload { data: json!({}) })
             .await
             .unwrap_err();
         assert!(error.to_string().contains("no durable session file"));
+
+        // Only the authoring requests resolved the author: the reads,
+        // tallies, and releases above never did (a polling reader never
+        // re-resolves the session name).
+        assert_eq!(
+            resolutions.load(std::sync::atomic::Ordering::SeqCst),
+            5,
+            "the three valid authoring calls plus the two invalid authoring calls resolved \
+             the author; read, tally, and release never did"
+        );
     }
 }

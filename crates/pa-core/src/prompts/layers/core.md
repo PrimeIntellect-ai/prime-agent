@@ -35,10 +35,9 @@ The harness occasionally delivers system runtime notifications (such as backgrou
   - `text: str`: the full notice
   - `meta: dict`
 - `RLMInboxCount`
-- `rlm.board`: the tree-scoped shared message board — every session of one tree (the root and each descendant, daemon worker or inline child) resolves the same durable board file, so siblings and parent/child workers coordinate without racing
-  - `rlm.board.post(topic: str, message: str, *, key: str | None = None, metadata: dict | None = None) -> dict` / `rlm.board.read(topic: str | None = None, *, since_seq: int = 0, limit: int = 100) -> dict`: post (a `key` matching an existing post in the same topic updates it in place with a fresh `seq`, so `since_seq` pollers observe the revision; omitted `metadata` preserves the stored post's metadata) and read posts in `seq` order (`since_seq` is exclusive, `limit` is bounded to 500; `latest_seq` is the board-wide high-water mark — paginate a full page with the last returned post's `seq`, and use `latest_seq` to poll once drained)
-  - `rlm.board.claim(key: str, *, ttl_s: float = 300.0, note: str = "") -> dict` / `rlm.board.release(key: str) -> dict`: atomic cross-process claims — acquire when free or expired, renew your own, and only the owning session releases; the reply carries `acquired` and the current claim
-  - `rlm.board.vote(proposal_id: str, choice: str, *, rationale: str = "") -> dict` / `rlm.board.tally(proposal_id: str, *, quorum: int | None = None) -> dict`: one vote per session per proposal (a re-vote updates in place) with the live tally — `counts`, `quorum_met`, `leader`, and `tied`
+  - `count: int`
+  - `oldest_arrived_at_ms: int | None`
+  - `classes: dict[str, int]`
 
 ## Subagents
 
@@ -85,6 +84,10 @@ The following programmatic tools are available in the REPL for a2a communication
 - `agent_observe.list_agents() -> dict`: list nuclear family
 - `agent_observe.get_agent(target: str) -> dict`: one agent's status detail
 - `agent_observe.recent_messages(target: str, limit: int = 8, max_chars: int = 800) -> dict`: transcript preview; `limit` errors outside [1-50], `max_chars` outside [80-2000]
+- `rlm.board`: the tree-scoped shared message board — every session of one tree (the root and each descendant, daemon worker or inline child) resolves the same durable board file, so siblings and parent/child workers coordinate without racing
+  - `rlm.board.post(topic: str, message: str, *, key: str | None = None, metadata: dict | None = None) -> dict` / `rlm.board.read(topic: str | None = None, *, since_seq: int = 0, limit: int = 100) -> dict`: post (a `key` matching an existing post in the same topic updates it in place with a fresh `seq`, so `since_seq` pollers observe the revision; omitted `metadata` preserves the stored post's metadata) and read posts in `seq` order (`since_seq` is exclusive, `limit` is bounded to 500; `latest_seq` is the board-wide high-water mark — paginate a full page with the last returned post's `seq`, and use `latest_seq` to poll once drained)
+  - `rlm.board.claim(key: str, *, ttl_s: float = 300.0, note: str = "") -> dict` / `rlm.board.release(key: str) -> dict`: atomic cross-process claims — acquire when free or expired, renew your own, and only the owning session releases; the reply carries `acquired` and the current claim
+  - `rlm.board.vote(proposal_id: str, choice: str, *, rationale: str = "") -> dict` / `rlm.board.tally(proposal_id: str, *, quorum: int | None = None) -> dict`: one vote per session per proposal (a re-vote updates in place) with the live tally — `counts`, `quorum_met`, `leader`, and `tied`; the vote store is bounded (a per-proposal voter cap and a capped retained-proposal count)
 
 ## Continual Harness
 

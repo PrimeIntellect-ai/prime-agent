@@ -185,10 +185,11 @@ pub fn wire_session_runtime(
     runtime.register_host_handlers(session.clone(), &mut handlers);
     super::swarm_board::register_board_host_handlers(
         board_path.as_deref(),
+        &board_session_id,
         &super::swarm_board::live_board_author(
             Arc::clone(&session),
             board_session_file,
-            board_session_id,
+            board_session_id.clone(),
         ),
         &mut handlers,
     );
