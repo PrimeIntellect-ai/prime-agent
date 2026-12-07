@@ -1,6 +1,8 @@
 //! Queued input: the item model, the lanes, admission, delivery batching,
 //! and queue recovery.
-use super::inbox_router::{delivered_notice_text, notice_text, shown_items};
+use super::inbox_router::{
+    delivered_notice_text_for_route, notice_text, notice_text_for_route, shown_items_for_route,
+};
 use super::{
     json, oneshot, Arc, Duration, EventPump, Mutex, Result, SessionCore, Value, VecDeque,
     WorkerRecoveryJournal, AGENT_MESSAGE_SOURCE, AUTONOMOUS_QUEUE_KEY,
@@ -335,6 +337,7 @@ pub(crate) fn gather_delivery_batch(core: &mut SessionCore, lane: Lane) -> Vec<Q
     // the prior delivery's cancellation and successful completion facts.
     core.turn_cancelled = false;
     core.turn_completed = false;
+    core.last_turn_error = None;
     // The armed set forces "all" only when the front item is armed; an un-armed
     // front disarms the batch once no armed item remains queued.
     let forced = lane == Lane::Steering && core.forced_all_steering && first.forced_batch;
@@ -620,15 +623,17 @@ pub(crate) fn admit_inbox_notice(
     session_is_closed: impl Fn() -> bool,
     engine: Option<&crate::agent_engine::AgentSessionEngine>,
 ) -> Result<bool, String> {
+    let allow_inline = engine.is_none_or(crate::agent_inbox::record_arrival_allow_inline);
     // The busy sample, the batch, and the push share ONE critical
     // section, like the notice admission below: a turn starting between
     // them would queue an invisible row for a busy session. The guard
     // drops with this statement: the checkpoint re-locks the core.
-    let queued = admit_inbox_notice_locked(
+    let queued = admit_inbox_notice_locked_with_route(
         &mut core.lock().unwrap(),
         inbox,
         arrivals,
         notice,
+        allow_inline,
         lane,
         session_is_closed,
         engine,
@@ -653,11 +658,12 @@ pub(crate) fn admit_inbox_notice(
 /// runs both after releasing its guard): the heartbeat route holds the
 /// lock across its live-job check and withdrawal.
 #[allow(clippy::too_many_arguments)] // the wrapper's seams minus the lock-order handles
-pub(crate) fn admit_inbox_notice_locked(
+pub(crate) fn admit_inbox_notice_locked_with_route(
     core_guard: &mut SessionCore,
     inbox: &std::sync::Arc<pa_core::session_engine::inbox::SessionInbox>,
     arrivals: &pa_core::session_engine::inbox::InboxArrivals,
     notice: pa_core::session_engine::inbox::InboxNotice,
+    allow_inline: bool,
     lane: Lane,
     session_is_closed: impl Fn() -> bool,
     engine: Option<&crate::agent_engine::AgentSessionEngine>,
@@ -701,7 +707,12 @@ pub(crate) fn admit_inbox_notice_locked(
             .any(|item| item.queue_key.as_deref() == Some(INBOX_ARRIVAL_QUEUE_KEY));
         if !coalescing {
             arrivals.clear();
+            core_guard.inbox_batch_allow_inline = true;
         }
+        if !allow_inline {
+            core_guard.inbox_batch_allow_inline = false;
+        }
+        let batch_allow_inline = allow_inline && core_guard.inbox_batch_allow_inline;
         arrivals.push(message);
         // The wake eligibility and the cell-delivery bit, derived once at
         // the row render: only a batch that contains something besides
@@ -713,7 +724,7 @@ pub(crate) fn admit_inbox_notice_locked(
         let wakes_cell = batch_wakes_a_cell(&arrivals);
         let covers_cell_done = batch_covers_cell_done(&arrivals);
         let (count, _, _) = inbox.count();
-        let (preview, text) = notice_text(&arrivals, count);
+        let (preview, text) = notice_text_for_route(&arrivals, count, batch_allow_inline);
         // A follow-up arrival never demotes a queued steering notice: the
         // batch keeps the most urgent lane it has already ridden.
         let queued_steering = core_guard
@@ -873,23 +884,41 @@ pub(crate) fn refresh_inbox_wake_rows_locked(
 /// ([`consume_shown_inbox_items_locked`]); an abort or crash before that
 /// leaves them waiting. Items the row only counts wait for a read. A
 /// recovered row (its batch unknown) delivers as queued.
+#[cfg(test)]
 pub(crate) fn deliver_inbox_arrival_row_locked(
     core_guard: &mut SessionCore,
     item: &mut QueuedItem,
     arrivals: &pa_core::session_engine::inbox::InboxArrivals,
     inbox: &std::sync::Arc<pa_core::session_engine::inbox::SessionInbox>,
 ) {
+    deliver_inbox_arrival_row_for_route_locked(core_guard, item, arrivals, inbox, true);
+}
+
+pub(crate) fn deliver_inbox_arrival_row_for_route_locked(
+    core_guard: &mut SessionCore,
+    item: &mut QueuedItem,
+    arrivals: &pa_core::session_engine::inbox::InboxArrivals,
+    inbox: &std::sync::Arc<pa_core::session_engine::inbox::SessionInbox>,
+    allow_inline: bool,
+) {
+    let effective_allow_inline = allow_inline && core_guard.inbox_batch_allow_inline;
+    core_guard.inbox_batch_allow_inline = true;
     let mut batch = arrivals.lock().unwrap();
     let waiting = inbox.waiting_ids();
     batch.retain(|message| waiting.contains(&message.id));
     if batch.is_empty() {
         return;
     }
-    let shown: std::collections::BTreeSet<String> = shown_items(&batch)
-        .into_iter()
-        .map(|message| message.id.clone())
-        .collect();
-    let (preview, text) = delivered_notice_text(&batch, waiting.len() - shown.len());
+    let shown: std::collections::BTreeSet<String> =
+        shown_items_for_route(&batch, effective_allow_inline)
+            .into_iter()
+            .map(|message| message.id.clone())
+            .collect();
+    let (preview, text) = delivered_notice_text_for_route(
+        &batch,
+        waiting.len() - shown.len(),
+        effective_allow_inline,
+    );
     rerender_inbox_notice(
         item,
         &inbox.with_persistence_error_clause(text),

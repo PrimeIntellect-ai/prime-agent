@@ -1,13 +1,12 @@
-//! Real-admission headless e2e for the inbox notice rows: one arrival
-//! notice and one reminder notice ride the REAL daemon path — the
-//! kernel's detached bash completes, the inbox store takes the message,
+//! Real-admission headless e2e for the inbox notices: one arrival notice
+//! and one reminder notice ride the REAL daemon path — the kernel's
+//! detached bash completes, the inbox store takes the message,
 //! `admit_inbox_notice`/`admit_inbox_reminder` queue their custom rows,
 //! and the wake turns deliver them — then the headless TUI attaches to
-//! that live session and renders them as their OWN attributed row class
-//! (the envelope summary line plus the always-visible guttered body),
-//! never as typed user messages (the operator directive). The pa-tui
-//! mock pins cover the decode arms; THIS pin drives admission itself
-//! end-to-end.
+//! that live session and renders neither notice: the inbox stays out of
+//! the terminal transcript at every detail level while the model still
+//! receives every message. The pa-tui mock pins cover the decode arms;
+//! THIS pin drives admission itself end-to-end.
 // Pedantic-gate dispositions: the flow is intentionally linear
 // (fn-length is style, not correctness) and its async test future is
 // stack-resident by shape.
@@ -180,7 +179,7 @@ fn serve(mut stream: TcpStream) -> std::io::Result<()> {
         .unwrap_or_default();
     let content = last["content"].to_string();
     let data = match last["tool_call_id"].as_str() {
-        None if !content.contains("[inbox ") => [
+        None if !content.contains("kind=\\\"inbox") => [
             chunk(
                 &json!({
                     "role": "assistant",
@@ -205,14 +204,14 @@ fn serve(mut stream: TcpStream) -> std::io::Result<()> {
             ),
             chunk(&json!({}), Some("stop")),
         ],
-        None if !content.contains("[inbox reminder]") => [
+        None if !content.contains("kind=\\\"inbox_reminder\\\"") => [
             chunk(
                 &json!({"role": "assistant", "content": "woken by the arrival notice"}),
                 None,
             ),
             chunk(&json!({}), Some("stop")),
         ],
-        None if content.contains("[inbox reminder] 3 messages") => [
+        None if content.contains("kind=\\\"inbox_reminder\\\">3 messages") => [
             chunk(
                 &json!({
                     "role": "assistant",
@@ -436,7 +435,7 @@ fn guttered_head(text: &str) -> String {
 }
 
 #[tokio::test]
-async fn admitted_notices_render_as_their_own_rows_never_user_messages() {
+async fn admitted_notices_wake_the_session_but_render_no_rows() {
     let root = tempfile::TempDir::new().expect("temp dir");
     let dir = root.path().to_path_buf();
     let agent_dir = dir.join("agent");
@@ -448,7 +447,8 @@ async fn admitted_notices_render_as_their_own_rows_never_user_messages() {
     // the REAL admission and delivery.
     std::fs::write(
         agent_dir.join("settings.json"),
-        json!({ "agentInbox": { "enabled": true, "reminderIntervalMs": 300 } }).to_string(),
+        json!({ "agentInbox": { "enabled": true, "mode": "pull", "reminderIntervalMs": 300 } })
+            .to_string(),
     )
     .expect("write settings.json");
     let url = spawn_mock();
@@ -531,11 +531,11 @@ async fn admitted_notices_render_as_their_own_rows_never_user_messages() {
     let (arrival_text, arrival_row) = notice_row(&delivered, INBOX_NOTICE_CLASS_ARRIVAL);
     let (reminder_text, reminder_row) = notice_row(&delivered, INBOX_NOTICE_CLASS_REMINDER);
     assert!(
-        arrival_text.starts_with("[inbox ") && !arrival_text.starts_with("[inbox reminder]"),
+        arrival_text.starts_with("<harness_notice kind=\"inbox\" "),
         "the arrival notice row's text: {arrival_text}"
     );
     assert!(
-        reminder_text.starts_with("[inbox reminder] 3 messages"),
+        reminder_text.starts_with("<harness_notice kind=\"inbox_reminder\">3 messages"),
         "the reminder notice row's text: {reminder_text}"
     );
     for (row, class) in [
@@ -561,10 +561,12 @@ async fn admitted_notices_render_as_their_own_rows_never_user_messages() {
     }
 
     // THE HEADLESS RENDER: the TUI attaches to the live session and
-    // paints the transcript the real daemon delivered. Each inbox run
-    // starts collapsed to its one dim counter line; Ctrl+O steps the chat
-    // detail to details, then to all, which expands the runs back into
-    // the per-notice rows.
+    // paints the transcript the real daemon delivered. The notices were
+    // delivered (the turns above ran) but they render no rows at any
+    // detail level: the frame is taken after the final turn's text
+    // painted, so both notice rows would already be on screen if they
+    // rendered. Ctrl+O steps the chat to details, then to all, where an
+    // inbox row of any shape would have to show.
     let ctrl_o = HeadlessStep::Key(crossterm::event::KeyEvent::new(
         crossterm::event::KeyCode::Char('o'),
         crossterm::event::KeyModifiers::CONTROL,
@@ -577,7 +579,7 @@ async fn admitted_notices_render_as_their_own_rows_never_user_messages() {
             steps: vec![
                 HeadlessStep::WaitIdle { timeout_ms: 30_000 },
                 HeadlessStep::WaitRender {
-                    needle: "\u{2709} Agent inbox \u{b7} 3 waiting".to_string(),
+                    needle: "read and settled".to_string(),
                     timeout_ms: 15_000,
                 },
                 ctrl_o.clone(),
@@ -587,7 +589,7 @@ async fn admitted_notices_render_as_their_own_rows_never_user_messages() {
                 },
                 ctrl_o,
                 HeadlessStep::WaitRender {
-                    needle: "\u{2709} Agent inbox \u{b7} 3 unread messages".to_string(),
+                    needle: "Expanded mode".to_string(),
                     timeout_ms: 15_000,
                 },
             ],
@@ -602,57 +604,45 @@ async fn admitted_notices_render_as_their_own_rows_never_user_messages() {
         outcome.active_session_id, active_id,
         "the attach held the live session"
     );
-    // The collapsed runs: one counter line per run, the arrival's new
-    // messages by class and the reminder's waiting count.
-    let collapsed = outcome
-        .frames
-        .iter()
-        .find(|frame| frame.contains("\u{2709} Agent inbox \u{b7} 3 waiting"))
-        .expect("a collapsed frame");
+    // The final turn's text painted before the assertions: both notice rows
+    // would already be on screen if they rendered.
     assert!(
-        collapsed.contains("\u{2709} Agent inbox \u{b7} 3 new (3 bash-done)"),
-        "the arrival run's counter line renders: {collapsed}"
+        outcome
+            .frames
+            .iter()
+            .any(|frame| frame.contains("read and settled")),
+        "the final turn's text painted"
     );
+    // Every painted frame, at every detail level: no notice row class and no
+    // guttered notice body.
+    for frame in &outcome.frames {
+        for hidden in [
+            "\u{2709} Agent inbox",
+            "[inbox",
+            "<harness_notice kind=\"inbox",
+        ] {
+            assert!(
+                !frame.contains(hidden),
+                "the inbox notices render no rows ({hidden}): {frame}"
+            );
+        }
+        assert!(
+            !frame.contains(&guttered_head(arrival_text))
+                && !frame.contains(&guttered_head(reminder_text)),
+            "the notice bodies stay out of the transcript: {frame}"
+        );
+    }
     let last = outcome.frames.last().expect("a settled frame");
-    // The expanded envelope summary lines: the inbox system's own row
-    // class, both notice classes delivered by the real admission, each
-    // with its count.
-    assert!(
-        last.contains("\u{2709} Agent inbox \u{b7} 3 new messages"),
-        "the arrival summary line renders: {last}"
-    );
-    assert!(
-        last.contains("\u{2709} Agent inbox \u{b7} 3 unread messages"),
-        "the reminder summary line renders: {last}"
-    );
-    // The expanded bodies render under the gutter: the counts and the
-    // read call-to-action.
-    assert!(
-        last.contains(&guttered_head(arrival_text)),
-        "the arrival body renders guttered: {last}"
-    );
-    assert!(
-        last.contains(&guttered_head(reminder_text)),
-        "the reminder body renders guttered: {last}"
-    );
-    assert!(
-        last.contains("rlm.inbox.read()"),
-        "the read hint stays visible: {last}"
-    );
-    // The user message keeps its user block; the notices render only in
-    // their own guttered class, never as typed user input.
+    // The user message keeps its user block and the turns keep their
+    // text: only the inbox rows went quiet.
     assert!(
         last.contains("start the detached handle and finish"),
         "the user message still renders: {last}"
     );
-    for row in last.split('\n') {
-        if row.contains("[inbox") {
-            assert!(
-                row.contains("\u{2570}\u{2500}"),
-                "the notice text renders only in its own guttered class: {row}"
-            );
-        }
-    }
+    assert!(
+        last.contains("woken by the arrival notice"),
+        "the arrival wake's text still renders: {last}"
+    );
 
     // Teardown: stop the session through the live supervisor so the
     // worker (and its kernel + sleeper) does not leak past the test.

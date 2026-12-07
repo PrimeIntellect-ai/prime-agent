@@ -146,6 +146,7 @@ impl SessionUi {
             skill_commands_cache: Vec::new(),
             bash_activities: serde_json::json!({"activities": []}),
             bash_list_epoch: 0,
+            session_closed: false,
             bash_updates: activity_updates.bash,
             factory_graph: serde_json::json!({"runs": []}),
             factory_overview: serde_json::json!({"runs": []}),
@@ -214,6 +215,7 @@ impl SessionUi {
             copies: Vec::new(),
             pressed_hyperlink: None,
             left_mouse_dragged: false,
+            dismissed_selection_on_press: false,
             opened_urls: Vec::new(),
             pressed_click: None,
             click_adoption_emitted: false,
@@ -474,7 +476,9 @@ impl SessionUi {
         // land in the autocomplete provider when the response arrives.
         self.spawn_command_catalog_refresh();
         // The dock's bash rows follow the same `dock_fold` contract; a failed fold
-        // fetch leaves the cleared registry (the 2s poll refills).
+        // fetch leaves the cleared registry (the 2s poll refills). The attached
+        // session is live, so its kernel-bash list flows again.
+        self.session_closed = false;
         match dock_fold {
             DockFold::FirstFrame | DockFold::Fresh => {
                 self.bash_activities = serde_json::json!({"activities": []});
@@ -1449,6 +1453,95 @@ mod backfill_tests {
         })
         .await
         .expect("mock session open and re-attach complete within ten seconds");
+    }
+
+    /// The stopped session's shell as the daemon still lists it while its teardown runs.
+    fn teardown_shell() -> Value {
+        json!({"activities": [{"id": "a", "command": "sleep 600", "status": "running"}]})
+    }
+
+    fn close_active_session(session: &mut SessionUi, view: &mut AgentView) {
+        session.apply_client_event(
+            crate::daemon_client::DaemonClientEvent::SessionClosed {
+                active_session_id: session.active_session_id.clone(),
+                reason: "killed".to_string(),
+            },
+            view,
+        );
+    }
+
+    /// A closed session has no live shells: neither a list issued before the close nor the next
+    /// poll's list repopulates the dock, even while the daemon still lists the shell.
+    #[tokio::test]
+    async fn a_closed_session_renders_zero_shells() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("closed.sock");
+            let (mut session, server) = mock_session_with_capabilities(
+                &socket,
+                mpsc::unbounded_channel().0,
+                &["kernel_bash_activity"],
+            )
+            .await;
+            let mut view = AgentView::new(crate::theme::Theme::builtin(
+                "prime",
+                crate::theme::ColorMode::TrueColor,
+            ));
+            session.bash_activities = teardown_shell();
+            session.spawn_bash_activity_refresh();
+            let in_flight = session.bash_list_epoch;
+            close_active_session(&mut session, &mut view);
+            session.spawn_bash_activity_refresh();
+            for epoch in [in_flight, session.bash_list_epoch] {
+                session.apply_bash_activity(
+                    crate::session_ui::bash::BashActivityUpdate::List {
+                        session: session.active_session_id.clone(),
+                        epoch,
+                        data: teardown_shell(),
+                    },
+                    &mut view,
+                );
+                assert_eq!(session.activity_dock_state().shells, Vec::<String>::new());
+            }
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("mock session open and close complete within ten seconds");
+    }
+
+    /// An attach after a close lists the attached session's shells again.
+    #[tokio::test]
+    async fn an_attach_after_a_close_renders_its_shells() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("reopen.sock");
+            let (mut session, server) = mock_session_with_capabilities(
+                &socket,
+                mpsc::unbounded_channel().0,
+                &["kernel_bash_activity"],
+            )
+            .await;
+            let mut view = AgentView::new(crate::theme::Theme::builtin(
+                "prime",
+                crate::theme::ColorMode::TrueColor,
+            ));
+            close_active_session(&mut session, &mut view);
+            session.attach_session("s1", DockFold::Held).await.unwrap();
+            session.apply_bash_activity(
+                crate::session_ui::bash::BashActivityUpdate::List {
+                    session: session.active_session_id.clone(),
+                    epoch: session.bash_list_epoch,
+                    data: teardown_shell(),
+                },
+                &mut view,
+            );
+            assert_eq!(session.activity_dock_state().shells.len(), 1);
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("mock session open, close and re-attach complete within ten seconds");
     }
 
     #[tokio::test]

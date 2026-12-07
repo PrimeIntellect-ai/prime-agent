@@ -1,0 +1,1 @@
+- Fix Windows kernel interrupts so synchronous Python cells and finishing `repr` work break cleanly via `_thread.interrupt_main()` instead of queueing behind the loop.

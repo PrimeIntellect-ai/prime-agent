@@ -276,13 +276,16 @@ for line in sys.stdin:
 /// settles. Interrupt frames are counted in a sidecar file so a test can
 /// prove a detached cell was never signalled.
 fn background_cell_kernel(dir: &std::path::Path) -> std::path::PathBuf {
+    sleeping_cell_kernel(dir, 1.0)
+}
+
+fn sleeping_cell_kernel(dir: &std::path::Path, sleep_secs: f64) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let python = dir.join("background-cell-kernel");
-    std::fs::write(
-        &python,
+    let script = format!(
         r#"#!/usr/bin/env python3
 import json, os, sys, time
-print(json.dumps({"event": "ready", "protocol": 3, "python": "3.13.0"}), flush=True)
+print(json.dumps({{"event": "ready", "protocol": 3, "python": "3.13.0"}}), flush=True)
 for line in sys.stdin:
     try:
         req = json.loads(line)
@@ -294,13 +297,13 @@ for line in sys.stdin:
         continue
     if req.get("type") == "execute":
         rid = req.get("id")
-        print(json.dumps({"event": "stdout", "id": rid, "text": "starting\n"}), flush=True)
-        time.sleep(1.0)
-        print(json.dumps({"event": "stdout", "id": rid, "text": "finished\n"}), flush=True)
-        print(json.dumps({"event": "done", "id": rid, "status": "ok"}), flush=True)
-"#,
-    )
-    .expect("write fake kernel");
+        print(json.dumps({{"event": "stdout", "id": rid, "text": "starting\n"}}), flush=True)
+        time.sleep({sleep_secs})
+        print(json.dumps({{"event": "stdout", "id": rid, "text": "finished\n"}}), flush=True)
+        print(json.dumps({{"event": "done", "id": rid, "status": "ok"}}), flush=True)
+"#
+    );
+    std::fs::write(&python, script).expect("write fake kernel");
     std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755))
         .expect("chmod fake kernel");
     python
@@ -919,7 +922,9 @@ async fn a_stale_stop_cannot_reach_the_next_cell() {
 async fn a_pending_wake_before_the_wait_detaches_immediately() {
     use super::*;
     let dir = tempfile::TempDir::new().expect("temp dir");
-    let python = background_cell_kernel(dir.path());
+    // Sleep well past KERNEL_LEVEL_WAKE_SETTLE_MS (750ms) so detach happens
+    // on the settle window with >= 500ms headroom on both sides.
+    let python = sleeping_cell_kernel(dir.path(), 2.0);
     let manager = ReplKernelManager::new(crate::kernel::shared::KernelManagerOptions {
         python: Some(python),
         ..Default::default()
@@ -953,8 +958,8 @@ async fn a_pending_wake_before_the_wait_detaches_immediately() {
         crate::kernel::shared::DetachReason::Interrupted
     );
     assert!(
-        started.elapsed() < Duration::from_millis(900),
-        "the retained wake detached the wait at once: {:?}",
+        started.elapsed() < Duration::from_millis(1_500),
+        "the retained wake detached well before the 2s cell finished: {:?}",
         started.elapsed()
     );
     // The arrival was consumed while the cell ran: the level is false
@@ -1151,6 +1156,52 @@ async fn a_quick_cell_answers_inline_under_a_pending_level() {
     assert!(
         outcomes.lock().unwrap().is_empty(),
         "no completion notice ever fired"
+    );
+    manager.kill();
+}
+
+/// Regression test for the raised `KERNEL_LEVEL_WAKE_SETTLE_MS` (250ms -> 750ms):
+/// a quick host-RPC cell taking ~350ms under a pending level stays inline
+/// instead of auto-backgrounding (fails at 250ms, passes at 750ms).
+#[tokio::test]
+async fn a_moderate_rpc_cell_stays_inline_inside_the_pending_level_settle_window() {
+    use super::*;
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let python = sleeping_cell_kernel(dir.path(), 0.35);
+    let manager = ReplKernelManager::new(crate::kernel::shared::KernelManagerOptions {
+        python: Some(python),
+        ..Default::default()
+    });
+    manager
+        .start(KernelStartOptions::default())
+        .await
+        .expect("ready handshake");
+    let wake = Arc::new(crate::kernel::cell_wake::CellWake::with_pending(Arc::new(
+        || true,
+    )));
+    let (outcomes, callback) = background_cell_outcomes();
+    let result = manager
+        .execute(
+            "cell",
+            ExecuteOptions {
+                wake: Some(wake),
+                on_background_cell: Some(callback),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the 350ms cell settles inline inside the 750ms settle window");
+    assert!(
+        result.detached.is_none(),
+        "a 350ms cell must stay inline under the 750ms settle window: {result:?}"
+    );
+    assert!(
+        result.stdout.contains("finished"),
+        "inline result keeps full output: {result:?}"
+    );
+    assert!(
+        outcomes.lock().unwrap().is_empty(),
+        "no background completion notice ever fired"
     );
     manager.kill();
 }
@@ -1439,5 +1490,72 @@ async fn a_panicking_sink_still_releases_the_residency_hold() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    manager.kill();
+}
+
+/// Detaching a cell must release `on_stream` immediately and stop
+/// forwarding post-detach output to the foreground stream callback.
+#[cfg(unix)]
+#[tokio::test]
+async fn on_stream_is_dropped_and_silenced_when_cell_detaches() {
+    use super::*;
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let python = background_cell_kernel(dir.path());
+    let manager = ReplKernelManager::new(crate::kernel::shared::KernelManagerOptions {
+        python: Some(python),
+        ..Default::default()
+    });
+    manager
+        .start(KernelStartOptions::default())
+        .await
+        .expect("ready handshake");
+    let (outcomes, callback) = background_cell_outcomes();
+    let streamed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let sentinel = Arc::new(());
+    let sentinel_weak = Arc::downgrade(&sentinel);
+    let streamed_for_cb = Arc::clone(&streamed);
+    let on_stream: crate::kernel::shared::StreamCallback = Arc::new(move |chunk, _stream| {
+        let _ = Arc::strong_count(&sentinel);
+        streamed_for_cb.lock().unwrap().push(chunk.to_string());
+    });
+    let result = manager
+        .execute(
+            "cell",
+            ExecuteOptions {
+                cell_timeout_ms: Some(200),
+                on_stream: Some(on_stream),
+                on_background_cell: Some(callback),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the bounded call settles");
+    assert!(result.detached.is_some(), "expected detached result");
+    assert!(
+        sentinel_weak.upgrade().is_none(),
+        "on_stream must be dropped on detach so foreground update channels close"
+    );
+    let runner = manager.clone();
+    tokio::time::timeout(
+        Duration::from_secs(6),
+        runner.wait_for_active_execution_to_clear_for_reuse(
+            crate::kernel::manager::Admission::Exclusive,
+            None,
+        ),
+    )
+    .await
+    .expect("the reuse wait settles")
+    .expect("a detached cell is waited out");
+    let outcome = outcomes.lock().unwrap().pop().expect("completion fired");
+    assert!(outcome.result.stdout.contains("finished"), "{outcome:?}");
+    let live = streamed.lock().unwrap().join("");
+    assert!(
+        live.contains("starting"),
+        "live stream saw pre-detach: {live:?}"
+    );
+    assert!(
+        !live.contains("finished"),
+        "post-detach output must not reach the foreground stream callback: {live:?}"
+    );
     manager.kill();
 }

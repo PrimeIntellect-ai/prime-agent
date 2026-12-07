@@ -139,11 +139,12 @@ class McpIntegration:
     def _provider_id(self) -> str:
         return f"mcp:{self.server}"
 
-    def _token(self) -> str | None:
+    def _token(self, *, skew_seconds: float = _EXPIRY_SKEW_SECONDS) -> str | None:
         """Current usable bearer token, or None if missing/expired (needs refresh).
 
         A static bearer-token env var wins (matches the host's `isAuthed` check);
-        otherwise read auth.json. OAuth tokens are only returned while still fresh.
+        otherwise read auth.json. OAuth tokens are only returned while still fresh
+        within ``skew_seconds`` of expiry.
         """
         if self.bearer_token_env:
             env_token = os.environ.get(self.bearer_token_env, "").strip()
@@ -158,7 +159,7 @@ class McpIntegration:
         access = str(cred.get("access") or "")
         expires = cred.get("expires")
         fresh = isinstance(expires, (int, float)) and (
-            time.time() * 1000 < expires - _EXPIRY_SKEW_SECONDS * 1000
+            time.time() * 1000 < expires - skew_seconds * 1000
         )
         if access and fresh:
             return access
@@ -168,15 +169,17 @@ class McpIntegration:
         token = self._token()
         if token:
             return token
-        # Expired or missing-access: ask the host to refresh, then re-validate via
-        # _token() (which re-checks expiry) rather than trusting any access value.
+        # Expired, inside skew, or missing-access: ask the host to refresh, then
+        # re-validate with zero skew so a newly minted short-lived token or a
+        # still-unexpired token whose proactive refresh failed (or lacks a refresh
+        # token) is used instead of aborting or forcing re-login.
         if _read_auth(self._provider_id) is not None:
             refresh_error: Exception | None = None
             try:
                 await host_request("mcp.refresh", {"server": self.server})
             except RuntimeError as exc:
                 refresh_error = exc
-            token = self._token()
+            token = self._token(skew_seconds=0)
             if token:
                 return token
             # A refresh that failed (vs. genuinely-absent creds) is a recoverable

@@ -26,6 +26,7 @@ pa-factory = { path = "../pa-factory" }
 [[bin]]
 name = "prime-agent"
 path = "src/main.rs"
+test = false
 
 [dev-dependencies]
 tempfile = "3"

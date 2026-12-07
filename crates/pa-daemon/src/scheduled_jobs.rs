@@ -21,7 +21,7 @@ use pa_core::cron::{
 };
 
 use crate::protocol::{response_failure, response_success, DaemonResponse};
-use crate::worker::{admit_inbox_notice_locked, Lane, QueuedItem, SessionCore, Worker};
+use crate::worker::{admit_inbox_notice_locked_with_route, Lane, QueuedItem, SessionCore, Worker};
 
 /// How long a fire waits for its turn to settle before answering the scheduler with a skip (a stuck
 /// turn must not pin the dispatch lane forever).
@@ -127,6 +127,7 @@ impl QueueHooks {
         if !crate::agent_inbox::inbox_enabled(&engine.cwd(), &seam.agent_dir) {
             return None;
         }
+        let allow_inline = crate::agent_inbox::record_arrival_allow_inline(&engine);
         let inbox = engine.inbox()?;
         let closed_engine = Arc::clone(&engine);
         let closed = move || closed_engine.session_is_closed();
@@ -175,11 +176,12 @@ impl QueueHooks {
             } else {
                 Lane::Steering
             };
-            admit_inbox_notice_locked(
+            admit_inbox_notice_locked_with_route(
                 &mut core,
                 &inbox,
                 &seam.arrivals,
                 fields,
+                allow_inline,
                 lane,
                 closed,
                 Some(engine.as_ref()),

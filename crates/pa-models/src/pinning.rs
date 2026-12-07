@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use crate::schema::{parse_model_catalog, InvalidEntries};
+use crate::schema::{parse_model_catalog_with_report, InvalidEntries, SkippedCatalogEntries};
 use crate::Model;
 
 /// The compiled `(provider, api, baseUrl)` template tables for pinning.
@@ -56,8 +56,16 @@ pub fn parse_provider_model_catalog(
     payload: &serde_json::Value,
     templates: &PinnedTemplates,
 ) -> Result<Vec<Model>, String> {
-    let catalog = parse_model_catalog(payload, InvalidEntries::SkipInvalid)?;
-    pin_catalog_models(catalog.models, templates)
+    parse_provider_model_catalog_with_report(payload, templates).0
+}
+
+pub(crate) fn parse_provider_model_catalog_with_report(
+    payload: &serde_json::Value,
+    templates: &PinnedTemplates,
+) -> (Result<Vec<Model>, String>, Option<SkippedCatalogEntries>) {
+    let (parsed, report) = parse_model_catalog_with_report(payload, InvalidEntries::SkipInvalid);
+    let pinned = parsed.and_then(|catalog| pin_catalog_models(catalog.models, templates));
+    (pinned, report)
 }
 
 /// Pin an already-parsed catalog's models to compiled transports.

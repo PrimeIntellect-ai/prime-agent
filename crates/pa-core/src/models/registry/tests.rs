@@ -657,3 +657,389 @@ fn a_prime_base_url_override_voids_the_live_serving_label() {
     assert_eq!(overridden.base_url, "https://my-gateway.example/v1");
     assert_eq!(overridden.serving, None);
 }
+
+fn seed_prime_inference_null_specs_fixture(agent_dir: &std::path::Path, pi_key: &str) {
+    let models_dir = agent_dir.join("models");
+    std::fs::create_dir_all(&models_dir).unwrap();
+    let mut live_entries: Vec<serde_json::Value> =
+        pa_models::transports::prime_inference_offline_entries()
+            .iter()
+            .filter(|model| model.id != crate::models::PRIME_INFERENCE_DEFAULT_MODEL_ID)
+            .take(10)
+            .map(|model| {
+                serde_json::json!({
+                    "id": model.id,
+                    "display_name": model.name,
+                    "pricing": {
+                        "input_usd_per_mtok": model.cost.input.as_f64(),
+                        "output_usd_per_mtok": model.cost.output.as_f64(),
+                    },
+                    "specs": {
+                        "context_window": model.context_window,
+                        "max_output_tokens": model.max_tokens,
+                        "supports_reasoning": model.reasoning,
+                        "modalities": {"input": ["text"], "output": ["text"]},
+                    },
+                })
+            })
+            .collect();
+    live_entries.push(serde_json::json!({
+        "id": "google/gemini-4-neon",
+        "display_name": "Gemini 4 Neon",
+        "pricing": {"input_usd_per_mtok": 1.25, "output_usd_per_mtok": 10.0},
+        "specs": null,
+    }));
+    live_entries.push(serde_json::json!({
+        "id": "anthropic/claude-opus-5.5",
+        "display_name": "Claude Opus 5.5",
+        "pricing": {"input_usd_per_mtok": 5.0, "output_usd_per_mtok": 25.0},
+    }));
+    let snapshot = serde_json::json!({
+        "url": format!("{}/models", crate::models::PRIME_INFERENCE_BASE_URL),
+        "scope": pa_models::prime_inference::scope_key(pi_key, ""),
+        "fetchedAt": 1_000_000_000_000u64,
+        "payload": {"data": live_entries},
+    });
+    std::fs::write(
+        models_dir.join("prime-inference-models-cache.json"),
+        snapshot.to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn prime_inference_null_and_missing_specs_models_resolve_in_registry_with_fallback_limits() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let agent_dir = dir.path().join("agent");
+    let pi_key = format!("sk-pi-null-specs-{}", dir.path().display());
+    seed_prime_inference_null_specs_fixture(&agent_dir, &pi_key);
+
+    let auth = auth_without_env(&serde_json::json!({
+        "prime-inference": {"type": "api_key", "key": pi_key},
+    }));
+    let mut registry = ModelRegistry::create(auth, agent_dir.join("models.json"));
+    assert!(registry.get_error().is_none(), "{:?}", registry.get_error());
+
+    let live = registry.live_prime_inference_models();
+    assert!(
+        live.first()
+            .is_some_and(|m| m.id.to_ascii_lowercase().contains("claude-fable-")),
+        "fixture puts claude-fable-* first alphabetically in live catalog"
+    );
+
+    let gemini = registry
+        .resolve_set_model_selection("prime-inference", "google/gemini-4-neon")
+        .expect("prime-inference/google/gemini-4-neon resolves in registry");
+    assert_eq!(gemini.context_window, 131_072);
+    assert_eq!(gemini.max_tokens, 32_768);
+    assert!((gemini.cost.input.as_f64() - 1.25).abs() < f64::EPSILON);
+    assert!((gemini.cost.output.as_f64() - 10.0).abs() < f64::EPSILON);
+
+    let opus = registry
+        .resolve_set_model_selection("prime-inference", "anthropic/claude-opus-5.5")
+        .expect("prime-inference/anthropic/claude-opus-5.5 resolves in registry");
+    assert_eq!(opus.context_window, 131_072);
+    assert_eq!(opus.max_tokens, 32_768);
+    assert!((opus.cost.input.as_f64() - 5.0).abs() < f64::EPSILON);
+    assert!((opus.cost.output.as_f64() - 25.0).abs() < f64::EPSILON);
+
+    let available: Vec<Model> = registry.get_available().into_iter().cloned().collect();
+    for expected_id in ["google/gemini-4-neon", "anthropic/claude-opus-5.5"] {
+        let resolved = crate::models::find_startup_model(&crate::models::InitialModelOptions {
+            cli_provider: None,
+            cli_model: None,
+            default_provider: Some("prime-inference"),
+            default_model_id: Some(expected_id),
+            all_models: registry.get_all(),
+            available_models: &available,
+            live_models: &live,
+        })
+        .expect("configured served model resolves");
+        assert_eq!(
+            (resolved.provider.as_str(), resolved.id.as_str()),
+            ("prime-inference", expected_id)
+        );
+    }
+
+    let fallback = crate::models::find_startup_model(&crate::models::InitialModelOptions {
+        cli_provider: None,
+        cli_model: None,
+        default_provider: Some("prime-inference"),
+        default_model_id: Some("retired/unavailable-model"),
+        all_models: registry.get_all(),
+        available_models: &available,
+        live_models: &live,
+    })
+    .expect("unavailable configured model falls back to a non-Fable live model");
+    assert_eq!(fallback.provider, "prime-inference");
+    assert!(
+        !fallback.id.to_ascii_lowercase().contains("claude-fable-"),
+        "fallback must never pick claude-fable-*, got {}",
+        fallback.id
+    );
+}
+
+#[test]
+fn prime_inference_null_and_missing_specs_models_enrich_from_provider_catalog_in_registry() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let agent_dir = dir.path().join("agent");
+    let pi_key = format!("sk-pi-cross-specs-{}", dir.path().display());
+    seed_prime_inference_null_specs_fixture(&agent_dir, &pi_key);
+
+    let provider_catalog = serde_json::json!({
+        "url": "https://example.com/provider-model-catalog.v1.json",
+        "scope": "public",
+        "fetchedAt": 1_000_000_000_000u64,
+        "payload": {
+            "schemaVersion": 1,
+            "models": [
+                {
+                    "id": "gemini-4-neon",
+                    "name": "Gemini 4 Neon",
+                    "api": "google-generative-ai",
+                    "provider": "google",
+                    "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+                    "reasoning": true,
+                    "input": ["text", "image"],
+                    "cost": {"input": 1.25, "output": 10.0, "cacheRead": 0.31, "cacheWrite": 0.0},
+                    "contextWindow": 1_048_576,
+                    "maxTokens": 65_536,
+                },
+                {
+                    "id": "claude-opus-5-5",
+                    "name": "Claude Opus 5.5",
+                    "api": "anthropic-messages",
+                    "provider": "anthropic",
+                    "baseUrl": "https://api.anthropic.com",
+                    "reasoning": true,
+                    "input": ["text", "image"],
+                    "cost": {"input": 5.0, "output": 25.0, "cacheRead": 0.5, "cacheWrite": 6.25},
+                    "contextWindow": 1_000_000,
+                    "maxTokens": 128_000,
+                }
+            ]
+        }
+    });
+    std::fs::write(
+        agent_dir
+            .join("models")
+            .join("provider-model-catalog.v1.json"),
+        provider_catalog.to_string(),
+    )
+    .unwrap();
+
+    let auth = auth_without_env(&serde_json::json!({
+        "prime-inference": {"type": "api_key", "key": pi_key},
+    }));
+    let registry = ModelRegistry::create(auth, agent_dir.join("models.json"));
+    assert!(registry.get_error().is_none(), "{:?}", registry.get_error());
+
+    let gemini = registry
+        .resolve_set_model_selection("prime-inference", "google/gemini-4-neon")
+        .expect("enriched prime-inference/google/gemini-4-neon resolves");
+    assert_eq!(gemini.name, "Gemini 4 Neon");
+    assert_eq!(
+        (gemini.context_window, gemini.max_tokens),
+        (1_048_576, 65_536)
+    );
+    assert!(gemini.reasoning);
+    assert_eq!(
+        gemini.input,
+        vec![
+            pa_types::ai::ModelInput::Text,
+            pa_types::ai::ModelInput::Image
+        ]
+    );
+
+    let opus = registry
+        .resolve_set_model_selection("prime-inference", "anthropic/claude-opus-5.5")
+        .expect("enriched prime-inference/anthropic/claude-opus-5.5 resolves");
+    assert_eq!(opus.name, "Claude Opus 5.5");
+    assert_eq!((opus.context_window, opus.max_tokens), (1_000_000, 128_000));
+    assert!(opus.reasoning);
+    assert_eq!(
+        opus.input,
+        vec![
+            pa_types::ai::ModelInput::Text,
+            pa_types::ai::ModelInput::Image
+        ]
+    );
+}
+
+#[test]
+fn models_json_stub_inherits_built_in_limits_thinking_map_and_compat() {
+    let mut built_in = model("gpt-5.4", "openai");
+    built_in.context_window = 400_000;
+    built_in.max_tokens = 128_000;
+    built_in.thinking_level_map =
+        Some(std::iter::once((ModelThinkingLevel::High, Some("high".to_string()))).collect());
+    built_in.compat = Some(
+        serde_json::from_value(serde_json::json!({
+            "supportsDeveloperRole": false,
+            "maxTokensField": "max_completion_tokens"
+        }))
+        .unwrap(),
+    );
+
+    // Stub entry matching verifiers' `{id, reasoning, input}` shape (omits
+    // contextWindow, maxTokens, thinkingLevelMap, compat) plus a new model.
+    let parsed = load_custom_models(
+        r#"{ "providers": { "openai": {
+            "baseUrl": "http://127.0.0.1:8080/v1",
+            "apiKey": "sk-test",
+            "api": "openai-completions",
+            "models": [
+                { "id": "gpt-5.4", "reasoning": true, "input": ["text"] },
+                { "id": "custom-local-model", "reasoning": false, "input": ["text"] }
+            ]
+        } } }"#,
+        &|p| p == "openai",
+        &|_| {
+            Some((
+                "openai-responses".into(),
+                "https://api.openai.com/v1".into(),
+            ))
+        },
+    );
+    assert!(parsed.error.is_none());
+
+    let merged = ModelRegistry::merge_custom_models(
+        vec![built_in.clone()],
+        parsed.models,
+        &parsed.explicit_fields,
+    );
+
+    let stub = merged
+        .iter()
+        .find(|m| m.provider == "openai" && m.id == "gpt-5.4")
+        .expect("stubbed built-in model present");
+    assert_eq!(stub.base_url, "http://127.0.0.1:8080/v1");
+    assert!(stub.reasoning);
+    assert_eq!(stub.context_window, 400_000);
+    assert_eq!(stub.max_tokens, 128_000);
+    assert!(!stub.max_tokens_explicit);
+    assert_eq!(stub.thinking_level_map, built_in.thinking_level_map);
+    assert_eq!(stub.compat, built_in.compat);
+
+    let custom_only = merged
+        .iter()
+        .find(|m| m.provider == "openai" && m.id == "custom-local-model")
+        .expect("standalone custom model present");
+    assert_eq!(custom_only.context_window, 128_000);
+    assert_eq!(custom_only.max_tokens, 16_384);
+    assert!(!custom_only.max_tokens_explicit);
+}
+
+#[test]
+fn models_json_explicit_limits_and_compat_override_built_in() {
+    let mut built_in = model("gpt-5.4", "openai");
+    built_in.context_window = 400_000;
+    built_in.max_tokens = 128_000;
+    built_in.thinking_level_map =
+        Some(std::iter::once((ModelThinkingLevel::High, Some("high".to_string()))).collect());
+    built_in.compat = Some(
+        serde_json::from_value(serde_json::json!({
+            "supportsDeveloperRole": false,
+            "supportsStore": true
+        }))
+        .unwrap(),
+    );
+
+    // Explicitly configuring 128_000 / 16_384 (matching the standalone default
+    // values) must still override the built-in entry, and model compat must
+    // merge on top of built-in compat.
+    let parsed = load_custom_models(
+        r#"{ "providers": { "openai": {
+            "baseUrl": "http://127.0.0.1:8080/v1",
+            "apiKey": "sk-test",
+            "api": "openai-completions",
+            "models": [
+                {
+                    "id": "gpt-5.4",
+                    "contextWindow": 128000,
+                    "maxTokens": 16384,
+                    "thinkingLevelMap": { "off": null },
+                    "compat": { "supportsStore": false }
+                }
+            ]
+        } } }"#,
+        &|p| p == "openai",
+        &|_| None,
+    );
+    assert!(parsed.error.is_none());
+
+    let merged =
+        ModelRegistry::merge_custom_models(vec![built_in], parsed.models, &parsed.explicit_fields);
+    let entry = &merged[0];
+    assert_eq!(entry.context_window, 128_000);
+    assert_eq!(entry.max_tokens, 16_384);
+    assert!(entry.max_tokens_explicit);
+    assert_eq!(
+        entry
+            .thinking_level_map
+            .as_ref()
+            .and_then(|map| map.get(&ModelThinkingLevel::Off)),
+        Some(&None)
+    );
+    let compat = entry.compat.as_ref().expect("merged compat");
+    assert_eq!(
+        compat.raw.get("supportsDeveloperRole"),
+        Some(&serde_json::json!(false))
+    );
+    assert_eq!(
+        compat.raw.get("supportsStore"),
+        Some(&serde_json::json!(false))
+    );
+}
+
+#[test]
+fn models_json_file_stub_inherits_catalog_limits_end_to_end() {
+    let baseline = ModelRegistry::in_memory(auth_without_env(&serde_json::json!({})));
+    let catalog_model = baseline
+        .get_all()
+        .iter()
+        .find(|m| m.context_window > 128_000 && m.max_tokens > 16_384)
+        .expect("catalog contains a model with >128K context and >16K maxTokens")
+        .clone();
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let models_json = dir.path().join("models.json");
+    std::fs::write(
+        &models_json,
+        serde_json::json!({
+            "providers": {
+                &catalog_model.provider: {
+                    "baseUrl": "http://127.0.0.1:9999/v1",
+                    "apiKey": "sk-test",
+                    "api": &catalog_model.api,
+                    "models": [
+                        {
+                            "id": &catalog_model.id,
+                            "reasoning": true,
+                            "input": ["text"]
+                        }
+                    ]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let registry = ModelRegistry::new(auth_without_env(&serde_json::json!({})), Some(models_json));
+    assert!(registry.get_error().is_none(), "{:?}", registry.get_error());
+    let resolved = registry
+        .get_all()
+        .iter()
+        .find(|m| m.provider == catalog_model.provider && m.id == catalog_model.id)
+        .expect("stubbed catalog model resolves");
+    assert_eq!(resolved.base_url, "http://127.0.0.1:9999/v1");
+    assert_eq!(resolved.context_window, catalog_model.context_window);
+    assert_eq!(resolved.max_tokens, catalog_model.max_tokens);
+    assert!(!resolved.max_tokens_explicit);
+    assert_eq!(
+        resolved.thinking_level_map,
+        catalog_model.thinking_level_map
+    );
+    assert_eq!(resolved.compat, catalog_model.compat);
+}

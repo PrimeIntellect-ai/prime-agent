@@ -1,0 +1,1 @@
+- Fixed the masked key/token paste field drawing its caret at the end of the value instead of the cursor position, and scrolling its window around the cursor when the pasted key is longer than the field.

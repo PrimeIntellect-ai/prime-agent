@@ -1481,3 +1481,61 @@ fn a_mid_session_xai_login_never_switches_a_create_config_key_session() {
     // Restore the built-in the shadowed registration replaced.
     pa_ai::registry::register_builtin_api_providers();
 }
+
+#[test]
+fn missing_api_key_preflight_points_at_shipped_readme() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let engine = AgentSessionEngine::new(AgentEngineConfig {
+        cwd: dir.path().to_path_buf(),
+        agent_dir: dir.path().join("agent"),
+        provider: Some("openai-codex".to_string()),
+        model: Some("gpt-5.1".to_string()),
+        api_key: None,
+        thinking: None,
+        session_dir: None,
+        session_file: None,
+        faux_script: None,
+        supervisor_link: None,
+        telemetry_disabled: Some(true),
+        cron_store: None,
+        queued_steering_probe: None,
+    })
+    .unwrap();
+    let mut events = Vec::new();
+    admit(&engine, "hello".to_string(), &mut events);
+    let error = events
+        .iter()
+        .find_map(|event| match event {
+            EngineEvent::Done(Err(error)) => Some(error.as_str()),
+            _ => None,
+        })
+        .expect("missing-key preflight should emit Done(Err)");
+    assert!(
+        error.starts_with(
+            "No API key found for openai-codex.\n\nUse /login to log into a provider via OAuth or API key. See:\n"
+        ),
+        "unexpected error message: {error}"
+    );
+    assert!(
+        !error.contains("providers.md") && !error.contains("models.md"),
+        "removed docs paths must not appear: {error}"
+    );
+    let after_see = error.split_once("See:\n").expect("See: section").1;
+    let paths: Vec<&str> = after_see
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    assert_eq!(paths.len(), 1, "expected one shipped README path: {error}");
+    let readme = std::path::Path::new(paths[0]);
+    assert_eq!(
+        readme.file_name().and_then(|name| name.to_str()),
+        Some("README.md"),
+        "expected README.md path: {error}"
+    );
+    assert!(
+        readme.is_file(),
+        "pointed documentation file must exist on disk: {}",
+        readme.display()
+    );
+}

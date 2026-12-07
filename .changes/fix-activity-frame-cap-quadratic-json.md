@@ -1,0 +1,1 @@
+- Fixed quadratic `json.dumps` re-encoding in factory and bash activity wire-cap helpers so polling large run or shell histories no longer pins Python kernel CPU.

@@ -197,7 +197,10 @@ where
     // `{ ...summarization.headers, ...modelRequestHeaders(requestId) }`),
     // and they ride even a headerless target (the common direct-key case).
     let mut headers = summary_headers.unwrap_or_default();
-    headers.extend(model_request_headers(&request_id));
+    headers.extend(model_request_headers(
+        &request_id,
+        Some(compaction.recorder.session_id()),
+    ));
     let result = call(Some(headers)).await;
     match &result {
         Ok(_) => compaction.slice_resolved(&request_id),

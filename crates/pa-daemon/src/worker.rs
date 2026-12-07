@@ -24,20 +24,23 @@ pub(crate) use summary::emit_action_update_fresh;
 mod inbox_router;
 mod queue;
 
-pub(crate) use queue::admit_inbox_notice_locked;
+pub(crate) use queue::admit_inbox_notice_locked_with_route;
+#[cfg(test)]
+pub(crate) use queue::deliver_inbox_arrival_row_locked;
 pub use queue::Lane;
 pub use queue::QueuePriority;
 pub(crate) use queue::{
     admit_autonomous_follow_up, admit_goal_follow_up, admit_inbox_notice, admit_inbox_reminder,
     admit_kernel_notice, checkpoint_queue_recovery, clear_withdrawn_progress_note,
-    consume_shown_inbox_items_locked, continues_session_work, deliver_inbox_arrival_row_locked,
-    enqueue_priority, gather_delivery_batch, parse_custom_message, parse_prompt_images,
-    queue_lanes, queued_bash_completion_notices, queued_cell_completion_deliveries,
-    refresh_inbox_wake_rows_locked, restore_queue_snapshot, restored_turn_policy, row_wakes_a_cell,
-    withdraw_bash_completion_notice, withdraw_drained_inbox_notice, QueueCheckpoint, QueueLanes,
-    QueuedItem, TurnPolicy, TurnSettle, ABORTED_TURN_SETTLE_ERROR, INBOX_ARRIVAL_QUEUE_KEY,
-    INBOX_REMINDER_QUEUE_KEY, PROMPT_ABORTED_BEFORE_DELIVERY, QUEUED_INPUT_SUSPENDED,
-    QUEUED_PROMPT_DELETED, SIDE_QUESTION_SETTLE_TIMEOUT,
+    consume_shown_inbox_items_locked, continues_session_work,
+    deliver_inbox_arrival_row_for_route_locked, enqueue_priority, gather_delivery_batch,
+    parse_custom_message, parse_prompt_images, queue_lanes, queued_bash_completion_notices,
+    queued_cell_completion_deliveries, refresh_inbox_wake_rows_locked, restore_queue_snapshot,
+    restored_turn_policy, row_wakes_a_cell, withdraw_bash_completion_notice,
+    withdraw_drained_inbox_notice, QueueCheckpoint, QueueLanes, QueuedItem, TurnPolicy, TurnSettle,
+    ABORTED_TURN_SETTLE_ERROR, INBOX_ARRIVAL_QUEUE_KEY, INBOX_REMINDER_QUEUE_KEY,
+    PROMPT_ABORTED_BEFORE_DELIVERY, QUEUED_INPUT_SUSPENDED, QUEUED_PROMPT_DELETED,
+    SIDE_QUESTION_SETTLE_TIMEOUT,
 };
 
 mod create;
@@ -315,6 +318,7 @@ impl Worker {
             abort_requested: false,
             turn_cancelled: false,
             turn_completed: false,
+            last_turn_error: None,
             suppress_aborted_row: false,
             shutdown_requested: false,
             supervisor_lost: false,
@@ -340,6 +344,7 @@ impl Worker {
             queued_input_suspended: false,
             pending_next_turn: Vec::new(),
             active_action: None,
+            inbox_batch_allow_inline: true,
             inbox_shown_unaccepted: std::collections::BTreeSet::new(),
             run_cut_at_tool_boundary: false,
             running_tool_calls: std::collections::HashSet::new(),
@@ -632,7 +637,8 @@ impl Worker {
                     );
                 });
                 concrete.set_goal_admission(probe, sink, queue_purge);
-                concrete.wire_refine_child_terminal(Arc::clone(&work_notify));
+                concrete
+                    .wire_refine_child_terminal(Arc::clone(&work_notify), Arc::clone(&idle_notify));
                 let late_core = Arc::clone(&core);
                 let late_events = Arc::clone(&events);
                 concrete.set_late_agent_message_sink(std::sync::Arc::new(
@@ -664,13 +670,22 @@ impl Worker {
                             .active_session_id
                             .clone()
                     };
-                    jobs_store.list().into_iter().any(|job| {
-                        job.active_session_id == active_session_id
-                            && matches!(
-                                job.status,
-                                pa_core::cron::JobStatus::Active | pa_core::cron::JobStatus::Paused
-                            )
-                    })
+                    match jobs_store.try_list() {
+                        Ok(jobs) => jobs.into_iter().any(|job| {
+                            job.active_session_id == active_session_id
+                                && matches!(
+                                    job.status,
+                                    pa_core::cron::JobStatus::Active
+                                        | pa_core::cron::JobStatus::Paused
+                                )
+                        }),
+                        Err(error) => {
+                            eprintln!(
+                                "pa-daemon: failed to read cron store for registered-jobs probe; deferring passivation: {error}"
+                            );
+                            true
+                        }
+                    }
                 }));
                 // The live compaction summary-delta sink: every summarizer
                 // text delta reaches clients as one ephemeral frame (never
@@ -690,8 +705,9 @@ impl Worker {
                 // for `bash.completed` and `factory.progress`): the handlers
                 // validate, the sinks admit/withdraw through the queue lanes.
                 // With the agent inbox enabled (default), the notice's message
-                // lands in the session's durable inbox and ONE short steering
-                // notice wakes instead of the full row.
+                // lands in the session's durable inbox and ONE coalesced wake
+                // row announces it (inlining 1-2 items when quiet, or summary-only
+                // under bursts/swarms/`mode: "pull"`).
                 let notice_engine = std::sync::Arc::downgrade(concrete);
                 let notice_core = Arc::clone(&core);
                 let notice_notify = Arc::clone(&work_notify);
@@ -844,6 +860,9 @@ impl Worker {
             .and_then(|engine| engine.children.as_ref())
         {
             crate::roster_activity::spawn_running_children_watch(children, roster_pushes.clone());
+            if let Some(registration) = registration.as_ref() {
+                crate::roster_activity::spawn_child_outcome_republish_watch(registration, children);
+            }
         }
         // The turn runner drives the engine's queued prompts; every engine
         // needs it — a refinement or decision child without a runner never

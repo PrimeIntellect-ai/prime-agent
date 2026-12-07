@@ -288,19 +288,39 @@ pub struct FactorySettings {
     pub enabled: Option<bool>,
 }
 
-/// `agentInbox` (the machine-notification inbox): enabled by default;
-/// `enabled: false` is the kill switch that restores direct notice-row
-/// steering. `reminderIntervalMs` (default 10 minutes, `0` disables)
-/// repeats the waiting count while the inbox stays unread.
-/// `successHoldMs` (default 30 s) is the longest an idle agent's wake
-/// caused only by successful bash completions waits for the other jobs
-/// of their cell.
+/// Wake-row routing mode for `agentInbox`:
+/// - `auto` (default): buffer notices in the held, coalescing inbox store,
+///   showing 1–2 items inline in the wake row (and marking them read) when
+///   concurrency and arrival rate are low, and keeping wake rows summary-only
+///   (`rlm.inbox.read()`) under large swarms (`>= swarmAgentThreshold`) or
+///   rapid bursts (`>= burstThreshold` within `burstWindowMs`).
+/// - `pull`: always keep wake rows summary-only so every notice waits for
+///   `rlm.inbox.read()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentInboxMode {
+    #[default]
+    Auto,
+    Pull,
+}
+
+/// `agentInbox` (the machine-notification inbox): enabled by default in
+/// frequency-based `auto` mode. `enabled: false` is the kill switch that
+/// restores direct notice-row steering. `reminderIntervalMs` (default
+/// 10 minutes, `0` disables) repeats the waiting count while the inbox stays
+/// unread. `successHoldMs` (default 30 s) is the longest an idle agent's wake
+/// caused only by successful bash completions waits for the other jobs of
+/// their cell.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentInboxSettings {
     pub enabled: Option<bool>,
     pub reminder_interval_ms: Option<u64>,
     pub success_hold_ms: Option<u64>,
+    pub mode: Option<AgentInboxMode>,
+    pub swarm_agent_threshold: Option<usize>,
+    pub burst_threshold: Option<usize>,
+    pub burst_window_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -321,6 +341,17 @@ pub const DEFAULT_AGENT_INBOX_REMINDER_INTERVAL_MS: u64 = 600_000;
 
 /// The default longest hold of a success-only idle wake: 30 seconds.
 pub const DEFAULT_AGENT_INBOX_SUCCESS_HOLD_MS: u64 = 30_000;
+
+/// Active-agent count at or above which `agentInbox` auto mode switches
+/// from inline delivery to pull-mode coalesced inbox.
+pub const DEFAULT_AGENT_INBOX_SWARM_AGENT_THRESHOLD: usize = 16;
+
+/// Notice arrival count within `DEFAULT_AGENT_INBOX_BURST_WINDOW_MS` at or
+/// above which `agentInbox` auto mode switches to pull-mode coalesced inbox.
+pub const DEFAULT_AGENT_INBOX_BURST_THRESHOLD: usize = 4;
+
+/// Sliding window (ms) for burst detection in `agentInbox` auto mode.
+pub const DEFAULT_AGENT_INBOX_BURST_WINDOW_MS: u64 = 5_000;
 
 /// The settings document: every known field optional; unknown keys preserved.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -369,6 +400,10 @@ pub struct Settings {
     /// session row when it carries rich output). The model can pass a
     /// per-call `timeout` instead. Daemonless sessions never arm it.
     pub python_cell_timeout_ms: Option<u64>,
+    /// Explicit override for `await bash(cmd)` inline wait window in
+    /// milliseconds. When unset, the runtime scales dynamically from 30s
+    /// (quiet) down to 1-10s under concurrent background jobs or subagents.
+    pub bash_await_timeout_ms: Option<u64>,
     pub autonomous: Option<AutonomousSettings>,
     /// Custom shell that runs every kernel `bash()` and user-bash command as
     /// `<shell> -c <command>`: an absolute path to an existing executable,
