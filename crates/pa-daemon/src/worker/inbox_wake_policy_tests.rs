@@ -95,8 +95,9 @@ fn deliver(
 
 /// The turn-stop rule the probe and `run_cut_at_tool_boundary` share:
 /// a background wake row (a kernel notice, or an inbox arrival whose
-/// inbox holds no agent message) never stops a running turn, while a
-/// prompt and an arrival with a waiting agent message still do.
+/// row carries no agent-message delivery bit) never stops a running
+/// turn, while a prompt, an agent-message arrival, and a reminder over
+/// a waiting agent message still do.
 #[tokio::test(start_paused = true)]
 async fn a_background_wake_never_cuts_the_running_turn() {
     let (worker, inbox, arrivals, notify) = routing_state();
@@ -106,7 +107,7 @@ async fn a_background_wake_never_cuts_the_running_turn() {
     {
         let core = worker.core.lock().unwrap();
         assert!(
-            !steering_cuts_run(&core, Some(&inbox), Some(&arrivals)),
+            !steering_cuts_run(&core, Some(&inbox)),
             "a bash-done-only arrival row must not stop the running turn"
         );
     }
@@ -127,7 +128,7 @@ async fn a_background_wake_never_cuts_the_running_turn() {
     {
         let core = worker.core.lock().unwrap();
         assert!(
-            steering_cuts_run(&core, Some(&inbox), Some(&arrivals)),
+            steering_cuts_run(&core, Some(&inbox)),
             "an arrival row whose batch holds an agent message must stop the running turn"
         );
     }
@@ -147,7 +148,7 @@ async fn a_background_wake_never_cuts_the_running_turn() {
     {
         let mut core = worker.core.lock().unwrap();
         assert!(
-            !steering_cuts_run(&core, Some(&inbox), Some(&arrivals)),
+            !steering_cuts_run(&core, Some(&inbox)),
             "a bash-only arrival row must not stop the turn over an older unread agent message"
         );
         // A reminder row covers the whole waiting set, so the unread
@@ -167,10 +168,48 @@ async fn a_background_wake_never_cuts_the_running_turn() {
             forced_batch: false,
         });
         assert!(
-            steering_cuts_run(&core, Some(&inbox), Some(&arrivals)),
+            steering_cuts_run(&core, Some(&inbox)),
             "a reminder row over a waiting agent message must stop the running turn"
         );
         core.steering.pop_back();
+    }
+    // The carryover: a coalescing arrival keeps the bit while the agent
+    // message still waits (the restored-row path after a restart relies
+    // on the same rule — the batch is gone, the bit rides the row), and
+    // a read that drains the message re-renders it away.
+    admit(
+        &worker,
+        &notify,
+        &inbox,
+        &arrivals,
+        notice(
+            pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE,
+            "hello again",
+            0,
+        ),
+    );
+    admit(&worker, &notify, &inbox, &arrivals, bash_done(4, 0));
+    {
+        let core = worker.core.lock().unwrap();
+        assert!(
+            steering_cuts_run(&core, Some(&inbox)),
+            "a coalesced row keeps surfacing the waiting agent message"
+        );
+    }
+    {
+        let mut core = worker.core.lock().unwrap();
+        inbox.withdraw_ids(
+            &inbox
+                .waiting_messages()
+                .iter()
+                .map(|message| message.id.clone())
+                .collect::<std::collections::BTreeSet<_>>(),
+        );
+        refresh_inbox_wake_rows_locked(&mut core, &arrivals, &inbox);
+        assert!(
+            !steering_cuts_run(&core, Some(&inbox)),
+            "the drained agent message no longer stops the running turn"
+        );
     }
     // A kernel-notice row (the inbox-off route) is a background wake
     // whatever the inbox holds, and an admitted prompt still cuts.
@@ -191,7 +230,7 @@ async fn a_background_wake_never_cuts_the_running_turn() {
         forced_batch: false,
     });
     assert!(
-        !steering_cuts_run(&core, Some(&inbox), Some(&arrivals)),
+        !steering_cuts_run(&core, Some(&inbox)),
         "a kernel-notice row must not stop the running turn"
     );
     core.steering.push_back(QueuedItem {
@@ -209,7 +248,7 @@ async fn a_background_wake_never_cuts_the_running_turn() {
         forced_batch: false,
     });
     assert!(
-        steering_cuts_run(&core, Some(&inbox), Some(&arrivals)),
+        steering_cuts_run(&core, Some(&inbox)),
         "an admitted prompt must stop the running turn"
     );
 }

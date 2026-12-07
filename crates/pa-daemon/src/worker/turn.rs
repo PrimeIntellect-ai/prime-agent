@@ -432,11 +432,7 @@ impl TurnRunner {
         {
             frame["clientAdmissionId"] = json!(client_id);
         } else if super::continues_session_work(first)
-            && !super::inbox_wake_delivers_agent_message(
-                first,
-                inbox.as_ref(),
-                Some(&self.inbox_arrivals),
-            )
+            && !super::inbox_wake_delivers_agent_message(first, inbox.as_ref())
         {
             frame["continuation"] = json!(true);
         }
@@ -650,8 +646,8 @@ impl TurnRunner {
                 // A queued steer cuts a run only at a tool boundary, and the
                 // row that cut it stays queued until the runner takes it.
                 if agent_end {
-                    core.run_cut_at_tool_boundary = last_turn_ran_tools
-                        && super::steering_cuts_run(&core, inbox.as_ref(), Some(&inbox_arrivals));
+                    core.run_cut_at_tool_boundary =
+                        last_turn_ran_tools && super::steering_cuts_run(&core, inbox.as_ref());
                 }
                 let more_queued =
                     agent_end && (!core.steering.is_empty() || !core.follow_up.is_empty());

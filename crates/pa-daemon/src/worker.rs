@@ -366,12 +366,10 @@ impl Worker {
         // The probe's inbox seam: the engine that owns the live inbox is
         // built after the probe (the probe rides the engine's own
         // config), so the slot below takes the engine's weak handle
-        // once it exists; the arrival batch the background-wake rule
-        // reads over an arrival row rides the shared coalescing state.
+        // once it exists.
         let inbox_engine_slot: Arc<
             Mutex<Option<std::sync::Weak<crate::agent_engine::AgentSessionEngine>>>,
         > = Arc::new(Mutex::new(None));
-        let probe_arrivals = std::sync::Arc::clone(&inbox_arrivals);
         let queued_steering_probe: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>> = Some({
             let core = Arc::clone(&core);
             let probe_inbox = Arc::clone(&inbox_engine_slot);
@@ -387,7 +385,6 @@ impl Worker {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner),
                     inbox.as_ref(),
-                    Some(&probe_arrivals),
                 )
             })
         });
