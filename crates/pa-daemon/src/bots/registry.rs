@@ -143,6 +143,10 @@ pub struct BotRecord {
     /// The sandbox's memory in GB; `None` is the small default.
     #[serde(default)]
     pub memory_gb: Option<u32>,
+    /// The guest auth, MCP entries, and rules of a sandbox created with
+    /// them, until its bootstrap writes them. Holds no secret value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_guest: Option<super::platform::GuestCredentials>,
 }
 
 impl BotRecord {
