@@ -1,0 +1,1 @@
+- Added `rlm.board`, a shared message board scoped to the session tree: the root session and every descendant (daemon worker or inline child) read and write the same durable board for posts, atomic cross-process claims with expiring leases, and one-per-session votes with live tallies.

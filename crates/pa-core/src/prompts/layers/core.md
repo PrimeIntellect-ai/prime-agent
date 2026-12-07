@@ -35,9 +35,10 @@ The harness occasionally delivers system runtime notifications (such as backgrou
   - `text: str`: the full notice
   - `meta: dict`
 - `RLMInboxCount`
-  - `count: int`
-  - `oldest_arrived_at_ms: int | None`
-  - `classes: dict[str, int]`
+- `rlm.board`: the tree-scoped shared message board — every session of one tree (the root and each descendant, daemon worker or inline child) resolves the same durable board file, so siblings and parent/child workers coordinate without racing
+  - `rlm.board.post(topic: str, message: str, *, key: str | None = None, metadata: dict | None = None) -> dict` / `rlm.board.read(topic: str | None = None, *, since_seq: int = 0, limit: int = 100) -> dict`: post (a `key` matching an existing post in the same topic updates it in place, keeping its `seq`) and read posts in `seq` order (`since_seq` is exclusive, `limit` is bounded to 500; `latest_seq` is the polling cursor)
+  - `rlm.board.claim(key: str, *, ttl_s: float = 300.0, note: str = "") -> dict` / `rlm.board.release(key: str) -> dict`: atomic cross-process claims — acquire when free or expired, renew your own, and only the owning session releases; the reply carries `acquired` and the current claim
+  - `rlm.board.vote(proposal_id: str, choice: str, *, rationale: str = "") -> dict` / `rlm.board.tally(proposal_id: str, *, quorum: int | None = None) -> dict`: one vote per session per proposal (a re-vote updates in place) with the live tally — `counts`, `quorum_met`, `leader`, and `tied`
 
 ## Subagents
 

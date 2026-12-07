@@ -41,6 +41,11 @@ pub struct RlmWiring {
     /// The daemon-owned agent inbox whose `rlm.inbox.*` host requests
     /// register here; `None` (daemonless) keeps the requests unregistered.
     pub inbox: Option<Arc<super::inbox::SessionInbox>>,
+    /// The durable conversation-log path for sessions whose manager is
+    /// pathless (the daemon worker's in-memory manager over the worker's
+    /// durable file): the tree-scoped `rlm.board.*` host requests resolve
+    /// the shared board from this file when the manager names none.
+    pub board_log_path: Option<std::path::PathBuf>,
 }
 
 /// The embedding's cron wiring for the kernel's `rlm_heartbeat.*` host
@@ -154,9 +159,27 @@ pub fn wire_session_runtime(
         runtime.set_cron_mutation_hook(hook);
     }
     let runtime = Arc::new(runtime);
+    // The tree-scoped swarm board (`rlm.board.*`): one durable file at the
+    // root of this session's tree, shared by every descendant session —
+    // daemon workers and inline children alike. A pathless manager (the
+    // daemon worker's) reads the board root off the wiring's log path.
+    let board_path = rlm
+        .board_log_path
+        .as_deref()
+        .or_else(|| session.get_session_file())
+        .and_then(|file| super::swarm_board::swarm_board_path(Some(file)));
+    let board_author = super::swarm_board::BoardAuthor {
+        name: session.get_session_name(),
+        session_id: session.get_session_id().to_string(),
+    };
     let session = Arc::new(tokio::sync::Mutex::new(session));
     let mut handlers = HostRequestHandlers::default();
     runtime.register_host_handlers(session.clone(), &mut handlers);
+    super::swarm_board::register_board_host_handlers(
+        board_path.as_deref(),
+        &board_author,
+        &mut handlers,
+    );
     let model_registry = rlm.model_registry.unwrap_or_else(|| {
         let auth = crate::auth::AuthStorage::create(agent_dir);
         Arc::new(crate::models::registry::ModelRegistry::create(

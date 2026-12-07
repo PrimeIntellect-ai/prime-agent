@@ -22,6 +22,7 @@ from .factory import (
     stop_factory,
     watch_factory,
 )
+from .board import board
 from .harness import HarnessEntry, HarnessScope, HarnessState, RefinementEvent, get_harness_state
 
 _NOT_CALLABLE_MESSAGE = "'rlm' is not callable; spawn a child with: handle = await rlm.spawn('sub-task', name='worker')"
@@ -1049,6 +1050,7 @@ class _RLMNamespace:
 
     factory = _RLMFactoryNamespace()
     inbox = _RLMInboxNamespace()
+    board = board
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         raise TypeError(_NOT_CALLABLE_MESSAGE)
@@ -1093,6 +1095,7 @@ __all__ = [
     "create_session",
     "RefinementEvent",
     "bash",
+    "board",
     "delete_subagent",
     "emit",
     "end_turn",
