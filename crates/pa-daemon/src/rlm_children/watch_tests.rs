@@ -2510,6 +2510,54 @@ async fn collect_wait_any_recovers_a_missed_answer_capture() {
     );
 }
 
+/// A settlement landing MID-REFRESH interrupts the refresh pass: the
+/// settle wake arms before the pass and races it, so a stalled worker's
+/// `get_state` round trip cannot hold the first-settlement return.
+#[tokio::test]
+async fn collect_wait_any_wakes_from_a_stalled_refresh_on_a_siblings_settlement() {
+    let running_b = Arc::new(AtomicBool::new(true));
+    let sessions =
+        sessions_with_independent_children(vec![("wait-b", Arc::clone(&running_b))], &["stall-a"])
+            .await;
+    push_flagged_child(&sessions, "sub-a", "stall-a").await;
+    push_flagged_child(&sessions, "sub-b", "wait-b").await;
+
+    let mut collect = {
+        let sessions = sessions.clone();
+        tokio::spawn(async move {
+            sessions
+                .collect(vec!["sub-a".to_string(), "sub-b".to_string()], 10_000, true)
+                .await
+                .expect("collect wait_any mid-refresh wake")
+        })
+    };
+    // The refresh pass is stuck on sub-a's never-answering worker when
+    // sub-b settles: the armed settle wake must interrupt it.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    running_b.store(false, Ordering::SeqCst);
+    sessions.settle_test_child("wait-b").await;
+
+    let woken = Instant::now();
+    let results = tokio::time::timeout(Duration::from_secs(2), &mut collect)
+        .await
+        .expect("the mid-refresh settlement must wake the collect")
+        .expect("collect wait_any mid-refresh wake");
+    assert!(
+        woken.elapsed() < Duration::from_secs(1),
+        "wait_any waited {:?} behind a stalled refresh after a selected child settled",
+        woken.elapsed()
+    );
+    let by_id = |id: &str| {
+        results
+            .iter()
+            .find(|row| row.rlm_child_id == id)
+            .unwrap_or_else(|| panic!("missing {id} in {results:?}"))
+    };
+    assert_eq!(by_id("sub-b").status, "done");
+    assert!(by_id("sub-b").settled);
+    assert_eq!(by_id("sub-a").status, "running");
+}
+
 /// Wait until the settle watcher parks in the child's subtree idle wait.
 async fn wait_for_quiescent_wait(child_subagents: &FakeChildSubagents) {
     let deadline = Instant::now() + Duration::from_secs(10);

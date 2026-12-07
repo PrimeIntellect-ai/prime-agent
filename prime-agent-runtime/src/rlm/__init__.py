@@ -359,6 +359,11 @@ def _validate_spawn_spec(index: int, spec: Mapping[str, Any]) -> None:
     kind = spec.get("kind")
     if kind is not None and kind != "decision":
         raise TypeError(f'specs[{index}] kind must be "decision" when given')
+    if kind == "decision" and spec.get("model") is not None:
+        raise TypeError(
+            f"specs[{index}] sets model on a decision child; "
+            "the decision child's model comes from the decisionModel setting"
+        )
 
 
 async def spawn_many(

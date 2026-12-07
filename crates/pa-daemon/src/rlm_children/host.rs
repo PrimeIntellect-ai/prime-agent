@@ -812,28 +812,52 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     if remaining.is_zero() {
                         break;
                     }
-                    // The refresh pass re-reads every selected child, each
-                    // round trip bounded by the collect deadline: a stalled
-                    // worker cannot push the collect past `timeout_ms` while
-                    // another selected child is already settled.
-                    for record in &records {
-                        let remaining = deadline.saturating_duration_since(Instant::now());
-                        if remaining.is_zero() {
-                            break;
-                        }
-                        let _ = tokio::time::timeout(remaining, this.refresh_record(record)).await;
-                    }
-                    // The wake registers before the re-check: a settle that
-                    // lands between the refresh pass and this registration
-                    // still returns the collect.
+                    // The wake arms BEFORE the refresh pass and races it: a
+                    // settlement landing mid-refresh interrupts a stalled
+                    // worker round trip instead of blocking the
+                    // first-settlement return behind it.
                     let notified = this.settle_notify.notified();
                     tokio::pin!(notified);
                     notified.as_mut().enable();
                     if any_selected_settled(&records, deleted_results.len()).await {
                         break;
                     }
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    let _ = tokio::time::timeout(remaining, notified.as_mut()).await;
+                    let mut refresh_done = false;
+                    {
+                        // The refresh pass re-reads every selected child,
+                        // each round trip bounded by the collect deadline:
+                        // a stalled worker cannot push the collect past
+                        // `timeout_ms` while another selected child is
+                        // already settled.
+                        let refresh = async {
+                            for record in &records {
+                                let remaining = deadline.saturating_duration_since(Instant::now());
+                                if remaining.is_zero() {
+                                    break;
+                                }
+                                let _ =
+                                    tokio::time::timeout(remaining, this.refresh_record(record))
+                                        .await;
+                            }
+                        };
+                        tokio::pin!(refresh);
+                        tokio::select! {
+                            () = &mut refresh => { refresh_done = true; }
+                            () = notified.as_mut() => {}
+                        }
+                    }
+                    if any_selected_settled(&records, deleted_results.len()).await {
+                        break;
+                    }
+                    if refresh_done {
+                        // The pass finished with no settlement: park on the
+                        // still-armed barrier inside the deadline.
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        let _ = tokio::time::timeout(remaining, notified.as_mut()).await;
+                    }
+                    // A wake that fired mid-refresh loops straight to the
+                    // re-check: the settlement returns the collect, and a
+                    // spurious (unselected) wake re-arms a fresh barrier.
                 }
                 // A settled row whose answer capture missed (the settle
                 // raced the worker's answer hand-off, and the watcher has
