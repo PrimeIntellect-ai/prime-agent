@@ -739,6 +739,11 @@ class RlmSpawnManyTest(unittest.TestCase):
             [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "worker-1", "thinking": 3}],
             [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "worker-1", "thinking": "sideways"}],
             [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "worker-1", "kind": "worker"}],
+            [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "   "}],
+            [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "w" * 65}],
+            [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "all"}],
+            [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "Broadcast"}],
+            [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "*"}],
         ]
         for specs in bad_specs:
             with self.subTest(specs=specs):

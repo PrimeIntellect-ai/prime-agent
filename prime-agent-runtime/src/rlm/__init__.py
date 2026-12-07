@@ -397,10 +397,15 @@ async def spawn_many(
             raise TypeError(f"specs[{index}] has unknown spawn kwargs: {sorted(unknown)}")
         if not isinstance(spec.get("prompt"), str):
             raise TypeError(f"specs[{index}] prompt must be str")
-        if not isinstance(spec.get("name"), str) or not spec["name"]:
+        if not isinstance(spec.get("name"), str):
             raise TypeError(f"specs[{index}] name must be a non-empty str")
-        _validate_spawn_spec(index, spec)
         name = spec["name"].strip()
+        if not name or len(name) > 64 or name.lower() in {"all", "broadcast", "*"}:
+            raise TypeError(
+                f"specs[{index}] name must be a non-empty str of at most 64 characters "
+                "and not a broadcast target (all, broadcast, *)"
+            )
+        _validate_spawn_spec(index, spec)
         if name in names:
             raise ValueError(
                 f"specs[{index}] duplicates the spawn name {name!r}; names must be unique within the batch"

@@ -2194,7 +2194,7 @@ async fn collect_with_a_timeout_waits_for_a_running_grandchild() {
 /// child B still runs. Only the commands a `collect` round trip uses are
 /// answered (`get_state`, `wait_for_idle`, `get_last_assistant_text`,
 /// `follow_up`).
-fn sessions_with_independent_children(
+async fn sessions_with_independent_children(
     running: Vec<(&'static str, Arc<AtomicBool>)>,
     stalled: &'static [&'static str],
 ) -> SupervisorChildSessions {
@@ -2206,9 +2206,12 @@ fn sessions_with_independent_children(
         .into_iter()
         .map(|(id, flag)| (id.to_string(), flag))
         .collect();
-    let fake_socket = socket.clone();
+    // Bind before the accept loop spawns: a current-thread test runtime
+    // only runs the spawned task at a real yield, so a lazily bound
+    // listener would leave the first worker round trip connecting to a
+    // socket that does not exist yet.
+    let listener = bind_transport(&socket).await.unwrap();
     tokio::spawn(async move {
-        let listener = bind_transport(&fake_socket).await.unwrap();
         loop {
             let Ok(stream) = listener.accept().await else {
                 return;
@@ -2331,7 +2334,8 @@ async fn collect_wait_any_returns_on_the_first_settlement() {
             ("wait-b", Arc::clone(&running_b)),
         ],
         &[],
-    );
+    )
+    .await;
     push_flagged_child(&sessions, "sub-a", "wait-a").await;
     push_flagged_child(&sessions, "sub-b", "wait-b").await;
 
@@ -2386,7 +2390,8 @@ async fn collect_wait_any_false_waits_for_every_selected_child() {
             ("wait-b", Arc::clone(&running_b)),
         ],
         &[],
-    );
+    )
+    .await;
     push_flagged_child(&sessions, "sub-a", "wait-a").await;
     push_flagged_child(&sessions, "sub-b", "wait-b").await;
 
@@ -2424,7 +2429,7 @@ async fn collect_wait_any_false_waits_for_every_selected_child() {
 /// timeout for an empty snapshot.
 #[tokio::test]
 async fn collect_wait_any_without_selected_targets_returns_before_the_timeout() {
-    let sessions = sessions_with_independent_children(vec![], &[]);
+    let sessions = sessions_with_independent_children(vec![], &[]).await;
 
     let started = Instant::now();
     let results = sessions
@@ -2447,7 +2452,8 @@ async fn collect_wait_any_without_selected_targets_returns_before_the_timeout() 
 async fn collect_wait_any_answers_a_settled_child_behind_a_stalled_worker() {
     let running_a = Arc::new(AtomicBool::new(false));
     let sessions =
-        sessions_with_independent_children(vec![("wait-a", Arc::clone(&running_a))], &["stall-b"]);
+        sessions_with_independent_children(vec![("wait-a", Arc::clone(&running_a))], &["stall-b"])
+            .await;
     push_flagged_child(&sessions, "sub-a", "wait-a").await;
     push_flagged_child(&sessions, "sub-b", "stall-b").await;
     // sub-a settled before the collect starts; sub-b's worker never
@@ -2473,6 +2479,35 @@ async fn collect_wait_any_answers_a_settled_child_behind_a_stalled_worker() {
     assert_eq!(by_id("sub-a").status, "done");
     assert!(by_id("sub-a").settled);
     assert_eq!(by_id("sub-b").status, "running");
+}
+
+/// A settled child whose answer capture missed (the settle verdict landed
+/// before the worker's answer hand-off, and the watcher already exited)
+/// recovers its answer on a `wait_any` collect: the cached-settlement
+/// return re-reads settled rows that still lack an answer.
+#[tokio::test]
+async fn collect_wait_any_recovers_a_missed_answer_capture() {
+    let running_a = Arc::new(AtomicBool::new(false));
+    let sessions =
+        sessions_with_independent_children(vec![("wait-a", Arc::clone(&running_a))], &[]).await;
+    push_flagged_child(&sessions, "sub-a", "wait-a").await;
+    // Settled with no answer captured.
+    sessions.settle_test_child("wait-a").await;
+
+    let results = sessions
+        .collect(vec!["sub-a".to_string()], 2_000, true)
+        .await
+        .expect("collect wait_any answer recovery");
+    let row = results
+        .iter()
+        .find(|row| row.rlm_child_id == "sub-a")
+        .expect("sub-a row");
+    assert_eq!(row.status, "done");
+    assert!(row.settled);
+    assert_eq!(
+        row.answer_preview.as_deref(),
+        Some("the child final answer")
+    );
 }
 
 /// Wait until the settle watcher parks in the child's subtree idle wait.

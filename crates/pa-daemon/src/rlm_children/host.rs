@@ -835,6 +835,28 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     let _ = tokio::time::timeout(remaining, notified.as_mut()).await;
                 }
+                // A settled row whose answer capture missed (the settle
+                // raced the worker's answer hand-off, and the watcher has
+                // exited) recovers here: the wait loop can return on cached
+                // settlement without any refresh. Only settled rows missing
+                // their answer re-read — a running child has no answer to
+                // capture, and its refresh must not block the return — and
+                // each round trip stays inside the collect deadline.
+                for record in &records {
+                    let needs_answer = {
+                        let record = record.lock().await;
+                        !record.run.is_running()
+                            && (!record.answer_captured || record.answer_preview.is_none())
+                    };
+                    if !needs_answer {
+                        continue;
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let _ = tokio::time::timeout(remaining, this.refresh_record(record)).await;
+                }
                 for record in &records {
                     let result = {
                         let record = record.lock().await;
