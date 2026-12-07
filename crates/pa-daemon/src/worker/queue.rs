@@ -610,21 +610,34 @@ pub(crate) fn continues_session_work(item: &QueuedItem) -> bool {
 }
 
 /// Whether a queued inbox wake row (an arrival or a reminder) brings a
-/// new delivery: the live inbox holds a waiting agent message. The
-/// `agent_start` frame's continuation rule reads the same distinction.
+/// new delivery: an agent message waits behind it. An arrival row's own
+/// batch is what it delivers — a later bash-only wake is still a
+/// background wake while an OLDER agent message sits unread in the
+/// inbox (a delivered row leaves it waiting for `rlm.inbox.read()`).
+/// A reminder covers the whole waiting set, so it reads the live inbox.
+/// The `agent_start` frame's continuation rule reads the same
+/// distinction.
 pub(crate) fn inbox_wake_delivers_agent_message(
     item: &QueuedItem,
     inbox: Option<&std::sync::Arc<pa_core::session_engine::inbox::SessionInbox>>,
+    arrivals: Option<&pa_core::session_engine::inbox::InboxArrivals>,
 ) -> bool {
-    matches!(
-        item.queue_key.as_deref(),
-        Some(INBOX_ARRIVAL_QUEUE_KEY | INBOX_REMINDER_QUEUE_KEY)
-    ) && inbox.is_some_and(|inbox| {
-        inbox
-            .count()
-            .2
-            .contains_key(pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE)
-    })
+    match item.queue_key.as_deref() {
+        Some(INBOX_ARRIVAL_QUEUE_KEY) => arrivals.is_some_and(|arrivals| {
+            arrivals
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|message| message.class == pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE)
+        }),
+        Some(INBOX_REMINDER_QUEUE_KEY) => inbox.is_some_and(|inbox| {
+            inbox
+                .count()
+                .2
+                .contains_key(pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE)
+        }),
+        _ => false,
+    }
 }
 
 /// A queued background wake row: a kernel notice (a detached bash or
@@ -636,6 +649,7 @@ pub(crate) fn inbox_wake_delivers_agent_message(
 pub(crate) fn is_background_wake(
     item: &QueuedItem,
     inbox: Option<&std::sync::Arc<pa_core::session_engine::inbox::SessionInbox>>,
+    arrivals: Option<&pa_core::session_engine::inbox::InboxArrivals>,
 ) -> bool {
     if item.admission_id.is_some() || item.agent_message.is_some() {
         return false;
@@ -643,7 +657,7 @@ pub(crate) fn is_background_wake(
     match item.queue_key.as_deref() {
         Some(KERNEL_NOTICE_QUEUE_KEY) => true,
         Some(INBOX_ARRIVAL_QUEUE_KEY | INBOX_REMINDER_QUEUE_KEY) => {
-            !inbox_wake_delivers_agent_message(item, inbox)
+            !inbox_wake_delivers_agent_message(item, inbox, arrivals)
         }
         _ => false,
     }
@@ -657,10 +671,11 @@ pub(crate) fn is_background_wake(
 pub(crate) fn steering_cuts_run(
     core: &SessionCore,
     inbox: Option<&std::sync::Arc<pa_core::session_engine::inbox::SessionInbox>>,
+    arrivals: Option<&pa_core::session_engine::inbox::InboxArrivals>,
 ) -> bool {
     core.steering
         .iter()
-        .any(|item| !is_background_wake(item, inbox))
+        .any(|item| !is_background_wake(item, inbox, arrivals))
 }
 
 /// Admit one inbox arrival (the daemon's inbox routing of a

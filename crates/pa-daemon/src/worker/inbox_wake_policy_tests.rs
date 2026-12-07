@@ -106,11 +106,11 @@ async fn a_background_wake_never_cuts_the_running_turn() {
     {
         let core = worker.core.lock().unwrap();
         assert!(
-            !steering_cuts_run(&core, Some(&inbox)),
+            !steering_cuts_run(&core, Some(&inbox), Some(&arrivals)),
             "a bash-done-only arrival row must not stop the running turn"
         );
     }
-    // An agent message waits behind the same coalesced row: the wake
+    // An agent message joins the same coalesced row's batch: the wake
     // brings a new delivery, so it cuts the run again.
     admit(
         &worker,
@@ -127,9 +127,50 @@ async fn a_background_wake_never_cuts_the_running_turn() {
     {
         let core = worker.core.lock().unwrap();
         assert!(
-            steering_cuts_run(&core, Some(&inbox)),
-            "an arrival row with a waiting agent message must stop the running turn"
+            steering_cuts_run(&core, Some(&inbox), Some(&arrivals)),
+            "an arrival row whose batch holds an agent message must stop the running turn"
         );
+    }
+    // The row delivers in pull mode (nothing shown, nothing consumed):
+    // the agent message stays unread in the inbox, and the NEXT
+    // bash-only arrival starts a fresh batch — a background wake again.
+    // The older unread agent message must not resurrect the cut through
+    // the live-inbox back door.
+    worker.core.lock().unwrap().busy = false;
+    {
+        let mut core = worker.core.lock().unwrap();
+        let mut item = core.steering.pop_front().expect("the queued arrival row");
+        deliver_inbox_arrival_row_for_route_locked(&mut core, &mut item, &arrivals, &inbox, false);
+    }
+    worker.core.lock().unwrap().busy = true;
+    admit(&worker, &notify, &inbox, &arrivals, bash_done(2, 0));
+    {
+        let mut core = worker.core.lock().unwrap();
+        assert!(
+            !steering_cuts_run(&core, Some(&inbox), Some(&arrivals)),
+            "a bash-only arrival row must not stop the turn over an older unread agent message"
+        );
+        // A reminder row covers the whole waiting set, so the unread
+        // agent message behind IT still cuts.
+        core.steering.push_back(QueuedItem {
+            priority: QueuePriority::Background,
+            preview: None,
+            message: "Inbox: 1 unread".to_string(),
+            custom_message: None,
+            agent_message: None,
+            queue_key: Some(INBOX_REMINDER_QUEUE_KEY.to_string()),
+            admission_id: None,
+            images: Vec::new(),
+            done: None,
+            queue_visible: true,
+            policy: TurnPolicy::Queued,
+            forced_batch: false,
+        });
+        assert!(
+            steering_cuts_run(&core, Some(&inbox), Some(&arrivals)),
+            "a reminder row over a waiting agent message must stop the running turn"
+        );
+        core.steering.pop_back();
     }
     // A kernel-notice row (the inbox-off route) is a background wake
     // whatever the inbox holds, and an admitted prompt still cuts.
@@ -138,7 +179,7 @@ async fn a_background_wake_never_cuts_the_running_turn() {
     core.steering.push_back(QueuedItem {
         priority: QueuePriority::Background,
         preview: None,
-        message: "[bash-done pid:2 exit:0]".to_string(),
+        message: "[bash-done pid:3 exit:0]".to_string(),
         custom_message: None,
         agent_message: None,
         queue_key: Some(KERNEL_NOTICE_QUEUE_KEY.to_string()),
@@ -150,7 +191,7 @@ async fn a_background_wake_never_cuts_the_running_turn() {
         forced_batch: false,
     });
     assert!(
-        !steering_cuts_run(&core, Some(&inbox)),
+        !steering_cuts_run(&core, Some(&inbox), Some(&arrivals)),
         "a kernel-notice row must not stop the running turn"
     );
     core.steering.push_back(QueuedItem {
@@ -168,7 +209,7 @@ async fn a_background_wake_never_cuts_the_running_turn() {
         forced_batch: false,
     });
     assert!(
-        steering_cuts_run(&core, Some(&inbox)),
+        steering_cuts_run(&core, Some(&inbox), Some(&arrivals)),
         "an admitted prompt must stop the running turn"
     );
 }

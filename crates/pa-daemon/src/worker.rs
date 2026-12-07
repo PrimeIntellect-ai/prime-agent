@@ -358,6 +358,7 @@ impl Worker {
         let active_session_id = config.active_session_id.clone();
         let script = config.script.clone();
         let core = Arc::new(Mutex::new(core));
+        let inbox_arrivals = pa_core::session_engine::inbox::InboxArrivals::default();
         // TS `_steeringStopPending`: a queued steer stops the running turn
         // at its next boundary — the follow-up lane never stops the run.
         // A background wake row never stops a running turn; it delivers
@@ -365,10 +366,12 @@ impl Worker {
         // The probe's inbox seam: the engine that owns the live inbox is
         // built after the probe (the probe rides the engine's own
         // config), so the slot below takes the engine's weak handle
-        // once it exists.
+        // once it exists; the arrival batch the background-wake rule
+        // reads over an arrival row rides the shared coalescing state.
         let inbox_engine_slot: Arc<
             Mutex<Option<std::sync::Weak<crate::agent_engine::AgentSessionEngine>>>,
         > = Arc::new(Mutex::new(None));
+        let probe_arrivals = std::sync::Arc::clone(&inbox_arrivals);
         let queued_steering_probe: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>> = Some({
             let core = Arc::clone(&core);
             let probe_inbox = Arc::clone(&inbox_engine_slot);
@@ -384,6 +387,7 @@ impl Worker {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner),
                     inbox.as_ref(),
+                    Some(&probe_arrivals),
                 )
             })
         });
@@ -444,7 +448,6 @@ impl Worker {
         // The coalescing arrival batch the queued short notice covers:
         // shared by the kernel-notice sink and the agent-message
         // delivery route, so both classes extend the same batch.
-        let inbox_arrivals = pa_core::session_engine::inbox::InboxArrivals::default();
         // The turn runner's passivation context: shared by both engine
         // branches below (the roster context after them moves the worker
         // token into its queue; the decision engine takes a clone).
