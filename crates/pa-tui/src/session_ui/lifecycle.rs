@@ -215,6 +215,7 @@ impl SessionUi {
             copies: Vec::new(),
             pressed_hyperlink: None,
             left_mouse_dragged: false,
+            dismissed_selection_on_press: false,
             opened_urls: Vec::new(),
             pressed_click: None,
             click_adoption_emitted: false,

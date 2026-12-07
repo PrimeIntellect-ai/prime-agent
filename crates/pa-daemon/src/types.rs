@@ -87,6 +87,11 @@ pub struct SessionSummary {
     pub has_running_subagents: bool,
     pub attached_clients: u32,
     pub message_count: u32,
+    /// True while queued-input admission is suspended (after abort or manual
+    /// `/compact`): plain `prompt` is rejected until resumed via `followUp` /
+    /// streaming behavior. Omitted when false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_input_suspended: Option<bool>,
     pub session_actions: SessionActionSnapshot,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub streaming_message: Option<AgentMessage>,
@@ -182,6 +187,10 @@ pub struct SessionActionSnapshot {
     pub inbox_notice: QueueLaneIndices,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<SessionActionActive>,
+    /// True while queued-input admission is suspended after abort or manual
+    /// `/compact`. Omitted when false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_input_suspended: Option<bool>,
 }
 
 /// The lane-indices rider shape the typed-provenance marks share: parked lane items, by index, of
@@ -243,6 +252,10 @@ pub struct AgentConnectionState {
     pub leaf_id: Option<String>,
     pub auto_compaction_enabled: bool,
     pub message_count: u32,
+    /// True while queued-input admission is suspended (after abort or manual
+    /// `/compact`). Omitted when false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_input_suspended: Option<bool>,
     pub session_actions: SessionActionSnapshot,
     pub compaction_count: u32,
     pub goal: Value,

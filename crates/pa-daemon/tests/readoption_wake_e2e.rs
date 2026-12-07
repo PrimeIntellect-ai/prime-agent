@@ -428,7 +428,7 @@ fn a_detached_bash_completion_wakes_the_idle_session_across_a_supervisor_restart
         .then_some(messages)
     });
     assert!(
-        messages.contains("[inbox "),
+        messages.contains(r#"<harness_notice kind=\"inbox\""#),
         "the inbox arrival notice never landed: {messages}"
     );
     let journal = session_file
@@ -707,14 +707,17 @@ fn a_boot_fires_the_adopted_worker_due_job_and_never_resurrects_the_killed_sibli
     );
 }
 
-/// The heartbeat fires the session announced: each fire lands in the inbox
-/// and steers an `inbox_notice` row that names the `heartbeat` class.
+/// The heartbeat fires the session announced: delivered directly as a
+/// `heartbeat_prompt` row at low volume or as an `inbox_notice` row naming
+/// `heartbeat` under pull-mode bursts.
 fn heartbeat_notice_rows(session_file: &Path) -> usize {
     std::fs::read_to_string(session_file).map_or(0, |content| {
         content
             .lines()
             .filter(|line| {
-                line.contains(r#""customType":"inbox_notice""#) && line.contains("heartbeat")
+                line.contains(r#""customType":"heartbeat_prompt""#)
+                    || (line.contains(r#""customType":"inbox_notice""#)
+                        && line.contains("heartbeat"))
             })
             .count()
     })

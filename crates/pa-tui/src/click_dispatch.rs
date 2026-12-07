@@ -39,12 +39,13 @@ impl SessionUi {
 
     /// Fire the click recorded at the press: a release after a drag never
     /// fires, and the release must land on the pressed target's own row.
-    pub(crate) fn dispatch_plain_click(&mut self, view: &mut AgentView, row: usize) {
+    /// Returns `true` when an interactive click target ran.
+    pub(crate) fn dispatch_plain_click(&mut self, view: &mut AgentView, row: usize) -> bool {
         let Some(pressed) = self.pressed_click.take() else {
-            return;
+            return false;
         };
         if self.left_mouse_dragged || pressed.row != row {
-            return;
+            return false;
         }
         match pressed.action {
             ClickAction::ToggleCardExpansion(entry) => {
@@ -98,6 +99,7 @@ impl SessionUi {
                 }
             }
         }
+        true
     }
 
     /// Cycle the conversation detail and save it as the `chatDetail`

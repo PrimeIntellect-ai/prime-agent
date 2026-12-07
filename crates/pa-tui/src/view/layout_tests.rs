@@ -630,7 +630,7 @@ fn a_push_after_a_user_row_folds_at_its_own_slot() {
         .unwrap();
     assert!(view.begin_selection(row, 0));
     view.extend_active_selection(row, 80);
-    let expected = row_text(&frame, row).trim_end().to_string();
+    let expected = row_text(&frame, row).trim().to_string();
     view.push_entry(card("z0"));
     view.render_frame(80, 12);
     view.render_frame(80, 12);
@@ -731,7 +731,7 @@ fn a_card_push_folds_at_the_pushed_slot() {
         .unwrap();
     assert!(view.begin_selection(row, 0));
     view.extend_active_selection(row, 80);
-    let expected = row_text(&frame, row).trim_end().to_string();
+    let expected = row_text(&frame, row).trim().to_string();
     view.push_entry(card("a1"));
     view.render_frame(80, 12);
     view.render_frame(80, 12);
@@ -789,7 +789,7 @@ fn a_card_growth_folds_at_its_own_slot() {
         .unwrap();
     assert!(view.begin_selection(row, 0));
     view.extend_active_selection(row, 80);
-    let expected = row_text(&frame, row).trim_end().to_string();
+    let expected = row_text(&frame, row).trim().to_string();
     view.prepare_entry_mutation(31);
     if let ChatEntry::Tool(owned) = &mut view.chat[31] {
         owned.result = Some(crate::chat::ToolResultView {
@@ -862,7 +862,7 @@ fn a_card_pop_folds_at_the_popped_slot() {
         .unwrap();
     assert!(view.begin_selection(row, 0));
     view.extend_active_selection(row, 80);
-    let expected = row_text(&frame, row).trim_end().to_string();
+    let expected = row_text(&frame, row).trim().to_string();
     // The pop: the TAIL card (b1, below the selection) leaves.
     view.pop_chat_entry();
     view.render_frame(80, 30);
@@ -1031,7 +1031,7 @@ fn an_assistant_growth_folds_at_its_own_slot() {
         .unwrap();
     assert!(view.begin_selection(row, 0));
     view.extend_active_selection(row, 80);
-    let expected = row_text(&frame, row).trim_end().to_string();
+    let expected = row_text(&frame, row).trim().to_string();
     view.prepare_entry_mutation(5);
     if let ChatEntry::Assistant(message) = &mut view.chat[5] {
         message

@@ -72,7 +72,7 @@ pub(crate) fn client_command_payload(
 impl Supervisor {
     /// Register the connection, serve it, then deregister and arm the
     /// owner-disconnect cleanup (TS socket `cleanup`) on every exit path.
-    pub(super) async fn handle_client(
+    pub(crate) async fn handle_client(
         self: Arc<Self>,
         stream: Box<dyn TransportStream>,
     ) -> Result<()> {
@@ -746,6 +746,29 @@ impl Supervisor {
                         session_id,
                         entry_id,
                         *usage,
+                    )
+                    .await;
+                (vec![response_line(&response)], false)
+            }
+            DaemonCommand::WorkerChildOutcome {
+                worker_token,
+                child_active_session_id,
+                child_session_file,
+                child_session_id,
+                outcome,
+                ..
+            } => {
+                let response = self
+                    .handle_worker_child_outcome(
+                        &command_id,
+                        &type_name,
+                        crate::supervisor_roster::WorkerChildOutcomeUpdate {
+                            worker_token,
+                            child_active_session_id,
+                            child_session_file: child_session_file.as_deref(),
+                            child_session_id: child_session_id.as_deref(),
+                            outcome: outcome.clone(),
+                        },
                     )
                     .await;
                 (vec![response_line(&response)], false)

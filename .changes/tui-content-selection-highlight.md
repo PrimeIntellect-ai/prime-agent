@@ -1,0 +1,1 @@
+- Updated TUI mouse selection highlighting and copy behavior to preserve syntax colors on content-tight spans, keep selections highlighted after copy-on-release until dismissed, support double/triple-click word and line selection, and strip shared outer margins from multi-line copies.

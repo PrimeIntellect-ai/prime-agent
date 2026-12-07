@@ -179,18 +179,24 @@ def observe(binary, root, observed):
             observed.setdefault('timed_out_snapshots', []).extend(snapshots)
             raise AssertionError('factory did not leave running after parent turn completed')
         def parent_notice(kind):
-            # The agent inbox routes factory milestones: the parent is woken
-            # by a wake row. A row of one or two items shows their full text
-            # and marks them read; otherwise the text waits in the durable
-            # inbox until the session reads it.
+            # Under default frequency-based `auto` routing, low-volume factory
+            # milestones deliver inline directly to the parent session; under
+            # pull mode they land as `<harness_notice kind="inbox">` wakes and
+            # wait in the durable inbox until read.
             notice = f'[factory-progress run:{run_id}] {kind}:'
             deadline = time.monotonic() + 120
             last_probe = 0.0
             while time.monotonic() < deadline:
+                inline = [text for body in list(server.parent_requests)
+                          for m in body.get('messages', []) if m.get('role') == 'user'
+                          for text in texts(m.get('content'))
+                          if notice in text]
+                if inline:
+                    return {'wake': inline[0], 'read': inline[0]}
                 wake = [text for body in list(server.parent_requests)
                         for m in body.get('messages', []) if m.get('role') == 'user'
                         for text in texts(m.get('content'))
-                        if '[inbox ' in text and 'factory-progress' in text]
+                        if '<harness_notice kind="inbox"' in text and 'factory-progress' in text]
                 read = [line[len(NOTICES_MARKER):] for body in list(server.parent_requests)
                         for m in body.get('messages', []) if m.get('role') == 'tool'
                         for content in texts(m.get('content'))

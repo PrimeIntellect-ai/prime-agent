@@ -221,6 +221,22 @@ pub fn wire_updates(event: &Value, state: &mut WireMappingState) -> Vec<AcpSessi
                 },
             }]
         }
+        "tool_execution_update" => {
+            let tool_call_id = event
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let Some(text) = tool_result_text(event.get("partialResult")) else {
+                return Vec::new();
+            };
+            vec![AcpSessionUpdate::ToolCallUpdate {
+                tool_call_id,
+                status: Some(AcpToolStatus::InProgress),
+                content: Some(vec![super::types::ToolCallContent::new(text)]),
+                meta: None,
+            }]
+        }
         "tool_execution_end" => {
             let tool_call_id = event
                 .get("toolCallId")
@@ -231,8 +247,13 @@ pub fn wire_updates(event: &Value, state: &mut WireMappingState) -> Vec<AcpSessi
                 .get("isError")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let text = tool_result_text(event.get("result"));
-            let rich = ipython_rich_output(event.get("result"));
+            let result = event.get("result");
+            let mut content_blocks = Vec::new();
+            if let Some(text) = tool_result_text(result) {
+                content_blocks.push(super::types::ToolCallContent::new(text));
+            }
+            content_blocks.extend(tool_result_images(result));
+            let rich = ipython_rich_output(result);
             let update = AcpSessionUpdate::ToolCallUpdate {
                 tool_call_id,
                 status: Some(if is_error {
@@ -240,7 +261,7 @@ pub fn wire_updates(event: &Value, state: &mut WireMappingState) -> Vec<AcpSessi
                 } else {
                     AcpToolStatus::Completed
                 }),
-                content: text.map(|text| vec![super::types::ToolCallContent::new(text)]),
+                content: (!content_blocks.is_empty()).then_some(content_blocks),
                 meta: rich.map(|rich| {
                     prime_agent_meta(&PrimeAgentSessionMeta {
                         ipython: Some(rich),
@@ -506,6 +527,27 @@ fn tool_result_text(result: Option<&Value>) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
+/// Extract image content blocks from a tool result for ACP `tool_call_update` content.
+fn tool_result_images(result: Option<&Value>) -> Vec<super::types::ToolCallContent> {
+    let Some(content) = result
+        .and_then(|result| result.get("content"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    content
+        .iter()
+        .filter_map(|block| {
+            if block.get("type").and_then(Value::as_str) != Some("image") {
+                return None;
+            }
+            let data = block.get("data").and_then(Value::as_str)?;
+            let mime_type = block.get("mimeType").and_then(Value::as_str)?;
+            Some(super::types::ToolCallContent::image(data, mime_type))
+        })
+        .collect()
+}
+
 /// Decoded byte length of a base64 payload, without materializing it.
 fn base64_byte_length(data: &str) -> u64 {
     let padding = if data.ends_with("==") {
@@ -533,10 +575,13 @@ fn ipython_rich_output(result: Option<&Value>) -> Option<Value> {
                     if let Some(path) = attachment.get("path").and_then(Value::as_str) {
                         row.insert("path".to_string(), json!(path));
                     }
-                    if let Some(bytes) = attachment
-                        .get("data")
-                        .and_then(Value::as_str)
-                        .map(base64_byte_length)
+                    if let Some(bytes) =
+                        attachment.get("bytes").and_then(Value::as_u64).or_else(|| {
+                            attachment
+                                .get("data")
+                                .and_then(Value::as_str)
+                                .map(base64_byte_length)
+                        })
                     {
                         row.insert("bytes".to_string(), json!(bytes));
                     }
@@ -993,5 +1038,83 @@ mod tests {
             assert!(wire_updates(&skipped, &mut state).is_empty());
             assert_eq!(assistant_usage(&skipped), None);
         }
+    }
+
+    #[test]
+    fn tool_execution_update_maps_live_python_chunks() {
+        let mut state = WireMappingState::default();
+        let updates = wire_updates(
+            &json!({
+                "type": "tool_execution_update",
+                "toolCallId": "py-1",
+                "partialResult": {
+                    "content": [{ "type": "text", "text": "hello stdout\n" }],
+                    "details": { "status": "ok" },
+                },
+            }),
+            &mut state,
+        );
+        assert_eq!(updates.len(), 1);
+        let value = updates[0].to_bare_value();
+        assert_eq!(value["sessionUpdate"], "tool_call_update");
+        assert_eq!(value["toolCallId"], "py-1");
+        assert_eq!(value["status"], "in_progress");
+        assert_eq!(
+            value["content"],
+            json!([{ "type": "content", "content": { "type": "text", "text": "hello stdout\n" } }])
+        );
+
+        let empty = wire_updates(
+            &json!({
+                "type": "tool_execution_update",
+                "toolCallId": "py-1",
+                "partialResult": { "content": [{ "type": "text", "text": "" }] },
+            }),
+            &mut state,
+        );
+        assert!(empty.is_empty(), "empty partial updates emit no frame");
+    }
+
+    #[test]
+    fn tool_execution_end_maps_acp_image_content_and_ipython_attachments() {
+        let mut state = WireMappingState::default();
+        let updates = wire_updates(
+            &json!({
+                "type": "tool_execution_end",
+                "toolCallId": "py-2",
+                "isError": false,
+                "result": {
+                    "content": [
+                        { "type": "text", "text": "rendered" },
+                        { "type": "image", "data": "iVBORw==", "mimeType": "image/png" },
+                    ],
+                    "details": {
+                        "attachments": [
+                            { "mimeType": "image/png", "path": "/tmp/a.png", "bytes": 4 },
+                            { "mimeType": "video/mp4", "path": "/tmp/clip.mp4", "data": "QUJDRA==" },
+                        ],
+                    },
+                },
+            }),
+            &mut state,
+        );
+        assert_eq!(updates.len(), 1);
+        let value = updates[0].to_bare_value();
+        assert_eq!(value["sessionUpdate"], "tool_call_update");
+        assert_eq!(value["status"], "completed");
+        assert_eq!(
+            value["content"],
+            json!([
+                { "type": "content", "content": { "type": "text", "text": "rendered" } },
+                { "type": "content", "content": { "type": "image", "data": "iVBORw==", "mimeType": "image/png" } },
+            ])
+        );
+        assert_eq!(
+            namespaced(&updates[0])["ipython"]["attachments"],
+            json!([
+                { "mimeType": "image/png", "path": "/tmp/a.png", "bytes": 4 },
+                { "mimeType": "video/mp4", "path": "/tmp/clip.mp4", "bytes": 4 },
+            ])
+        );
     }
 }

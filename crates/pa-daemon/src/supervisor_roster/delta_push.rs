@@ -537,3 +537,514 @@ async fn roster_delta_push_benchmark() {
         handler_nanos as f64 / flips / 1000.0
     );
 }
+
+#[tokio::test]
+async fn child_registry_settle_projects_outcome_onto_roster_summary() {
+    use pa_types::daemon::agent_roster::{
+        classify_child_roster_state, ChildRosterOutcome, ChildRosterState,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let supervisor = Arc::new(supervisor_with_registered_worker(dir.path()).await);
+    let socket_path = dir.path().join("daemon.sock");
+    let server = tokio::spawn({
+        let supervisor = Arc::clone(&supervisor);
+        async move {
+            let _ = supervisor.run().await;
+        }
+    });
+    // Wait until the supervisor socket is listening.
+    for _ in 0..100 {
+        if socket_path.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // Seed a plain child summary (no hand-injected outcome fields).
+    let child_plain_summary = json!({
+        "id": "a-child-1",
+        "lifecycle": "active",
+        "activity": "idle",
+        "isSessionActive": false,
+        "isStreaming": false,
+        "isCompacting": false,
+        "activeSessionId": "a-child-1",
+        "sessionId": "s-child-1",
+        "sessionFile": dir.path().join("child1.jsonl").to_string_lossy(),
+        "sessionName": "kid-1",
+        "cwd": dir.path().to_string_lossy(),
+        "rlmDepth": 1,
+        "runtimeKind": "subagent",
+        "rlmChildId": "child-1",
+        "parentSessionPath": dir.path().join("session.jsonl").to_string_lossy(),
+        "parentActiveSessionId": "a-delta",
+        "messageCount": 2,
+        "attachedClients": 0,
+        "workerState": "ready",
+    });
+    let entry = supervisor
+        .write_roster_summary(&child_plain_summary, Some("w-child-1"))
+        .expect("child roster entry");
+    assert_eq!(classify_child_roster_state(&entry.summary), None);
+
+    // Connect a real SupervisorChildSessions registry to the supervisor socket.
+    let link = Arc::new(crate::supervisor_link::SupervisorLink::new(
+        socket_path.clone(),
+    ));
+    let sessions = crate::rlm_children::SupervisorChildSessions::new(
+        link,
+        dir.path().join("agent"),
+        "a-delta".to_string(),
+        Arc::new(crate::model_allowlist::ModelRefusalTelemetry::new(
+            dir.path().join("agent"),
+            true,
+        )),
+        "delta-token".to_string(),
+    );
+    sessions
+        .push_test_child(crate::rlm_children::RlmChildIdentity {
+            rlm_child_id: "child-1".to_string(),
+            session_name: "kid-1".to_string(),
+            active_session_id: "a-child-1".to_string(),
+            session_id: Some("s-child-1".to_string()),
+        })
+        .await;
+
+    // 1. Reply + settle Done with an answer preview projects over the real wire command.
+    sessions.mark_replied("a-child-1").await;
+    sessions
+        .settle_test_child_done("a-child-1", Some("verified 3 files".to_string()))
+        .await;
+
+    let entry = supervisor
+        .roster
+        .lock()
+        .unwrap()
+        .by_active_session_id("a-child-1")
+        .cloned()
+        .expect("child entry present");
+    assert_eq!(entry.summary["taskState"], "completed");
+    assert_eq!(entry.summary["repliedSinceTask"], true);
+    assert_eq!(entry.summary["answerPreview"], "verified 3 files");
+    assert!(entry.summary.get("error").is_none());
+    assert_eq!(
+        classify_child_roster_state(&entry.summary),
+        Some(ChildRosterState {
+            outcome: ChildRosterOutcome::Completed {
+                answer_preview: Some("verified 3 files".to_string()),
+            },
+            replied_since_task: Some(true),
+        })
+    );
+
+    // 2. A subsequent plain worker_roster_delta from the child does not wipe the outcome.
+    let rewritten = supervisor
+        .write_roster_summary(&child_plain_summary, Some("w-child-1"))
+        .expect("rewritten entry");
+    assert_eq!(rewritten.summary["taskState"], "completed");
+    assert_eq!(rewritten.summary["repliedSinceTask"], true);
+    assert_eq!(rewritten.summary["answerPreview"], "verified 3 files");
+
+    // 3. A second child settling with an error projects taskState="error" and error detail.
+    let child2_plain = json!({
+        "id": "a-child-2",
+        "lifecycle": "active",
+        "activity": "idle",
+        "isSessionActive": false,
+        "isStreaming": false,
+        "isCompacting": false,
+        "activeSessionId": "a-child-2",
+        "sessionId": "s-child-2",
+        "sessionFile": dir.path().join("child2.jsonl").to_string_lossy(),
+        "sessionName": "kid-2",
+        "cwd": dir.path().to_string_lossy(),
+        "rlmDepth": 1,
+        "runtimeKind": "subagent",
+        "rlmChildId": "child-2",
+        "parentSessionPath": dir.path().join("session.jsonl").to_string_lossy(),
+        "parentActiveSessionId": "a-delta",
+        "messageCount": 1,
+        "attachedClients": 0,
+        "workerState": "ready",
+    });
+    supervisor.write_roster_summary(&child2_plain, Some("w-child-2"));
+    sessions
+        .push_test_child(crate::rlm_children::RlmChildIdentity {
+            rlm_child_id: "child-2".to_string(),
+            session_name: "kid-2".to_string(),
+            active_session_id: "a-child-2".to_string(),
+            session_id: Some("s-child-2".to_string()),
+        })
+        .await;
+    sessions
+        .settle_test_child_failed("a-child-2", "provider 500".to_string())
+        .await;
+    let entry2 = supervisor
+        .roster
+        .lock()
+        .unwrap()
+        .by_active_session_id("a-child-2")
+        .cloned()
+        .expect("child2 entry present");
+    assert_eq!(entry2.summary["taskState"], "error");
+    assert_eq!(entry2.summary["repliedSinceTask"], false);
+    assert_eq!(entry2.summary["error"], "provider 500");
+    assert!(entry2.summary.get("answerPreview").is_none());
+    assert_eq!(
+        classify_child_roster_state(&entry2.summary),
+        Some(ChildRosterState {
+            outcome: ChildRosterOutcome::Error {
+                detail: Some("provider 500".to_string()),
+            },
+            replied_since_task: Some(false),
+        })
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn child_outcome_survives_passivation_post_passivation_update_and_revival() {
+    use pa_types::daemon::agent_roster::ChildOutcomeSummary;
+
+    let dir = tempfile::tempdir().unwrap();
+    let supervisor = Arc::new(supervisor_with_registered_worker(dir.path()).await);
+    let mut events = supervisor.events.subscribe();
+    let child_file = dir.path().join("child-passivate.jsonl");
+    let child_file_str = child_file.to_string_lossy().to_string();
+
+    let live_summary = json!({
+        "id": "a-child-live",
+        "lifecycle": "active",
+        "activity": "idle",
+        "isSessionActive": false,
+        "isStreaming": false,
+        "isCompacting": false,
+        "activeSessionId": "a-child-live",
+        "sessionId": "s-child-durable",
+        "sessionFile": child_file_str,
+        "sessionName": "kid-durable",
+        "cwd": dir.path().to_string_lossy(),
+        "rlmDepth": 1,
+        "runtimeKind": "subagent",
+        "rlmChildId": "child-durable",
+        "parentSessionPath": dir.path().join("session.jsonl").to_string_lossy(),
+        "parentActiveSessionId": "a-delta",
+        "messageCount": 2,
+        "attachedClients": 0,
+        "workerState": "ready",
+    });
+    supervisor.write_roster_summary(&live_summary, Some("w-child-1"));
+
+    // 1. Initial running outcome lands on the live row.
+    let resp = supervisor
+        .handle_worker_child_outcome(
+            "o1",
+            "worker_child_outcome",
+            WorkerChildOutcomeUpdate {
+                worker_token: "delta-token",
+                child_active_session_id: "a-child-live",
+                child_session_file: Some(&child_file_str),
+                child_session_id: Some("s-child-durable"),
+                outcome: ChildOutcomeSummary {
+                    task_state: "running".to_string(),
+                    replied_since_task: false,
+                    answer_preview: None,
+                    error: None,
+                },
+            },
+        )
+        .await;
+    assert!(resp.success, "{resp:?}");
+    let _ = drain_roster_pushes(&mut events);
+
+    // 2. Passivating the child strips `activeSessionId`, yet the stored outcome
+    //    remains stamped on the passive row.
+    let passivated = {
+        let mut roster = supervisor.roster.lock().unwrap();
+        let current = roster
+            .by_active_session_id("a-child-live")
+            .cloned()
+            .expect("live child row");
+        roster.write_summary(passivated_summary(current.summary), None, None)
+    };
+    assert!(passivated.summary.get("activeSessionId").is_none());
+    assert_eq!(passivated.summary["taskState"], "running");
+
+    // 3. A post-passivation outcome update still resolves the passive row by
+    //    durable identity and pushes the updated roster entry.
+    let resp = supervisor
+        .handle_worker_child_outcome(
+            "o2",
+            "worker_child_outcome",
+            WorkerChildOutcomeUpdate {
+                worker_token: "delta-token",
+                child_active_session_id: "a-child-live",
+                child_session_file: Some(&child_file_str),
+                child_session_id: Some("s-child-durable"),
+                outcome: ChildOutcomeSummary {
+                    task_state: "completed".to_string(),
+                    replied_since_task: true,
+                    answer_preview: Some("finished after passivate".to_string()),
+                    error: None,
+                },
+            },
+        )
+        .await;
+    assert!(resp.success, "{resp:?}");
+    let pushes = drain_roster_pushes(&mut events);
+    assert_eq!(pushes.len(), 1, "passive row update pushes: {pushes:?}");
+    assert_eq!(pushes[0]["changed"][0]["summary"]["taskState"], "completed");
+    assert_eq!(pushes[0]["changed"][0]["summary"]["repliedSinceTask"], true);
+    assert_eq!(
+        pushes[0]["changed"][0]["summary"]["answerPreview"],
+        "finished after passivate"
+    );
+
+    // 4. Reviving the child with a brand-new activeSessionId preserves the outcome.
+    let mut revived_summary = live_summary.clone();
+    revived_summary["id"] = json!("a-child-revived");
+    revived_summary["activeSessionId"] = json!("a-child-revived");
+    let revived = supervisor
+        .write_roster_summary(&revived_summary, Some("w-child-2"))
+        .expect("revived row");
+    assert_eq!(revived.summary["taskState"], "completed");
+    assert_eq!(revived.summary["repliedSinceTask"], true);
+    assert_eq!(revived.summary["answerPreview"], "finished after passivate");
+
+    // 5. A later parent update carrying the spawn-time activeSessionId plus
+    //    durable identity still updates the revived row.
+    let resp = supervisor
+        .handle_worker_child_outcome(
+            "o3",
+            "worker_child_outcome",
+            WorkerChildOutcomeUpdate {
+                worker_token: "delta-token",
+                child_active_session_id: "a-child-live",
+                child_session_file: Some(&child_file_str),
+                child_session_id: Some("s-child-durable"),
+                outcome: ChildOutcomeSummary {
+                    task_state: "error".to_string(),
+                    replied_since_task: true,
+                    answer_preview: None,
+                    error: Some("late failure".to_string()),
+                },
+            },
+        )
+        .await;
+    assert!(resp.success, "{resp:?}");
+    let after = supervisor
+        .roster
+        .lock()
+        .unwrap()
+        .by_active_session_id("a-child-revived")
+        .cloned()
+        .expect("revived row present");
+    assert_eq!(after.summary["taskState"], "error");
+    assert_eq!(after.summary["error"], "late failure");
+}
+
+#[tokio::test]
+async fn settled_child_outcome_republishes_after_supervisor_restart_and_worker_reregistration() {
+    async fn serve_supervisor_until_stopped(
+        supervisor: Arc<Supervisor>,
+        socket_path: std::path::PathBuf,
+        ready_tx: tokio::sync::oneshot::Sender<()>,
+        mut stop_rx: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        crate::socket::prepare_socket_path(&socket_path)
+            .await
+            .unwrap();
+        let listener = pa_types::platform::transport::bind_transport(&socket_path)
+            .await
+            .unwrap();
+        let _ = ready_tx.send(());
+        let mut conns = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                accepted = listener.accept() => match accepted {
+                    Ok(stream) => {
+                        let sup = Arc::clone(&supervisor);
+                        conns.spawn(async move {
+                            let _ = sup.handle_client(stream).await;
+                        });
+                    }
+                    Err(_) => break,
+                },
+            }
+        }
+        drop(listener);
+        conns.abort_all();
+        while conns.join_next().await.is_some() {}
+        let _ = std::fs::remove_file(&socket_path);
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket_path = dir.path().join("daemon.sock");
+    let child_file = dir.path().join("child-restart.jsonl");
+    let child_plain_summary = json!({
+        "id": "a-child-restart",
+        "lifecycle": "active",
+        "activity": "idle",
+        "isSessionActive": false,
+        "isStreaming": false,
+        "isCompacting": false,
+        "activeSessionId": "a-child-restart",
+        "sessionId": "s-child-restart",
+        "sessionFile": child_file.to_string_lossy(),
+        "sessionName": "kid-restart",
+        "cwd": dir.path().to_string_lossy(),
+        "rlmDepth": 1,
+        "runtimeKind": "subagent",
+        "rlmChildId": "child-restart",
+        "parentSessionPath": dir.path().join("session.jsonl").to_string_lossy(),
+        "parentActiveSessionId": "a-delta",
+        "messageCount": 2,
+        "attachedClients": 0,
+        "workerState": "ready",
+    });
+
+    // 1. Boot supervisor #1 and connect parent registration + child registry.
+    let supervisor1 = Arc::new(supervisor_with_registered_worker(dir.path()).await);
+    let (ready1_tx, ready1_rx) = tokio::sync::oneshot::channel();
+    let (stop1_tx, stop1_rx) = tokio::sync::oneshot::channel();
+    let server1 = tokio::spawn(serve_supervisor_until_stopped(
+        Arc::clone(&supervisor1),
+        socket_path.clone(),
+        ready1_tx,
+        stop1_rx,
+    ));
+    ready1_rx.await.unwrap();
+    supervisor1.write_roster_summary(&child_plain_summary, Some("w-child-1"));
+
+    let link = Arc::new(crate::supervisor_link::SupervisorLink::new(
+        socket_path.clone(),
+    ));
+    let sessions = Arc::new(crate::rlm_children::SupervisorChildSessions::new(
+        link,
+        dir.path().join("agent"),
+        "a-delta".to_string(),
+        Arc::new(crate::model_allowlist::ModelRefusalTelemetry::new(
+            dir.path().join("agent"),
+            true,
+        )),
+        "delta-token".to_string(),
+    ));
+    let parent_config = crate::worker::WorkerConfig {
+        active_session_id: "w-delta".to_string(),
+        socket_path: dir.path().join("worker.sock"),
+        token: "delta-token".to_string(),
+        agent_dir: dir.path().join("agent"),
+        recovery_journal_path: dir.path().join("recovery.jsonl"),
+        supervisor_socket_path: socket_path.clone(),
+        worker_instance_id: "inst-parent".to_string(),
+        telemetry_disabled: Some(true),
+        script: None,
+    };
+    let registration = crate::registration::start(&parent_config).expect("registration handle");
+    let mut reg_rx = registration.subscribe_registered();
+    crate::roster_activity::spawn_child_outcome_republish_watch(&registration, &sessions);
+    // Wait for initial boot registration with supervisor #1.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while *reg_rx.borrow() == 0 {
+            reg_rx.changed().await.expect("registration channel open");
+        }
+    })
+    .await
+    .expect("initial registration with supervisor #1");
+
+    // Settle the child under supervisor #1.
+    sessions
+        .push_test_child(crate::rlm_children::RlmChildIdentity {
+            rlm_child_id: "child-restart".to_string(),
+            session_name: "kid-restart".to_string(),
+            active_session_id: "a-child-restart".to_string(),
+            session_id: Some("s-child-restart".to_string()),
+        })
+        .await;
+    sessions.mark_replied("a-child-restart").await;
+    sessions
+        .settle_test_child_done("a-child-restart", Some("survived restart".to_string()))
+        .await;
+    let entry1 = supervisor1
+        .roster
+        .lock()
+        .unwrap()
+        .by_active_session_id("a-child-restart")
+        .cloned()
+        .expect("child row on supervisor #1");
+    assert_eq!(entry1.summary["taskState"], "completed");
+    assert_eq!(entry1.summary["repliedSinceTask"], true);
+    assert_eq!(entry1.summary["answerPreview"], "survived restart");
+
+    // 2. Restart supervisor: tear down supervisor #1 (closing its listener and
+    //    active registration connection) and boot a brand-new supervisor #2
+    //    with an empty in-memory `AgentRoster::child_outcomes`.
+    let _ = stop1_tx.send(());
+    server1.await.unwrap();
+
+    let supervisor2 = Arc::new(supervisor_with_registered_worker(dir.path()).await);
+    // Seed the child's plain post-restart summary (as if the child worker
+    // re-registered and pushed a delta before the parent's republish).
+    let plain_before = supervisor2
+        .write_roster_summary(&child_plain_summary, Some("w-child-1"))
+        .expect("plain child row on supervisor #2");
+    assert!(
+        plain_before.summary.get("taskState").is_none(),
+        "fresh supervisor starts with empty in-memory child_outcomes"
+    );
+
+    let (ready2_tx, ready2_rx) = tokio::sync::oneshot::channel();
+    let (stop2_tx, stop2_rx) = tokio::sync::oneshot::channel();
+    let server2 = tokio::spawn(serve_supervisor_until_stopped(
+        Arc::clone(&supervisor2),
+        socket_path.clone(),
+        ready2_tx,
+        stop2_rx,
+    ));
+    ready2_rx.await.unwrap();
+
+    // Parent worker automatically reconnects and re-registers with supervisor #2,
+    // which triggers `republish_outcomes_after_registration` without any new
+    // child transition.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let recovered = supervisor2
+                .roster
+                .lock()
+                .unwrap()
+                .by_active_session_id("a-child-restart")
+                .cloned();
+            if let Some(entry) = recovered {
+                if entry.summary.get("taskState").and_then(Value::as_str) == Some("completed")
+                    && entry
+                        .summary
+                        .get("repliedSinceTask")
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                    && entry.summary.get("answerPreview").and_then(Value::as_str)
+                        == Some("survived restart")
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("settled child outcome republished to restarted supervisor #2");
+
+    // Subsequent plain child deltas on supervisor #2 keep the republished outcome.
+    let after_delta = supervisor2
+        .write_roster_summary(&child_plain_summary, Some("w-child-1"))
+        .expect("child row after delta on supervisor #2");
+    assert_eq!(after_delta.summary["taskState"], "completed");
+    assert_eq!(after_delta.summary["repliedSinceTask"], true);
+    assert_eq!(after_delta.summary["answerPreview"], "survived restart");
+
+    drop(registration);
+    let _ = stop2_tx.send(());
+    server2.await.unwrap();
+}

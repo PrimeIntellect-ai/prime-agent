@@ -1,0 +1,1 @@
+- Raised `KERNEL_LEVEL_WAKE_SETTLE_MS` from 250ms to 750ms so quick host-RPC cells such as `await rlm.inbox.read()` settle inline under load, and scoped the `agent_inbox_e2e` coalesced steering notice count to waking notices (allowing a late non-waking `cell-done` completion from the backgrounded busy-wait cell).

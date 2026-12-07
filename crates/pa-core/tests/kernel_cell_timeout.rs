@@ -331,9 +331,12 @@ async fn a_new_cell_runs_beside_a_backgrounded_cell_that_awaits() {
         pa_core::session_engine::bash_notices::KernelNotice::background_cell_completion(&outcome);
     let text = serde_json::to_value(&notice.row.content).expect("notice content");
     let text = text.as_str().expect("a text-only notice");
-    assert!(text.starts_with("[cell-done id:"), "{text}");
-    assert!(text.contains("status:ok"), "{text}");
-    assert!(text.ends_with("before\nafter"), "{text}");
+    assert!(
+        text.starts_with("<harness_notice kind=\"cell_completed\" id=\""),
+        "{text}"
+    );
+    assert!(text.contains("status=\"ok\""), "{text}");
+    assert!(text.ends_with("before\nafter\n</harness_notice>"), "{text}");
 }
 
 /// The text blocks of one `python_repl` call, joined.
