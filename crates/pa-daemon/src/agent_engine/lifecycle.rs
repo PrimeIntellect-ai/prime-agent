@@ -131,6 +131,8 @@ impl AgentSessionEngine {
             runtime,
             config,
             mcp,
+            last_turn_error: std::sync::Mutex::new(None),
+            context_tokens: std::sync::Mutex::new(None),
             late_agent_message_sink: std::sync::Mutex::new(None),
             goal_budget_crossed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             goal_input_probe: std::sync::Mutex::new(None),

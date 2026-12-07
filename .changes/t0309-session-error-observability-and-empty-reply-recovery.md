@@ -1,0 +1,2 @@
+- Live session summaries, roster rows, and `agent_observe` responses now carry `lastError`/`lastErrorAt` (the last failed turn's error, cleared by the next clean reply) plus `contextTokens`/`contextWindow`, so sibling sessions can inspect why an errored session dropped to idle.
+- Empty final replies (`stop=stop`, no visible text) now get 3 retries instead of 1, and a heavily loaded context (>= half the model's window or 200k tokens) gets one auto-compaction pass before the retry re-issues the turn, so bloated sessions recover instead of silently dropping to idle.

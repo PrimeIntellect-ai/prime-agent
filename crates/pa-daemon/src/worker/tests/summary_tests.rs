@@ -10,7 +10,46 @@ fn inputs() -> SummaryInputs {
         quota_parked: false,
         subagents_running: false,
         progress_note: None,
+        last_turn_error: None,
+        context_tokens: None,
+        context_window: None,
     }
+}
+
+/// The error/context observability fields (operator directive
+/// 2026-12-06) reach the summary wire and omit cleanly when unknown.
+#[test]
+fn the_error_and_context_fields_reach_the_summary_wire() {
+    let core = SessionCore::test_core(None, "/tmp".to_string());
+    let plain = serde_json::to_value(session_summary(&core, inputs())).expect("wire");
+    for field in ["lastError", "lastErrorAt", "contextTokens", "contextWindow"] {
+        assert!(
+            plain.get(field).is_none(),
+            "{field} omits when unknown (got {})",
+            plain[field]
+        );
+    }
+    let errored = serde_json::to_value(session_summary(
+        &core,
+        SummaryInputs {
+            last_turn_error: Some((
+                "Retry failed after 3 attempts: The model ended its reply with no visible answer"
+                    .to_string(),
+                1_766_000_000_000_i64,
+            )),
+            context_tokens: Some(499_510),
+            context_window: Some(1_000_000),
+            ..inputs()
+        },
+    ))
+    .expect("wire");
+    assert_eq!(
+        errored["lastError"],
+        json!("Retry failed after 3 attempts: The model ended its reply with no visible answer")
+    );
+    assert_eq!(errored["lastErrorAt"], json!(1_766_000_000_000_i64));
+    assert_eq!(errored["contextTokens"], json!(499_510));
+    assert_eq!(errored["contextWindow"], json!(1_000_000));
 }
 
 #[test]

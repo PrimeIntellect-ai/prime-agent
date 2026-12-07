@@ -42,7 +42,188 @@ impl AutoCompactionRun {
     }
 }
 
+/// What the empty-reply compaction arm (operator directive 2026-12-06)
+/// decided for the retried turn: a heavily loaded context that produced
+/// an empty final reply gets one forced compaction pass before the
+/// ordinary retry re-issues the turn, so a bloated session recovers
+/// instead of silently dropping to idle (the 01a20f87 incident).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EmptyReplyCompactionRun {
+    /// The pass ran, or cleanly reported its skip/failure (or a guard
+    /// declined it): the ordinary retry proceeds on the context that
+    /// stands.
+    Ran,
+    /// The emitter asked to stop: the retry aborts.
+    Cancelled,
+}
+
 impl AgentSessionEngine {
+    /// One forced compaction pass for an empty reply on a heavily loaded
+    /// context (see [`EmptyReplyCompactionRun`]): the caller drops the
+    /// failed assistant row first and re-issues the turn on whatever
+    /// context stands after this pass. At most one pass per turn — the
+    /// caller owns the guard — and a skip or failure falls through to the
+    /// ordinary retry cleanly.
+    pub(crate) fn run_empty_reply_compaction(
+        &self,
+        emit: &mut dyn FnMut(EngineEvent) -> bool,
+    ) -> EmptyReplyCompactionRun {
+        let Ok(model) = self.session_model() else {
+            return EmptyReplyCompactionRun::Ran;
+        };
+        // Enablement matches the overflow arm: the compaction settings
+        // gate, or a pending model request (consumed below) covers it.
+        let pending_scheduled = self
+            .session
+            .blocking_lock()
+            .as_deref()
+            .is_some_and(|engine| {
+                self.runtime
+                    .block_on(async { engine.turn_boundary.compaction_scheduled().await })
+            });
+        let enabled = self
+            .session
+            .blocking_lock()
+            .as_deref()
+            .is_some_and(|engine| engine.session.auto_compaction_enabled());
+        if !enabled && !pending_scheduled {
+            return EmptyReplyCompactionRun::Ran;
+        }
+        // Any compaction consumes a pending model request (the overflow
+        // arm's rule: it must not double-run at the boundary).
+        let custom_instructions = self
+            .session
+            .blocking_lock()
+            .as_deref()
+            .and_then(|engine| {
+                self.runtime
+                    .block_on(async { engine.turn_boundary.take_compaction().await })
+            })
+            .and_then(|pending| pending.instructions);
+        // The run shares the auto-compaction abort slot: an
+        // `abort_compaction` command cancels the in-flight summarizer.
+        let controller = std::sync::Arc::new(AbortController::new());
+        let signal = controller.signal();
+        {
+            *self
+                .auto_compaction_abort
+                .lock()
+                .expect("auto compaction abort lock") = Some(std::sync::Arc::clone(&controller));
+        }
+        if !emit(EngineEvent::CompactionStart {
+            event: crate::compaction::compaction_start_event(
+                CompactionOutcomeReason::EmptyReply.wire(),
+                custom_instructions.as_deref(),
+            ),
+        }) {
+            self.clear_auto_compaction_abort(&controller);
+            return EmptyReplyCompactionRun::Cancelled;
+        }
+        let (model, api_key) = self.resolve_request_target(model);
+        // The lock covers the clone only; the summarizer call below must not ride it.
+        let engine = self.session.blocking_lock().clone();
+        let Some(engine) = engine else {
+            self.clear_auto_compaction_abort(&controller);
+            return EmptyReplyCompactionRun::Ran;
+        };
+        let outcome = {
+            let outcome = self.runtime.block_on(engine.session.compact(
+                custom_instructions.as_deref(),
+                &model,
+                api_key,
+                Some(&signal),
+            ));
+            self.clear_auto_compaction_abort(&controller);
+            outcome
+        };
+        match outcome {
+            Ok(CompactOutcome::Ran(run)) => {
+                {
+                    let guard = self.session.blocking_lock();
+                    if let Some(telemetry) = guard
+                        .as_deref()
+                        .and_then(|engine| engine.telemetry.as_ref())
+                    {
+                        telemetry.note_compaction(Some(run.duration_ms));
+                    }
+                }
+                if let Some(message) = &run.ipython_state {
+                    if !emit(EngineEvent::CustomMessage(
+                        crate::session_commands::custom_message_value(message),
+                    )) {
+                        return EmptyReplyCompactionRun::Cancelled;
+                    }
+                }
+                self.mark_compact_auto_refine_pending();
+                let result = crate::compaction::compaction_result_value(&run.result, &run.entry);
+                let entry = serde_json::to_value(&run.entry).unwrap_or(Value::Null);
+                let event = crate::compaction::compaction_end_success(
+                    CompactionOutcomeReason::EmptyReply.wire(),
+                    &result,
+                    true,
+                    custom_instructions.as_deref(),
+                );
+                if !emit(EngineEvent::Compaction { entry, event }) {
+                    return EmptyReplyCompactionRun::Cancelled;
+                }
+                // The compaction rebuild re-adds the failed reply from the
+                // kept tail: drop it again so the retried request is free
+                // of it. Unlike the overflow arm's error row, the empty
+                // reply persists with its clean `stop` reason, so the drop
+                // matches any trailing assistant.
+                {
+                    let guard = self.session.blocking_lock();
+                    if let Some(engine) = guard.as_deref() {
+                        self.runtime.block_on(async {
+                            engine
+                                .session
+                                .drop_trailing_assistant(
+                                    pa_core::session_engine::TrailingAssistantFilter::Any,
+                                )
+                                .await;
+                        });
+                    }
+                }
+            }
+            // A `TooShort` skip or a failed run falls through to the
+            // ordinary retry cleanly: the disclosure row records why.
+            Ok(CompactOutcome::Skipped(message)) => {
+                if !self.emit_unsuccessful_compaction(
+                    CompactionOutcomeReason::EmptyReply,
+                    CompactionOutcomeKind::Skipped,
+                    &format!("Auto-compaction skipped: {message}"),
+                    custom_instructions.as_deref(),
+                    emit,
+                ) {
+                    return EmptyReplyCompactionRun::Cancelled;
+                }
+            }
+            Err(error) if pa_agent::abort::is_abort_error(&error) => {
+                if !self.emit_unsuccessful_compaction(
+                    CompactionOutcomeReason::EmptyReply,
+                    CompactionOutcomeKind::Cancelled,
+                    "Compaction cancelled",
+                    custom_instructions.as_deref(),
+                    emit,
+                ) {
+                    return EmptyReplyCompactionRun::Cancelled;
+                }
+            }
+            Err(error) => {
+                if !self.emit_unsuccessful_compaction(
+                    CompactionOutcomeReason::EmptyReply,
+                    CompactionOutcomeKind::Failed,
+                    &format!("Auto-compaction failed: {error:#}"),
+                    custom_instructions.as_deref(),
+                    emit,
+                ) {
+                    return EmptyReplyCompactionRun::Cancelled;
+                }
+            }
+        }
+        EmptyReplyCompactionRun::Ran
+    }
+
     /// Current `(leaf_id, live_message_count)` snapshot used to detect whether
     /// the transcript grew after a recoverable `TooShort` skip without forcing
     /// full history hydration on windowed file-backed sessions.
