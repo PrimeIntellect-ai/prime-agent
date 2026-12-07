@@ -1285,6 +1285,7 @@ async fn parent_renames_a_child_end_to_end() {
             usage_store: None,
             progress_note_emit: None,
             inbox: None,
+            board_log_path: None,
         },
         None,
         None,
@@ -1927,4 +1928,231 @@ async fn family_members_read_each_others_transcripts_end_to_end() {
         !resident_session_ids(&mut client, "list-after").contains(&kid_a_session),
         "the read never revives kid-a"
     );
+}
+
+/// The child's board cell: posts to the shared board, tries to steal the
+/// parent's claim (must be refused), votes, and records the receipts.
+fn board_child_cell(receipts_dir: &Path) -> String {
+    let receipts = receipts_dir.display().to_string();
+    format!(
+        "import json, traceback\nreceipts = {receipts:?}\ntry:\n    posted = await rlm.board.post(\"ops\", \"child checked in\", key=\"status\", metadata={{\"who\": \"child\"}})\n    steal = await rlm.board.claim(\"parent-lane\", ttl_s=60)\n    vote = await rlm.board.vote(\"ship\", \"green\", rationale=\"tests pass\")\n    open(receipts + \"/board-child.json\", \"w\").write(json.dumps({{\"posted\": posted, \"steal\": steal, \"vote\": vote}}))\nexcept Exception:\n    open(receipts + \"/board-child.error\", \"w\").write(traceback.format_exc())\n    raise"
+    )
+}
+
+fn board_parent_cells(receipts_dir: &Path) -> Vec<Value> {
+    let receipts = receipts_dir.display().to_string();
+    let claim_and_vote = format!(
+        "import json, traceback\nreceipts = {receipts:?}\ntry:\n    claim = await rlm.board.claim(\"parent-lane\", ttl_s=60, note=\"parent owns it\")\n    vote = await rlm.board.vote(\"ship\", \"green\")\n    open(receipts + \"/board-parent.json\", \"w\").write(json.dumps({{\"claim\": claim, \"vote\": vote}}))\nexcept Exception:\n    open(receipts + \"/board-parent.error\", \"w\").write(traceback.format_exc())\n    raise"
+    );
+    let read_and_tally = format!(
+        "import json, traceback\nreceipts = {receipts:?}\ntry:\n    read = await rlm.board.read(topic=\"ops\")\n    tally = await rlm.board.tally(\"ship\", quorum=2)\n    release = await rlm.board.release(\"parent-lane\")\n    open(receipts + \"/board-parent-read.json\", \"w\").write(json.dumps({{\"read\": read, \"tally\": tally, \"release\": release}}))\nexcept Exception:\n    open(receipts + \"/board-parent-read.error\", \"w\").write(traceback.format_exc())\n    raise"
+    );
+    vec![
+        // Turn 1 ends on the text response, so the claim+vote cell is the
+        // ONLY board work before the child runs (the read cell below is
+        // turn 2, after the child settled).
+        json!({ "content": [
+            { "type": "toolCall", "name": "python_repl", "arguments": { "code": claim_and_vote } },
+        ] }),
+        json!("claimed the lane"),
+        json!({ "content": [
+            { "type": "toolCall", "name": "python_repl", "arguments": { "code": read_and_tally } },
+        ] }),
+        json!("parent turn done"),
+    ]
+}
+
+/// `rlm.board` end to end: the parent worker and its spawned child worker —
+/// separate daemon worker processes — resolve the SAME durable board: the
+/// child's post and vote are visible to the parent, the child cannot steal
+/// the parent's claim, and the parent releases it.
+#[tokio::test]
+async fn swarm_board_is_shared_between_parent_and_child_workers() {
+    let Some(kernel_python) = kernel_python() else {
+        return;
+    };
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let socket = dir.path().join("daemon.sock");
+    let agent_dir = dir.path().join("agent");
+    let sessions_dir = agent_dir.join("sessions");
+    std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
+    let receipts_dir = dir.path().join("receipts");
+    std::fs::create_dir_all(&receipts_dir).expect("receipts dir");
+
+    let parent_script = write_faux_script(
+        dir.path(),
+        "parent",
+        &Value::Array(board_parent_cells(&receipts_dir)),
+    );
+    let child_script = write_faux_script(
+        dir.path(),
+        "child",
+        &json!([
+            { "content": [
+                { "type": "toolCall", "name": "python_repl", "arguments": { "code": board_child_cell(&receipts_dir) } },
+            ] },
+            "kid turn done",
+        ]),
+    );
+
+    let _daemon = spawn_supervisor(&socket, &agent_dir, &kernel_python);
+    wait_socket_ready(&socket);
+    let (mut client, hello) = Client::connect(&socket);
+    assert_eq!(hello["type"], "daemon_hello");
+
+    client.send_command(
+        "create-board-parent",
+        &json!({
+            "type": "create",
+            "name": "parent",
+            "config": {
+                "cwd": dir.path().to_string_lossy(),
+                "sessionDir": sessions_dir.to_string_lossy(),
+                "script": parent_script.to_string_lossy(),
+            },
+        }),
+    );
+    let created = client.read_response("create-board-parent");
+    assert_eq!(created["success"], true, "create parent failed: {created}");
+    let parent = &created["data"];
+    let parent_active_session_id = parent["activeSessionId"]
+        .as_str()
+        .or_else(|| parent["id"].as_str())
+        .expect("parent active session id")
+        .to_string();
+    let parent_session_id = parent["sessionId"].as_str().expect("parent session id");
+    let parent_session_file = parent["sessionFile"]
+        .as_str()
+        .expect("parent session file")
+        .to_string();
+
+    // The parent's first turn claims the lane and votes, BEFORE the child
+    // runs: the child's steal attempt must see the parent's live claim.
+    client.send_command(
+        "prompt-board-parent",
+        &json!({
+            "type": "prompt_and_wait",
+            "activeSessionId": parent_active_session_id,
+            "message": "claim the lane",
+        }),
+    );
+    let turn = client.read_response("prompt-board-parent");
+    assert_eq!(turn["success"], true, "parent turn failed: {turn}");
+    if let Ok(error) = std::fs::read_to_string(receipts_dir.join("board-parent.error")) {
+        panic!("parent board cell failed: {error}");
+    }
+    let parent_receipt: Value = read_recorded(&receipts_dir, "board-parent.json");
+    assert_eq!(
+        parent_receipt["claim"]["acquired"], true,
+        "{parent_receipt}"
+    );
+    assert_eq!(
+        parent_receipt["claim"]["claim"]["owner_session_id"],
+        parent_session_id
+    );
+
+    // The child: a real supervisor worker under the parent's tree.
+    let link = Arc::new(SupervisorLink::new(socket.clone()));
+    let children = SupervisorChildSessions::new(
+        Arc::clone(&link),
+        agent_dir.clone(),
+        parent_active_session_id.clone(),
+        std::sync::Arc::new(pa_daemon::model_allowlist::ModelRefusalTelemetry::new(
+            agent_dir.clone(),
+            /*telemetry_disabled*/ true,
+        )),
+        String::new(),
+    );
+    children.set_identity(ParentIdentity {
+        rlm_depth: 0,
+        rlm_max_depth: 2,
+        model: Some("faux/faux-1".to_string()),
+        cwd: Some(dir.path().to_string_lossy().to_string()),
+        session_id: Some(parent_session_id.to_string()),
+        session_file: Some(parent_session_file.clone()),
+        thinking: None,
+        child_script: Some(child_script.to_string_lossy().to_string()),
+        refine_child: false,
+    });
+    children
+        .spawn(RlmSpawnRequest {
+            prompt: "work on the board".to_string(),
+            name: Some("kid".to_string()),
+            model: None,
+            thinking: None,
+            cwd: None,
+            kind: RlmSpawnKind::Subagent,
+            spawned_by_request_id: None,
+            factory: None,
+        })
+        .await
+        .expect("spawn the child");
+    children.notify_turn_done();
+    let settle_deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let roster = children.list_subagents().await.expect("child roster");
+        let row = roster.first().expect("one child row");
+        if row.status == "completed" || row.status == "error" {
+            assert_eq!(row.status, "completed", "spawn turn: {row:?}");
+            break;
+        }
+        assert!(
+            Instant::now() < settle_deadline,
+            "kid spawn turn never settled: {row:?}; daemon log tail: {}",
+            daemon_log_tail(&receipts_dir)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    // The child's board cell ran in its own worker process.
+    if let Ok(error) = std::fs::read_to_string(receipts_dir.join("board-child.error")) {
+        panic!("child board cell failed: {error}");
+    }
+    let child_receipt: Value = read_recorded(&receipts_dir, "board-child.json");
+    assert_eq!(
+        child_receipt["steal"]["acquired"], false,
+        "the child could not steal the parent's claim: {child_receipt}"
+    );
+    assert_eq!(
+        child_receipt["steal"]["claim"]["owner_session_id"], parent_session_id,
+        "the refused steal names the parent as the owner: {child_receipt}"
+    );
+    // The parent's second turn reads the shared board: the child's post and
+    // vote are there, the quorum is met, and the parent can release its claim.
+    client.send_command(
+        "prompt-board-read",
+        &json!({
+            "type": "prompt_and_wait",
+            "activeSessionId": parent_active_session_id,
+            "message": "read the board",
+        }),
+    );
+    let turn = client.read_response("prompt-board-read");
+    assert_eq!(turn["success"], true, "parent read turn failed: {turn}");
+    if let Ok(error) = std::fs::read_to_string(receipts_dir.join("board-parent-read.error")) {
+        panic!("parent board read cell failed: {error}");
+    }
+    let read_receipt: Value = read_recorded(&receipts_dir, "board-parent-read.json");
+    let posts = read_receipt["read"]["posts"].as_array().expect("posts");
+    assert!(
+        posts
+            .iter()
+            .any(|post| post["message"] == "child checked in"),
+        "the parent sees the child's post: {read_receipt}"
+    );
+    assert_eq!(read_receipt["tally"]["counts"], json!({ "green": 2 }));
+    assert_eq!(read_receipt["tally"]["total_voters"], 2);
+    assert_eq!(read_receipt["tally"]["quorum_met"], true);
+    assert_eq!(read_receipt["release"]["released"], true);
+
+    // The board file is the one durable document in the parent's artifact
+    // dir, holding both sessions' votes.
+    let board_path = agent_dir
+        .join("session-artifacts")
+        .join(parent_session_id)
+        .join("swarm-board.json");
+    let board: Value =
+        serde_json::from_str(&std::fs::read_to_string(&board_path).unwrap()).unwrap();
+    assert_eq!(board["votes"]["ship"].as_object().unwrap().len(), 2);
+    assert_eq!(board["claims"].as_object().unwrap().len(), 0, "released");
 }

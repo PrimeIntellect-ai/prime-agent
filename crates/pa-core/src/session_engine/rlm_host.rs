@@ -1264,6 +1264,7 @@ mod tests {
                 usage_store: None,
                 progress_note_emit: None,
                 inbox: None,
+                board_log_path: None,
             },
             None,
             None,
@@ -1498,6 +1499,7 @@ mod tests {
                     sink.lock().unwrap().push((message.to_string(), timestamp));
                 })),
                 inbox: None,
+                board_log_path: None,
             },
             None,
             None,
