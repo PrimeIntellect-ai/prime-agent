@@ -840,7 +840,9 @@ pub(crate) fn refresh_inbox_wake_rows(
     let mut changed = false;
     let covers = queued_arrival_covers(core);
     if !covers.is_empty() {
-        match arrival_rendering(inbox, &covers, queued_arrival_allows_inline(core)) {
+        // The queued text re-renders with inlining on; the delivery applies
+        // the batch's routing.
+        match arrival_rendering(inbox, &covers, true) {
             None => changed |= remove_keyed(core, INBOX_ARRIVAL_QUEUE_KEY),
             Some((preview, text, batch)) => {
                 if let Some((_, item)) = keyed_row_mut(core, INBOX_ARRIVAL_QUEUE_KEY) {
