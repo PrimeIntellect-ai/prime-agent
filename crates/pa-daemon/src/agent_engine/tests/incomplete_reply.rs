@@ -168,8 +168,7 @@ fn persistent_silent_replies_surface_the_turn_error() {
 
 #[test]
 fn a_silent_reply_recovers_on_the_third_retry() {
-    // An empty reply that only lands on a later retry must still settle
-    // the turn (the old budget failed it after one).
+    // An empty reply that succeeds on a later retry settles the turn.
     let events = run_request(
         &json!({
             "engine": "faux",
@@ -382,9 +381,8 @@ fn bloated_prompt() -> String {
     format!("explain {}", "x".repeat(300_000))
 }
 
-/// Operator directive 2026-12-06: an empty reply on a heavily loaded
-/// context triggers exactly one auto-compaction pass before the retry
-/// re-issues the turn, and the turn recovers.
+/// An empty reply on a heavily loaded context triggers one auto-compaction
+/// pass before the retry re-issues the turn, allowing the turn to recover.
 #[test]
 fn a_bloated_empty_reply_compacts_once_and_recovers() {
     // A large seed turn first, so the recovery compaction has pre-cut

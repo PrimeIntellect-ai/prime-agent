@@ -46,11 +46,9 @@ impl AutoCompactionRun {
     }
 }
 
-/// What the empty-reply compaction arm (operator directive 2026-12-06)
-/// decided for the retried turn: a heavily loaded context that produced
-/// an empty final reply gets one forced compaction pass before the
-/// ordinary retry re-issues the turn, so a bloated session recovers
-/// instead of silently dropping to idle.
+/// Outcome of the empty-reply compaction arm for a retried turn: a heavily
+/// loaded context that produced an empty final reply gets one forced
+/// compaction pass before the retry re-issues the turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EmptyReplyCompactionRun {
     /// The pass ran, or cleanly reported its skip/failure (or a guard
