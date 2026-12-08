@@ -380,8 +380,8 @@ pub(crate) enum RefineChildOutcome {
     Failed(Option<String>),
 }
 
-/// The parent engine's refinement-child terminal hook: the child's active
-/// session id and how its run ended.
+/// The parent engine's refinement-child terminal hook: the child's stable
+/// `rlm_child_id` and how its run ended.
 pub(crate) type RefineTerminalHook = std::sync::Arc<dyn Fn(&str, RefineChildOutcome) + Send + Sync>;
 
 /// The parent worker's turn state as the detached child prompt tasks read it.
@@ -400,14 +400,6 @@ struct SupervisorChildSessionsInner {
     worker_token: String,
     /// Request-start order for independent roster and child-state connections.
     observation_requests: std::sync::atomic::AtomicU64,
-    /// Child `activeSessionId`s already superseded by a live replacement worker:
-    /// prevents delayed replies or stale reads from reverting a child record
-    /// back to a dead worker ID or suppressing `completed_without_reply`.
-    superseded_active_session_ids: std::sync::Mutex<std::collections::HashSet<String>>,
-    /// First spawn-time `activeSessionId` per `rlm_child_id` recorded on the
-    /// first worker rebind so keyed tables like `refine_flights` keep matching
-    /// even after one or more worker replacements.
-    original_active_session_ids: std::sync::Mutex<std::collections::HashMap<String, String>>,
     /// The parent session's live name (the worker's summary, the TS
     /// `sessionName` of every spawn row's `from` endpoint): `None` until
     /// the worker publishes a summary, and refreshed by every rename.
@@ -659,10 +651,6 @@ impl SupervisorChildSessions {
                 parent_active_session_id,
                 worker_token,
                 observation_requests: std::sync::atomic::AtomicU64::new(0),
-                superseded_active_session_ids: std::sync::Mutex::new(
-                    std::collections::HashSet::new(),
-                ),
-                original_active_session_ids: std::sync::Mutex::new(std::collections::HashMap::new()),
                 parent_session_name: std::sync::Mutex::new(None),
                 identity: std::sync::Mutex::new(ParentIdentity::with_default_depth()),
                 children,
@@ -992,10 +980,8 @@ impl SupervisorChildSessions {
     }
 
     /// Record a child reply matched by `activeSessionId` or durable `sessionId`.
-    /// When a worker replacement superseded the child's active session ID
-    /// before the settle watcher polled it, matching by durable `sessionId`
-    /// prevents spurious `completed_without_reply` notices and immediately
-    /// updates `record.active_session_id` to the live replacement worker ID.
+    /// Only updates `replied_since_task`: `observe_live_state` remains the sole
+    /// writer of `record.active_session_id`.
     pub async fn mark_replied_with_session(
         &self,
         child_active_session_id: &str,
@@ -1007,40 +993,12 @@ impl SupervisorChildSessions {
             let mut found = None;
             for record in children.iter() {
                 let mut guard = record.lock().await;
-                // Check and update `superseded_active_session_ids` under the
-                // record lock so a concurrent `reconcile_child_active_session_id`
-                // cannot supersede `child_active_session_id` in between.
-                let mut superseded = self
-                    .inner
-                    .superseded_active_session_ids
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if !child_active_session_id.is_empty()
-                    && superseded.contains(child_active_session_id)
-                {
-                    return;
-                }
                 let matches_active = !child_active_session_id.is_empty()
                     && guard.active_session_id == child_active_session_id;
                 let matches_durable =
                     durable_id.is_some_and(|sid| guard.session_id.as_deref() == Some(sid));
                 if matches_active || matches_durable {
                     guard.replied_since_task = true;
-                    if !child_active_session_id.is_empty()
-                        && guard.active_session_id != child_active_session_id
-                    {
-                        let previous = std::mem::replace(
-                            &mut guard.active_session_id,
-                            child_active_session_id.to_string(),
-                        );
-                        self.inner
-                            .original_active_session_ids
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .entry(guard.rlm_child_id.clone())
-                            .or_insert_with(|| previous.clone());
-                        superseded.insert(previous);
-                    }
                     found = Some(Arc::clone(record));
                     break;
                 }
@@ -1307,12 +1265,7 @@ impl SupervisorChildSessions {
 /// Update `record.active_session_id` when a live worker summary (returned via
 /// `get_state` or the session roster after a worker replacement) reports a new
 /// active session ID for the same durable session.
-fn reconcile_child_active_session_id(
-    record: &mut ChildRecord,
-    summary: &Value,
-    superseded: &std::sync::Mutex<std::collections::HashSet<String>>,
-    original_ids: &std::sync::Mutex<std::collections::HashMap<String, String>>,
-) {
+fn reconcile_child_active_session_id(record: &mut ChildRecord, summary: &Value) {
     let Some(live_id) = summary
         .get("activeSessionId")
         .or_else(|| summary.get("id"))
@@ -1333,19 +1286,7 @@ fn reconcile_child_active_session_id(
         }
     }
     if record.active_session_id != live_id {
-        let mut set = superseded
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if set.contains(live_id) {
-            return;
-        }
-        let previous = std::mem::replace(&mut record.active_session_id, live_id.to_string());
-        original_ids
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(record.rlm_child_id.clone())
-            .or_insert_with(|| previous.clone());
-        set.insert(previous);
+        record.active_session_id = live_id.to_string();
     }
 }
 
@@ -1521,12 +1462,7 @@ impl SupervisorChildSessionsInner {
                 record.cost_usd = None;
             }
         }
-        reconcile_child_active_session_id(
-            &mut record,
-            summary,
-            &self.superseded_active_session_ids,
-            &self.original_active_session_ids,
-        );
+        reconcile_child_active_session_id(&mut record, summary);
         if let Some(note) = summary.get("progressNote").and_then(Value::as_str) {
             record.progress_note = Some(note.to_string());
         }

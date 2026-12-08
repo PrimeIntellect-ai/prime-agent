@@ -1471,11 +1471,10 @@ async fn a_refine_child_settle_reaches_the_refine_hook_and_retires_the_record() 
     let (sessions, _kill_rx) =
         sessions_with_fake_supervisor(follow_up_tx, 0, FakeKill::Success, FakeChild::Healthy).await;
     let mut outcomes = refine_outcomes(&sessions);
-    spawn_refine_child(&sessions).await;
+    let handle = spawn_refine_child(&sessions).await;
     sessions.mark_replied("child-live").await;
-    let (active_session_id, outcome) =
-        next_refine_outcome(&mut outcomes, Duration::from_secs(10)).await;
-    assert_eq!(active_session_id, "child-live");
+    let (rlm_child_id, outcome) = next_refine_outcome(&mut outcomes, Duration::from_secs(10)).await;
+    assert_eq!(rlm_child_id, handle.rlm_child_id);
     assert_eq!(
         outcome,
         RefineChildOutcome::Answered("the child final answer".to_string()),
@@ -1519,10 +1518,10 @@ async fn an_unreachable_refine_child_hands_its_failure_to_the_refine_hook() {
         sessions_with_fake_supervisor(follow_up_tx, 0, FakeKill::Success, FakeChild::Unreachable)
             .await;
     let mut outcomes = refine_outcomes(&sessions);
-    spawn_refine_child(&sessions).await;
-    let (active_session_id, outcome) =
+    let handle = spawn_refine_child(&sessions).await;
+    let (rlm_child_id, outcome) =
         next_refine_outcome(&mut outcomes, Duration::from_secs(3_600)).await;
-    assert_eq!(active_session_id, "child-live");
+    assert_eq!(rlm_child_id, handle.rlm_child_id);
     assert_eq!(
         outcome,
         RefineChildOutcome::Failed(Some("Child worker unreachable".to_string()))
@@ -4862,8 +4861,6 @@ async fn superseded_child_rebinds_active_session_id_and_suppresses_spurious_no_r
             "activeSessionId": "foreign-worker",
             "sessionId": "different-durable-id",
         }),
-        &sessions.inner.superseded_active_session_ids,
-        &sessions.inner.original_active_session_ids,
     );
     assert_eq!(record.lock().await.active_session_id, "child-old");
 
@@ -4885,9 +4882,8 @@ async fn superseded_child_rebinds_active_session_id_and_suppresses_spurious_no_r
     assert_eq!(calls[0], ("get_state".to_string(), "child-old".to_string()));
     assert_eq!(calls[1], ("get_state".to_string(), "child-new".to_string()));
 
-    // Stale delayed reply from already-superseded `child-old` must be ignored:
-    // it must neither revert `active_session_id` to `child-old` nor flip
-    // `replied_since_task` on a later task.
+    // Reply from the replaced worker (`child-old`, same durable session):
+    // marks `replied_since_task = true` without reverting `active_session_id`.
     record.lock().await.replied_since_task = false;
     sessions
         .mark_replied_with_session("child-old", Some("dur-child-1"))
@@ -4895,17 +4891,17 @@ async fn superseded_child_rebinds_active_session_id_and_suppresses_spurious_no_r
     {
         let guard = record.lock().await;
         assert!(
-            !guard.replied_since_task,
-            "delayed reply from superseded child-old must NOT set replied_since_task"
+            guard.replied_since_task,
+            "reply from previous worker for the same durable session must set replied_since_task"
         );
         assert_eq!(
             guard.active_session_id, "child-new",
-            "delayed reply from superseded child-old must NOT restore child-old"
+            "reply must never revert active_session_id back to child-old"
         );
     }
 
-    // Stale out-of-order observation carrying superseded `child-old` must also
-    // be ignored by `observe_live_state`.
+    // Stale out-of-order observation carrying superseded `child-old` must be
+    // ignored by `observe_live_state` generation ordering.
     sessions
         .inner
         .observe_live_state(
@@ -4922,9 +4918,11 @@ async fn superseded_child_rebinds_active_session_id_and_suppresses_spurious_no_r
         .await;
     assert_eq!(record.lock().await.active_session_id, "child-new");
 
-    // Reply-before-poll case: a brand-new replacement worker (`child-restarted`)
-    // replying before the next poll matches via durable `sessionId`, sets
-    // `replied_since_task = true`, and rebinds `active_session_id`.
+    // Reply-before-poll case: a replacement worker (`child-restarted`) replying
+    // before the next poll matches via durable `sessionId` and sets
+    // `replied_since_task = true`, leaving `observe_live_state` as the sole
+    // writer of `active_session_id`.
+    record.lock().await.replied_since_task = false;
     sessions
         .mark_replied_with_session("child-restarted", Some("dur-child-1"))
         .await;
@@ -4935,27 +4933,28 @@ async fn superseded_child_rebinds_active_session_id_and_suppresses_spurious_no_r
             "reply from replacement worker must set replied_since_task via durable sessionId"
         );
         assert_eq!(
-            guard.active_session_id, "child-restarted",
-            "reply from replacement worker must rebind active_session_id"
+            guard.active_session_id, "child-new",
+            "reply must not rebind active_session_id; observe_live_state is the sole writer"
         );
     }
 
-    // Refine-flight key preservation: even after chained rebinds
-    // (`child-old` -> `child-new` -> `child-restarted`), `deliver_refine_outcome`
-    // must still hand the outcome back under the original flight key `child-old`.
+    // Refine-flight key stability: even after worker replacement
+    // (`child-old` -> `child-new`), `deliver_refine_outcome` keys the hook by
+    // the stable `rlm_child_id`.
     let mut outcomes = refine_outcomes(&sessions);
-    {
+    let expected_child_id = {
         let mut guard = record.lock().await;
         guard.refine_child = true;
         guard.run.apply(RunEvent::IdleRead {
             final_turn_error: Some("proposal failed".to_string()),
         });
-    }
+        guard.rlm_child_id.clone()
+    };
     assert!(sessions.inner.deliver_refine_outcome(&record).await);
     let (flight_key, _outcome) = next_refine_outcome(&mut outcomes, Duration::from_secs(2)).await;
     assert_eq!(
-        flight_key, "child-old",
-        "rebound refine child must deliver under its original flight key"
+        flight_key, expected_child_id,
+        "rebound refine child must deliver under its stable rlm_child_id"
     );
 
     server.abort();

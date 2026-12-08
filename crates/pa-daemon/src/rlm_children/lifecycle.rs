@@ -975,12 +975,6 @@ impl SupervisorChildSessionsInner {
                 record.run.error().map(str::to_string),
             )
         };
-        let active_session_id = self
-            .original_active_session_ids
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&rlm_child_id)
-            .unwrap_or(active_session_id);
         let outcome = if finished {
             let cut_off_at_output_limit = match session_file.as_ref() {
                 Some(path) => {
@@ -1016,7 +1010,7 @@ impl SupervisorChildSessionsInner {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         if let Some(hook) = hook {
-            hook(&active_session_id, outcome);
+            hook(&rlm_child_id, outcome);
         }
         true
     }
