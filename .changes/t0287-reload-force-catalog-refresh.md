@@ -1,0 +1,1 @@
+- `/reload` now force-refreshes both the provider and Prime Inference model catalog caches (bypassing the 1-hour TTL) and reloads the live session's model registry in place so `/model` and `rlm.find_models()` pick up newly published models immediately, falling back to the cached catalog with a non-fatal warning when offline.

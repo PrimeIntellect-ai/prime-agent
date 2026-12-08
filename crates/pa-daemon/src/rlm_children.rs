@@ -208,8 +208,25 @@ struct ChildRecord {
     /// The child's durable session file.
     session_file: Option<String>,
     last_emitted_status: Option<&'static str>,
+    /// Last projected outcome acknowledged by the supervisor roster for a
+    /// registration epoch (deduplicates identical updates within an epoch while
+    /// republishing whenever registration epoch, identity, verdict, reply,
+    /// preview, or error changes, and retrying after failures).
+    last_published_outcome: Option<PublishedChildOutcome>,
+    /// Serializes outcome snapshot -> supervisor RPC -> dedup commit per child
+    /// so concurrent transitions cannot reach the roster out of order.
+    outcome_publish_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     /// Serializes kickoff admission, rename, and retirement for this child.
     rename_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PublishedChildOutcome {
+    epoch: u64,
+    active_session_id: String,
+    session_file: Option<String>,
+    session_id: Option<String>,
+    outcome: pa_types::daemon::agent_roster::ChildOutcomeSummary,
 }
 
 impl ChildRecord {
@@ -247,6 +264,17 @@ impl ChildRecord {
         }
     }
 
+    /// Project the child registry's tracked outcome onto the canonical
+    /// camelCase wire summary carried on the child's supervisor roster row.
+    fn outcome_summary(&self) -> pa_types::daemon::agent_roster::ChildOutcomeSummary {
+        pa_types::daemon::agent_roster::ChildOutcomeSummary {
+            task_state: self.roster_status().to_string(),
+            replied_since_task: self.replied_since_task,
+            answer_preview: self.answer_preview.clone(),
+            error: self.run.error().map(str::to_string),
+        }
+    }
+
     fn matches(&self, target: &str) -> bool {
         self.matches_id(target) || self.session_name == target
     }
@@ -260,14 +288,20 @@ impl ChildRecord {
     }
 }
 
-/// Whether any record's settle funnel has not fired yet.
-async fn any_unsettled(children: &[Arc<Mutex<ChildRecord>>]) -> bool {
+/// Count how many tracked child runs have not settled yet.
+async fn count_unsettled(children: &[Arc<Mutex<ChildRecord>>]) -> usize {
+    let mut active = 0;
     for record in children {
         if !record.lock().await.run.funnel_fired() {
-            return true;
+            active += 1;
         }
     }
-    false
+    active
+}
+
+/// Whether any record's settle funnel has not fired yet.
+async fn any_unsettled(children: &[Arc<Mutex<ChildRecord>>]) -> bool {
+    count_unsettled(children).await > 0
 }
 
 /// A deleted child's retained identity (TS `_deletedRlmChildRuns`
@@ -367,7 +401,15 @@ struct SupervisorChildSessionsInner {
     // Std mutex: the identity lock is only a data swap, never held across
     // an await, so sync engine paths can set it without a runtime `block_on`.
     identity: std::sync::Mutex<ParentIdentity>,
-    children: Mutex<Vec<Arc<Mutex<ChildRecord>>>>,
+    children: Arc<Mutex<Vec<Arc<Mutex<ChildRecord>>>>>,
+    /// Monotonic worker-registration epoch: incremented whenever the parent
+    /// worker (re-)registers with the supervisor so a restarted supervisor's
+    /// fresh `AgentRoster` receives every tracked child's current outcome.
+    outcome_epoch: Arc<std::sync::atomic::AtomicU64>,
+    /// Single coalescing background consumer for `worker_child_outcome` RPCs
+    /// (mirrors `RosterPushQueue`, keeping 5s RPC timeouts off the settle tail
+    /// and user-cancel abort paths).
+    outcome_queue: OutcomePublishQueue,
     /// Spawn-name reservations held until admission is durable, so
     /// parallel same-name spawns cannot both admit (default names never reserve).
     pending_spawn_names: std::sync::Mutex<std::collections::HashSet<String>>,
@@ -388,6 +430,7 @@ struct SupervisorChildSessionsInner {
     /// worker's session summary, and a change feed the worker turns into
     /// roster pushes.
     running: tokio::sync::watch::Sender<bool>,
+    active_count: std::sync::atomic::AtomicUsize,
     /// The quiescence barrier's wake (TS `waitForRlmQuiescence`,
     /// agent-session.ts): `notify_waiters` fires once per settled child
     /// run - every settle site funnels through the settle hook below -
@@ -408,6 +451,162 @@ struct SupervisorChildSessionsInner {
     semantic_edges: std::sync::Mutex<
         Option<std::sync::Arc<pa_core::session_engine::semantic_edges::SemanticEdgeRecorder>>,
     >,
+}
+
+impl Drop for SupervisorChildSessionsInner {
+    fn drop(&mut self) {
+        self.outcome_queue.close();
+    }
+}
+
+/// Coalescing background publisher for `worker_child_outcome` RPCs (mirrors
+/// `RosterPushQueue` so 5s supervisor RPC timeouts never block the settle tail
+/// or user-cancel abort path, and bursts coalesce in order).
+struct OutcomePublishQueue {
+    link: Arc<SupervisorLink>,
+    worker_token: String,
+    children: std::sync::Weak<Mutex<Vec<Arc<Mutex<ChildRecord>>>>>,
+    outcome_epoch: Arc<std::sync::atomic::AtomicU64>,
+    notify: Arc<tokio::sync::Notify>,
+    pending: Arc<std::sync::atomic::AtomicBool>,
+    closed: Arc<std::sync::atomic::AtomicBool>,
+    consumer_started: std::sync::atomic::AtomicBool,
+}
+
+impl OutcomePublishQueue {
+    fn new(
+        link: Arc<SupervisorLink>,
+        worker_token: String,
+        children: std::sync::Weak<Mutex<Vec<Arc<Mutex<ChildRecord>>>>>,
+        outcome_epoch: Arc<std::sync::atomic::AtomicU64>,
+    ) -> Self {
+        Self {
+            link,
+            worker_token,
+            children,
+            outcome_epoch,
+            notify: Arc::new(tokio::sync::Notify::new()),
+            pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            consumer_started: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn push(&self) {
+        if self.worker_token.is_empty()
+            || self.link.socket_path().as_os_str().is_empty()
+            || self.closed.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        if !self
+            .consumer_started
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let link = Arc::clone(&self.link);
+                let worker_token = self.worker_token.clone();
+                let children = self.children.clone();
+                let outcome_epoch = Arc::clone(&self.outcome_epoch);
+                let notify = Arc::clone(&self.notify);
+                let pending = Arc::clone(&self.pending);
+                let closed = Arc::clone(&self.closed);
+                handle.spawn(async move {
+                    loop {
+                        notify.notified().await;
+                        if closed.load(std::sync::atomic::Ordering::SeqCst) {
+                            return;
+                        }
+                        pending.store(false, std::sync::atomic::Ordering::SeqCst);
+                        let Some(children) = children.upgrade() else {
+                            return;
+                        };
+                        let records = children.lock().await.clone();
+                        for record in records {
+                            if closed.load(std::sync::atomic::Ordering::SeqCst) {
+                                return;
+                            }
+                            let _ = publish_child_outcome_once_with(
+                                &link,
+                                &worker_token,
+                                &outcome_epoch,
+                                &record,
+                            )
+                            .await;
+                        }
+                    }
+                });
+            } else {
+                self.consumer_started
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                return;
+            }
+        }
+        if !self.pending.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            self.notify.notify_one();
+        }
+    }
+
+    fn close(&self) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.notify.notify_one();
+    }
+}
+
+async fn publish_child_outcome_once_with(
+    link: &SupervisorLink,
+    worker_token: &str,
+    outcome_epoch: &std::sync::atomic::AtomicU64,
+    record: &Arc<Mutex<ChildRecord>>,
+) -> bool {
+    let publish_lock = {
+        let record = record.lock().await;
+        Arc::clone(&record.outcome_publish_lock)
+    };
+    let _publish_guard = publish_lock.lock().await;
+    let epoch = outcome_epoch.load(std::sync::atomic::Ordering::SeqCst);
+    let snapshot = {
+        let record = record.lock().await;
+        let snapshot = PublishedChildOutcome {
+            epoch,
+            active_session_id: record.active_session_id.clone(),
+            session_file: record.session_file.clone(),
+            session_id: record.session_id.clone(),
+            outcome: record.outcome_summary(),
+        };
+        if record.last_published_outcome.as_ref() == Some(&snapshot) {
+            return true;
+        }
+        snapshot
+    };
+    let mut wire = json!({
+        "type": "worker_child_outcome",
+        "workerToken": worker_token,
+        "childActiveSessionId": snapshot.active_session_id,
+        "outcome": snapshot.outcome,
+    });
+    if let Some(session_file) = &snapshot.session_file {
+        wire["childSessionFile"] = json!(session_file);
+    }
+    if let Some(session_id) = &snapshot.session_id {
+        wire["childSessionId"] = json!(session_id);
+    }
+    if link
+        .request_success(wire, Duration::from_secs(5))
+        .await
+        .is_ok()
+    {
+        let mut record = record.lock().await;
+        record.last_published_outcome = Some(snapshot);
+        true
+    } else {
+        // An ambiguous failure may still have been applied by the supervisor;
+        // clear the cached acknowledgement so a rollback to a previously
+        // acknowledged state still sends a corrective update.
+        let mut record = record.lock().await;
+        record.last_published_outcome = None;
+        false
+    }
 }
 
 impl Clone for SupervisorChildSessions {
@@ -431,6 +630,14 @@ impl SupervisorChildSessions {
         model_refusal_telemetry: std::sync::Arc<crate::model_allowlist::ModelRefusalTelemetry>,
         worker_token: String,
     ) -> Self {
+        let children = Arc::new(Mutex::new(Vec::new()));
+        let outcome_epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let outcome_queue = OutcomePublishQueue::new(
+            Arc::clone(&link),
+            worker_token.clone(),
+            Arc::downgrade(&children),
+            Arc::clone(&outcome_epoch),
+        );
         Self {
             inner: Arc::new(SupervisorChildSessionsInner {
                 link,
@@ -440,19 +647,44 @@ impl SupervisorChildSessions {
                 observation_requests: std::sync::atomic::AtomicU64::new(0),
                 parent_session_name: std::sync::Mutex::new(None),
                 identity: std::sync::Mutex::new(ParentIdentity::with_default_depth()),
-                children: Mutex::new(Vec::new()),
+                children,
+                outcome_epoch,
+                outcome_queue,
                 pending_spawn_names: std::sync::Mutex::new(std::collections::HashSet::new()),
                 deleted_children: std::sync::Mutex::new(std::collections::HashMap::new()),
                 parent_turn: tokio::sync::watch::Sender::new(ParentTurn::default()),
                 settle_hook: std::sync::Mutex::new(None),
                 refine_terminal_hook: std::sync::Mutex::new(None),
                 running: tokio::sync::watch::Sender::new(false),
+                active_count: std::sync::atomic::AtomicUsize::new(0),
                 settle_notify: tokio::sync::Notify::new(),
                 model_refusal_telemetry,
                 delete_notifier: std::sync::Mutex::new(None),
                 child_update_sink: std::sync::Mutex::new(None),
                 semantic_edges: std::sync::Mutex::new(None),
             }),
+        }
+    }
+
+    /// Invalidate cached child outcome acknowledgements after a supervisor
+    /// (re-)registration and enqueue a republish of every tracked child's
+    /// current outcome so a restarted supervisor's fresh `AgentRoster` keeps
+    /// settled child states.
+    pub(crate) fn republish_outcomes_after_registration(&self) {
+        self.inner
+            .outcome_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.outcome_queue.push();
+    }
+
+    /// Test seam: synchronously drain every tracked child's pending outcome
+    /// through `publish_child_outcome_once` (serialized with the background
+    /// consumer via each child's `outcome_publish_lock`).
+    #[cfg(test)]
+    pub(crate) async fn flush_child_outcomes(&self) {
+        let records = self.inner.children.lock().await.clone();
+        for record in records {
+            let _ = self.inner.publish_child_outcome_once(&record).await;
         }
     }
 
@@ -565,6 +797,14 @@ impl SupervisorChildSessions {
         *self.inner.running.borrow()
     }
 
+    /// Last observed count of active (unsettled) direct children, lock-free.
+    #[must_use]
+    pub fn active_child_count(&self) -> usize {
+        self.inner
+            .active_count
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// A feed that changes whenever [`Self::has_running_children`] flips.
     #[must_use]
     pub fn subscribe_running(&self) -> tokio::sync::watch::Receiver<bool> {
@@ -654,6 +894,48 @@ impl SupervisorChildSessions {
         snapshots
     }
 
+    /// Session directories and optional durable session ids for every tracked
+    /// child — both live and deleted — so cumulative semantic-edge exports
+    /// retain retired children's ledgers and resolve `subagent_cancel` edges.
+    pub async fn semantic_edge_child_roots(&self) -> Vec<(PathBuf, Option<String>)> {
+        let mut seen = std::collections::HashSet::new();
+        let mut roots = Vec::new();
+        {
+            let children = self.inner.children.lock().await;
+            for record in children.iter() {
+                let record = record.lock().await;
+                if !record.session_dir.is_empty() {
+                    let dir = PathBuf::from(&record.session_dir);
+                    if seen.insert(dir.clone()) {
+                        roots.push((dir, record.session_id.clone()));
+                    }
+                }
+            }
+        }
+        let mut deleted: Vec<(String, PathBuf, Option<String>)> = self
+            .inner
+            .deleted_children
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter(|child| !child.session_dir.is_empty())
+            .map(|child| {
+                (
+                    child.rlm_child_id.clone(),
+                    PathBuf::from(&child.session_dir),
+                    child.session_id.clone(),
+                )
+            })
+            .collect();
+        deleted.sort_by(|left, right| left.0.cmp(&right.0));
+        for (_, dir, session_id) in deleted {
+            if seen.insert(dir.clone()) {
+                roots.push((dir, session_id));
+            }
+        }
+        roots
+    }
+
     /// Registry snapshot for the `agent_message` family view: no
     /// per-child worker refresh, so addressing never blocks.
     pub async fn child_identities(&self) -> Vec<RlmChildIdentity> {
@@ -687,13 +969,21 @@ impl SupervisorChildSessions {
     /// Record that this child replied since its task was admitted; the
     /// settle watcher reads the flag before a no-reply notice.
     pub async fn mark_replied(&self, child_active_session_id: &str) {
-        let children = self.inner.children.lock().await;
-        for record in children.iter() {
-            let mut record = record.lock().await;
-            if record.active_session_id == child_active_session_id {
-                record.replied_since_task = true;
-                return;
+        let matched = {
+            let children = self.inner.children.lock().await;
+            let mut found = None;
+            for record in children.iter() {
+                let mut guard = record.lock().await;
+                if guard.active_session_id == child_active_session_id {
+                    guard.replied_since_task = true;
+                    found = Some(Arc::clone(record));
+                    break;
+                }
             }
+            found
+        };
+        if matched.is_some() {
+            self.inner.outcome_queue.push();
         }
     }
 
@@ -714,10 +1004,68 @@ impl SupervisorChildSessions {
                 matched
             };
             if matched {
+                self.inner.outcome_queue.push();
                 // The settle funnel marks the run settled and fires the hook
                 // that releases the goal continuation, as a real settle does.
                 self.inner.fire_settle_hook(&record).await;
             }
+        }
+    }
+
+    /// Test seam: settle a pushed child record as completed (with optional
+    /// `answer_preview`) through `emit_child_update` -> `worker_child_outcome`.
+    #[cfg(test)]
+    pub(crate) async fn settle_test_child_done(
+        &self,
+        child_active_session_id: &str,
+        answer_preview: Option<String>,
+    ) {
+        self.settle_test_child_inner(
+            child_active_session_id,
+            RunEvent::IdleRead {
+                final_turn_error: None,
+            },
+            answer_preview,
+        )
+        .await;
+    }
+
+    /// Test seam: settle a pushed child record as failed through
+    /// `emit_child_update` -> `worker_child_outcome`.
+    #[cfg(test)]
+    pub(crate) async fn settle_test_child_failed(
+        &self,
+        child_active_session_id: &str,
+        error: String,
+    ) {
+        self.settle_test_child_inner(child_active_session_id, RunEvent::Failed(error), None)
+            .await;
+    }
+
+    #[cfg(test)]
+    async fn settle_test_child_inner(
+        &self,
+        child_active_session_id: &str,
+        event: RunEvent,
+        answer_preview: Option<String>,
+    ) {
+        let children = self.inner.children.lock().await.clone();
+        let mut target = None;
+        for record in children {
+            if record.lock().await.active_session_id == child_active_session_id {
+                target = Some(record);
+                break;
+            }
+        }
+        if let Some(record) = target {
+            {
+                let mut guard = record.lock().await;
+                guard.answer_preview = answer_preview;
+                guard.run.apply(event);
+            }
+            self.inner.emit_child_update(&record).await;
+            self.flush_child_outcomes().await;
+            self.inner.fire_settle_hook(&record).await;
         }
     }
 
@@ -755,6 +1103,8 @@ impl SupervisorChildSessions {
                 retirement: Retirement::live(),
                 session_file: None,
                 last_emitted_status: None,
+                last_published_outcome: None,
+                outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
                 rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             })));
     }
@@ -914,7 +1264,10 @@ impl SupervisorChildSessionsInner {
     /// registry after every change that preceded it.
     pub(crate) async fn refresh_running(&self) {
         let children = self.children.lock().await;
-        let running = any_unsettled(&children).await;
+        let active = count_unsettled(&children).await;
+        self.active_count
+            .store(active, std::sync::atomic::Ordering::Relaxed);
+        let running = active > 0;
         self.running.send_if_modified(|current| {
             let changed = *current != running;
             *current = running;
@@ -1021,7 +1374,24 @@ impl SupervisorChildSessionsInner {
         record.live_observation = Some(observation);
     }
 
+    /// Attempt a single serialized `worker_child_outcome` delivery for one child.
+    /// Returns `true` when the latest outcome for the current registration epoch
+    /// is acknowledged (either already published or just delivered) and `false`
+    /// when the RPC failed.
+    #[cfg(test)]
+    pub(crate) async fn publish_child_outcome_once(
+        &self,
+        record: &Arc<Mutex<ChildRecord>>,
+    ) -> bool {
+        if self.worker_token.is_empty() || self.link.socket_path().as_os_str().is_empty() {
+            return true;
+        }
+        publish_child_outcome_once_with(&self.link, &self.worker_token, &self.outcome_epoch, record)
+            .await
+    }
+
     pub(crate) async fn emit_child_update(&self, record: &Arc<Mutex<ChildRecord>>) {
+        self.outcome_queue.push();
         let sink = self
             .child_update_sink
             .lock()

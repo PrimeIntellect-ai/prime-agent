@@ -289,10 +289,16 @@ fn artifact_text(task: &Value) -> &str {
 
 #[test]
 fn send_stream_get_and_list() {
+    // Two text content blocks emit a `text_end` kind-switch between them,
+    // which flushes `TurnStreamCoalescer`'s parked `text_delta` synchronously
+    // even if CI CPU load delays the 50ms flusher tick across the whole burst.
     let server = A2a::start(
         &json!({ "engine": "faux", "tokensPerSecond": 40, "responses": [
             "first reply",
-            "the second reply streams in several chunks over a little while",
+            { "content": [
+                { "type": "text", "text": "the second reply streams in several " },
+                { "type": "text", "text": "chunks over a little while" },
+            ] },
         ] }),
         None,
         &[],
@@ -338,6 +344,12 @@ fn send_stream_get_and_list() {
         .filter_map(|frame| frame.get("artifactUpdate"))
         .collect();
     assert!(chunks.len() > 2, "the reply streams in chunks: {frames:?}");
+    assert!(
+        chunks
+            .iter()
+            .any(|chunk| chunk["append"] == true && chunk["lastChunk"] == false),
+        "expected at least one incremental append chunk before settle: {frames:?}"
+    );
     assert_eq!(
         chunks.last().unwrap()["artifact"]["parts"][0]["text"],
         "the second reply streams in several chunks over a little while"

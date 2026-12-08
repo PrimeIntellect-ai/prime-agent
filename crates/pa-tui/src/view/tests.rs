@@ -81,7 +81,7 @@ fn injected_terminal_links_are_not_clickable() {
         })),
         ChatEntry::ShellCompletion(Box::new(crate::custom_message::ShellCompletionRow {
             label: "Background shell command finished".to_string(),
-            failed: false,
+            outcome: crate::custom_message::ShellCompletionOutcome::Finished,
             content: format!("[bash-done] {injected}"),
         })),
         ChatEntry::CompactionSummary {
@@ -1149,7 +1149,7 @@ fn agent_message_row() -> ChatEntry {
 fn shell_completion_row() -> ChatEntry {
     ChatEntry::ShellCompletion(Box::new(crate::custom_message::ShellCompletionRow {
         label: "Background shell command finished".to_string(),
-        failed: false,
+        outcome: crate::custom_message::ShellCompletionOutcome::Finished,
         content: "[bash-done]".to_string(),
     }))
 }

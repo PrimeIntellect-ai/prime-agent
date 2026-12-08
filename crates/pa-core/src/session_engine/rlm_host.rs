@@ -216,9 +216,28 @@ pub trait RlmSubagentHost: Send + Sync {
         request: RlmCreateSessionRequest,
     ) -> RlmHostFuture<RlmCreateSessionHandle>;
     fn list_subagents(&self) -> RlmHostFuture<Vec<RlmSubagentEntry>>;
+    /// Current count of active (unsettled/running) direct subagents.
+    fn active_subagent_count(&self) -> RlmHostFuture<usize> {
+        let list = self.list_subagents();
+        Box::pin(async move {
+            Ok(list
+                .await?
+                .into_iter()
+                .filter(|entry| entry.status == "running")
+                .count())
+        })
+    }
     fn delete_subagent(&self, target: String) -> RlmHostFuture<RlmDeleteSubagentResult>;
-    /// A timeout returns snapshots, never errors.
-    fn collect(&self, targets: Vec<String>, timeout_ms: u64) -> RlmHostFuture<Vec<RlmChildResult>>;
+    /// A timeout returns snapshots, never errors. `wait_any` returns on the
+    /// FIRST selected settlement instead of waiting for every target (the
+    /// default wait-for-all behavior); it only matters with a positive
+    /// timeout.
+    fn collect(
+        &self,
+        targets: Vec<String>,
+        timeout_ms: u64,
+        wait_any: bool,
+    ) -> RlmHostFuture<Vec<RlmChildResult>>;
     /// Rename the current session (`session_id` absent) or one direct
     /// child (TS `rlm.rename`); answers the applied name.
     fn rename(&self, name: String, session_id: Option<String>) -> RlmHostFuture<String>;
@@ -270,6 +289,9 @@ impl RlmSubagentHost for NoRlmChildren {
     fn list_subagents(&self) -> RlmHostFuture<Vec<RlmSubagentEntry>> {
         Box::pin(async { Ok(Vec::new()) })
     }
+    fn active_subagent_count(&self) -> RlmHostFuture<usize> {
+        Box::pin(async { Ok(0) })
+    }
     fn delete_subagent(&self, target: String) -> RlmHostFuture<RlmDeleteSubagentResult> {
         Box::pin(async move {
             anyhow::bail!(
@@ -281,6 +303,7 @@ impl RlmSubagentHost for NoRlmChildren {
         &self,
         targets: Vec<String>,
         _timeout_ms: u64,
+        _wait_any: bool,
     ) -> RlmHostFuture<Vec<RlmChildResult>> {
         Box::pin(async move { no_children_collect(&targets) })
     }
@@ -525,7 +548,7 @@ pub(crate) struct SemanticSpawnAnchor {
 
 /// Session-scoped RLM state the handlers share.
 pub struct RlmHostBridge {
-    registry: Arc<ModelRegistry>,
+    registry: Arc<std::sync::RwLock<Arc<ModelRegistry>>>,
     pub notes: Arc<RlmProgressNotes>,
     /// Fires on every accepted note; `None` keeps the store the only surface.
     note_emit: Option<RlmProgressNoteEmit>,
@@ -545,12 +568,22 @@ impl RlmHostBridge {
         note_emit: Option<RlmProgressNoteEmit>,
     ) -> Self {
         Self {
-            registry,
+            registry: Arc::new(std::sync::RwLock::new(registry)),
             notes: Arc::new(RlmProgressNotes::default()),
             note_emit,
             host,
             semantic_spawn: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Replace the model registry `rlm.find_models` searches (called after
+    /// `/reload` or a catalog refresh so live sessions immediately see newly
+    /// published models without restarting).
+    pub fn replace_model_registry(&self, registry: Arc<ModelRegistry>) {
+        *self
+            .registry
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = registry;
     }
 }
 
@@ -561,6 +594,7 @@ pub fn register_rlm_host_handlers(handlers: &mut HostRequestHandlers, bridge: &A
     register_run(handlers, bridge);
     register_create_session(handlers, bridge);
     register_list_subagents(handlers, bridge);
+    register_active_subagent_count(handlers, bridge);
     register_delete_subagent(handlers, bridge);
     register_collect(handlers, bridge);
     register_rename(handlers, bridge);
@@ -589,7 +623,12 @@ fn register_find_models(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmHost
                         "rlm.find_models limit must be an integer from 1 to {MAX_RLM_MODEL_SEARCH_LIMIT}"
                     );
                 };
-                let models: Vec<RlmModelInfo> = registry
+                let current_registry = Arc::clone(
+                    &*registry
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
+                let models: Vec<RlmModelInfo> = current_registry
                     .get_rlm_searchable_models()
                     .into_iter()
                     .map(|model| RlmModelInfo {
@@ -824,6 +863,20 @@ fn register_list_subagents(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmH
     );
 }
 
+fn register_active_subagent_count(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmHostBridge>) {
+    let host = Arc::clone(&bridge.host);
+    handlers.register(
+        "rlm.active_subagent_count",
+        host_handler(move |_payload| {
+            let host = Arc::clone(&host);
+            Box::pin(async move {
+                let count = host.active_subagent_count().await?;
+                Ok(json!({ "count": count }))
+            })
+        }),
+    );
+}
+
 fn register_delete_subagent(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmHostBridge>) {
     let host = Arc::clone(&bridge.host);
     handlers.register(
@@ -885,7 +938,12 @@ fn register_collect(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmHostBrid
                         "rlm.collect timeout_ms must be a non-negative integer up to {RLM_COLLECT_MAX_TIMEOUT_MS}"
                     );
                 };
-                let results = host.collect(targets, timeout_ms).await?;
+                let wait_any = match data.get("wait_any") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(wait_any)) => *wait_any,
+                    Some(_) => anyhow::bail!("rlm.collect wait_any must be a bool"),
+                };
+                let results = host.collect(targets, timeout_ms, wait_any).await?;
                 Ok(json!({ "results": results }))
             })
         }),
@@ -1000,8 +1058,8 @@ mod tests {
     use tokio::sync::Mutex;
 
     /// A host recording every call, answering with fixed handles.
-    /// One recorded collect call: its targets and timeout.
-    type CollectCall = (Vec<String>, u64);
+    /// One recorded collect call: its targets, timeout, and `wait_any` flag.
+    type CollectCall = (Vec<String>, u64, bool);
     /// One recorded rename: the normalized name and the optional child id.
     type RecordedRename = (String, Option<String>);
 
@@ -1108,10 +1166,11 @@ mod tests {
             &self,
             targets: Vec<String>,
             timeout_ms: u64,
+            wait_any: bool,
         ) -> RlmHostFuture<Vec<RlmChildResult>> {
             let collects = Arc::clone(&self.collects);
             Box::pin(async move {
-                collects.lock().await.push((targets, timeout_ms));
+                collects.lock().await.push((targets, timeout_ms, wait_any));
                 Ok(vec![RlmChildResult {
                     rlm_child_id: "sub-1".into(),
                     session_name: Some("worker".into()),
@@ -1205,6 +1264,7 @@ mod tests {
                 usage_store: None,
                 progress_note_emit: None,
                 inbox: None,
+                board_log_path: None,
             },
             None,
             None,
@@ -1310,6 +1370,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn find_models_sees_replaced_model_registry_without_restart() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let wiring = wired(dir.path(), None);
+
+        let before = call(
+            &wiring,
+            "rlm.find_models",
+            json!({ "type": "rlm.find_models", "query": "test-provider/glm-5.4" }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            before["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|m| m["selector"] != "test-provider/glm-5.4"),
+            "glm-5.4 is absent before registry swap"
+        );
+
+        std::fs::write(
+            dir.path().join("models.json"),
+            serde_json::to_string(&json!({
+                "providers": {
+                    "test-provider": {
+                        "baseUrl": "https://example.invalid/v1",
+                        "apiKey": "TEST_KEY",
+                        "api": "openai-completions",
+                        "models": [
+                            { "id": "glm-5.4", "name": "GLM 5.4" },
+                        ],
+                    },
+                },
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut auth = crate::auth::AuthStorage::in_memory_without_env(
+            &crate::auth::AuthStorageData::default(),
+            Arc::new(crate::auth::NoOAuth),
+        );
+        auth.set_runtime_api_key("test-provider", "sk-test".to_string());
+        let updated = Arc::new(ModelRegistry::create(auth, dir.path().join("models.json")));
+        wiring.rlm.replace_model_registry(updated);
+
+        let after = call(
+            &wiring,
+            "rlm.find_models",
+            json!({ "type": "rlm.find_models", "query": "test-provider/glm-5.4" }),
+        )
+        .await
+        .unwrap();
+        let models = after["models"].as_array().unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0]["selector"], "test-provider/glm-5.4");
+    }
+
+    #[tokio::test]
     async fn progress_note_throttles_and_stores() {
         let dir = tempfile::TempDir::new().unwrap();
         let wiring = wired(dir.path(), None);
@@ -1381,6 +1499,7 @@ mod tests {
                     sink.lock().unwrap().push((message.to_string(), timestamp));
                 })),
                 inbox: None,
+                board_log_path: None,
             },
             None,
             None,
@@ -1649,6 +1768,10 @@ mod tests {
         let targets = Arc::clone(&host.targets);
         let collects = Arc::clone(&host.collects);
         let wiring = wired(dir.path(), Some(host));
+        let active_count = call(&wiring, "rlm.active_subagent_count", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(active_count, json!({ "count": 1 }));
         let listed = call(&wiring, "rlm.list_subagents", json!({}))
             .await
             .unwrap();
@@ -1693,18 +1816,39 @@ mod tests {
         assert_eq!(collected["results"][0]["answer_preview"], "all done");
         assert_eq!(
             *collects.lock().await,
-            vec![(vec!["sub-1".to_string()], 250u64)]
+            vec![(vec!["sub-1".to_string()], 250u64, false)]
         );
-        // Defaults: absent targets mean every child, absent timeout is 0.
+        // Defaults: absent targets mean every child, absent timeout is 0,
+        // absent wait_any is false.
         call(&wiring, "rlm.collect", json!({})).await.unwrap();
         assert_eq!(
             collects
                 .lock()
                 .await
                 .last()
-                .map(|(targets, timeout)| (targets.clone(), *timeout)),
-            Some((vec![], 0))
+                .map(|(targets, timeout, wait_any)| (targets.clone(), *timeout, *wait_any)),
+            Some((vec![], 0, false))
         );
+        // wait_any parses and reaches the host; a non-bool is refused.
+        call(
+            &wiring,
+            "rlm.collect",
+            json!({ "targets": ["sub-1"], "wait_any": true }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            collects
+                .lock()
+                .await
+                .last()
+                .map(|(_, _, wait_any)| *wait_any),
+            Some(true)
+        );
+        let error = call(&wiring, "rlm.collect", json!({ "wait_any": "yes" }))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "rlm.collect wait_any must be a bool");
         // Validation: target shapes and timeout bound.
         let error = call(&wiring, "rlm.collect", json!({ "targets": "sub-1" }))
             .await

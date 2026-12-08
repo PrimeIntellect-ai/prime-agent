@@ -4,21 +4,60 @@ runs:
   using: composite
   steps:
     - uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e # 1.98.1, matching workspace CI
+    - name: Restore cargo-deny cache
+      id: cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/cargo-deny-0.20.2
+        key: cargo-deny-v1-${{ runner.os }}-${{ runner.arch }}-0.20.2
     - name: Download and verify cargo-deny
       shell: bash
+      env:
+        CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
       run: |
         set -euo pipefail
         # Same upstream release as cargo-deny-action v2.1.1. Both callers use x86_64 Linux runners.
         test "$(uname -s)" = Linux
         test "$(uname -m)" = x86_64
-        install_dir="$(mktemp -d "${RUNNER_TEMP}/cargo-deny.XXXXXX")"
-        archive="${install_dir}/cargo-deny.tar.gz"
-        curl --fail --show-error --silent --location --retry 3 \
-          https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz \
-          --output "$archive"
-        echo "9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f  $archive" | sha256sum --check --strict
-        tar -xzf "$archive" --directory "$install_dir" --strip-components=1
-        echo "$install_dir" >> "$GITHUB_PATH"
+        version=0.20.2
+        install_dir="${RUNNER_TEMP}/cargo-deny-${version}"
+        if [ "${CACHE_HIT}" != "true" ] || [ ! -x "${install_dir}/cargo-deny" ]; then
+          mkdir -p "${install_dir}"
+          archive="${install_dir}/cargo-deny.tar.gz"
+          url="https://github.com/EmbarkStudios/cargo-deny/releases/download/${version}/cargo-deny-${version}-x86_64-unknown-linux-musl.tar.gz"
+          downloaded=false
+          delay=2
+          for attempt in 1 2 3 4 5; do
+            if curl --fail --show-error --silent --location \
+                --retry 5 --retry-delay 2 --retry-all-errors \
+                --connect-timeout 15 --max-time 120 \
+                "${url}" --output "${archive}"; then
+              downloaded=true
+              break
+            fi
+            rm -f "${archive}"
+            if [ "${attempt}" -lt 5 ]; then
+              echo "::warning::cargo-deny download attempt ${attempt}/5 failed; retrying in ${delay}s"
+              sleep "${delay}"
+              delay=$((delay * 2))
+            fi
+          done
+          if [ "${downloaded}" != "true" ]; then
+            echo "::error::failed to download cargo-deny ${version} after 5 attempts"
+            exit 1
+          fi
+          echo "9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f  ${archive}" | sha256sum --check --strict
+          tar -xzf "${archive}" --directory "${install_dir}" --strip-components=1
+          rm -f "${archive}"
+        fi
+        "${install_dir}/cargo-deny" --version
+        echo "${install_dir}" >> "${GITHUB_PATH}"
+    - name: Save cargo-deny cache
+      if: steps.cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/cargo-deny-0.20.2
+        key: cargo-deny-v1-${{ runner.os }}-${{ runner.arch }}-0.20.2
     - name: Check advisories and licenses
       shell: bash
       run: cargo-deny --log-level warn --manifest-path ./Cargo.toml --all-features --workspace check advisories licenses

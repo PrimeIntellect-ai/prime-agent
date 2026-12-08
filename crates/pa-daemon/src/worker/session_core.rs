@@ -26,6 +26,8 @@ pub(crate) struct SessionCore {
     pub(crate) turn_cancelled: bool,
     /// A successful terminal Done was observed for this picked delivery.
     pub(crate) turn_completed: bool,
+    /// The terminal error of the most recent delivery when it failed (`Done(Err)`).
+    pub(crate) last_turn_error: Option<String>,
     /// A flow that detaches from the interrupted turn's events (a manual
     /// `compact`, a branch navigation) swallowed the aborted row in TS, so the
     /// gate's aborted-row exception stays closed while it settles its turn.
@@ -108,6 +110,11 @@ pub(crate) struct SessionCore {
     /// an idle session (the success hold or the debounce, see
     /// `inbox_router::wake_delay`); cleared when the row delivers.
     pub(crate) inbox_wake_due: Option<tokio::time::Instant>,
+    /// Whether the currently coalesced inbox arrival batch may still inline
+    /// items at wake delivery (`false` once any arrival in the batch tripped
+    /// burst/pull routing, so a long `successHoldMs` hold cannot lose burst
+    /// routing when the shorter `burstWindowMs` ages out before delivery).
+    pub(crate) inbox_batch_allow_inline: bool,
     /// The inbox items the picked arrival row shows: its accepted
     /// transcript row withdraws them, so a turn that never accepts the row
     /// leaves them waiting.
@@ -175,6 +182,7 @@ impl SessionCore {
             abort_requested: false,
             turn_cancelled: false,
             turn_completed: false,
+            last_turn_error: None,
             suppress_aborted_row: false,
             shutdown_requested: false,
             supervisor_lost: false,
@@ -202,6 +210,7 @@ impl SessionCore {
             pending_next_turn: Vec::new(),
             active_action: None,
             inbox_wake_due: None,
+            inbox_batch_allow_inline: true,
             inbox_shown_unaccepted: std::collections::BTreeSet::new(),
             run_cut_at_tool_boundary: false,
         }

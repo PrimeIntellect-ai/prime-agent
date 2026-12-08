@@ -55,7 +55,10 @@ impl AgentSession {
 
     /// Remove the trailing assistant message from the loop context, so a
     /// re-issued request does not re-send the failed turn's error message;
-    /// [`TrailingAssistantFilter::ErrorOnly`] drops only an error assistant.
+    /// [`TrailingAssistantFilter::ErrorOnly`] drops only an error assistant,
+    /// and [`TrailingAssistantFilter::AnyBehindCustom`] drops the assistant
+    /// under trailing custom rows (the post-compaction `ipython_state`
+    /// notice) instead of requiring it to be the very last row.
     pub async fn drop_trailing_assistant(&self, filter: TrailingAssistantFilter) {
         let state = self.agent.state().await;
         let mut messages = state.messages;
@@ -65,15 +68,28 @@ impl AgentSession {
                 return false;
             };
             match filter {
-                TrailingAssistantFilter::Any => true,
+                TrailingAssistantFilter::Any | TrailingAssistantFilter::AnyBehindCustom => true,
                 TrailingAssistantFilter::ErrorOnly => {
                     assistant.stop_reason == pa_agent::types::StopReason::Error
                 }
             }
         };
-        if messages.last().is_some_and(&matches_filter) {
-            messages.pop();
-            self.agent.set_messages(messages).await;
+        // The row to drop: the last row itself, or — behind trailing
+        // custom rows — the last standard message underneath them.
+        let drop_at = match filter {
+            TrailingAssistantFilter::AnyBehindCustom => messages
+                .iter()
+                .rposition(|message| standard_message(message).is_some()),
+            _ => messages
+                .last()
+                .filter(|message| matches_filter(message))
+                .map(|_| messages.len() - 1),
+        };
+        if let Some(index) = drop_at {
+            if matches_filter(&messages[index]) {
+                messages.remove(index);
+                self.agent.set_messages(messages).await;
+            }
         }
     }
 

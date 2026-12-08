@@ -92,6 +92,7 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "get_connection_state",
     "get_messages",
     "get_rlm_children",
+    "get_semantic_edges",
     "get_session_stats",
     "get_context_tree",
     "get_commands",
@@ -159,6 +160,7 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "worker_register",
     "worker_roster_delta",
     "worker_usage",
+    "worker_child_outcome",
     "get_worker_peer_transport",
     "commit_update_restart",
     "update_restore_status",
@@ -717,6 +719,9 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::GetRlmChildren {
             active_session_id, ..
         }
+        | DaemonCommand::GetSemanticEdges {
+            active_session_id, ..
+        }
         | DaemonCommand::GetSessionStats {
             active_session_id, ..
         }
@@ -932,6 +937,7 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::WorkerIdlePassivation { .. }
         | DaemonCommand::WorkerRosterDelta { .. }
         | DaemonCommand::WorkerUsage { .. }
+        | DaemonCommand::WorkerChildOutcome { .. }
         | DaemonCommand::RosterUnsubscribe { .. }
         | DaemonCommand::Create { .. }
         | DaemonCommand::SendMessage { .. }
@@ -960,6 +966,7 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::WorkerIdlePassivation { .. } => "worker_idle_passivation",
         DaemonCommand::WorkerRosterDelta { .. } => "worker_roster_delta",
         DaemonCommand::WorkerUsage { .. } => "worker_usage",
+        DaemonCommand::WorkerChildOutcome { .. } => "worker_child_outcome",
         DaemonCommand::RosterUnsubscribe { .. } => "roster_unsubscribe",
         DaemonCommand::Create { .. } => "create",
         DaemonCommand::Attach { .. } => "attach",
@@ -1007,6 +1014,7 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::GetMessages { .. } => "get_messages",
         DaemonCommand::GetSessionMessages { .. } => "get_session_messages",
         DaemonCommand::GetRlmChildren { .. } => "get_rlm_children",
+        DaemonCommand::GetSemanticEdges { .. } => "get_semantic_edges",
         DaemonCommand::GetSessionStats { .. } => "get_session_stats",
         DaemonCommand::GetContextTree { .. } => "get_context_tree",
         DaemonCommand::GetCommands { .. } => "get_commands",

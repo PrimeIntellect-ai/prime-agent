@@ -125,11 +125,56 @@ pub enum AcpStopReason {
     Cancelled,
 }
 
-/// The `session/prompt` result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+/// Cumulative session cost (ACP `Cost`, matching `agent-client-protocol`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpCost {
+    pub amount: f64,
+    pub currency: String,
+}
+
+/// Aggregated token usage for a `session/prompt` turn (ACP `Usage`, matching
+/// `agent-client-protocol`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpUsage {
+    pub total_tokens: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thought_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_read_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_write_tokens: Option<u64>,
+}
+
+impl AcpUsage {
+    /// Fold one assistant model call's usage into this turn's totals.
+    pub fn add(&mut self, call: &super::wire_events::AssistantUsage) {
+        self.input_tokens = self.input_tokens.saturating_add(call.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(call.output_tokens);
+        self.total_tokens = self.total_tokens.saturating_add(call.total_tokens);
+        if let Some(read) = call.cached_read_tokens {
+            *self.cached_read_tokens.get_or_insert(0) =
+                self.cached_read_tokens.unwrap_or(0).saturating_add(read);
+        }
+        if let Some(write) = call.cached_write_tokens {
+            *self.cached_write_tokens.get_or_insert(0) =
+                self.cached_write_tokens.unwrap_or(0).saturating_add(write);
+        }
+    }
+}
+
+/// The `session/prompt` result (`PromptResponse`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AcpStopReasonResponse {
     #[serde(rename = "stopReason")]
     pub stop_reason: AcpStopReason,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<AcpUsage>,
+    #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
 }
 
 /// The `session/update` payload body (the `update` object).
@@ -192,6 +237,14 @@ pub enum AcpSessionUpdate {
         #[serde(rename = "configOptions")]
         config_options: Vec<super::config_options::SessionConfigOption>,
     },
+    /// Context-window usage and cumulative session cost (ACP `UsageUpdate`).
+    #[serde(rename = "usage_update")]
+    UsageUpdate {
+        used: u64,
+        size: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cost: Option<AcpCost>,
+    },
 }
 
 impl AcpSessionUpdate {
@@ -220,19 +273,43 @@ impl TextBlock {
     }
 }
 
+/// Content blocks carried inside an ACP `tool_call_update` content wrapper.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum ToolCallContentBlock {
+    #[serde(rename = "text")]
+    Text { text: String },
+    #[serde(rename = "image")]
+    Image {
+        data: String,
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+    },
+}
+
 /// `{ "type": "content", "content": { ... } }` — the tool-call update shape.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolCallContent {
     #[serde(rename = "type")]
     pub kind: String,
-    pub content: TextBlock,
+    pub content: ToolCallContentBlock,
 }
 
 impl ToolCallContent {
     pub fn new(text: impl Into<String>) -> Self {
         ToolCallContent {
             kind: "content".to_string(),
-            content: TextBlock::new(text),
+            content: ToolCallContentBlock::Text { text: text.into() },
+        }
+    }
+
+    pub fn image(data: impl Into<String>, mime_type: impl Into<String>) -> Self {
+        ToolCallContent {
+            kind: "content".to_string(),
+            content: ToolCallContentBlock::Image {
+                data: data.into(),
+                mime_type: mime_type.into(),
+            },
         }
     }
 }
@@ -440,6 +517,29 @@ impl SetConfigOptionParams {
     }
 }
 
+/// The `_session/rename` extension request params.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenameSessionParams {
+    pub session_id: String,
+    pub title: Option<String>,
+}
+
+impl RenameSessionParams {
+    pub fn parse(params: &Value) -> RenameSessionParams {
+        RenameSessionParams {
+            session_id: params
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            title: params
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        }
+    }
+}
+
 /// The initialize result with the served capability set.
 pub fn initialize_result(product_version: &str) -> InitializeResult {
     InitializeResult {
@@ -595,5 +695,71 @@ mod tests {
         assert_eq!(value["status"], "completed");
         assert_eq!(value["content"][0]["type"], "content");
         assert_eq!(value["content"][0]["content"]["text"], "42");
+    }
+
+    #[test]
+    fn usage_update_and_prompt_response_match_acp_schema() {
+        let update = AcpSessionUpdate::UsageUpdate {
+            used: 180,
+            size: 128_000,
+            cost: Some(AcpCost {
+                amount: 0.0042,
+                currency: "USD".to_string(),
+            }),
+        };
+        assert_eq!(
+            update.to_bare_value(),
+            json!({
+                "sessionUpdate": "usage_update",
+                "used": 180,
+                "size": 128_000,
+                "cost": {
+                    "amount": 0.0042,
+                    "currency": "USD",
+                },
+            })
+        );
+        let response = AcpStopReasonResponse {
+            stop_reason: AcpStopReason::EndTurn,
+            usage: Some(AcpUsage {
+                total_tokens: 180,
+                input_tokens: 100,
+                output_tokens: 50,
+                thought_tokens: None,
+                cached_read_tokens: Some(20),
+                cached_write_tokens: Some(10),
+            }),
+            meta: Some(json!({
+                "ai.prime.acp/semantic-edges-v1": {
+                    "edges": [{
+                        "source_request_id": "req-1",
+                        "target_request_id": "req-2",
+                        "type": "continuation",
+                    }]
+                }
+            })),
+        };
+        assert_eq!(
+            serde_json::to_value(response).unwrap(),
+            json!({
+                "stopReason": "end_turn",
+                "usage": {
+                    "totalTokens": 180,
+                    "inputTokens": 100,
+                    "outputTokens": 50,
+                    "cachedReadTokens": 20,
+                    "cachedWriteTokens": 10,
+                },
+                "_meta": {
+                    "ai.prime.acp/semantic-edges-v1": {
+                        "edges": [{
+                            "source_request_id": "req-1",
+                            "target_request_id": "req-2",
+                            "type": "continuation",
+                        }]
+                    }
+                }
+            })
+        );
     }
 }

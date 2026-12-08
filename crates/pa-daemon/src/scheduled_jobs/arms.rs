@@ -27,10 +27,11 @@ impl Worker {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.bind_store_artifact(&core);
         }
-        let jobs: Vec<Value> = self
-            .scheduled
-            .store()
-            .list()
+        let stored_jobs = match self.scheduled.store().try_list() {
+            Ok(jobs) => jobs,
+            Err(error) => return response_failure(None, "cron_list", &error.to_string(), None),
+        };
+        let jobs: Vec<Value> = stored_jobs
             .into_iter()
             .filter(|job| {
                 if !include_inactive && !matches!(job.status, JobStatus::Active | JobStatus::Paused)
@@ -58,10 +59,13 @@ impl Worker {
             self.bind_store_artifact(&core);
             self.summary_locked(&core, inputs)
         };
-        let heartbeats: Vec<Value> = self
-            .scheduled
-            .store()
-            .list()
+        let stored_jobs = match self.scheduled.store().try_list() {
+            Ok(jobs) => jobs,
+            Err(error) => {
+                return response_failure(None, "heartbeats_list", &error.to_string(), None)
+            }
+        };
+        let heartbeats: Vec<Value> = stored_jobs
             .into_iter()
             .filter(|job| {
                 is_heartbeat_cron_job(job)
@@ -116,19 +120,24 @@ impl Worker {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.bind_store_artifact(&core);
         }
-        let managed = self.scheduled.store().manage_heartbeat(
+        let job = match self.scheduled.store().manage_heartbeat(
             &active_session_id,
             &job_id,
             action,
             crate::util::now_ms(),
-        );
-        let Ok(Some(job)) = managed else {
-            return response_failure(
-                None,
-                "heartbeat_manage",
-                &format!("No active heartbeat found: {job_id}"),
-                None,
-            );
+        ) {
+            Ok(Some(job)) => job,
+            Ok(None) => {
+                return response_failure(
+                    None,
+                    "heartbeat_manage",
+                    &format!("No active heartbeat found: {job_id}"),
+                    None,
+                );
+            }
+            Err(error) => {
+                return response_failure(None, "heartbeat_manage", &error.to_string(), None);
+            }
         };
         if action != HeartbeatManagementAction::Resume {
             self.scheduled.remove_queued_heartbeat_follow_up(&job);
@@ -255,11 +264,12 @@ impl Worker {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.bind_store_artifact(&core);
         }
-        let heartbeat = self
-            .scheduled
-            .store()
-            .get_heartbeat(&active_session_id)
-            .and_then(|job| serde_json::to_value(&job).ok());
+        let heartbeat = match self.scheduled.store().try_get_heartbeat(&active_session_id) {
+            Ok(job) => job.and_then(|job| serde_json::to_value(&job).ok()),
+            Err(error) => {
+                return response_failure(None, "heartbeat_get", &error.to_string(), None);
+            }
+        };
         response_success(
             None,
             "heartbeat_get",
@@ -296,10 +306,16 @@ impl Worker {
                     )
                 }
             };
-            let previous = self
+            let previous = match self
                 .scheduled
                 .store()
-                .get_heartbeat(&core.active_session_id);
+                .try_get_heartbeat(&core.active_session_id)
+            {
+                Ok(previous) => previous,
+                Err(error) => {
+                    return response_failure(None, "heartbeat_set", &error.to_string(), None);
+                }
+            };
             // A replacement keeps the previous delivery mode unless the
             // command carries one (TS `createHeartbeatForState`).
             let delivery_mode =

@@ -1,0 +1,1 @@
+- Made cron job state reads fail closed on I/O errors and corrupt JSON so mutations and recovery do not overwrite or misread the scheduled jobs store.

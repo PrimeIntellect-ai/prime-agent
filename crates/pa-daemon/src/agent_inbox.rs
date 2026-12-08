@@ -160,6 +160,15 @@ impl AgentSessionEngine {
     }
 }
 
+impl AgentSessionEngine {
+    /// Current count of active (unsettled) child subagents for this session.
+    pub(crate) fn active_agent_count(&self) -> usize {
+        self.children
+            .as_ref()
+            .map_or(0, |children| children.active_child_count())
+    }
+}
+
 /// `agentInbox.enabled` (default on): the kill switch that restores
 /// direct notice-row steering.
 pub(crate) fn inbox_enabled(cwd: &Path, agent_dir: &Path) -> bool {
@@ -170,6 +179,46 @@ pub(crate) fn inbox_enabled(cwd: &Path, agent_dir: &Path) -> bool {
 pub(crate) fn reminder_interval_ms(cwd: &Path, agent_dir: &Path) -> u64 {
     pa_core::settings::SettingsManager::create(cwd, agent_dir)
         .get_agent_inbox_reminder_interval_ms()
+}
+
+/// Resolve the frequency-based inbox routing configuration from settings.
+pub(crate) fn routing_config(
+    cwd: &Path,
+    agent_dir: &Path,
+) -> pa_core::session_engine::inbox::InboxRoutingConfig {
+    let settings = pa_core::settings::SettingsManager::create(cwd, agent_dir);
+    pa_core::session_engine::inbox::InboxRoutingConfig {
+        enabled: settings.get_agent_inbox_enabled(),
+        mode: settings.get_agent_inbox_mode(),
+        swarm_agent_threshold: settings.get_agent_inbox_swarm_agent_threshold(),
+        burst_threshold: settings.get_agent_inbox_burst_threshold(),
+        burst_window_ms: settings.get_agent_inbox_burst_window_ms(),
+    }
+}
+
+/// Record one inbox arrival in `engine.inbox_router` and report whether the
+/// queued wake row may inline 1-2 items (`true` in quiet `Auto` mode; `false`
+/// under explicit `Pull`, swarms `>= swarmAgentThreshold`, or bursts).
+pub(crate) fn record_arrival_allow_inline(engine: &AgentSessionEngine) -> bool {
+    let config = routing_config(&engine.cwd(), &engine.config.agent_dir);
+    let now_ms = pa_core::autonomous::now_millis();
+    engine
+        .inbox_router
+        .record_arrival(now_ms, config.burst_window_ms);
+    engine
+        .inbox_router
+        .allow_inline(now_ms, engine.active_agent_count(), &config)
+}
+
+/// Read-only check at wake-row delivery: whether the delivered wake row may
+/// inline 1-2 items and auto-mark them read, or must stay summary-only for
+/// `rlm.inbox.read()`.
+pub(crate) fn allow_inline_delivery(engine: &AgentSessionEngine) -> bool {
+    let config = routing_config(&engine.cwd(), &engine.config.agent_dir);
+    let now_ms = pa_core::autonomous::now_millis();
+    engine
+        .inbox_router
+        .allow_inline(now_ms, engine.active_agent_count(), &config)
 }
 
 /// The periodic unread reminder: while the session's inbox stays

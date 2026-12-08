@@ -1471,3 +1471,127 @@ fn print_inline_child_wakes_on_a_background_bash_completion() {
         "the child's row carries the finished exit code: {row}"
     );
 }
+
+/// The parent and child board cells for the inline-subagent board e2e: the
+/// parent claims and votes, the child posts/votes/tries to steal, and the
+/// parent reads the shared board back.
+fn board_parent_script() -> serde_json::Value {
+    serde_json::json!({
+        "responses": [
+            { "content": [
+                { "type": "toolCall", "name": "ipython",
+                  "arguments": { "code": concat!(
+                    "import json\n",
+                    "claim = await rlm.board.claim(\"lane\", ttl_s=60, note=\"parent owns it\")\n",
+                    "vote = await rlm.board.vote(\"ship\", \"green\")\n",
+                    "kid = await rlm.spawn(\"use the board\", name=\"kid\")\n",
+                    "open(\"board-parent.json\", \"w\").write(json.dumps({\"claim\": claim, \"vote\": vote}))\n",
+                    "print(\"CLAIMED\", claim[\"acquired\"])"
+                  ) } },
+            ] },
+            "WAITING",
+            { "content": [
+                { "type": "toolCall", "name": "ipython",
+                  "arguments": { "code": concat!(
+                    "import json\n",
+                    "read = await rlm.board.read(topic=\"ops\")\n",
+                    "tally = await rlm.board.tally(\"ship\", quorum=2)\n",
+                    "release = await rlm.board.release(\"lane\")\n",
+                    "open(\"board-parent-read.json\", \"w\").write(json.dumps({\"read\": read, \"tally\": tally, \"release\": release}))\n",
+                    "print(\"BOARD READ\", len(read[\"posts\"]), tally[\"total_voters\"])"
+                  ) } },
+            ] },
+            "COMBINED BOARD DONE",
+        ],
+        "repeatLastResponse": true,
+        "children": {
+            "kid": { "responses": [
+                { "content": [
+                    { "type": "toolCall", "name": "ipython",
+                      "arguments": { "code": concat!(
+                        "import json\n",
+                        "posted = await rlm.board.post(\"ops\", \"child checked in\", key=\"status\")\n",
+                        "steal = await rlm.board.claim(\"lane\", ttl_s=60)\n",
+                        "vote = await rlm.board.vote(\"ship\", \"green\")\n",
+                        "open(\"board-child.json\", \"w\").write(json.dumps({\"posted\": posted, \"steal\": steal, \"vote\": vote}))\n",
+                        "print(\"CHILD POSTED\")"
+                      ) } },
+                ] },
+                "kid finished",
+            ] },
+        },
+    })
+}
+
+/// `rlm.board` in print mode: the inline child and its parent — one
+/// process, two session trees' worth of kernels — share the same durable
+/// board: the child's post and vote reach the parent, the child cannot
+/// steal the parent's claim, and the board file lands in the parent's
+/// artifact dir.
+#[test]
+fn print_inline_subagents_share_the_swarm_board() {
+    let lane = lane();
+    let kernel = PrintLane::kernel_python();
+    let (stdout, stderr, code) = lane.run(
+        &["-p", "coordinate on the board"],
+        &board_parent_script(),
+        &kernel,
+        &[],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}\nstdout: {stdout}");
+    assert_eq!(stdout.trim_end(), "COMBINED BOARD DONE");
+
+    let parent_file = lane.parent_session_file();
+    let parent_id = Path::new(&parent_file)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .expect("the parent session id")
+        .to_string();
+
+    // The child's cell ran and recorded its receipts in the run's cwd.
+    let home = lane.home.path();
+    let child: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(home.join("board-child.json")).expect("child receipt"),
+    )
+    .expect("child receipt json");
+    assert_eq!(
+        child["steal"]["acquired"], false,
+        "the child could not steal the parent's claim: {child}"
+    );
+    let parent: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(home.join("board-parent.json")).expect("parent receipt"),
+    )
+    .expect("parent receipt json");
+    assert_eq!(parent["claim"]["acquired"], true);
+
+    // The parent's read turn saw the child's post and both votes.
+    let read: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(home.join("board-parent-read.json")).expect("parent read receipt"),
+    )
+    .expect("parent read receipt json");
+    let posts = read["read"]["posts"].as_array().expect("posts");
+    assert!(
+        posts
+            .iter()
+            .any(|post| post["message"] == "child checked in"),
+        "the parent sees the child's post: {read}"
+    );
+    assert_eq!(read["tally"]["counts"], serde_json::json!({ "green": 2 }));
+    assert_eq!(read["tally"]["quorum_met"], true);
+    assert_eq!(read["release"]["released"], true);
+
+    // The board file is the one durable document in the parent's artifact
+    // dir — the same path the daemon tree layout resolves.
+    let board_path = lane
+        .agent_dir
+        .join("session-artifacts")
+        .join(&parent_id)
+        .join("swarm-board.json");
+    let board: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&board_path)
+            .unwrap_or_else(|_| panic!("board file at {}", board_path.display())),
+    )
+    .expect("board json");
+    assert_eq!(board["votes"]["ship"].as_object().unwrap().len(), 2);
+    assert_eq!(board["claims"].as_object().unwrap().len(), 0, "released");
+}

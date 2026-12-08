@@ -11,8 +11,8 @@ use tokio::sync::Mutex;
 
 use super::daemon::{
     admit_session, attach_daemon_session, create_daemon_session, detach_daemon_session,
-    reserve_session_slot, resolve_session_mcp_servers, summary_str, DaemonAcpOptions,
-    DaemonAcpState, DaemonBinding, DaemonLink,
+    reserve_session_slot, resolve_attached_daemon_session, resolve_session_mcp_servers,
+    summary_str, DaemonAcpOptions, DaemonAcpState, DaemonBinding, DaemonLink,
 };
 use super::jsonrpc;
 use super::producer::FrameSink;
@@ -133,7 +133,10 @@ pub(super) async fn handle_session_load(
             admit_session(id, params, binding, Some(history), link, state, tx).await;
         }
         Err(error_response) => {
-            state.lock().await.session_new_in_flight = false;
+            let mut guard = state.lock().await;
+            guard.pending_load_active_session_id = None;
+            guard.session_new_in_flight = false;
+            drop(guard);
             let _ = tx.send(error_response);
         }
     }
@@ -144,7 +147,7 @@ pub(super) async fn handle_session_load(
 /// already serving the file), attach it, and read its stored conversation.
 /// Returns the session's binding; `admit_session` rebinds the connection
 /// once the admission succeeded. `Err` is the request's error response.
-async fn open_saved_session(
+pub(super) async fn open_saved_session(
     id: &Value,
     session_id: &str,
     params: &types::NewSessionParams,
@@ -199,21 +202,79 @@ async fn open_saved_session(
             .map_err(internal)?;
         return Ok((bound, history));
     }
-    let loaded = DaemonBinding {
+    let mut loaded = DaemonBinding {
         active_session_id,
         session_id: summary_str(&summary, "sessionId"),
         cwd: PathBuf::from(summary_str(&summary, "cwd")),
         client_owned: false,
         mcp_owner_id: bound.mcp_owner_id.clone(),
     };
-    attach_daemon_session(link, &loaded.active_session_id)
+    state.lock().await.pending_load_active_session_id = Some(loaded.active_session_id.clone());
+    if let Err(error) = attach_daemon_session(link, &loaded.active_session_id).await {
+        cleanup_failed_pending_load(link, state, &loaded.active_session_id, true).await;
+        return Err(internal(error));
+    }
+    let live_loaded_id = state
+        .lock()
         .await
-        .map_err(internal)?;
-    match fetch_history(link, &loaded.active_session_id).await {
-        Ok(history) => Ok((loaded, history)),
+        .pending_load_active_session_id
+        .clone()
+        .unwrap_or_else(|| loaded.active_session_id.clone());
+    match fetch_history(link, &live_loaded_id).await {
+        Ok(history) => {
+            if let Some(current) = state.lock().await.pending_load_active_session_id.clone() {
+                loaded.active_session_id = current;
+            }
+            Ok((loaded, history))
+        }
         Err(error) => {
-            detach_daemon_session(link, &loaded.active_session_id).await;
+            cleanup_failed_pending_load(link, state, &loaded.active_session_id, false).await;
             Err(internal(error))
+        }
+    }
+}
+
+/// Wait for any in-flight (including chained B -> C) re-host attaches for a
+/// failed `session/load` while keeping `pending_load_active_session_id` tracked
+/// so concurrent `session_binding` frames keep updating it, then clear the slot
+/// and detach the settled worker unless it is the connection's live bound
+/// worker (or, when `skip_if_unchanged`, the initial unattached worker).
+pub(super) async fn cleanup_failed_pending_load(
+    link: &Arc<DaemonLink>,
+    state: &Arc<Mutex<DaemonAcpState>>,
+    initial_active_session_id: &str,
+    skip_if_unchanged: bool,
+) {
+    loop {
+        let Some((detached, ())) = resolve_attached_daemon_session(state, |guard| {
+            let current = guard
+                .pending_load_active_session_id
+                .clone()
+                .unwrap_or_else(|| initial_active_session_id.to_string());
+            if (skip_if_unchanged && current == initial_active_session_id)
+                || current == guard.binding.active_session_id
+            {
+                guard.pending_load_active_session_id = None;
+                return None;
+            }
+            // Keep `pending_load_active_session_id` tracked across `detach`
+            // so any concurrent supersede (`B -> C`) while detaching is
+            // observed on re-check rather than dropped.
+            Some((current, ()))
+        })
+        .await
+        else {
+            return;
+        };
+        detach_daemon_session(link, &detached).await;
+        let mut guard = state.lock().await;
+        let unchanged = guard
+            .pending_load_active_session_id
+            .as_deref()
+            .is_none_or(|id| id == detached);
+        if unchanged {
+            guard.pending_load_active_session_id = None;
+            return;
         }
     }
 }

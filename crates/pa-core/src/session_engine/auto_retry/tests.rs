@@ -1091,3 +1091,325 @@ async fn a_401_on_a_subscription_retries_once_with_the_rotated_stored_token() {
     );
     assert_eq!(recoveries.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn auth_401_after_transient_retry_still_refreshes_once_and_recovers() {
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let recoveries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let events_for_emit = Arc::clone(&events);
+    let recoveries_for_seam = Arc::clone(&recoveries);
+    let mut recovery = move |_: &AssistantMessage| {
+        recoveries_for_seam.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { AuthRecovery::Retry }) as AuthRecoveryFuture
+    };
+    let message = run_turn_with_auto_retry(
+        &fast_policy(),
+        0,
+        None,
+        || {
+            let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                match attempt {
+                    0 => Ok(error_message(Some("server_error"), Some(503), None)),
+                    1 => Ok(error_message(Some("auth"), Some(401), None)),
+                    _ => Ok(ok_message()),
+                }
+            }
+        },
+        move |event| {
+            let events = Arc::clone(&events_for_emit);
+            async move {
+                events.lock().unwrap().push(event);
+                Ok(())
+            }
+        },
+        |_| async { true },
+        None,
+        Some(&mut recovery),
+    )
+    .await
+    .unwrap();
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+    assert_eq!(recoveries.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(message.stop_reason, StopReason::Stop);
+    let events = events.lock().unwrap();
+    assert_eq!(events.len(), 3, "expected 2 starts + 1 end: {events:?}");
+    assert!(matches!(
+        &events[0],
+        AutoRetryEvent::Start {
+            attempt: 1,
+            max_attempts: 3,
+            reason: RetryStartReason::Quick,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &events[1],
+        AutoRetryEvent::Start {
+            attempt: 2,
+            max_attempts: 3,
+            reason: RetryStartReason::Quick,
+            ..
+        }
+    ));
+    assert_eq!(
+        events[2],
+        AutoRetryEvent::End {
+            aborted: false,
+            success: true,
+            attempt: 2,
+            final_error: None,
+            restored_model: None,
+        }
+    );
+}
+
+#[tokio::test]
+async fn auth_401_refreshes_and_retries_when_max_retries_is_zero() {
+    let policy = ProviderRetryPolicy {
+        max_retries: 0,
+        ..fast_policy()
+    };
+
+    // First 401 refreshes and succeeds on the retried request.
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let recoveries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let events_for_emit = Arc::clone(&events);
+    let recoveries_for_seam = Arc::clone(&recoveries);
+    let mut recovery = move |_: &AssistantMessage| {
+        recoveries_for_seam.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { AuthRecovery::Retry }) as AuthRecoveryFuture
+    };
+    let message = run_turn_with_auto_retry(
+        &policy,
+        0,
+        None,
+        || {
+            let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                if attempt == 0 {
+                    Ok(error_message(Some("auth"), Some(401), None))
+                } else {
+                    Ok(ok_message())
+                }
+            }
+        },
+        move |event| {
+            let events = Arc::clone(&events_for_emit);
+            async move {
+                events.lock().unwrap().push(event);
+                Ok(())
+            }
+        },
+        |_| async { true },
+        None,
+        Some(&mut recovery),
+    )
+    .await
+    .unwrap();
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(recoveries.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(message.stop_reason, StopReason::Stop);
+    {
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 2, "expected 1 start + 1 end: {events:?}");
+        assert!(matches!(
+            &events[0],
+            AutoRetryEvent::Start {
+                attempt: 1,
+                max_attempts: 1,
+                reason: RetryStartReason::Quick,
+                ..
+            }
+        ));
+        assert_eq!(
+            events[1],
+            AutoRetryEvent::End {
+                aborted: false,
+                success: true,
+                attempt: 1,
+                final_error: None,
+                restored_model: None,
+            }
+        );
+    }
+
+    // Second consecutive 401 fails permanently without looping and keeps End(1) aligned with Start(1).
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let recoveries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let events_for_emit = Arc::clone(&events);
+    let recoveries_for_seam = Arc::clone(&recoveries);
+    let mut recovery = move |_: &AssistantMessage| {
+        recoveries_for_seam.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { AuthRecovery::Retry }) as AuthRecoveryFuture
+    };
+    let message = run_turn_with_auto_retry(
+        &policy,
+        0,
+        None,
+        || {
+            attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { Ok(error_message(Some("auth"), Some(401), None)) }
+        },
+        move |event| {
+            let events = Arc::clone(&events_for_emit);
+            async move {
+                events.lock().unwrap().push(event);
+                Ok(())
+            }
+        },
+        |_| async { true },
+        None,
+        Some(&mut recovery),
+    )
+    .await
+    .unwrap();
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(recoveries.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(message.stop_reason, StopReason::Error);
+    let events = events.lock().unwrap();
+    assert_eq!(events.len(), 2, "expected 1 start + 1 end: {events:?}");
+    assert!(matches!(
+        &events[0],
+        AutoRetryEvent::Start {
+            attempt: 1,
+            max_attempts: 1,
+            reason: RetryStartReason::Quick,
+            ..
+        }
+    ));
+    assert_eq!(
+        events[1],
+        AutoRetryEvent::End {
+            aborted: false,
+            success: false,
+            attempt: 1,
+            final_error: Some("provider down".to_string()),
+            restored_model: None,
+        }
+    );
+}
+
+/// An empty-reply failure (`incomplete_reply` kind) keeps its retry
+/// budget through [`MAX_EMPTY_REPLY_RETRIES`]: a reply that lands on the
+/// second or third retry settles the turn instead of failing it (the
+/// 01a20f87 incident: one retry gave up too early).
+#[tokio::test]
+async fn an_empty_reply_recovers_on_a_later_retry() {
+    use crate::session_engine::provider_retry::{
+        incomplete_reply_failure, MAX_EMPTY_REPLY_RETRIES,
+    };
+    let empty = || {
+        incomplete_reply_failure(
+            ok_message(),
+            "The model ended its reply with no visible answer",
+        )
+    };
+    for empties_before_success in 1..=MAX_EMPTY_REPLY_RETRIES {
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let events_for_emit = Arc::clone(&events);
+        let attempts_for_attempt = Arc::clone(&attempts);
+        let message = run_turn_with_auto_retry(
+            &fast_policy(),
+            0,
+            None,
+            move || {
+                let attempts = Arc::clone(&attempts_for_attempt);
+                async move {
+                    let at = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(if (at as u32) < empties_before_success {
+                        empty()
+                    } else {
+                        ok_message()
+                    })
+                }
+            },
+            move |event| {
+                let events = Arc::clone(&events_for_emit);
+                async move {
+                    events.lock().unwrap().push(event);
+                    Ok(())
+                }
+            },
+            |_| async { true },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            attempts.load(std::sync::atomic::Ordering::SeqCst),
+            empties_before_success as usize + 1
+        );
+        assert_eq!(message.stop_reason, StopReason::Stop);
+        let events = events.lock().unwrap().clone();
+        let starts = events
+            .iter()
+            .filter(|event| matches!(event, AutoRetryEvent::Start { .. }))
+            .count();
+        assert_eq!(starts, empties_before_success as usize);
+        assert!(matches!(
+            events.last(),
+            Some(AutoRetryEvent::End { success: true, .. })
+        ));
+    }
+}
+
+/// Persistent empty replies fail cleanly after the full budget: the
+/// final message settles as the turn's error with the incomplete-reply
+/// kind.
+#[tokio::test]
+async fn persistent_empty_replies_fail_after_the_full_budget() {
+    use crate::session_engine::provider_retry::{
+        incomplete_reply_failure, INCOMPLETE_REPLY_KIND, MAX_EMPTY_REPLY_RETRIES,
+    };
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let events_for_emit = Arc::clone(&events);
+    let attempts_for_attempt = Arc::clone(&attempts);
+    let message = run_turn_with_auto_retry(
+        &fast_policy(),
+        0,
+        None,
+        move || {
+            let attempts = Arc::clone(&attempts_for_attempt);
+            async move {
+                attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(incomplete_reply_failure(
+                    ok_message(),
+                    "The model ended its reply with no visible answer",
+                ))
+            }
+        },
+        move |event| {
+            let events = Arc::clone(&events_for_emit);
+            async move {
+                events.lock().unwrap().push(event);
+                Ok(())
+            }
+        },
+        |_| async { true },
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    // One failed attempt plus MAX_EMPTY_REPLY_RETRIES retries.
+    assert_eq!(
+        attempts.load(std::sync::atomic::Ordering::SeqCst),
+        MAX_EMPTY_REPLY_RETRIES as usize + 1
+    );
+    assert_eq!(message.stop_reason, StopReason::Error);
+    assert_eq!(
+        crate::session_engine::provider_retry::provider_stream_failure_kind(&message).as_deref(),
+        Some(INCOMPLETE_REPLY_KIND)
+    );
+    assert!(matches!(
+        events.lock().unwrap().last(),
+        Some(AutoRetryEvent::End { success: false, .. })
+    ));
+}

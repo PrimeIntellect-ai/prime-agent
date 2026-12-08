@@ -759,3 +759,88 @@ async fn a_retired_slot_refuses_the_heartbeat_withdrawal() {
         .is_none());
     assert_eq!(inbox.count().0, 1, "the retired store stayed untouched");
 }
+
+#[tokio::test]
+async fn corrupt_cron_store_surfaces_errors_on_worker_arms_without_clobbering() {
+    let dir = std::env::temp_dir().join(format!("pa-sched-corrupt-{}", uuid::Uuid::new_v4()));
+    let sessions_dir = dir.join("sessions");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    let worker = Arc::new(Worker::new(persisted_worker_config(&dir), None));
+    let created = worker
+        .dispatch(
+            "create",
+            &json!({
+                "cwd": dir.to_string_lossy(),
+                "sessionDir": sessions_dir.to_string_lossy(),
+            }),
+        )
+        .await;
+    assert!(created.success, "create failed: {created:?}");
+
+    let added = worker
+        .dispatch(
+            "cron_add",
+            &json!({ "prompt": "check build", "schedule": "every 10m" }),
+        )
+        .await;
+    assert!(added.success, "cron_add failed: {added:?}");
+    let job_id = added.data.as_ref().unwrap()["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let jobs_file = worker
+        .scheduled
+        .store()
+        .session_artifacts()
+        .into_iter()
+        .next()
+        .expect("registered session artifact")
+        .1;
+    let corrupt = b"{corrupt scheduled jobs";
+    std::fs::write(&jobs_file, corrupt).unwrap();
+
+    for (cmd, payload) in [
+        ("cron_list", json!({})),
+        ("heartbeats_list", json!({})),
+        (
+            "cron_add",
+            json!({ "prompt": "another", "schedule": "every 5m" }),
+        ),
+        ("cron_cancel", json!({ "jobId": job_id })),
+        (
+            "heartbeat_manage",
+            json!({
+                "activeSessionId": "hb-fire-session",
+                "jobId": job_id,
+                "action": "pause",
+            }),
+        ),
+        (
+            "heartbeat_get",
+            json!({ "activeSessionId": "hb-fire-session" }),
+        ),
+        (
+            "heartbeat_set",
+            json!({ "schedule": "every 5m", "prompt": "watch" }),
+        ),
+        (
+            "heartbeat_update",
+            json!({ "activeSessionId": "hb-fire-session", "action": "pause" }),
+        ),
+    ] {
+        let resp = worker.dispatch(cmd, &payload).await;
+        assert!(!resp.success, "{cmd} must fail closed: {resp:?}");
+        let err = resp.error.as_deref().unwrap_or_default();
+        assert!(
+            !err.contains("No cron job found") && !err.contains("No active heartbeat found"),
+            "{cmd} must surface store error, not missing-job error: {err}"
+        );
+    }
+
+    assert_eq!(
+        std::fs::read(&jobs_file).unwrap(),
+        corrupt,
+        "corrupt scheduled-jobs.json must stay untouched across all worker arms"
+    );
+}

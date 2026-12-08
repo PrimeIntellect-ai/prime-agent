@@ -18,6 +18,28 @@ use crate::cron::{
 const LOCK_STALE_MS: u64 = 30_000;
 
 impl AgentCronJobStore {
+    pub(crate) fn try_read_jobs(&self) -> anyhow::Result<Vec<AgentCronJob>> {
+        Ok(self
+            .try_read_states()?
+            .into_iter()
+            .flat_map(|state| state.jobs)
+            .collect())
+    }
+
+    pub(crate) fn try_read_states(&self) -> anyhow::Result<Vec<CronJobsState>> {
+        if self.session_artifact_mode {
+            let paths: Vec<PathBuf> = self
+                .session_artifact_files
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .values()
+                .cloned()
+                .collect();
+            return paths.iter().map(|path| try_read_jobs_state(path)).collect();
+        }
+        Ok(vec![try_read_jobs_state(&self.require_file_path())?])
+    }
+
     pub(crate) fn read_jobs(&self) -> Vec<AgentCronJob> {
         self.read_states()
             .into_iter()
@@ -27,11 +49,14 @@ impl AgentCronJobStore {
 
     pub(crate) fn read_states(&self) -> Vec<CronJobsState> {
         if self.session_artifact_mode {
-            let files = self
+            let paths: Vec<PathBuf> = self
                 .session_artifact_files
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            return files.values().map(|path| read_jobs_state(path)).collect();
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .values()
+                .cloned()
+                .collect();
+            return paths.iter().map(|path| read_jobs_state(path)).collect();
         }
         vec![read_jobs_state(&self.require_file_path())]
     }
@@ -50,30 +75,48 @@ impl AgentCronJobStore {
         } else {
             vec![self.require_file_path()]
         };
-        let previous_heartbeats = Self::heartbeat_catalog_signature(&self.read_jobs());
-        let mut changed = false;
+        let mut heartbeat_changed = false;
         let dispatches = with_state_locks(&paths, || {
-            let mut dispatches = Vec::new();
+            let mut states: Vec<(&PathBuf, CronJobsState, String)> =
+                Vec::with_capacity(paths.len());
             for path in &paths {
-                let mut state = read_jobs_state(path);
-                let before = serde_json::to_string(&state).unwrap_or_default();
-                dispatches.extend(mutator(&mut state));
-                if serde_json::to_string(&state).unwrap_or_default() != before {
-                    write_jobs_state(path, &state)?;
+                let state = try_read_jobs_state(path)?;
+                let before = serde_json::to_string(&state)?;
+                states.push((path, state, before));
+            }
+            let previous_jobs: Vec<AgentCronJob> = states
+                .iter()
+                .flat_map(|(_, state, _)| state.jobs.iter().cloned())
+                .collect();
+            let previous_heartbeats = Self::heartbeat_catalog_signature(&previous_jobs);
+            let mut changed = false;
+            let mut dispatches = Vec::new();
+            for (path, state, before) in &mut states {
+                dispatches.extend(mutator(state));
+                if serde_json::to_string(&*state)? != *before {
+                    write_jobs_state(path, state)?;
                     changed = true;
                 }
+            }
+            if changed {
+                let next_jobs: Vec<AgentCronJob> = states
+                    .iter()
+                    .flat_map(|(_, state, _)| state.jobs.iter().cloned())
+                    .collect();
+                heartbeat_changed =
+                    Self::heartbeat_catalog_signature(&next_jobs) != previous_heartbeats;
             }
             Ok::<_, anyhow::Error>(dispatches)
         })
         .ok_or_else(|| anyhow::anyhow!("cron jobs state lock not acquired; skipped"))??;
-        if changed && Self::heartbeat_catalog_signature(&self.read_jobs()) != previous_heartbeats {
+        if heartbeat_changed {
             self.notify_heartbeat_change();
         }
         Ok(dispatches)
     }
 
     pub(crate) fn write_jobs(&self, jobs: &[AgentCronJob]) -> anyhow::Result<()> {
-        let previous_heartbeats = Self::heartbeat_catalog_signature(&self.read_jobs());
+        let previous_heartbeats = Self::heartbeat_catalog_signature(&self.try_read_jobs()?);
         if self.session_artifact_mode {
             self.write_jobs_session_artifacts(jobs)?;
         } else {
@@ -83,7 +126,7 @@ impl AgentCronJobStore {
             })
             .ok_or_else(|| anyhow::anyhow!("cron jobs state lock not acquired; skipped"))??;
         }
-        if Self::heartbeat_catalog_signature(&self.read_jobs()) != previous_heartbeats {
+        if Self::heartbeat_catalog_signature(&self.try_read_jobs()?) != previous_heartbeats {
             self.notify_heartbeat_change();
         }
         Ok(())
@@ -294,40 +337,55 @@ pub(crate) fn with_state_locks<T>(paths: &[PathBuf], action: impl FnOnce() -> T)
     Some(result)
 }
 
+pub(crate) fn try_read_jobs_state(path: &Path) -> anyhow::Result<CronJobsState> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(CronJobsState::default());
+        }
+        Err(error) => {
+            return Err(anyhow::Error::new(error).context(format!(
+                "failed to read cron jobs state: {}",
+                path.display()
+            )));
+        }
+    };
+    let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|error| {
+        anyhow::Error::new(error).context(format!(
+            "failed to parse cron jobs state: {}",
+            path.display()
+        ))
+    })?;
+    if !parsed.is_object() {
+        anyhow::bail!(
+            "failed to parse cron jobs state: {} (expected JSON object)",
+            path.display()
+        );
+    }
+    serde_json::from_value::<CronJobsState>(parsed).map_err(|error| {
+        anyhow::Error::new(error).context(format!(
+            "failed to parse cron jobs state: {}",
+            path.display()
+        ))
+    })
+}
+
 pub(crate) fn read_jobs_state(path: &Path) -> CronJobsState {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return CronJobsState::default();
-    };
-    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return CronJobsState::default();
-    };
-    CronJobsState {
-        jobs: parsed
-            .get("jobs")
-            .and_then(|jobs| jobs.as_array())
-            .map(|jobs| {
-                jobs.iter()
-                    .filter_map(|job| serde_json::from_value::<AgentCronJob>(job.clone()).ok())
-                    .collect()
-            })
-            .unwrap_or_default(),
-        dispatches: parsed
-            .get("dispatches")
-            .and_then(|dispatches| dispatches.as_array())
-            .map(|dispatches| {
-                dispatches
-                    .iter()
-                    .filter_map(|dispatch| {
-                        serde_json::from_value::<AgentCronDispatchRecord>(dispatch.clone()).ok()
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
+    match try_read_jobs_state(path) {
+        Ok(state) => state,
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                path = %path.display(),
+                "failed to read cron jobs state; treating as empty for read-only listing"
+            );
+            CronJobsState::default()
+        }
     }
 }
 
 fn write_jobs_file(path: &Path, jobs: &[AgentCronJob], merge_current: bool) -> anyhow::Result<()> {
-    let current = read_jobs_state(path);
+    let current = try_read_jobs_state(path)?;
     let jobs = if merge_current {
         merge_fresh_jobs(current.jobs, jobs.to_vec())
     } else {
@@ -390,5 +448,61 @@ mod tests {
             Some(0o600),
             "the durable write keeps the private mode"
         );
+    }
+
+    #[test]
+    fn try_read_jobs_state_returns_default_only_when_missing_or_empty_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.json");
+        assert_eq!(
+            try_read_jobs_state(&missing).unwrap(),
+            CronJobsState::default()
+        );
+
+        let empty_obj = dir.path().join("empty.json");
+        std::fs::write(&empty_obj, "{}").unwrap();
+        assert_eq!(
+            try_read_jobs_state(&empty_obj).unwrap(),
+            CronJobsState::default()
+        );
+
+        let jobs_only = dir.path().join("jobs-only.json");
+        std::fs::write(&jobs_only, r#"{"jobs":[]}"#).unwrap();
+        assert_eq!(
+            try_read_jobs_state(&jobs_only).unwrap(),
+            CronJobsState::default()
+        );
+    }
+
+    #[test]
+    fn try_read_jobs_state_rejects_io_errors_and_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let unreadable = dir.path().join("as-dir.json");
+        std::fs::create_dir(&unreadable).unwrap();
+        assert!(try_read_jobs_state(&unreadable).is_err());
+
+        for (name, payload) in [
+            ("malformed.json", "{not valid json"),
+            ("empty.json", ""),
+            ("array.json", "[]"),
+            ("null.json", "null"),
+            ("bad-jobs-type.json", r#"{"jobs":"oops"}"#),
+            (
+                "corrupt-job.json",
+                r#"{"jobs":[{"id":"broken"}],"dispatches":[]}"#,
+            ),
+            (
+                "corrupt-dispatch.json",
+                r#"{"jobs":[],"dispatches":[{"id":"broken"}]}"#,
+            ),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, payload).unwrap();
+            assert!(
+                try_read_jobs_state(&path).is_err(),
+                "{name} ({payload}) must fail closed"
+            );
+        }
     }
 }

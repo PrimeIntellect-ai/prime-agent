@@ -1,0 +1,1 @@
+- Fixed the TUI dropping the second of two identical characters arriving in one read (dictation, IME commits, SSH key repeat, or programmatic terminal writes) by moving kitty printable-twin deduplication into the Unix byte parser and probing WezTerm instead of assuming kitty keyboard support.

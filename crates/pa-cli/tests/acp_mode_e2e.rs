@@ -411,9 +411,12 @@ fn acp_prompt_stream_completion_envelope_and_stop_reason_match_ts() {
     assert!(shapes.contains(&terminal), "shapes: {shapes:?}");
     assert_eq!(shapes.last(), Some(&terminal));
 
-    assert_eq!(
-        prompt_response["result"],
-        json!({ "stopReason": "end_turn" })
+    assert_end_turn(&prompt_response);
+    assert!(
+        prompt_response["result"]["usage"]["totalTokens"]
+            .as_u64()
+            .is_some_and(|tokens| tokens > 0),
+        "prompt response should carry aggregated usage: {prompt_response}"
     );
 
     let mut sequences: Vec<u64> = Vec::new();
@@ -2007,10 +2010,7 @@ fn acp_compact_command_publishes_the_compaction_meta_and_end_turn() {
         meta["phase"] == "responseBoundary" && meta["terminalQuiescenceExpected"] == true
     });
     assert!(boundary, "updates: {updates:?}");
-    assert_eq!(
-        prompt_response["result"],
-        json!({ "stopReason": "end_turn" })
-    );
+    assert_end_turn(&prompt_response);
 }
 
 #[test]
@@ -2069,10 +2069,7 @@ fn acp_goal_command_publishes_goal_meta_and_runs_the_continuation() {
         .collect();
     assert!(streamed.contains("GOAL-PROGRESS"), "updates: {updates:?}");
     assert!(streamed.contains("WRAP-UP"), "updates: {updates:?}");
-    assert_eq!(
-        prompt_response["result"],
-        json!({ "stopReason": "end_turn" })
-    );
+    assert_end_turn(&prompt_response);
 }
 
 #[test]
@@ -2123,8 +2120,8 @@ fn acp_autonomous_token_limit_maps_to_max_tokens_stop_reason() {
     assert_eq!(quiescence["outstandingSubagents"], 0);
 
     assert_eq!(
-        prompt_response["result"],
-        json!({ "stopReason": "max_tokens" })
+        prompt_response["result"]["stopReason"], "max_tokens",
+        "prompt response: {prompt_response}"
     );
 }
 
@@ -2156,24 +2153,21 @@ fn acp_autonomous_disabled_reports_end_turn_without_accounting() {
             "no autonomous meta"
         );
     }
-    assert_eq!(
-        prompt_response["result"],
-        json!({ "stopReason": "end_turn" })
-    );
+    assert_end_turn(&prompt_response);
 }
 
 #[test]
-fn acp_truncated_final_response_retries_then_fails_the_turn() {
-    // A final reply cut off at the provider's output-token cap never ends
-    // the turn as its answer: it is retried once, and a second cut-off
-    // fails the prompt with an error instead of a stop reason. The stop
-    // reason stays per-turn: the following /compact prompt runs no model
-    // call and resolves end_turn.
+fn acp_truncated_final_response_maps_to_max_tokens_stop_reason() {
+    // Issue #3363: a turn whose final assistant message stopped at the
+    // provider's output-token cap settles in one model call (no retry, no
+    // -32603 error) and resolves with max_tokens, not end_turn; and the
+    // stop reason is per-turn — the following /compact prompt runs no model
+    // call (the faux session is short, so it skips), so it must not inherit
+    // the truncated turn's length.
     let script = json!({
         "engine": "faux",
         "responses": [
             { "text": "half an answer", "stopReason": "length" },
-            { "text": "half an answer again", "stopReason": "length" },
             { "text": "never reached" },
         ],
     });
@@ -2191,23 +2185,27 @@ fn acp_truncated_final_response_retries_then_fails_the_turn() {
         "session/prompt",
         &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "write a long essay" }] }),
     );
-    let (prompt_response, _) = client.wait_response(prompt, TIMEOUT);
+    let (prompt_response, updates) = client.wait_response(prompt, TIMEOUT);
     assert_eq!(
-        prompt_response["error"]["code"], -32603,
+        prompt_response["result"]["stopReason"], "max_tokens",
         "the turn's response envelope: {prompt_response}"
     );
-    assert!(prompt_response["error"]["data"]["details"]
-        .as_str()
-        .is_some_and(|details| details.contains("cut off at its output limit")));
+    let streamed: String = updates
+        .iter()
+        .filter(|update| update["params"]["update"]["sessionUpdate"] == "agent_message_chunk")
+        .filter_map(|update| update["params"]["update"]["content"]["text"].as_str())
+        .collect();
+    assert_eq!(streamed, "half an answer");
 
     let slash = client.request(
         "session/prompt",
         &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "/compact" }] }),
     );
     let (slash_response, _) = client.wait_response(slash, TIMEOUT);
-    assert_eq!(
-        slash_response["result"],
-        json!({ "stopReason": "end_turn" })
+    assert_end_turn(&slash_response);
+    assert!(
+        slash_response["result"].get("usage").is_none(),
+        "model-less slash turn should not inherit prior turn usage: {slash_response}"
     );
 }
 
@@ -2296,8 +2294,7 @@ fn acp_daemon_attached_reports_autonomous_accounting_and_limit_stop_reason() {
     );
     let (prompt_response, updates) = client.wait_response(prompt, Duration::from_mins(2));
     assert_eq!(
-        prompt_response["result"],
-        json!({ "stopReason": "max_turn_requests" }),
+        prompt_response["result"]["stopReason"], "max_turn_requests",
         "the turn limit maps to the TS stop reason: {prompt_response}"
     );
     let accounted = updates.iter().find_map(|update| {
@@ -2321,7 +2318,10 @@ fn acp_daemon_attached_reports_autonomous_accounting_and_limit_stop_reason() {
     );
     let close = client.request("session/close", &json!({ "sessionId": session_id }));
     let (close_response, _) = client.wait_response(close, Duration::from_mins(1));
-    assert_eq!(close_response["result"], json!({}));
+    assert!(
+        close_response["result"].is_object(),
+        "close response: {close_response}"
+    );
     drop(client);
 }
 
@@ -2398,8 +2398,8 @@ fn acp_daemon_attached_forwards_cli_session_options() {
     );
     let (turn_response, _) = client.wait_response(turn, Duration::from_mins(2));
     assert_eq!(
-        turn_response["result"],
-        json!({ "stopReason": "max_turn_requests" })
+        turn_response["result"]["stopReason"], "max_turn_requests",
+        "turn response: {turn_response}"
     );
     drop(client);
 }
@@ -2610,11 +2610,7 @@ fn acp_overflow_recovery_compacts_and_retries_the_turn() {
         }),
     );
     let (prompt_response, updates) = client.wait_response(prompt, TIMEOUT);
-    assert_eq!(
-        prompt_response["result"],
-        json!({ "stopReason": "end_turn" }),
-        "the retry recovered the turn: {prompt_response}"
-    );
+    assert_end_turn(&prompt_response);
     let metas = compaction_metas(&updates);
     assert_eq!(metas.len(), 1, "one compaction meta: {metas:?}");
     assert_eq!(metas[0]["summary"], "the summary");
@@ -2676,11 +2672,7 @@ fn acp_overflow_recovery_recovers_from_the_live_413_body() {
         }),
     );
     let (prompt_response, updates) = client.wait_response(prompt, TIMEOUT);
-    assert_eq!(
-        prompt_response["result"],
-        json!({ "stopReason": "end_turn" }),
-        "the retry recovered the turn: {prompt_response}"
-    );
+    assert_end_turn(&prompt_response);
     let metas = compaction_metas(&updates);
     assert_eq!(metas.len(), 1, "one compaction meta: {metas:?}");
     assert_eq!(metas[0]["summary"], "the summary");
@@ -2817,10 +2809,7 @@ fn acp_prompt_settles_after_rlm_quiescence() {
         updates.is_empty(),
         "the terminal frame is the last notification before the response: {updates:?}"
     );
-    assert_eq!(
-        prompt_response["result"],
-        json!({ "stopReason": "end_turn" })
-    );
+    assert_end_turn(&prompt_response);
 }
 
 /// The bash quiescence observation (the eval harness's `terminalQuiescence`
@@ -2880,10 +2869,7 @@ fn acp_prompt_reports_outstanding_background_bash_jobs() {
         "the terminal quiescence never reported the live background job: {terminal}"
     );
     let (prompt_response, _) = client.wait_response(prompt, TIMEOUT);
-    assert_eq!(
-        prompt_response["result"],
-        json!({ "stopReason": "end_turn" })
-    );
+    assert_end_turn(&prompt_response);
 
     // The job finishes and its `[bash-done]` wake is consumed by the session
     // (the "notice seen" turn can only follow the notice).
@@ -2917,10 +2903,7 @@ fn acp_prompt_reports_outstanding_background_bash_jobs() {
         "the quiet turn's terminal quiescence still reported background work: {quiet_terminal}"
     );
     let (quiet_response, updates) = client.wait_response(quiet, TIMEOUT);
-    assert_eq!(
-        quiet_response["result"],
-        json!({ "stopReason": "end_turn" })
-    );
+    assert_end_turn(&quiet_response);
     assert!(
         updates.iter().all(|frame| {
             let meta = update_meta(frame);
@@ -2928,6 +2911,189 @@ fn acp_prompt_reports_outstanding_background_bash_jobs() {
                 || meta["quiescence"]["outstandingBackgroundJobs"] == 0
         }),
         "every terminal frame must report a quiet bash lane: {updates:?}"
+    );
+}
+
+/// T-0307: an ACP prompt turn that awaits a handle launched in an earlier
+/// prompt turn must keep running until the model answers — a background
+/// bash-completion wake row queued mid-turn (the split-turn await
+/// pattern's wake) must never cut the turn at its post-tool-call boundary
+/// and settle the prompt `end_turn` over a tool-call-only final message
+/// (the empty `root_reply` the live traces showed).
+///
+/// The lane: prompt 1 launches two detached jobs — `h` (5.5s, awaited in
+/// prompt 2) and `other` (3.5s, never read). Prompt 2's model re-awaits
+/// `h`; the kernel's fixed one-second bounded-await window degrades that
+/// first await, and the model then streams a five-second-delayed re-await
+/// response. Both `other`'s completion and `h`'s own land inside that
+/// streaming delay (never inside a waiting cell — a queued wakeable row
+/// detaches the next awaiting cell, the cascade the naive lane hits), so
+/// `other`'s wake row sits on the steering lane while the turn still
+/// runs, and the re-await begins only after `h` finished, so its result
+/// settles under this prompt's stream. The turn-stop probe must skip
+/// that background row, so the turn runs to its scripted text answer and
+/// the wake delivers at the turn's natural end instead.
+///
+/// Both wake routes run the same lane: the DEFAULT agent inbox (a bash
+/// completion queues as the coalesced `inbox:arrival` row, held by the
+/// 30 s success hold before it delivers) and the inbox-off kill switch
+/// (the direct full-row `kernel:notice` steer).
+fn run_split_turn_bash_await_lane(settings: Option<Value>, wake_custom_type: &str) {
+    let Some(kernel_python) = kernel_python() else {
+        return;
+    };
+    let script = json!({
+        "engine": "faux",
+        "responses": [
+            { "content": [ { "type": "toolCall", "name": "python_repl", "arguments": { "code":
+                "from rlm import bash\nh = bash('sleep 5.5; echo SPLIT_DONE')\nother = bash('sleep 3.5; echo OTHER_DONE')\nprint('launched', h.running, other.running)" } } ] },
+            { "text": "turn one done" },
+            { "content": [ { "type": "toolCall", "name": "python_repl", "arguments": { "code":
+                "r = await h\nprint('GOT', r.output)" } } ] },
+            { "content": [ { "type": "toolCall", "name": "python_repl", "arguments": { "code":
+                "r = await h\nprint('GOT', r.output)" } } ], "delayMs": 5000 },
+            { "text": "turn two done" },
+        ],
+        "repeatLastResponse": true,
+    });
+    let home = tempfile::TempDir::new().unwrap();
+    let socket = home.path().join("daemon.sock");
+    std::fs::write(home.path().join("worker-script.json"), script.to_string()).unwrap();
+    // The settings file is optional: `None` keeps the agent inbox on (the
+    // default — both completions queue as one coalesced inbox arrival
+    // row); the kill switch (`agentInbox.enabled: false`) restores the
+    // direct full-row steering the `[bash-done]` wake rides instead.
+    std::fs::create_dir_all(home.path().join(".prime/agent")).unwrap();
+    if let Some(settings) = settings {
+        std::fs::write(
+            home.path().join(".prime/agent/settings.json"),
+            settings.to_string(),
+        )
+        .unwrap();
+    }
+    let child = daemon_attached_command(home.path(), &socket, &["--mode", "acp"])
+        .env("PRIME_AGENT_KERNEL_PYTHON", &kernel_python)
+        // Pin the agent dir inside the sandbox home: an ambient
+        // `PRIME_AGENT_CODING_AGENT_DIR` would otherwise point the daemon's
+        // settings reads (the kill switch lane below) outside the tempdir.
+        .env(
+            "PRIME_AGENT_CODING_AGENT_DIR",
+            home.path().join(".prime/agent"),
+        )
+        .spawn()
+        .expect("binary present");
+    let mut client = AcpChild::wrap(child, Some(home), socket.clone());
+    let init = client.request("initialize", &initialize_params());
+    let _ = client.wait_response(init, TIMEOUT);
+    let session_id = new_session(&mut client);
+    let active_session_id = live_sessions(&socket).remove(0)["activeSessionId"]
+        .as_str()
+        .expect("the session id")
+        .to_string();
+
+    let p1 = client.request(
+        "session/prompt",
+        &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "start the jobs" }] }),
+    );
+    let (r1, _) = client.wait_response(p1, TIMEOUT);
+    assert_end_turn(&r1);
+
+    let p2 = client.request(
+        "session/prompt",
+        &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "now await it" }] }),
+    );
+    let (r2, updates) = client.wait_response(p2, TIMEOUT);
+    assert_end_turn(&r2);
+    // The await's result must land under this prompt's stream.
+    let awaited_result = updates.iter().any(|frame| {
+        update_meta(frame)["promptTurnId"] == 2
+            && frame["params"]["update"]["sessionUpdate"] == "tool_call_update"
+            && frame["params"]["update"]["status"] == "completed"
+            && frame["params"]["update"]["content"]
+                .to_string()
+                .contains("SPLIT_DONE")
+    });
+    assert!(
+        awaited_result,
+        "the split-turn await's result never reached prompt 2: {updates:?}"
+    );
+
+    // The prompt's own turn must have run to the model's text answer: the
+    // last assistant message before the background wake row delivered
+    // (the inbox notice row, or the `[bash-done]` custom row with the
+    // inbox off) carries text, not a bare tool call. The wake row only
+    // delivers at the turn's natural end — the default lane's success
+    // hold keeps it queued for a while, so poll for it.
+    let messages = {
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        loop {
+            let messages = daemon_request(
+                &socket,
+                "get_messages",
+                &json!({ "type": "get_messages", "activeSessionId": active_session_id }),
+            )["data"]["messages"]
+                .as_array()
+                .expect("the message rows")
+                .clone();
+            let prompt_row = messages
+                .iter()
+                .position(|message| {
+                    message["role"] == "user"
+                        && message["content"].to_string().contains("now await it")
+                })
+                .expect("the prompt 2 user row");
+            let wake_row = messages[prompt_row + 1..]
+                .iter()
+                .position(|message| {
+                    message["role"] == "custom" && message["customType"] == wake_custom_type
+                })
+                .map(|offset| prompt_row + 1 + offset);
+            if let Some(wake_row) = wake_row {
+                break (messages, prompt_row, Some(wake_row));
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the background wake row ({wake_custom_type}) never delivered after the prompt's turn"
+            );
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    };
+    let (messages, prompt_row, wake_row) = messages;
+    let turn_rows = &messages[prompt_row + 1..wake_row.expect("polled until present")];
+    let last_assistant = turn_rows
+        .iter()
+        .rev()
+        .find(|message| message["role"] == "assistant")
+        .expect("an assistant message inside the prompt's turn");
+    let has_text = last_assistant["content"].as_array().is_some_and(|blocks| {
+        blocks.iter().any(|block| {
+            block["type"] == "text"
+                && block["text"]
+                    .as_str()
+                    .is_some_and(|text| !text.trim().is_empty())
+        })
+    });
+    assert!(
+        has_text,
+        "the prompt's turn settled over a tool-call-only final message (empty root reply): {last_assistant}"
+    );
+}
+
+/// The default route: the agent inbox stays on (no settings file at
+/// all), so both bash completions queue as one coalesced `inbox:arrival`
+/// steering row — the row the turn-stop probe must learn to skip.
+#[test]
+fn acp_prompt_survives_a_split_turn_bash_await() {
+    run_split_turn_bash_await_lane(None, "inbox_notice");
+}
+
+/// The kill-switch route: with the agent inbox off, the completion rides
+/// the direct full-row `kernel:notice` steering row instead.
+#[test]
+fn acp_prompt_survives_a_split_turn_bash_await_inbox_off() {
+    run_split_turn_bash_await_lane(
+        Some(json!({ "agentInbox": { "enabled": false } })),
+        "async_bash_completion",
     );
 }
 
@@ -3518,6 +3684,583 @@ fn acp_rapid_thinking_text_toolcall_burst_preserves_all_streamed_bytes() {
     assert_eq!(
         text_msg2, FOLLOWUP,
         "follow-up assistant reply must arrive intact: {updates:?}"
+    );
+    drop(client);
+}
+
+/// Validate a `_meta["ai.prime.acp/semantic-edges-v1"]` payload strictly
+/// against `verifiers/v1/semantic.py` (`SemanticEdgeSet` + `SemanticEdge` with
+/// `extra="forbid"`, `ACP_REQUEST_ID_PATTERN`, `EDGE_TYPE_PATTERN`, no self
+/// edges, no duplicate `(source_request_id, target_request_id, type)`).
+fn assert_verifiers_semantic_edges_schema(edge_set: &Value) -> Vec<(String, String, String)> {
+    let obj = edge_set
+        .as_object()
+        .expect("semantic-edges-v1 payload must be an object");
+    assert_eq!(
+        obj.len(),
+        1,
+        "SemanticEdgeSet extra=forbid allows only `edges`: {edge_set}"
+    );
+    let edges = obj
+        .get("edges")
+        .and_then(Value::as_array)
+        .expect("SemanticEdgeSet.edges must be an array");
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(edges.len());
+    for edge in edges {
+        let edge_obj = edge.as_object().expect("SemanticEdge must be an object");
+        assert_eq!(
+            edge_obj.len(),
+            3,
+            "SemanticEdge extra=forbid allows only source_request_id, target_request_id, type: {edge}"
+        );
+        let source = edge_obj
+            .get("source_request_id")
+            .and_then(Value::as_str)
+            .expect("source_request_id string");
+        let target = edge_obj
+            .get("target_request_id")
+            .and_then(Value::as_str)
+            .expect("target_request_id string");
+        let edge_type = edge_obj
+            .get("type")
+            .and_then(Value::as_str)
+            .expect("type string");
+        assert!(
+            pa_core::session_engine::semantic_edges::is_valid_acp_id(source),
+            "invalid source_request_id: {source}"
+        );
+        assert!(
+            pa_core::session_engine::semantic_edges::is_valid_acp_id(target),
+            "invalid target_request_id: {target}"
+        );
+        assert_ne!(
+            source, target,
+            "semantic edge cannot be a self-edge: {edge}"
+        );
+        assert!(
+            !edge_type.is_empty()
+                && edge_type.len() <= 128
+                && edge_type.as_bytes()[0].is_ascii_alphabetic()
+                && edge_type
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-')),
+            "invalid edge type: {edge_type}"
+        );
+        let identity = (
+            source.to_string(),
+            target.to_string(),
+            edge_type.to_string(),
+        );
+        assert!(
+            seen.insert(identity.clone()),
+            "duplicate semantic edge: {identity:?}"
+        );
+        out.push(identity);
+    }
+    out
+}
+
+#[test]
+fn acp_usage_update_prompt_usage_and_semantic_edges_in_no_session_mode() {
+    let script = json!({
+        "engine": "faux",
+        "responses": ["FIRST-TURN", "SECOND-TURN"],
+    });
+    let mut client = AcpChild::spawn(&["--mode", "acp", "--no-session"], &script);
+    let session_id = initialize_and_new_session(&mut client);
+
+    // Turn 1: emits `usage_update` and attaches `usage` on `session/prompt`.
+    let prompt1 = client.request(
+        "session/prompt",
+        &json!({
+            "sessionId": session_id,
+            "prompt": [{ "type": "text", "text": "turn one" }],
+        }),
+    );
+    let (resp1, updates1) = client.wait_response(prompt1, TIMEOUT);
+    assert_end_turn(&resp1);
+    let usage_updates1: Vec<&Value> = updates1
+        .iter()
+        .filter(|frame| frame["params"]["update"]["sessionUpdate"] == "usage_update")
+        .collect();
+    assert_eq!(
+        usage_updates1.len(),
+        1,
+        "one usage_update per assistant message: {updates1:?}"
+    );
+    let u1 = &usage_updates1[0]["params"]["update"];
+    assert!(u1["used"].as_u64().unwrap_or(0) > 0, "used > 0: {u1}");
+    assert_eq!(u1["size"], 128_000, "faux context window: {u1}");
+    assert_eq!(u1["cost"]["currency"], "USD", "cost currency: {u1}");
+    assert!(u1["cost"]["amount"].as_f64().is_some(), "cost amount: {u1}");
+
+    let prompt_usage1 = &resp1["result"]["usage"];
+    assert!(prompt_usage1["inputTokens"].as_u64().unwrap_or(0) > 0);
+    assert!(prompt_usage1["outputTokens"].as_u64().unwrap_or(0) > 0);
+    assert!(prompt_usage1["cachedReadTokens"].is_u64());
+    assert!(prompt_usage1["cachedWriteTokens"].is_u64());
+    assert!(
+        prompt_usage1["totalTokens"].as_u64().unwrap_or(0)
+            >= prompt_usage1["inputTokens"].as_u64().unwrap_or(0)
+                + prompt_usage1["outputTokens"].as_u64().unwrap_or(0)
+    );
+
+    // Turn 2: emits another `usage_update`, attaches `usage`, and exports a
+    // `continuation` semantic edge even in `--no-session` mode.
+    let prompt2 = client.request(
+        "session/prompt",
+        &json!({
+            "sessionId": session_id,
+            "prompt": [{ "type": "text", "text": "turn two" }],
+        }),
+    );
+    let (resp2, updates2) = client.wait_response(prompt2, TIMEOUT);
+    assert_end_turn(&resp2);
+    let usage_updates2: Vec<&Value> = updates2
+        .iter()
+        .filter(|frame| frame["params"]["update"]["sessionUpdate"] == "usage_update")
+        .collect();
+    assert_eq!(usage_updates2.len(), 1);
+    let edge_set2 = &resp2["result"]["_meta"]["ai.prime.acp/semantic-edges-v1"];
+    let edges2 = assert_verifiers_semantic_edges_schema(edge_set2);
+    assert_eq!(edges2.len(), 1, "one continuation edge: {edges2:?}");
+    assert_eq!(edges2[0].2, "continuation");
+
+    // `session/close` also exports `_meta["ai.prime.acp/semantic-edges-v1"]`.
+    let close = client.request("session/close", &json!({ "sessionId": session_id }));
+    let (close_resp, _) = client.wait_response(close, TIMEOUT);
+    let close_edge_set = &close_resp["result"]["_meta"]["ai.prime.acp/semantic-edges-v1"];
+    let close_edges = assert_verifiers_semantic_edges_schema(close_edge_set);
+    assert_eq!(
+        close_edges, edges2,
+        "session/close carries the cumulative semantic edge set"
+    );
+    drop(client);
+}
+
+/// Real HTTP provider interception test (no faux script): verifies that
+/// `X-ACP-Model-Request-ID` and `X-ACP-Agent-Session-ID` headers ride the wire
+/// on every provider request in ACP `--no-session` mode, that `usage_update`
+/// and `session/prompt.usage` report exact provider token/cost counts, and
+/// that `_meta["ai.prime.acp/semantic-edges-v1"]` correlates directly to the
+/// intercepted HTTP request IDs.
+#[test]
+fn acp_http_interception_headers_usage_and_semantic_edges_correlate() {
+    use std::io::Read as _;
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+    let addr = listener.local_addr().unwrap();
+    let captured_headers: Arc<Mutex<Vec<std::collections::HashMap<String, String>>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let captured_bg = Arc::clone(&captured_headers);
+
+    let server_thread = std::thread::spawn(move || {
+        // Serve two chat-completions SSE turns with distinct usage & cached tokens.
+        let turns = [
+            ("HTTP-TURN-1", 120u64, 30u64, 40u64, 150u64),
+            ("HTTP-TURN-2", 240u64, 60u64, 80u64, 300u64),
+        ];
+        for (text, prompt_tokens, completion_tokens, cached_tokens, total_tokens) in turns {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let header_end = loop {
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break raw.len();
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos;
+                }
+            };
+            let header_str = String::from_utf8_lossy(&raw[..header_end]);
+            let mut map = std::collections::HashMap::new();
+            let mut content_length = 0usize;
+            for line in header_str.lines().skip(1) {
+                if let Some((k, v)) = line.split_once(':') {
+                    let key = k.trim().to_ascii_lowercase();
+                    let val = v.trim().to_string();
+                    if key == "content-length" {
+                        content_length = val.parse().unwrap_or(0);
+                    }
+                    map.insert(key, val);
+                }
+            }
+            let body_start = (header_end + 4).min(raw.len());
+            let mut remaining = content_length.saturating_sub(raw.len() - body_start);
+            while remaining > 0 {
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                remaining = remaining.saturating_sub(n);
+            }
+            captured_bg.lock().unwrap().push(map);
+
+            let chunk1 = json!({
+                "id": "chatcmpl-mock",
+                "object": "chat.completion.chunk",
+                "created": 1_700_000_000,
+                "model": "mock-1",
+                "choices": [{
+                    "index": 0,
+                    "delta": { "role": "assistant", "content": text },
+                    "finish_reason": null,
+                }],
+            });
+            let chunk2 = json!({
+                "id": "chatcmpl-mock",
+                "object": "chat.completion.chunk",
+                "created": 1_700_000_000,
+                "model": "mock-1",
+                "choices": [{
+                    "index": 0,
+                    "delta": {},
+                    "finish_reason": "stop",
+                }],
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": total_tokens,
+                    "prompt_tokens_details": {
+                        "cached_tokens": cached_tokens,
+                    },
+                },
+            });
+            let body = format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n");
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let home = tempfile::TempDir::new().unwrap();
+    let agent_dir = home.path().join(".prime/agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    let models = json!({
+        "providers": {
+            "mock-intercept": {
+                "baseUrl": format!("http://{addr}/v1"),
+                "apiKey": "MOCK_INTERCEPT_API_KEY",
+                "api": "openai-completions",
+                "models": [{
+                    "id": "mock-1",
+                    "name": "Mock Intercept",
+                    "reasoning": false,
+                    "input": ["text"],
+                    "contextWindow": 65_536,
+                    "maxTokens": 4_096,
+                    "cost": {
+                        "input": 2.0,
+                        "output": 8.0,
+                        "cacheRead": 0.5,
+                        "cacheWrite": 0.0,
+                    },
+                }],
+            }
+        }
+    });
+    std::fs::write(agent_dir.join("models.json"), models.to_string()).unwrap();
+
+    let socket = home.path().join("daemon.sock");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_prime-agent"));
+    cmd.args([
+        "--mode",
+        "acp",
+        "--no-session",
+        "--provider",
+        "mock-intercept",
+        "--model",
+        "mock-1",
+        "--offline",
+    ])
+    .arg("--daemon-socket")
+    .arg(&socket)
+    .env("HOME", home.path())
+    .env("PRIME_AGENT_CODING_AGENT_DIR", &agent_dir)
+    .env("MOCK_INTERCEPT_API_KEY", "sk-mock-test")
+    .env("PRIME_AGENT_TELEMETRY", "0")
+    .env(
+        pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
+        "15000",
+    )
+    .current_dir(home.path())
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let mut client = AcpChild::wrap(cmd.spawn().expect("binary present"), Some(home), socket);
+    let session_id = initialize_and_new_session(&mut client);
+
+    // Turn 1
+    let p1 = client.request(
+        "session/prompt",
+        &json!({
+            "sessionId": session_id,
+            "prompt": [{ "type": "text", "text": "hello intercept 1" }],
+        }),
+    );
+    let (r1, u1_frames) = client.wait_response(p1, TIMEOUT);
+    assert_end_turn(&r1);
+    let u1 = u1_frames
+        .iter()
+        .find(|f| f["params"]["update"]["sessionUpdate"] == "usage_update")
+        .expect("turn 1 usage_update");
+    assert_eq!(u1["params"]["update"]["used"], 150);
+    assert_eq!(u1["params"]["update"]["size"], 65_536);
+    assert_eq!(u1["params"]["update"]["cost"]["currency"], "USD");
+    let cost1 = u1["params"]["update"]["cost"]["amount"].as_f64().unwrap();
+    assert!(cost1 > 0.0, "priced model cost > 0: {u1}");
+    assert_eq!(r1["result"]["usage"]["inputTokens"], 80);
+    assert_eq!(r1["result"]["usage"]["outputTokens"], 30);
+    assert_eq!(r1["result"]["usage"]["cachedReadTokens"], 40);
+    assert_eq!(r1["result"]["usage"]["totalTokens"], 150);
+
+    // Turn 2
+    let p2 = client.request(
+        "session/prompt",
+        &json!({
+            "sessionId": session_id,
+            "prompt": [{ "type": "text", "text": "hello intercept 2" }],
+        }),
+    );
+    let (r2, u2_frames) = client.wait_response(p2, TIMEOUT);
+    assert_end_turn(&r2);
+    let u2 = u2_frames
+        .iter()
+        .find(|f| f["params"]["update"]["sessionUpdate"] == "usage_update")
+        .expect("turn 2 usage_update");
+    assert_eq!(u2["params"]["update"]["used"], 300);
+    assert_eq!(u2["params"]["update"]["size"], 65_536);
+    let cost2 = u2["params"]["update"]["cost"]["amount"].as_f64().unwrap();
+    assert!(
+        cost2 > cost1,
+        "cumulative session cost should grow: cost1={cost1}, cost2={cost2}"
+    );
+    assert_eq!(r2["result"]["usage"]["inputTokens"], 160);
+    assert_eq!(r2["result"]["usage"]["outputTokens"], 60);
+    assert_eq!(r2["result"]["usage"]["cachedReadTokens"], 80);
+    assert_eq!(r2["result"]["usage"]["totalTokens"], 300);
+
+    // Close
+    let close = client.request("session/close", &json!({ "sessionId": session_id }));
+    let (close_resp, _) = client.wait_response(close, TIMEOUT);
+
+    // Verify intercepted HTTP headers match exported semantic edges!
+    let headers = captured_headers.lock().unwrap().clone();
+    assert_eq!(headers.len(), 2, "two intercepted HTTP requests");
+    let req1_id = headers[0]
+        .get("x-acp-model-request-id")
+        .expect("X-ACP-Model-Request-ID on request 1")
+        .clone();
+    let req2_id = headers[1]
+        .get("x-acp-model-request-id")
+        .expect("X-ACP-Model-Request-ID on request 2")
+        .clone();
+    assert_ne!(req1_id, req2_id);
+    let agent_sess1 = headers[0]
+        .get("x-acp-agent-session-id")
+        .expect("X-ACP-Agent-Session-ID on request 1");
+    let agent_sess2 = headers[1]
+        .get("x-acp-agent-session-id")
+        .expect("X-ACP-Agent-Session-ID on request 2");
+    assert_eq!(agent_sess1, agent_sess2);
+    assert!(pa_core::session_engine::semantic_edges::is_valid_acp_id(
+        agent_sess1
+    ));
+
+    let expected_edges = vec![(req1_id, req2_id, "continuation".to_string())];
+    assert_eq!(
+        assert_verifiers_semantic_edges_schema(
+            &r2["result"]["_meta"]["ai.prime.acp/semantic-edges-v1"]
+        ),
+        expected_edges
+    );
+    assert_eq!(
+        assert_verifiers_semantic_edges_schema(
+            &close_resp["result"]["_meta"]["ai.prime.acp/semantic-edges-v1"]
+        ),
+        expected_edges
+    );
+
+    drop(client);
+    let _ = server_thread.join();
+}
+
+#[test]
+fn acp_goal_continuation_failure_errors_the_prompt_instead_of_end_turn() {
+    let script = json!({
+        "engine": "faux",
+        "repeatLastResponse": true,
+        "responses": [
+            "GOAL-PROGRESS",
+            { "stopReason": "error", "errorMessage": "401 unauthorized" },
+        ]
+    });
+    let mut client = AcpChild::spawn(&["--mode", "acp", "--no-session"], &script);
+    let session_id = initialize_and_new_session(&mut client);
+
+    let prompt = client.request(
+        "session/prompt",
+        &json!({
+            "sessionId": session_id,
+            "prompt": [{ "type": "text", "text": "/goal --budget 5 reply with exactly: GOAL-PROGRESS" }],
+        }),
+    );
+    let (prompt_response, updates) = client.wait_response(prompt, TIMEOUT);
+    assert_eq!(
+        prompt_response["error"]["code"], -32603,
+        "continuation failure must error the prompt instead of end_turn: {prompt_response}"
+    );
+    assert_eq!(
+        prompt_response["error"]["data"]["kind"], "authentication",
+        "continuation failure preserves error classification: {prompt_response}"
+    );
+    assert!(
+        prompt_response["error"]["data"]["details"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("401 unauthorized"),
+        "continuation failure details carry error text: {prompt_response}"
+    );
+    let mut error_boundaries = 0;
+    for update in &updates {
+        let meta = update_meta(update);
+        assert_ne!(
+            meta["phase"], "terminalQuiescence",
+            "failed continuation publishes no terminal quiescence frame: {updates:?}"
+        );
+        if meta["phase"] == "responseBoundary" {
+            error_boundaries += 1;
+            assert_eq!(meta["outcome"], "error");
+            assert_eq!(meta["terminalQuiescenceExpected"], false);
+        }
+    }
+    assert_eq!(
+        error_boundaries, 1,
+        "failed continuation published one correlated error boundary: {updates:?}"
+    );
+    drop(client);
+}
+
+#[test]
+fn acp_python_repl_streams_live_tool_call_updates() {
+    let Some(kernel_python) = kernel_python() else {
+        return;
+    };
+    let script = json!({
+        "engine": "faux",
+        "responses": [
+            {
+                "content": [{
+                    "type": "toolCall",
+                    "id": "py-stream-1",
+                    "name": "python_repl",
+                    "arguments": {
+                        "code": "import time\nprint('live-chunk-1', flush=True)\ntime.sleep(0.15)\nprint('live-chunk-2', flush=True)\n"
+                    }
+                }]
+            },
+            "streamed ok",
+        ]
+    });
+    let mut client =
+        AcpChild::spawn_with_kernel(&["--mode", "acp", "--no-session"], &script, &kernel_python);
+    let session_id = initialize_and_new_session(&mut client);
+
+    let prompt = client.request(
+        "session/prompt",
+        &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "stream" }] }),
+    );
+    let (prompt_response, updates) = client.wait_response(prompt, TIMEOUT);
+    assert_end_turn(&prompt_response);
+
+    let tool_updates: Vec<&Value> = updates
+        .iter()
+        .map(|frame| &frame["params"]["update"])
+        .filter(|update| {
+            update["sessionUpdate"] == "tool_call_update" && update["toolCallId"] == "py-stream-1"
+        })
+        .collect();
+    let in_progress_texts: Vec<&str> = tool_updates
+        .iter()
+        .filter(|update| update["status"] == "in_progress")
+        .filter_map(|update| update["content"][0]["content"]["text"].as_str())
+        .collect();
+    assert!(
+        in_progress_texts
+            .iter()
+            .any(|text| text.contains("live-chunk-1")),
+        "expected live in_progress stdout chunk before completion; saw updates: {tool_updates:?}"
+    );
+    let last_in_progress = in_progress_texts
+        .last()
+        .copied()
+        .expect("at least one in_progress update");
+    assert!(
+        last_in_progress.contains("live-chunk-1") && last_in_progress.contains("live-chunk-2"),
+        "latest in_progress snapshot must accumulate both chunks; saw updates: {tool_updates:?}"
+    );
+    let completed = tool_updates
+        .last()
+        .expect("final completed tool_call_update");
+    assert_eq!(completed["status"], "completed");
+    let completed_text = completed["content"][0]["content"]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        completed_text.contains("live-chunk-1") && completed_text.contains("live-chunk-2"),
+        "completed tool result carries full stdout: {completed}"
+    );
+    drop(client);
+}
+
+#[test]
+fn acp_session_rename_extension_updates_daemon_session_name() {
+    let mut client = AcpChild::spawn(
+        &["--mode", "acp", "--no-session"],
+        &json!({ "engine": "faux", "responses": ["ok"] }),
+    );
+    let socket = client.socket.clone();
+    let session_id = initialize_and_new_session(&mut client);
+
+    let bad = client.request(
+        "_session/rename",
+        &json!({ "sessionId": session_id, "title": "   " }),
+    );
+    let (bad_response, _) = client.wait_response(bad, TIMEOUT);
+    assert_eq!(
+        bad_response["error"]["code"], -32602,
+        "blank title is invalid params: {bad_response}"
+    );
+
+    let rename = client.request(
+        "_session/rename",
+        &json!({ "sessionId": session_id, "title": "Renamed ACP Title" }),
+    );
+    let (rename_response, _) = client.wait_response(rename, TIMEOUT);
+    assert_eq!(
+        rename_response["result"],
+        json!({ "title": "Renamed ACP Title" }),
+        "_session/rename answers the applied title: {rename_response}"
+    );
+
+    let sessions = live_sessions(&socket);
+    assert_eq!(
+        sessions[0]["sessionName"], "Renamed ACP Title",
+        "daemon session reflects renamed title: {sessions:?}"
     );
     drop(client);
 }

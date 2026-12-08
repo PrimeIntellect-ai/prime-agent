@@ -772,24 +772,31 @@ impl<'a> ResponsesStreamProcessor<'a> {
                     self.output.response_id = Some(id.to_string());
                 }
                 if let Some(usage) = response.get("usage") {
-                    let cached_tokens = usage
-                        .get("input_tokens_details")
+                    let input_details = usage.get("input_tokens_details");
+                    let cached_tokens = input_details
                         .and_then(|details| details.get("cached_tokens"))
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    let cache_write_tokens = input_details
+                        .and_then(|details| details.get("cache_write_tokens"))
                         .and_then(serde_json::Value::as_u64)
                         .unwrap_or(0);
                     let input_tokens = usage
                         .get("input_tokens")
                         .and_then(serde_json::Value::as_u64)
                         .unwrap_or(0);
-                    // OpenAI includes cached tokens in input_tokens; subtract them.
+                    // OpenAI includes cached and cache-written tokens in input_tokens; subtract
+                    // both so each bucket is priced at its own rate (#4451).
                     self.output.usage = Usage {
-                        input: input_tokens.saturating_sub(cached_tokens),
+                        input: input_tokens
+                            .saturating_sub(cached_tokens)
+                            .saturating_sub(cache_write_tokens),
                         output: usage
                             .get("output_tokens")
                             .and_then(serde_json::Value::as_u64)
                             .unwrap_or(0),
                         cache_read: cached_tokens,
-                        cache_write: 0,
+                        cache_write: cache_write_tokens,
                         total_tokens: usage
                             .get("total_tokens")
                             .and_then(serde_json::Value::as_u64)
@@ -1128,5 +1135,58 @@ mod tests {
             AssistantContent::Thinking(block) => assert_eq!(block.thinking, "Second thought."),
             other => panic!("expected thinking block, got {other:?}"),
         }
+    }
+
+    /// Discussion #4451: a terminal response reports cache reads and cache writes in
+    /// `input_tokens_details`, both included in `input_tokens`; each bucket is priced at its own
+    /// configured rate instead of billing writes as ordinary input.
+    #[test]
+    fn completed_usage_prices_reported_cache_reads_and_writes() {
+        let model: Model = serde_json::from_value(json!({
+            "id": "gpt-5", "name": "GPT-5", "provider": "openai", "api": "openai-responses",
+            "baseUrl": "https://unused.invalid", "reasoning": false, "input": ["text"],
+            "contextWindow": 10000, "maxTokens": 100,
+            "cost": {"input": 2, "output": 0, "cacheRead": 0.1, "cacheWrite": 2.5}
+        }))
+        .unwrap();
+        let mut output = initial_assistant_message(&model.api, &model.provider, &model.id);
+        let (writer, _stream) = create_assistant_message_event_stream();
+        {
+            let mut processor = ResponsesStreamProcessor::new(
+                &model,
+                &mut output,
+                &writer,
+                ResponsesStreamHooks::default(),
+            );
+            processor
+                .handle_event(&json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_usage",
+                        "usage": {
+                            "input_tokens": 12000,
+                            "output_tokens": 100,
+                            "total_tokens": 12100,
+                            "input_tokens_details": {"cached_tokens": 4000, "cache_write_tokens": 7000}
+                        }
+                    }
+                }))
+                .unwrap();
+        }
+        assert_eq!(
+            (
+                output.usage.input,
+                output.usage.cache_read,
+                output.usage.cache_write,
+                output.usage.output
+            ),
+            (1000, 4000, 7000, 100)
+        );
+        assert_eq!(output.usage.total_tokens, 12100);
+        // $2/M ordinary + $0.10/M reads + $2.50/M writes on the input side = $0.01990.
+        assert!((output.usage.cost.input.as_f64() - 0.002).abs() < 1e-12);
+        assert!((output.usage.cost.cache_read.as_f64() - 0.000_4).abs() < 1e-12);
+        assert!((output.usage.cost.cache_write.as_f64() - 0.017_5).abs() < 1e-12);
+        assert!((output.usage.cost.total.as_f64() - 0.019_9).abs() < 1e-12);
     }
 }

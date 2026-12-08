@@ -460,6 +460,7 @@ pub(crate) struct SessionUi {
     pub(crate) copies: Vec<String>,
     pub(crate) pressed_hyperlink: Option<String>,
     pub(crate) left_mouse_dragged: bool,
+    dismissed_selection_on_press: bool,
     /// Links opened by clicks this run (headless runs have no terminal to
     /// hand a browser to; the verifier reads these).
     pub(crate) opened_urls: Vec<String>,

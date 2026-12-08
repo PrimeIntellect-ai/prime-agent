@@ -531,7 +531,7 @@ async fn collect_reports_factory_task_work_separately_from_turn_settlement() {
         .expect("spawn must succeed against the fake supervisor");
 
     let busy = sessions
-        .collect(vec![handle.rlm_child_id.clone()], 10_000)
+        .collect(vec![handle.rlm_child_id.clone()], 10_000, false)
         .await
         .expect("collect the still-busy factory task");
     assert!(
@@ -542,7 +542,7 @@ async fn collect_reports_factory_task_work_separately_from_turn_settlement() {
 
     child_state.background_jobs.store(0, Ordering::SeqCst);
     let settled = sessions
-        .collect(vec![handle.rlm_child_id.clone()], 10_000)
+        .collect(vec![handle.rlm_child_id.clone()], 10_000, false)
         .await
         .expect("collect after background completion delivery");
     assert!(
@@ -555,7 +555,7 @@ async fn collect_reports_factory_task_work_separately_from_turn_settlement() {
     *child_state.live_state.lock().unwrap() =
         Some(json!({ "isStreaming": true, "sessionActions": { "queuedCount": 0 } }));
     let follow_up = sessions
-        .collect(vec![handle.rlm_child_id], 10_000)
+        .collect(vec![handle.rlm_child_id], 10_000, false)
         .await
         .expect("collect during the follow-up turn");
     assert!(follow_up[0].settled, "the run never reopens: {follow_up:?}");
@@ -673,7 +673,7 @@ async fn factory_task_activity_is_written_inside_the_direct_observation() {
     let collect = {
         let sessions = sessions.clone();
         let child_id = handle.rlm_child_id.clone();
-        tokio::spawn(async move { sessions.collect(vec![child_id], 0).await })
+        tokio::spawn(async move { sessions.collect(vec![child_id], 0, false).await })
     };
     gate.copied.notified().await;
     // Hold the record so the refresh parks on its task-activity write while
@@ -710,7 +710,7 @@ async fn ordinary_child_collection_ignores_factory_task_observation() {
     let handle = spawn_child(&sessions).await;
 
     let results = sessions
-        .collect(vec![handle.rlm_child_id], 10_000)
+        .collect(vec![handle.rlm_child_id], 10_000, false)
         .await
         .expect("collect ordinary child");
     assert!(
@@ -749,7 +749,7 @@ async fn a_deleted_factory_child_confirms_task_quiescence() {
         .await
         .expect("confirm factory actor deletion");
     let results = sessions
-        .collect(vec![handle.rlm_child_id], 0)
+        .collect(vec![handle.rlm_child_id], 0, false)
         .await
         .expect("collect factory deletion receipt");
     assert_eq!(results[0].status, "cancelled");
@@ -782,7 +782,10 @@ async fn a_factory_child_settles_without_a_parent_notice() {
     sessions.notify_turn_done();
 
     // The factory's own signal still reports the settle.
-    let results = sessions.collect(Vec::new(), 10_000).await.expect("collect");
+    let results = sessions
+        .collect(Vec::new(), 10_000, false)
+        .await
+        .expect("collect");
     assert_eq!(results[0].status, "done");
     let notice =
         tokio::time::timeout(std::time::Duration::from_millis(500), follow_up_rx.recv()).await;
@@ -903,7 +906,10 @@ async fn a_collect_row_counts_the_childs_tool_calls() {
             session_name: "counted-child".to_string(),
         })
         .await;
-    let results = sessions.collect(Vec::new(), 0).await.expect("collect");
+    let results = sessions
+        .collect(Vec::new(), 0, false)
+        .await
+        .expect("collect");
     assert_eq!(results[0].status, "done");
     assert_eq!(
         results[0].tool_use_count,
@@ -974,7 +980,7 @@ async fn a_delayed_roster_reply_keeps_the_newer_settled_observation() {
         tokio::spawn(async move { sessions.list_subagents().await.unwrap() })
     };
     gate.copied.notified().await;
-    let collected = sessions.collect(Vec::new(), 0).await.unwrap();
+    let collected = sessions.collect(Vec::new(), 0, false).await.unwrap();
     assert_eq!(collected[0].tool_use_count, Some(4));
     gate.release.notify_one();
     let roster = listing.await.unwrap();
@@ -1445,7 +1451,7 @@ async fn a_collect_while_the_task_prompt_is_in_flight_does_not_settle_the_child(
     gate.copied.notified().await;
 
     let in_flight = sessions
-        .collect(vec![handle.rlm_child_id.clone()], 0)
+        .collect(vec![handle.rlm_child_id.clone()], 0, false)
         .await
         .expect("collect while the prompt is in flight");
     assert!(
@@ -1460,7 +1466,7 @@ async fn a_collect_while_the_task_prompt_is_in_flight_does_not_settle_the_child(
         .expect("the run settles once the prompt lands")
         .expect("follow_up channel open");
     let settled = sessions
-        .collect(vec![handle.rlm_child_id.clone()], 0)
+        .collect(vec![handle.rlm_child_id.clone()], 0, false)
         .await
         .expect("collect after the settle");
     assert_eq!(settled[0].status, "done");
@@ -1515,7 +1521,7 @@ async fn a_collect_reading_the_admission_idle_window_keeps_the_child_running() {
     );
 
     let results = sessions
-        .collect(vec![handle.rlm_child_id.clone()], 0)
+        .collect(vec![handle.rlm_child_id.clone()], 0, false)
         .await
         .expect("collect the admitted child");
     assert!(
@@ -1808,6 +1814,8 @@ async fn a_decision_child_keeps_its_display_running_through_the_watcher_settle()
                 .to_string(),
         ),
         last_emitted_status: None,
+        last_published_outcome: None,
+        outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
     }));
     sessions
@@ -1917,7 +1925,7 @@ async fn a_child_whose_final_turn_failed_settles_as_an_error() {
     let entries = sessions.list_subagents().await.expect("child roster");
     assert_eq!(entries[0].status, "error");
     let results = sessions
-        .collect(vec![handle.rlm_child_id.clone()], 0)
+        .collect(vec![handle.rlm_child_id.clone()], 0, false)
         .await
         .expect("collect the failed child");
     assert_eq!(
@@ -2174,11 +2182,308 @@ async fn collect_with_a_timeout_waits_for_a_running_grandchild() {
         finish.running.store(false, Ordering::SeqCst);
     });
     let results = sessions
-        .collect(vec![handle.rlm_child_id.clone()], 10_000)
+        .collect(vec![handle.rlm_child_id.clone()], 10_000, false)
         .await
         .expect("collect the child");
     assert_eq!(results[0].status, "done");
     assert!(!grandchild.running.load(Ordering::SeqCst));
+}
+
+/// A minimal supervisor for the `wait_any` collect tests: one independent
+/// running flag per child active-session id, so child A can settle while
+/// child B still runs. Only the commands a `collect` round trip uses are
+/// answered (`get_state`, `wait_for_idle`, `get_last_assistant_text`,
+/// `follow_up`).
+async fn sessions_with_independent_children(
+    running: Vec<(&'static str, Arc<AtomicBool>)>,
+    stalled: &'static [&'static str],
+) -> (SupervisorChildSessions, Arc<AtomicU32>) {
+    let socket = std::env::temp_dir().join(format!(
+        "pa-rlm-wait-any-{}.sock",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let running: Vec<(String, Arc<AtomicBool>)> = running
+        .into_iter()
+        .map(|(id, flag)| (id.to_string(), flag))
+        .collect();
+    // Bind before the accept loop spawns: a current-thread test runtime
+    // only runs the spawned task at a real yield, so a lazily bound
+    // listener would leave the first worker round trip connecting to a
+    // socket that does not exist yet.
+    let listener = bind_transport(&socket).await.unwrap();
+    let stall_reads = Arc::new(AtomicU32::new(0));
+    let stall_reads_task = Arc::clone(&stall_reads);
+    tokio::spawn(async move {
+        loop {
+            let Ok(stream) = listener.accept().await else {
+                return;
+            };
+            let running = running.clone();
+            let stall_reads_task = Arc::clone(&stall_reads_task);
+            tokio::spawn(async move {
+                let (reader, mut writer) = stream.split();
+                let mut reader = BufReader::new(reader);
+                writer
+                    .write_all(
+                        b"{\"type\":\"daemon_hello\",\"protocol\":{\"name\":\"prime-agent.daemon\",\"version\":7}}\n",
+                    )
+                    .await
+                    .unwrap();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap() == 0 {
+                        return;
+                    }
+                    let value: Value = serde_json::from_str(line.trim()).unwrap();
+                    let id = value["id"].as_str().unwrap_or_default().to_string();
+                    let command = value["command"].clone();
+                    let command_type: &str = command["type"].as_str().unwrap_or_default();
+                    let target = command["activeSessionId"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    let flag = running
+                        .iter()
+                        .find(|(known, _)| known == &target)
+                        .map(|(_, flag)| Arc::clone(flag));
+                    let response = match command_type {
+                        "get_state" => {
+                            if stalled.contains(&target.as_str()) {
+                                // A stalled worker: the round trip never
+                                // answers, so a caller that blocks behind it
+                                // hangs until its own timeout. The count
+                                // lets a test observe the stall is reached.
+                                stall_reads_task.fetch_add(1, Ordering::SeqCst);
+                                continue;
+                            }
+                            response_success(
+                                Some(&id),
+                                command_type,
+                                Some(json!({
+                                    "isStreaming": flag
+                                        .as_ref()
+                                        .is_some_and(|flag| flag.load(Ordering::SeqCst)),
+                                    "hasRunningSubagents": false,
+                                    "sessionActions": { "queuedCount": 0 },
+                                })),
+                            )
+                        }
+                        "wait_for_idle" => {
+                            if let Some(flag) = flag {
+                                while flag.load(Ordering::SeqCst) {
+                                    tokio::time::sleep(Duration::from_millis(20)).await;
+                                }
+                            }
+                            response_success(Some(&id), command_type, None)
+                        }
+                        "get_last_assistant_text" => response_success(
+                            Some(&id),
+                            command_type,
+                            Some(json!({ "text": "the child final answer" })),
+                        ),
+                        "follow_up" => response_success(
+                            Some(&id),
+                            command_type,
+                            Some(json!({ "queued": true })),
+                        ),
+                        other => response_failure(Some(&id), other, "unexpected command", None),
+                    };
+                    let mut line = serde_json::to_string(&response).unwrap();
+                    line.push('\n');
+                    if writer.write_all(line.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let sessions = SupervisorChildSessions::new(
+        Arc::new(crate::supervisor_link::SupervisorLink::new(socket)),
+        std::env::temp_dir(),
+        "parent-live".to_string(),
+        std::sync::Arc::new(crate::model_allowlist::ModelRefusalTelemetry::new(
+            std::env::temp_dir(),
+            /*telemetry_disabled*/ true,
+        )),
+        String::new(),
+    );
+    sessions.set_identity(ParentIdentity {
+        model: Some("mock/mock-1".to_string()),
+        cwd: Some(std::env::temp_dir().to_string_lossy().to_string()),
+        ..ParentIdentity::with_default_depth()
+    });
+    (sessions, stall_reads)
+}
+
+/// Push one admitted child whose worker reads running from its flag.
+async fn push_flagged_child(sessions: &SupervisorChildSessions, child_id: &str, active: &str) {
+    sessions
+        .push_test_child(RlmChildIdentity {
+            rlm_child_id: child_id.to_string(),
+            active_session_id: active.to_string(),
+            session_id: Some(format!("{child_id}-file")),
+            session_name: child_id.to_string(),
+        })
+        .await;
+}
+
+/// `wait_any=true` returns as soon as the FIRST selected child settles:
+/// child A's settle wakes the parked collect while child B still runs.
+#[tokio::test]
+async fn collect_wait_any_returns_on_the_first_settlement() {
+    let running_a = Arc::new(AtomicBool::new(true));
+    let running_b = Arc::new(AtomicBool::new(true));
+    let (sessions, _stall_reads) = sessions_with_independent_children(
+        vec![
+            ("wait-a", Arc::clone(&running_a)),
+            ("wait-b", Arc::clone(&running_b)),
+        ],
+        &[],
+    )
+    .await;
+    push_flagged_child(&sessions, "sub-a", "wait-a").await;
+    push_flagged_child(&sessions, "sub-b", "wait-b").await;
+
+    let mut collect = {
+        let sessions = sessions.clone();
+        tokio::spawn(async move {
+            sessions
+                .collect(vec!["sub-a".to_string(), "sub-b".to_string()], 60_000, true)
+                .await
+                .expect("collect wait_any")
+        })
+    };
+    // Both children still run: the collect stays parked on the settle
+    // barrier instead of answering a snapshot.
+    tokio::time::timeout(Duration::from_millis(500), &mut collect)
+        .await
+        .expect_err("the collect must wait while every selected child runs");
+
+    running_a.store(false, Ordering::SeqCst);
+    sessions.settle_test_child("wait-a").await;
+    let woken = tokio::time::Instant::now();
+    let results = tokio::time::timeout(Duration::from_secs(10), &mut collect)
+        .await
+        .expect("the first settlement must wake the collect")
+        .expect("collect wait_any");
+    assert!(
+        woken.elapsed() < Duration::from_secs(5),
+        "wait_any returned on the first settlement, not the deadline"
+    );
+    let by_id = |id: &str| {
+        results
+            .iter()
+            .find(|row| row.rlm_child_id == id)
+            .unwrap_or_else(|| panic!("missing {id} in {results:?}"))
+    };
+    assert_eq!(by_id("sub-a").status, "done");
+    assert!(by_id("sub-a").settled);
+    assert_eq!(by_id("sub-b").status, "running");
+    assert!(!by_id("sub-b").settled);
+    assert!(running_b.load(Ordering::SeqCst));
+}
+
+/// The default `wait_any=false` keeps the wait-for-all behavior: settling
+/// child A alone does not answer the collect; child B's settle does.
+#[tokio::test]
+async fn collect_wait_any_false_waits_for_every_selected_child() {
+    let running_a = Arc::new(AtomicBool::new(true));
+    let running_b = Arc::new(AtomicBool::new(true));
+    let (sessions, _stall_reads) = sessions_with_independent_children(
+        vec![
+            ("wait-a", Arc::clone(&running_a)),
+            ("wait-b", Arc::clone(&running_b)),
+        ],
+        &[],
+    )
+    .await;
+    push_flagged_child(&sessions, "sub-a", "wait-a").await;
+    push_flagged_child(&sessions, "sub-b", "wait-b").await;
+
+    let mut collect = {
+        let sessions = sessions.clone();
+        tokio::spawn(async move {
+            sessions
+                .collect(
+                    vec!["sub-a".to_string(), "sub-b".to_string()],
+                    60_000,
+                    false,
+                )
+                .await
+                .expect("collect wait-for-all")
+        })
+    };
+    running_a.store(false, Ordering::SeqCst);
+    sessions.settle_test_child("wait-a").await;
+    tokio::time::timeout(Duration::from_millis(500), &mut collect)
+        .await
+        .expect_err("one settled child must not answer a wait-for-all collect");
+
+    running_b.store(false, Ordering::SeqCst);
+    sessions.settle_test_child("wait-b").await;
+    let results = tokio::time::timeout(Duration::from_secs(10), &mut collect)
+        .await
+        .expect("the last settlement answers the collect")
+        .expect("collect wait-for-all");
+    assert!(results.iter().all(|row| row.settled));
+}
+
+/// `wait_any=true` with nothing selected answers at once: no live child,
+/// no deleted tombstone — the selected set is fixed at entry, so no later
+/// spawn can settle the wait and the collect must not wait out the
+/// timeout for an empty snapshot.
+#[tokio::test]
+async fn collect_wait_any_without_selected_targets_returns_before_the_timeout() {
+    let (sessions, _stall_reads) = sessions_with_independent_children(vec![], &[]).await;
+
+    let started = Instant::now();
+    let results = sessions
+        .collect(vec![], 60_000, true)
+        .await
+        .expect("collect wait_any with nothing selected");
+    assert!(results.is_empty());
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "collect(vec![], wait_any=true) waited {:?} with nothing selected",
+        started.elapsed()
+    );
+}
+
+/// `wait_any=true` answers an already-settled child at once from its
+/// cached settlement: the wait loop checks the cached run state before
+/// it parks and never polls the workers, so a selected sibling whose
+/// worker never answers cannot hold the return.
+#[tokio::test]
+async fn collect_wait_any_answers_a_settled_child_behind_a_stalled_worker() {
+    let running_a = Arc::new(AtomicBool::new(false));
+    let (sessions, _stall_reads) =
+        sessions_with_independent_children(vec![("wait-a", Arc::clone(&running_a))], &["stall-b"])
+            .await;
+    push_flagged_child(&sessions, "sub-a", "wait-a").await;
+    push_flagged_child(&sessions, "sub-b", "stall-b").await;
+    // sub-a settled before the collect starts; sub-b's worker never
+    // answers a get_state round trip.
+    sessions.settle_test_child("wait-a").await;
+
+    let started = Instant::now();
+    let results = sessions
+        .collect(vec!["sub-a".to_string(), "sub-b".to_string()], 2_000, true)
+        .await
+        .expect("collect wait_any behind a stalled worker");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "wait_any waited {:?} behind a stalled worker while a selected child was already settled",
+        started.elapsed()
+    );
+    let by_id = |id: &str| {
+        results
+            .iter()
+            .find(|row| row.rlm_child_id == id)
+            .unwrap_or_else(|| panic!("missing {id} in {results:?}"))
+    };
+    assert_eq!(by_id("sub-a").status, "done");
+    assert!(by_id("sub-a").settled);
+    assert_eq!(by_id("sub-b").status, "running");
 }
 
 /// Wait until the settle watcher parks in the child's subtree idle wait.
@@ -3356,7 +3661,7 @@ async fn collect_answers_a_just_deleted_target_with_the_cancelled_envelope() {
         .expect("delete the settled child");
 
     let results = sessions
-        .collect(vec![handle.rlm_child_id.clone()], 0)
+        .collect(vec![handle.rlm_child_id.clone()], 0, false)
         .await
         .expect("collect the deleted child by id");
     assert_eq!(results.len(), 1);
@@ -3370,7 +3675,7 @@ async fn collect_answers_a_just_deleted_target_with_the_cancelled_envelope() {
         Some("Deleted by parent orchestrator")
     );
     let results = sessions
-        .collect(vec!["f20-worker".to_string()], 0)
+        .collect(vec!["f20-worker".to_string()], 0, false)
         .await
         .expect("collect the deleted child by name");
     assert_eq!(results.len(), 1);
@@ -3378,7 +3683,7 @@ async fn collect_answers_a_just_deleted_target_with_the_cancelled_envelope() {
     assert_eq!(results[0].status, "cancelled");
     assert!(results[0].settled);
     let missing = sessions
-        .collect(vec!["ghost".to_string()], 0)
+        .collect(vec!["ghost".to_string()], 0, false)
         .await
         .expect_err("an unknown selector still errors");
     assert_eq!(
@@ -3483,7 +3788,7 @@ async fn a_failed_settle_captures_the_childs_last_assistant_text() {
         .await
         .expect("the unreachable give-up settles the child as failed");
     let results = sessions
-        .collect(vec![handle.rlm_child_id.clone()], 0)
+        .collect(vec![handle.rlm_child_id.clone()], 0, false)
         .await
         .expect("collect the failed child");
     assert_eq!(results[0].status, "error");
@@ -3530,7 +3835,7 @@ async fn a_none_first_answer_capture_recovers_on_a_later_collect() {
     // A later collect refreshes the row and the answer lands: the settle
     // verdict is one-shot, the capture is not.
     let results = sessions
-        .collect(vec![handle.rlm_child_id.clone()], 0)
+        .collect(vec![handle.rlm_child_id.clone()], 0, false)
         .await
         .expect("collect the settled child");
     assert_eq!(results[0].status, "done");
@@ -3569,7 +3874,7 @@ async fn collect_carries_the_full_answer_text_of_a_settled_child() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let results = sessions
-        .collect(vec![handle.rlm_child_id.clone()], 0)
+        .collect(vec![handle.rlm_child_id.clone()], 0, false)
         .await
         .expect("collect the settled child");
     assert_eq!(
@@ -3586,7 +3891,7 @@ async fn collect_carries_the_full_answer_text_of_a_settled_child() {
         .await
         .expect("delete the settled child");
     let deleted = sessions
-        .collect(vec![handle.rlm_child_id.clone()], 0)
+        .collect(vec![handle.rlm_child_id.clone()], 0, false)
         .await
         .expect("collect the deleted child");
     assert_eq!(
@@ -3629,7 +3934,7 @@ async fn collect_answers_the_cancelled_envelope_after_an_inactive_delete() {
     assert_eq!(outcome, "deleted");
 
     let results = sessions
-        .collect(vec![handle.rlm_child_id.clone()], 0)
+        .collect(vec![handle.rlm_child_id.clone()], 0, false)
         .await
         .expect("collect the inactive-deleted child");
     assert_eq!(results.len(), 1);
@@ -3672,6 +3977,8 @@ fn an_already_settled_child_never_re_scores_as_an_unreachable_error() {
         retirement: Retirement::live(),
         session_file: None,
         last_emitted_status: None,
+        last_published_outcome: None,
+        outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
     };
     // A running child that goes unreachable is the error class.
@@ -3748,6 +4055,8 @@ async fn the_unreachable_give_up_skips_the_exit_capture_when_a_capture_stands() 
                 .to_string(),
         ),
         last_emitted_status: None,
+        last_published_outcome: None,
+        outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
     }));
     let claimed = sessions
@@ -3774,4 +4083,481 @@ fn a_close_takes_over_a_delete_interrupted_before_its_kill_outcome() {
     retirement.apply(RetirementEvent::BeginDelete);
     assert!(retirement.apply(RetirementEvent::BeginClose));
     assert!(retirement.closed_by_parent());
+}
+
+#[tokio::test]
+async fn semantic_edge_child_roots_include_live_and_deleted_children() {
+    use super::retirement::{RetirementEvent, RetirementIntent};
+
+    let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
+    let child_subagents = Arc::new(FakeChildSubagents::default());
+    let (sessions, _kill_rx) = sessions_with_fake_child_subagents(
+        follow_up_tx,
+        0,
+        FakeKill::Success,
+        FakeChild::Unreachable,
+        child_subagents,
+    )
+    .await;
+
+    let live = Arc::new(tokio::sync::Mutex::new(ChildRecord {
+        rlm_child_id: "sub-live".to_string(),
+        session_name: "live".to_string(),
+        active_session_id: "active-live".to_string(),
+        session_id: Some("sess-live".to_string()),
+        session_dir: "/tmp/semantic-edges-live".to_string(),
+        model: String::new(),
+        label: "live".to_string(),
+        started_at_ms: 0,
+        run: RunState::admitted(),
+        decision_child: false,
+        answer_preview: None,
+        answer_text: None,
+        answer_captured: false,
+        replied_since_task: false,
+        progress_note: None,
+        tool_use_count: None,
+        live_observation: None,
+        direct_observation: Arc::new(Mutex::new(())),
+        notice_delivered: false,
+        factory: false,
+        factory_task_busy: None,
+        refine_child: false,
+        retirement: Retirement::live(),
+        session_file: None,
+        last_emitted_status: None,
+        last_published_outcome: None,
+        outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+    }));
+    let deleted = Arc::new(tokio::sync::Mutex::new(ChildRecord {
+        rlm_child_id: "sub-deleted".to_string(),
+        session_name: "deleted".to_string(),
+        active_session_id: "active-deleted".to_string(),
+        session_id: Some("sess-deleted".to_string()),
+        session_dir: "/tmp/semantic-edges-deleted".to_string(),
+        model: String::new(),
+        label: "deleted".to_string(),
+        started_at_ms: 0,
+        run: RunState::admitted(),
+        decision_child: false,
+        answer_preview: None,
+        answer_text: None,
+        answer_captured: false,
+        replied_since_task: false,
+        progress_note: None,
+        tool_use_count: None,
+        live_observation: None,
+        direct_observation: Arc::new(Mutex::new(())),
+        notice_delivered: false,
+        factory: false,
+        factory_task_busy: None,
+        refine_child: false,
+        retirement: Retirement::live(),
+        session_file: None,
+        last_emitted_status: None,
+        last_published_outcome: None,
+        outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+    }));
+    {
+        let mut children = sessions.inner.children.lock().await;
+        children.push(Arc::clone(&live));
+        children.push(Arc::clone(&deleted));
+    }
+
+    // Retire `deleted` through `finish_retirement`: it leaves `child_snapshots()`
+    // but must remain visible to `semantic_edge_child_roots()`.
+    {
+        let mut row = deleted.lock().await;
+        assert!(row.retirement.apply(RetirementEvent::BeginDelete));
+        assert!(row
+            .retirement
+            .apply(RetirementEvent::KillConfirmed(RetirementIntent::Delete {
+                was_running: true,
+            })));
+    }
+    sessions.inner.finish_retirement(&deleted).await;
+
+    let snapshots = sessions.child_snapshots().await;
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0]["id"], json!("sub-live"));
+
+    let roots = sessions.semantic_edge_child_roots().await;
+    assert_eq!(
+        roots,
+        vec![
+            (
+                PathBuf::from("/tmp/semantic-edges-live"),
+                Some("sess-live".to_string()),
+            ),
+            (
+                PathBuf::from("/tmp/semantic-edges-deleted"),
+                Some("sess-deleted".to_string()),
+            ),
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn publish_child_outcome_retries_after_failure_and_serializes_concurrent_updates() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket_path = dir.path().join("mock-supervisor.sock");
+    let link = Arc::new(crate::supervisor_link::SupervisorLink::new(
+        socket_path.clone(),
+    ));
+    let sessions = SupervisorChildSessions::new(
+        link,
+        dir.path().join("agent"),
+        "parent-1".to_string(),
+        Arc::new(crate::model_allowlist::ModelRefusalTelemetry::new(
+            dir.path().join("agent"),
+            true,
+        )),
+        "tok-1".to_string(),
+    );
+    let record = Arc::new(Mutex::new(ChildRecord {
+        rlm_child_id: "c-order".to_string(),
+        session_name: "ordered".to_string(),
+        active_session_id: "a-order".to_string(),
+        session_id: Some("s-order".to_string()),
+        session_dir: dir.path().to_string_lossy().to_string(),
+        model: "p/m".to_string(),
+        label: "ordered".to_string(),
+        started_at_ms: 0,
+        run: RunState::admitted(),
+        decision_child: false,
+        answer_preview: None,
+        answer_text: None,
+        answer_captured: false,
+        replied_since_task: false,
+        progress_note: None,
+        tool_use_count: None,
+        live_observation: None,
+        direct_observation: Arc::new(Mutex::new(())),
+        notice_delivered: false,
+        factory: false,
+        factory_task_busy: None,
+        refine_child: false,
+        retirement: Retirement::live(),
+        session_file: Some(dir.path().join("child.jsonl").to_string_lossy().to_string()),
+        last_emitted_status: None,
+        last_published_outcome: None,
+        outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+    }));
+
+    // 1. Seed a prior cached acknowledgement, then publish before any supervisor
+    //    listens: the failed RPC must clear `last_published_outcome` so a retry
+    //    or rollback to a prior state still delivers (and must not spawn any
+    //    background sleep-retry task).
+    record.lock().await.last_published_outcome = Some(PublishedChildOutcome {
+        epoch: 0,
+        active_session_id: "a-order".to_string(),
+        session_file: Some(dir.path().join("child.jsonl").to_string_lossy().to_string()),
+        session_id: Some("s-order".to_string()),
+        outcome: pa_types::daemon::agent_roster::ChildOutcomeSummary {
+            task_state: "cancelled".to_string(),
+            replied_since_task: false,
+            answer_preview: None,
+            error: None,
+        },
+    });
+    assert!(!sessions.inner.publish_child_outcome_once(&record).await);
+    assert!(
+        record.lock().await.last_published_outcome.is_none(),
+        "failed publish must clear cached acknowledgement for retry/rollback"
+    );
+
+    // 2. Start a concurrent mock supervisor that spawns a handler per accepted
+    //    connection so a second connection is accepted immediately even while
+    //    the first RPC is held open on `release_first_rx`. Without
+    //    `outcome_publish_lock`, the concurrent `completed` publish connects
+    //    and is recorded immediately, driving `received.len()` and
+    //    `max_in_flight` to 2.
+    let listener = UnixListener::bind(&socket_path).unwrap();
+    let (first_seen_tx, first_seen_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_first_tx, release_first_rx) = tokio::sync::oneshot::channel::<()>();
+    let (all_done_tx, all_done_rx) = tokio::sync::oneshot::channel::<()>();
+    let received: Arc<std::sync::Mutex<Vec<Value>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let server = tokio::spawn({
+        let received = Arc::clone(&received);
+        let in_flight = Arc::clone(&in_flight);
+        let max_in_flight = Arc::clone(&max_in_flight);
+        async move {
+            let mut first_seen_tx = Some(first_seen_tx);
+            let mut release_first_rx = Some(release_first_rx);
+            let mut handlers = Vec::new();
+            for req_idx in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let received = Arc::clone(&received);
+                let in_flight = Arc::clone(&in_flight);
+                let max_in_flight = Arc::clone(&max_in_flight);
+                let seen_tx = if req_idx == 0 {
+                    first_seen_tx.take()
+                } else {
+                    None
+                };
+                let release_rx = if req_idx == 0 {
+                    release_first_rx.take()
+                } else {
+                    None
+                };
+                handlers.push(tokio::spawn(async move {
+                    let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_in_flight.fetch_max(current, Ordering::SeqCst);
+                    let (read_half, mut write_half) = stream.into_split();
+                    write_half
+                        .write_all(b"{\"type\":\"daemon_hello\",\"version\":1}\n")
+                        .await
+                        .unwrap();
+                    let mut reader = BufReader::new(read_half);
+                    let mut frame = String::new();
+                    reader.read_line(&mut frame).await.unwrap();
+                    let msg: Value = serde_json::from_str(frame.trim()).unwrap();
+                    received.lock().unwrap().push(msg.clone());
+                    if let Some(tx) = seen_tx {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release_rx {
+                        let _ = rx.await;
+                    }
+                    let id = msg.get("id").and_then(Value::as_str).unwrap_or("1");
+                    let reply = json!({
+                        "type": "response",
+                        "id": id,
+                        "command": "worker_child_outcome",
+                        "success": true,
+                    });
+                    write_half
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .unwrap();
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                }));
+            }
+            for handler in handlers {
+                handler.await.unwrap();
+            }
+            let _ = all_done_tx.send(());
+        }
+    });
+
+    // Launch first publish ("running"); it retries cleanly after the earlier failure.
+    let p1 = tokio::spawn({
+        let inner = Arc::clone(&sessions.inner);
+        let record = Arc::clone(&record);
+        async move {
+            assert!(inner.publish_child_outcome_once(&record).await);
+        }
+    });
+    first_seen_rx.await.unwrap();
+
+    // While the "running" RPC is held open (and the concurrent accept loop is
+    // free to accept connection #2), transition to "completed" and launch a
+    // concurrent publish.
+    {
+        let mut guard = record.lock().await;
+        guard.run.apply(RunEvent::IdleRead {
+            final_turn_error: None,
+        });
+    }
+    let p2 = tokio::spawn({
+        let inner = Arc::clone(&sessions.inner);
+        let record = Arc::clone(&record);
+        async move {
+            assert!(inner.publish_child_outcome_once(&record).await);
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        received.lock().unwrap().len(),
+        1,
+        "second publish must block on outcome_publish_lock while first RPC is in flight"
+    );
+    assert_eq!(
+        max_in_flight.load(Ordering::SeqCst),
+        1,
+        "server must never observe overlapping publishes for the same child"
+    );
+
+    let _ = release_first_tx.send(());
+    p1.await.unwrap();
+    p2.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), all_done_rx)
+        .await
+        .expect("both serialized publishes handled")
+        .unwrap();
+    server.await.unwrap();
+
+    assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
+    let messages = received.lock().unwrap();
+    let states: Vec<&str> = messages
+        .iter()
+        .filter_map(|m| m["command"]["outcome"]["taskState"].as_str())
+        .collect();
+    assert_eq!(states, vec!["running", "completed"]);
+    assert_eq!(
+        messages[1]["command"]["childSessionFile"],
+        json!(dir.path().join("child.jsonl").to_string_lossy())
+    );
+    assert_eq!(messages[1]["command"]["childSessionId"], json!("s-order"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn republish_outcomes_after_registration_replays_settled_child_via_background_queue() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket_path = dir.path().join("mock-supervisor-republish.sock");
+    let listener = UnixListener::bind(&socket_path).unwrap();
+    let (first_seen_tx, first_seen_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_first_tx, release_first_rx) = tokio::sync::oneshot::channel::<()>();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Vec<Value>>();
+    let server = tokio::spawn(async move {
+        let mut received = Vec::new();
+        let mut first_seen_tx = Some(first_seen_tx);
+        let mut release_first_rx = Some(release_first_rx);
+        for req_idx in 0..2 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read_half, mut write_half) = stream.into_split();
+            write_half
+                .write_all(b"{\"type\":\"daemon_hello\",\"version\":1}\n")
+                .await
+                .unwrap();
+            let mut reader = BufReader::new(read_half);
+            let mut frame = String::new();
+            reader.read_line(&mut frame).await.unwrap();
+            let msg: Value = serde_json::from_str(frame.trim()).unwrap();
+            let id = msg
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("1")
+                .to_string();
+            received.push(msg);
+            if req_idx == 0 {
+                if let Some(tx) = first_seen_tx.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_first_rx.take() {
+                    let _ = rx.await;
+                }
+            }
+            let reply = json!({
+                "type": "response",
+                "id": id,
+                "command": "worker_child_outcome",
+                "success": true,
+            });
+            write_half
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        let _ = done_tx.send(received);
+    });
+
+    let link = Arc::new(crate::supervisor_link::SupervisorLink::new(socket_path));
+    let sessions = SupervisorChildSessions::new(
+        link,
+        dir.path().join("agent"),
+        "parent-repub".to_string(),
+        Arc::new(crate::model_allowlist::ModelRefusalTelemetry::new(
+            dir.path().join("agent"),
+            true,
+        )),
+        "tok-repub".to_string(),
+    );
+    let mut run = RunState::admitted();
+    run.apply(RunEvent::IdleRead {
+        final_turn_error: None,
+    });
+    let record = Arc::new(Mutex::new(ChildRecord {
+        rlm_child_id: "c-repub".to_string(),
+        session_name: "repub".to_string(),
+        active_session_id: "a-repub".to_string(),
+        session_id: Some("s-repub".to_string()),
+        session_dir: dir.path().to_string_lossy().to_string(),
+        model: "p/m".to_string(),
+        label: "repub".to_string(),
+        started_at_ms: 0,
+        run,
+        decision_child: false,
+        answer_preview: Some("done".to_string()),
+        answer_text: None,
+        answer_captured: false,
+        replied_since_task: true,
+        progress_note: None,
+        tool_use_count: None,
+        live_observation: None,
+        direct_observation: Arc::new(Mutex::new(())),
+        notice_delivered: false,
+        factory: false,
+        factory_task_busy: None,
+        refine_child: false,
+        retirement: Retirement::live(),
+        session_file: Some(dir.path().join("repub.jsonl").to_string_lossy().to_string()),
+        last_emitted_status: None,
+        last_published_outcome: None,
+        outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+    }));
+    sessions
+        .inner
+        .children
+        .lock()
+        .await
+        .push(Arc::clone(&record));
+
+    // `emit_child_update` enqueues onto the background consumer and returns
+    // immediately even while the supervisor holds the first RPC open.
+    tokio::time::timeout(
+        Duration::from_millis(200),
+        sessions.inner.emit_child_update(&record),
+    )
+    .await
+    .expect("emit_child_update must not block on supervisor RPC");
+    first_seen_rx.await.unwrap();
+    let _ = release_first_tx.send(());
+
+    // Wait for the first delivery to commit its epoch-0 acknowledgement.
+    for _ in 0..100 {
+        if record.lock().await.last_published_outcome.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        record
+            .lock()
+            .await
+            .last_published_outcome
+            .as_ref()
+            .map(|p| p.epoch),
+        Some(0)
+    );
+
+    // Simulating worker (re-)registration bumps the epoch and replays the
+    // settled outcome even though the child record itself did not change.
+    sessions.republish_outcomes_after_registration();
+
+    let received = tokio::time::timeout(Duration::from_secs(3), done_rx)
+        .await
+        .expect("republish delivered within 3s")
+        .unwrap();
+    server.await.unwrap();
+    assert_eq!(received.len(), 2);
+    assert_eq!(received[0]["command"]["outcome"]["taskState"], "completed");
+    assert_eq!(received[1]["command"]["outcome"]["taskState"], "completed");
+    assert_eq!(received[1]["command"]["outcome"]["answerPreview"], "done");
+    assert_eq!(received[1]["command"]["outcome"]["repliedSinceTask"], true);
 }
