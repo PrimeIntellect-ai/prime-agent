@@ -11,7 +11,16 @@ fn telemetry_disabled_attach_guard_matches_ts_error() {
     let socket = dir.path().join("daemon.sock");
     let agent_dir = dir.path().join("agent");
     std::fs::create_dir_all(&agent_dir).expect("agent dir");
-    let _daemon = spawn_daemon(&socket, &agent_dir);
+    // Clear `.cargo/config.toml`'s `DO_NOT_TRACK=1` so this test explicitly
+    // exercises a telemetry-enabled daemon refusing `telemetryDisabled: true`
+    // attach (debug builds never contact the analytics endpoint).
+    let _daemon = spawn_daemon_with_env(
+        &socket,
+        &agent_dir,
+        dir.path(),
+        &[],
+        &["DO_NOT_TRACK", "PI_OFFLINE", "PRIME_AGENT_TELEMETRY"],
+    );
     let (mut client, _hello) = Client::connect(&socket);
 
     let script_path = dir.path().join("script.json");
@@ -125,6 +134,155 @@ fn telemetry_disabled_attach_guard_matches_ts_error() {
     assert_eq!(
         woken["success"], true,
         "disabled attach to a woken session failed: {woken}"
+    );
+}
+
+/// Provider-free lifecycle verification for `T-0297` (#3516):
+/// 1. Under `PI_OFFLINE=1`, plain `create` (no wire flag) and `create(telemetryDisabled: false)`
+///    both persist `telemetryDisabled: true` on the worker descriptor, in `createCommand.telemetryDisabled`,
+///    and in roster snapshots, and admit `attach(telemetryDisabled: true)`.
+/// 2. Under settings-only opt-out (`settings.json` `telemetry.enabled = false`, no env opt-out),
+///    plain `create` keeps `telemetryDisabled` absent (dynamic) and the attach guard stays fail-closed.
+#[test]
+fn env_enforced_create_retains_telemetry_disabled_and_keeps_settings_only_dynamic() {
+    let dir1 = tempfile::TempDir::new().expect("temp dir 1");
+    let socket1 = dir1.path().join("daemon.sock");
+    let agent_dir1 = dir1.path().join("agent");
+    std::fs::create_dir_all(&agent_dir1).expect("agent dir 1");
+    let _daemon1 = spawn_daemon_with_env(
+        &socket1,
+        &agent_dir1,
+        dir1.path(),
+        &[("PI_OFFLINE", "1")],
+        &["DO_NOT_TRACK", "PRIME_AGENT_TELEMETRY"],
+    );
+    let (mut client1, _) = Client::connect(&socket1);
+    let session_cfg1 = serde_json::json!({
+        "cwd": dir1.path().to_string_lossy(),
+        "sessionDir": agent_dir1.join("sessions").to_string_lossy(),
+    });
+    for (req_id, payload) in [
+        (
+            "c-omitted",
+            serde_json::json!({ "type": "create", "config": session_cfg1 }),
+        ),
+        (
+            "c-false",
+            serde_json::json!({
+                "type": "create",
+                "config": session_cfg1,
+                "telemetryDisabled": false,
+            }),
+        ),
+    ] {
+        client1.send_command(req_id, &payload);
+        let created = client1.read_response(req_id);
+        assert_eq!(created["success"], true, "{req_id}: {created}");
+        let active_id = created["data"]["id"]
+            .as_str()
+            .expect("active id")
+            .to_string();
+
+        let desc_dir = pa_daemon::descriptor::descriptor_dir(&agent_dir1, &socket1);
+        let desc_json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(desc_dir.join(format!("{active_id}.json")))
+                .expect("descriptor file"),
+        )
+        .expect("descriptor json");
+        assert_eq!(desc_json["telemetryDisabled"], true, "{desc_json}");
+        assert_eq!(
+            desc_json["createCommand"]["telemetryDisabled"], true,
+            "durable create must retain telemetryDisabled: {desc_json}"
+        );
+
+        let attach_id = format!("a-{req_id}");
+        client1.send_command(
+            &attach_id,
+            &serde_json::json!({
+                "type": "attach",
+                "activeSessionId": active_id,
+                "telemetryDisabled": true,
+            }),
+        );
+        let attached = client1.read_response(&attach_id);
+        assert_eq!(attached["success"], true, "{attach_id}: {attached}");
+
+        let roster_id = format!("r-{req_id}");
+        client1.send_command(
+            &roster_id,
+            &serde_json::json!({ "type": "roster_subscribe" }),
+        );
+        let roster_resp = client1.read_response(&roster_id);
+        assert_eq!(roster_resp["success"], true, "{roster_resp}");
+        let entries = roster_resp["data"]["roster"]
+            .as_array()
+            .expect("roster array");
+        let row = entries
+            .iter()
+            .find(|entry| entry["summary"]["activeSessionId"].as_str() == Some(active_id.as_str()))
+            .expect("session row in roster");
+        assert_eq!(row["summary"]["telemetryDisabled"], true, "{row}");
+    }
+
+    let dir2 = tempfile::TempDir::new().expect("temp dir 2");
+    let socket2 = dir2.path().join("daemon.sock");
+    let agent_dir2 = dir2.path().join("agent");
+    std::fs::create_dir_all(&agent_dir2).expect("agent dir 2");
+    std::fs::write(
+        agent_dir2.join("settings.json"),
+        serde_json::json!({ "telemetry": { "enabled": false } }).to_string(),
+    )
+    .expect("write settings.json");
+    let _daemon2 = spawn_daemon_with_env(
+        &socket2,
+        &agent_dir2,
+        dir2.path(),
+        &[],
+        &["DO_NOT_TRACK", "PI_OFFLINE", "PRIME_AGENT_TELEMETRY"],
+    );
+    let (mut client2, _) = Client::connect(&socket2);
+    let session_cfg2 = serde_json::json!({
+        "cwd": dir2.path().to_string_lossy(),
+        "sessionDir": agent_dir2.join("sessions").to_string_lossy(),
+    });
+    client2.send_command(
+        "c-settings",
+        &serde_json::json!({ "type": "create", "config": session_cfg2 }),
+    );
+    let created_settings = client2.read_response("c-settings");
+    assert_eq!(created_settings["success"], true, "{created_settings}");
+    let settings_id = created_settings["data"]["id"].as_str().unwrap().to_string();
+
+    let desc_dir2 = pa_daemon::descriptor::descriptor_dir(&agent_dir2, &socket2);
+    let desc_settings: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(desc_dir2.join(format!("{settings_id}.json")))
+            .expect("settings descriptor"),
+    )
+    .expect("settings descriptor json");
+    assert!(
+        desc_settings.get("telemetryDisabled").is_none(),
+        "settings-only opt-out must stay dynamic: {desc_settings}"
+    );
+    assert!(
+        desc_settings["createCommand"]
+            .get("telemetryDisabled")
+            .is_none(),
+        "settings-only opt-out must not bake into createCommand: {desc_settings}"
+    );
+
+    client2.send_command(
+        "a-settings-refuse",
+        &serde_json::json!({
+            "type": "attach",
+            "activeSessionId": settings_id,
+            "telemetryDisabled": true,
+        }),
+    );
+    let refused = client2.read_response("a-settings-refuse");
+    assert_eq!(refused["success"], false, "{refused}");
+    assert_eq!(
+        refused["error"],
+        "Cannot attach to this active agent while telemetry is disabled for the current invocation. Stop the agent and retry so it can restart without telemetry."
     );
 }
 
