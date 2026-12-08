@@ -1517,15 +1517,28 @@ fn print_mode_exits_promptly_when_a_lingering_background_bash_outlives_the_answe
 
     // The exit teardown killed the lingering process group: poll for the
     // pid to leave the live set (a zombie counts as gone — its group was
-    // reaped, only the reparented corpse awaits the init sweep).
+    // reaped, only the reparented corpse awaits the init sweep). Linux
+    // carries the zombie state in /proc; a Unix without /proc (macOS/BSD)
+    // falls back to a signal-0 liveness probe, so a missing mount never
+    // reads as gone, and a transient read error is a poll miss, not a pass.
     #[cfg(unix)]
     {
         let gone = |pid: u32| match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            Err(_) => true,
             Ok(stat) => stat
                 .rsplit_once(')')
                 .and_then(|(_, rest)| rest.split_whitespace().next())
                 .is_some_and(|state| state.starts_with('Z')),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if Path::new("/proc").exists() {
+                    true
+                } else {
+                    matches!(
+                        nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None),
+                        Err(nix::errno::Errno::ESRCH)
+                    )
+                }
+            }
+            Err(_) => false,
         };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !gone(pid) {
