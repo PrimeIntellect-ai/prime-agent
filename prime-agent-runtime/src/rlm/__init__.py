@@ -115,6 +115,11 @@ class RLMChildResult:
     lane, host-bounded); `answer_preview` is the compact roster preview.
     `factory_task_busy` reports factory-only background work separately from
     turn settlement: `None` means the activity was not observed.
+
+    The telemetry fields (`tool_uses`, `duration_ms`, `input_tokens`,
+    `output_tokens`, `cost_usd`, `board_posts`) are per-child usage and
+    contribution signals for credit assignment and idle-worker pruning;
+    each is `None` until the host observed it.
     """
 
     rlm_child_id: str
@@ -126,7 +131,11 @@ class RLMChildResult:
     answer_text: str | None = None
     error: str | None = None
     duration_ms: int | None = None
-    tool_use_count: int | None = None
+    tool_uses: int | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cost_usd: float | None = None
+    board_posts: int | None = None
     replied_since_task: bool | None = None
     factory_task_busy: bool | None = None
 
@@ -618,6 +627,14 @@ def _child_result_from_payload(payload: Any) -> RLMChildResult:
             raise RuntimeError(f"rlm.collect entry has invalid {field}")
         return value
 
+    def _optional_float(field: str) -> float | None:
+        value = payload.get(field)
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise RuntimeError(f"rlm.collect entry has invalid {field}")
+        return float(value)
+
     session_dir = _optional_str("session_dir")
     replied = payload.get("replied_since_task")
     if replied is not None and not isinstance(replied, bool):
@@ -625,6 +642,11 @@ def _child_result_from_payload(payload: Any) -> RLMChildResult:
     factory_task_busy = payload.get("factory_task_busy")
     if factory_task_busy is not None and not isinstance(factory_task_busy, bool):
         raise RuntimeError("rlm.collect entry has invalid factory_task_busy")
+    # `tool_uses` renamed the collect envelope's older `tool_use_count`
+    # key: a payload from an older host still parses through it.
+    tool_uses = _optional_int("tool_uses")
+    if tool_uses is None and "tool_uses" not in payload:
+        tool_uses = _optional_int("tool_use_count")
     return RLMChildResult(
         rlm_child_id=child_id,
         session_name=_optional_str("session_name"),
@@ -635,7 +657,11 @@ def _child_result_from_payload(payload: Any) -> RLMChildResult:
         answer_text=_optional_str("answer_text"),
         error=_optional_str("error"),
         duration_ms=_optional_int("duration_ms"),
-        tool_use_count=_optional_int("tool_use_count"),
+        tool_uses=tool_uses,
+        input_tokens=_optional_int("input_tokens"),
+        output_tokens=_optional_int("output_tokens"),
+        cost_usd=_optional_float("cost_usd"),
+        board_posts=_optional_int("board_posts"),
         replied_since_task=replied,
         factory_task_busy=factory_task_busy,
     )

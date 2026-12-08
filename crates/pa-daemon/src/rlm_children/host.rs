@@ -299,6 +299,9 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     replied_since_task: false,
                     progress_note: None,
                     tool_use_count: None,
+                    input_tokens: None,
+                    output_tokens: None,
+                    cost_usd: None,
                     live_observation: None,
                     direct_observation: Arc::new(Mutex::new(())),
                     notice_delivered: false,
@@ -827,10 +830,19 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     }
                     let _ = tokio::time::timeout_at(settle_deadline, notified.as_mut()).await;
                 }
+                // Read the tree's swarm board once after waiting so any posts
+                // or votes written during the wait are attributed accurately.
+                let board_counts = this.board_contributions().await;
+                let board_posts = |record: &ChildRecord| {
+                    board_counts
+                        .as_ref()
+                        .zip(record.session_id.as_deref())
+                        .map(|(counts, session_id)| counts.get(session_id).copied().unwrap_or(0))
+                };
                 for record in &records {
                     let result = {
                         let record = record.lock().await;
-                        SupervisorChildSessions::collect_result(&record)
+                        SupervisorChildSessions::collect_result(&record, board_posts(&record))
                     };
                     results.push(result);
                 }
@@ -851,9 +863,18 @@ impl RlmSubagentHost for SupervisorChildSessions {
                             this.refresh_record(record).await;
                         }
                     }
+                }
+                let board_counts = this.board_contributions().await;
+                let board_posts = |record: &ChildRecord| {
+                    board_counts
+                        .as_ref()
+                        .zip(record.session_id.as_deref())
+                        .map(|(counts, session_id)| counts.get(session_id).copied().unwrap_or(0))
+                };
+                for record in &records {
                     let result = {
                         let record = record.lock().await;
-                        SupervisorChildSessions::collect_result(&record)
+                        SupervisorChildSessions::collect_result(&record, board_posts(&record))
                     };
                     results.push(result);
                 }

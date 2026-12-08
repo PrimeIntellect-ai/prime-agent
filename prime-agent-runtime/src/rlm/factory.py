@@ -5135,7 +5135,7 @@ class FactoryExecutor:
             # otherwise: a second verified death (or an entry a sibling
             # failed first) takes the normal retries/policy path below
         instance.duration_ms = result.duration_ms
-        instance.tool_uses = result.tool_use_count or 0
+        instance.tool_uses = result.tool_uses or 0
         run.settle_count += 1
         run.tool_use_total += instance.tool_uses
         child_reason: str | None = None
@@ -5360,7 +5360,7 @@ class FactoryExecutor:
         # Preserve the verified death as pending; resume admits it for free
         # instead of collecting the deleted child again.
         instance.duration_ms = result.duration_ms
-        instance.tool_uses = result.tool_use_count or 0
+        instance.tool_uses = result.tool_uses or 0
         run.settle_count += 1
         run.tool_use_total += instance.tool_uses
         instance.infra_respawned = True
