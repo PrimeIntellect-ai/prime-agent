@@ -1587,6 +1587,8 @@ class BoundedAwaitTest(unittest.IsolatedAsyncioTestCase):
         self.assertIs(type(frozen.output), str)
         self.assertEqual(frozen.output, "partial")
         self.assertEqual(frozen.tail(1), "partial")
+        self.assertIn("pid=None", repr(frozen))
+        self.assertIn("pid unknown", frozen.directive())
         with self.assertRaises(RuntimeError):
             frozen.__await__()
         finished = bash_module.BashSnapshot(

@@ -477,15 +477,17 @@ class BashSnapshot:
     def directive(self) -> str:
         """The model-facing note for this snapshot: elapsed, result time,
         and the end-the-turn directive, in the stderr note's exact wording."""
+        pid = self.handle._pid if self.handle is not None else "unknown"
         return (
             f"bash: still running after {self.duration:g}s "
-            f"(pid {self.handle._pid}, snapshot at "
+            f"(pid {pid}, snapshot at "
             f"{self.result_time.strftime('%Y-%m-%dT%H:%M:%SZ')}). {_DEGRADE_DIRECTIVE}"
         )
 
     def __repr__(self) -> str:
+        pid = self.handle._pid if self.handle is not None else None
         return (
-            f"<BashSnapshot running pid={self.handle._pid} "
+            f"<BashSnapshot running pid={pid} "
             f"after {self.duration:g}s at "
             f"{self.result_time.strftime('%Y-%m-%dT%H:%M:%SZ')}: {_DEGRADE_DIRECTIVE}>"
         )
