@@ -1325,3 +1325,38 @@ async fn observe_recent_suffix_does_not_read_a_foreign_transcript() {
         .unwrap_err();
     assert_eq!(error.to_string(), "agent ddd444 is not reachable");
 }
+
+/// The error/context observability fields (operator directive
+/// 2026-12-06) ride the roster row into the observe summaries, and omit
+/// when the worker's summary carries none.
+#[test]
+fn observe_rows_carry_the_error_and_context_fields() {
+    let identity = FamilyIdentity::from_summary(own_summary().as_ref(), "aaa111");
+    let plain = json!({
+        "activeSessionId": "aaa111",
+        "sessionId": "sess-a",
+        "runtimeKind": "top-level",
+    });
+    let errored = json!({
+        "activeSessionId": "aaa111",
+        "sessionId": "sess-a",
+        "runtimeKind": "top-level",
+        "lastError": "Retry failed after 3 attempts: The model ended its reply with no visible answer",
+        "lastErrorAt": 1_766_000_000_000_i64,
+        "contextTokens": 499_510,
+        "contextWindow": 1_000_000,
+    });
+    let summaries = summaries_from_roster(vec![plain, errored], &identity, &[]);
+    assert_eq!(summaries.len(), 2);
+    assert_eq!(summaries[0].last_error, None);
+    assert_eq!(summaries[0].last_error_at, None);
+    assert_eq!(summaries[0].context_tokens, None);
+    assert_eq!(summaries[0].context_window, None);
+    assert_eq!(
+        summaries[1].last_error.as_deref(),
+        Some("Retry failed after 3 attempts: The model ended its reply with no visible answer")
+    );
+    assert_eq!(summaries[1].last_error_at, Some(1_766_000_000_000));
+    assert_eq!(summaries[1].context_tokens, Some(499_510));
+    assert_eq!(summaries[1].context_window, Some(1_000_000));
+}

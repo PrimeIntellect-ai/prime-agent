@@ -41,6 +41,11 @@ pub struct RlmWiring {
     /// The daemon-owned agent inbox whose `rlm.inbox.*` host requests
     /// register here; `None` (daemonless) keeps the requests unregistered.
     pub inbox: Option<Arc<super::inbox::SessionInbox>>,
+    /// The durable conversation-log path for sessions whose manager is
+    /// pathless (the daemon worker's in-memory manager over the worker's
+    /// durable file): the tree-scoped `rlm.board.*` host requests resolve
+    /// the shared board from this file when the manager names none.
+    pub board_log_path: Option<std::path::PathBuf>,
 }
 
 /// The embedding's cron wiring for the kernel's `rlm_heartbeat.*` host
@@ -154,9 +159,40 @@ pub fn wire_session_runtime(
         runtime.set_cron_mutation_hook(hook);
     }
     let runtime = Arc::new(runtime);
+    // The tree-scoped swarm board (`rlm.board.*`): one durable file at the
+    // root of this session's tree, shared by every descendant session —
+    // daemon workers and inline children alike. A pathless manager (the
+    // daemon worker's) reads the board root off the wiring's log path.
+    let board_session_file = rlm
+        .board_log_path
+        .clone()
+        .or_else(|| session.get_session_file().map(std::path::PathBuf::from));
+    let board_path = board_session_file.as_deref().and_then(|file| {
+        // A freshly created child wires its kernel before its first
+        // flush: seed the walk with the manager's in-memory header (a
+        // fallback only — the file's own header stays authoritative) so
+        // the board resolves the tree's root, not a child-local board.
+        super::swarm_board::swarm_board_path_with_header(file, session.get_header().cloned())
+    });
+    // The board's author identity resolves per request off the live
+    // session state (the durable session file's name row first, the
+    // manager's in-memory rows otherwise), so `rlm.rename` mid-session is
+    // reflected on later board posts instead of the name captured at
+    // wiring time.
+    let board_session_id = session.get_session_id().to_string();
     let session = Arc::new(tokio::sync::Mutex::new(session));
     let mut handlers = HostRequestHandlers::default();
     runtime.register_host_handlers(session.clone(), &mut handlers);
+    super::swarm_board::register_board_host_handlers(
+        board_path.as_deref(),
+        &board_session_id,
+        &super::swarm_board::live_board_author(
+            Arc::clone(&session),
+            board_session_file,
+            board_session_id.clone(),
+        ),
+        &mut handlers,
+    );
     let model_registry = rlm.model_registry.unwrap_or_else(|| {
         let auth = crate::auth::AuthStorage::create(agent_dir);
         Arc::new(crate::models::registry::ModelRegistry::create(
@@ -658,6 +694,104 @@ mod tests {
             &handlers,
         );
         assert_eq!(visible.len(), 3);
+    }
+
+    /// A rename mid-session is reflected on later board posts: the board
+    /// author resolves per request off the live session manager, not the
+    /// name captured at wiring time.
+    #[tokio::test]
+    async fn board_author_follows_a_rename() {
+        use crate::kernel::shared::HostRequestPayload;
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("agent").join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let mut manager = SessionManager::persisted(dir.path(), &sessions);
+        manager.new_session(&crate::session::manager::NewSessionOptions::default());
+        manager.flush_now().unwrap();
+        let session_id = manager.get_session_id().to_string();
+        let wiring = wire_session_runtime(manager, dir.path(), RlmWiring::default(), None, None);
+        let post = wiring
+            .handlers
+            .get("rlm.board.post")
+            .expect("the board handlers register")
+            .clone();
+
+        // An unnamed session's posts carry the session id as the author.
+        let first = post(HostRequestPayload {
+            data: json!({ "topic": "ops", "message": "before the rename" }),
+        })
+        .await
+        .unwrap();
+        assert_eq!(first["post"]["author"], json!(session_id));
+
+        // `rlm.rename` appends the session-info name row the resolver reads.
+        wiring
+            .session
+            .lock()
+            .await
+            .append_session_info("renamed")
+            .unwrap();
+        let second = post(HostRequestPayload {
+            data: json!({ "topic": "ops", "message": "after the rename" }),
+        })
+        .await
+        .unwrap();
+        assert_eq!(second["post"]["author"], json!("renamed"));
+
+        // The daemon-worker shape: a pathless engine manager over a
+        // durable file whose `session_info` row the worker's rename wrote
+        // directly (the manager never sees it) — the durable row answers.
+        let durable = sessions.join("worker-session.jsonl");
+        std::fs::copy(
+            wiring.session.lock().await.get_session_file().unwrap(),
+            &durable,
+        )
+        .unwrap();
+        let mut worker_manager = SessionManager::in_memory_in_session_dir(dir.path(), &sessions);
+        worker_manager.new_session(&crate::session::manager::NewSessionOptions {
+            id: Some(session_id.clone()),
+            ..Default::default()
+        });
+        let worker_wiring = wire_session_runtime(
+            worker_manager,
+            dir.path(),
+            RlmWiring {
+                board_log_path: Some(durable.clone()),
+                ..Default::default()
+            },
+            None,
+            None,
+        );
+        let worker_post = worker_wiring
+            .handlers
+            .get("rlm.board.post")
+            .unwrap()
+            .clone();
+        let third = worker_post(HostRequestPayload {
+            data: json!({ "topic": "ops", "message": "from the worker" }),
+        })
+        .await
+        .unwrap();
+        assert_eq!(third["post"]["author"], json!("renamed"));
+        // The worker's own rename writes only the durable row.
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&durable)
+            .unwrap();
+        std::io::Write::write_all(
+            &mut file,
+            br#"{"type":"session_info","id":"n1","timestamp":"t","name":"worker-renamed"}"#,
+        )
+        .unwrap();
+        std::io::Write::write_all(&mut file, b"\n").unwrap();
+        let fourth = worker_post(HostRequestPayload {
+            data: json!({ "topic": "ops", "message": "after the worker rename" }),
+        })
+        .await
+        .unwrap();
+        assert_eq!(fourth["post"]["author"], json!("worker-renamed"));
     }
 
     #[test]

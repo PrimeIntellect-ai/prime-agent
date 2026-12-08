@@ -32,8 +32,8 @@ use ids::{create_session_id, generate_id};
 pub use ids::{format_iso, format_iso_now, get_session_file_path};
 
 mod header;
-pub use header::read_session_header;
 use header::{is_valid_rlm_depth, resolve_session_rlm_depth, root_rlm_depth_from_env};
+pub use header::{read_latest_session_name, read_session_header};
 
 mod git;
 pub use git::capture_git_context;

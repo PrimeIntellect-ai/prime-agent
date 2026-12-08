@@ -50,6 +50,7 @@ pub mod skill_problems_notice;
 pub mod skills_unavailable_notice;
 pub mod slash_commands;
 pub mod state_restore_notice;
+pub mod swarm_board;
 pub mod telemetry;
 pub mod tool_bridge;
 pub mod turn_boundary;
@@ -122,6 +123,11 @@ pub enum TrailingAssistantFilter {
     Any,
     /// The TS will-retry branch's post-rebuild drop.
     ErrorOnly,
+    /// The empty-reply recovery's post-rebuild drop: the failed reply
+    /// settled with a clean `Stop`, so the post-compaction `ipython_state`
+    /// notice trails it — the drop scans past trailing custom rows to the
+    /// reply underneath and removes it while keeping the notice.
+    AnyBehindCustom,
 }
 
 fn standard_message(message: &pa_agent::types::AgentMessage) -> Option<&pa_agent::types::Message> {

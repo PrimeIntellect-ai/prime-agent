@@ -360,7 +360,7 @@ async fn parent_rename_forwards_and_reseeds_the_record_name() {
     // The record took the new name: the old selector misses, the new one
     // hits (the collect-by-name and delete selectors read it).
     let error = sessions
-        .collect(vec!["worker-a".to_string()], 0)
+        .collect(vec!["worker-a".to_string()], 0, false)
         .await
         .expect_err("the old name no longer selects");
     assert_eq!(
@@ -368,7 +368,7 @@ async fn parent_rename_forwards_and_reseeds_the_record_name() {
         "No direct RLM child matches \"worker-a\" in the current parent session"
     );
     let rows = sessions
-        .collect(vec!["bench-runner".to_string()], 0)
+        .collect(vec!["bench-runner".to_string()], 0, false)
         .await
         .expect("the new name selects");
     assert_eq!(rows[0].rlm_child_id, handle.rlm_child_id);

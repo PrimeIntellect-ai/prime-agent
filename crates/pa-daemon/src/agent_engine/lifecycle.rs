@@ -131,6 +131,7 @@ impl AgentSessionEngine {
             runtime,
             config,
             mcp,
+            last_turn_error: std::sync::Mutex::new(None),
             late_agent_message_sink: std::sync::Mutex::new(None),
             goal_budget_crossed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             goal_input_probe: std::sync::Mutex::new(None),
@@ -710,6 +711,13 @@ impl AgentSessionEngine {
             .expect("prompt context boundary lock") = None;
         *self
             .quota_park
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        // The retired session's recorded turn error goes with it: a
+        // replacement session's summary must not keep reporting the
+        // previous session's `lastError` until its first turn settles.
+        *self
+            .last_turn_error
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         // The retired session's inbox goes with it: a replacement's

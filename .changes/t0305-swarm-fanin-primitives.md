@@ -1,0 +1,1 @@
+- Added multi-agent fan-in primitives: `rlm.collect(..., wait_any=True)` returns on the first selected child settlement, and `rlm.spawn_many(specs, max_concurrency=8)` spawns bounded fan-outs in input order.

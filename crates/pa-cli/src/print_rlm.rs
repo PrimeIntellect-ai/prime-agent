@@ -940,7 +940,12 @@ impl RlmSubagentHost for InlineHost {
         })
     }
 
-    fn collect(&self, targets: Vec<String>, timeout_ms: u64) -> RlmHostFuture<Vec<RlmChildResult>> {
+    fn collect(
+        &self,
+        targets: Vec<String>,
+        timeout_ms: u64,
+        wait_any: bool,
+    ) -> RlmHostFuture<Vec<RlmChildResult>> {
         let node = Arc::clone(&self.0);
         Box::pin(async move {
             let children: Vec<Arc<InlineChild>> = if targets.is_empty() {
@@ -960,11 +965,13 @@ impl RlmSubagentHost for InlineHost {
                 tokio::pin!(notified);
                 notified.as_mut().enable();
                 let mut all_settled = true;
+                let mut any_settled = false;
                 let mut results = Vec::with_capacity(children.len());
                 for child in &children {
                     let unsettled = child_is_unsettled(child).await;
                     let state = child.state.lock().await;
                     all_settled &= !unsettled;
+                    any_settled |= !unsettled;
                     results.push(RlmChildResult {
                         rlm_child_id: child.rlm_child_id.clone(),
                         session_name: Some(
@@ -995,7 +1002,10 @@ impl RlmSubagentHost for InlineHost {
                         replied_since_task: Some(state.replied_since_task),
                     });
                 }
-                if all_settled || deadline <= tokio::time::Instant::now() {
+                if all_settled
+                    || (wait_any && any_settled)
+                    || deadline <= tokio::time::Instant::now()
+                {
                     return Ok(results);
                 }
                 let _ = tokio::time::timeout_at(deadline, notified.as_mut()).await;
