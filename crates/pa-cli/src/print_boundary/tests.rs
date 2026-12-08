@@ -601,13 +601,13 @@ async fn refine_rows(engine: &SessionEngine) -> Vec<pa_types::session::CustomMes
                     custom_type: payload.custom_type.clone(),
                     content: payload.content.clone(),
                     display: payload.display,
-                    details: payload.details.clone(),
+                    details: payload.details,
                     timestamp: base
                         .timestamp
                         .as_deref()
                         .map(pa_core::session::timestamp_to_millis)
                         .unwrap_or_default(),
-                    rest: payload.rest,
+                    rest: base.rest,
                 };
                 (row.custom_type == "refinement_outcome" || row.custom_type == "refinement_notice")
                     .then_some(row)

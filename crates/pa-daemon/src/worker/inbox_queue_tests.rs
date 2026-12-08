@@ -156,6 +156,7 @@ async fn an_idle_arrival_queues_one_short_notice_and_keeps_the_message() {
             1,
             true,
             false,
+            false,
             admitted_at,
         ),
         "the arrival twin is exactly the builder's row"
@@ -358,6 +359,7 @@ async fn the_reminder_repeats_while_the_inbox_stays_unread() {
             pa_types::inbox_notice::INBOX_NOTICE_CLASS_REMINDER,
             1,
             true,
+            false,
             false,
             admitted_at,
         ),
@@ -584,6 +586,7 @@ async fn a_refill_inside_the_drain_window_rerenders_the_queued_reminder() {
                 pa_types::inbox_notice::INBOX_NOTICE_CLASS_REMINDER,
                 1,
                 true,
+                false,
                 false,
                 SENTINEL_TIMESTAMP,
             ),
@@ -971,6 +974,7 @@ async fn a_withdrawal_inside_a_covered_batch_rerenders_the_queued_rows() {
                     class,
                     1,
                     true,
+                    false,
                     false,
                     SENTINEL_TIMESTAMP,
                 ),
@@ -2811,6 +2815,7 @@ async fn the_wake_row_refresh_follows_the_live_store() {
             arrivals.lock().unwrap().len(),
             true,
             false,
+            false,
             admitted_at,
         ),
         "the twin re-rendered its content and kept its admission identity"
@@ -3121,6 +3126,7 @@ fn the_wake_predicate_classifies_the_queued_rows() {
         1,
         true,
         false,
+        false,
         1_730_000_000_000,
     );
     assert!(row_wakes_a_cell(&item(Some(bash_arrival))));
@@ -3129,6 +3135,7 @@ fn the_wake_predicate_classifies_the_queued_rows() {
         "[inbox 12:00 UTC] 1 new message (cell-done)",
         pa_types::inbox_notice::INBOX_NOTICE_CLASS_ARRIVAL,
         1,
+        false,
         false,
         false,
         1_730_000_000_000,
@@ -3155,6 +3162,7 @@ fn the_wake_predicate_classifies_the_queued_rows() {
         pa_types::inbox_notice::INBOX_NOTICE_CLASS_ARRIVAL,
         1,
         true,
+        false,
         false,
         1_730_000_000_000,
     );

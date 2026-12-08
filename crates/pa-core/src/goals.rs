@@ -583,7 +583,6 @@ mod tests {
             payload: pa_types::session::CustomEntry {
                 custom_type: GOAL_STATE_CUSTOM_TYPE.to_string(),
                 data: Some(data),
-                rest: serde_json::Map::default(),
             },
             base: pa_types::session::EntryBase {
                 id: None,

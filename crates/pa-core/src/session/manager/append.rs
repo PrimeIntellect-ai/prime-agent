@@ -222,7 +222,6 @@ impl SessionManager {
             payload: pa_types::session::CustomEntry {
                 custom_type: custom_type.to_string(),
                 data,
-                rest: serde_json::Map::default(),
             },
             base,
         })?;
@@ -243,7 +242,6 @@ impl SessionManager {
             payload: pa_types::session::CustomEntry {
                 custom_type: custom_type.to_string(),
                 data,
-                rest: serde_json::Map::default(),
             },
             base,
         });
@@ -280,7 +278,6 @@ impl SessionManager {
                 content,
                 details,
                 display,
-                rest: serde_json::Map::default(),
             },
             base,
         })?;
@@ -306,7 +303,6 @@ impl SessionManager {
                 content,
                 details,
                 display,
-                rest: serde_json::Map::default(),
             },
             base,
         });

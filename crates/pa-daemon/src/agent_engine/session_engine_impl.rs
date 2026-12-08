@@ -391,6 +391,16 @@ impl SessionEngine for AgentSessionEngine {
         self.is_live_inbox(inbox)
     }
 
+    /// The last turn error and its epoch-ms recording time (operator
+    /// directive 2026-12-06): set when a turn settles with an error,
+    /// cleared by the next clean assistant reply.
+    fn last_turn_error(&self) -> Option<(String, i64)> {
+        self.last_turn_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     fn configure_service_tier(&self, tier: Option<pa_types::ai::ServiceTier>) {
         *self.service_tier.write().expect("service tier lock") = tier;
         if let Some(target) = self

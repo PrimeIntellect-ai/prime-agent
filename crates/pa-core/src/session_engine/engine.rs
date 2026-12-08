@@ -322,6 +322,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
             usage_store: config.usage_store.clone(),
             progress_note_emit: config.progress_note_emit.clone(),
             inbox: config.inbox.clone(),
+            board_log_path: config.conversation_log_path.clone(),
         },
         config.queued_goal_context_purge.clone(),
         config.cron_store.clone(),
