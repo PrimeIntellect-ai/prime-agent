@@ -478,10 +478,9 @@ impl SupervisorChildSessionsInner {
                 return false;
             }
         }
-        let (active_session_id, direct_observation, recheck_idle, session_file, running, factory) = {
+        let (direct_observation, recheck_idle, session_file, running, factory) = {
             let record = record.lock().await;
             (
-                record.active_session_id.clone(),
                 Arc::clone(&record.direct_observation),
                 !record.run.funnel_fired()
                     || matches!(record.run.verdict(), Some(RunVerdict::Cancelled(_))),
@@ -492,6 +491,7 @@ impl SupervisorChildSessionsInner {
         };
         let state = {
             let _direct = direct_observation.lock().await;
+            let active_session_id = record.lock().await.active_session_id.clone();
             let request_order = self
                 .observation_requests
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -546,6 +546,7 @@ impl SupervisorChildSessionsInner {
         // full text for the collect envelope's binding lane. A worker that
         // left after the idle read (a crash, a passivation) answers from
         // its durable file.
+        let active_session_id = record.lock().await.active_session_id.clone();
         let raw_answer = self
             .last_assistant_text(&active_session_id, session_file.clone())
             .await;
