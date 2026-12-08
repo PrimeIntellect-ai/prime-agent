@@ -966,7 +966,10 @@ use pa_types::inbox_notice::{INBOX_NOTICE_CUSTOM_TYPE, INBOX_NOTICE_SENDER};
 /// conservatively wakeable), and the quiescence observation reads
 /// `covers_cell_done` so a pending cell-done delivery is never reported
 /// as zero outstanding work (a restored row without the bit counts
-/// conservatively).
+/// conservatively). `delivers_agent_message` is whether the batch held
+/// an agent message — a new delivery the wake must surface; the
+/// turn-stop probe reads it off the row, so it never races a later
+/// admission replacing the live batch and survives a restart.
 #[must_use]
 pub fn create_inbox_notice_row(
     text: &str,
@@ -974,6 +977,7 @@ pub fn create_inbox_notice_row(
     count: usize,
     wakes_cell: bool,
     covers_cell_done: bool,
+    delivers_agent_message: bool,
     timestamp: u64,
 ) -> Value {
     json!({
@@ -987,6 +991,7 @@ pub fn create_inbox_notice_row(
             "count": count,
             "wakesCell": wakes_cell,
             "coversCellDone": covers_cell_done,
+            "deliversAgentMessage": delivers_agent_message,
         },
         "timestamp": timestamp,
     })
@@ -1987,9 +1992,9 @@ mod tests {
         let reminder = format!(
             "<harness_notice kind=\"inbox_reminder\">3 messages still waiting. Call `await rlm.inbox.read()` to drain them. {INBOX_PERSISTENCE_ERROR_CLAUSE}</harness_notice>"
         );
-        for (class, count, text, covers_cell_done) in [
-            (INBOX_NOTICE_CLASS_ARRIVAL, 1, arrival, true),
-            (INBOX_NOTICE_CLASS_REMINDER, 3, reminder, false),
+        for (class, count, text, covers_cell_done, delivers_agent_message) in [
+            (INBOX_NOTICE_CLASS_ARRIVAL, 1, arrival, true, false),
+            (INBOX_NOTICE_CLASS_REMINDER, 3, reminder, false, true),
         ] {
             let row = create_inbox_notice_row(
                 &text,
@@ -1997,6 +2002,7 @@ mod tests {
                 count,
                 true,
                 covers_cell_done,
+                delivers_agent_message,
                 1_730_000_000_000,
             );
             // Whole-object equality: the exact wire shape, no extra keys,
@@ -2012,6 +2018,7 @@ mod tests {
                     "count": count,
                     "wakesCell": true,
                     "coversCellDone": covers_cell_done,
+                    "deliversAgentMessage": delivers_agent_message,
                 },
                 "timestamp": 1_730_000_000_000u64,
             });
