@@ -1,1 +1,0 @@
-- Provider model catalog refreshes now append one aggregate summary (with skipped/kept/total counts and capped sample IDs) to the rotating daemon log (`<agent-dir>/logs/<socket>.<hash>.log`, or stderr outside the supervisor) per freshly fetched payload whenever schema-invalid entries are skipped.
