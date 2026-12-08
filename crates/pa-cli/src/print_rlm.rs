@@ -34,6 +34,7 @@ use pa_types::session::CustomMessage;
 use serde_json::{json, Value};
 use tokio::sync::{Mutex, Notify};
 
+use crate::print_auto_retry::{PrintAutoRetry, PrintRetryCancel};
 use crate::print_boundary::TurnBoundary;
 use crate::print_runtime::{ChildEngineOverrides, ChildLane, FauxChildQueue, HeadlessEmbedding};
 
@@ -153,6 +154,9 @@ pub(crate) struct InlineChild {
     /// The child's model and request auth (the drive's boundary calls).
     model: Model,
     api_key: Option<String>,
+    /// The child's retry-backoff cancel: disposal trips it, so a backoff
+    /// never outlives the child.
+    retry_cancel: Arc<PrintRetryCancel>,
     driver: Mutex<Option<tokio::task::JoinHandle<()>>>,
     state: Mutex<InlineChildState>,
 }
@@ -393,11 +397,20 @@ pub(crate) async fn drive_to_quiescence(
             boundary
                 .run_pre_turn(engine, model, api_key.clone())
                 .await?;
-            agent
-                .continue_run()
+            boundary
+                .auto_retry()
+                .run_turn(
+                    engine,
+                    crate::print_auto_retry::TurnAdmission::Queued,
+                    boundary.retry_cancel(),
+                )
                 .await
                 .map_err(|error| format!("{error:#}"))?;
-            agent.wait_for_idle().await;
+            // A Ctrl-C that cancelled a retry backoff ends the drive: the
+            // caller stops on the same cancel.
+            if boundary.retry_cancel().is_cancelled() {
+                return Ok(true);
+            }
             boundary
                 .run_at_settled_turn(engine, model, api_key.clone())
                 .await?;
@@ -424,8 +437,20 @@ pub(crate) async fn drive_to_quiescence(
 /// keep listening — a settled child re-runs on a later message until it
 /// is disposed or deleted (TS `child.isSessionActive`).
 async fn drive_child(child: Arc<InlineChild>) {
+    // The child's turns retry transient provider failures like the root's,
+    // under the child's own model; its retry events stay off the root's json
+    // stream, and its backoff has its own cancel, tripped by disposal (the
+    // root's Ctrl-C watcher tracks only the root's waits).
+    let config = &child.node.recipe.options.config;
+    let auto_retry = PrintAutoRetry::from_settings(
+        &config.cwd,
+        &config.agent_dir,
+        &child.model,
+        /*json_mode*/ false,
+    );
     loop {
-        let mut boundary = TurnBoundary::new(/*json_mode*/ false);
+        let mut boundary = TurnBoundary::new(/*json_mode*/ false)
+            .with_auto_retry(auto_retry.clone(), Arc::clone(&child.retry_cancel));
         let run_error = drive_to_quiescence(
             &child.node,
             &child.engine,
@@ -600,6 +625,7 @@ async fn dispose_child(child: &Arc<InlineChild>) {
         }
         current.node.activity.notify_waiters();
         current.engine.session.agent().abort();
+        current.retry_cancel.abort();
         current.engine.dispose_kernel().await;
         if let Some(driver) = current.driver.lock().await.take() {
             let _ = driver.await;
@@ -839,6 +865,7 @@ impl RlmSubagentHost for InlineHost {
                 engine: Arc::clone(&engine),
                 model: headless.model,
                 api_key: headless.api_key,
+                retry_cancel: Arc::new(PrintRetryCancel::new()),
                 driver: Mutex::new(None),
                 state: Mutex::new(InlineChildState {
                     status: "running",
@@ -1350,6 +1377,65 @@ mod tests {
         let error = result.expect_err("a disposed parent must not admit a queued spawn");
         assert!(error.to_string().contains("disposed"), "{error:#}");
         assert_eq!(admitted, 0);
+    }
+
+    #[tokio::test]
+    async fn an_inline_child_retries_a_transient_provider_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let options = run_options(directory.path());
+        std::fs::create_dir_all(&options.config.agent_dir).unwrap();
+        std::fs::write(
+            options.config.agent_dir.join("settings.json"),
+            json!({ "retry": { "enabled": true, "maxRetries": 2, "baseDelayMs": 1 } }).to_string(),
+        )
+        .unwrap();
+        let manager = pa_core::session::manager::SessionManager::in_memory(directory.path());
+        let mut node = root_node(
+            &options,
+            &manager,
+            Some(json!({
+                "responses": ["parent"],
+                "children": { "worker": { "responses": [
+                    { "text": "", "stopReason": "error", "errorMessage": "429 Too Many Requests" },
+                    "child answer",
+                ] } },
+            })),
+        );
+        Arc::get_mut(&mut node).unwrap().max_depth = 2;
+        InlineHost(Arc::clone(&node))
+            .spawn(RlmSpawnRequest {
+                prompt: "finish the task".to_string(),
+                name: Some("worker".to_string()),
+                model: None,
+                thinking: None,
+                kind: RlmSpawnKind::Subagent,
+                cwd: None,
+                spawned_by_request_id: None,
+                factory: None,
+            })
+            .await
+            .expect("the child spawns");
+        let child = Arc::clone(&node.children.lock().await[0]);
+        loop {
+            let settled = node.activity.notified();
+            tokio::pin!(settled);
+            settled.as_mut().enable();
+            if child.state.lock().await.settled {
+                break;
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(30), settled)
+                .await
+                .expect("the child settles");
+        }
+        let state = child.state.lock().await;
+        let outcome = (state.status, state.answer_text.clone(), state.error.clone());
+        drop(state);
+        dispose_inline_subagents(&node).await;
+        assert_eq!(
+            outcome,
+            ("done", Some("child answer".to_string()), None),
+            "the 429 retries instead of failing the child"
+        );
     }
 
     /// The fake python tool of the landing test: records one late receipt

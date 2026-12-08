@@ -749,6 +749,13 @@ fn print_inline_subagents_wait_for_a_retasked_child() {
 fn print_inline_subagents_report_a_failed_child_then_a_clean_retry() {
     let lane = lane();
     let kernel = PrintLane::kernel_python();
+    // Inline children retry transient provider failures; this test needs the
+    // child's task turn to fail terminally, so provider retry is off.
+    std::fs::write(
+        lane.agent_dir.join("settings.json"),
+        r#"{"retry": {"enabled": false}}"#,
+    )
+    .unwrap();
     // The turn over the failure row: read the failed verdict, then
     // re-task the child from the parent.
     let retask_cell = "collected = await rlm.collect([\"flaky\"], timeout_ms=60000)\nprint(\"FIRST-COLLECT\", collected[0].status, collected[0].error)\nawait agent_message.send(\"retry the task\", receiver_role=\"child\", receiver_name=\"flaky\")".to_string();

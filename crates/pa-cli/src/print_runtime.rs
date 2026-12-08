@@ -1820,9 +1820,11 @@ async fn run_prompts(
             .auto_retry()
             .run_turn(
                 engine,
-                prompt,
-                images,
-                pa_core::session_engine::PromptOptions::default(),
+                crate::print_auto_retry::TurnAdmission::Prompt {
+                    text: prompt,
+                    images,
+                    options: pa_core::session_engine::PromptOptions::default(),
+                },
                 boundary.retry_cancel(),
             )
             .await

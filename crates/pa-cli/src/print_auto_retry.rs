@@ -20,6 +20,7 @@ use pa_core::session_engine::provider_adapter::json_round_trip;
 use pa_core::session_engine::provider_retry::{ProviderRetryPolicy, DEFAULT_PROVIDER_RETRY_POLICY};
 use pa_core::session_engine::{PromptOptions, TrailingAssistantFilter};
 use pa_types::ai::Model;
+use pa_types::session::CustomMessage;
 
 /// The retry wiring one print run shares across its turns: the policy from
 /// settings (`retry.*`), the active model's context window, and the output
@@ -49,8 +50,7 @@ impl PrintAutoRetry {
     }
 
     /// The no-retry wiring: boundaries built without a settings context
-    /// (verification beds, the inline-children driver) keep the
-    /// single-shot contract.
+    /// (verification beds) keep the single-shot contract.
     pub(crate) fn disabled(json_mode: bool) -> Self {
         Self {
             policy: ProviderRetryPolicy {
@@ -63,32 +63,33 @@ impl PrintAutoRetry {
     }
 
     /// Admit one turn and drive it under the shared retry loop. The first
-    /// attempt admits the prompt; a retry drops the failed trailing
+    /// attempt runs `admission`; a retry drops the failed trailing
     /// assistant row and continues the run (the daemon's re-issue seam).
     /// Returns the turn's settled assistant message.
     ///
     /// # Errors
     ///
-    /// Returns the admission error when the prompt cannot be admitted or
+    /// Returns the admission error when the turn cannot be admitted or
     /// the settled turn produced no harvestable assistant row.
     pub(crate) async fn run_turn(
         &self,
         engine: &SessionEngine,
-        prompt: &str,
-        images: Vec<ImageContent>,
-        options: PromptOptions,
+        admission: TurnAdmission<'_>,
         cancel: &PrintRetryCancel,
     ) -> anyhow::Result<AssistantMessage> {
         // Remember whether the prompt carried images so retries re-arm the
         // image route cleared by the failed attempt's `AgentEnd` listener.
-        let carries_images =
-            !images.is_empty() || options.batch.iter().any(|row| !row.images.is_empty());
+        let carries_images = matches!(
+            &admission,
+            TurnAdmission::Prompt { images, options, .. }
+                if !images.is_empty() || options.batch.iter().any(|row| !row.images.is_empty())
+        );
         // The admission rides only the first attempt: a retry re-issues
-        // the already-admitted turn (the images and options with it).
-        let mut pending_admission = Some((prompt.to_string(), images, options));
+        // the already-admitted turn.
+        let mut pending_admission = Some(admission);
         // The episode's last error, shared with the emit closure (a
         // success End carries no error of its own).
-        let last_error = std::cell::RefCell::new(None);
+        let last_error = std::sync::Mutex::new(None);
         run_turn_with_auto_retry(
             &self.policy,
             self.context_window,
@@ -96,24 +97,37 @@ impl PrintAutoRetry {
             || {
                 let admission = pending_admission.take();
                 async move {
-                    if let Some((prompt, images, options)) = admission {
-                        engine
-                            .session
-                            .prompt_with_images(&prompt, images, options)
-                            .await?;
-                    } else {
-                        // A retry re-issues the failed turn: the failed
-                        // assistant row leaves the loop context first (TS
-                        // `messages.slice(0, -1)`), then the image route
-                        // (if any) re-arms before continuing the run.
-                        engine
-                            .session
-                            .drop_trailing_assistant(TrailingAssistantFilter::ErrorOnly)
-                            .await;
-                        if carries_images {
-                            engine.session.rearm_image_model_routing(true).await?;
+                    match admission {
+                        Some(TurnAdmission::Prompt {
+                            text,
+                            images,
+                            options,
+                        }) => {
+                            engine
+                                .session
+                                .prompt_with_images(text, images, options)
+                                .await?;
                         }
-                        engine.session.agent().continue_run().await?;
+                        Some(TurnAdmission::Injected(message)) => {
+                            engine.session.prompt_injected_message(message).await?;
+                        }
+                        Some(TurnAdmission::Queued) => {
+                            engine.session.agent().continue_run().await?;
+                        }
+                        None => {
+                            // A retry re-issues the failed turn: the failed
+                            // assistant row leaves the loop context first (TS
+                            // `messages.slice(0, -1)`), then the image route
+                            // (if any) re-arms before continuing the run.
+                            engine
+                                .session
+                                .drop_trailing_assistant(TrailingAssistantFilter::ErrorOnly)
+                                .await;
+                            if carries_images {
+                                engine.session.rearm_image_model_routing(true).await?;
+                            }
+                            engine.session.agent().continue_run().await?;
+                        }
                     }
                     engine.session.agent().wait_for_idle().await;
                     last_assistant_message(engine).await
@@ -140,6 +154,22 @@ impl PrintAutoRetry {
     }
 }
 
+/// What a turn's first attempt admits; a retry always re-issues the
+/// admitted turn the same way.
+pub(crate) enum TurnAdmission<'a> {
+    /// A prompt with its images and options.
+    Prompt {
+        text: &'a str,
+        images: Vec<ImageContent>,
+        options: PromptOptions,
+    },
+    /// An injected custom message (a session command's continuation or a
+    /// queued goal turn).
+    Injected(&'a CustomMessage),
+    /// Rows already queued on the agent: continue the run.
+    Queued,
+}
+
 /// The turn's settled reply: the last assistant row of the live loop
 /// context (the daemon's harvest), refusing a row that cannot
 /// round-trip.
@@ -163,7 +193,7 @@ async fn emit_retry_event(
     engine: &SessionEngine,
     event: AutoRetryEvent,
     json_mode: bool,
-    last_error: &std::cell::RefCell<Option<String>>,
+    last_error: &std::sync::Mutex<Option<String>>,
 ) {
     match event {
         AutoRetryEvent::Start {
@@ -173,7 +203,7 @@ async fn emit_retry_event(
             error_message,
             ..
         } => {
-            *last_error.borrow_mut() = Some(error_message.clone());
+            *last_error.lock().unwrap() = Some(error_message.clone());
             if json_mode {
                 println!(
                     "{}",
@@ -203,7 +233,7 @@ async fn emit_retry_event(
             // outcome row, so a resumed session shows the disclosure.
             let error = final_error
                 .clone()
-                .or_else(|| last_error.borrow_mut().take())
+                .or_else(|| last_error.lock().unwrap().take())
                 .unwrap_or_else(|| "Unknown error".to_string());
             engine
                 .session
@@ -286,7 +316,7 @@ impl PrintRetryCancel {
         self.signal().is_aborted()
     }
 
-    #[cfg(test)]
+    /// Trip the cancel: a running backoff ends and no further retry starts.
     pub(crate) fn abort(&self) {
         self.controller.abort();
     }
@@ -557,12 +587,14 @@ mod tests {
         let settled = retry
             .run_turn(
                 &engine,
-                "describe this image",
-                vec![ImageContent {
-                    data: "AAAA".to_string(),
-                    mime_type: "image/png".to_string(),
-                }],
-                PromptOptions::default(),
+                TurnAdmission::Prompt {
+                    text: "describe this image",
+                    images: vec![ImageContent {
+                        data: "AAAA".to_string(),
+                        mime_type: "image/png".to_string(),
+                    }],
+                    options: PromptOptions::default(),
+                },
                 &cancel,
             )
             .await
