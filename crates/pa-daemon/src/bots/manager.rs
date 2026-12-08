@@ -2001,12 +2001,13 @@ impl BotManager {
                 {
                     PollOutcome::Running(running) => Ok(Some(running)),
                     PollOutcome::Ended => Ok(None),
-                    // The wake budget, not the restore's own cap, ran out:
-                    // the restore may still be booting, so it stays
-                    // recorded for the next wake instead of being deleted
-                    // under a cap it never reached.
+                    // The wake budget, not the restore's own cap, ends
+                    // this poll: the budget is the earlier deadline, so
+                    // the restore may still be booting and stays recorded
+                    // for the next wake instead of being deleted under a
+                    // cap it never reached.
                     PollOutcome::TimedOut
-                        if started.elapsed() < self.checkpoint_restore_timeout =>
+                        if deadline < started + self.checkpoint_restore_timeout =>
                     {
                         Err(anyhow!(
                             "bot sandbox {} did not run within the operation budget",
@@ -2722,11 +2723,12 @@ impl BotManager {
                 "bot sandbox {} did not run within the operation budget",
                 created.id
             ),
-            // The wake budget, not the restore's own cap, ran out: the
-            // sandbox may still be booting, so it stays recorded with
-            // its checkpoint and the next wake finds it `Creating`.
+            // The wake budget, not the restore's own cap, ends this
+            // poll: the budget is the earlier deadline, so the sandbox
+            // may still be booting and stays recorded with its
+            // checkpoint; the next wake finds it `Creating`.
             PollOutcome::TimedOut
-                if attempt_started.elapsed() < self.checkpoint_restore_timeout =>
+                if deadline < attempt_started + self.checkpoint_restore_timeout =>
             {
                 bail!(
                     "bot sandbox {} did not run within the operation budget",
