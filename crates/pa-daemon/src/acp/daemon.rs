@@ -2689,10 +2689,11 @@ async fn fetch_semantic_edges_meta(
     meta::semantic_edges_meta(&edge_set)
 }
 
-/// The session's `usage_update` from `get_session_stats`: the context usage
-/// and the billed session cost (children, compactions, and turns before a
-/// `session/load` included). `None` when the stats or the context usage are
-/// unavailable.
+/// The session's `usage_update` from `get_session_stats`: the billed session
+/// cost (children, compactions, and turns before a `session/load` included)
+/// with the context usage. A context usage the stats leave unknown (no model
+/// window, or no usage since a compaction) reports 0, like the per-message
+/// frames' unknown window. `None` when the stats are unavailable.
 async fn fetch_session_usage_update(
     link: &Arc<DaemonLink>,
     active_session_id: &str,
@@ -2709,10 +2710,16 @@ async fn fetch_session_usage_update(
         return None;
     }
     let stats = response.data?;
-    let context_usage = stats.get("contextUsage")?;
+    let context_field = |name: &str| {
+        stats
+            .get("contextUsage")
+            .and_then(|usage| usage.get(name))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
     Some(types::AcpSessionUpdate::UsageUpdate {
-        used: context_usage.get("tokens")?.as_u64()?,
-        size: context_usage.get("contextWindow")?.as_u64()?,
+        used: context_field("tokens"),
+        size: context_field("contextWindow"),
         cost: Some(types::AcpCost {
             amount: stats.get("cost")?.as_f64()?,
             currency: "USD".to_string(),
@@ -3578,60 +3585,77 @@ mod tests {
 
     #[tokio::test]
     async fn session_usage_update_reports_the_session_stats_cost() {
-        let (writer, mut commands) = mpsc::unbounded_channel::<String>();
-        let (_frames_tx, frames) = mpsc::unbounded_channel();
-        let pending = Arc::new(std::sync::Mutex::new(HashMap::new()));
-        let link = Arc::new(DaemonLink {
-            writer,
-            pending: Arc::clone(&pending),
-            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            frames: Mutex::new(frames),
-            protocol_version: DAEMON_PROTOCOL_VERSION,
-            server_capabilities: Vec::new(),
-            next_request_id: std::sync::atomic::AtomicU64::new(0),
-            label: "acp",
-        });
-        let task = tokio::spawn({
-            let link = Arc::clone(&link);
-            async move { fetch_session_usage_update(&link, "daemon-1").await }
-        });
-        let sent = commands
-            .recv()
-            .await
-            .expect("get_session_stats command sent");
-        let envelope: DaemonCommandEnvelope = serde_json::from_str(&sent).unwrap();
-        assert!(
-            matches!(envelope.command, DaemonCommand::GetSessionStats { .. }),
-            "expected GetSessionStats: {sent}"
-        );
-        // A loaded session's billed total, child spend included: no
-        // message_end on this connection carried it.
-        let reply = pending.lock().unwrap().remove(&envelope.id).unwrap();
-        reply
-            .send(DaemonResponse {
-                id: Some(envelope.id.clone()),
-                command: "get_session_stats".to_string(),
-                success: true,
-                data: Some(json!({
+        // A loaded session's billed total, child spend included (no
+        // message_end on this connection carried it), and a post-compaction
+        // stats reply whose context tokens are unknown: the cost still lands.
+        for (stats, used, size) in [
+            (
+                json!({
                     "cost": 4.5,
                     "contextUsage": { "tokens": 170, "contextWindow": 128_000, "percent": 0.1 },
-                })),
-                error: None,
-                error_info: None,
-            })
-            .unwrap();
-        assert_eq!(
-            task.await
-                .unwrap()
-                .as_ref()
-                .map(types::AcpSessionUpdate::to_bare_value),
-            Some(json!({
-                "sessionUpdate": "usage_update",
-                "used": 170,
-                "size": 128_000,
-                "cost": { "amount": 4.5, "currency": "USD" },
-            }))
-        );
+                }),
+                170,
+                128_000,
+            ),
+            (
+                json!({
+                    "cost": 4.5,
+                    "contextUsage": { "tokens": null, "contextWindow": 128_000, "percent": null },
+                }),
+                0,
+                128_000,
+            ),
+        ] {
+            let (writer, mut commands) = mpsc::unbounded_channel::<String>();
+            let (_frames_tx, frames) = mpsc::unbounded_channel();
+            let pending = Arc::new(std::sync::Mutex::new(HashMap::new()));
+            let link = Arc::new(DaemonLink {
+                writer,
+                pending: Arc::clone(&pending),
+                closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                frames: Mutex::new(frames),
+                protocol_version: DAEMON_PROTOCOL_VERSION,
+                server_capabilities: Vec::new(),
+                next_request_id: std::sync::atomic::AtomicU64::new(0),
+                label: "acp",
+            });
+            let task = tokio::spawn({
+                let link = Arc::clone(&link);
+                async move { fetch_session_usage_update(&link, "daemon-1").await }
+            });
+            let sent = commands
+                .recv()
+                .await
+                .expect("get_session_stats command sent");
+            let envelope: DaemonCommandEnvelope = serde_json::from_str(&sent).unwrap();
+            assert!(
+                matches!(envelope.command, DaemonCommand::GetSessionStats { .. }),
+                "expected GetSessionStats: {sent}"
+            );
+            let reply = pending.lock().unwrap().remove(&envelope.id).unwrap();
+            reply
+                .send(DaemonResponse {
+                    id: Some(envelope.id.clone()),
+                    command: "get_session_stats".to_string(),
+                    success: true,
+                    data: Some(stats),
+                    error: None,
+                    error_info: None,
+                })
+                .unwrap();
+            assert_eq!(
+                task.await
+                    .unwrap()
+                    .as_ref()
+                    .map(types::AcpSessionUpdate::to_bare_value),
+                Some(json!({
+                    "sessionUpdate": "usage_update",
+                    "used": used,
+                    "size": size,
+                    "cost": { "amount": 4.5, "currency": "USD" },
+                }))
+            );
+        }
     }
 
     #[tokio::test]
