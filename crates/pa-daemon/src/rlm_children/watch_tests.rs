@@ -912,9 +912,142 @@ async fn a_collect_row_counts_the_childs_tool_calls() {
         .expect("collect");
     assert_eq!(results[0].status, "done");
     assert_eq!(
-        results[0].tool_use_count,
+        results[0].tool_uses,
         Some(3),
         "the collect row reads the observed count: {results:?}"
+    );
+}
+
+/// The collect row carries the child's own usage fold (the live summary's
+/// `usage` object): token counts and cost land on the envelope, and a
+/// summary without usage keeps them absent.
+#[tokio::test]
+async fn a_collect_row_carries_the_childs_usage_telemetry() {
+    let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
+    let child_state = Arc::new(FakeChildSubagents::default());
+    *child_state.live_state.lock().unwrap() = Some(json!({
+        "isStreaming": false,
+        "hasRunningSubagents": false,
+        "sessionActions": { "queuedCount": 0 },
+        "toolUseCount": 4,
+        "usage": { "inputTokens": 1_200, "outputTokens": 340, "cost": 0.42 },
+    }));
+    let (sessions, _kill_rx) = sessions_with_fake_child_subagents(
+        follow_up_tx,
+        0,
+        FakeKill::Success,
+        FakeChild::Healthy,
+        child_state,
+    )
+    .await;
+    sessions
+        .push_test_child(RlmChildIdentity {
+            rlm_child_id: "sub-usage".to_string(),
+            active_session_id: "child-live".to_string(),
+            session_id: Some("child-file".to_string()),
+            session_name: "spending-child".to_string(),
+        })
+        .await;
+    let results = sessions
+        .collect(Vec::new(), 0, false)
+        .await
+        .expect("collect");
+    assert_eq!(results[0].tool_uses, Some(4));
+    assert_eq!(results[0].input_tokens, Some(1_200));
+    assert_eq!(results[0].output_tokens, Some(340));
+    assert_eq!(results[0].cost_usd, Some(0.42));
+    // No parent session file roots a board here, so the contribution
+    // count stays absent.
+    assert_eq!(results[0].board_posts, None);
+}
+
+/// The collect row counts the child's swarm-board contributions (its posts
+/// plus votes) off the tree's board file, read once per collect call, and
+/// stays absent while the tree has no board.
+#[tokio::test]
+async fn a_collect_row_counts_the_childs_board_contributions() {
+    let peers = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (sessions, _kill_rx) = sessions_with_roster_peers(peers, 5_000).await;
+    // A durable parent session file roots the tree the board lives in.
+    let dir = tempfile::TempDir::new().unwrap();
+    let sessions_root = dir.path().join("agent").join("sessions");
+    std::fs::create_dir_all(&sessions_root).unwrap();
+    let mut parent =
+        pa_core::session::manager::SessionManager::persisted(dir.path(), &sessions_root);
+    parent.new_session(&pa_core::session::manager::NewSessionOptions::default());
+    parent.flush_now().unwrap();
+    let parent_file = parent.get_session_file().unwrap();
+    sessions.set_identity(ParentIdentity {
+        model: Some("mock/mock-1".to_string()),
+        cwd: Some(std::env::temp_dir().to_string_lossy().to_string()),
+        session_file: Some(parent_file.display().to_string()),
+        ..ParentIdentity::with_default_depth()
+    });
+    sessions
+        .push_test_child(RlmChildIdentity {
+            rlm_child_id: "sub-board".to_string(),
+            active_session_id: "child-live".to_string(),
+            session_id: Some("child-file".to_string()),
+            session_name: "board-child".to_string(),
+        })
+        .await;
+    // Before any board exists the count stays absent.
+    let results = sessions
+        .collect(Vec::new(), 0, false)
+        .await
+        .expect("collect");
+    assert_eq!(results[0].board_posts, None);
+
+    let board = pa_core::session_engine::swarm_board::swarm_board_path(Some(parent_file))
+        .expect("the parent file roots a board path");
+    let author = |session_id: &str| pa_core::session_engine::swarm_board::BoardAuthor {
+        name: Some(session_id.to_string()),
+        session_id: session_id.to_string(),
+    };
+    pa_core::session_engine::swarm_board::board_post(
+        &board,
+        &author("child-file"),
+        "ops",
+        "first",
+        None,
+        None,
+    )
+    .unwrap();
+    pa_core::session_engine::swarm_board::board_post(
+        &board,
+        &author("child-file"),
+        "ops",
+        "second",
+        None,
+        None,
+    )
+    .unwrap();
+    pa_core::session_engine::swarm_board::board_post(
+        &board,
+        &author("another-session"),
+        "ops",
+        "not mine",
+        None,
+        None,
+    )
+    .unwrap();
+    pa_core::session_engine::swarm_board::board_vote(
+        &board,
+        &author("child-file"),
+        "p1",
+        "yes",
+        "",
+    )
+    .unwrap();
+
+    let results = sessions
+        .collect(Vec::new(), 0, false)
+        .await
+        .expect("collect");
+    assert_eq!(
+        results[0].board_posts,
+        Some(3),
+        "two posts plus one vote: {results:?}"
     );
 }
 
@@ -981,7 +1114,7 @@ async fn a_delayed_roster_reply_keeps_the_newer_settled_observation() {
     };
     gate.copied.notified().await;
     let collected = sessions.collect(Vec::new(), 0, false).await.unwrap();
-    assert_eq!(collected[0].tool_use_count, Some(4));
+    assert_eq!(collected[0].tool_uses, Some(4));
     gate.release.notify_one();
     let roster = listing.await.unwrap();
     assert_eq!(
@@ -1799,6 +1932,9 @@ async fn a_decision_child_keeps_its_display_running_through_the_watcher_settle()
         replied_since_task: true,
         progress_note: None,
         tool_use_count: None,
+        input_tokens: None,
+        output_tokens: None,
+        cost_usd: None,
         live_observation: None,
         direct_observation: Arc::new(Mutex::new(())),
         notice_delivered: false,
@@ -3968,6 +4104,9 @@ fn an_already_settled_child_never_re_scores_as_an_unreachable_error() {
         replied_since_task: false,
         progress_note: None,
         tool_use_count: None,
+        input_tokens: None,
+        output_tokens: None,
+        cost_usd: None,
         live_observation: None,
         direct_observation: Arc::new(Mutex::new(())),
         notice_delivered: false,
@@ -4038,6 +4177,9 @@ async fn the_unreachable_give_up_skips_the_exit_capture_when_a_capture_stands() 
         replied_since_task: false,
         progress_note: None,
         tool_use_count: None,
+        input_tokens: None,
+        output_tokens: None,
+        cost_usd: None,
         live_observation: None,
         direct_observation: Arc::new(Mutex::new(())),
         notice_delivered: false,
@@ -4117,6 +4259,9 @@ async fn semantic_edge_child_roots_include_live_and_deleted_children() {
         replied_since_task: false,
         progress_note: None,
         tool_use_count: None,
+        input_tokens: None,
+        output_tokens: None,
+        cost_usd: None,
         live_observation: None,
         direct_observation: Arc::new(Mutex::new(())),
         notice_delivered: false,
@@ -4147,6 +4292,9 @@ async fn semantic_edge_child_roots_include_live_and_deleted_children() {
         replied_since_task: false,
         progress_note: None,
         tool_use_count: None,
+        input_tokens: None,
+        output_tokens: None,
+        cost_usd: None,
         live_observation: None,
         direct_observation: Arc::new(Mutex::new(())),
         notice_delivered: false,
@@ -4238,6 +4386,9 @@ async fn publish_child_outcome_retries_after_failure_and_serializes_concurrent_u
         replied_since_task: false,
         progress_note: None,
         tool_use_count: None,
+        input_tokens: None,
+        output_tokens: None,
+        cost_usd: None,
         live_observation: None,
         direct_observation: Arc::new(Mutex::new(())),
         notice_delivered: false,
@@ -4498,6 +4649,9 @@ async fn republish_outcomes_after_registration_replays_settled_child_via_backgro
         replied_since_task: true,
         progress_note: None,
         tool_use_count: None,
+        input_tokens: None,
+        output_tokens: None,
+        cost_usd: None,
         live_observation: None,
         direct_observation: Arc::new(Mutex::new(())),
         notice_delivered: false,

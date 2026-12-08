@@ -998,7 +998,11 @@ impl RlmSubagentHost for InlineHost {
                                 .unwrap_or_else(crate::util_time::now_ms)
                                 .saturating_sub(state.started_at_ms),
                         ),
-                        tool_use_count: None,
+                        tool_uses: None,
+                        input_tokens: None,
+                        output_tokens: None,
+                        cost_usd: None,
+                        board_posts: None,
                         replied_since_task: Some(state.replied_since_task),
                     });
                 }

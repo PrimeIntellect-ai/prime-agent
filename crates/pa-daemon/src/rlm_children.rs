@@ -183,6 +183,12 @@ struct ChildRecord {
     /// The child's tool-call count as last observed live; `None` until a
     /// read saw one (the wire omits a zero count, TS parity).
     tool_use_count: Option<u64>,
+    /// The child's own token usage as last observed live (the session
+    /// summary's usage fold); `None` until a read saw one (the summary
+    /// omits the object before any billable work).
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cost_usd: Option<f64>,
     /// Freshness of the last live summary, shared by roster and direct reads.
     live_observation: Option<ChildObservation>,
     /// Direct reads establish process generations in capture order.
@@ -1094,6 +1100,9 @@ impl SupervisorChildSessions {
                 replied_since_task: false,
                 progress_note: None,
                 tool_use_count: None,
+                input_tokens: None,
+                output_tokens: None,
+                cost_usd: None,
                 live_observation: None,
                 direct_observation: Arc::new(Mutex::new(())),
                 notice_delivered: false,
@@ -1175,7 +1184,11 @@ impl SupervisorChildSessions {
         }
     }
 
-    fn collect_result(record: &ChildRecord) -> RlmChildResult {
+    /// The collect envelope of one live record. `board_posts` is the
+    /// child's contribution count on the tree's swarm board, read once
+    /// per collect call by the caller (the inner registry's
+    /// `board_contributions`).
+    fn collect_result(record: &ChildRecord, board_posts: Option<u64>) -> RlmChildResult {
         RlmChildResult {
             rlm_child_id: record.rlm_child_id.clone(),
             session_name: Some(record.session_name.clone()),
@@ -1199,7 +1212,11 @@ impl SupervisorChildSessions {
                     .unwrap_or_else(now_ms)
                     .saturating_sub(record.started_at_ms),
             ),
-            tool_use_count: record.tool_use_count,
+            tool_uses: record.tool_use_count,
+            input_tokens: record.input_tokens,
+            output_tokens: record.output_tokens,
+            cost_usd: record.cost_usd,
+            board_posts,
             replied_since_task: Some(record.replied_since_task),
         }
     }
@@ -1218,7 +1235,11 @@ impl SupervisorChildSessions {
             answer_text: None,
             error: Some(deleted.error.clone()),
             duration_ms: Some(now_ms().saturating_sub(deleted.started_at_ms)),
-            tool_use_count: None,
+            tool_uses: None,
+            input_tokens: None,
+            output_tokens: None,
+            cost_usd: None,
+            board_posts: None,
             replied_since_task: None,
         }
     }
@@ -1312,6 +1333,33 @@ impl SupervisorChildSessionsInner {
         )
     }
 
+    /// The tree's swarm-board contribution counts for one `rlm.collect`:
+    /// the board file read once off-thread, each authoring session's
+    /// posts-plus-votes total keyed by durable session id, so the
+    /// per-child lookup stays O(1). `None` when the parent session file
+    /// resolves no board (no durable file, or the tree never wrote one).
+    pub(super) async fn board_contributions(
+        &self,
+    ) -> Option<std::collections::HashMap<String, u64>> {
+        let session_file = self
+            .identity
+            .lock()
+            .expect("identity lock")
+            .session_file
+            .clone()?;
+        tokio::task::spawn_blocking(move || {
+            pa_core::session_engine::swarm_board::swarm_board_path(Some(std::path::Path::new(
+                &session_file,
+            )))
+            .and_then(|board| {
+                pa_core::session_engine::swarm_board::board_contribution_counts(&board)
+            })
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     /// Merge both read paths by the worker's captured counter, not response
     /// arrival. Request order breaks ties within one process generation.
     pub(super) async fn observe_live_state(
@@ -1364,6 +1412,9 @@ impl SupervisorChildSessionsInner {
             if observation.worker_instance_id != previous.worker_instance_id {
                 record.progress_note = None;
                 record.tool_use_count = None;
+                record.input_tokens = None;
+                record.output_tokens = None;
+                record.cost_usd = None;
             }
         }
         if let Some(note) = summary.get("progressNote").and_then(Value::as_str) {
@@ -1371,6 +1422,19 @@ impl SupervisorChildSessionsInner {
         }
         // An omitted count is zero, including after a session replacement.
         record.tool_use_count = summary.get("toolUseCount").and_then(Value::as_u64);
+        // The summary's own-usage fold (`inputTokens`/`outputTokens`/`cost`)
+        // is the per-child token telemetry the collect envelope serves; an
+        // omitted object means no billable work was observed yet.
+        let usage = summary.get("usage").filter(|usage| !usage.is_null());
+        record.input_tokens = usage
+            .and_then(|usage| usage.get("inputTokens"))
+            .and_then(Value::as_u64);
+        record.output_tokens = usage
+            .and_then(|usage| usage.get("outputTokens"))
+            .and_then(Value::as_u64);
+        record.cost_usd = usage
+            .and_then(|usage| usage.get("cost"))
+            .and_then(Value::as_f64);
         record.live_observation = Some(observation);
     }
 

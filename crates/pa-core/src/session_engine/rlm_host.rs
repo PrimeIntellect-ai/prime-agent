@@ -130,7 +130,21 @@ pub struct RlmChildResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub tool_use_count: Option<u64>,
+    pub tool_uses: Option<u64>,
+    /// The child's own token usage as last observed live (the session
+    /// summary's usage fold): input tokens fold cache reads and writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    /// The provider-billed cost of the child's own usage, in USD.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    /// The child's posts and votes on the tree's swarm board; `None`
+    /// when the tree has no board file (or the child has no durable
+    /// session id to attribute yet).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_posts: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replied_since_task: Option<bool>,
 }
@@ -1182,7 +1196,11 @@ mod tests {
                     answer_text: Some("all done".into()),
                     error: None,
                     duration_ms: Some(2_000),
-                    tool_use_count: Some(3),
+                    tool_uses: Some(3),
+                    input_tokens: Some(1_200),
+                    output_tokens: Some(340),
+                    cost_usd: Some(0.42),
+                    board_posts: Some(2),
                     replied_since_task: Some(true),
                 }])
             })
@@ -1814,6 +1832,14 @@ mod tests {
         assert_eq!(collected["results"][0]["status"], "done");
         assert_eq!(collected["results"][0]["settled"], true);
         assert_eq!(collected["results"][0]["answer_preview"], "all done");
+        // The per-child telemetry rides the envelope, and `None` fields
+        // stay absent on the wire.
+        assert_eq!(collected["results"][0]["tool_uses"], 3);
+        assert_eq!(collected["results"][0]["input_tokens"], 1_200);
+        assert_eq!(collected["results"][0]["output_tokens"], 340);
+        assert_eq!(collected["results"][0]["cost_usd"], 0.42);
+        assert_eq!(collected["results"][0]["board_posts"], 2);
+        assert_eq!(collected["results"][0].get("factory_task_busy"), None);
         assert_eq!(
             *collects.lock().await,
             vec![(vec!["sub-1".to_string()], 250u64, false)]

@@ -576,6 +576,31 @@ pub fn board_read(
     })
 }
 
+/// Each authoring session's contribution count (its posts plus its votes)
+/// in one board read: `rlm.collect` reads this once per call and
+/// attributes each child by its durable session id. `None` when the board
+/// file does not exist yet, and best-effort `None` on an unreadable board
+/// (telemetry never fails the collect).
+#[must_use]
+pub fn board_contribution_counts(board: &Path) -> Option<std::collections::HashMap<String, u64>> {
+    if !board.exists() {
+        return None;
+    }
+    read_board(board, |store| {
+        let mut counts: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+        for post in &store.posts {
+            *counts.entry(post.author_session_id.clone()).or_insert(0) += 1;
+        }
+        for voters in store.votes.values() {
+            for vote in voters.values() {
+                *counts.entry(vote.voter_session_id.clone()).or_insert(0) += 1;
+            }
+        }
+        Ok(counts)
+    })
+    .ok()
+}
+
 /// Claim `key` atomically: acquire when free or expired, renew when the
 /// caller already owns it, otherwise answer `acquired: false` with the
 /// current owner's claim.
@@ -1200,6 +1225,39 @@ mod tests {
 
         assert!(board_read(&board, None, 0, 0).is_err());
         assert!(board_read(&board, None, 0, SWARM_BOARD_READ_LIMIT_MAX + 1).is_err());
+    }
+
+    /// The contribution count folds each session's posts and votes in one
+    /// read, and a tree without a board file answers `None`.
+    #[test]
+    fn contribution_counts_fold_posts_and_votes_per_session() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let board = board_file(dir.path());
+        // worker-1 posts once, worker-2 posts once and votes twice, and
+        // the board_file helper's seed post belongs to root.
+        board_post(&board, &author("worker-1"), "ops", "mine", None, None).unwrap();
+        board_post(&board, &author("worker-2"), "ops", "theirs", None, None).unwrap();
+        board_vote(&board, &author("worker-2"), "p1", "yes", "").unwrap();
+        board_vote(&board, &author("worker-2"), "p2", "no", "why not").unwrap();
+        board_vote(&board, &author("root"), "p1", "yes", "").unwrap();
+
+        let counts = board_contribution_counts(&board).unwrap();
+        assert_eq!(counts.get("worker-1"), Some(&1));
+        assert_eq!(counts.get("worker-2"), Some(&3));
+        assert_eq!(counts.get("root"), Some(&2));
+        assert_eq!(counts.get("ghost"), None);
+
+        // A re-vote replaces in place, so it never double counts.
+        board_vote(&board, &author("worker-2"), "p1", "no", "").unwrap();
+        let counts = board_contribution_counts(&board).unwrap();
+        assert_eq!(counts.get("worker-2"), Some(&3));
+
+        // No board file yet: the count is absent, not empty.
+        let fresh = tempfile::TempDir::new().unwrap();
+        assert_eq!(
+            board_contribution_counts(&fresh.path().join(SWARM_BOARD_FILE_NAME)),
+            None
+        );
     }
 
     /// A claim is exclusive per key: the owner renews, a rival is refused
