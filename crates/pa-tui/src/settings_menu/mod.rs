@@ -714,7 +714,7 @@ impl SettingsMenu {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn row_current(&self, id: &str) -> Option<&str> {
         self.rows
             .iter()

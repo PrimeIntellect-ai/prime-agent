@@ -354,6 +354,7 @@ impl ThemeStubSettings {
         }
     }
 
+    #[cfg(unix)]
     pub(crate) fn with_failing_set_theme(mut self) -> Self {
         self.fail_set_theme = true;
         self
