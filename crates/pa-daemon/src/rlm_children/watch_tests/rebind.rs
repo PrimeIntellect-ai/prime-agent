@@ -6,7 +6,6 @@ use super::*;
 /// address the new worker ID instead of rebinding the dead ID every 2s, and
 /// `mark_replied_with_session` matches replies by durable `sessionId` so no
 /// spurious `completed_without_reply` notice fires.
-#[cfg(unix)]
 #[tokio::test]
 async fn superseded_child_rebinds_active_session_id_and_suppresses_spurious_no_reply() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

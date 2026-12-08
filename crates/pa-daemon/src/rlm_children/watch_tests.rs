@@ -13,6 +13,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
 mod collect_release;
+#[cfg(unix)]
 mod rebind;
 
 /// How the fake supervisor answers a child `kill`.
