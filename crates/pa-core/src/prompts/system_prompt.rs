@@ -313,10 +313,10 @@ fn session_role_section(options: &BuildSystemPromptOptions, has_ipython: bool) -
     )];
     if options.daemonless {
         lines.push(if options.can_spawn {
-            "This session has no daemon: heartbeats never fire, and background `bash()` completions wake you with a queued completion notice; the run waits for live background commands and your subagents before it exits. Subagent replies and exit notices still wake you."
+            "This session has no daemon: heartbeats never fire, and a background `bash()` completion that lands while the run is still open wakes you with a queued completion notice; the run waits for your subagents and live background cells before it exits, but never for a lingering background command. Subagent replies and exit notices still wake you."
                 .to_string()
         } else {
-            "This session has no daemon: `rlm.spawn` is unavailable, heartbeats never fire, and background `bash()` completions wake you with a queued completion notice."
+            "This session has no daemon: `rlm.spawn` is unavailable, heartbeats never fire, and a background `bash()` completion that lands while the run is still open wakes you with a queued completion notice; the run waits for live background cells before it exits, but never for a lingering background command."
                 .to_string()
         });
     }
@@ -339,8 +339,13 @@ fn session_role_section(options: &BuildSystemPromptOptions, has_ipython: bool) -
             }
             None => "`await bash(cmd)` waits for the command to finish, tightening the wait window when multiple background jobs or subagents are active.".to_string(),
         };
+        let completion_notice = if options.daemonless {
+            "end the turn and wait for the harness completion notice — it arrives only while the run is still open; once you give your final answer, the run exits without waiting for a lingering background command and reaps its process group."
+        } else {
+            "end the turn and wait for the harness completion notice (delivered inline at low volume, or via `rlm.inbox.read()` during high-concurrency bursts)."
+        };
         lines.push(format!(
-            "{bash_wait_lead} A completed result returns `BashResult` (`r.running` False, integer `r.exit_code`). If the command is still running when the wait window expires, it returns a `BashSnapshot` (`r.running` is True, `r.exit_code` is None, `r.output` is the output so far, and `r.handle` is the live handle) while the command keeps running; end the turn and wait for the harness completion notice (delivered inline at low volume, or via `rlm.inbox.read()` during high-concurrency bursts)."
+            "{bash_wait_lead} A completed result returns `BashResult` (`r.running` False, integer `r.exit_code`). If the command is still running when the wait window expires, it returns a `BashSnapshot` (`r.running` is True, `r.exit_code` is None, `r.output` is the output so far, and `r.handle` is the live handle) while the command keeps running; {completion_notice}"
         ));
         lines.push(
             if options.daemonless && !options.cell_wait_budget {
