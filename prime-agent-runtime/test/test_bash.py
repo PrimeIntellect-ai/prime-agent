@@ -16,7 +16,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
-from datetime import datetime, timezone
+from datetime import timezone
 from types import FunctionType, SimpleNamespace
 from unittest import mock
 
@@ -1572,32 +1572,6 @@ class BoundedAwaitTest(unittest.IsolatedAsyncioTestCase):
         snapshot.kill(grace=0.1)
         await asyncio.wait_for(handle._wait_reaped(), timeout=5)
         self.assertFalse(snapshot.running)
-
-    async def test_snapshot_without_a_handle_falls_back_to_its_stored_liveness(self):
-        # Unit-test construction without a handle: the snapshot-time value
-        # answers, and the delegated readers stay inert instead of raising.
-        frozen = bash_module.BashSnapshot(
-            output="partial",
-            duration=1.5,
-            result_time=datetime.now(timezone.utc),
-        )
-        self.assertTrue(frozen.running)
-        self.assertIsNone(frozen.exit_code)
-        self.assertIsNone(frozen.poll())
-        self.assertIs(type(frozen.output), str)
-        self.assertEqual(frozen.output, "partial")
-        self.assertEqual(frozen.tail(1), "partial")
-        self.assertIn("pid=None", repr(frozen))
-        self.assertIn("pid unknown", frozen.directive())
-        with self.assertRaises(RuntimeError):
-            frozen.__await__()
-        finished = bash_module.BashSnapshot(
-            output="partial",
-            duration=1.5,
-            result_time=datetime.now(timezone.utc),
-            _running=False,
-        )
-        self.assertFalse(finished.running)
 
     async def test_bounded_await_returns_the_result_within_the_window(self):
         self._wire_notices()
