@@ -1359,8 +1359,11 @@ class ReplTest(unittest.TestCase):
                 "from rlm import bash",
                 "handle = bash('sleep 2.5')",
                 "snapshot = await handle",
+                # Liveness is live through the handle (T-0328), so it must be
+                # read before the cleanup kill reaps the group.
+                "state = (snapshot.running, snapshot.duration < 2.2)",
                 "handle.kill(grace=0.1)",
-                "(snapshot.running, snapshot.duration < 2.2)",
+                "state",
             ]
         )
         self.repl.send({"type": "execute", "id": "host-count", "code": code})

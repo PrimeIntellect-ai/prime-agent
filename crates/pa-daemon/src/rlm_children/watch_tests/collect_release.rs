@@ -25,7 +25,7 @@ async fn a_blocking_collect_mid_turn_releases_the_held_task_prompt() {
     let handle = spawn_child(&sessions).await;
 
     let poll = sessions
-        .collect(vec![handle.rlm_child_id.clone()], 0)
+        .collect(vec![handle.rlm_child_id.clone()], 0, false)
         .await
         .expect("zero-timeout collect is a snapshot");
     assert_eq!((poll[0].status, poll[0].settled), ("running", false));
@@ -38,12 +38,12 @@ async fn a_blocking_collect_mid_turn_releases_the_held_task_prompt() {
     let collect_sessions = sessions.clone();
     let child_id = handle.rlm_child_id.clone();
     let collect =
-        tokio::spawn(async move { collect_sessions.collect(vec![child_id], 5_000).await });
+        tokio::spawn(async move { collect_sessions.collect(vec![child_id], 5_000, false).await });
     tokio::time::timeout(Duration::from_secs(10), gate.copied.notified())
         .await
         .expect("the positive collect releases the selected prompt");
     let in_flight = sessions
-        .collect(vec![handle.rlm_child_id.clone()], 0)
+        .collect(vec![handle.rlm_child_id.clone()], 0, false)
         .await
         .expect("zero poll while prompt acceptance is held");
     assert_eq!(
@@ -123,7 +123,7 @@ async fn a_blocking_collect_releases_all_selected_prompts_before_waiting() {
     let second_id = second.rlm_child_id.clone();
     let collect = tokio::spawn(async move {
         collect_sessions
-            .collect(vec![first_id, second_id], 5_000)
+            .collect(vec![first_id, second_id], 5_000, false)
             .await
     });
     tokio::time::timeout(Duration::from_secs(10), gate.copied.notified())
@@ -184,7 +184,7 @@ async fn a_blocking_collect_does_not_release_a_prompt_during_delete() {
 
     let collect_result = tokio::time::timeout(
         Duration::from_millis(500),
-        sessions.collect(vec![handle.rlm_child_id.clone()], 5_000),
+        sessions.collect(vec![handle.rlm_child_id.clone()], 5_000, false),
     )
     .await
     .expect("collect exits when it sees the retiring child")
@@ -235,7 +235,7 @@ async fn a_blocking_collect_waiter_wakes_when_delete_begins() {
         std::task::Poll::Ready(())
     })
     .await;
-    let mut collect = sessions.collect(vec![handle.rlm_child_id], 5_000);
+    let mut collect = sessions.collect(vec![handle.rlm_child_id], 5_000, false);
     std::future::poll_fn(|cx| {
         assert!(std::future::Future::poll(collect.as_mut(), cx).is_pending());
         std::task::Poll::Ready(())
@@ -417,7 +417,7 @@ async fn a_blocking_collect_returns_promptly_when_the_prompt_fails() {
 
     let result = tokio::time::timeout(
         Duration::from_secs(2),
-        sessions.collect(vec![handle.rlm_child_id], 60_000),
+        sessions.collect(vec![handle.rlm_child_id], 60_000, false),
     )
     .await
     .expect("prompt failure wakes collect before its 60-second deadline")
@@ -450,7 +450,8 @@ async fn a_blocking_collect_timeout_keeps_an_unadmitted_child_unsettled() {
     let handle = spawn_child(&sessions).await;
     let collect_sessions = sessions.clone();
     let child_id = handle.rlm_child_id.clone();
-    let collect = tokio::spawn(async move { collect_sessions.collect(vec![child_id], 40).await });
+    let collect =
+        tokio::spawn(async move { collect_sessions.collect(vec![child_id], 40, false).await });
     tokio::time::timeout(Duration::from_secs(10), gate.copied.notified())
         .await
         .expect("collect released the child prompt");

@@ -336,7 +336,7 @@ fn compaction_outcome_entry(message: &Value, details: &Value) -> ChatEntry {
     let valid = message.get("content").is_some_and(Value::is_string)
         && matches!(
             details.get("reason").and_then(Value::as_str),
-            Some("threshold" | "overflow" | "requested")
+            Some("threshold" | "overflow" | "requested" | "empty_reply")
         )
         && matches!(
             details.get("outcome").and_then(Value::as_str),
@@ -986,6 +986,22 @@ mod tests {
             vec![ChatEntry::Status {
                 text: "Compaction failed".to_string(),
                 kind: StatusKind::Error,
+            }]
+        );
+        // The empty-reply recovery arm's outcome rows render like any
+        // other unsuccessful compaction instead of the malformed notice.
+        let empty_reply = decoded(&json!({
+            "role": "custom",
+            "customType": COMPACTION_OUTCOME_CUSTOM_TYPE,
+            "content": "Auto-compaction skipped: Session is too short to compact",
+            "display": true,
+            "details": { "reason": "empty_reply", "outcome": "skipped" },
+        }));
+        assert_eq!(
+            empty_reply,
+            vec![ChatEntry::Status {
+                text: "Auto-compaction skipped: Session is too short to compact".to_string(),
+                kind: StatusKind::Warning,
             }]
         );
         let malformed = decoded(&json!({

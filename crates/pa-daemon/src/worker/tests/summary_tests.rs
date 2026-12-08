@@ -10,7 +10,75 @@ fn inputs() -> SummaryInputs {
         quota_parked: false,
         subagents_running: false,
         progress_note: None,
+        last_turn_error: None,
+        context_window: None,
     }
+}
+
+/// The error/context observability fields (operator directive
+/// 2026-12-06) reach the summary wire and omit cleanly when unknown;
+/// `contextTokens` derives from the same store fold the connection
+/// state's `contextUsage` serves.
+#[test]
+fn the_error_and_context_fields_reach_the_summary_wire() {
+    let core = SessionCore::test_core(None, "/tmp".to_string());
+    let plain = serde_json::to_value(session_summary(&core, inputs())).expect("wire");
+    for field in ["lastError", "lastErrorAt", "contextTokens", "contextWindow"] {
+        assert!(
+            plain.get(field).is_none(),
+            "{field} omits when unknown (got {})",
+            plain[field]
+        );
+    }
+    // A store whose last assistant usage reads 499_510 context tokens
+    // feeds the fold; without a context window the field stays off.
+    let mut store = crate::session_store::SessionFile::create("/tmp", None, 0);
+    store.append_message(&json!({
+        "role": "user", "content": "hi", "timestamp": 1u64,
+    }));
+    store.append_message(&json!({
+        "role": "assistant",
+        "content": [{ "type": "text", "text": "done" }],
+        "provider": "p", "model": "m", "stopReason": "stop",
+        "timestamp": 2u64,
+        "usage": {
+            "input": 499_000, "output": 510, "cacheRead": 0, "cacheWrite": 0,
+            "totalTokens": 499_510,
+        },
+    }));
+    let errored_core = SessionCore::test_core(Some(store), "/tmp".to_string());
+    let errored = serde_json::to_value(session_summary(
+        &errored_core,
+        SummaryInputs {
+            last_turn_error: Some((
+                "Retry failed after 3 attempts: The model ended its reply with no visible answer"
+                    .to_string(),
+                1_766_000_000_000_i64,
+            )),
+            context_window: Some(1_000_000),
+            ..inputs()
+        },
+    ))
+    .expect("wire");
+    assert_eq!(
+        errored["lastError"],
+        json!("Retry failed after 3 attempts: The model ended its reply with no visible answer")
+    );
+    assert_eq!(errored["lastErrorAt"], json!(1_766_000_000_000_i64));
+    assert_eq!(errored["contextTokens"], json!(499_510));
+    assert_eq!(errored["contextWindow"], json!(1_000_000));
+    // No model context window: the fold reports nothing.
+    let windowless = serde_json::to_value(session_summary(
+        &errored_core,
+        SummaryInputs {
+            last_turn_error: Some(("boom".to_string(), 1_i64)),
+            ..inputs()
+        },
+    ))
+    .expect("wire");
+    assert!(windowless.get("contextTokens").is_none());
+    assert!(windowless.get("contextWindow").is_none());
+    assert_eq!(windowless["lastError"], json!("boom"));
 }
 
 #[test]

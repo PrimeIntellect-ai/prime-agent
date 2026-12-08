@@ -355,7 +355,9 @@ pub(crate) async fn has_unsettled_rlm_work(node: &Arc<InlineSessionNode>) -> boo
         .get()
         .and_then(Weak::upgrade)
         .is_some_and(|engine| {
-            engine.session.agent().has_queued_messages() || engine.has_background_bash()
+            engine.session.agent().has_queued_messages()
+                || engine.has_background_bash()
+                || engine.has_background_cells()
         })
 }
 
@@ -940,7 +942,12 @@ impl RlmSubagentHost for InlineHost {
         })
     }
 
-    fn collect(&self, targets: Vec<String>, timeout_ms: u64) -> RlmHostFuture<Vec<RlmChildResult>> {
+    fn collect(
+        &self,
+        targets: Vec<String>,
+        timeout_ms: u64,
+        wait_any: bool,
+    ) -> RlmHostFuture<Vec<RlmChildResult>> {
         let node = Arc::clone(&self.0);
         Box::pin(async move {
             let children: Vec<Arc<InlineChild>> = if targets.is_empty() {
@@ -960,11 +967,13 @@ impl RlmSubagentHost for InlineHost {
                 tokio::pin!(notified);
                 notified.as_mut().enable();
                 let mut all_settled = true;
+                let mut any_settled = false;
                 let mut results = Vec::with_capacity(children.len());
                 for child in &children {
                     let unsettled = child_is_unsettled(child).await;
                     let state = child.state.lock().await;
                     all_settled &= !unsettled;
+                    any_settled |= !unsettled;
                     results.push(RlmChildResult {
                         rlm_child_id: child.rlm_child_id.clone(),
                         session_name: Some(
@@ -991,11 +1000,18 @@ impl RlmSubagentHost for InlineHost {
                                 .unwrap_or_else(crate::util_time::now_ms)
                                 .saturating_sub(state.started_at_ms),
                         ),
-                        tool_use_count: None,
+                        tool_uses: None,
+                        input_tokens: None,
+                        output_tokens: None,
+                        cost_usd: None,
+                        board_posts: None,
                         replied_since_task: Some(state.replied_since_task),
                     });
                 }
-                if all_settled || deadline <= tokio::time::Instant::now() {
+                if all_settled
+                    || (wait_any && any_settled)
+                    || deadline <= tokio::time::Instant::now()
+                {
                     return Ok(results);
                 }
                 let _ = tokio::time::timeout_at(deadline, notified.as_mut()).await;

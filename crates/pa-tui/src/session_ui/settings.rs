@@ -7,9 +7,16 @@ use super::{
     SessionUi, StatusKind, Value, UI_REQUEST_TIMEOUT_MS,
 };
 
-/// The `/reload` task's report: an optional non-fatal catalog refresh
-/// warning on success, or the fatal reload failure message.
-pub(crate) type ReloadNote = Result<Option<String>, String>;
+/// The `/reload` task's success payload: optional catalog refresh warning plus
+/// the freshly resolved theme context computed off the UI thread.
+pub(crate) struct ReloadOutcome {
+    pub(crate) catalog_warning: Option<String>,
+    pub(crate) theme_context: crate::theme::ThemeLoadContext,
+}
+
+/// The `/reload` task's report: the resolved reload outcome on success, or the
+/// fatal reload failure message.
+pub(crate) type ReloadNote = Result<ReloadOutcome, String>;
 
 /// The question a pending confirm answers (callers await inline in TS;
 /// the TUI loop parks the continuation instead).
@@ -26,6 +33,13 @@ pub(crate) enum PendingConfirm {
 }
 
 impl SessionUi {
+    fn resolved_theme_context(&self) -> crate::theme::ThemeLoadContext {
+        self.client_settings
+            .as_ref()
+            .and_then(|settings| settings.cached_theme_context())
+            .unwrap_or_default()
+    }
+
     /// The shipped CHANGELOG.md path: the package directory (`PI_PACKAGE_DIR`
     /// wins, else the running executable's directory) plus `CHANGELOG.md`.
     pub(super) fn changelog_path() -> std::path::PathBuf {
@@ -260,11 +274,10 @@ impl SessionUi {
             // No settings seam: the tier row reads "default", never a blank value.
             values.default_service_tier = "default".to_string();
         }
-        // This surface ships the builtin themes.
-        values.available_themes = pa_types::themes::BUILTIN_THEME_NAMES
-            .iter()
-            .map(ToString::to_string)
-            .collect();
+        // The cached context only: a fresh resolve belongs to `/reload`,
+        // so opening the menu never awaits a package resolve.
+        let theme_ctx = self.resolved_theme_context();
+        values.available_themes = crate::theme::available_theme_names(&theme_ctx);
         let rows = crate::settings_menu::settings_menu_rows(&values);
         view.overlay = Some(Overlay::Settings(crate::settings_menu::SettingsMenu::new(
             rows,
@@ -294,14 +307,46 @@ impl SessionUi {
             | crate::settings_menu::SettingsMenuAction::SubmenuClosed => {}
             crate::settings_menu::SettingsMenuAction::Cancel => {
                 view.overlay = None;
+                self.theme_preview_active = false;
+                if let Some(loaded) = self.pending_startup_theme.take() {
+                    if !self.theme_override_applied {
+                        view.theme = loaded.theme;
+                        if let Some(warning) = loaded.warning {
+                            view.push_entry(crate::chat::ChatEntry::Status {
+                                text: format!("\u{26a0} {warning}"),
+                                kind: StatusKind::Warning,
+                            });
+                        }
+                    }
+                }
             }
             crate::settings_menu::SettingsMenuAction::PreviewTheme { name } => {
-                // Switch live without persisting.
-                view.theme = crate::app::load_theme(&name);
+                // Switch live without persisting or invalidating an in-flight
+                // startup custom theme resolution.
+                self.theme_preview_active = true;
+                let theme_ctx = self.resolved_theme_context();
+                view.theme = crate::app::load_theme_with_warning(&name, &theme_ctx).theme;
             }
             crate::settings_menu::SettingsMenuAction::RestoreTheme { name } => {
-                // Preview the row's theme back.
-                view.theme = crate::app::load_theme(&name);
+                // Closing the theme submenu without committing restores the
+                // active theme without marking `theme_override_applied`; if an
+                // in-flight startup resolve already landed during preview, apply
+                // it now rather than falling back to a cold-cache `prime`.
+                self.theme_preview_active = false;
+                if let Some(loaded) = self.pending_startup_theme.take() {
+                    if !self.theme_override_applied {
+                        view.theme = loaded.theme;
+                        if let Some(warning) = loaded.warning {
+                            view.push_entry(crate::chat::ChatEntry::Status {
+                                text: format!("\u{26a0} {warning}"),
+                                kind: StatusKind::Warning,
+                            });
+                        }
+                    }
+                } else {
+                    let theme_ctx = self.resolved_theme_context();
+                    view.theme = crate::app::load_theme_with_warning(&name, &theme_ctx).theme;
+                }
             }
             crate::settings_menu::SettingsMenuAction::Change { id, value } => {
                 self.apply_settings_change(id, &value, view).await;
@@ -313,7 +358,12 @@ impl SessionUi {
 
     /// One settings row's change: daemon commands for session-owned switches,
     /// the settings seam for persisted preferences.
-    async fn apply_settings_change(&mut self, id: &str, value: &str, view: &mut AgentView) {
+    pub(super) async fn apply_settings_change(
+        &mut self,
+        id: &str,
+        value: &str,
+        view: &mut AgentView,
+    ) {
         match id {
             "autocompact-threshold" => {
                 if let Some(settings) = &self.client_settings {
@@ -599,13 +649,42 @@ impl SessionUi {
                 self.apply_thinking_level(value, view).await;
             }
             "theme" => {
+                // Submenu is closed regardless of whether persistence succeeds.
+                self.theme_preview_active = false;
                 if let Some(settings) = &self.client_settings {
                     if let Err(error) = settings.set_theme(value) {
+                        let restored_name = settings.theme().unwrap_or_else(|| "prime".to_string());
+                        if let Some(Overlay::Settings(menu)) = &mut view.overlay {
+                            menu.set_row_current("theme", restored_name.clone());
+                        }
+                        if let Some(loaded) = self.pending_startup_theme.take() {
+                            if !self.theme_override_applied {
+                                view.theme = loaded.theme;
+                                if let Some(warning) = loaded.warning {
+                                    view.push_entry(crate::chat::ChatEntry::Status {
+                                        text: format!("\u{26a0} {warning}"),
+                                        kind: StatusKind::Warning,
+                                    });
+                                }
+                            }
+                        } else {
+                            let theme_ctx = self.resolved_theme_context();
+                            view.theme =
+                                crate::app::load_theme_with_warning(&restored_name, &theme_ctx)
+                                    .theme;
+                        }
                         self.error_row(&format!("{error:#}"), view);
                         return;
                     }
                 }
-                view.theme = crate::app::load_theme(value);
+                self.theme_override_applied = true;
+                self.pending_startup_theme = None;
+                let theme_ctx = self.resolved_theme_context();
+                let loaded = crate::app::load_theme_with_warning(value, &theme_ctx);
+                view.theme = loaded.theme;
+                if let Some(warning) = loaded.warning {
+                    self.note_as(&warning, StatusKind::Warning, view);
+                }
             }
             other => {
                 self.error_row(&format!("Unknown setting: {other}"), view);
@@ -808,8 +887,9 @@ impl SessionUi {
         let client = self.client.clone();
         let active_session_id = self.active_session_id.clone();
         let notes = self.reload_notes.clone();
+        let client_settings = self.client_settings.clone();
         let task = tokio::spawn(async move {
-            let outcome = client
+            let daemon_result = client
                 .request_ok(DaemonCommand::Reload {
                     id: None,
                     active_session_id,
@@ -822,6 +902,23 @@ impl SessionUi {
                         .map(str::to_string)
                 })
                 .map_err(|error| format!("{error:#}"));
+            let outcome = match daemon_result {
+                Ok(catalog_warning) => {
+                    let theme_context = match client_settings {
+                        Some(settings) => {
+                            tokio::task::spawn_blocking(move || settings.refresh_theme_context())
+                                .await
+                                .unwrap_or_default()
+                        }
+                        None => crate::theme::ThemeLoadContext::default(),
+                    };
+                    Ok(ReloadOutcome {
+                        catalog_warning,
+                        theme_context,
+                    })
+                }
+                Err(error) => Err(error),
+            };
             let _ = notes.send(outcome);
         });
         self.reload = Some(task);
@@ -833,7 +930,10 @@ impl SessionUi {
         self.reload = None;
         view.close_overlay_if(|overlay| matches!(overlay, Overlay::Reload(_)));
         match outcome {
-            Ok(catalog_warning) => {
+            Ok(ReloadOutcome {
+                catalog_warning,
+                theme_context,
+            }) => {
                 // The view rebuilds from the durable session store, so client status rows
                 // drop exactly like the TS re-mount.
                 self.rebuild_transcript(view).await;
@@ -842,12 +942,17 @@ impl SessionUi {
                 let mut keybindings = view.editor.keybindings().clone();
                 keybindings.reload();
                 view.editor.set_keybindings(keybindings);
-                // An unknown theme name keeps the current theme (the startup loader's
-                // fallback).
-                if let Some(settings) = &self.client_settings {
-                    if let Some(name) = settings.theme() {
-                        view.theme = crate::app::load_theme(&name);
-                    }
+                let mut theme_warning = None;
+                let theme_name = self
+                    .client_settings
+                    .as_ref()
+                    .and_then(|settings| settings.theme());
+                if let Some(name) = theme_name {
+                    self.theme_override_applied = true;
+                    self.pending_startup_theme = None;
+                    let loaded = crate::app::load_theme_with_warning(&name, &theme_context);
+                    view.theme = loaded.theme;
+                    theme_warning = loaded.warning;
                 }
                 // Mark the client's cached model catalog stale and pull the
                 // daemon's freshly force-refreshed snapshot.
@@ -868,6 +973,15 @@ impl SessionUi {
                     None => {
                         self.note("Reloaded keybindings, skills, prompts, themes", view);
                     }
+                }
+                if let Some(warning) = theme_warning {
+                    // Push as a separate row after the reload status so the
+                    // confirmation note never overwrites the warning.
+                    view.push_entry(crate::chat::ChatEntry::Status {
+                        text: warning,
+                        kind: StatusKind::Warning,
+                    });
+                    self.last_status_index = None;
                 }
             }
             Err(error) => {

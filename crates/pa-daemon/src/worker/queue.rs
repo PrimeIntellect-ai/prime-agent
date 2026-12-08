@@ -554,7 +554,7 @@ pub(crate) fn admit_kernel_notice(
             message: content,
             custom_message: Some(crate::session_commands::custom_message_value(&row)),
             agent_message: None,
-            queue_key: None,
+            queue_key: Some(KERNEL_NOTICE_QUEUE_KEY.to_string()),
             admission_id: None,
             images: Vec::new(),
             done: None,
@@ -582,6 +582,11 @@ pub(crate) fn admit_kernel_notice(
 /// queued short row covers every arrival of the busy window (a later
 /// arrival replaces it instead of stacking).
 pub(crate) const INBOX_ARRIVAL_QUEUE_KEY: &str = "inbox:arrival";
+/// The marker of a queued kernel-notice row (a detached bash or cell
+/// completion wake admitted by [`admit_kernel_notice`]): the row only
+/// continues the session's own work, so a running turn must not stop
+/// for it at its post-tool-call boundary.
+pub(crate) const KERNEL_NOTICE_QUEUE_KEY: &str = "kernel:notice";
 /// The coalescing key of the periodic unread reminder.
 pub(crate) const INBOX_REMINDER_QUEUE_KEY: &str = "inbox:reminder";
 
@@ -595,10 +600,112 @@ pub(crate) fn continues_session_work(item: &QueuedItem) -> bool {
         && match item.queue_key.as_deref() {
             Some(key) => matches!(
                 key,
-                AUTONOMOUS_QUEUE_KEY | INBOX_ARRIVAL_QUEUE_KEY | INBOX_REMINDER_QUEUE_KEY
+                AUTONOMOUS_QUEUE_KEY
+                    | INBOX_ARRIVAL_QUEUE_KEY
+                    | INBOX_REMINDER_QUEUE_KEY
+                    | KERNEL_NOTICE_QUEUE_KEY
             ),
             None => item.custom_message.is_some(),
         }
+}
+
+/// Whether a queued inbox wake row (an arrival or a reminder) brings a
+/// new delivery: an agent message waits behind it. An arrival row's
+/// delivery bit (see [`arrival_delivers_agent_message`]) is stamped on
+/// the row itself, so a later admission replacing the live batch can
+/// never re-classify a queued or picked row, and a restart restores the
+/// classification with the row. A reminder covers the whole waiting
+/// set, so it reads the live inbox. The `agent_start` frame's
+/// continuation rule reads the same distinction.
+pub(crate) fn inbox_wake_delivers_agent_message(
+    item: &QueuedItem,
+    inbox: Option<&std::sync::Arc<pa_core::session_engine::inbox::SessionInbox>>,
+) -> bool {
+    match item.queue_key.as_deref() {
+        Some(INBOX_ARRIVAL_QUEUE_KEY) => arrival_delivers_agent_message(item),
+        Some(INBOX_REMINDER_QUEUE_KEY) => inbox.is_some_and(|inbox| {
+            inbox
+                .count()
+                .2
+                .contains_key(pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE)
+        }),
+        _ => false,
+    }
+}
+
+/// The arrival row's agent-message delivery bit, riding the custom
+/// twin's details (journaled with the row): whether the row's batch
+/// holds an agent message — a new delivery the wake must surface. Read
+/// off the row, never the live batch. A legacy row journaled before the
+/// bit existed is conservatively a delivery (never lose one).
+fn arrival_delivers_agent_message(item: &QueuedItem) -> bool {
+    item.custom_message
+        .as_ref()
+        .and_then(|row| row.get("details"))
+        .and_then(|details| details.get("deliversAgentMessage"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
+/// The arrival row's delivery bit over a batch: the batch itself holds
+/// an agent message, or the row already carried the bit and an agent
+/// message that was not already shown still waits in the durable
+/// inbox. The carryover keeps a recovered row's classification alive
+/// across the restart that lost its batch (a coalescing pickup or
+/// refresh recomputes over the post-restart batch, which cannot see
+/// the pre-restart message), while an already-shown message — one a
+/// delivered row surfaced and is only waiting on transcript
+/// acceptance — never re-justifies the cut.
+fn batch_delivers_agent_message(
+    batch: &[pa_core::session_engine::inbox::InboxMessage],
+    carried: bool,
+    inbox: &std::sync::Arc<pa_core::session_engine::inbox::SessionInbox>,
+    shown: &std::collections::BTreeSet<String>,
+) -> bool {
+    batch
+        .iter()
+        .any(|message| message.class == pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE)
+        || (carried
+            && inbox.waiting_messages().iter().any(|message| {
+                message.class == pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE
+                    && !shown.contains(&message.id)
+            }))
+}
+
+/// A queued background wake row: a kernel notice (a detached bash or
+/// cell completion), or an inbox wake with no agent message waiting —
+/// a row that only continues the session's own work. It never brings a
+/// new delivery, so it must not stop a running turn at its
+/// post-tool-call boundary; it delivers at the turn's natural end
+/// instead.
+pub(crate) fn is_background_wake(
+    item: &QueuedItem,
+    inbox: Option<&std::sync::Arc<pa_core::session_engine::inbox::SessionInbox>>,
+) -> bool {
+    if item.admission_id.is_some() || item.agent_message.is_some() {
+        return false;
+    }
+    match item.queue_key.as_deref() {
+        Some(KERNEL_NOTICE_QUEUE_KEY) => true,
+        Some(INBOX_ARRIVAL_QUEUE_KEY | INBOX_REMINDER_QUEUE_KEY) => {
+            !inbox_wake_delivers_agent_message(item, inbox)
+        }
+        _ => false,
+    }
+}
+
+/// Whether the queued steering lane holds a row that stops the running
+/// turn at its next boundary: every row except a background wake brings
+/// a new delivery. The engine's turn-stop probe and the turn runner's
+/// `run_cut_at_tool_boundary` flag both read this one predicate, so the
+/// two checks can never disagree.
+pub(crate) fn steering_cuts_run(
+    core: &SessionCore,
+    inbox: Option<&std::sync::Arc<pa_core::session_engine::inbox::SessionInbox>>,
+) -> bool {
+    core.steering
+        .iter()
+        .any(|item| !is_background_wake(item, inbox))
 }
 
 /// Admit one inbox arrival (the daemon's inbox routing of a
@@ -711,6 +818,17 @@ pub(crate) fn admit_inbox_notice_locked_with_route(
             .iter()
             .chain(core_guard.follow_up.iter())
             .any(|item| item.queue_key.as_deref() == Some(INBOX_ARRIVAL_QUEUE_KEY));
+        // The replaced row's own delivery bit: a coalescing arrival
+        // keeps surfacing an agent message the earlier batch held while
+        // it still waits (a restart restores the row without its batch,
+        // so the carryover keeps the recovered classification alive).
+        let replaced_delivers = coalescing
+            && core_guard
+                .steering
+                .iter()
+                .chain(core_guard.follow_up.iter())
+                .find(|item| item.queue_key.as_deref() == Some(INBOX_ARRIVAL_QUEUE_KEY))
+                .is_some_and(arrival_delivers_agent_message);
         if !coalescing {
             arrivals.clear();
             core_guard.inbox_batch_allow_inline = true;
@@ -737,6 +855,12 @@ pub(crate) fn admit_inbox_notice_locked_with_route(
         let wakes_cell = batch_wakes_a_cell(&arrivals);
         let covers_cell_done = batch_covers_cell_done(&arrivals);
         let (count, _, _) = inbox.count();
+        let delivers_agent_message = batch_delivers_agent_message(
+            &arrivals,
+            replaced_delivers,
+            inbox,
+            &core_guard.inbox_shown_unaccepted,
+        );
         let (preview, text) = notice_text_for_route(&arrivals, count, batch_allow_inline);
         // A follow-up arrival never demotes a queued steering notice: the
         // batch keeps the most urgent lane it has already ridden.
@@ -762,6 +886,7 @@ pub(crate) fn admit_inbox_notice_locked_with_route(
             arrivals.len(),
             wakes_cell,
             covers_cell_done,
+            delivers_agent_message,
             now,
         );
         // The replacement pattern the scheduler's queue keys use: the
@@ -846,6 +971,7 @@ pub(crate) fn refresh_inbox_wake_rows_locked(
         // only wakeable input; the cell completions it leaves stay covered).
         let wakes_cell = batch_wakes_a_cell(&batch);
         let covers_cell_done = batch_covers_cell_done(&batch);
+        let shown = core_guard.inbox_shown_unaccepted.clone();
         let core_guard = &mut *core_guard;
         let (steering, follow_up) = (&mut core_guard.steering, &mut core_guard.follow_up);
         for item in steering
@@ -853,8 +979,21 @@ pub(crate) fn refresh_inbox_wake_rows_locked(
             .chain(follow_up.iter_mut())
             .filter(|item| item.queue_key.as_deref() == Some(INBOX_ARRIVAL_QUEUE_KEY))
         {
-            if item.message != text || item.preview.as_deref() != Some(preview.as_str()) {
-                rerender_inbox_notice(item, &text, batch.len(), wakes_cell, covers_cell_done);
+            let carried = arrival_delivers_agent_message(item);
+            let delivers_agent_message =
+                batch_delivers_agent_message(&batch, carried, inbox, &shown);
+            if item.message != text
+                || item.preview.as_deref() != Some(preview.as_str())
+                || delivers_agent_message != carried
+            {
+                rerender_inbox_notice(
+                    item,
+                    &text,
+                    batch.len(),
+                    wakes_cell,
+                    covers_cell_done,
+                    delivers_agent_message,
+                );
                 item.preview = Some(preview.clone());
                 changed = true;
             }
@@ -881,7 +1020,7 @@ pub(crate) fn refresh_inbox_wake_rows_locked(
         {
             // A reminder stays wakeable input and is nobody's pending
             // cell delivery.
-            if rerender_inbox_notice(item, &reminder, count, true, false) {
+            if rerender_inbox_notice(item, &reminder, count, true, false, false) {
                 changed = true;
             }
         }
@@ -939,9 +1078,54 @@ pub(crate) fn deliver_inbox_arrival_row_for_route_locked(
         batch.len(),
         batch_wakes_a_cell(&batch),
         batch_covers_cell_done(&batch),
+        batch_delivers_agent_message(
+            &batch,
+            arrival_delivers_agent_message(item),
+            inbox,
+            &core_guard.inbox_shown_unaccepted,
+        ),
     );
     item.preview = Some(preview);
     core_guard.inbox_shown_unaccepted = shown;
+}
+
+/// Clear `inbox_shown_unaccepted` when a turn settles without accepting an
+/// inlined arrival row; if any cleared id is an agent message still waiting in
+/// the durable inbox, re-enable `deliversAgentMessage` on queued arrival rows
+/// so they are no longer stuck as background wakes.
+pub(crate) fn clear_unaccepted_shown_inbox_items_locked(
+    core_guard: &mut SessionCore,
+    inbox: Option<&std::sync::Arc<pa_core::session_engine::inbox::SessionInbox>>,
+) {
+    let cleared = std::mem::take(&mut core_guard.inbox_shown_unaccepted);
+    if cleared.is_empty() {
+        return;
+    }
+    let Some(inbox) = inbox else {
+        return;
+    };
+    let still_waiting_agent_message = inbox.waiting_messages().iter().any(|message| {
+        message.class == pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE
+            && cleared.contains(&message.id)
+    });
+    if !still_waiting_agent_message {
+        return;
+    }
+    for item in core_guard
+        .steering
+        .iter_mut()
+        .chain(core_guard.follow_up.iter_mut())
+        .filter(|item| item.queue_key.as_deref() == Some(INBOX_ARRIVAL_QUEUE_KEY))
+    {
+        if let Some(details) = item
+            .custom_message
+            .as_mut()
+            .and_then(|row| row.get_mut("details"))
+            .and_then(Value::as_object_mut)
+        {
+            details.insert("deliversAgentMessage".to_string(), json!(true));
+        }
+    }
 }
 
 /// Withdraw the items the delivered arrival row showed, once its
@@ -1020,6 +1204,9 @@ pub(crate) fn admit_inbox_reminder(
         count,
         true,
         false,
+        // The reminder's wake classification reads the live inbox (its
+        // coverage is the whole waiting set), never this bit.
+        false,
         now,
     );
     let (policy, queue_visible) = if core_guard.busy {
@@ -1072,8 +1259,9 @@ fn rerender_inbox_notice(
     count: usize,
     wakes_cell: bool,
     covers_cell_done: bool,
+    delivers_agent_message: bool,
 ) -> bool {
-    if item.message == text {
+    if item.message == text && arrival_delivers_agent_message(item) == delivers_agent_message {
         return false;
     }
     item.message = text.to_string();
@@ -1087,6 +1275,10 @@ fn rerender_inbox_notice(
             if let Some(details) = object.get_mut("details").and_then(Value::as_object_mut) {
                 details.insert("count".to_string(), json!(count));
                 details.insert("wakesCell".to_string(), json!(wakes_cell));
+                details.insert(
+                    "deliversAgentMessage".to_string(),
+                    json!(delivers_agent_message),
+                );
                 details.insert("coversCellDone".to_string(), json!(covers_cell_done));
             }
         }

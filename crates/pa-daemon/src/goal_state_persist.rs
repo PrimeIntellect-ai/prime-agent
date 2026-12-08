@@ -82,7 +82,6 @@ mod tests {
             payload: pa_types::session::CustomEntry {
                 custom_type: GOAL_STATE_CUSTOM_TYPE.to_string(),
                 data: Some(data),
-                rest: pa_types::JsonMap::new(),
             },
             base: pa_types::session::EntryBase {
                 id: Some("g1".to_string()),

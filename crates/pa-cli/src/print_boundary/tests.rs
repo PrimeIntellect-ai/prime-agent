@@ -601,13 +601,13 @@ async fn refine_rows(engine: &SessionEngine) -> Vec<pa_types::session::CustomMes
                     custom_type: payload.custom_type.clone(),
                     content: payload.content.clone(),
                     display: payload.display,
-                    details: payload.details.clone(),
+                    details: payload.details,
                     timestamp: base
                         .timestamp
                         .as_deref()
                         .map(pa_core::session::timestamp_to_millis)
                         .unwrap_or_default(),
-                    rest: payload.rest,
+                    rest: base.rest,
                 };
                 (row.custom_type == "refinement_outcome" || row.custom_type == "refinement_notice")
                     .then_some(row)
@@ -1734,6 +1734,63 @@ async fn overflow_error_with_compaction_disabled_ends_without_recovery() {
         .await
         .expect("the settled error turn");
     assert_eq!(last.error_message.as_deref(), Some(OVERFLOW_ERROR));
+}
+
+#[tokio::test]
+async fn cancelled_continuation_retry_skips_settled_turn_arms_and_returns_false() {
+    let (engine, dir, model) = faux_engine_with_settings(
+        json!({
+            "responses": [
+                { "text": "seed reply" },
+                {
+                    "text": "",
+                    "stopReason": "error",
+                    "errorMessage": "429 Too Many Requests"
+                },
+                { "text": "should never run after cancel" },
+            ]
+        }),
+        json!({
+            "compaction": { "enabled": true, "reserveTokens": 1, "keepRecentTokens": 10 },
+            "retry": { "enabled": true, "maxRetries": 2, "baseDelayMs": 5000 }
+        }),
+        None,
+    )
+    .await;
+    let cancel = std::sync::Arc::new(crate::print_auto_retry::PrintRetryCancel::new());
+    let auto_retry = crate::print_auto_retry::PrintAutoRetry::from_settings(
+        dir.path(),
+        dir.path(),
+        &model,
+        false,
+    );
+    let mut boundary =
+        TurnBoundary::new(false).with_auto_retry(auto_retry, std::sync::Arc::clone(&cancel));
+    admit(&mut boundary, &engine, &model, "seed turn".to_string())
+        .await
+        .unwrap();
+
+    // Schedule a compaction request that `run_at_settled_turn` would execute if
+    // `admit_continuation` failed to short-circuit on cancellation.
+    let cancel_trigger = std::sync::Arc::clone(&cancel);
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        cancel_trigger.abort();
+    });
+    let continued = boundary
+        .admit_continuation(&engine, &model, None, "continue work")
+        .await
+        .expect("cancelled continuation returns Ok(false)");
+    assert!(
+        !continued,
+        "cancelled continuation retry must return Ok(false)"
+    );
+    assert!(boundary.retry_cancel().is_cancelled());
+    assert_eq!(
+        compaction_count(&engine).await,
+        0,
+        "cancelled continuation must skip run_at_settled_turn"
+    );
 }
 
 mod refinement_nonblocking;

@@ -2,8 +2,8 @@
 //! the retry/failover policy application, and the quota-park mid-run arm.
 use super::{
     aborted_message, drop_trailing_assistant, json_round_trip, map_thinking_level,
-    retry_event_to_engine_event, AgentSessionEngine, EngineEvent, ProviderTarget, StopReason,
-    TurnAdmission, TurnOnce, TurnPrompt, TurnResult,
+    retry_event_to_engine_event, AgentSessionEngine, EmptyReplyCompactionRun, EngineEvent,
+    ProviderTarget, StopReason, TurnAdmission, TurnOnce, TurnPrompt, TurnResult,
 };
 
 impl AgentSessionEngine {
@@ -217,15 +217,33 @@ impl AgentSessionEngine {
         // their own stop reason. Custom-row turns (harness notices, agent
         // messages) owe no answer: silence acknowledges them.
         let owes_answer = matches!(prompt, TurnPrompt::User { .. });
-        let settle = move |assistant: pa_agent::types::AssistantMessage| {
+        // The empty-reply recovery state (operator directive 2026-12-06):
+        // the context size of the latest reply when it was an empty one
+        // (the compaction arm below reads it before the retry re-issues
+        // the turn), and whether this turn's retry cycle already spent
+        // its one compaction pass. Shared with the retry driver's
+        // re-invoked attempt closure on this single thread, hence the Rc.
+        let empty_reply_context = std::rc::Rc::new(std::cell::Cell::new(None::<u64>));
+        let empty_reply_compacted = std::rc::Rc::new(std::cell::Cell::new(false));
+        let settle_context_slot = std::rc::Rc::clone(&empty_reply_context);
+        let settle = std::rc::Rc::new(move |assistant: pa_agent::types::AssistantMessage| {
             use pa_core::session_engine::provider_retry::{
                 incomplete_reply_failure, incomplete_reply_reason,
             };
-            match incomplete_reply_reason(&assistant, owes_answer, overflow_window) {
-                Some(reason) => incomplete_reply_failure(assistant, reason),
-                None => assistant,
+            if let Some(reason) = incomplete_reply_reason(&assistant, owes_answer, overflow_window)
+            {
+                // The failed reply's context size decides the empty-reply
+                // compaction pass below (TS `calculateContextTokens` over
+                // the reply's usage).
+                settle_context_slot.set(Some(pa_types::usage::calculate_context_tokens(
+                    &serde_json::to_value(&assistant.usage).unwrap_or_default(),
+                )));
+                incomplete_reply_failure(assistant, reason)
+            } else {
+                settle_context_slot.set(None);
+                assistant
             }
-        };
+        });
         let restore_subscription = self.runtime.block_on(async {
             // Awaited before tool execution. The agent loop has already
             // captured its serving model, so restoring session state here
@@ -452,6 +470,9 @@ impl AgentSessionEngine {
                     let agent = agent.clone();
                     let prompt = prompt.clone();
                     let model = model.clone();
+                    let settle = std::rc::Rc::clone(&settle);
+                    let empty_reply_context = std::rc::Rc::clone(&empty_reply_context);
+                    let empty_reply_compacted = std::rc::Rc::clone(&empty_reply_compacted);
                     let pending_model_changes = pending_model_changes.clone();
                     async move {
                         // A retry re-issues the failed turn: the failed
@@ -459,6 +480,26 @@ impl AgentSessionEngine {
                         // (TS `messages.slice(0, -1)`), then `continue`.
                         if !first {
                             drop_trailing_assistant(&agent).await;
+                            // An empty reply on a heavily loaded context
+                            // gets ONE compaction pass before the retry
+                            // re-issues the turn (operator directive
+                            // 2026-12-06): a bloated session recovers
+                            // instead of silently dropping to idle. A skip
+                            // or failure falls through to the ordinary
+                            // retry; at most one pass per turn.
+                            if let Some(context_tokens) = empty_reply_context.take() {
+                                if !empty_reply_compacted.get()
+                                    && pa_core::session_engine::provider_retry::empty_reply_compaction_due(context_tokens, overflow_window)
+                                {
+                                    empty_reply_compacted.set(true);
+                                    let outcome = tokio::task::block_in_place(|| {
+                                        self.run_empty_reply_compaction(&mut **emit)
+                                    });
+                                    if matches!(outcome, EmptyReplyCompactionRun::Cancelled) {
+                                        return Ok(aborted_message(&model));
+                                    }
+                                }
+                            }
                         }
                         let mut admit_prompt = first;
                         loop {
