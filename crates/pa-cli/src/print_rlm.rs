@@ -1005,6 +1005,12 @@ impl RlmSubagentHost for InlineHost {
                 let mut results = Vec::with_capacity(children.len());
                 for child in &children {
                     let unsettled = child_is_unsettled(child).await;
+                    let has_bg_bash = child
+                        .node
+                        .engine
+                        .get()
+                        .and_then(Weak::upgrade)
+                        .is_some_and(|engine| engine.has_background_bash());
                     let state = child.state.lock().await;
                     all_settled &= !unsettled;
                     any_settled |= !unsettled;
@@ -1019,11 +1025,12 @@ impl RlmSubagentHost for InlineHost {
                         session_dir: Some(child.node.session_dir.clone()),
                         status: if unsettled { "running" } else { state.status },
                         settled: !unsettled,
-                        // The inline settle already waits out background bash
-                        // (a child never settles with a live background
-                        // command), so a factory child's task work is busy
-                        // exactly while the child is unsettled.
-                        factory_task_busy: child.factory.then_some(unsettled),
+                        // A factory child's task work is busy while it is
+                        // unsettled or a background `bash()` it left behind
+                        // is still live: the settle no longer waits out that
+                        // command, and the daemon lane's
+                        // `outstandingBackgroundJobs` counts it.
+                        factory_task_busy: child.factory.then_some(unsettled || has_bg_bash),
                         answer_preview: state.answer_text.as_deref().map(compact_rlm_text),
                         answer_text: state.answer_text.clone(),
                         error: state.error.clone(),
