@@ -31,6 +31,7 @@ fn burst_runner(engine: Arc<dyn SessionEngine>) -> TurnRunner {
         abort_requested: false,
         turn_cancelled: false,
         turn_completed: false,
+        last_turn_error: None,
         suppress_aborted_row: false,
         shutdown_requested: false,
         supervisor_lost: false,
@@ -55,6 +56,7 @@ fn burst_runner(engine: Arc<dyn SessionEngine>) -> TurnRunner {
         pending_next_turn: Vec::new(),
         active_action: None,
         inbox_wake_due: None,
+        inbox_batch_allow_inline: true,
         inbox_shown_unaccepted: std::collections::BTreeSet::new(),
         run_cut_at_tool_boundary: false,
         running_tool_calls: std::collections::HashSet::new(),
@@ -818,6 +820,8 @@ async fn a_turns_tool_executions_count_onto_the_summary() {
                 quota_parked: false,
                 subagents_running: false,
                 progress_note: None,
+                last_turn_error: None,
+                context_window: None,
             },
         )
     };

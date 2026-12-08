@@ -24,8 +24,8 @@ pub(crate) mod session_restore;
 
 pub use custom::{
     apply_model_override, load_custom_models, merge_compat, parse_models_config,
-    strip_json_comments, validate_config, CustomModelsResult, ModelOverride, ModelsConfig,
-    ProviderOverride,
+    strip_json_comments, validate_config, CustomModelExplicitFields, CustomModelsResult,
+    ModelOverride, ModelsConfig, ProviderOverride,
 };
 pub use image_model_routing::{
     resolve_image_model_override, ImageModelRoutingInputs, ResolvedImageModel,

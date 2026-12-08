@@ -25,7 +25,7 @@ use pa_core::session_engine::session_commands::{
 };
 use pa_types::ai::Model;
 
-use crate::auto_compaction::AutoCompactionRun;
+use crate::auto_compaction::{AutoCompactionRun, EmptyReplyCompactionRun};
 use crate::engine::{
     BranchSummaryOutcome, BranchSummaryRequest, BranchSummaryRun, CompactionOutcome,
     CompactionRequest, CompactionRun, EngineEvent, EngineModelSelection, PromptRequest,
@@ -116,6 +116,12 @@ pub struct AgentSessionEngine {
     pub(crate) config: AgentEngineConfig,
     /// The session-scoped ACP MCP store, shared with the core engine's prompt gating.
     pub(crate) mcp: std::sync::Arc<std::sync::Mutex<pa_core::mcp::McpManager>>,
+    /// The last turn error and when it was recorded (operator directive
+    /// 2026-12-06): set when a turn settles with `StopReason::Error`,
+    /// cleared by the next clean assistant reply; the summary surfaces it
+    /// so an inspecting sibling sees why an errored session dropped to
+    /// idle.
+    pub(crate) last_turn_error: std::sync::Mutex<Option<(String, i64)>>,
     pub(crate) late_agent_message_sink:
         std::sync::Mutex<Option<pa_core::LateSentAgentMessageHandler>>,
     /// Whether this run's usage crossed the goal's token budget: the boundary
@@ -159,6 +165,8 @@ pub struct AgentSessionEngine {
     /// arriving during `<pickup, AgentStart>` or silent provider waits are
     /// never dropped even before `Agent::inner.run` is installed.
     pub(crate) turn_abort_notify: std::sync::Arc<tokio::sync::Notify>,
+    /// Per-session frequency-based inbox router (inline vs pull-mode).
+    pub(crate) inbox_router: std::sync::Arc<pa_core::session_engine::inbox::InboxRouter>,
     pub(crate) quota_park: std::sync::Arc<std::sync::Mutex<Option<QuotaParkState>>>,
     /// Whether the settled turn parked: the park's pause, not the goal's death.
     pub(crate) quota_parked_this_run: std::sync::Arc<std::sync::atomic::AtomicBool>,

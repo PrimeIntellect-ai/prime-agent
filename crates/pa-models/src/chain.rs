@@ -7,9 +7,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::bundled::{load_bundled_models, BundledAssets};
-use crate::cache::{CatalogCache, RefreshOptions, PUBLIC_SCOPE};
+use crate::cache::{CatalogCache, OriginCatalogParse, ParseOrigin, RefreshOptions, PUBLIC_SCOPE};
 use crate::fetch::{CatalogFetcher, MODEL_CATALOG_URL};
-use crate::pinning::{parse_provider_model_catalog, PinnedTemplates};
+use crate::pinning::{parse_provider_model_catalog_with_report, PinnedTemplates};
 use crate::prime_inference::{
     merge_prime_inference_models, PrimeInferenceCatalog, PrimeInferenceCredentials,
     PRIME_INFERENCE_BASE_URL,
@@ -154,6 +154,8 @@ impl PrimeCredentials {
     }
 }
 
+type CatalogWarningSink = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// The catalog subsystem facade: no-cold-start resolution + refresh.
 pub struct ModelCatalog {
     provider_cache: CatalogCache<Vec<Model>>,
@@ -161,6 +163,10 @@ pub struct ModelCatalog {
     bundled: BundledAssets,
     templates: PinnedTemplates,
     compiled: Arc<Vec<Model>>,
+    /// Optional sink for one-line fresh-fetch warnings (the supervisor routes
+    /// these into the rotating daemon log because detached supervisors discard
+    /// stderr).
+    warning_sink: Arc<Mutex<Option<CatalogWarningSink>>>,
     /// Guards [`ModelCatalog::spawn_hourly_refresh`]: one loop per instance.
     hourly_loop: OnceLock<()>,
     /// The Prime Inference credential scope the last catalog request in this process observed:
@@ -208,13 +214,34 @@ impl ModelCatalog {
         let templates = PinnedTemplates::from_compiled();
         let compiled = Arc::new(transports::compiled_models().to_vec());
         let pin_templates = templates.clone();
-        let parse: crate::cache::CatalogParse<Vec<Model>> =
-            Arc::new(move |payload, _scope| parse_provider_model_catalog(payload, &pin_templates));
+        let warning_sink: Arc<Mutex<Option<CatalogWarningSink>>> = Arc::new(Mutex::new(None));
+        let parse_sink = Arc::clone(&warning_sink);
+        let parse: OriginCatalogParse<Vec<Model>> = Arc::new(move |payload, _scope, origin| {
+            let (result, skipped) =
+                parse_provider_model_catalog_with_report(payload, &pin_templates);
+            if origin == ParseOrigin::FreshFetch {
+                if let Some(report) = skipped {
+                    let line = report.log_line();
+                    let sink = parse_sink
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    if let Some(sink) = sink {
+                        sink(&line);
+                    } else {
+                        // Callers without an installed log sink (workers, whose stderr goes to
+                        // worker-<id>.stderr.log, or CLI commands) fall back to stderr.
+                        eprintln!("{line}");
+                    }
+                }
+            }
+            result
+        });
         let cache_path = models_dir
             .as_ref()
             .map(|dir| dir.join(PROVIDER_CATALOG_CACHE_FILE));
         Self {
-            provider_cache: CatalogCache::new(
+            provider_cache: CatalogCache::with_origin_parse(
                 model_catalog_url,
                 cache_path,
                 Arc::new(CatalogFetcher::new()),
@@ -225,9 +252,19 @@ impl ModelCatalog {
                 .map_or_else(BundledAssets::at_package_root, BundledAssets::from_dir),
             templates,
             compiled,
+            warning_sink,
             hourly_loop: OnceLock::new(),
             pi_scope_seen: Mutex::new(None),
         }
+    }
+
+    /// Install a sink receiving one-line warnings emitted on fresh catalog
+    /// fetches (the supervisor uses this to append to its rotating daemon log).
+    pub fn set_warning_sink(&self, sink: impl Fn(&str) + Send + Sync + 'static) {
+        *self
+            .warning_sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(sink));
     }
 
     /// Whether the live Prime Inference credential scope changed since the last catalog request
@@ -742,5 +779,111 @@ mod tests {
         let account_a = account("sk-a", "team-a");
         assert!(catalog.credentials_changed(Some(&account_a)));
         assert!(!catalog.credentials_changed(Some(&account_a)));
+    }
+
+    #[tokio::test]
+    async fn fresh_fetch_routes_skip_warning_to_sink_once_not_on_304_or_disk_reload() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let compiled = transports::compiled_models();
+        let anthropic = compiled
+            .iter()
+            .find(|m| m.provider == "anthropic")
+            .expect("compiled anthropic");
+        let body = serde_json::to_string(&json!({
+            "schemaVersion": 1,
+            "models": [
+                {
+                    "id": "good-model",
+                    "name": "good-model",
+                    "api": anthropic.api,
+                    "provider": anthropic.provider,
+                    "baseUrl": anthropic.base_url,
+                    "reasoning": false,
+                    "input": ["text"],
+                    "cost": {"input": 1, "output": 2, "cacheRead": 0, "cacheWrite": 0},
+                    "contextWindow": 128_000,
+                    "maxTokens": 4_096,
+                },
+                {
+                    "id": "bad-neg-cost",
+                    "name": "bad-neg-cost",
+                    "api": anthropic.api,
+                    "provider": anthropic.provider,
+                    "baseUrl": anthropic.base_url,
+                    "reasoning": false,
+                    "input": ["text"],
+                    "cost": {"input": -1, "output": 2, "cacheRead": 0, "cacheWrite": 0},
+                    "contextWindow": 128_000,
+                    "maxTokens": 4_096,
+                }
+            ]
+        }))
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let ok_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let not_mod_resp = "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string();
+            for response in [ok_resp, not_mod_resp] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                stream.write_all(response.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("http://{addr}/catalog");
+        let lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let catalog = ModelCatalog::with_urls(
+            Some(dir.path().to_path_buf()),
+            Some(dir.path().to_path_buf()),
+            &url,
+            "http://catalog.test/api/v1",
+        );
+        let sink_lines = Arc::clone(&lines);
+        catalog.set_warning_sink(move |line| {
+            sink_lines.lock().unwrap().push(line.to_string());
+        });
+
+        let fresh = catalog.refresh(true).await.expect("fresh 200");
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].id, "good-model");
+
+        let not_modified = catalog.refresh(true).await.expect("304 keeps cache");
+        assert_eq!(not_modified.len(), 1);
+        server.await.unwrap();
+
+        // Reloading the persisted snapshot from disk must stay silent.
+        let reloaded = ModelCatalog::with_urls(
+            Some(dir.path().to_path_buf()),
+            Some(dir.path().to_path_buf()),
+            &url,
+            "http://catalog.test/api/v1",
+        );
+        let reload_lines = Arc::clone(&lines);
+        reloaded.set_warning_sink(move |line| {
+            reload_lines.lock().unwrap().push(line.to_string());
+        });
+        assert!(reloaded.resolve(None).iter().any(|m| m.id == "good-model"));
+
+        let emitted = lines.lock().unwrap().clone();
+        assert_eq!(
+            emitted.len(),
+            1,
+            "expected exactly one fresh-fetch warning: {emitted:?}"
+        );
+        assert_eq!(
+            emitted[0],
+            "pa-models: catalog refresh skipped 1 invalid of 2 entries (kept=1, sample_ids=[\"bad-neg-cost\"])"
+        );
     }
 }

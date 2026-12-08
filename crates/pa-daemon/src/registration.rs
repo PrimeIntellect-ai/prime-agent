@@ -57,6 +57,9 @@ pub struct RegistrationHandle {
     /// Set when the supervisor definitively rejected this worker's identity: the worker runtime
     /// watches it to retire instead of serving on with no daemon able to reach it.
     retired: Arc<tokio::sync::Notify>,
+    /// Monotonic counter incremented after each successful `connect_and_register`
+    /// (boot registration and every reconnect after a supervisor restart).
+    registered: tokio::sync::watch::Sender<u64>,
 }
 
 impl RegistrationHandle {
@@ -75,6 +78,13 @@ impl RegistrationHandle {
     /// Resolve once the supervisor definitively rejected this identity.
     pub async fn retired(&self) {
         self.retired.notified().await;
+    }
+
+    /// Subscribe to successful supervisor registrations (boot and every
+    /// re-registration after a supervisor restart).
+    #[must_use]
+    pub fn subscribe_registered(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.registered.subscribe()
     }
 }
 
@@ -103,12 +113,14 @@ pub fn start(config: &WorkerConfig) -> Option<RegistrationHandle> {
     };
     let session_id = Arc::new(std::sync::Mutex::new(None));
     let retired = Arc::new(tokio::sync::Notify::new());
+    let (registered, _) = tokio::sync::watch::channel(0u64);
     let (tx, rx) = mpsc::unbounded_channel();
     let task = RegistrationTask {
         supervisor_socket_path: PathBuf::from(&config.supervisor_socket_path),
         identity,
         session_id: Arc::clone(&session_id),
         retired: Arc::clone(&retired),
+        registered: registered.clone(),
         signals: rx,
     };
     tokio::spawn(async move {
@@ -118,6 +130,7 @@ pub fn start(config: &WorkerConfig) -> Option<RegistrationHandle> {
         session_id,
         tx,
         retired,
+        registered,
     })
 }
 
@@ -128,6 +141,7 @@ struct RegistrationTask {
     /// Shared with the handle: set once the supervisor's rejection of
     /// this identity is definitive, so the worker runtime can retire.
     retired: Arc<tokio::sync::Notify>,
+    registered: tokio::sync::watch::Sender<u64>,
     signals: mpsc::UnboundedReceiver<RegistrationSignal>,
 }
 
@@ -145,6 +159,8 @@ impl RegistrationTask {
             match attempt {
                 Ok((reader, writer)) => {
                     backoff = BASE_BACKOFF_MS;
+                    self.registered
+                        .send_modify(|count| *count = count.saturating_add(1));
                     if let Err(error) = self.hold_connection(reader, writer).await {
                         // The in-place `SessionCreated` re-registration
                         // runs on this connection, so its refusal carries
@@ -741,6 +757,7 @@ mod tests {
             },
             session_id: Arc::new(std::sync::Mutex::new(None)),
             retired: Arc::new(tokio::sync::Notify::new()),
+            registered: tokio::sync::watch::channel(0u64).0,
             signals,
         };
         let held =

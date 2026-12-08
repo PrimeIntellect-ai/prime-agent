@@ -42,7 +42,7 @@ impl KernelExecutor for ClonableKernel {
     fn execute(
         &self,
         code: &str,
-        options: KernelExecuteOptions<'_>,
+        options: KernelExecuteOptions,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<ExecuteResult>> + Send>>
     {
         self.0.execute(code, options)
@@ -59,7 +59,7 @@ impl KernelExecutor for MockKernel {
     fn execute(
         &self,
         _code: &str,
-        _options: KernelExecuteOptions<'_>,
+        _options: KernelExecuteOptions,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<ExecuteResult>> + Send>>
     {
         self.exec_calls.fetch_add(1, Ordering::SeqCst);

@@ -141,21 +141,47 @@ pub fn is_permanent_provider_failure_kind(
         // A payment failure never refills mid-ladder, so it settles on
         // the first attempt (the disclosure row still fires).
         Some("invalid_request" | "refusal" | "permission" | "safety" | "payment_required") => true,
-        // Auth retries once before it can be marked stale; an incomplete
-        // reply retries once before its turn fails.
-        Some("auth" | INCOMPLETE_REPLY_KIND) => retries_performed > 0,
+        // Auth retries once before it can be marked stale; an empty
+        // reply retries [`MAX_EMPTY_REPLY_RETRIES`] times before its
+        // turn fails.
+        Some("auth") => retries_performed > 0,
+        Some(INCOMPLETE_REPLY_KIND) => retries_performed >= MAX_EMPTY_REPLY_RETRIES,
         _ => false,
     }
 }
 
 /// The `provider_stream_failure` kind of a final reply that cannot end its
-/// turn (see [`incomplete_reply_reason`]). It gets one retry.
+/// turn (see [`incomplete_reply_reason`]). It gets
+/// [`MAX_EMPTY_REPLY_RETRIES`] retries.
 pub const INCOMPLETE_REPLY_KIND: &str = "incomplete_reply";
 
+/// How many retries an empty final reply (`stop=stop`, no visible text
+/// where an answer is owed) gets before the turn fails: 3 (operator
+/// directive 2026-12-06, the 01a20f87 incident — a bloated context
+/// silently dropped to idle after a single empty-reply retry).
+pub const MAX_EMPTY_REPLY_RETRIES: u32 = 3;
+
+/// The absolute context bar for the empty-reply auto-compaction arm: a
+/// context at or past this many tokens is heavily loaded even when the
+/// model's window is unknown.
+pub const EMPTY_REPLY_COMPACTION_MIN_TOKENS: u64 = 200_000;
+
+/// Whether an empty reply occurred on a heavily loaded context that owes
+/// one compaction pass before the turn retries: at least half the active
+/// model's context window, or [`EMPTY_REPLY_COMPACTION_MIN_TOKENS`]
+/// tokens when the window is unknown.
+#[must_use]
+pub fn empty_reply_compaction_due(context_tokens: u64, context_window: u64) -> bool {
+    (context_window > 0 && context_tokens >= context_window / 2)
+        || context_tokens >= EMPTY_REPLY_COMPACTION_MIN_TOKENS
+}
+
 /// Why a final reply cannot end its turn, if it cannot. The agent loop ends
-/// a turn on any reply without a tool call, so a reply cut off at the output
-/// limit, or a clean stop with no visible text, would otherwise end the turn
-/// as if it were the answer. A turn that owes no answer (`owes_answer` false:
+/// a turn on any reply without a tool call, so a clean stop with no visible
+/// text would otherwise end the turn as if it were an answer. A reply that
+/// hit the output-token cap (`StopReason::Length`) settles cleanly with its
+/// own stop reason (so ACP maps it to `max_tokens` instead of retrying or
+/// failing the turn). A turn that owes no answer (`owes_answer` false:
 /// harness notices and agent messages) may end silently. A silent context
 /// overflow stays with the overflow recovery.
 #[must_use]
@@ -177,9 +203,6 @@ pub fn incomplete_reply_reason(
         .iter()
         .any(|block| matches!(block, AssistantContent::Text(text) if !text.text.trim().is_empty()));
     match message.stop_reason {
-        StopReason::Length => {
-            Some("The model's reply was cut off at its output limit before it finished")
-        }
         StopReason::Stop if owes_answer && !has_visible_text => {
             Some("The model ended its reply with no visible answer")
         }
@@ -513,17 +536,37 @@ mod tests {
             );
         }
         assert!(!is_permanent_provider_failure_kind(None, 0, None));
-        // An incomplete reply gets exactly one retry.
-        assert!(!is_permanent_provider_failure_kind(
-            Some(INCOMPLETE_REPLY_KIND),
-            0,
-            None
-        ));
+        // An incomplete reply gets MAX_EMPTY_REPLY_RETRIES retries.
+        for retries_performed in 0..MAX_EMPTY_REPLY_RETRIES {
+            assert!(
+                !is_permanent_provider_failure_kind(
+                    Some(INCOMPLETE_REPLY_KIND),
+                    retries_performed,
+                    None
+                ),
+                "an incomplete reply is retryable at rung {retries_performed}"
+            );
+        }
         assert!(is_permanent_provider_failure_kind(
             Some(INCOMPLETE_REPLY_KIND),
-            1,
+            MAX_EMPTY_REPLY_RETRIES,
             None
         ));
+    }
+
+    #[test]
+    fn empty_reply_compaction_fires_on_half_the_window_or_200k_tokens() {
+        // Half the window: due.
+        assert!(empty_reply_compaction_due(64_000, 128_000));
+        assert!(!empty_reply_compaction_due(63_999, 128_000));
+        // An unknown window falls back to the absolute bar.
+        assert!(empty_reply_compaction_due(200_000, 0));
+        assert!(!empty_reply_compaction_due(199_999, 0));
+        // The absolute bar also covers a window whose half sits below it.
+        assert!(empty_reply_compaction_due(250_000, 1_000_000));
+        // A small context never compacts, whatever the window.
+        assert!(!empty_reply_compaction_due(1_000, 128_000));
+        assert!(!empty_reply_compaction_due(0, 0));
     }
 
     const WINDOW: u64 = 128_000;
@@ -590,11 +633,15 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_cut_off_at_the_output_limit_never_ends_a_turn() {
-        for content in [vec![thinking("still thinking")], vec![text("Half of the")]] {
+    fn a_reply_cut_off_at_the_output_limit_settles_with_length_stop_reason() {
+        for content in [
+            vec![thinking("still thinking")],
+            vec![text("Half of the")],
+            Vec::new(),
+        ] {
             let message = reply(StopReason::Length, content);
-            assert!(incomplete_reply_reason(&message, true, WINDOW).is_some());
-            assert!(incomplete_reply_reason(&message, false, WINDOW).is_some());
+            assert_eq!(incomplete_reply_reason(&message, true, WINDOW), None);
+            assert_eq!(incomplete_reply_reason(&message, false, WINDOW), None);
         }
     }
 
@@ -626,7 +673,7 @@ mod tests {
 
     #[test]
     fn an_incomplete_reply_failure_is_a_retryable_non_overflow_failure() {
-        let message = reply(StopReason::Length, vec![thinking("t")]);
+        let message = reply(StopReason::Stop, vec![thinking("t")]);
         let reason = incomplete_reply_reason(&message, true, WINDOW).expect("incomplete");
         let failure = incomplete_reply_failure(message, reason);
         assert_eq!(failure.stop_reason, StopReason::Error);

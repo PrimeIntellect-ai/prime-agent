@@ -121,7 +121,11 @@ pub(crate) async fn execute_prepared_tool_call(
 ) -> ExecutedToolCallOutcome {
     let accepting_updates = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let (update_tx, mut update_rx) = tokio::sync::mpsc::unbounded_channel::<AgentToolResult>();
-    let update_tx_for_callback = update_tx.clone();
+    // Keep only a weak handle inside `on_update` so dropping `update_tx` once
+    // `execute` returns closes the channel immediately even if a tool retains
+    // the callback in background work (such as an auto-backgrounded REPL cell).
+    let update_tx = Arc::new(update_tx);
+    let update_tx_for_callback = Arc::downgrade(&update_tx);
 
     let tool_call_id = prepared.tool_call.id.clone();
     let tool_name = prepared.tool.name().to_string();
@@ -162,7 +166,9 @@ pub(crate) async fn execute_prepared_tool_call(
             {
                 return;
             }
-            let _ = update_tx_for_callback.send(partial_result);
+            if let Some(tx) = update_tx_for_callback.upgrade() {
+                let _ = tx.send(partial_result);
+            }
         })
     };
 
@@ -518,5 +524,87 @@ mod tests {
             after_cancel,
             "the heartbeat must stop when the call frame is cancelled"
         );
+    }
+
+    /// A tool that returns early while background work still holds a clone of
+    /// `on_update` must still drain its foreground updates and settle promptly.
+    #[tokio::test]
+    async fn retained_on_update_callback_does_not_block_tool_settlement() {
+        struct DetachingTool {
+            retained: Arc<Mutex<Option<AgentToolUpdateCallback>>>,
+        }
+
+        impl AgentTool for DetachingTool {
+            fn name(&self) -> &'static str {
+                "detaching"
+            }
+            fn description(&self) -> &'static str {
+                "emits an update, retains on_update, and returns immediately"
+            }
+            fn parameters(&self) -> &serde_json::Value {
+                static PARAMETERS: std::sync::OnceLock<serde_json::Value> =
+                    std::sync::OnceLock::new();
+                PARAMETERS.get_or_init(|| serde_json::json!({ "type": "object" }))
+            }
+            fn execute(
+                self: Arc<Self>,
+                _tool_call_id: String,
+                _params: serde_json::Value,
+                _signal: crate::abort::AbortSignal,
+                on_update: AgentToolUpdateCallback,
+            ) -> crate::BoxFut<'static, anyhow::Result<AgentToolResult>> {
+                let retained = Arc::clone(&self.retained);
+                Box::pin(async move {
+                    on_update(AgentToolResult::text("live chunk"));
+                    *retained.lock().unwrap() = Some(on_update);
+                    Ok(AgentToolResult::text("detached"))
+                })
+            }
+        }
+
+        let updates: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink: AgentEventSink = {
+            let updates = Arc::clone(&updates);
+            Arc::new(move |event| {
+                let updates = Arc::clone(&updates);
+                Box::pin(async move {
+                    if let AgentEvent::ToolExecutionUpdate { partial_result, .. } = event {
+                        for block in partial_result.content {
+                            if let crate::types::ToolResultContent::Text(content) = block {
+                                updates.lock().unwrap().push(content.text);
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+            })
+        };
+        let retained = Arc::new(Mutex::new(None));
+        let prepared = PreparedToolCall {
+            tool_call: ToolCall {
+                id: "call-detach".to_string(),
+                name: "detaching".to_string(),
+                arguments: serde_json::json!({}),
+                thought_signature: None,
+            },
+            tool: Arc::new(DetachingTool {
+                retained: Arc::clone(&retained),
+            }),
+            args: serde_json::json!({}),
+        };
+
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            execute_prepared_tool_call(&prepared, ToolProgressCadence::default(), None, &sink),
+        )
+        .await
+        .expect("tool settlement must not block on a retained on_update callback");
+        assert!(!outcome.is_error);
+        assert_eq!(*updates.lock().unwrap(), vec!["live chunk".to_string()]);
+        // A late call on the retained callback after settlement is a quiet no-op.
+        if let Some(cb) = retained.lock().unwrap().as_ref() {
+            cb(AgentToolResult::text("late chunk"));
+        }
+        assert_eq!(*updates.lock().unwrap(), vec!["live chunk".to_string()]);
     }
 }

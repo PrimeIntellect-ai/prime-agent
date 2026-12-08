@@ -1,0 +1,1 @@
+- Updated `serde_json` to patch `RUSTSEC-2026-0649` (`cargo-deny` CI unblocker).

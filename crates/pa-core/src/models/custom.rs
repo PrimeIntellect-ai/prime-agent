@@ -152,9 +152,21 @@ pub struct ModelsConfig {
     pub providers: BTreeMap<String, ProviderConfig>,
 }
 
+/// Which optional limit/mapping fields a `models.json` model entry set
+/// explicitly, so [`crate::models::ModelRegistry`] can inherit omitted fields
+/// from a matching built-in catalog entry instead of clobbering them with the
+/// standalone 128K/16K defaults.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CustomModelExplicitFields {
+    pub context_window: bool,
+    pub max_tokens: bool,
+    pub thinking_level_map: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct CustomModelsResult {
     pub models: Vec<Model>,
+    pub explicit_fields: HashMap<(String, String), CustomModelExplicitFields>,
     pub provider_overrides: HashMap<String, ProviderOverride>,
     pub model_overrides: HashMap<String, BTreeMap<String, ModelOverride>>,
     pub error: Option<String>,
@@ -281,7 +293,9 @@ fn compat_from_value(value: Option<&serde_json::Value>) -> Option<ModelCompat> {
 /// Compat merge: override fields win; nested routing objects merge.
 #[must_use]
 pub fn merge_compat(base: Option<&ModelCompat>, over: Option<ModelCompat>) -> Option<ModelCompat> {
-    let over = over?;
+    let Some(over) = over else {
+        return base.cloned();
+    };
     let mut merged = base.map(|compat| compat.raw.clone()).unwrap_or_default();
     for (key, value) in over.raw {
         // Routing sub-objects merge instead of replacing.
@@ -407,6 +421,8 @@ pub fn load_custom_models(
             continue;
         }
         let defaults = built_in_defaults(provider_name);
+        let provider_compat =
+            merge_compat(None, compat_from_value(provider_config.compat.as_ref()));
         for model_def in model_defs {
             let api = model_def
                 .api
@@ -420,7 +436,18 @@ pub fn load_custom_models(
                 .or_else(|| provider_config.base_url.clone())
                 .or_else(|| defaults.as_ref().map(|(_, url)| url.clone()));
             let Some(base_url) = base_url else { continue };
-            let compat = merge_compat(None, compat_from_value(provider_config.compat.as_ref()));
+            let compat = merge_compat(
+                provider_compat.as_ref(),
+                compat_from_value(model_def.compat.as_ref()),
+            );
+            result.explicit_fields.insert(
+                (provider_name.clone(), model_def.id.clone()),
+                CustomModelExplicitFields {
+                    context_window: model_def.context_window.is_some(),
+                    max_tokens: model_def.max_tokens.is_some(),
+                    thinking_level_map: model_def.thinking_level_map.is_some(),
+                },
+            );
             result.models.push(Model {
                 id: model_def.id.clone(),
                 name: model_def
@@ -645,5 +672,91 @@ mod tests {
         assert_eq!(merged.context_window, 2000);
         assert_eq!(merged.cost.output.0, 9.0);
         assert_eq!(merged.cost.input.0, 1.0);
+    }
+
+    #[test]
+    fn model_def_compat_merges_on_top_of_provider_compat() {
+        let result = load_custom_models(
+            r#"{ "providers": { "proxy": {
+                "baseUrl": "http://localhost:8080/v1",
+                "apiKey": "sk-test",
+                "api": "openai-completions",
+                "compat": {
+                    "supportsDeveloperRole": false,
+                    "openRouterRouting": { "order": ["a"], "only": ["x"] }
+                },
+                "models": [
+                    { "id": "inherits-provider-compat" },
+                    {
+                        "id": "overrides-provider-compat",
+                        "compat": {
+                            "supportsDeveloperRole": true,
+                            "supportsStore": false,
+                            "openRouterRouting": { "order": ["b"] }
+                        }
+                    }
+                ]
+            }, "model-only": {
+                "baseUrl": "http://localhost:8081/v1",
+                "apiKey": "sk-test",
+                "api": "openai-completions",
+                "models": [
+                    { "id": "only-model-compat", "compat": { "supportsStore": false } }
+                ]
+            } } }"#,
+            &|_| false,
+            &|_| None,
+        );
+        assert!(result.error.is_none());
+
+        let inherited = result
+            .models
+            .iter()
+            .find(|m| m.id == "inherits-provider-compat")
+            .unwrap();
+        let inherited_compat = inherited.compat.as_ref().expect("inherits provider compat");
+        assert_eq!(
+            inherited_compat.raw.get("supportsDeveloperRole"),
+            Some(&serde_json::json!(false))
+        );
+
+        let merged = result
+            .models
+            .iter()
+            .find(|m| m.id == "overrides-provider-compat")
+            .unwrap();
+        let merged_compat = merged.compat.as_ref().expect("merged compat");
+        assert_eq!(
+            merged_compat.raw.get("supportsDeveloperRole"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            merged_compat.raw.get("supportsStore"),
+            Some(&serde_json::json!(false))
+        );
+        assert_eq!(
+            merged_compat.raw.get("openRouterRouting"),
+            Some(&serde_json::json!({ "order": ["b"], "only": ["x"] }))
+        );
+
+        let model_only = result
+            .models
+            .iter()
+            .find(|m| m.id == "only-model-compat")
+            .unwrap();
+        assert_eq!(
+            model_only
+                .compat
+                .as_ref()
+                .and_then(|compat| compat.raw.get("supportsStore")),
+            Some(&serde_json::json!(false))
+        );
+    }
+
+    #[test]
+    fn merge_compat_preserves_base_when_override_is_none() {
+        let base = compat_from_value(Some(&serde_json::json!({ "supportsStore": false }))).unwrap();
+        assert_eq!(merge_compat(Some(&base), None), Some(base));
+        assert_eq!(merge_compat(None, None), None);
     }
 }

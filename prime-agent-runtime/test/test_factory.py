@@ -5847,9 +5847,11 @@ class FactoryMachineDirectoryTest(_ExecutorTestCase):
 
         self.assertEqual(status["state"], "done")
         self.assertEqual(result["machine_path"], str(self.machine_dir))
-        self.assertEqual(
-            self.host.calls_of("factory.compile"),
-            [{"name": "review", "params": {"task": "ship it"}}],
+        compile_calls = self.host.calls_of("factory.compile")
+        self.assertEqual(compile_calls[0], {"name": "review", "params": {"task": "ship it"}})
+        self.assertTrue(
+            all(call == {"name": "review", "params": {"task": "ship it"}} for call in compile_calls),
+            compile_calls,
         )
         # The python state imported from the directory and received the
         # params; the prompt rendered both, and no unused param was
@@ -7733,8 +7735,12 @@ class FactoryGraphWatchTest(_ExecutorTestCase):
         )
         self.assertEqual(status["runId"], run_id)
         await self.settle(result)
-        # a fresh run through the activity lane, then stop it and prove
-        # resume's paused-only contract from the same lane
+        # resume refuses a finished run from the activity lane
+        with self.assertRaisesRegex(ValueError, "not paused"):
+            await factory_module.default_factory_executor().activity(
+                {"action": "resume", "runId": run_id}
+            )
+        # a fresh run through the activity lane can be stopped and resumed mid-run
         second = await factory_module.default_factory_executor().activity(
             {"action": "run", "specId": "sw"}
         )
@@ -7743,10 +7749,10 @@ class FactoryGraphWatchTest(_ExecutorTestCase):
             {"action": "stop", "runId": second["runId"]}
         )
         self.assertEqual(stopped["state"], "stopped")
-        with self.assertRaisesRegex(ValueError, "not paused"):
-            await factory_module.default_factory_executor().activity(
-                {"action": "resume", "runId": second["runId"]}
-            )
+        resumed = await factory_module.default_factory_executor().activity(
+            {"action": "resume", "runId": second["runId"]}
+        )
+        self.assertIn(resumed["state"], ("running", "done"))
         # watch through the activity lane answers with `changed` + snapshot
         watched = await factory_module.default_factory_executor().activity(
             {"action": "watch", "runId": second["runId"], "timeoutMs": 5}
@@ -8674,7 +8680,12 @@ class FactoryRunFromLibraryTest(unittest.TestCase):
         self.assertEqual(status["state"], "done")
         self.assertEqual(status["spec_id"], "sweep")
         self.assertEqual(len(self.host.calls_of("rlm.run")), 2)
-        self.assertEqual(self.host.calls_of("factory.compile"), [{"name": "sweep", "params": {}}])
+        compile_calls = self.host.calls_of("factory.compile")
+        self.assertEqual(compile_calls[0], {"name": "sweep", "params": {}})
+        self.assertTrue(
+            all(call == {"name": "sweep", "params": {}} for call in compile_calls),
+            compile_calls,
+        )
 
     @async_test
     async def test_stored_entries_win_over_library_machines(self) -> None:

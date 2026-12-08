@@ -87,6 +87,11 @@ pub struct SessionSummary {
     pub has_running_subagents: bool,
     pub attached_clients: u32,
     pub message_count: u32,
+    /// True while queued-input admission is suspended (after abort or manual
+    /// `/compact`): plain `prompt` is rejected until resumed via `followUp` /
+    /// streaming behavior. Omitted when false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_input_suspended: Option<bool>,
     pub session_actions: SessionActionSnapshot,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub streaming_message: Option<AgentMessage>,
@@ -155,6 +160,25 @@ pub struct SessionSummary {
     /// session is still initializing (older workers never emit it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anthropic_warning_shown: Option<bool>,
+    /// The last turn error, capped (operator directive 2026-12-06):
+    /// set when a turn settles with `StopReason::Error` — retry
+    /// exhaustion or a fatal turn/engine error — and cleared by the
+    /// next turn that finishes with a clean non-error assistant reply,
+    /// so an inspecting sibling sees why an errored session dropped to
+    /// idle. Omitted when no error is on record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    /// Epoch ms when [`SessionSummary::last_error`] was recorded;
+    /// cleared with it. Omitted when no error is on record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_at: Option<i64>,
+    /// The session's latest known context token count (the latest
+    /// assistant usage fold); omitted when no usage has been seen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+    /// The active model's context window, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
 }
 
 /// The session action snapshot (TS `SessionActionSnapshot`).
@@ -182,6 +206,10 @@ pub struct SessionActionSnapshot {
     pub inbox_notice: QueueLaneIndices,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<SessionActionActive>,
+    /// True while queued-input admission is suspended after abort or manual
+    /// `/compact`. Omitted when false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_input_suspended: Option<bool>,
 }
 
 /// The lane-indices rider shape the typed-provenance marks share: parked lane items, by index, of
@@ -243,6 +271,10 @@ pub struct AgentConnectionState {
     pub leaf_id: Option<String>,
     pub auto_compaction_enabled: bool,
     pub message_count: u32,
+    /// True while queued-input admission is suspended (after abort or manual
+    /// `/compact`). Omitted when false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_input_suspended: Option<bool>,
     pub session_actions: SessionActionSnapshot,
     pub compaction_count: u32,
     pub goal: Value,
