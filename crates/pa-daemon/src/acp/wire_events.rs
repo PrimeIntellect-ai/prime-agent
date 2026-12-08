@@ -11,11 +11,11 @@ use serde::Deserialize as _;
 use serde_json::{json, Value};
 
 use super::meta::{prime_agent_meta, PrimeAgentCompactionMeta, PrimeAgentSessionMeta};
-use super::types::{AcpSessionUpdate, AcpToolKind, AcpToolStatus, TextBlock};
+use super::types::{AcpCost, AcpSessionUpdate, AcpToolKind, AcpToolStatus, TextBlock};
 
 /// Correlates streamed chunks with their owning assistant message (the
 /// daemon stream carries the delta on `assistantMessageEvent`), bash
-/// output chunks with the run that produced them, and the context window
+/// output chunks with the run that produced them, and the context usage
 /// `usage_update` frames report.
 #[derive(Debug, Default)]
 pub struct WireMappingState {
@@ -23,6 +23,7 @@ pub struct WireMappingState {
     active_assistant_message_id: Option<String>,
     active_bash_run_id: Option<String>,
     context_window: u64,
+    context_used: u64,
 }
 
 impl WireMappingState {
@@ -30,6 +31,19 @@ impl WireMappingState {
     /// notifications.
     pub fn set_context_window(&mut self, context_window: u64) {
         self.context_window = context_window;
+    }
+
+    /// The settled prompt's `usage_update`: the last reported context usage
+    /// with the session's billed cost.
+    pub fn settled_usage_update(&self, cost: f64) -> AcpSessionUpdate {
+        AcpSessionUpdate::UsageUpdate {
+            used: self.context_used,
+            size: self.context_window,
+            cost: Some(AcpCost {
+                amount: cost,
+                currency: "USD".to_string(),
+            }),
+        }
     }
 
     fn start_assistant_message(&mut self) -> String {
@@ -162,8 +176,9 @@ pub fn wire_updates(event: &Value, state: &mut WireMappingState) -> Vec<AcpSessi
                 if message.get("role").and_then(Value::as_str) == Some("assistant") {
                     state.active_assistant_message_id = None;
                     if let Some(usage) = pa_types::usage::valid_assistant_usage(message) {
+                        state.context_used = pa_types::usage::calculate_context_tokens(&usage);
                         updates.push(AcpSessionUpdate::UsageUpdate {
-                            used: pa_types::usage::calculate_context_tokens(&usage),
+                            used: state.context_used,
                             size: state.context_window,
                             cost: None,
                         });
@@ -996,6 +1011,18 @@ mod tests {
             assert!(wire_updates(&skipped, &mut state).is_empty());
             assert_eq!(assistant_usage(&skipped), None);
         }
+
+        // The settled frame keeps the last reported context usage and adds
+        // the session's billed cost.
+        assert_eq!(
+            state.settled_usage_update(4.5).to_bare_value(),
+            json!({
+                "sessionUpdate": "usage_update",
+                "used": 170,
+                "size": 128_000,
+                "cost": { "amount": 4.5, "currency": "USD" },
+            })
+        );
     }
 
     #[test]
