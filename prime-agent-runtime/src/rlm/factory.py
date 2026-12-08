@@ -909,9 +909,9 @@ def _parse_json_output(
         if isinstance(parsed, dict) and output_name in parsed:
             # A child's JSON output may carry a lone-surrogate escape (a
             # text cut mid-emoji, a Linux file name json.dumps'd by the
-            # child): clean it at the decode point (round-10 R10-01) or
-            # the binding flows into every downstream spawn request and
-            # frame — and the host's parser rejects the frame.
+            # child): clean it at the decode point or the binding flows
+            # into every downstream spawn request and frame — and the
+            # host's parser rejects the frame.
             return _clean_surrogates(parsed[output_name]), None
     error = f"no JSON object containing output {output_name!r} in the upstream answer"
     if truncated_at is not None:
@@ -1106,11 +1106,10 @@ def _python_outputs(state_spec: dict[str, Any], stdout: str) -> "dict[str, Any] 
     """A python call's outputs from its stdout, or the error sentence when
     stdout is not one object whose keys are exactly the declared outputs."""
     try:
-        # The python-call decode point cleans too (round-11 probe
-        # R11-02): a lone surrogate in a python state's emitted output
-        # was re-sent once per remaining retry across boots (the
-        # factory.check frame carrying it, rejected by the host every
-        # time).
+        # The python-call decode point cleans too: a lone surrogate in a
+        # python state's emitted output was re-sent once per remaining
+        # retry across boots (the factory.check frame carrying it,
+        # rejected by the host every time).
         outputs = _clean_surrogates(json.loads(stdout))
     except ValueError:
         return "python state did not write one JSON object to stdout"
@@ -1164,7 +1163,7 @@ class _NodeInstance:
     answer: str | None = None  # the binding lane's captured answer (ANSWER_BINDING_CAP)
     provisional: bool = False  # the answer came from a child EXIT, not a
     # settle: the state reads needs-verify instead of silently counting the
-    # exit's last assistant text as delivered work (the M4 class).
+    # exit's last assistant text as delivered work.
     error: str | None = None
     tool_uses: int = 0
     inputs: dict[str, Any] | None = None  # the bound inputs (plus params); a python
@@ -1200,7 +1199,7 @@ class _StateEntry:
     is_settle: bool = False  # True once the entry settled (done or error)
     consumed: bool = False  # True once the settle's transitions were evaluated
     needs_verify: bool = False  # a child exit carried a provisional answer
-    # (the M4 oversight mark): the entry failed, but the child's last
+    # (the oversight mark): the entry failed, but the child's last
     # assistant text is preserved as a provisional answer and the run
     # surfaces the state in status()["needs_verify"].
 
@@ -1272,15 +1271,15 @@ class FactoryRun:
     budget_reported: bool = False
     pause_reason: str | None = None
     # The last entry-failure reason (admission or binding): a paused run's
-    # status payload carries it with a one-line remedy (the M6 class), so
-    # an operator reads WHAT failed from status() instead of archaeology.
+    # status payload carries it with a one-line remedy, so an operator
+    # reads WHAT failed from status() instead of archaeology.
     last_error: str | None = None
     states: dict[str, _StateRun] = field(default_factory=dict)
     order: list[str] = field(default_factory=list)
     transitions_from: dict[str, list[tuple[int, dict[str, Any]]]] = field(default_factory=dict)
     pending_evaluations: list[tuple[str, int, int]] = field(default_factory=list)
     # Joins held on a queued arrival by an evaluation pass that a
-    # max_transitions pause interrupted (probe R3B): the holds ride the
+    # max_transitions pause interrupted: the holds ride the
     # run so the next pass's drain recheck re-reaches them — the resume's
     # replay of the paused settle starts PAST the join position, so the
     # join itself would otherwise be skipped forever. Runtime-only state:
@@ -1632,10 +1631,10 @@ def _run_json(run: FactoryRun, clock: dict[str, float] | None = None) -> dict[st
             [state_id, entry_index, resume_from]
             for state_id, entry_index, resume_from in run.pending_evaluations
         ],
-        # The join holds a paused pass stashed on the run (round-3 R3B /
-        # round-4 R4-01): a restart inside the pause window must not lose
-        # them — the resume's replay starts past the join position, so the
-        # stash is the join's only re-entry.
+        # The join holds a paused pass stashed on the run: a restart
+        # inside the pause window must not lose them — the resume's replay
+        # starts past the join position, so the stash is the join's only
+        # re-entry.
         "deferred_join_rechecks": [
             [state_id, entry_index, position]
             for state_id, entry_index, position in run.deferred_join_rechecks
@@ -1775,9 +1774,9 @@ class FactoryExecutor:
         # Run id -> the run revision the last write persisted.
         self._persist_marks: dict[str, int] = {}
         # Run ids the unscoped graph's per-run guard already reported this
-        # boot (round-9 probe R9-03): the TUI polls every 2 seconds, and
-        # a line per poll filled the kernel's background buffer with one
-        # repeated line in minutes. Once per run per boot is the contract.
+        # boot: the TUI polls every 2 seconds, and a line per poll filled
+        # the kernel's background buffer with one repeated line in
+        # minutes. Once per run per boot is the contract.
         self._graph_guard_reported: set[str] = set()
 
     # -- registry persistence -----------------------------------------------
@@ -1841,8 +1840,8 @@ class FactoryExecutor:
                 pass
             return True
         except (OSError, TypeError) as error:
-            # TypeError: a snapshot field json.dump cannot serialize
-            # (round-4 belt note) — the same durability loss as a disk
+            # TypeError: a snapshot field json.dump cannot serialize —
+            # the same durability loss as a disk
             # error, not a crash through the persist path. The staging
             # file never litters: an unlinked .tmp would be invisible to
             # the dot-file-skipping rehydrate and hide the failure. The
@@ -1856,10 +1855,10 @@ class FactoryExecutor:
             if (run.run_id, "snapshot") in self._persist_failed:
                 return False
             self._persist_failed.add((run.run_id, "snapshot"))
-            # One DURABLE marker, exactly once per run and writer
-            # (round-4 probe R4-04): the in-memory row warns "a kernel
-            # restart would lose it" and is itself lost to the restart it
-            # warns about — the marker survives it and names the loss.
+            # One DURABLE marker, exactly once per run and writer: the
+            # in-memory row warns "a kernel restart would lose it" and is
+            # itself lost to the restart it warns about — the marker
+            # survives it and names the loss.
             try:
                 marker = directory / f"{run.run_id}.persist-failed"
                 marker.write_text(
@@ -1991,14 +1990,14 @@ class FactoryExecutor:
                 "pause_reason": run.pause_reason,
                 "last_error": run.last_error,
             }
-            # The ledger compacts to its read window (round-5 probe
-            # R5-02): append-only growth read whole on every status miss
-            # would cost unbounded memory and time, and records silently
-            # answer 'unknown' past the window anyway — the file itself
-            # keeps only the trailing RETIRED_RUNS_READ_LIMIT lines, so
-            # the durable post-mortem matches the readable one.
-            # The prior-ledger read and the rewrite are FAULT-TOLERANT
-            # (round-6 findings): the read decodes with replacement — one
+            # The ledger compacts to its read window: append-only growth
+            # read whole on every status miss would cost unbounded memory
+            # and time, and records silently answer 'unknown' past the
+            # window anyway — the file itself keeps only the trailing
+            # RETIRED_RUNS_READ_LIMIT lines, so the durable post-mortem
+            # matches the readable one.
+            # The prior-ledger read and the rewrite are FAULT-TOLERANT:
+            # the read decodes with replacement — one
             # invalid byte must never crash the retire path
             # (UnicodeDecodeError is a ValueError, not an OSError, and a
             # crash here kills the loop task AFTER the snapshot unlink:
@@ -2047,9 +2046,9 @@ class FactoryExecutor:
         if directory is None:
             return None
         try:
-            # errors="replace" (round-6): an invalid byte in the ledger
-            # must skip its line like any other corrupt row, not raise the
-            # raw decode error through the status surface.
+            # errors="replace": an invalid byte in the ledger must skip
+            # its line like any other corrupt row, not raise the raw
+            # decode error through the status surface.
             lines = (directory / RETIRED_RUNS_FILE).read_text(
                 encoding="utf-8", errors="replace"
             ).splitlines()
@@ -2058,21 +2057,20 @@ class FactoryExecutor:
         record = None
         for line in lines[-RETIRED_RUNS_READ_LIMIT:]:
             try:
-                # The ledger's decode point cleans too (round-11 probe
-                # R11-02): a lone surrogate in a tombstone's name or
-                # reason returned through status — a model print of it
-                # was rejected by the host on the real kernel.
+                # The ledger's decode point cleans too: a lone surrogate
+                # in a tombstone's name or reason returned through status
+                # — a model print of it was rejected by the host on the
+                # real kernel.
                 row = _clean_surrogates(json.loads(line))
             except ValueError:
                 continue
             if not isinstance(row, dict):
                 continue
             if row.get("run_id") == run_id:
-                # The LAST match wins (round-5 probe R5-03): a terminal
-                # transition can tombstone twice (done -> stop() re-tombs
-                # as stopped); the trailing record is the run's final
-                # truth, and the post-restart answer must match the
-                # in-boot one.
+                # The LAST match wins: a terminal transition can
+                # tombstone twice (done -> stop() re-tombs as stopped);
+                # the trailing record is the run's final truth, and the
+                # post-restart answer must match the in-boot one.
                 record = row
         if record is not None:
             row = record
@@ -2178,10 +2176,10 @@ class FactoryExecutor:
         except FileNotFoundError:
             return  # nothing persisted yet: a fresh session's first boot
         except OSError as error:
-            # A runs dir that EXISTS but cannot be listed (round-9 probe
-            # R9-08: a permission change, an I/O error, checksummed
-            # metadata damage) read as "no runs" with no line — every run
-            # lost for the boot, nothing said so. The line names it.
+            # A runs dir that EXISTS but cannot be listed (a permission
+            # change, an I/O error, checksummed metadata damage) read as
+            # "no runs" with no line — every run lost for the boot,
+            # nothing said so. The line names it.
             import sys
 
             print(
@@ -2198,8 +2196,8 @@ class FactoryExecutor:
                 with open(directory / name, encoding="utf-8") as handle:
                     payload = _clean_surrogates(json.load(handle))
                 run = _run_from_json(payload)
-                # The registry is keyed by FILE NAME (round-8 probes
-                # R8-02/R8-04): the writer always names a snapshot
+                # The registry is keyed by FILE NAME: the writer always
+                # names a snapshot
                 # <run_id>.json, so a payload id that disagrees with the
                 # file stem is a stray copy (an operator backup left in
                 # the live runs dir — it would silently REPLACE the live
@@ -2214,9 +2212,9 @@ class FactoryExecutor:
                 # file at a disk boundary: the run is skipped loudly, and
                 # the registry never depends on it. The tuple would have
                 # to enumerate every exception a malformed machine,
-                # journal, or clock pair can raise (round-3 probe R3D:
-                # a non-dict journal line slipped past ValueError/
-                # KeyError/TypeError as AttributeError and killed the arm).
+                # journal, or clock pair can raise (a non-dict journal
+                # line slipped past ValueError/KeyError/TypeError as
+                # AttributeError and killed the arm).
                 print(
                     f"factory run snapshot {_shown(name)} is unreadable; the run is not "
                     f"rehydrated (its children stay visible under the supervisor): {error}",
@@ -2224,23 +2222,23 @@ class FactoryExecutor:
                 )
                 continue
             # A stale .persist-failed marker names a snapshot this boot's
-            # predecessor could not write (round-5 probe R5-01: the r4
-            # marker was write-only — after a restart the model's status
-            # read clean while the loss rode a file only a human ls saw).
-            # The read is FAULT-TOLERANT (round-7 probe R7-01): the marker
-            # exists precisely BECAUSE this disk already failed once, and a
+            # predecessor could not write (the old marker was write-only —
+            # after a restart the model's status read clean while the loss
+            # rode a file only a human ls saw).
+            # The read is FAULT-TOLERANT: the marker exists precisely
+            # BECAUSE this disk already failed once, and a
             # strict-UTF-8 read raised UnicodeDecodeError (a ValueError)
             # PAST the recovery units — killing the whole rehydrate mid-
             # loop, with the corrupt run AND every later run silently
             # never loading and the boot arm arming nothing. errors=
             # 'replace' costs the corrupt byte its own line; the belt
-            # (r6 A4) prints the marker's EXISTENCE even when its text
+            # prints the marker's EXISTENCE even when its text
             # cannot be read at all (chmod 000 says so instead of
             # silence).
             marker_path = directory / f"{run.run_id}.persist-failed"
             try:
-                # The stat AND the read sit inside the try (round-8 probe
-                # R8-02): on the repo floor (3.11), Path.exists() re-raises
+                # The stat AND the read sit inside the try: on the repo
+                # floor (3.11), Path.exists() re-raises
                 # every OSError outside its ENOENT/ENOTDIR/EBADF/ELOOP set
                 # — a metadata read error on exactly the marker's inode
                 # (EIO, or a checksumming filesystem's EBADMSG) escaped
@@ -2261,15 +2259,15 @@ class FactoryExecutor:
                     f"its registry snapshot — {marker_text or '(the marker is empty)'}",
                     file=sys.stderr,
                 )
-            # The whole post-parse load is one recovery unit (round-2
-            # probe Q5): one corrupt journal line inside _adopt_mutations
+            # The whole post-parse load is one recovery unit: one corrupt
+            # journal line inside _adopt_mutations
             # (or a malformed machine in _transitions_index) used to
             # kill the WHOLE boot arm — every later run never loaded and
             # the loaded ones stayed frozen with no loop and no log. One
             # run's corruption now costs that run alone, loudly.
             try:
-                # The machine's shape is internally consistent (round-8
-                # probe R8-01): a snapshot whose JSON stays VALID but whose
+                # The machine's shape is internally consistent: a
+                # snapshot whose JSON stays VALID but whose
                 # fields disagree (a bit flip inside an identifier —
                 # order ["b"] -> ["c"] — or a hand edit that renames a
                 # state in one place) loads with no skip line and then
@@ -2303,8 +2301,8 @@ class FactoryExecutor:
                 continue
             self._runs[run.run_id] = run
             self._rehydrated.add(run.run_id)
-        # A marker whose snapshot is ABSENT names the run's FIRST write
-        # (round-8 probe R8-03): the marker exists because the snapshot
+        # A marker whose snapshot is ABSENT names the run's FIRST write:
+        # the marker exists because the snapshot
         # does not, so no snapshot walk ever surfaces it — the run is
         # lost entirely (its children run on under the supervisor with no
         # owner), and the marker was read only by a human ls. One line
@@ -2316,8 +2314,8 @@ class FactoryExecutor:
                 continue  # a hidden stray: nothing the writer names
             stem = marker_name[: -len(".persist-failed")]
             try:
-                # The stat sits inside its own try (round-9 probe R9-02):
-                # this scan runs OUTSIDE every recovery unit, and a stat
+                # The stat sits inside its own try: this scan runs
+                # OUTSIDE every recovery unit, and a stat
                 # fault here (EIO/EBADMSG on a disk that already failed
                 # for this run, ESTALE, EACCES through a symlink) killed
                 # the rehydrate AFTER the registry loaded — the executor
@@ -2327,8 +2325,8 @@ class FactoryExecutor:
                     continue  # the run loaded; its marker line printed above
             except OSError:
                 continue  # the run's own skip line already named its snapshot
-            # A run the retired ledger holds is not LOST (round-9 probe
-            # R9-05): its marker unlink failed (a crash between the
+            # A run the retired ledger holds is not LOST: its marker
+            # unlink failed (a crash between the
             # retire's unlinks, or a directory at the marker path), and
             # status answers its tombstone — the loss line would call a
             # finished run lost, every boot, forever.
@@ -2367,13 +2365,12 @@ class FactoryExecutor:
             if not line.strip():
                 continue
             try:
-                # The replay decode point cleans (round-11 R11-02 /
-                # round-12 R12-01): this loop re-decodes the journal the
-                # intent reader cleaned — a lone surrogate in a replayed
-                # batch's content flowed into the rehydrated run and the
-                # boot arm's first act was the poisoned rlm.run frame,
-                # every boot (a mid-spawn SIGKILL leaves the journal the
-                # only record).
+                # The replay decode point cleans: this loop re-decodes
+                # the journal the intent reader cleaned — a lone
+                # surrogate in a replayed batch's content flowed into the
+                # rehydrated run and the boot arm's first act was the
+                # poisoned rlm.run frame, every boot (a mid-spawn SIGKILL
+                # leaves the journal the only record).
                 row = _clean_surrogates(json.loads(line))
                 instance = row["instance"] if row.get("kind") == "admission" else None
             except (ValueError, KeyError, TypeError, AttributeError):
@@ -2413,9 +2410,9 @@ class FactoryExecutor:
                 # attempt — `_admit` increments the attempt BEFORE the
                 # spawn, so a snapshot taken mid-spawn already carries the
                 # new attempt without the child) replaces the failed
-                # attempt's child (probe E — the orphaned retry: the old
-                # attempt's child was adopted and the retry ran on with no
-                # owner). A line BELOW the snapshot's attempt predates it:
+                # attempt's child (the orphaned retry: the old attempt's
+                # child was adopted and the retry ran on with no owner). A
+                # line BELOW the snapshot's attempt predates it:
                 # skip it.
                 line_attempt = data.get("attempt") or 0
                 if not (_is_int(line_attempt) and line_attempt >= instance.attempt):
@@ -2498,8 +2495,8 @@ class FactoryExecutor:
                 row = json.loads(line)
             except ValueError:
                 continue
-            # A line that is valid JSON but NOT an object (round-4 probe
-            # R4-02: `12345`, `[1,2]`) would parse fine and kill the ARM
+            # A line that is valid JSON but NOT an object (`12345`,
+            # `[1,2]`) would parse fine and kill the ARM
             # door's consumer — _resolve_admission_intents' line.get
             # raises AttributeError, freezing every rehydrated run and
             # hard-failing every later factory call. The corrupt line
@@ -2564,7 +2561,7 @@ class FactoryExecutor:
             run = self._runs.get(run_id)
             if run is None:
                 continue  # a concurrent arm of this boot already took it
-            # Per-run isolation (round-8 probe R8-01): a corrupt durable
+            # Per-run isolation: a corrupt durable
             # input that loaded without raising (a wrong-but-valid shape
             # the load-time checks missed) must cost ITS run one loud
             # line, never the shared loop — an escape here froze every
@@ -2593,7 +2590,7 @@ class FactoryExecutor:
                 import sys
 
                 # The frozen run keeps its child on the supervisor and
-                # reads "running" with no loop (round-9 probe R9-06):
+                # reads "running" with no loop:
                 # once the single stderr line has scrolled away, nothing
                 # tells the model the run is frozen. One ledger row keeps
                 # the failure visible in status() forever.
@@ -2603,7 +2600,7 @@ class FactoryExecutor:
                         "kind": "executor_error",
                         "stage": "recorded",
                         # The `error` key matches the control loop's three
-                        # other executor_error rows (round-10 probe R10-05):
+                        # other executor_error rows:
                         # the lane and the status surface read one shape.
                         "error": f"the run could not be re-armed after a kernel "
                         f"restart (its children stay visible under the "
@@ -2739,7 +2736,7 @@ class FactoryExecutor:
         run = self._runs.get(run_id)
         if run is None:
             # A run this kernel never hosted may be a TOMBSTONED terminal
-            # run of an earlier boot (round-4 probe R4-03): status answers
+            # run of an earlier boot: status answers
             # the retirement record instead of pretending the run never
             # existed — an owner must tell by-design retirement from a
             # lost registry.
@@ -2760,12 +2757,12 @@ class FactoryExecutor:
             "events": [dict(event) for event in run.events[-EVENT_WINDOW:]],
             # The budget's clock: wall time minus paused time (and an open
             # pause), so the number the operator reads is the same one
-            # the budget charges (round-1 probe B2: a 2h pause read as a
-            # blown 60s budget's worth of elapsed).
+            # the budget charges (a 2h pause read as a blown 60s budget's
+            # worth of elapsed).
             "elapsed_ms": int(self._run_budget_active_ms(run)),
             "usage": self._usage_report(run),
         }
-        # The M4 oversight signal: every state whose latest terminal entry
+        # The oversight signal: every state whose latest terminal entry
         # carried a provisional answer (a child exit, or a settle whose
         # declared output never bound) needs verification — root-visible
         # without ledger archaeology.
@@ -2777,8 +2774,8 @@ class FactoryExecutor:
         if needs_verify:
             payload["needs_verify"] = needs_verify
         # A paused run carries the LAST failed admission/bind error and a
-        # one-line remedy (the M6 class), so the operator reads WHAT failed
-        # and what to do next from status() alone.
+        # one-line remedy, so the operator reads WHAT failed and what to
+        # do next from status() alone.
         if run.state == "paused":
             payload["pause_reason"] = run.pause_reason
             if run.last_error is not None:
@@ -3568,12 +3565,12 @@ class FactoryExecutor:
                     or run.run_id in newest_terminal_ids
                 ):
                     continue
-                # Per-run isolation (round-8 probe R8-01): a corrupt
+                # Per-run isolation: a corrupt
                 # durable input that loaded without raising must cost its
                 # own panel one loud line, never the whole unscoped poll
                 # (the view lane polls this shape; a raw error here broke
                 # the factory page for every run, all boot). ONCE per run
-                # per boot (round-9 probe R9-03): the TUI polls this
+                # per boot: the TUI polls this
                 # shape every 2 seconds, and a line-per-poll filled the
                 # kernel's 64 KiB background buffer — and then every
                 # model cell — with one repeated line in minutes.
@@ -4318,9 +4315,9 @@ class FactoryExecutor:
         of re-firing them.
         """
         fired = False
-        # Joins held on a QUEUED arrival (round-1 probe A3) defer instead of
-        # skipping: the promise may never land, so each one re-runs once the
-        # queue drains (round-2 probe Q1).
+        # Joins held on a QUEUED arrival defer instead of skipping: the
+        # promise may never land, so each one re-runs once the queue
+        # drains.
         deferred_joins: list[tuple[str, int, int]] = []
         while run.pending_evaluations and run.state == "running":
             state_id, entry_index, resume_from = run.pending_evaluations.pop(0)
@@ -4341,7 +4338,7 @@ class FactoryExecutor:
                         run, state, entry, position, canonical_index, transition
                     )
                     if outcome == "arrival-queued":
-                        # The hold defers (round-2 probe Q1): the queued
+                        # The hold defers: the queued
                         # promise may never land (its guard fails, its
                         # target sits at max_entries, or a feeding join
                         # cannot complete), and nothing else re-reaches
@@ -4351,8 +4348,8 @@ class FactoryExecutor:
                         # A pause mid-pass drops the pass's un-rechecked
                         # holds — the resume's replay starts at the paused
                         # settle's position, past the earlier joins. The
-                        # holds ride the run (probe R3B: the next pass's
-                        # drain recheck re-reaches them).
+                        # holds ride the run (the next pass's drain
+                        # recheck re-reaches them).
                         run.deferred_join_rechecks = list(deferred_joins)
                         return
                     fired = fired or outcome == "fired"
@@ -4368,10 +4365,9 @@ class FactoryExecutor:
                     return
                 fired = fired or outcome == "fired"
         if deferred_joins or run.deferred_join_rechecks:
-            # Holds a paused pass stashed on the run re-enter first
-            # (probe R3B: the resume's replay of the paused settle starts
-            # past the join position, so the stash is the join's only
-            # re-entry).
+            # Holds a paused pass stashed on the run re-enter first (the
+            # resume's replay of the paused settle starts past the join
+            # position, so the stash is the join's only re-entry).
             deferred_joins = run.deferred_join_rechecks + deferred_joins
             run.deferred_join_rechecks = []
         while deferred_joins and run.state == "running":
@@ -4380,9 +4376,8 @@ class FactoryExecutor:
             # rule still waits for that source's own settle); a promise
             # that never landed (a guard that failed, a max_entries block,
             # an incomplete feeding join) left no live entry, so the join
-            # fires with the sources' current settles (round-2 probe Q1 —
-            # the alternative is the run silently finalizing a round
-            # early).
+            # fires with the sources' current settles (the alternative is
+            # the run silently finalizing a round early).
             state_id, entry_index, position = deferred_joins.pop(0)
             indexed = run.transitions_from.get(state_id, [])
             if position >= len(indexed):
@@ -4600,9 +4595,9 @@ class FactoryExecutor:
                     # An optional input over a DIFFERENT state that has a
                     # live entry (pending or running) waits: the source is
                     # about to settle, and a sentinel here would spawn the
-                    # dependent while its upstream is still running (the
-                    # M3 premature-spawn class -- the children exited
-                    # "waiting" and the bookkeeping counted them). The
+                    # dependent while its upstream is still running (a
+                    # premature spawn: the children exited "waiting" and
+                    # the bookkeeping counted them). The
                     # sentinel still binds for the self-input loop form and
                     # for a source with no live entry, so loop states keep
                     # re-entering before their upstream partner has RUN.
@@ -4680,7 +4675,7 @@ class FactoryExecutor:
         if items is None:
             return None, "foreach entry did not resolve its over input"
         if len(items) > foreach["max"]:
-            # The silent drop (probe H): 7 items with max 3 spawned 3
+            # The silent drop: 7 items with max 3 spawned 3
             # with no ledger event, so the run's answer count could not be
             # explained from status() alone. One event carries both counts.
             self._event(
@@ -4806,8 +4801,8 @@ class FactoryExecutor:
         # and the reply leaves an orphan the snapshot cannot know (the
         # instance is still pending at the OLD attempt). The rehydrate
         # resolves an unresolved intent line by deleting the child it
-        # names (probe F — the re-admission collided with the orphan's
-        # name and paused the run). The admission line that follows
+        # names (the re-admission collided with the orphan's name and
+        # paused the run). The admission line that follows
         # replaces the intent; the snapshot absorbs both at the next
         # write.
         self._journal_line(
@@ -5132,7 +5127,7 @@ class FactoryExecutor:
         elif result.status != "done":
             child_reason = f"child settled with unexpected status {result.status!r}"
         if child_reason is not None:
-            # The exit capture (the M4 class): an exited child's last
+            # The exit capture: an exited child's last
             # assistant text — whatever the exit envelope carried — is a
             # PROVISIONAL answer. The child may have finished its work and
             # died without reporting; the answer is preserved on the
@@ -5156,9 +5151,9 @@ class FactoryExecutor:
             # executor seeing the settle: a paused run does not collect,
             # so a child that finished inside its budget while the run
             # waited on the owner must not lose finished work to a wall
-            # reading that includes the pause (probe C: a 20-minute
-            # review that sat out a 2-hour escalate pause read 140
-            # minutes against a 60-minute budget and was thrown away).
+            # reading that includes the pause (a 20-minute review that
+            # sat out a 2-hour escalate pause read 140 minutes against a
+            # 60-minute budget and was thrown away).
             # A zero/absent duration (an infra-dead re-read) falls back
             # to the wall reading.
             elapsed_ms = instance.duration_ms
@@ -6693,10 +6688,10 @@ def _runs_dir_snapshots() -> bool:
     except FileNotFoundError:
         return False  # nothing persisted yet: a fresh session's first boot
     except OSError:
-        # A runs dir that EXISTS but cannot be listed (round-10 probe
-        # R10-03): the gate stayed closed, no executor existed at boot,
-        # and the R9-08 listdir line never printed — the loss was silent
-        # at boot. The gate opens so the executor reports it.
+        # A runs dir that EXISTS but cannot be listed: the gate stayed
+        # closed, no executor existed at boot, and the listdir line never
+        # printed — the loss was silent at boot. The gate opens so the
+        # executor reports it.
         return True
 
 
@@ -7240,7 +7235,7 @@ def _cap_factory_frame(frame: dict[str, Any]) -> None:
             frame.pop("result", None)
             frame["status"] = "error"
             frame["reason"] = "factory activity reply contains non-finite values"
-    # The same belt for lone surrogates (round-10 probe R10-01): a lone
+    # The same belt for lone surrogates: a lone
     # \\udXXX escape in the reply's text would pass every earlier check,
     # serialize as the escape, and the host's serde_json rejects the whole
     # frame — "Kernel protocol error" for the session. A belt trip names

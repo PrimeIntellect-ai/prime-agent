@@ -2056,9 +2056,9 @@ def _process_start_id(pid: int) -> str | None:
         # absolute path (bare `ps` stays only as the exotic-POSIX last resort).
         ps = "/bin/ps" if sys.platform == "darwin" else "ps"
         # `lstart` renders in the subprocess timezone and locale, so pin both
-        # for a durable identity (TS getPsProcessStartId; the Rust host reads
-        # the same pinned values - an unpinned match would drift on non-UTC
-        # hosts and the identity comparison would never agree).
+        # for a durable identity (the Rust host reads the same pinned
+        # values - an unpinned match would drift on non-UTC hosts and the
+        # identity comparison would never agree).
         out = subprocess.run(
             [ps, "-p", str(pid), "-o", "lstart="],
             capture_output=True,
@@ -2072,9 +2072,9 @@ def _process_start_id(pid: int) -> str | None:
 
 
 def _record_journal(pid: int, active: bool) -> bool:
-    # Best-effort per the TS (core/orphan-process-journal.ts): journaling
-    # failures never fail the spawn - a misconfigured owner pid is the only
-    # hard False. Identity-free records (no processStartId) are valid and
+    # Best-effort: journaling failures never fail the spawn - a
+    # misconfigured owner pid is the only hard False. Identity-free
+    # records (no processStartId) are valid and
     # still safely reaped on POSIX (the group-scoped kill).
     path = os.environ.get("PRIME_AGENT_INTERNAL_ORPHAN_PROCESS_JOURNAL")
     owner = os.environ.get("PRIME_AGENT_KERNEL_OWNER_PID")
@@ -2096,8 +2096,8 @@ def _record_journal(pid: int, active: bool) -> bool:
         "recordedAt": datetime.now(timezone.utc).isoformat(),
     }
     data = (json.dumps(record) + "\n").encode()
-    # TS parity (core/orphan-process-journal.ts): process tracking must not
-    # make a successfully spawned command fail - a journal that cannot be
+    # Process tracking must not make a successfully spawned command fail
+    # - a journal that cannot be
     # written (a vanished dir, a full disk) means the command runs untracked,
     # never that the spawn dies. The short-write guard still drops truncated
     # lines (the host discards them) but returns True: the command is alive.
