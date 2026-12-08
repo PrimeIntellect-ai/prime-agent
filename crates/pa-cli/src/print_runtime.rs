@@ -571,6 +571,12 @@ async fn print_mode_main(
     // No inline descendant outlives the print process: kernels get their
     // final snapshot, drivers join, runs abort (every exit path).
     crate::print_rlm::dispose_inline_subagents(&root_node).await;
+    // The root's own kernel leaves the same way (T-0327): the run no
+    // longer waits out a lingering background `bash()` handle, and the
+    // graceful protocol shutdown is what kills its process group — a
+    // bare Drop kill would leak the detached process the model left
+    // behind (the daemonless host sets no orphan journal for the reaper).
+    engine.dispose_kernel().await;
     exit
 }
 
