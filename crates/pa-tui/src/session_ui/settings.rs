@@ -358,7 +358,12 @@ impl SessionUi {
 
     /// One settings row's change: daemon commands for session-owned switches,
     /// the settings seam for persisted preferences.
-    async fn apply_settings_change(&mut self, id: &str, value: &str, view: &mut AgentView) {
+    pub(super) async fn apply_settings_change(
+        &mut self,
+        id: &str,
+        value: &str,
+        view: &mut AgentView,
+    ) {
         match id {
             "autocompact-threshold" => {
                 if let Some(settings) = &self.client_settings {
@@ -648,6 +653,10 @@ impl SessionUi {
                 self.theme_preview_active = false;
                 if let Some(settings) = &self.client_settings {
                     if let Err(error) = settings.set_theme(value) {
+                        let restored_name = settings.theme().unwrap_or_else(|| "prime".to_string());
+                        if let Some(Overlay::Settings(menu)) = &mut view.overlay {
+                            menu.set_row_current("theme", restored_name.clone());
+                        }
                         if let Some(loaded) = self.pending_startup_theme.take() {
                             if !self.theme_override_applied {
                                 view.theme = loaded.theme;
@@ -658,10 +667,10 @@ impl SessionUi {
                                     });
                                 }
                             }
-                        } else if let Some(current_name) = settings.theme() {
+                        } else {
                             let theme_ctx = self.resolved_theme_context();
                             view.theme =
-                                crate::app::load_theme_with_warning(&current_name, &theme_ctx)
+                                crate::app::load_theme_with_warning(&restored_name, &theme_ctx)
                                     .theme;
                         }
                         self.error_row(&format!("{error:#}"), view);

@@ -1699,4 +1699,48 @@ mod backfill_tests {
         server.abort();
         }).await.expect("mock session open, warning rebuild complete within ten seconds");
     }
+
+    #[tokio::test]
+    async fn failed_set_theme_restores_settings_menu_row_and_painted_theme() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("theme-fail.sock");
+            let (mut session, server) = mock_session(&socket, mpsc::unbounded_channel().0).await;
+            session.client_settings = Some(std::sync::Arc::new(
+                crate::client_settings::ThemeStubSettings::new(
+                    Some("dark"),
+                    crate::theme::ThemeLoadContext::default(),
+                )
+                .with_failing_set_theme(),
+            ));
+            let expected_theme =
+                crate::theme::Theme::builtin("dark", crate::theme::ColorMode::TrueColor);
+            let mut view = AgentView::new(expected_theme.clone());
+            session.open_settings_menu(&mut view).await;
+
+            // Simulate the submenu having previewed and set the row to the rejected choice.
+            view.theme = crate::theme::Theme::builtin("light", crate::theme::ColorMode::TrueColor);
+            if let Some(Overlay::Settings(menu)) = &mut view.overlay {
+                menu.set_row_current("theme", "light");
+            }
+            session.theme_preview_active = true;
+
+            session
+                .apply_settings_change("theme", "light", &mut view)
+                .await;
+
+            assert!(!session.theme_preview_active);
+            assert_eq!(view.theme.name, "dark");
+            let row_current = match &view.overlay {
+                Some(Overlay::Settings(menu)) => menu.row_current("theme").map(str::to_string),
+                _ => None,
+            };
+            assert_eq!(row_current.as_deref(), Some("dark"));
+
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("failed set_theme test completes within ten seconds");
+    }
 }

@@ -283,6 +283,7 @@ pub(crate) struct ThemeStubSettings {
     /// hanging-resolver tests' stand-in for a wedged `npm root -g` behind the
     /// startup `PackageManager::resolve`.
     gate: Option<std::sync::Arc<ThemeContextGate>>,
+    fail_set_theme: bool,
 }
 
 /// A release valve for [`ThemeStubSettings::theme_context`]: the resolver
@@ -349,7 +350,13 @@ impl ThemeStubSettings {
             theme: theme.map(str::to_string),
             context,
             gate: None,
+            fail_set_theme: false,
         }
+    }
+
+    pub(crate) fn with_failing_set_theme(mut self) -> Self {
+        self.fail_set_theme = true;
+        self
     }
 
     /// [`Self::new`] with a [`ThemeContextGate`] parking `theme_context()`.
@@ -383,6 +390,9 @@ impl ClientSettings for ThemeStubSettings {
         self.context.clone()
     }
     fn set_theme(&self, _theme: &str) -> Result<()> {
+        if self.fail_set_theme {
+            anyhow::bail!("read-only settings");
+        }
         Ok(())
     }
     fn show_images(&self) -> bool {
