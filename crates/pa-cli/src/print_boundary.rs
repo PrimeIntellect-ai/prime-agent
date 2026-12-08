@@ -207,18 +207,25 @@ impl TurnBoundary {
 
     /// Admit one autonomous continuation turn through the same boundary pair the
     /// CLI prompts run: the arms belong to the session loop, not the prompt loop.
+    /// Returns `Ok(false)` when the continuation was aborted or cancelled during
+    /// retry backoff so callers stop without running `run_at_settled_turn` or
+    /// subsequent queued turns.
     pub(crate) async fn admit_continuation(
         &mut self,
         engine: &SessionEngine,
         model: &Model,
         api_key: Option<String>,
         prompt: &str,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
+        if self.retry_cancel.is_cancelled() {
+            return Ok(false);
+        }
         self.run_pre_turn(engine, model, api_key.clone()).await?;
         // The continuation turn runs under the same retry wrapper the CLI
         // prompts use: a transient provider failure backs off and
         // re-issues here too.
-        self.auto_retry
+        let settled = self
+            .auto_retry
             .run_turn(
                 engine,
                 prompt,
@@ -232,7 +239,13 @@ impl TurnBoundary {
             )
             .await
             .map_err(|error| format!("{error:#}"))?;
-        self.run_at_settled_turn(engine, model, api_key).await
+        if settled.stop_reason == pa_agent::types::StopReason::Aborted
+            || self.retry_cancel.is_cancelled()
+        {
+            return Ok(false);
+        }
+        self.run_at_settled_turn(engine, model, api_key).await?;
+        Ok(true)
     }
 }
 

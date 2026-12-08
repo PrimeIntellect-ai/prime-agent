@@ -337,3 +337,58 @@ fn print_mode_json_streams_auto_retry_events() {
         "Recovered on the retry."
     );
 }
+
+/// Exhausted json-mode retries emit `finalError` on `auto_retry_end` (matching
+/// the daemon wire shape) without setting `aborted`.
+#[test]
+fn print_mode_json_exhausted_retry_emits_final_error() {
+    let mock = MockProvider::start(vec![
+        MockStep::Failure {
+            status: "429 Too Many Requests",
+            retry_after: Some("0"),
+        },
+        MockStep::Failure {
+            status: "429 Too Many Requests",
+            retry_after: Some("0"),
+        },
+        MockStep::Failure {
+            status: "429 Too Many Requests",
+            retry_after: Some("0"),
+        },
+    ]);
+    let home = seeded_home(
+        &mock.url,
+        &json!({ "enabled": true, "maxRetries": 2, "baseDelayMs": 25 }),
+    );
+    let (stdout, stderr, code) = run_print(
+        &home,
+        &["--mode", "json", "-p", "say something", "--model", "mock-1"],
+    );
+    assert_eq!(
+        code, 0,
+        "stdout: {stdout}
+stderr: {stderr}"
+    );
+    let events: Vec<Value> = stdout
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()
+        .expect("json lines");
+    let end = events
+        .iter()
+        .find(|event| event["type"] == "auto_retry_end")
+        .expect("the auto_retry_end event");
+    assert_eq!(end["success"], false, "expected failed retry end: {end}");
+    assert_eq!(end["attempt"], 2, "expected final attempt count: {end}");
+    assert!(
+        end.get("aborted").is_none(),
+        "exhausted retry must not set aborted: {end}"
+    );
+    assert!(
+        end["finalError"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("429"),
+        "exhausted auto_retry_end must carry finalError: {end}"
+    );
+}

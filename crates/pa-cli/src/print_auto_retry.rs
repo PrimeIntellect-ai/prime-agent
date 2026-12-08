@@ -79,6 +79,10 @@ impl PrintAutoRetry {
         options: PromptOptions,
         cancel: &PrintRetryCancel,
     ) -> anyhow::Result<AssistantMessage> {
+        // Remember whether the prompt carried images so retries re-arm the
+        // image route cleared by the failed attempt's `AgentEnd` listener.
+        let carries_images =
+            !images.is_empty() || options.batch.iter().any(|row| !row.images.is_empty());
         // The admission rides only the first attempt: a retry re-issues
         // the already-admitted turn (the images and options with it).
         let mut pending_admission = Some((prompt.to_string(), images, options));
@@ -100,12 +104,15 @@ impl PrintAutoRetry {
                     } else {
                         // A retry re-issues the failed turn: the failed
                         // assistant row leaves the loop context first (TS
-                        // `messages.slice(0, -1)`), then the run continues
-                        // over the admitted prompt.
+                        // `messages.slice(0, -1)`), then the image route
+                        // (if any) re-arms before continuing the run.
                         engine
                             .session
                             .drop_trailing_assistant(TrailingAssistantFilter::ErrorOnly)
                             .await;
+                        if carries_images {
+                            engine.session.rearm_image_model_routing(true).await?;
+                        }
                         engine.session.agent().continue_run().await?;
                     }
                     engine.session.agent().wait_for_idle().await;
@@ -186,14 +193,16 @@ async fn emit_retry_event(
             }
         }
         AutoRetryEvent::End {
+            aborted,
             success,
             attempt,
             final_error,
-            ..
+            restored_model,
         } => {
             // The daemon worker's contract: the episode's ONE durable
             // outcome row, so a resumed session shows the disclosure.
             let error = final_error
+                .clone()
                 .or_else(|| last_error.borrow_mut().take())
                 .unwrap_or_else(|| "Unknown error".to_string());
             engine
@@ -210,17 +219,45 @@ async fn emit_retry_event(
             if json_mode {
                 println!(
                     "{}",
-                    serde_json::json!({
-                        "type": "auto_retry_end",
-                        "success": success,
-                        "attempt": attempt,
-                    })
+                    auto_retry_end_json(
+                        aborted,
+                        success,
+                        attempt,
+                        final_error.as_deref(),
+                        restored_model.as_deref(),
+                    )
                 );
             } else {
                 eprintln!("pa-cli: {outcome}");
             }
         }
     }
+}
+
+/// Build the `auto_retry_end` JSON wire frame matching the daemon worker's
+/// shape (`crates/pa-daemon/src/worker/turn.rs`).
+fn auto_retry_end_json(
+    aborted: bool,
+    success: bool,
+    attempt: u32,
+    final_error: Option<&str>,
+    restored_model: Option<&str>,
+) -> serde_json::Value {
+    let mut event = serde_json::json!({
+        "type": "auto_retry_end",
+        "success": success,
+        "attempt": attempt,
+    });
+    if aborted {
+        event["aborted"] = serde_json::json!(true);
+    }
+    if let Some(final_error) = final_error {
+        event["finalError"] = serde_json::json!(final_error);
+    }
+    if let Some(restored_model) = restored_model {
+        event["restoredModel"] = serde_json::json!(restored_model);
+    }
+    event
 }
 
 /// The print run's retry-cancel state: the abort signal the retry loop
@@ -247,6 +284,11 @@ impl PrintRetryCancel {
     /// backoff): the prompt loop and the quiescence drive stop on it.
     pub(crate) fn is_cancelled(&self) -> bool {
         self.signal().is_aborted()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn abort(&self) {
+        self.controller.abort();
     }
 
     /// One backoff wait: sleeps `delay`, ending early (returning `false`)
@@ -283,5 +325,248 @@ impl PrintRetryCancel {
                 cancel.controller.abort();
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pa_agent::stream::{event_stream, AssistantMessageEvent, StreamFn};
+    use pa_agent::types::{AssistantContent, StopReason, TextContent, Usage};
+    use pa_core::models::ResolvedImageModel;
+    use pa_core::session::manager::SessionManager;
+    use pa_core::session_engine::engine::{create_session, SessionEngineConfig};
+    use pa_core::session_engine::image_model_routing::ImageModelRouter;
+    use pa_types::ai::ModelThinkingLevel;
+
+    fn test_model(provider: &str, id: &str, vision: bool) -> Model {
+        let input = if vision {
+            serde_json::json!(["text", "image"])
+        } else {
+            serde_json::json!(["text"])
+        };
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "name": id,
+            "api": "openai-responses",
+            "provider": provider,
+            "baseUrl": "http://127.0.0.1:1",
+            "reasoning": false,
+            "input": input,
+            "cost": { "input": 0.0, "output": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0 },
+            "contextWindow": 128_000,
+            "maxTokens": 4_096
+        }))
+        .expect("valid test model")
+    }
+
+    #[test]
+    fn auto_retry_end_json_matches_daemon_wire_shape() {
+        assert_eq!(
+            auto_retry_end_json(false, true, 1, None, None),
+            serde_json::json!({
+                "type": "auto_retry_end",
+                "success": true,
+                "attempt": 1,
+            })
+        );
+        assert_eq!(
+            auto_retry_end_json(false, false, 2, Some("429 Too Many Requests"), None),
+            serde_json::json!({
+                "type": "auto_retry_end",
+                "success": false,
+                "attempt": 2,
+                "finalError": "429 Too Many Requests",
+            })
+        );
+        assert_eq!(
+            auto_retry_end_json(
+                true,
+                false,
+                1,
+                Some("Retry cancelled"),
+                Some("primary/model")
+            ),
+            serde_json::json!({
+                "type": "auto_retry_end",
+                "success": false,
+                "attempt": 1,
+                "aborted": true,
+                "finalError": "Retry cancelled",
+                "restoredModel": "primary/model",
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn image_routed_prompt_keeps_image_model_across_auto_retry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent_dir = dir.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).expect("agent_dir");
+        let text_model = test_model("test", "text-only", false);
+        let vision_model = test_model("test", "vision-model", true);
+
+        let armed_model_id: Arc<std::sync::Mutex<Option<String>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let seen_models: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let attempt = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let armed_for_swap = Arc::clone(&armed_model_id);
+        let vision_for_decide = vision_model.clone();
+        let router = ImageModelRouter {
+            decide: Arc::new(move |carries_images, _level| {
+                if carries_images {
+                    Ok(Some(ResolvedImageModel {
+                        model: vision_for_decide.clone(),
+                        thinking_level: ModelThinkingLevel::Off,
+                        service_tier: None,
+                    }))
+                } else {
+                    Ok(None)
+                }
+            }),
+            swap_target: Arc::new(move |resolved| {
+                let mut guard = armed_for_swap.lock().expect("armed target lock");
+                *guard = resolved.map(|route| route.model.id.clone());
+            }),
+        };
+
+        let armed_for_stream = Arc::clone(&armed_model_id);
+        let seen_for_stream = Arc::clone(&seen_models);
+        let attempt_for_stream = Arc::clone(&attempt);
+        let fallback_id = text_model.id.clone();
+        let stream_fn: StreamFn = Arc::new(move |requested, _ctx, _opts| {
+            let active_id = armed_for_stream
+                .lock()
+                .expect("armed target lock")
+                .clone()
+                .unwrap_or_else(|| fallback_id.clone());
+            seen_for_stream
+                .lock()
+                .expect("seen models lock")
+                .push(format!("{active_id}/{}", requested.id));
+            let call_index = attempt_for_stream.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                let (handle, stream) = event_stream();
+                let mut msg = AssistantMessage {
+                    content: Vec::new(),
+                    api: requested.api.clone(),
+                    provider: requested.provider.clone(),
+                    model: requested.id.clone(),
+                    response_model: None,
+                    response_id: None,
+                    usage: Usage::zero(),
+                    stop_reason: StopReason::Stop,
+                    error_message: None,
+                    diagnostics: None,
+                    stop_reason_raw: None,
+                    timestamp: 0,
+                };
+                if call_index == 0 {
+                    msg.stop_reason = StopReason::Error;
+                    msg.error_message = Some("429 Too Many Requests".to_string());
+                    handle.push(AssistantMessageEvent::Error {
+                        reason: StopReason::Error,
+                        error: msg,
+                    });
+                } else {
+                    msg.content.push(AssistantContent::Text(TextContent {
+                        text: "saw image".to_string(),
+                        text_signature: None,
+                    }));
+                    handle.push(AssistantMessageEvent::Done {
+                        reason: StopReason::Stop,
+                        message: msg,
+                    });
+                }
+                Ok(Box::new(stream) as Box<dyn pa_agent::stream::ModelStream>)
+            })
+        });
+
+        let agent_model: pa_agent::types::Model =
+            json_round_trip(&text_model).expect("text model crosses boundary");
+        let session_manager = SessionManager::persisted(dir.path(), &dir.path().join("sessions"));
+        let engine = create_session(SessionEngineConfig {
+            cell_wake: None,
+            on_background_cell: None,
+            on_late_sent_agent_message: None,
+            semantic_edges: None,
+            cron_store: None,
+            steering_mode: None,
+            follow_up_mode: None,
+            image_model_router: Some(router),
+            telemetry: None,
+            cwd: dir.path().to_path_buf(),
+            agent_dir,
+            mcp_manager: None,
+            model: Some(agent_model),
+            thinking_level: None,
+            stream_fn: Some(stream_fn),
+            tools: Vec::new(),
+            custom_system_prompt: None,
+            prompt_guidelines: Vec::new(),
+            session_manager: Some(session_manager),
+            extra_host_handlers: None,
+            conversation_log_path: None,
+            additional_skill_paths: Vec::new(),
+            additional_prompt_paths: Vec::new(),
+            extra_builtin_skill_overrides: Vec::new(),
+            rlm_subagent_host: None,
+            usage_store: None,
+            inbox: None,
+            progress_note_emit: None,
+            rlm_depth: None,
+            factory_child: false,
+            refine_child: false,
+            factory_contract: None,
+            daemonless: true,
+            model_info: Some(text_model.clone()),
+            kernel_ready_gate: None,
+            prewarm_ipython_kernel: None,
+            on_background_work_settled: None,
+            bash_notice_wake: None,
+            queued_goal_context_purge: None,
+            queued_steering_probe: None,
+            should_stop_after_turn: None,
+        })
+        .await
+        .expect("build session engine");
+
+        let retry = PrintAutoRetry {
+            policy: ProviderRetryPolicy {
+                enabled: true,
+                max_retries: 2,
+                base_delay_ms: 1,
+                ..DEFAULT_PROVIDER_RETRY_POLICY
+            },
+            context_window: text_model.context_window,
+            json_mode: false,
+        };
+        let cancel = PrintRetryCancel::new();
+        let settled = retry
+            .run_turn(
+                &engine,
+                "describe this image",
+                vec![ImageContent {
+                    data: "AAAA".to_string(),
+                    mime_type: "image/png".to_string(),
+                }],
+                PromptOptions::default(),
+                &cancel,
+            )
+            .await
+            .expect("image-routed turn recovers on retry");
+
+        assert_eq!(settled.stop_reason, StopReason::Stop);
+        let seen = seen_models.lock().expect("seen models lock").clone();
+        assert_eq!(
+            seen,
+            vec![
+                "vision-model/vision-model".to_string(),
+                "vision-model/vision-model".to_string(),
+            ],
+            "both initial and retry attempts must stay on the image-routed model"
+        );
     }
 }

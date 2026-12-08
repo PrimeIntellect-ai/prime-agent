@@ -1830,7 +1830,9 @@ async fn run_prompts(
         // A cancelled turn (a Ctrl-C that aborted the run or cancelled a
         // retry backoff) ends the prompt loop: the settled aborted row
         // answers the run, and the later prompts never start.
-        if settled.stop_reason == pa_agent::types::StopReason::Aborted {
+        if settled.stop_reason == pa_agent::types::StopReason::Aborted
+            || boundary.retry_cancel().is_cancelled()
+        {
             break 'prompts;
         }
         boundary
@@ -1838,6 +1840,9 @@ async fn run_prompts(
             .await?;
         goal.drive_boundary(engine, boundary, model, api_key.clone())
             .await?;
+        if boundary.retry_cancel().is_cancelled() {
+            break 'prompts;
+        }
         // The autonomous arm runs only when the goal does not own the boundary (the goal arm takes
         // exclusive priority).
         if !engine.goal_owns_continuation_wakeup().await {
@@ -1847,6 +1852,9 @@ async fn run_prompts(
                 .drive_boundary(engine, boundary, model, api_key.clone())
                 .await
                 .map_err(|error| format!("{error:#}"))?;
+            if boundary.retry_cancel().is_cancelled() {
+                break 'prompts;
+            }
         }
     }
     // The rejected prompt wait: print the raw command error to stderr and
