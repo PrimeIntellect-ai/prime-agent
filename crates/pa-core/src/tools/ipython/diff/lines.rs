@@ -269,7 +269,6 @@ impl DiffEngine<'_> {
 
                 new_pos = self.extract_common(&mut base_path, diagonal_path);
                 if base_path.old_pos + 1 >= old_len && new_pos + 1 >= new_len {
-                    // If we have hit the end of both strings, then we are done.
                     done = Some(self.build_values(base_path.last_component));
                     break;
                 }

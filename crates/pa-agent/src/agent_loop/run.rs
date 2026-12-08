@@ -16,7 +16,6 @@ use super::response::stream_assistant_response;
 use super::tools::execute_tool_calls;
 use super::{AgentEventSink, AgentLoopConfig};
 
-// Direct port of the TS turn loop.
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn run_loop(
     current_context: &mut AgentContext,

@@ -593,8 +593,6 @@ mod teardown;
 use lifecycle::{KernelLifecycle, Lifecycle, Starting};
 use requests::{append_truncated, describe_failure, HeadTailBuffer, Signal};
 
-// Public API
-
 impl ReplKernelManager {
     #[must_use]
     pub fn new(options: KernelManagerOptions) -> Self {

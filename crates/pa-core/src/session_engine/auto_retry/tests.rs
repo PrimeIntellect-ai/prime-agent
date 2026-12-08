@@ -1295,8 +1295,7 @@ async fn auth_401_refreshes_and_retries_when_max_retries_is_zero() {
 
 /// An empty-reply failure (`incomplete_reply` kind) keeps its retry
 /// budget through [`MAX_EMPTY_REPLY_RETRIES`]: a reply that lands on the
-/// second or third retry settles the turn instead of failing it (the
-/// 01a20f87 incident: one retry gave up too early).
+/// second or third retry settles the turn instead of failing it.
 #[tokio::test]
 async fn an_empty_reply_recovers_on_a_later_retry() {
     use crate::session_engine::provider_retry::{

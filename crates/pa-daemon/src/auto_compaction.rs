@@ -50,7 +50,7 @@ impl AutoCompactionRun {
 /// decided for the retried turn: a heavily loaded context that produced
 /// an empty final reply gets one forced compaction pass before the
 /// ordinary retry re-issues the turn, so a bloated session recovers
-/// instead of silently dropping to idle (the 01a20f87 incident).
+/// instead of silently dropping to idle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EmptyReplyCompactionRun {
     /// The pass ran, or cleanly reported its skip/failure (or a guard

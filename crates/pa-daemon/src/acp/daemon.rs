@@ -2261,7 +2261,7 @@ async fn prompt_turn(
                     .map(|image| json!({ "type": "image", "data": image.data, "mimeType": image.mime_type }))
                     .collect::<Vec<_>>())
             }),
-            // The async contract (the dev port of 48ad250c9) promises a
+            // The async contract promises a
             // user message ends a running cell's wait early, and every wake
             // mechanism reads the steering lane alone (the cell wake, its
             // pending probe, and the run-stop probe) — a follow-up row is

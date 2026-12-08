@@ -10,7 +10,6 @@ use pa_types::JsNumber;
 /// Strip `//` line comments and trailing commas, leaving strings intact.
 #[must_use]
 pub fn strip_json_comments(input: &str) -> String {
-    // Pass 1: remove // comments. Pass 2: remove trailing commas before } or ].
     let mut out = String::with_capacity(input.len());
     let mut in_string = false;
     let mut escaped = false;

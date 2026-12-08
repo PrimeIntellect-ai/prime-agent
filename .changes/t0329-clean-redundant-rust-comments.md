@@ -1,0 +1,1 @@
+- Internal: removed redundant port-provenance and history-narrating Rust comments across `pa-agent`, `pa-ai`, `pa-core`, and `pa-daemon` (comments only, no behavior change).

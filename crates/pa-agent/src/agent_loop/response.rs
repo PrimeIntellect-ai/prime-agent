@@ -71,7 +71,6 @@ pub(crate) async fn stream_assistant_response(
 }
 
 /// Inner body of `streamAssistantResponse`.
-// Direct port of the TS `try` block.
 #[allow(clippy::too_many_lines)]
 async fn stream_assistant_response_inner(
     context: &mut AgentContext,

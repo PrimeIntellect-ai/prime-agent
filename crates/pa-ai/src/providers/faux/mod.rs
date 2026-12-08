@@ -971,7 +971,6 @@ impl PopFront for Vec<FauxResponseStep> {
     }
 }
 
-/// Helper: build an image content block.
 #[must_use]
 pub fn faux_image(data: &str, mime_type: &str) -> ImageContent {
     ImageContent {

@@ -157,8 +157,8 @@ pub const INCOMPLETE_REPLY_KIND: &str = "incomplete_reply";
 
 /// How many retries an empty final reply (`stop=stop`, no visible text
 /// where an answer is owed) gets before the turn fails: 3 (operator
-/// directive 2026-12-06, the 01a20f87 incident — a bloated context
-/// silently dropped to idle after a single empty-reply retry).
+/// directive 2026-12-06 — a bloated context silently dropped to idle
+/// after a single empty-reply retry).
 pub const MAX_EMPTY_REPLY_RETRIES: u32 = 3;
 
 /// The absolute context bar for the empty-reply auto-compaction arm: a
