@@ -111,6 +111,7 @@ pub struct ResolvedCompat {
     pub supports_long_cache_retention: bool,
     pub zai_tool_stream: bool,
     pub open_router_routing: Option<crate::types::OpenRouterRouting>,
+    pub provider_body: Option<pa_types::JsonMap>,
     pub vercel_gateway_routing: Option<pa_types::ai::VercelGatewayRouting>,
 }
 
@@ -184,6 +185,7 @@ pub fn detect_compat(model: &Model) -> ResolvedCompat {
             crate::types::ThinkingFormat::Openai
         },
         open_router_routing: None,
+        provider_body: None,
         vercel_gateway_routing: None,
         zai_tool_stream: false,
         supports_strict_mode: !is_moonshot && !is_cloudflare_ai_gateway && !is_prime_inference,
@@ -232,6 +234,7 @@ pub fn get_compat(model: &Model) -> ResolvedCompat {
             .open_router_routing
             .clone()
             .or(detected.open_router_routing),
+        provider_body: compat.provider_body.clone(),
         vercel_gateway_routing: compat
             .vercel_gateway_routing
             .clone()
