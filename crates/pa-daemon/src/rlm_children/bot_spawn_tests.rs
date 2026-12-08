@@ -291,6 +291,61 @@ async fn a_failed_bot_list_read_does_not_settle_a_waiting_collect() {
     assert!(!collected[0].settled);
 }
 
+/// A waiting collect settles a bot deleted outside this session (the TUI,
+/// the CLI, another session), which leaves this worker no tombstone.
+#[tokio::test]
+async fn a_bot_deleted_elsewhere_settles_a_waiting_collect() {
+    let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let socket = fake_supervisor(
+        Arc::clone(&commands),
+        Arc::new(std::sync::Mutex::new(None)),
+        Arc::new(std::sync::Mutex::new(None)),
+    )
+    .await;
+    let sessions = SupervisorChildSessions::new(
+        Arc::new(crate::supervisor_link::SupervisorLink::new(socket)),
+        std::env::temp_dir(),
+        "parent-live".to_string(),
+        Arc::new(crate::model_allowlist::ModelRefusalTelemetry::new(
+            std::env::temp_dir(),
+            /*telemetry_disabled*/ true,
+        )),
+        String::new(),
+    );
+    sessions.set_identity(ParentIdentity {
+        session_id: Some("parent-file".to_string()),
+        model: Some("mock/mock-1".to_string()),
+        cwd: Some(std::env::temp_dir().to_string_lossy().to_string()),
+        ..ParentIdentity::with_default_depth()
+    });
+    // Another client deletes the bot once the collect resolved it.
+    let deleter = {
+        let commands = Arc::clone(&commands);
+        tokio::spawn(async move {
+            while !commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|command| command["type"] == "list_bots")
+            {
+                tokio::task::yield_now().await;
+            }
+            commands
+                .lock()
+                .unwrap()
+                .push(json!({ "type": "delete_bot" }));
+        })
+    };
+
+    let collected = sessions
+        .collect(vec!["scout".to_string()], 60_000)
+        .await
+        .unwrap();
+    deleter.await.unwrap();
+    assert_eq!(collected[0].status, "cancelled");
+    assert!(collected[0].settled);
+}
+
 /// A spawn that inherits a subscription model the bot cannot use (the
 /// login is off for bots) runs on the Prime Inference default model
 /// instead, and the spawn handle says so.

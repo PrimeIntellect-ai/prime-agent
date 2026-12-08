@@ -450,6 +450,10 @@ pub struct BotManager {
     /// A stuck resume's poll cap ([`RESUME_STUCK_TIMEOUT`]); tests shrink
     /// it likewise.
     resume_stuck_timeout: Duration,
+    /// The wake's whole-operation budget ([`OPERATION_BUDGET`]); tests
+    /// shrink it so a wake that outlives a restore's own cap runs in
+    /// milliseconds.
+    operation_budget: Duration,
 }
 
 impl BotManager {
@@ -492,6 +496,7 @@ impl BotManager {
                 .ok(),
             checkpoint_restore_timeout: CHECKPOINT_RESTORE_TIMEOUT,
             resume_stuck_timeout: RESUME_STUCK_TIMEOUT,
+            operation_budget: OPERATION_BUDGET,
         })
     }
 
@@ -505,6 +510,13 @@ impl BotManager {
     ) {
         self.checkpoint_restore_timeout = checkpoint_restore;
         self.resume_stuck_timeout = resume_stuck;
+    }
+
+    /// Shrink the wake's operation budget so tests exercise the
+    /// budget-expiry paths in milliseconds instead of minutes.
+    #[cfg(test)]
+    pub(crate) fn set_operation_budget(&mut self, budget: Duration) {
+        self.operation_budget = budget;
     }
 
     /// Every known bot.
@@ -1750,7 +1762,7 @@ impl BotManager {
     }
 
     async fn ensure_running_locked(&self, bot_id: &str) -> Result<BotRecord> {
-        let deadline = Instant::now() + OPERATION_BUDGET;
+        let deadline = Instant::now() + self.operation_budget;
         let mut record = self.record(bot_id)?;
         // A relay-configured wake makes sure the bot's pause token is
         // minted and its secret written before anything else runs; a
@@ -1989,6 +2001,18 @@ impl BotManager {
                 {
                     PollOutcome::Running(running) => Ok(Some(running)),
                     PollOutcome::Ended => Ok(None),
+                    // The wake budget, not the restore's own cap, ran out:
+                    // the restore may still be booting, so it stays
+                    // recorded for the next wake instead of being deleted
+                    // under a cap it never reached.
+                    PollOutcome::TimedOut
+                        if started.elapsed() < self.checkpoint_restore_timeout =>
+                    {
+                        Err(anyhow!(
+                            "bot sandbox {} did not run within the operation budget",
+                            sandbox.id
+                        ))
+                    }
                     PollOutcome::TimedOut => {
                         let checkpoint = record.checkpoint_id.clone().unwrap_or_default();
                         match self
@@ -2670,8 +2694,10 @@ impl BotManager {
         // One checkpoint restore gets its own cap, inside the wake's
         // budget: a restore stuck `Creating` past it is deleted and the
         // next-older durable checkpoint tried, instead of burning the
-        // whole budget on one hang. A cold image boot keeps the full
-        // budget: it has no checkpoint to fall back to.
+        // whole budget on one hang. A timeout the wake budget causes,
+        // before the cap, keeps the sandbox for the next wake. A cold
+        // image boot keeps the full budget: it has no checkpoint to
+        // fall back to.
         let attempt_started = Instant::now();
         let attempt_deadline = if checkpoint.is_some() {
             deadline.min(attempt_started + self.checkpoint_restore_timeout)
@@ -2696,6 +2722,17 @@ impl BotManager {
                 "bot sandbox {} did not run within the operation budget",
                 created.id
             ),
+            // The wake budget, not the restore's own cap, ran out: the
+            // sandbox may still be booting, so it stays recorded with
+            // its checkpoint and the next wake finds it `Creating`.
+            PollOutcome::TimedOut
+                if attempt_started.elapsed() < self.checkpoint_restore_timeout =>
+            {
+                bail!(
+                    "bot sandbox {} did not run within the operation budget",
+                    created.id
+                )
+            }
             // A checkpoint restore whose sandbox died, or one that sat
             // `Creating` past its cap: one more look before the attempt
             // is abandoned, in case it reached `Running` between the

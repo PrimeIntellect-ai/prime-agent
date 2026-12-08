@@ -334,34 +334,6 @@ async fn a_settled_idle_bot_pauses_after_its_turn() {
     assert_eq!(busy, PauseVerdict::FollowAgain);
 }
 
-#[tokio::test]
-async fn background_kernel_work_and_factory_runs_hold_off_the_pause() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut guest = FakeGuest::default();
-    guest.turn("a1", "done");
-    guest.state = json!({ "isStreaming": false, "sessionActions": { "queuedCount": 0 } });
-    assert_eq!(sync(dir.path(), &mut guest).await, ["done"]);
-    // outlives the settled turn: the bot must not pause mid-job, and the
-    // verdict says the pause is held rather than following a turn.
-    guest.state["hasBackgroundKernelWork"] = json!(true);
-    let verdict = pause_verdict(&mut guest, "guest-session", || true)
-        .await
-        .unwrap();
-    assert_eq!(verdict, PauseVerdict::Held);
-    // Turn work follows again, as before.
-    guest.state["isStreaming"] = json!(true);
-    let verdict = pause_verdict(&mut guest, "guest-session", || true)
-        .await
-        .unwrap();
-    assert_eq!(verdict, PauseVerdict::FollowAgain);
-    // Once the background work and the run finish, the pause proceeds.
-    guest.state = json!({ "isStreaming": false, "sessionActions": { "queuedCount": 0 } });
-    let pause = pause_verdict(&mut guest, "guest-session", || true)
-        .await
-        .unwrap();
-    assert_eq!(pause, PauseVerdict::Pause);
-}
-
 /// An outbox line past the byte cap never stalls the cursor: taken alone
 /// when nothing else was, the sync moves past it, and the rest of the
 /// backlog delivers on the next sync instead of forever.

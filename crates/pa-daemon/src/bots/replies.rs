@@ -110,7 +110,7 @@ pub(crate) fn settled_answer(
 /// Whether the guest session runs turn work: a turn, compaction, a shell,
 /// tools, children, or queued input. The delivery lane reads it: a
 /// settled turn's answer is deliverable once this is false, even while
-/// background kernel work or a factory run outlives the turn.
+/// background kernel work outlives the turn.
 fn guest_turn_busy_flags(state: &Value) -> bool {
     let flag = |name: &str| state[name].as_bool().unwrap_or(false);
     [
@@ -129,10 +129,9 @@ fn guest_turn_busy_flags(state: &Value) -> bool {
 }
 
 /// Whether the guest session holds off the idle pause: turn work, or
-/// background kernel work or an active factory run that outlives the
-/// settled turn. Only the pause verdict and the refresh's busy probe
-/// read it — never the delivery lane, whose answers must not wait on
-/// work the turn already ended with.
+/// background kernel work that outlives the settled turn. Only the pause
+/// verdict and the refresh's busy probe read it — never the delivery
+/// lane, whose answers must not wait on work the turn already ended with.
 ///
 /// This is the ONE busy predicate both pause sides read: the owner's
 /// verdict over the link's `get_state`, and the guest's own self-pause
@@ -142,9 +141,7 @@ fn guest_turn_busy_flags(state: &Value) -> bool {
 /// later pause inputs are added in one place.
 pub(super) fn guest_pause_busy_flags(state: &Value) -> bool {
     let flag = |name: &str| state[name].as_bool().unwrap_or(false);
-    guest_turn_busy_flags(state)
-        || flag("isSessionActive")
-        || ["hasBackgroundKernelWork"].into_iter().any(flag)
+    guest_turn_busy_flags(state) || flag("isSessionActive") || flag("hasBackgroundKernelWork")
 }
 
 /// The guest session's live state over the link.
@@ -228,10 +225,9 @@ pub(crate) const MAX_OUTBOX_PAGES: usize = 4;
 /// sync, resumed from the ledger's last delivered line.
 pub(crate) const MAX_OUTBOX_BYTES: usize = 4 * 1024 * 1024;
 
-/// Wait until the guest session's turn work settles (background work and
-/// factory runs never delay delivery), then deliver the settled run's
-/// answer and each new outbox line once: `sending` (fsynced), deliver, then
-/// `sent`. A run in which the bot messaged its owner has those messages as
+/// Wait until the guest session's turn work settles (background work
+/// never delays delivery), then deliver the settled run's answer and each
+/// new outbox line once: `sending` (fsynced), deliver, then `sent`. A run in which the bot messaged its owner has those messages as
 /// its answer; its own final answer is not delivered. Write times of
 /// delivered lines stay in the ledger, so a run that settles after its
 /// message was delivered is still attributed. A delivery that fails is
@@ -909,8 +905,8 @@ pub(crate) enum PauseVerdict {
     FollowAgain,
     /// A send arrived or a TUI attached during the grace period.
     Keep,
-    /// The guest runs no turn work, but background kernel work or a
-    /// factory run outlives the settled turn: follow it again, and say
+    /// The guest runs no turn work, but background kernel work outlives
+    /// the settled turn: follow it again, and say
     /// the pause is held instead of showing a countdown that keeps
     /// resetting while the bot stays up and billing.
     Held,
@@ -918,8 +914,8 @@ pub(crate) enum PauseVerdict {
 
 /// The decision at the end of the grace period after a settled turn.
 /// `quiet` answers whether no send arrived and no TUI is attached.
-/// Background kernel work and factory runs hold the pause here even
-/// though the turn's answer was already delivered.
+/// Background kernel work holds the pause here even though the turn's
+/// answer was already delivered.
 pub(crate) async fn pause_verdict<G: GuestCommands>(
     guest: &mut G,
     session: &str,

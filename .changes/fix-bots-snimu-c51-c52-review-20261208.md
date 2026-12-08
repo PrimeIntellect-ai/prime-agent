@@ -1,0 +1,1 @@
+- Bots: a wake-budget expiry before a checkpoint restore's own cap keeps the restoring sandbox recorded for the next wake instead of deleting it; a bot deleted elsewhere (the TUI, the CLI, another session) settles a waiting `rlm.collect` as cancelled; the closed bot link again reports the relay's end without a bounded wait.

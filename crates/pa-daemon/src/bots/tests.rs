@@ -2769,6 +2769,68 @@ async fn a_stuck_checkpoint_restore_times_out_and_falls_back() {
     );
 }
 
+/// A wake-budget expiry before the restore's own cap keeps the restoring
+/// sandbox recorded: it may still be booting, so the next wake finds it
+/// instead of deleting it under a cap it never reached.
+#[tokio::test]
+async fn a_wake_budget_expiry_before_the_restore_cap_keeps_the_sandbox() {
+    let (_dir, platform, mut manager) = setup();
+    // A runtime id, so no test fixture string reads as a key.
+    let bot = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    // The restore cap stays long: the wake budget, shrunk below it, is
+    // the deadline the restore's poll hits.
+    manager.set_restore_timeouts(Duration::from_secs(30), Duration::from_millis(50));
+    manager.spawn(&spec(&bot)).await.unwrap();
+    manager.pause(&bot).await.unwrap().checkpoint_id.unwrap();
+    manager.ensure_running(&bot).await.unwrap();
+    let sandbox_id = manager.get(&bot).unwrap().sandbox_id.unwrap();
+    // Outside this daemon, the relay's self-pause freezes a newer durable
+    // checkpoint, and its restore then hangs. The paused sandbox ends:
+    // only a checkpoint restore can bring the bot back.
+    let newest = platform.external_checkpoint(&sandbox_id, true);
+    platform
+        .state()
+        .stuck_restore_checkpoints
+        .insert(newest.clone());
+    platform
+        .state()
+        .sandboxes
+        .get_mut(&sandbox_id)
+        .unwrap()
+        .status = BotStatus::Stopped;
+    manager.set_operation_budget(Duration::from_millis(400));
+
+    let error = manager.ensure_running(&bot).await.unwrap_err();
+
+    let error = format!("{error:#}");
+    assert!(
+        error.contains("did not run within the operation budget"),
+        "{error}"
+    );
+    let record = manager.get(&bot).unwrap();
+    let restoring = record.sandbox_id.unwrap();
+    assert_eq!(
+        platform.state().sandboxes[&restoring].status,
+        BotStatus::Creating,
+        "the restoring sandbox stays for the next wake"
+    );
+    assert_eq!(
+        platform.live().len(),
+        1,
+        "the restoring sandbox is kept, not deleted"
+    );
+    assert_eq!(
+        platform.state().creates.len(),
+        2,
+        "the spawn and the hung restore, no fallback create"
+    );
+    assert_eq!(
+        record.checkpoint_id.as_deref(),
+        Some(newest.as_str()),
+        "the hung newest checkpoint stays the head for the next wake"
+    );
+}
+
 /// The stuck restore's delete failing keeps the sandbox recorded and
 /// fails the wake: no second sandbox is created beside the stuck one,
 /// and the next wake retries instead of leaking or colliding.

@@ -1164,8 +1164,8 @@ async fn owned_bot(this: &SupervisorChildSessionsInner, selector: &str) -> Optio
 }
 
 /// Refresh the selected bot rows against the live bot list; a failed read
-/// keeps the last snapshots, and a bot deleted meanwhile settles once its
-/// tombstone exists.
+/// keeps the last snapshots, and a bot gone from a successful read was
+/// deleted — here, or by the TUI, the CLI, or another session.
 async fn refresh_bots(
     this: &Arc<SupervisorChildSessionsInner>,
     identity: &super::ParentIdentity,
@@ -1178,25 +1178,15 @@ async fn refresh_bots(
     else {
         return;
     };
-    let deleted_children = this
-        .deleted_children
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     for bot in bots.iter_mut() {
-        let bot_id = bot.get("botId").and_then(Value::as_str).unwrap_or_default();
         match fresh
             .iter()
             .find(|row| row.get("botId") == bot.get("botId"))
         {
             Some(row) => bot.clone_from(row),
-            // A bot deleted meanwhile settles once its tombstone exists.
-            None if deleted_children
-                .values()
-                .any(|deleted| deleted.matches(bot_id)) =>
-            {
-                bot["status"] = json!("deleted");
-            }
-            None => {}
+            // A bot gone from a successful read was deleted: here, or
+            // by the TUI, the CLI, or another session.
+            None => bot["status"] = json!("deleted"),
         }
     }
 }
@@ -1350,6 +1340,8 @@ fn bot_entry(bot: &Value) -> RlmSubagentEntry {
             Some("creating" | "running") => "running",
             Some("paused") => "paused",
             Some("error") => "error",
+            // Like a deleted local child's tombstone.
+            Some("deleted") => "cancelled",
             _ => "completed",
         },
         activity: None,
@@ -1370,6 +1362,7 @@ fn bot_result(bot: &Value) -> RlmChildResult {
     let (status, settled) = match entry.status {
         "running" => ("running", false),
         "error" => ("error", true),
+        "cancelled" => ("cancelled", true),
         _ => ("done", true),
     };
     RlmChildResult {
