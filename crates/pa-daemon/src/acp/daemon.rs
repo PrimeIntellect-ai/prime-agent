@@ -4180,6 +4180,14 @@ mod tests {
         }
 
         let cmd = fake
+            .expect(|_| Some(daemon_response("get_session_stats", None)))
+            .await;
+        assert!(matches!(
+            cmd,
+            DaemonCommand::GetSessionStats { active_session_id, .. } if active_session_id == "daemon-2"
+        ));
+
+        let cmd = fake
             .expect(|_| Some(daemon_response("get_semantic_edges", None)))
             .await;
         assert!(matches!(
