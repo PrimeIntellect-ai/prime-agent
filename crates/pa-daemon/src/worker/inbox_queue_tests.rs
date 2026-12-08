@@ -1088,6 +1088,7 @@ fn the_wake_predicate_classifies_the_queued_rows() {
         1,
         true,
         false,
+        false,
         1_730_000_000_000,
     );
     assert!(row_wakes_a_cell(&item(Some(bash_arrival))));
@@ -1096,6 +1097,7 @@ fn the_wake_predicate_classifies_the_queued_rows() {
         "[inbox 12:00 UTC] 1 new message (cell-done)",
         pa_types::inbox_notice::INBOX_NOTICE_CLASS_ARRIVAL,
         1,
+        false,
         false,
         false,
         1_730_000_000_000,
@@ -1122,6 +1124,7 @@ fn the_wake_predicate_classifies_the_queued_rows() {
         pa_types::inbox_notice::INBOX_NOTICE_CLASS_ARRIVAL,
         1,
         true,
+        false,
         false,
         1_730_000_000_000,
     );

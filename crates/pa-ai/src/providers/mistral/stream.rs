@@ -513,13 +513,20 @@ impl MistralStreamState {
                 .get("prompt_tokens")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
+            // Mistral includes cache hits in prompt_tokens and reports them separately in
+            // prompt_tokens_details.cached_tokens (#4451).
+            let cached_tokens = usage
+                .get("prompt_tokens_details")
+                .and_then(|details| details.get("cached_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
             let completion = usage
                 .get("completion_tokens")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
-            output.usage.input = input;
+            output.usage.input = input.saturating_sub(cached_tokens);
             output.usage.output = completion;
-            output.usage.cache_read = 0;
+            output.usage.cache_read = cached_tokens;
             output.usage.cache_write = 0;
             // TS `totalTokens || input + output`: an explicitly reported zero is falsy, so only a
             // positive reported total is kept. The sum saturates — TS doubles never wrap, and a
@@ -831,5 +838,73 @@ mod tests {
             &writer,
         );
         assert_eq!(output.usage.total_tokens, 15);
+    }
+
+    /// Discussion #4451: Mistral reports cache hits in `prompt_tokens_details.cached_tokens`,
+    /// included in `prompt_tokens`; the hits move to the cacheRead bucket at its own rate.
+    #[test]
+    fn usage_cache_reads_split_from_prompt_tokens() {
+        use pa_types::JsNumber;
+        use serde_json::json;
+
+        let model = Model {
+            id: "codestral-latest".into(),
+            name: "codestral".into(),
+            api: API_MISTRAL_CONVERSATIONS.to_string(),
+            provider: "mistral".into(),
+            base_url: "https://api.mistral.ai".into(),
+            reasoning: false,
+            thinking_level_map: None,
+            input: vec![crate::types::ModelInput::Text],
+            cost: crate::types::ModelCost {
+                input: JsNumber::from(0.3),
+                output: JsNumber::from(0.0),
+                cache_read: JsNumber::from(0.03),
+                cache_write: JsNumber::from(0.0),
+            },
+            context_window: 128_000,
+            max_tokens: 8192,
+            max_tokens_explicit: false,
+            featured: None,
+            headers: None,
+            compat: None,
+            serving: None,
+        };
+        let (writer, _stream) = create_assistant_message_event_stream();
+        let mut state = MistralStreamState::new();
+        let mut output = crate::event_stream::initial_assistant_message(
+            API_MISTRAL_CONVERSATIONS,
+            "mistral",
+            &model.id,
+        );
+
+        // Mistral's documented prompt-caching example: 1,029 prompt tokens, 1,024 cache hits.
+        state.handle_chunk(
+            &json!({
+                "id": "usage-cache",
+                "usage": {
+                    "prompt_tokens": 1029,
+                    "completion_tokens": 87,
+                    "prompt_tokens_details": {"cached_tokens": 1024}
+                },
+            }),
+            &model,
+            &mut output,
+            &writer,
+        );
+        assert_eq!(
+            (
+                output.usage.input,
+                output.usage.output,
+                output.usage.cache_read,
+                output.usage.cache_write,
+                output.usage.total_tokens
+            ),
+            (5, 87, 1024, 0, 1116)
+        );
+        // $0.30/M on 5 ordinary + $0.03/M on 1,024 cached = $0.00003222 input-side.
+        assert!((output.usage.cost.input.as_f64() - 0.000_001_5).abs() < 1e-12);
+        assert!((output.usage.cost.cache_read.as_f64() - 0.000_030_72).abs() < 1e-12);
+        assert!((output.usage.cost.total.as_f64() - 0.000_032_22).abs() < 1e-12);
     }
 }

@@ -411,6 +411,14 @@ pub trait SessionEngine: Send + Sync {
         true
     }
 
+    /// The session's last turn error and its epoch-ms recording time
+    /// (operator directive 2026-12-06): set when a turn settles with an
+    /// error, cleared by the next clean assistant reply. Engines without
+    /// turn tracking report `None`.
+    fn last_turn_error(&self) -> Option<(String, i64)> {
+        None
+    }
+
     /// Clears the stored note at the run boundary; engines without a note
     /// store do nothing.
     fn clear_progress_note(&self) {}
