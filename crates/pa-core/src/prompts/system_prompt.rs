@@ -79,6 +79,7 @@ pub enum FactoryChild {
 /// `model_prompt_extras` select the cached prefix; everything else,
 /// settings included, feeds the dynamic tail. A conditional tail piece
 /// reads its condition from these inputs where its text lives.
+#[allow(clippy::struct_excessive_bools)] // the session-kind flags are the deliberate flat surface
 pub struct BuildSystemPromptOptions<'a> {
     pub settings: &'a SettingsManager,
     /// The replacement prompt, the appended prompt, and the AGENTS.md
@@ -107,6 +108,11 @@ pub struct BuildSystemPromptOptions<'a> {
     /// heartbeat firing). The wake-up facts the daemonless line states
     /// must match the embedding's wiring.
     pub daemonless: bool,
+    /// Whether the `python_repl` cell wait budget is armed for this session
+    /// (a completion lane exists): over-budget cells auto-background and
+    /// their completion notice wakes the session. Without it, a daemonless
+    /// session's cell-wait line keeps the long-blocking-work warning.
+    pub cell_wait_budget: bool,
     /// Whether `rlm.spawn` can create children in this session (the
     /// daemonless print host or a daemon worker); a daemonless session
     /// without one cannot spawn at all.
@@ -337,8 +343,10 @@ fn session_role_section(options: &BuildSystemPromptOptions, has_ipython: bool) -
             "{bash_wait_lead} A completed result returns `BashResult` (`r.running` False, integer `r.exit_code`). If the command is still running when the wait window expires, it returns a `BashSnapshot` (`r.running` is True, `r.exit_code` is None, `r.output` is the output so far, and `r.handle` is the live handle) while the command keeps running; end the turn and wait for the harness completion notice (delivered inline at low volume, or via `rlm.inbox.read()` during high-concurrency bursts)."
         ));
         lines.push(
-            if options.daemonless {
+            if options.daemonless && !options.cell_wait_budget {
                 "Do not run long blocking work in a cell; start long Python work as an asyncio task and check on it in later cells."
+            } else if options.daemonless {
+                "Waits inside a cell are fine with `await asyncio.sleep(...)` or by awaiting a handle. Blocking code such as `time.sleep(...)` holds the kernel once the cell is backgrounded, so no other cell can run. A cell that outlives its wait budget auto-backgrounds (it keeps running; nothing is killed) and its completion notice is delivered when it finishes."
             } else if agent_inbox {
                 "Waits inside a cell are fine with `await asyncio.sleep(...)` or by awaiting a handle. Blocking code such as `time.sleep(...)` holds the kernel once the cell is backgrounded, so no other cell can run. A user message or incoming harness notice ends the wait early: the cell auto-backgrounds (it keeps running; nothing is killed) and its completion notice is delivered when it finishes (inline at low volume, or via `rlm.inbox.read()` during bursts). A cell that outlives its wait budget auto-backgrounds the same way."
             } else {
@@ -503,6 +511,7 @@ mod tests {
                 factory_child: None,
                 refine_child: false,
                 daemonless: false,
+                cell_wait_budget: false,
                 can_spawn: false,
             }
         }
@@ -689,6 +698,31 @@ mod tests {
         let prompt = build_system_prompt(&options);
         assert!(prompt.contains("Image input: images are disabled by settings"));
         assert!(!prompt.contains("this model can see images"));
+    }
+
+    #[test]
+    fn daemonless_cell_wait_line_keys_on_the_armed_budget() {
+        // T-0328: a daemonless embedding with a completion lane arms the
+        // cell wait budget, so its line must teach the auto-background
+        // contract instead of the no-lane long-blocking-work warning.
+        let fixture = Fixture::new();
+        let mut budgeted = fixture.options();
+        budgeted.daemonless = true;
+        budgeted.cell_wait_budget = true;
+        let budgeted_prompt = build_system_prompt(&budgeted);
+        assert!(
+            !budgeted_prompt.contains("Do not run long blocking work in a cell"),
+            "the budgeted daemonless line must drop the no-lane warning: {budgeted_prompt}"
+        );
+        assert!(budgeted_prompt.contains("A cell that outlives its wait budget auto-backgrounds"));
+        // The no-lane daemonless embedding keeps #3523's warning, and a
+        // daemon session keeps its user-message wake claim.
+        let mut bare = fixture.options();
+        bare.daemonless = true;
+        assert!(build_system_prompt(&bare).contains("Do not run long blocking work in a cell"));
+        let mut daemon = fixture.options();
+        daemon.cell_wait_budget = true;
+        assert!(build_system_prompt(&daemon).contains("ends the wait early"));
     }
 
     #[test]

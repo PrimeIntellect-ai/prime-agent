@@ -116,18 +116,77 @@ fn tool_result(entries: &Value, call_id: &str) -> (String, String) {
 type Outcomes =
     std::sync::Arc<std::sync::Mutex<Vec<pa_core::kernel::shared::BackgroundCellOutcome>>>;
 
+/// The embedding `run_cells` wires: the daemon worker's own sinks, or the
+/// daemonless print host's (`prime-agent -p`) in-process notice lane.
+#[derive(Clone, Copy)]
+enum Embedding {
+    /// The daemon worker: `on_background_cell` admits completions through
+    /// the worker's notice seam; the session is daemon-backed.
+    DaemonWorker,
+    /// The daemonless print host: no worker and no cell wake, but the
+    /// embedding's kernel-notice wake registers the in-process lane, so
+    /// the engine defaults the background-cell sink onto it (T-0328).
+    DaemonlessPrint,
+}
+
 /// One live-kernel session that ran `calls` (one `python_repl` call per
 /// scripted turn) in a single prompt. The engine stays alive so backgrounded
-/// cells keep running; their outcomes land in `outcomes`.
+/// cells keep running; their outcomes land in `outcomes` (the worker lane)
+/// or fire `wake_fires` (the print lane).
 struct CellRun {
     _dir: tempfile::TempDir,
     _env: EnvOverride,
-    _engine: pa_core::session_engine::engine::SessionEngine,
+    engine: pa_core::session_engine::engine::SessionEngine,
+    provider: std::sync::Arc<ScriptedProvider>,
     entries: Value,
     outcomes: Outcomes,
+    wake_fires: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    wake_notify: std::sync::Arc<tokio::sync::Notify>,
 }
 
-async fn run_cells(kernel_python: &std::path::Path, calls: Vec<(&str, Value)>) -> CellRun {
+impl CellRun {
+    /// Wait (event-driven, bounded) for the print lane's wake to fire at least once.
+    async fn wait_for_wake(&self, timeout: std::time::Duration) {
+        tokio::time::timeout(timeout, async {
+            loop {
+                let notified = self.wake_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.wake_fires.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("the backgrounded cell's completion never fired the print lane's wake");
+    }
+
+    /// The session rows as JSON, re-read from the live engine so rows a
+    /// follow-up prompt admits are visible.
+    async fn entries(&self) -> Value {
+        serde_json::to_value(self.engine.session.entries().await).expect("entries json")
+    }
+
+    /// Run one more prompt through the retained scripted provider.
+    async fn prompt(&self, message: &str) {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(240),
+            self.engine
+                .session
+                .prompt(message, pa_core::session_engine::PromptOptions::default()),
+        )
+        .await
+        .expect("the follow-up prompt must settle")
+        .expect("prompt");
+    }
+}
+
+async fn run_cells(
+    kernel_python: &std::path::Path,
+    embedding: Embedding,
+    calls: Vec<(&str, Value)>,
+) -> CellRun {
     let dir = tempfile::tempdir().expect("temp dir");
     let agent_dir = dir.path().join("agent");
     let sessions_dir = agent_dir.join("sessions");
@@ -160,6 +219,30 @@ async fn run_cells(kernel_python: &std::path::Path, calls: Vec<(&str, Value)>) -
 
     let outcomes: Outcomes = std::sync::Arc::default();
     let sink = std::sync::Arc::clone(&outcomes);
+    let wake_fires = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let wake_notify = std::sync::Arc::new(tokio::sync::Notify::new());
+    // The embedding's wiring: the worker brings its own completion sink; the
+    // print host brings only the kernel-notice wake (the engine defaults the
+    // background-cell sink onto that lane).
+    let (daemonless, on_background_cell, bash_notice_wake) = match embedding {
+        Embedding::DaemonWorker => {
+            let worker_sink: pa_core::kernel::shared::BackgroundCellCallback =
+                std::sync::Arc::new(move |outcome| {
+                    sink.lock().unwrap().push(outcome);
+                });
+            (false, Some(worker_sink), None)
+        }
+        Embedding::DaemonlessPrint => {
+            let fires = std::sync::Arc::clone(&wake_fires);
+            let notify = std::sync::Arc::clone(&wake_notify);
+            let print_wake: pa_core::session_engine::bash_notices::BashNoticeWake =
+                std::sync::Arc::new(move || {
+                    fires.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    notify.notify_waiters();
+                });
+            (true, None, Some(print_wake))
+        }
+    };
 
     let engine = create_session(SessionEngineConfig {
         on_late_sent_agent_message: None,
@@ -190,7 +273,7 @@ async fn run_cells(kernel_python: &std::path::Path, calls: Vec<(&str, Value)>) -
         inbox: None,
         progress_note_emit: None,
         rlm_depth: None,
-        daemonless: false,
+        daemonless,
         telemetry: None,
         model_info: None,
         mcp_manager: None,
@@ -198,10 +281,8 @@ async fn run_cells(kernel_python: &std::path::Path, calls: Vec<(&str, Value)>) -
         prewarm_ipython_kernel: None,
         on_background_work_settled: None,
         cell_wake: None,
-        on_background_cell: Some(std::sync::Arc::new(move |outcome| {
-            sink.lock().unwrap().push(outcome);
-        })),
-        bash_notice_wake: None,
+        on_background_cell,
+        bash_notice_wake,
         queued_goal_context_purge: None,
         queued_steering_probe: None,
         should_stop_after_turn: None,
@@ -225,9 +306,12 @@ async fn run_cells(kernel_python: &std::path::Path, calls: Vec<(&str, Value)>) -
     CellRun {
         _dir: dir,
         _env: env,
-        _engine: engine,
+        engine,
+        provider,
         entries,
         outcomes,
+        wake_fires,
+        wake_notify,
     }
 }
 
@@ -253,6 +337,7 @@ async fn a_cell_past_its_wait_budget_auto_backgrounds_and_the_turn_continues() {
     };
     let run = run_cells(
         &kernel_python,
+        Embedding::DaemonWorker,
         vec![
             ("call-1", json!({ "code": "x = 41" })),
             (
@@ -302,6 +387,7 @@ async fn a_new_cell_runs_beside_a_backgrounded_cell_that_awaits() {
     };
     let run = run_cells(
         &kernel_python,
+        Embedding::DaemonWorker,
         vec![
             ("call-1", json!({ "code": "x = 41" })),
             (
@@ -337,6 +423,102 @@ async fn a_new_cell_runs_beside_a_backgrounded_cell_that_awaits() {
     );
     assert!(text.contains("status=\"ok\""), "{text}");
     assert!(text.ends_with("before\nafter\n</harness_notice>"), "{text}");
+}
+
+/// T-0328: the daemonless print host (`prime-agent -p`) honors the cell
+/// wait budget. The budget used to arm only in daemon-backed sessions, so
+/// there a `python_repl(timeout: 2)` call on a 30-second cell held the
+/// whole turn for the cell's full duration (the Terminal-Bench run spun
+/// 840s on a 90s timeout). The print host's in-process notice lane is a
+/// completion lane, so the budget arms there too: the call returns at its
+/// budget with the auto-background note while the cell keeps running.
+#[tokio::test]
+async fn a_daemonless_print_session_honors_the_cell_wait_budget() {
+    let Some(kernel_python) = kernel_python() else {
+        return;
+    };
+    let started = std::time::Instant::now();
+    let run = run_cells(
+        &kernel_python,
+        Embedding::DaemonlessPrint,
+        vec![(
+            "call-1",
+            json!({ "code": "import asyncio
+print('before')
+await asyncio.sleep(30)
+print('CELL_END_MARK')", "timeout": 2 }),
+        )],
+    )
+    .await;
+
+    // The call settled at its ~2s budget, never the cell's 30s end: the
+    // whole prompt (kernel boot included) finishes far short of the sleep.
+    let (status, text) = tool_result(&run.entries, "call-1");
+    assert_eq!(status, "ok", "{text}");
+    assert!(text.contains("before"), "{text}");
+    assert!(text.contains("auto-backgrounded"), "{text}");
+    assert!(text.contains("2s wait budget"), "{text}");
+    assert!(!text.contains("CELL_END_MARK"), "{text}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "the call must settle at its budget, not the cell's 30s sleep: {:?}",
+        started.elapsed()
+    );
+
+    assert!(
+        run.engine.has_background_cells(),
+        "detached cell must keep has_background_cells() true until completion settles"
+    );
+
+    // The detached cell's completion rides the in-process lane: its wake
+    // fires when the cell settles (bounded by the 30s sleep).
+    run.wait_for_wake(std::time::Duration::from_secs(40)).await;
+}
+
+/// The print lane delivers an auto-backgrounded cell's completion: the wake
+/// the embedding supplies fires when the cell settles, and the steered
+/// `[cell-done]` row admits on the next prompt (a short sleep keeps this
+/// lane check quick; the budget-return itself is covered above).
+#[tokio::test]
+async fn a_daemonless_print_session_delivers_the_backgrounded_cell_completion() {
+    let Some(kernel_python) = kernel_python() else {
+        return;
+    };
+    let run = run_cells(
+        &kernel_python,
+        Embedding::DaemonlessPrint,
+        vec![(
+            "call-1",
+            json!({ "code": "import asyncio
+print('lane-before')
+await asyncio.sleep(3)
+print('lane-after')", "timeout": 1 }),
+        )],
+    )
+    .await;
+
+    let (status, text) = tool_result(&run.entries, "call-1");
+    assert_eq!(status, "ok", "{text}");
+    assert!(text.contains("auto-backgrounded"), "{text}");
+
+    assert!(
+        run.engine.has_background_cells(),
+        "detached cell must keep has_background_cells() true while sleeping"
+    );
+
+    // The completion (3s, past the prompt's end) fires the lane's wake...
+    run.wait_for_wake(std::time::Duration::from_secs(15)).await;
+    // ...and its [cell-done] row admits on the next prompt.
+    run.provider.push_text_turn("collect the notice");
+    run.prompt("collect the notice").await;
+    assert!(
+        !run.engine.has_background_cells(),
+        "has_background_cells() must clear once the detached cell completes"
+    );
+    let entries = run.entries().await;
+    let text = serde_json::to_string(&entries).expect("entries json");
+    assert!(text.contains("cell_completed"), "{text}");
+    assert!(text.contains("lane-after"), "{text}");
 }
 
 /// The text blocks of one `python_repl` call, joined.

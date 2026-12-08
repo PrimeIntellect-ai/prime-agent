@@ -111,12 +111,14 @@ pub struct IpythonKernelProvisionerOptions {
     /// Python override. Must have prime-agent-runtime installed.
     pub python: Option<PathBuf>,
     /// Default wait budget for user `python_repl` cells, in milliseconds
-    /// (`None`: never armed; `0`: disabled). The daemon engine resolves it
-    /// from settings and disarms it for daemonless sessions; a cell's own
-    /// `timeout` argument replaces it. A cell that outlives it is detached,
-    /// not interrupted: the call returns early, the cell keeps running, and
-    /// its completion goes to `on_background_cell`. The runtime bootstrap
-    /// and internal state ops never arm it.
+    /// (`None`: never armed; `0`: disabled). The engine resolves it from
+    /// settings and arms it exactly when a completion lane exists (the
+    /// embedding's `on_background_cell` sink, or the in-process notice lane
+    /// a daemonless embedding with a wake registers); a cell's own `timeout`
+    /// argument replaces it. A cell that outlives it is detached, not
+    /// interrupted: the call returns early, the cell keeps running, and its
+    /// completion goes to `on_background_cell`. The runtime bootstrap and
+    /// internal state ops never arm it.
     pub cell_timeout_ms: Option<u64>,
     /// The session's shared cell wake: fires the detach on a user/inbox
     /// interrupt.
