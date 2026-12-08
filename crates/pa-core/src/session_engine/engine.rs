@@ -180,6 +180,7 @@ pub struct SessionEngine {
 /// model, captured at creation: the creation and every model switch build
 /// through [`SystemPromptInputs::build`], so only the model-dependent parts
 /// (the image-input line, the per-model prompt extras) change.
+#[allow(clippy::struct_excessive_bools)] // the session-kind flags mirror the prompt options
 struct SystemPromptInputs {
     settings: crate::settings::SettingsManager,
     /// Only the prompt fields: the replacement prompt, the appended
@@ -194,6 +195,10 @@ struct SystemPromptInputs {
     factory_child: Option<crate::prompts::FactoryChild>,
     refine_child: bool,
     daemonless: bool,
+    /// Whether the `python_repl` cell wait budget is armed for this session
+    /// (a completion lane exists): over-budget cells auto-background and
+    /// their completion notice wakes the session.
+    cell_wait_budget: bool,
     can_spawn: bool,
     agent_dir: PathBuf,
 }
@@ -220,6 +225,7 @@ impl SystemPromptInputs {
                 factory_child: self.factory_child,
                 refine_child: self.refine_child,
                 daemonless: self.daemonless,
+                cell_wait_budget: self.cell_wait_budget,
                 can_spawn: self.can_spawn,
             },
         );
@@ -573,12 +579,26 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         .await
         .map_err(|join| anyhow::anyhow!("websearch key resolve join failed: {join}"))?
     };
-    // The cell wait budget: daemon-backed sessions arm the settings default
-    // (60s, `0` disables); a cell that outlives it auto-backgrounds (it keeps
-    // running; its completion lands in the inbox). Daemonless sessions keep
-    // `await bash()` unbounded by design (#3523), so no budget arms there.
-    let cell_timeout_ms =
-        super::runtime_wiring::arm_cell_timeout_ms(config.daemonless, python_cell_timeout_ms);
+    // The background-cell lane: the embedding's own sink (the daemon worker
+    // admits the completion through its notice seam), or — for a daemonless
+    // embedding that registered the in-process notice lane (the print host's
+    // wake) — the same steering sink the bash completions ride, defaulted
+    // here (T-0328) so an auto-backgrounded cell's [cell-done] notice
+    // reaches the model instead of vanishing with no worker to admit it.
+    let on_background_cell = config.on_background_cell.clone().or_else(|| {
+        config.bash_notice_wake.as_ref().map(|wake| {
+            super::bash_notices::in_process_background_cell_sink(wake, &bash_notice_agent)
+        })
+    });
+    // The cell wait budget arms exactly when that lane exists: a cell that
+    // outlives it auto-backgrounds (it keeps running; its completion lands
+    // in the inbox or as a steered notice row). Daemonless embeddings with
+    // no lane at all keep #3523's unbounded cell — detaching there would
+    // drop the completion.
+    let cell_timeout_ms = super::runtime_wiring::arm_cell_timeout_ms(
+        on_background_cell.as_ref(),
+        python_cell_timeout_ms,
+    );
     // The session's cell wake: an embedding-supplied one (the daemon worker
     // fires it on user/inbox arrivals), else a private never-fired one.
     let cell_wake = config.cell_wake.clone().unwrap_or_default();
@@ -594,8 +614,8 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         session_artifact_dir,
         cell_timeout_ms,
         bash_await_timeout_ms,
-        cell_wake,
-        config.on_background_cell.clone(),
+        cell_wake.clone(),
+        on_background_cell,
         on_restore,
         config.on_background_work_settled.clone(),
         on_unavailable_skills,
@@ -681,6 +701,9 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         ),
         refine_child: config.refine_child,
         daemonless: config.daemonless,
+        // The daemonless cell-wait line must match the wiring: the
+        // budget arms only where a completion lane exists.
+        cell_wait_budget: cell_timeout_ms.is_some_and(|ms| ms > 0),
         can_spawn: config.rlm_subagent_host.is_some(),
         agent_dir: config.agent_dir.clone(),
     };

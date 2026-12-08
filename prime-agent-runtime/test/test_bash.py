@@ -16,7 +16,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
-from datetime import timezone
+from datetime import datetime, timezone
 from types import FunctionType, SimpleNamespace
 from unittest import mock
 
@@ -1521,6 +1521,67 @@ class BoundedAwaitTest(unittest.IsolatedAsyncioTestCase):
         # final result once the command finishes inside the window.
         result = await returned.handle
         self.assertEqual(result.exit_code, 0)
+
+    @mock.patch.object(bash_module, "_YIELD_AFTER_SECONDS", 0.3)
+    async def test_snapshot_liveness_delegates_to_the_live_handle(self):
+        # T-0328: a degraded await's snapshot used to freeze `running` at
+        # True and `exit_code` at None forever, so a polling loop spun past
+        # the command's own death. Both now read through the live handle.
+        self._wire_notices()
+        handle = bash("sleep 0.6; printf live")
+        snapshot = await handle
+        self.assertIsInstance(snapshot, bash_module.BashSnapshot)
+        self.assertTrue(snapshot.running)
+        self.assertIsNone(snapshot.exit_code)
+        # The polling loop the Terminal-Bench run spun forever: it must
+        # terminate once the group is reaped.
+        while snapshot.running:
+            await asyncio.sleep(0.05)
+        self.assertEqual(snapshot.exit_code, 0)
+        # The live readers populate from the finished command while the
+        # frozen `output` field keeps the snapshot-time text (empty here:
+        # the command printed only after the degrade).
+        self.assertEqual(snapshot.output, "")
+        self.assertIn("live", snapshot.output())
+        self.assertIn("live", snapshot.tail(1))
+        # Awaiting the snapshot awaits the handle: the finished result.
+        result = await snapshot
+        self.assertEqual(result.exit_code, 0)
+        self.assertIn("live", result.output)
+
+    @mock.patch.object(bash_module, "_YIELD_AFTER_SECONDS", 0.3)
+    async def test_snapshot_kill_delegates_to_the_live_handle(self):
+        self._wire_notices()
+        handle = bash("sleep 5")
+        snapshot = await handle
+        self.assertIsInstance(snapshot, bash_module.BashSnapshot)
+        snapshot.kill(grace=0.1)
+        await asyncio.wait_for(handle._wait_reaped(), timeout=5)
+        self.assertFalse(snapshot.running)
+
+    async def test_snapshot_without_a_handle_falls_back_to_its_stored_liveness(self):
+        # Unit-test construction without a handle: the snapshot-time value
+        # answers, and the delegated readers stay inert instead of raising.
+        frozen = bash_module.BashSnapshot(
+            output="partial",
+            duration=1.5,
+            result_time=datetime.now(timezone.utc),
+        )
+        self.assertTrue(frozen.running)
+        self.assertIsNone(frozen.exit_code)
+        self.assertIsNone(frozen.poll())
+        self.assertEqual(frozen.output, "partial")
+        self.assertEqual(frozen.output(), "partial")
+        self.assertEqual(frozen.tail(1), "partial")
+        with self.assertRaises(RuntimeError):
+            frozen.__await__()
+        finished = bash_module.BashSnapshot(
+            output="partial",
+            duration=1.5,
+            result_time=datetime.now(timezone.utc),
+            _running=False,
+        )
+        self.assertFalse(finished.running)
 
     async def test_bounded_await_returns_the_result_within_the_window(self):
         self._wire_notices()
