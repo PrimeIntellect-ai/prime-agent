@@ -1165,7 +1165,9 @@ async fn owned_bot(this: &SupervisorChildSessionsInner, selector: &str) -> Optio
 
 /// Refresh the selected bot rows against the live bot list; a failed read
 /// keeps the last snapshots, and a bot gone from a successful read was
-/// deleted — here, or by the TUI, the CLI, or another session.
+/// deleted — here, or by the TUI, the CLI, or another session. A read
+/// from no registry (`registry: false`) keeps them too: its empty list
+/// is a lost registry, not the children's absence.
 async fn refresh_bots(
     this: &Arc<SupervisorChildSessionsInner>,
     identity: &super::ParentIdentity,
@@ -1173,13 +1175,19 @@ async fn refresh_bots(
 ) {
     // A failed read keeps the last snapshots.
     let Ok(fresh) =
-        crate::agent_messaging::read_owned_bot_rows(&this.link, identity.session_id.as_deref())
+        crate::agent_messaging::read_owned_bot_list(&this.link, identity.session_id.as_deref())
             .await
     else {
         return;
     };
+    // No registry answered: the children are not known to be gone, so
+    // the empty list settles nothing.
+    if !fresh.registry {
+        return;
+    }
     for bot in bots.iter_mut() {
         match fresh
+            .bots
             .iter()
             .find(|row| row.get("botId") == bot.get("botId"))
         {

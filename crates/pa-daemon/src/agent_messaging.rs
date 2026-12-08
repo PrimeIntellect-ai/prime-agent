@@ -23,18 +23,33 @@ pub(crate) async fn owned_bot_rows(
     link: &SupervisorLink,
     owner_session_id: Option<&str>,
 ) -> Vec<Value> {
-    read_owned_bot_rows(link, owner_session_id)
+    read_owned_bot_list(link, owner_session_id)
         .await
+        .map(|list| list.bots)
         .unwrap_or_default()
 }
 
-/// [`owned_bot_rows`], with the failed read as an error.
-pub(crate) async fn read_owned_bot_rows(
+/// One `list_bots` answer: the owner's rows, and whether a registry
+/// answered. `registry: false` marks an empty list the supervisor
+/// served from no registry file, so the children are not known to be
+/// gone.
+pub(crate) struct OwnedBotList {
+    /// The owner's bot rows (`[]` when no bot was ever spawned).
+    pub bots: Vec<Value>,
+    /// `false` only when the supervisor answered from no registry file.
+    pub registry: bool,
+}
+
+/// [`OwnedBotList`], with the failed read as an error.
+pub(crate) async fn read_owned_bot_list(
     link: &SupervisorLink,
     owner_session_id: Option<&str>,
-) -> anyhow::Result<Vec<Value>> {
+) -> anyhow::Result<OwnedBotList> {
     let Some(owner) = owner_session_id else {
-        return Ok(Vec::new());
+        return Ok(OwnedBotList {
+            bots: Vec::new(),
+            registry: true,
+        });
     };
     let data = link
         .request_success(
@@ -42,11 +57,20 @@ pub(crate) async fn read_owned_bot_rows(
             std::time::Duration::from_secs(2),
         )
         .await?;
-    Ok(data
-        .get("bots")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default())
+    Ok(OwnedBotList {
+        bots: data
+            .get("bots")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        // An answer without the marker comes from a registry: only the
+        // no-registry path says `false`, so an older supervisor's plain
+        // empty list still reads as no bots.
+        registry: data
+            .get("registry")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+    })
 }
 
 /// One session's durable family identity: the ids its family references it
