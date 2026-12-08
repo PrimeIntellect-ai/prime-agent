@@ -141,9 +141,27 @@ struct CellRun {
     entries: Value,
     outcomes: Outcomes,
     wake_fires: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    wake_notify: std::sync::Arc<tokio::sync::Notify>,
 }
 
 impl CellRun {
+    /// Wait (event-driven, bounded) for the print lane's wake to fire at least once.
+    async fn wait_for_wake(&self, timeout: std::time::Duration) {
+        tokio::time::timeout(timeout, async {
+            loop {
+                let notified = self.wake_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.wake_fires.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("the backgrounded cell's completion never fired the print lane's wake");
+    }
+
     /// The session rows as JSON, re-read from the live engine so rows a
     /// follow-up prompt admits are visible.
     async fn entries(&self) -> Value {
@@ -202,6 +220,7 @@ async fn run_cells(
     let outcomes: Outcomes = std::sync::Arc::default();
     let sink = std::sync::Arc::clone(&outcomes);
     let wake_fires = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let wake_notify = std::sync::Arc::new(tokio::sync::Notify::new());
     // The embedding's wiring: the worker brings its own completion sink; the
     // print host brings only the kernel-notice wake (the engine defaults the
     // background-cell sink onto that lane).
@@ -215,9 +234,11 @@ async fn run_cells(
         }
         Embedding::DaemonlessPrint => {
             let fires = std::sync::Arc::clone(&wake_fires);
+            let notify = std::sync::Arc::clone(&wake_notify);
             let print_wake: pa_core::session_engine::bash_notices::BashNoticeWake =
                 std::sync::Arc::new(move || {
                     fires.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    notify.notify_waiters();
                 });
             (true, None, Some(print_wake))
         }
@@ -290,6 +311,7 @@ async fn run_cells(
         entries,
         outcomes,
         wake_fires,
+        wake_notify,
     }
 }
 
@@ -443,16 +465,14 @@ print('CELL_END_MARK')", "timeout": 2 }),
         started.elapsed()
     );
 
+    assert!(
+        run.engine.has_background_cells(),
+        "detached cell must keep has_background_cells() true until completion settles"
+    );
+
     // The detached cell's completion rides the in-process lane: its wake
     // fires when the cell settles (bounded by the 30s sleep).
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
-    while run.wake_fires.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the backgrounded cell's completion never fired the print lane's wake"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+    run.wait_for_wake(std::time::Duration::from_secs(40)).await;
 }
 
 /// The print lane delivers an auto-backgrounded cell's completion: the wake
@@ -481,18 +501,20 @@ print('lane-after')", "timeout": 1 }),
     assert_eq!(status, "ok", "{text}");
     assert!(text.contains("auto-backgrounded"), "{text}");
 
+    assert!(
+        run.engine.has_background_cells(),
+        "detached cell must keep has_background_cells() true while sleeping"
+    );
+
     // The completion (3s, past the prompt's end) fires the lane's wake...
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    while run.wake_fires.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the backgrounded cell's completion never fired the print lane's wake"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+    run.wait_for_wake(std::time::Duration::from_secs(15)).await;
     // ...and its [cell-done] row admits on the next prompt.
     run.provider.push_text_turn("collect the notice");
     run.prompt("collect the notice").await;
+    assert!(
+        !run.engine.has_background_cells(),
+        "has_background_cells() must clear once the detached cell completes"
+    );
     let entries = run.entries().await;
     let text = serde_json::to_string(&entries).expect("entries json");
     assert!(text.contains("cell_completed"), "{text}");

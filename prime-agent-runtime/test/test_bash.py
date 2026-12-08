@@ -1541,13 +1541,27 @@ class BoundedAwaitTest(unittest.IsolatedAsyncioTestCase):
         # The live readers populate from the finished command while the
         # frozen `output` field keeps the snapshot-time text (empty here:
         # the command printed only after the degrade).
+        self.assertIs(type(snapshot.output), str)
         self.assertEqual(snapshot.output, "")
-        self.assertIn("live", snapshot.output())
+        self.assertIn("live", snapshot.handle.output())
         self.assertIn("live", snapshot.tail(1))
         # Awaiting the snapshot awaits the handle: the finished result.
         result = await snapshot
         self.assertEqual(result.exit_code, 0)
         self.assertIn("live", result.output)
+
+    @mock.patch.object(bash_module, "_YIELD_AFTER_SECONDS", 0.3)
+    async def test_snapshot_output_is_plain_str_and_dill_serializable(self):
+        import dill
+
+        self._wire_notices()
+        handle = bash("printf snapshot-text; sleep 0.6")
+        snapshot = await handle
+        self.assertIsInstance(snapshot, bash_module.BashSnapshot)
+        self.assertIs(type(snapshot.output), str)
+        text = snapshot.output
+        self.assertEqual(dill.loads(dill.dumps(text)), text)
+        await handle
 
     @mock.patch.object(bash_module, "_YIELD_AFTER_SECONDS", 0.3)
     async def test_snapshot_kill_delegates_to_the_live_handle(self):
@@ -1570,8 +1584,8 @@ class BoundedAwaitTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(frozen.running)
         self.assertIsNone(frozen.exit_code)
         self.assertIsNone(frozen.poll())
+        self.assertIs(type(frozen.output), str)
         self.assertEqual(frozen.output, "partial")
-        self.assertEqual(frozen.output(), "partial")
         self.assertEqual(frozen.tail(1), "partial")
         with self.assertRaises(RuntimeError):
             frozen.__await__()

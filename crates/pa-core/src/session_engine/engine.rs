@@ -1141,6 +1141,17 @@ impl SessionEngine {
             .is_some_and(|manager| manager.has_background_work())
     }
 
+    /// Whether the session's kernel has live backgrounded Python cells:
+    /// detached cells whose terminal outcome is not yet admitted (the
+    /// provisioner-level count, so a replacement manager cannot hide an
+    /// older pending notice).
+    #[must_use]
+    pub fn has_background_cells(&self) -> bool {
+        self.kernel_provisioner_weak()
+            .upgrade()
+            .is_some_and(|provisioner| provisioner.pending_detached_completions() > 0)
+    }
+
     /// Expand a `/skill:<name>` submission into its `<skill>` block for
     /// the accepted-turn row (TS `_expandSkillCommand`; the row the daemon
     /// emits before admission must match the text the model turn

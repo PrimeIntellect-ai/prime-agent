@@ -399,51 +399,24 @@ class BashResult:
         return False
 
 
-class _SnapshotOutput(str):
-    """The snapshot-time output text, callable for the live handle's read.
-
-    `BashSnapshot.output` must stay a string — the tool result shows it, the
-    system prompt teaches it, and the frozen dataclass field keeps repr and
-    equality — while `snapshot.output()` must read the live buffer the way
-    `BashHandle.output()` does. A dataclass field and a method cannot share
-    one name, so the field's value is this str subclass: reading it yields
-    the frozen text, calling it delegates to the handle (the frozen text
-    again when the snapshot carries no handle).
-    """
-
-    __slots__ = ("_handle",)
-
-    _handle: "BashHandle | None"
-
-    def __new__(cls, text: str, handle: "BashHandle | None") -> "_SnapshotOutput":
-        output = super().__new__(cls, text)
-        output._handle = handle
-        return output
-
-    def __call__(self) -> str:
-        if self._handle is None:
-            return str(self)
-        return self._handle.output()
-
-
 @dataclass(frozen=True)
 class BashSnapshot:
     """A degraded await's live view of its still-running command
     (`BashHandle.__await__`).
 
-    `r.output` is the output so far at the snapshot moment, `r.duration` the
-    command's elapsed running time then, and `r.result_time` (UTC) the
-    wall-clock moment the snapshot was taken, so repeated snapshots show the
-    elapsed growing. Everything else is live: `r.running`, `r.exit_code`,
-    `r.poll()`, `r.output()`, `r.tail()`, `r.kill()`, and `await r` all
-    delegate to `r.handle`, so a polling loop (`while r.running: await
-    asyncio.sleep(...)`) observes the command finish instead of spinning
-    forever on the frozen snapshot-time liveness (T-0328). The delegated
-    public readers keep the handle's notice contract: a read of the finished
-    result from a live cell counts as consumed and withdraws the [bash-done]
-    notice, exactly like the same read on the handle itself. `r.handle` is
-    the live handle: collect the final result on the [bash-done]
-    notification. The repr carries the background directive so a
+    `r.output` is the plain `str` output so far at the snapshot moment
+    (pickle/dill-safe without retaining a live handle), `r.duration` is the
+    command's elapsed running time then, and `r.result_time` (UTC) is the
+    wall-clock moment the snapshot was taken. Live delegation stays on
+    `r.running`, `r.exit_code`, `r.poll()`, `r.tail()`, `r.kill()`, and
+    `await r` (plus `r.handle.output()` for the live output buffer), so a
+    polling loop (`while r.running: await asyncio.sleep(...)`) observes the
+    command finish instead of spinning forever on frozen snapshot liveness.
+    The delegated public readers keep the handle's notice contract: a read of
+    the finished result from a live cell counts as consumed and withdraws the
+    [bash-done] notice, exactly like the same read on the handle itself.
+    `r.handle` is the live handle: collect the final result on the
+    [bash-done] notification. The repr carries the background directive so a
     bare-expression await states it in the tool result.
     """
 
@@ -455,12 +428,6 @@ class BashSnapshot:
     # built without a handle (unit tests); with one, the handle's live
     # group liveness is the truth.
     _running: bool = True
-
-    def __post_init__(self) -> None:
-        # Wrap the snapshot-time text so `output()` delegates on every
-        # construction path (the degrade reads the internal buffer, unit
-        # tests may pass a plain string); the value itself is unchanged.
-        object.__setattr__(self, "output", _SnapshotOutput(self.output, self.handle))
 
     @property
     def running(self) -> bool:
