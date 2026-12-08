@@ -183,12 +183,13 @@ impl HeadlessAutonomous {
             return Ok(true);
         };
         if boundary.retry_cancel().is_cancelled() {
-            return Ok(true);
+            return Ok(false);
         }
         if let Some(text) = self.follow_up_text(&message).await {
-            let _ = boundary
+            let continued = boundary
                 .admit_continuation(engine, model, api_key, &text)
                 .await?;
+            return Ok(continued);
         }
         Ok(true)
     }

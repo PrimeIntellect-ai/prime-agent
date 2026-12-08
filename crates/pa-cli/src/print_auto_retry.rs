@@ -295,14 +295,24 @@ impl PrintRetryCancel {
     /// when the cancel signal trips, so a Ctrl-C cancels the wait
     /// immediately.
     async fn wait(&self, delay: std::time::Duration) -> bool {
+        if self.is_cancelled() {
+            return false;
+        }
         self.in_retry_wait.store(true, Ordering::SeqCst);
         let signal = self.signal();
         let completed = tokio::select! {
             () = tokio::time::sleep(delay) => true,
             () = signal.aborted() => false,
         };
-        self.in_retry_wait.store(false, Ordering::SeqCst);
-        completed
+        // Claim back `in_retry_wait` atomically: if the Ctrl-C watcher already
+        // swapped it to `false` between timer expiry and here, treat the wait
+        // as cancelled and ensure the abort signal is tripped so no retry starts.
+        let still_owned = self.in_retry_wait.swap(false, Ordering::SeqCst);
+        if !still_owned {
+            self.controller.abort();
+            return false;
+        }
+        completed && !self.is_cancelled()
     }
 
     /// Arm the process-wide Ctrl-C watcher for the print run. Outside a
@@ -321,8 +331,8 @@ impl PrintRetryCancel {
                 if !cancel.in_retry_wait.swap(false, Ordering::SeqCst) {
                     std::process::exit(130);
                 }
-                agent.abort();
                 cancel.controller.abort();
+                agent.abort();
             }
         });
     }
@@ -568,5 +578,29 @@ mod tests {
             ],
             "both initial and retry attempts must stay on the image-routed model"
         );
+    }
+
+    #[tokio::test]
+    async fn wait_returns_false_when_ctrl_c_claims_retry_wait_before_timer_clears_it() {
+        let cancel = Arc::new(PrintRetryCancel::new());
+        let watcher = Arc::clone(&cancel);
+        let waiter =
+            tokio::spawn(async move { watcher.wait(std::time::Duration::from_millis(60)).await });
+        // Wait until `in_retry_wait` is armed, then claim it the way `arm_ctrl_c`
+        // does WITHOUT aborting the controller yet — simulating the race where
+        // Ctrl-C claims the flag right around timer completion.
+        for _ in 0..50 {
+            if cancel.in_retry_wait.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        assert!(cancel.in_retry_wait.swap(false, Ordering::SeqCst));
+        let completed = waiter.await.expect("wait task completes");
+        assert!(
+            !completed,
+            "claiming in_retry_wait must prevent wait() from starting another retry"
+        );
+        assert!(cancel.is_cancelled());
     }
 }
