@@ -309,6 +309,11 @@ impl SessionEngine for AgentSessionEngine {
 
     /// The non-silent record of a revived session's model falling back.
     fn model_fallback_message(&self) -> Option<String> {
+        // An explicit model selection (a /model switch or a create flag)
+        // supersedes the startup fallback: the user has moved on.
+        if self.current_selection().model.is_some() {
+            return None;
+        }
         let decision = self
             .restored_model
             .lock()
