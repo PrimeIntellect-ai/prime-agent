@@ -89,10 +89,18 @@ impl Inner {
                     bytes: fields.get("bytes").and_then(Value::as_u64).unwrap_or(0),
                     path: cfg.path.clone(),
                 };
+                // The MAC anchor: the file identity the kernel's completed
+                // capture left at the payload path (a symlink-free stat that
+                // cannot stall). Every later MAC commit — including the
+                // dispose flush's owed retry — signs only bytes with this
+                // identity, so a swap that lands after the capture never
+                // earns a sidecar.
+                let anchor = snapshot_mac::payload_identity(&cfg.path).ok();
                 // The commit sequence: the arm may only run while no LATER capture has committed.
                 let capture_sequence = {
                     let mut g = lock(&self.guarded);
                     g.capture_sequence += 1;
+                    g.captured_payload_identity = anchor;
                     g.capture_sequence
                 };
                 // The MAC commits BEFORE the freshness memo arms, and the
@@ -257,6 +265,9 @@ impl Inner {
         let manifest_path = cfg.manifest_path.clone();
         let max_payload_bytes = cfg.max_bytes.unwrap_or(DEFAULT_SNAPSHOT_MAX_BYTES);
         let session_id = self.options.session_id.clone().unwrap_or_default();
+        // The anchor the kernel's last completed capture left: this commit
+        // (or the dispose flush's owed retry) signs only those bytes.
+        let expected_identity = lock(&self.guarded).captured_payload_identity;
         let inner = Arc::clone(self);
         let written = tokio::time::timeout(
             MAC_COMMIT_TIMEOUT,
@@ -270,6 +281,7 @@ impl Inner {
                     &session_id,
                     &payload_path,
                     max_payload_bytes,
+                    expected_identity,
                 )?;
                 let manifest_stat = manifest_stat_of(&manifest_path);
                 std::io::Result::Ok((payload_stat, manifest_stat))
@@ -1049,6 +1061,58 @@ mod tests {
             .inner
             .acquire_snapshot_mac_lock_bounded(Duration::from_millis(50))
             .expect("a free lock acquires immediately");
+    }
+
+    #[tokio::test]
+    async fn a_mac_commit_signs_only_the_last_captures_bytes() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let options = crate::kernel::shared::KernelManagerOptions {
+            snapshot: Some(crate::kernel::shared::KernelSnapshotConfig {
+                path: crate::kernel::state_snapshot::snapshot_path_in(dir.path()),
+                manifest_path: crate::kernel::state_snapshot::manifest_path_in(dir.path()),
+                max_bytes: None,
+                max_variable_bytes: None,
+                debounce_ms: None,
+            }),
+            snapshot_mac_key: Some(dir.path().join("mac.key")),
+            session_id: Some("anchor-test".to_string()),
+            ..crate::kernel::shared::KernelManagerOptions::default()
+        };
+        let manager = super::super::ReplKernelManager::new(options);
+        let cfg = manager
+            .inner
+            .options
+            .snapshot
+            .clone()
+            .expect("snapshot config");
+
+        // The kernel's completed capture leaves these bytes at the path.
+        std::fs::write(&cfg.path, b"captured bytes").expect("write payload");
+        let anchor = snapshot_mac::payload_identity(&cfg.path).expect("capture anchor");
+        lock(&manager.inner.guarded).captured_payload_identity = Some(anchor);
+        let stats = manager.inner.commit_snapshot_mac(&cfg).await;
+        assert!(
+            stats.is_some(),
+            "the anchored commit signs the captured bytes"
+        );
+        let key_path = dir.path().join("mac.key");
+        snapshot_mac::authenticate_snapshot(&key_path, "anchor-test", &cfg.path, TEST_PAYLOAD_CAP)
+            .expect("the anchored commit verifies");
+
+        // A swap after the capture (here: the dispose flush's owed retry,
+        // which follows no fresh capture) must NOT earn a sidecar: the
+        // replaced file's identity no longer matches the anchor.
+        std::fs::write(&cfg.path, b"attacker bytes").expect("swap payload");
+        let refused = manager.inner.commit_snapshot_mac(&cfg).await;
+        assert!(
+            refused.is_none(),
+            "a MAC commit without a fresh capture must refuse swapped bytes"
+        );
+        let stderr = manager.kernel_stderr();
+        assert!(
+            stderr.contains("replaced"),
+            "the refusal is diagnosable: {stderr}"
+        );
     }
 
     #[test]
