@@ -401,37 +401,93 @@ class BashResult:
 
 @dataclass(frozen=True)
 class BashSnapshot:
-    """A degraded await's still-running snapshot (`BashHandle.__await__`).
+    """A degraded await's live view of its still-running command
+    (`BashHandle.__await__`).
 
-    `r.output`/`r.exit_code` read like a BashResult's — output so far and
-    None while running — and `r.running` is True. `r.duration` is the
-    command's elapsed running time at `r.result_time` (UTC), the wall-clock
-    moment the snapshot was taken, so repeated snapshots show the elapsed
-    growing. `r.handle` is the live handle: collect the final result on the
-    completion notice. The snapshot itself is not awaitable (that was
-    #3076's rejected wrapper shape), and its repr carries the background
-    directive so a bare-expression await states it in the tool result.
+    `r.output` is the plain `str` output so far at the snapshot moment
+    (pickle/dill-safe without retaining a live handle), `r.duration` is the
+    command's elapsed running time then, and `r.result_time` (UTC) is the
+    wall-clock moment the snapshot was taken. Live delegation stays on
+    `r.running`, `r.exit_code`, `r.poll()`, `r.tail()`, `r.kill()`, and
+    `await r` (plus `r.handle.output()` for the live output buffer), so a
+    polling loop (`while r.running: await asyncio.sleep(...)`) observes the
+    command finish instead of spinning forever on frozen snapshot liveness.
+    The delegated public readers keep the handle's notice contract: a read of
+    the finished result from a live cell counts as consumed and withdraws the
+    [bash-done] notice, exactly like the same read on the handle itself.
+    `r.handle` is the live handle: collect the final result on the
+    [bash-done] notification. The repr carries the background directive so a
+    bare-expression await states it in the tool result.
     """
 
     output: str
-    exit_code: None
-    running: bool
     duration: float
     result_time: datetime
-    handle: "BashHandle"
+    handle: "BashHandle | None" = None
+    # Snapshot-time liveness: answers `running` only when the snapshot was
+    # built without a handle (unit tests); with one, the handle's live
+    # group liveness is the truth.
+    _running: bool = True
+
+    @property
+    def running(self) -> bool:
+        """Live group liveness of the underlying command through the handle,
+        or the snapshot-time value when no handle is attached."""
+        if self.handle is not None:
+            return self.handle.running
+        return self._running
+
+    @property
+    def exit_code(self) -> int | None:
+        """The finished command's exit code, or None while it still runs
+        (and for snapshots built without a handle): the handle's poll()
+        decides, so this flips from None the moment the result settles."""
+        result = self.poll()
+        return result.exit_code if result is not None else None
+
+    def poll(self) -> "BashResult | None":
+        """The handle's poll(): the final `BashResult` once the command
+        finished, None while it runs (and without a handle)."""
+        if self.handle is None:
+            return None
+        return self.handle.poll()
+
+    def tail(self, n: int = 50) -> str:
+        """The handle's tail(): the last `n` lines of the live output (of
+        the frozen text when no handle is attached)."""
+        if self.handle is None:
+            return "\n".join(self.output.splitlines()[-n:])
+        return self.handle.tail(n)
+
+    def kill(self, sig: int = signal.SIGTERM, grace: float = 5.0) -> None:
+        """The handle's kill(): signal the process group; a no-op without a
+        handle or once the group is already reaped."""
+        if self.handle is not None:
+            self.handle.kill(sig, grace=grace)
+
+    def __await__(self) -> Generator[Any, None, "BashResult | BashSnapshot"]:
+        """Awaiting the snapshot awaits its handle: a later await of a
+        degraded handle only waits — bounded by the yield window while the
+        command still runs, the final `BashResult` once it finished — never
+        the kill-on-cancel of a first await."""
+        if self.handle is None:
+            raise RuntimeError("cannot await a BashSnapshot without a live handle")
+        return self.handle.__await__()
 
     def directive(self) -> str:
         """The model-facing note for this snapshot: elapsed, result time,
         and the end-the-turn directive, in the stderr note's exact wording."""
+        pid = self.handle._pid if self.handle is not None else "unknown"
         return (
             f"bash: still running after {self.duration:g}s "
-            f"(pid {self.handle._pid}, snapshot at "
+            f"(pid {pid}, snapshot at "
             f"{self.result_time.strftime('%Y-%m-%dT%H:%M:%SZ')}). {_DEGRADE_DIRECTIVE}"
         )
 
     def __repr__(self) -> str:
+        pid = self.handle._pid if self.handle is not None else None
         return (
-            f"<BashSnapshot running pid={self.handle._pid} "
+            f"<BashSnapshot running pid={pid} "
             f"after {self.duration:g}s at "
             f"{self.result_time.strftime('%Y-%m-%dT%H:%M:%SZ')}: {_DEGRADE_DIRECTIVE}>"
         )
@@ -1387,8 +1443,6 @@ class BashHandle:
         must keep alive."""
         return BashSnapshot(
             output=self._buffer.text(),
-            exit_code=None,
-            running=True,
             duration=time.monotonic() - self._started,
             result_time=datetime.now(timezone.utc),
             handle=self,

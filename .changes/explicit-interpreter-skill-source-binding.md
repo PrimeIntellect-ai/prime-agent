@@ -1,1 +1,0 @@
-- Bound kernel Python skill bootstrap and readiness probing to each selected skill's `package_path` source so `PRIME_AGENT_KERNEL_PYTHON` cannot silently substitute an unrelated installed package with the same import name.

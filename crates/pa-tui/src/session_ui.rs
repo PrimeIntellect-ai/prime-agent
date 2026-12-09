@@ -187,6 +187,17 @@ pub(crate) struct SessionUi {
     /// The transcript index of the last `note` status row: consecutive
     /// notes rewrite it in place; any later entry invalidates it.
     last_status_index: Option<usize>,
+    /// True once `/settings` committed a theme change or `/reload` applied a
+    /// theme so a delayed startup theme resolution never overwrites the user's
+    /// choice.
+    pub(crate) theme_override_applied: bool,
+    /// True while `/settings` is actively previewing a candidate theme in the
+    /// submenu (cleared on `RestoreTheme`, `Cancel`, or committed `Change`).
+    pub(crate) theme_preview_active: bool,
+    /// Startup custom theme that landed while the user was previewing another
+    /// theme in `/settings`: applied if they cancel/restore without committing,
+    /// discarded if they commit a new theme.
+    pub(crate) pending_startup_theme: Option<crate::theme::LoadedTheme>,
     show_images: bool,
     fullscreen_mouse: bool,
     speed_display_enabled: bool,

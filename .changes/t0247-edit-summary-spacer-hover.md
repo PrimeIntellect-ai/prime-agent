@@ -1,1 +1,0 @@
-- Excluded the blank spacer row above a Python tool card's edit summary from the diff-toggle click target.

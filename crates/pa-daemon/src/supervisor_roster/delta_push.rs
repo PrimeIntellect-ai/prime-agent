@@ -1048,3 +1048,81 @@ async fn settled_child_outcome_republishes_after_supervisor_restart_and_worker_r
     let _ = stop2_tx.send(());
     server2.await.unwrap();
 }
+
+#[tokio::test]
+async fn roster_delta_and_pull_stamp_descriptor_telemetry_disabled_only_when_true() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let supervisor = std::sync::Arc::new(supervisor_with_registered_worker(dir.path()).await);
+    let off_resident = supervisor
+        .registry
+        .get("w-delta")
+        .await
+        .expect("off worker");
+
+    let mut on_desc = off_resident.descriptor.lock().await.clone();
+    on_desc.worker_id = "w-on".to_string();
+    on_desc.root_active_session_id = "a-on".to_string();
+    on_desc.authentication_token = "tok-on".to_string();
+    on_desc.telemetry_disabled = None;
+    let on_resident =
+        ResidentWorker::new("w-on".to_string(), on_desc, dir.path().join("w-on.json"));
+    supervisor
+        .registry
+        .insert(std::sync::Arc::clone(&on_resident))
+        .await;
+
+    let resp = supervisor
+        .handle_worker_roster_delta(
+            "d-off",
+            "worker_roster_delta",
+            WorkerRosterDelta {
+                worker_token: "delta-token".to_string(),
+                summary: json!({
+                    "activeSessionId": "a-delta",
+                    "sessionId": "s-off",
+                    "activity": "idle",
+                }),
+                removed: Vec::new(),
+                sequence: Some(1),
+                worker_instance_id: Some("inst-1".to_string()),
+            },
+        )
+        .await;
+    assert!(resp.success);
+    let off_entry = supervisor
+        .roster
+        .lock()
+        .unwrap()
+        .by_active_session_id("a-delta")
+        .cloned()
+        .expect("off entry present");
+    assert_eq!(off_entry.summary["telemetryDisabled"], true);
+
+    let on_entry = supervisor
+        .write_roster_summary_for_resident(
+            &on_resident,
+            &json!({
+                "activeSessionId": "a-on",
+                "sessionId": "s-on",
+                "activity": "idle",
+            }),
+        )
+        .await
+        .expect("on entry written");
+    assert!(on_entry.summary.get("telemetryDisabled").is_none());
+
+    let off_pulled = supervisor
+        .write_roster_summary_for_resident(
+            &off_resident,
+            &json!({
+                "activeSessionId": "a-delta",
+                "sessionId": "s-off",
+                "activity": "idle",
+                "workerInstanceId": "inst-1",
+                "rosterDeltaSequence": 2,
+            }),
+        )
+        .await
+        .expect("off pull written");
+    assert_eq!(off_pulled.summary["telemetryDisabled"], true);
+}

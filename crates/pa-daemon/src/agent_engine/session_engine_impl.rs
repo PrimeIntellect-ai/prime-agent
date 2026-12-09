@@ -309,6 +309,11 @@ impl SessionEngine for AgentSessionEngine {
 
     /// The non-silent record of a revived session's model falling back.
     fn model_fallback_message(&self) -> Option<String> {
+        // An explicit model selection (a /model switch or a create flag)
+        // supersedes the startup fallback: the user has moved on.
+        if self.current_selection().model.is_some() {
+            return None;
+        }
         let decision = self
             .restored_model
             .lock()
@@ -1010,12 +1015,15 @@ impl SessionEngine for AgentSessionEngine {
 
     /// An agent message from one of this session's children arrived: the
     /// registry records it so the child's no-reply notice is withheld.
-    fn mark_child_reply(&self, child_active_session_id: &str) {
+    fn mark_child_reply(&self, child_active_session_id: &str, child_session_id: Option<&str>) {
         if let Some(children) = &self.children {
             let children = Arc::clone(children);
             let child = child_active_session_id.to_string();
+            let durable = child_session_id.map(str::to_string);
             self.runtime.spawn(async move {
-                children.mark_replied(&child).await;
+                children
+                    .mark_replied_with_session(&child, durable.as_deref())
+                    .await;
             });
         }
     }

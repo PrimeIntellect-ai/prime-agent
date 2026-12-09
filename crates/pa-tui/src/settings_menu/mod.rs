@@ -706,6 +706,22 @@ impl SettingsMenu {
         }
     }
 
+    /// Update one row's displayed `current` value by row id (used to roll back
+    /// a menu row when persisting a submenu choice fails).
+    pub(crate) fn set_row_current(&mut self, id: &str, value: impl Into<String>) {
+        if let Some(row) = self.rows.iter_mut().find(|row| row.id == id) {
+            row.current = value.into();
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn row_current(&self, id: &str) -> Option<&str> {
+        self.rows
+            .iter()
+            .find(|row| row.id == id)
+            .map(|row| row.current.as_str())
+    }
+
     /// Switch to a tab: a pure focus move, nothing resets.
     fn switch_tab(&mut self, tab: usize) {
         self.tab = tab;
