@@ -663,7 +663,11 @@ impl Worker {
             .unwrap_or_default();
         // TS `worker_auth` validation: token, generation, pid, socket path are
         // mandatory; instance and process-start ids only checked when present.
-        if token.is_empty() || token != self.config.token {
+        // Constant-time: a plain `!=` bails at the first differing byte,
+        // leaking a token prefix through response timing.
+        if token.is_empty()
+            || !crate::peer::constant_time_eq(token.as_bytes(), self.config.token.as_bytes())
+        {
             return Err(anyhow!("Worker authentication failed"));
         }
         if payload

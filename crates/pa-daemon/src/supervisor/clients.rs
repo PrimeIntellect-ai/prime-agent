@@ -11,9 +11,45 @@ use super::{
     DAEMON_SCHEMA_REVISION, ROUTE_TIMEOUT_MS, UPDATE_PREPARING_MESSAGE,
 };
 
+use tokio::io::AsyncBufRead;
+
 /// TS `OWNED_WORKER_DISCONNECT_GRACE_MS`: how long a client-owned worker
 /// keeps running after its owner's last connection closes.
 const OWNED_WORKER_DISCONNECT_GRACE: Duration = Duration::from_secs(30);
+
+/// The most bytes one client command line may hold, newline included: the
+/// worker plane's private-frame header cap. A client that streams bytes
+/// without a newline (or one oversized line) is dropped at this bound
+/// instead of growing the connection's memory without limit.
+const MAX_CLIENT_LINE_BYTES: usize = 1024 * 1024;
+
+/// Read one newline-terminated command line into `line`, bounded: the
+/// buffer never grows past `MAX_CLIENT_LINE_BYTES` plus one reader chunk,
+/// so a newline-free stream cannot grow memory without limit. The caller
+/// treats a line longer than `MAX_CLIENT_LINE_BYTES` as a protocol
+/// violation and closes the connection.
+async fn read_client_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    line: &mut Vec<u8>,
+) -> std::io::Result<usize> {
+    loop {
+        let available = match reader.fill_buf().await {
+            Ok(available) => available,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let eof = available.is_empty();
+        let (newline, used) = match available.iter().position(|&byte| byte == b'\n') {
+            Some(index) => (true, index + 1),
+            None => (false, available.len()),
+        };
+        line.extend_from_slice(&available[..used]);
+        reader.consume(used);
+        if newline || eof || line.len() > MAX_CLIENT_LINE_BYTES {
+            return Ok(line.len());
+        }
+    }
+}
 
 async fn write_line<W: AsyncWriteExt + Unpin>(writer: &mut W, value: &Value) -> Result<usize> {
     let mut line = serde_json::to_string(value)?;
@@ -179,12 +215,13 @@ impl Supervisor {
         let served: Result<()> = 'serve: loop {
             tokio::select! {
                 biased;
-                read = reader.read_until(b'\n', &mut line), if dispatch_slots.available_permits() > 0 => {
+                read = read_client_line(&mut reader, &mut line), if dispatch_slots.available_permits() > 0 => {
                     let Ok(read) = read else { break 'serve Ok(()) };
                     // At end of stream, bytes a cancelled read took are still
                     // buffered: they are the client's last command, even
                     // without its newline. The next read finds `line` empty.
-                    if read == 0 && line.is_empty() {
+                    // An over-limit line is a protocol violation: drop it.
+                    if read == 0 || line.len() > MAX_CLIENT_LINE_BYTES {
                         break 'serve Ok(());
                     }
                     let Ok(line) = String::from_utf8(std::mem::take(&mut line)) else {
@@ -1283,6 +1320,54 @@ mod tests {
     #[cfg(unix)]
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn client_line_reads_are_bounded_and_keep_their_newlines() {
+        let command = br#"{"type":"command","id":"a"}"#;
+        let mut reader = BufReader::new(&command[..]);
+        let mut line = Vec::new();
+        let read = read_client_line(&mut reader, &mut line)
+            .await
+            .expect("bounded read");
+        assert_eq!(read, command.len());
+        assert_eq!(line, command.to_vec());
+        line.clear();
+        let read = read_client_line(&mut reader, &mut line)
+            .await
+            .expect("bounded read at eof");
+        assert_eq!(read, 0, "a drained stream reads zero, not a hang");
+        let mut reader = BufReader::new(&b"{\"a\"}\nnext"[..]);
+        let mut line = Vec::new();
+        read_client_line(&mut reader, &mut line)
+            .await
+            .expect("bounded read");
+        assert_eq!(line, b"{\"a\"}\n".to_vec());
+        line.clear();
+        read_client_line(&mut reader, &mut line)
+            .await
+            .expect("bounded read of the torn tail");
+        assert_eq!(line, b"next".to_vec());
+    }
+
+    #[tokio::test]
+    async fn a_newline_free_client_flood_is_capped_not_unbounded() {
+        let flood = vec![b'x'; MAX_CLIENT_LINE_BYTES + 4096];
+        let mut reader = BufReader::new(&flood[..]);
+        let mut line = Vec::new();
+        let read = read_client_line(&mut reader, &mut line)
+            .await
+            .expect("bounded read");
+        assert!(
+            read > MAX_CLIENT_LINE_BYTES,
+            "the capped read must report the over-limit line"
+        );
+        assert!(
+            line.len() <= MAX_CLIENT_LINE_BYTES + 4096,
+            "the read stopped at the cap plus one buffer chunk: {}",
+            line.len()
+        );
+        assert!(!line.contains(&b'\n'));
+    }
 
     /// A response-write failure can retire the serve loop while an accepted
     /// shutdown task has not claimed its owner yet. Keep the receiver alive

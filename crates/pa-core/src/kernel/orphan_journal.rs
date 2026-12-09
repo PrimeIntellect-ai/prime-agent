@@ -172,8 +172,11 @@ pub fn is_orphan_process_identity_current(orphan: &ActiveOrphanProcess) -> bool 
 
 fn should_reap(orphan: &ActiveOrphanProcess) -> bool {
     match orphan.process_start_id {
-        // Identity-free records: POSIX keeps the best-effort kill.
-        None => true,
+        // Fail safe: without a start identity the bare pid may have been
+        // recycled to an unrelated process (and `kill_process_group_or_pid`
+        // takes the whole `taskkill /T` tree on Windows), so the record is
+        // skipped and left to its owner's own cleanup instead of signaled.
+        None => false,
         Some(_) => is_orphan_process_identity_current(orphan),
     }
 }
@@ -260,12 +263,12 @@ mod tests {
     }
 
     /// The worker reap's journal-clearing rule for the records a live-reap
-    /// e2e cannot stage: a dead pid journaled identity-free (the kill is
-    /// attempted; whether it fails or hits a reused pid, a blind retry is
-    /// unsafe, so the journal is spent) and the same pid journaled with a
-    /// stale identity (the start-id check never reaps a reused pid).
+    /// e2e cannot stage: a live pid journaled identity-free (the kill is
+    /// never attempted - a blind retry is unsafe, so the journal is spent)
+    /// and a dead pid journaled with a stale identity (the start-id check
+    /// never reaps a reused pid).
     #[test]
-    fn worker_reap_spends_stale_and_identity_free_records() {
+    fn worker_reap_spends_stale_records_but_spares_identity_free_pids() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("w.orphans.jsonl");
         let owner = i64::from(std::process::id());
@@ -275,13 +278,10 @@ mod tests {
             .expect("spawn short-lived child");
         let dead_pid = child.id() as i32;
         let _ = child.wait();
-        let identity_free = json!({
-            "version": 1,
-            "pid": dead_pid,
-            "ownerPid": owner,
-            "active": true,
-            "recordedAt": iso8601_now(),
-        });
+        let mut identity_free_shell = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn identity-free shell");
         let stale_identity = json!({
             "version": 1,
             "pid": dead_pid,
@@ -290,7 +290,17 @@ mod tests {
             "processStartId": "proc:1",
             "recordedAt": iso8601_now(),
         });
-        for record in [identity_free, stale_identity] {
+        // No processStartId: the pid may have been recycled to an unrelated
+        // process, so the reaper must skip the record instead of signaling
+        // the bare number.
+        let identity_free = json!({
+            "version": 1,
+            "pid": i64::from(identity_free_shell.id()),
+            "ownerPid": owner,
+            "active": true,
+            "recordedAt": iso8601_now(),
+        });
+        for record in [stale_identity, identity_free] {
             // Separate sweeps: the reader retains only the latest row per pid.
             std::fs::write(&path, format!("{record}\n")).expect("write journal");
             let active = read_active_orphan_processes(&path, owner).expect("read journal");
@@ -305,5 +315,14 @@ mod tests {
                 "the journal is spent, not kept for a blind retry"
             );
         }
+        let alive = identity_free_shell
+            .try_wait()
+            .expect("poll the spared shell");
+        assert!(
+            alive.is_none(),
+            "an identity-free record must never be killed by its bare pid"
+        );
+        let _ = identity_free_shell.kill();
+        let _ = identity_free_shell.wait();
     }
 }
