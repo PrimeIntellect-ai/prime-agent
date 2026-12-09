@@ -518,6 +518,7 @@ fn build_tui_options(
             api_key: config.api_key.clone(),
             // The worker clamps `--thinking` to the model's levels.
             thinking: config.thinking,
+            subagent_effort: config.subagent_effort,
         },
         no_session: options.session.no_session,
         session,

@@ -29,6 +29,9 @@ pub struct SessionEngineConfig {
     pub agent_dir: PathBuf,
     pub model: Option<Model>,
     pub thinking_level: Option<ThinkingLevel>,
+    /// Explicit delegation effort: the prompt layer and the spawn
+    /// inheritance seed. `None` keeps the session without the knob.
+    pub subagent_effort: Option<pa_types::ai::SubagentEffort>,
     pub stream_fn: Option<StreamFn>,
     pub tools: Vec<Arc<dyn pa_agent::types::AgentTool>>,
     pub custom_system_prompt: Option<String>,
@@ -200,6 +203,10 @@ struct SystemPromptInputs {
     /// their completion notice wakes the session.
     cell_wait_budget: bool,
     can_spawn: bool,
+    /// Explicit delegation effort (`subagentEffort`): the prompt layer that
+    /// states how readily this session spawns subagents. `None` adds no
+    /// layer at all.
+    subagent_effort: Option<pa_types::ai::SubagentEffort>,
     agent_dir: PathBuf,
 }
 
@@ -227,6 +234,7 @@ impl SystemPromptInputs {
                 daemonless: self.daemonless,
                 cell_wait_budget: self.cell_wait_budget,
                 can_spawn: self.can_spawn,
+                subagent_effort: self.subagent_effort,
             },
         );
         (system_prompt, model_prompts.errors)
@@ -705,6 +713,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         // budget arms only where a completion lane exists.
         cell_wait_budget: cell_timeout_ms.is_some_and(|ms| ms > 0),
         can_spawn: config.rlm_subagent_host.is_some(),
+        subagent_effort: config.subagent_effort,
         agent_dir: config.agent_dir.clone(),
     };
     let (system_prompt, model_prompt_errors) = system_prompt_inputs.build(&model_info);

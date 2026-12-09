@@ -947,6 +947,15 @@ impl SessionEngine for AgentSessionEngine {
             pa_ai::models::thinking_level_from_str(thinking)
                 .ok_or_else(|| anyhow::anyhow!("unknown thinking level \"{thinking}\""))?;
         }
+        // The session's delegation effort: the create flag or a spawn's
+        // stepped-down inheritance, else the settings default. A world
+        // without the knob stays without it.
+        let subagent_effort = identity.subagent_effort.or_else(|| {
+            let settings =
+                pa_core::settings::SettingsManager::create(self.cwd(), &self.config.agent_dir);
+            settings.get_default_subagent_effort()
+        });
+        *self.subagent_effort.write().expect("subagent effort lock") = subagent_effort;
         // The depth bound's precedence: chat override > inherited > global
         // setting > env > default (the shared resolver).
         let (max_depth, source) = pa_core::session_engine::rlm_host::resolve_rlm_max_depth(
@@ -1005,6 +1014,7 @@ impl SessionEngine for AgentSessionEngine {
                 session_id: identity.session_id.clone(),
                 session_file: identity.session_file.clone(),
                 thinking: identity.thinking.clone(),
+                subagent_effort,
                 child_script: identity.child_script,
                 refine_child: identity.refine_child,
             };

@@ -117,6 +117,10 @@ pub struct BuildSystemPromptOptions<'a> {
     /// daemonless print host or a daemon worker); a daemonless session
     /// without one cannot spawn at all.
     pub can_spawn: bool,
+    /// Explicit delegation effort (`subagentEffort`): the prompt layer that
+    /// states how readily this session spawns subagents. `None` adds no
+    /// layer at all.
+    pub subagent_effort: Option<pa_types::ai::SubagentEffort>,
 }
 
 /// Build the system prompt (assembled text only).
@@ -232,6 +236,14 @@ pub fn system_prompt_breakdown(options: &BuildSystemPromptOptions) -> SystemProm
         ));
     }
 
+    if let Some(effort) = options.subagent_effort {
+        segments.push(PromptSegment::dynamic_segment(
+            "subagent-effort",
+            "explicit subagent effort",
+            subagent_effort_section(effort),
+        ));
+    }
+
     let appended = options.resources.append_system_prompt.join("\n\n");
     if !appended.is_empty() {
         segments.push(PromptSegment::dynamic_segment(
@@ -303,6 +315,24 @@ fn environment_section(options: &BuildSystemPromptOptions) -> String {
         "Image input: this model cannot see images; `attach_image` errors for it.".to_string()
     });
     lines.join("\n")
+}
+
+fn subagent_effort_section(effort: pa_types::ai::SubagentEffort) -> String {
+    let guidance = match effort {
+        pa_types::ai::SubagentEffort::Off => {
+            "Do not spawn subagents unless the user explicitly asks you to; solve the task directly in this session."
+        }
+        pa_types::ai::SubagentEffort::Low => {
+            "Solve single-step or narrow tasks directly; spawn a subagent only for clearly isolated, heavy parallel work (at most 1-2 focused workers)."
+        }
+        pa_types::ai::SubagentEffort::Medium => {
+            "Delegate independent parallel research, audits, or disjoint edits to focused subagents when it saves context or wall-clock time; keep direct lookups inline."
+        }
+        pa_types::ai::SubagentEffort::High => {
+            "Proactively decompose multi-part or context-heavy problems into parallel specialist subagents (fan-out with `rlm.spawn_many` / `rlm.board` when available), keeping the root session focused on synthesis and verification."
+        }
+    };
+    format!("Subagent effort ({effort}): {guidance}")
 }
 
 fn session_role_section(options: &BuildSystemPromptOptions, has_ipython: bool) -> String {
@@ -518,6 +548,7 @@ mod tests {
                 daemonless: false,
                 cell_wait_budget: false,
                 can_spawn: false,
+                subagent_effort: None,
             }
         }
     }
@@ -584,6 +615,72 @@ mod tests {
             .contains("Enabled generic MCP servers: `slack`"));
         assert!(right.assembled[right.cached_prefix_len..]
             .contains("You are a child agent spawned by your parent agent."));
+    }
+
+    #[test]
+    fn subagent_effort_layer_matches_the_tier() {
+        let cases = [
+            (
+                pa_types::ai::SubagentEffort::Off,
+                "Do not spawn subagents unless the user explicitly asks you to",
+            ),
+            (
+                pa_types::ai::SubagentEffort::Low,
+                "at most 1-2 focused workers",
+            ),
+            (
+                pa_types::ai::SubagentEffort::Medium,
+                "keep direct lookups inline",
+            ),
+            (
+                pa_types::ai::SubagentEffort::High,
+                "keeping the root session focused on synthesis and verification",
+            ),
+        ];
+        for (effort, marker) in cases {
+            let fixture = Fixture::new();
+            let mut options = fixture.options();
+            options.subagent_effort = Some(effort);
+            let breakdown = system_prompt_breakdown(&options);
+            let segment = breakdown
+                .segments
+                .iter()
+                .find(|segment| segment.name == "subagent-effort")
+                .expect("the effort layer renders");
+            assert_eq!(segment.kind, SegmentKind::Dynamic);
+            assert!(segment.text.contains(marker), "{}", segment.text);
+            assert!(segment.text.contains(&format!("({effort})")));
+            assert!(
+                breakdown.assembled[breakdown.cached_prefix_len..].contains(marker),
+                "the effort layer stays in the dynamic tail"
+            );
+        }
+    }
+
+    #[test]
+    fn subagent_effort_unset_adds_no_layer() {
+        let base = Fixture::new();
+        let without = system_prompt_breakdown(&base.options());
+        let mut with = base.options();
+        with.subagent_effort = Some(pa_types::ai::SubagentEffort::High);
+        let with_layer = system_prompt_breakdown(&with);
+        assert!(!without
+            .segments
+            .iter()
+            .any(|segment| segment.name == "subagent-effort"));
+        assert_eq!(
+            without.cached_prefix_len, with_layer.cached_prefix_len,
+            "the effort layer never touches the cached prefix"
+        );
+        let expected = format!(
+            "{}\n\n{}",
+            without.assembled,
+            subagent_effort_section(pa_types::ai::SubagentEffort::High)
+        );
+        assert_eq!(
+            with_layer.assembled, expected,
+            "the effort layer is the only difference: one appended segment"
+        );
     }
 
     #[test]

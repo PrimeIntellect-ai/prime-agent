@@ -257,6 +257,7 @@ async fn run_cells(
         agent_dir,
         model: Some(model),
         thinking_level: None,
+        subagent_effort: None,
         stream_fn: Some(provider.stream_fn()),
         tools: Vec::new(),
         custom_system_prompt: None,

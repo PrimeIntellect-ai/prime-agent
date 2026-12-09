@@ -315,6 +315,7 @@ mod tests {
                     mcp_manager: None,
                     model: Some(agent_model),
                     thinking_level: None,
+                    subagent_effort: None,
                     stream_fn: Some(stream_fn),
                     tools: Vec::new(),
                     custom_system_prompt: None,

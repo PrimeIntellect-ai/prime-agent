@@ -197,6 +197,30 @@ impl Worker {
             .get("thinking")
             .and_then(Value::as_str)
             .map(str::to_string);
+        let subagent_effort = match payload.get("subagentEffort") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(effort)) => match pa_types::ai::subagent_effort_from_str(effort) {
+                Some(effort) => Some(effort),
+                None => {
+                    return response_failure(
+                            None,
+                            "create",
+                            &format!(
+                                "Invalid subagent effort \"{effort}\". Valid values: off, low, medium, high"
+                            ),
+                            None,
+                        );
+                }
+            },
+            Some(_) => {
+                return response_failure(
+                    None,
+                    "create",
+                    "Invalid subagent effort: expected a string",
+                    None,
+                );
+            }
+        };
         // Verification seam (TS children inherit the parent's `sessionConfig`): a
         // scripted parent passes its children's engine file down; product creates carry `None`.
         let child_script = payload
@@ -572,6 +596,7 @@ impl Worker {
             session_id: Some(summary.session_id.clone()),
             session_file: summary.session_file.clone(),
             thinking,
+            subagent_effort,
             child_script: child_script.clone(),
             semantic_spawn,
             factory_child,

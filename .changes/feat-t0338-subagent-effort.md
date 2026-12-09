@@ -1,0 +1,1 @@
+- Added the `subagentEffort` setting and `--subagent-effort` flag (off/low/medium/high): an explicit delegation-effort prompt layer whose spawned children inherit the level stepped down one rung.

@@ -332,6 +332,17 @@ impl SettingsManager {
         self.save_global(&["defaultThinkingLevel"])
     }
 
+    /// # Errors
+    ///
+    /// Returns an error when the global settings file cannot be written.
+    pub fn set_default_subagent_effort(
+        &mut self,
+        effort: pa_types::ai::SubagentEffort,
+    ) -> Result<()> {
+        self.global.default_subagent_effort = Some(effort);
+        self.save_global(&["defaultSubagentEffort"])
+    }
+
     /// The auto-retry toggle (`retry.enabled`).
     ///
     /// # Errors
@@ -810,6 +821,13 @@ impl SettingsManager {
     #[must_use]
     pub fn get_default_thinking_level(&self) -> Option<ThinkingLevelSetting> {
         self.merged.default_thinking_level
+    }
+
+    /// The default delegation effort (`defaultSubagentEffort`): the prompt
+    /// layer a session without an explicit flag or spawn override gets.
+    #[must_use]
+    pub fn get_default_subagent_effort(&self) -> Option<pa_types::ai::SubagentEffort> {
+        self.merged.default_subagent_effort
     }
 
     /// The shared provider retry policy from settings.

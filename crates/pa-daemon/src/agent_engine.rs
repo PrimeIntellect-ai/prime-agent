@@ -197,6 +197,10 @@ pub struct AgentSessionEngine {
     /// The resolved effective thinking level, computed once at create so
     /// summary/state polls during a live turn stay side-effect-free.
     effective_thinking: std::sync::RwLock<Option<pa_types::ai::ModelThinkingLevel>>,
+    /// The session's resolved delegation effort (the create flag or the
+    /// settings default): the prompt layer's input and the spawn
+    /// step-down seed. `None` is a session without the knob.
+    subagent_effort: std::sync::RwLock<Option<pa_types::ai::SubagentEffort>>,
     pub(crate) service_tier: std::sync::RwLock<Option<pa_types::ai::ServiceTier>>,
     /// The `transport` setting, read by the built session's stream on every
     /// request that did not pin a transport: seeded from settings at build,

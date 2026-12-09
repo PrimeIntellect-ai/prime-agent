@@ -116,6 +116,12 @@ pub(crate) async fn build_faux_engine_with(
             Some(super::resolve_thinking_level(config, &model))
         }
     };
+    let subagent_effort = match embedding {
+        HeadlessEmbedding::Child(overrides) => overrides.subagent_effort,
+        HeadlessEmbedding::Root { .. } | HeadlessEmbedding::Rpc { .. } => {
+            super::resolve_subagent_effort(config)
+        }
+    };
     let agent_model = json_round_trip(&model).ok_or("model conversion failed")?;
     let provider_target: ProviderTargetSlot =
         std::sync::Arc::new(std::sync::RwLock::new(Some(ProviderTarget {
@@ -154,6 +160,7 @@ pub(crate) async fn build_faux_engine_with(
             mcp_manager: None,
             model: Some(agent_model),
             thinking_level,
+            subagent_effort,
             stream_fn: Some(stream_fn),
             tools: super::builtin_tools(&config.cwd),
             custom_system_prompt: config.system_prompt.clone(),

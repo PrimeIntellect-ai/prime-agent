@@ -363,6 +363,7 @@ impl Worker {
                 session_id: Some(summary.session_id.clone()),
                 session_file: summary.session_file.clone(),
                 thinking: None,
+                subagent_effort: None,
                 child_script,
                 // A TS replacement runtime has no semantic spawn.
                 semantic_spawn: None,
