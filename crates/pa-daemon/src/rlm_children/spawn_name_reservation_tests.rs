@@ -124,8 +124,7 @@ async fn sessions_with_gated_supervisor(
     rename_seen_tx: mpsc::UnboundedSender<Value>,
     rename_verdict_rx: Option<mpsc::UnboundedReceiver<()>>,
 ) -> SupervisorChildSessions {
-    let socket = tempfile::TempDir::new()
-        .unwrap()
+    let socket = crate::test_support::restricted_temp_dir()
         .keep()
         .join("rlm-gate.sock");
     spawn_gated_supervisor(

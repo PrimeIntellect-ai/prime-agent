@@ -76,7 +76,7 @@ async fn acquire_cleanup_lock(path: &Path) -> Result<pa_core::platform::LockDir>
 /// answers, the cleanup lock cannot be acquired, or the cleanup fails.
 #[cfg(unix)]
 pub async fn prepare_socket_path(path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+    if let Some(parent) = pa_types::platform::transport::socket_parent(path) {
         let missing = matches!(
             std::fs::symlink_metadata(parent),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound
@@ -307,15 +307,62 @@ mod tests {
 
     #[tokio::test]
     async fn missing_path_prepares_as_a_no_op() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::restricted_temp_dir();
         let socket = dir.path().join("daemon.sock");
         prepare_socket_path(&socket).await.unwrap();
         assert!(!socket.exists());
     }
 
+    /// A bare relative socket name has no parent component, so its parent
+    /// directory is the current working directory: preparing it must
+    /// validate that directory instead of silently skipping the check.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn bare_relative_socket_path_validates_the_cwd() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Mutex;
+
+        // The current directory is process-global: hold the module's lock
+        // across the awaited prepare (the guard covers panic paths) and
+        // restore it on exit.
+        static CWD_LOCK: Mutex<()> = Mutex::new(());
+        let _lock = CWD_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = crate::test_support::restricted_temp_dir();
+        let _guard = CwdGuard::capture();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777))
+            .expect("chmod cwd world-writable");
+        std::env::set_current_dir(dir.path()).expect("chdir into unsafe cwd");
+
+        let error = prepare_socket_path(Path::new("daemon.sock"))
+            .await
+            .expect_err("unsafe cwd must be rejected for a bare relative path");
+        assert!(error.to_string().contains("unsafe permissions"), "{error}");
+        assert!(
+            !Path::new("daemon.sock").exists(),
+            "no socket file must be created in the unsafe cwd"
+        );
+    }
+
+    /// Restores the process working directory on scope exit (including panics).
+    struct CwdGuard(std::path::PathBuf);
+
+    impl CwdGuard {
+        fn capture() -> Self {
+            Self(std::env::current_dir().expect("current dir"))
+        }
+    }
+
+    impl Drop for CwdGuard {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.0);
+        }
+    }
+
     #[test]
     fn a_symlinked_socket_dir_is_refused() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::restricted_temp_dir();
         let real = dir.path().join("real");
         std::fs::create_dir(&real).unwrap();
         let link = dir.path().join("prime-agent");
@@ -326,7 +373,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_dangling_symlink_is_rejected_as_not_a_socket() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::restricted_temp_dir();
         let socket = dir.path().join("daemon.sock");
         std::os::unix::fs::symlink(dir.path().join("missing.sock"), &socket).unwrap();
         let error = prepare_socket_path(&socket).await.unwrap_err();
@@ -336,7 +383,7 @@ mod tests {
 
     #[tokio::test]
     async fn non_socket_file_at_the_path_is_refused_and_preserved() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::restricted_temp_dir();
         let socket = dir.path().join("daemon.sock");
         std::fs::write(&socket, b"not a socket").unwrap();
         let error = prepare_socket_path(&socket).await.unwrap_err();
@@ -346,7 +393,7 @@ mod tests {
 
     #[tokio::test]
     async fn live_listener_is_never_unlinked() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::restricted_temp_dir();
         let socket = dir.path().join("daemon.sock");
         let listener = bind_transport(&socket).await.unwrap();
         let error = prepare_socket_path(&socket).await.unwrap_err();
@@ -378,7 +425,7 @@ mod tests {
             std::fs::read_link(format!("/proc/self/fd/{fd}")).is_ok()
         }
 
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::restricted_temp_dir();
         let socket = dir.path().join("daemon.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         // One accepted connection in flight: the client connected, the
@@ -426,7 +473,7 @@ mod tests {
     /// direction: a respawn does not wait out the stale-socket path).
     #[tokio::test]
     async fn exit_cleanup_after_close_spares_a_live_successor_with_a_matching_identity() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::restricted_temp_dir();
         let socket = dir.path().join("daemon.sock");
         // The owner's own bind, closed exactly like the exit sequences
         // close it before their cleanup.
@@ -458,7 +505,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn exit_cleanup_after_close_unlinks_the_dead_still_ours_file() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::restricted_temp_dir();
         let socket = dir.path().join("daemon.sock");
         let owner = bind_transport(&socket).await.unwrap();
         let identity = socket_identity(&socket).unwrap();
@@ -473,7 +520,7 @@ mod tests {
     #[cfg(not(target_os = "linux"))]
     #[tokio::test]
     async fn exit_cleanup_off_linux_preserves_the_dead_file_until_the_next_bind() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::restricted_temp_dir();
         let socket = dir.path().join("daemon.sock");
         let owner = bind_transport(&socket).await.unwrap();
         let identity = socket_identity(&socket).unwrap();
@@ -495,7 +542,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn exit_cleanup_preserves_a_backlogged_successor_with_a_matching_identity() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::restricted_temp_dir();
         let socket = dir.path().join("daemon.sock");
         let owner = bind_transport(&socket).await.unwrap();
         drop(owner);
@@ -540,7 +587,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn exit_cleanup_unlinks_a_closed_listener_on_a_long_socket_path() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::restricted_temp_dir();
         let deep = dir.path().join("a".repeat(80)).join("b".repeat(80));
         std::fs::create_dir_all(&deep).unwrap();
         pa_core::platform::perms::restrict_dir(&deep).unwrap();
@@ -554,7 +601,7 @@ mod tests {
 
     #[tokio::test]
     async fn stale_socket_file_is_removed_and_the_path_rebinds() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::restricted_temp_dir();
         let socket = dir.path().join("daemon.sock");
         bind_stale_socket(&socket).await;
         assert!(socket.exists());
@@ -567,7 +614,7 @@ mod tests {
 
     #[tokio::test]
     async fn unlink_refuses_a_live_listener_even_when_marked_stale() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::restricted_temp_dir();
         let socket = dir.path().join("daemon.sock");
         let listener = bind_transport(&socket).await.unwrap();
         let stale = socket_identity(&socket).unwrap();
@@ -579,7 +626,7 @@ mod tests {
 
     #[tokio::test]
     async fn unlink_refuses_a_replaced_file_with_a_new_identity() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::restricted_temp_dir();
         let socket = dir.path().join("daemon.sock");
         bind_stale_socket(&socket).await;
         let stale = socket_identity(&socket).unwrap();
@@ -598,7 +645,7 @@ mod tests {
 
     #[tokio::test]
     async fn unlink_is_a_no_op_when_the_file_is_already_gone() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::restricted_temp_dir();
         let socket = dir.path().join("daemon.sock");
         unlink_stale_socket(&socket, SocketIdentity { dev: 0, ino: 0 })
             .await
@@ -607,7 +654,7 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_waits_while_a_rival_startup_holds_the_lock() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::restricted_temp_dir();
         let socket = dir.path().join("daemon.sock");
         bind_stale_socket(&socket).await;
         // A rival startup worker owns the cleanup lock: a fresh empty
@@ -633,7 +680,7 @@ mod tests {
 
     #[test]
     fn cleanup_is_deferred_while_a_rival_holds_the_lock() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::restricted_temp_dir();
         let socket = dir.path().join("daemon.sock");
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         let identity = socket_identity(&socket).unwrap();
@@ -649,7 +696,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_stale_cleanup_lock_of_a_crashed_holder_is_reclaimed() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::restricted_temp_dir();
         let socket = dir.path().join("daemon.sock");
         bind_stale_socket(&socket).await;
         let crashed_lock = dir.path().join("daemon.sock.lock");
@@ -670,7 +717,7 @@ mod tests {
     async fn prepare_socket_path_validates_existing_custom_parent_dir_without_chmod() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::restricted_temp_dir();
         // Existing safe custom dir (0o755) is accepted and its permissions are NOT mutated.
         let safe_custom = dir.path().join("custom-755");
         std::fs::create_dir(&safe_custom).unwrap();

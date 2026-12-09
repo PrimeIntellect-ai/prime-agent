@@ -187,6 +187,24 @@ pub fn verify_socket_parent_dir(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The directory a socket path is created in.
+///
+/// A bare relative name such as `daemon.sock` has no parent component (its
+/// parent is the empty path), so the file lands in the current working
+/// directory; resolve that to `.` so the directory still goes through
+/// [`verify_socket_parent_dir`] instead of silently bypassing it.
+#[cfg(unix)]
+#[must_use]
+pub fn socket_parent(path: &Path) -> Option<&Path> {
+    path.parent().map(|parent| {
+        if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        }
+    })
+}
+
 /// Bind a listening endpoint at `path` (a socket file on Unix).
 ///
 /// # Errors
@@ -197,7 +215,7 @@ pub fn verify_socket_parent_dir(dir: &Path) -> std::io::Result<()> {
 #[cfg(unix)]
 pub async fn bind_transport(path: &Path) -> Result<Box<dyn TransportListener>> {
     use std::os::unix::fs::PermissionsExt;
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+    if let Some(parent) = socket_parent(path) {
         verify_socket_parent_dir(parent)?;
     }
     let address = UnixSocketAddress::new(path)?;
@@ -679,6 +697,77 @@ mod tests {
             assert!(!socket.exists());
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A bare relative socket name has no parent component, so its parent
+    /// directory is the current working directory: a world-writable cwd
+    /// must be refused exactly like `./daemon.sock` is, not silently skip
+    /// validation.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn bind_transport_rejects_bare_relative_path_in_unsafe_cwd() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Mutex;
+
+        // The current directory is process-global: hold the module's lock
+        // across the awaited binds (the guard covers panic paths) and
+        // restore it on exit.
+        static CWD_LOCK: Mutex<()> = Mutex::new(());
+        let _lock = CWD_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = CwdGuard::capture();
+
+        let dir = std::env::temp_dir().join(format!(
+            "pa-transport-relative-unsafe-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create cwd");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777))
+            .expect("chmod cwd world-writable");
+        std::env::set_current_dir(&dir).expect("chdir into unsafe cwd");
+
+        for spelling in ["daemon.sock", "./daemon.sock"] {
+            let error = bind_transport(Path::new(spelling))
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{spelling} in an unsafe cwd must be rejected"));
+            assert!(
+                error.to_string().contains("unsafe permissions"),
+                "expected unsafe permissions error for {spelling}: {error}"
+            );
+        }
+        assert!(
+            !Path::new("daemon.sock").exists(),
+            "no socket file must be created in the unsafe cwd"
+        );
+
+        // With a restricted cwd the same bare relative name binds fine.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .expect("restrict cwd");
+        drop(
+            bind_transport(Path::new("daemon.sock"))
+                .await
+                .expect("bind"),
+        );
+        let _ = std::fs::remove_file("daemon.sock");
+        std::env::set_current_dir("/").expect("leave the temp cwd before cleanup");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Restores the process working directory on scope exit (including panics).
+    struct CwdGuard(std::path::PathBuf);
+
+    impl CwdGuard {
+        fn capture() -> Self {
+            Self(std::env::current_dir().expect("current dir"))
+        }
+    }
+
+    impl Drop for CwdGuard {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.0);
+        }
     }
 }
 

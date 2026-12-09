@@ -1,5 +1,16 @@
 //! Test-only shared state: one crate-wide lock for the process env.
 
+/// A fresh temp dir restricted to `0700`. Socket parents must not be
+/// group- or world-writable (`verify_socket_parent_dir`), and a
+/// permissive umask such as `0002` would otherwise leave the directory
+/// at `0775`, refusing every socket bind inside it.
+#[cfg(test)]
+pub(crate) fn restricted_temp_dir() -> tempfile::TempDir {
+    let dir = tempfile::TempDir::new().expect("create the temp dir");
+    pa_core::platform::perms::restrict_dir(dir.path()).expect("restrict the temp dir");
+    dir
+}
+
 /// Process-wide env reads and writes (the telemetry override vars, the
 /// live-kernel abort test's kernel vars) serialize through one lock across
 /// the crate's test modules: parallel test threads in the same binary
