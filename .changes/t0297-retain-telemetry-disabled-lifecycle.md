@@ -1,1 +1,0 @@
-- Retained invocation-level `telemetryDisabled` across environment-enforced worker creates (`PI_OFFLINE=1`/`DO_NOT_TRACK=1`/`PRIME_AGENT_TELEMETRY=0`), durable create commands, update roster backfills, and supervisor roster snapshots/deltas while keeping settings-only opt-out dynamic and the attach privacy guard fail-closed.

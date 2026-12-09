@@ -1,1 +1,0 @@
-- Added ACP `usage_update` notifications and aggregated `session/prompt` `usage` reporting, plus Verifiers `_meta["ai.prime.acp/semantic-edges-v1"]` export on `session/prompt` and `session/close` (including `--no-session` mode) and `X-ACP-Agent-Session-ID` correlation headers on provider requests.

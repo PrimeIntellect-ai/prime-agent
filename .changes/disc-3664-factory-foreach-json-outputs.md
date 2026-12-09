@@ -1,1 +1,0 @@
-- Bound `foreach` state `json` outputs as per-instance lists in instance order (empty list for zero items, one-element list for one item) and targeted capture-failure retries at the specific instances whose JSON output failed to parse.
