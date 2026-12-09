@@ -439,6 +439,10 @@ impl Worker {
             // without replacing the saved admission snapshot.
             let was_suspended = core.queued_input_suspended;
             core.queued_input_suspended = false;
+            core.abort_suspended_queue = false;
+            if !core.busy {
+                core.abort_requested = false;
+            }
             (has_queued_work, was_suspended)
         };
         if was_suspended {
@@ -465,6 +469,10 @@ impl Worker {
             let was = core.queued_input_suspended;
             if was {
                 core.queued_input_suspended = false;
+                core.abort_suspended_queue = false;
+                if !core.busy {
+                    core.abort_requested = false;
+                }
             }
             was
         };
@@ -825,14 +833,12 @@ impl Worker {
     }
 
     /// The abort state the headless barrier treats as terminal: an abort
-    /// that still owns the session. `request_abort` parks the queue behind
-    /// `queued_input_suspended`, and the resume sites clear the suspension
-    /// without resetting the flag — only the next turn's admission does —
-    /// so a resumed queue leaves `abort_requested` stale. The barrier must
-    /// then keep holding for the runnable turn and its background cells
-    /// instead of answering on the stale flag.
+    /// that still owns the queue suspension. Compaction also sets
+    /// `queued_input_suspended` (and `abort_requested` while interrupting a
+    /// turn), so `abort_suspended_queue` tracks abort-owned suspension
+    /// separately and clears on every queue resume or new turn admission.
     fn headless_abort_terminal(core: &SessionCore) -> bool {
-        core.shutdown_requested || (core.abort_requested && core.queued_input_suspended)
+        core.shutdown_requested || (core.abort_suspended_queue && core.queued_input_suspended)
     }
 
     fn headless_aborted_and_idle(&self) -> bool {
@@ -1376,6 +1382,106 @@ mod tests {
         )
         .await
         .expect("barrier must not deadlock on queued cell notice after abort");
+        assert!(response.success, "barrier failed: {response:?}");
+    }
+
+    #[tokio::test]
+    async fn compaction_after_resumed_abort_does_not_trigger_headless_abort_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("agent")).unwrap();
+        let config = WorkerConfig {
+            socket_path: dir.path().join("worker.sock"),
+            supervisor_socket_path: std::path::PathBuf::new(),
+            token: "token".to_string(),
+            worker_instance_id: String::new(),
+            active_session_id: "compact-after-abort-session".to_string(),
+            agent_dir: dir.path().join("agent"),
+            recovery_journal_path: dir.path().join("recovery.jsonl"),
+            telemetry_disabled: None,
+            script: None,
+        };
+        let worker = std::sync::Arc::new(Worker::new(config, None));
+        let created = worker
+            .dispatch(
+                "create",
+                &json!({ "noSession": true, "cwd": "/tmp", "name": "compact-after-abort" }),
+            )
+            .await;
+        assert!(created.success, "create failed: {created:?}");
+
+        let aborted = worker
+            .dispatch(
+                "abort",
+                &json!({ "activeSessionId": "compact-after-abort-session" }),
+            )
+            .await;
+        assert!(aborted.success, "abort failed: {aborted:?}");
+        {
+            let core = worker.core.lock().unwrap();
+            assert!(Worker::headless_abort_terminal(&core));
+        }
+
+        worker.resume_queued_input();
+        {
+            let core = worker.core.lock().unwrap();
+            assert!(!core.abort_requested);
+            assert!(!core.abort_suspended_queue);
+            assert!(!core.queued_input_suspended);
+            assert!(!Worker::headless_abort_terminal(&core));
+        }
+
+        {
+            let mut core = worker.core.lock().unwrap();
+            core.queued_input_suspended = true;
+            core.abort_requested = true;
+            assert!(
+                !Worker::headless_abort_terminal(&core),
+                "compaction pause after resumed abort must not look like terminal abort"
+            );
+            core.steering.push_back(crate::worker::queue::QueuedItem {
+                message: "queued work".to_string(),
+                priority: crate::worker::QueuePriority::Human,
+                preview: None,
+                custom_message: None,
+                agent_message: None,
+                queue_key: None,
+                admission_id: None,
+                images: Vec::new(),
+                done: None,
+                queue_visible: true,
+                policy: crate::worker::queue::TurnPolicy::Queued,
+                forced_batch: false,
+            });
+        }
+
+        let waiting_worker = std::sync::Arc::clone(&worker);
+        let waiting = tokio::spawn(async move {
+            waiting_worker
+                .dispatch(
+                    "wait_for_headless_completion",
+                    &json!({ "activeSessionId": "compact-after-abort-session" }),
+                )
+                .await
+        });
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !waiting.is_finished(),
+            "headless barrier must hold during compaction pause after resumed abort"
+        );
+
+        {
+            let mut core = worker.core.lock().unwrap();
+            core.queued_input_suspended = false;
+            core.abort_requested = false;
+            core.steering.clear();
+        }
+        worker.idle_notify.notify_waiters();
+        let response = tokio::time::timeout(std::time::Duration::from_secs(2), waiting)
+            .await
+            .expect("barrier must answer once compaction pause and queued work clear")
+            .expect("waiter join");
         assert!(response.success, "barrier failed: {response:?}");
     }
 }

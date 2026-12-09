@@ -53,6 +53,7 @@ fn burst_runner(engine: Arc<dyn SessionEngine>) -> TurnRunner {
         forced_all_steering: false,
         retry_abort_requested: false,
         queued_input_suspended: false,
+        abort_suspended_queue: false,
         pending_next_turn: Vec::new(),
         active_action: None,
         inbox_wake_due: None,

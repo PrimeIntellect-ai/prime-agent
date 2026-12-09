@@ -72,6 +72,8 @@ impl Worker {
                     );
                 }
                 core.queued_input_suspended = false;
+                core.abort_suspended_queue = false;
+                core.abort_requested = false;
             }
         }
         // The prompt-admission bookkeeping (wave b9): a prompt carrying an

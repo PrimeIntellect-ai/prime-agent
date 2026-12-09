@@ -99,6 +99,7 @@ pub(crate) struct SessionCore {
     /// by the resume sites: `steer`/`follow_up`, `streamingBehavior`, `resume_queue`,
     /// a queued-message mutation, a cron/heartbeat fire, a compact with an active goal.
     pub(crate) queued_input_suspended: bool,
+    pub(crate) abort_suspended_queue: bool,
     /// Restored next-turn rows (TS `_pendingNextTurnMessages`,
     /// `restore_next_turn`): delivered as prefix rows with the next turn.
     pub(crate) pending_next_turn: Vec<Value>,
@@ -207,6 +208,7 @@ impl SessionCore {
             forced_all_steering: false,
             retry_abort_requested: false,
             queued_input_suspended: false,
+            abort_suspended_queue: false,
             pending_next_turn: Vec::new(),
             active_action: None,
             inbox_wake_due: None,
