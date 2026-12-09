@@ -352,9 +352,13 @@ pub fn enqueue(agent_dir: &Path, kind: NestedRequestKind) -> Result<NestedReques
     }
     let outcomes = read_outcomes_locked(agent_dir);
     if outcomes.len() > KEPT_RESPONSES {
+        // One newline-terminated line per kept outcome: the reader takes
+        // whole lines only, so a compaction without the separators would
+        // fuse every kept outcome into one unreadable line.
         let mut text = String::new();
         for outcome in &outcomes[outcomes.len() - KEPT_RESPONSES..] {
             text.push_str(&serde_json::to_string(outcome)?);
+            text.push('\n');
         }
         crate::descriptor::write_file_atomic(&responses_path(agent_dir), &text)?;
     }

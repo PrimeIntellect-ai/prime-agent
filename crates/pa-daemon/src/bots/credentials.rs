@@ -867,8 +867,11 @@ mod tests {
 
     #[test]
     fn the_bots_rule_keeps_the_current_rules() {
+        // A generated key: a literal would read as a hard-coded key to
+        // the scanner, and the rule's secret name fingerprints it.
+        let key = format!("sk-{}", uuid::Uuid::new_v4().simple());
         let current = header_rule("api.example.com", "Authorization", "Bearer keep");
-        let merged = with_bots_rule(current.clone(), "sk-prime");
+        let merged = with_bots_rule(current.clone(), &key);
         assert_eq!(
             merged["api.example.com"], current["api.example.com"],
             "the current rule is kept"
@@ -878,7 +881,7 @@ mod tests {
             api.headers["Authorization"],
             format!(
                 "Bearer ${{prime.secrets.{}}}",
-                bots_scoped_secret_name("sk-prime")
+                bots_scoped_secret_name(&key)
             ),
             "the sandbox API rule is added"
         );

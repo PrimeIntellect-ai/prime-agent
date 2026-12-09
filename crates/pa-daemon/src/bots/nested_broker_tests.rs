@@ -78,7 +78,8 @@ async fn parent_bot(dir: &Path, manager: &crate::bots::BotManager) -> crate::bot
     // token lands after it: a hermetic token, never the machine's own.
     crate::bots::github::store_token(dir, &format!("ghp_{}", uuid::Uuid::new_v4().simple()))
         .unwrap();
-    let mut parent = spec("bot-parent");
+    let parent_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    let mut parent = spec(&parent_id);
     parent.name = "parent-bot".to_string();
     // A fresh owner keeps each test off the process-global spawn slot
     // and name maps, which parallel tests share under one owner id.
@@ -231,7 +232,7 @@ async fn a_tampered_nested_json_has_no_effect_on_the_broker() {
 #[tokio::test(start_paused = true)]
 async fn a_bot_without_the_spawns_grant_is_refused_by_the_broker() {
     let (dir, platform, manager) = setup();
-    let mut parent = spec("bot-plain");
+    let mut parent = spec(&format!("bot-{}", uuid::Uuid::new_v4().simple()));
     parent.name = "plain-bot".to_string();
     parent.bots = false;
     let parent = manager.spawn(&parent).await.unwrap();
@@ -268,7 +269,7 @@ async fn a_bot_without_the_spawns_grant_is_refused_by_the_broker() {
 async fn a_bot_cannot_delete_a_sibling_or_its_parent_through_the_broker() {
     let (dir, _platform, manager) = setup();
     let parent = parent_bot(dir.path(), &manager).await;
-    let mut sibling = spec("bot-sibling");
+    let mut sibling = spec(&format!("bot-{}", uuid::Uuid::new_v4().simple()));
     sibling.name = "sibling-bot".to_string();
     let sibling = manager.spawn(&sibling).await.unwrap();
 
@@ -321,7 +322,7 @@ async fn a_depth_two_child_cannot_spawn_depth_three() {
     let parent = parent_bot(dir.path(), &manager).await;
     // A child of the parent tries to spawn its own child through the
     // broker; the host refuses on the parent link in its registry.
-    let mut child = spec("bot-child");
+    let mut child = spec(&format!("bot-{}", uuid::Uuid::new_v4().simple()));
     child.name = "child-bot".to_string();
     let child = manager.spawn(&child).await.unwrap();
     manager
@@ -379,7 +380,7 @@ async fn a_replayed_request_id_does_not_double_spawn() {
 async fn a_github_child_of_a_github_false_parent_is_refused() {
     let (dir, _platform, manager) = setup();
     owner_scoped_auth(dir.path());
-    let mut parent = spec("bot-nogit");
+    let mut parent = spec(&format!("bot-{}", uuid::Uuid::new_v4().simple()));
     parent.name = "nogit-bot".to_string();
     parent.bots = true;
     parent.github = false;
@@ -882,5 +883,41 @@ async fn the_broker_refuses_a_provider_the_host_has_no_key_for() {
     assert!(
         error.contains("anthropic"),
         "the host's own credential planner refused the provider: {error}"
+    );
+}
+
+/// The responses-file compaction keeps whole newline-terminated lines:
+/// a compaction that fused the kept outcomes into one line would make
+/// every kept reply unreadable, and a guest would wait on a reply the
+/// owner already wrote.
+#[test]
+fn compacted_outcome_lines_stay_readable() {
+    let dir = tempfile::tempdir().unwrap();
+    let outcomes: Vec<NestedOutcome> = (0..=super::KEPT_RESPONSES)
+        .map(|index| NestedOutcome {
+            request_id: format!("nreq-{index}"),
+            ok: false,
+            bot_id: None,
+            error: Some(format!("error-{index}")),
+            bot: None,
+        })
+        .collect();
+    super::append_responses(dir.path(), &outcomes).unwrap();
+    // The enqueue runs the compaction: more outcomes than it keeps.
+    enqueue(dir.path(), spawn_request("child-compact")).unwrap();
+    let kept = super::read_outcomes_locked(dir.path());
+    assert_eq!(
+        kept.len(),
+        super::KEPT_RESPONSES,
+        "the compaction kept the newest outcomes only"
+    );
+    assert_eq!(kept.first().unwrap().request_id, "nreq-1");
+    assert_eq!(
+        kept.last().unwrap().request_id,
+        format!("nreq-{}", super::KEPT_RESPONSES)
+    );
+    assert!(
+        kept.iter().all(|outcome| outcome.error.is_some()),
+        "every kept outcome is a whole, readable line"
     );
 }

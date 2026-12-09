@@ -4995,7 +4995,8 @@ async fn a_bot_without_a_scoped_prime_key_gets_no_sandbox_api_rule() {
     for bots in [false, true] {
         let (dir, platform, manager) = setup();
         guest_auth(dir.path());
-        let mut bot = spec("bot-a");
+        let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+        let mut bot = spec(&bot_id);
         bot.bots = bots;
         let spawned = manager.spawn(&bot).await.unwrap();
         assert!(!spawned.prime_rule, "bots={bots}");
@@ -5026,7 +5027,7 @@ async fn a_bot_without_a_scoped_prime_key_gets_no_sandbox_api_rule() {
                 );
             }
         }
-        manager.delete("bot-a").await.unwrap();
+        manager.delete(&bot_id).await.unwrap();
     }
 }
 
@@ -5046,7 +5047,10 @@ async fn a_bots_key_identical_to_the_owners_key_refuses_the_spawn() {
         .to_string(),
     )
     .unwrap();
-    let error = manager.spawn(&spec("bot-a")).await.expect_err("refused");
+    let error = manager
+        .spawn(&spec(&format!("bot-{}", uuid::Uuid::new_v4().simple())))
+        .await
+        .expect_err("refused");
     assert!(
         error.to_string().contains("dedicated scoped key"),
         "{error:#}"
@@ -5059,7 +5063,8 @@ async fn a_bots_key_identical_to_the_owners_key_refuses_the_spawn() {
 async fn turning_prime_bots_injection_off_strips_the_rule_on_refresh() {
     let (dir, platform, manager) = setup();
     owner_scoped_auth(dir.path());
-    let spawned = manager.spawn(&spec("bot-a")).await.unwrap();
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    let spawned = manager.spawn(&spec(&bot_id)).await.unwrap();
     assert!(spawned.prime_rule, "the scoped key's rule was set");
     let sandbox = spawned.sandbox_id.clone().unwrap();
 
@@ -5080,7 +5085,7 @@ async fn turning_prime_bots_injection_off_strips_the_rule_on_refresh() {
         "the sandbox API rule is stripped: {hosts:?}"
     );
     assert!(
-        !manager.get("bot-a").unwrap().prime_rule,
+        !manager.get(&bot_id).unwrap().prime_rule,
         "the record follows the rules"
     );
 }
@@ -5089,8 +5094,11 @@ async fn turning_prime_bots_injection_off_strips_the_rule_on_refresh() {
 async fn turning_prime_bots_injection_off_refreshes_a_live_brokered_child() {
     let (dir, platform, manager) = setup();
     owner_scoped_auth(dir.path());
-    let parent = manager.spawn(&spec("bot-parent")).await.unwrap();
-    let mut child_spec = spec("bot-child");
+    let parent = manager
+        .spawn(&spec(&format!("bot-{}", uuid::Uuid::new_v4().simple())))
+        .await
+        .unwrap();
+    let mut child_spec = spec(&format!("bot-{}", uuid::Uuid::new_v4().simple()));
     child_spec.name = "child".to_string();
     let child = manager
         .spawn_brokered_child(&child_spec, &parent)

@@ -253,28 +253,36 @@ fn entry_json_len(entry: &HarnessEntry) -> usize {
 }
 
 /// The `path` a bot's memory entry is forced into: under the bot's
-/// namespace, never a top-level or traversal-looking path. An
-/// already-namespaced path passes through unchanged, so re-sanitizing a
-/// sanitized entry is the identity.
+/// namespace, never a top-level or traversal-looking path. The subpath
+/// under the namespace is sanitized like every guest-chosen path: no
+/// `..`, no `.`, no control characters, and no empty segments survive,
+/// so the result is always the namespace or the namespace over clean
+/// segments. Re-sanitizing a sanitized path is the identity.
 fn namespaced_path(path: &str, namespace: &str) -> String {
-    if path == namespace || path.starts_with(&format!("{namespace}/")) {
-        return path.to_string();
+    if path == namespace {
+        return namespace.to_string();
     }
-    let segment: String = path
+    let prefix = format!("{namespace}/");
+    let rest = path.strip_prefix(&prefix).unwrap_or(path);
+    let mapped: String = rest
         .chars()
         .map(|character| {
-            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') {
+            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '/') {
                 character
             } else {
                 '-'
             }
         })
         .collect();
-    let segment = segment.trim_matches('-');
-    if segment.is_empty() {
+    let segments: Vec<&str> = mapped
+        .split('/')
+        .map(|segment| segment.trim_matches('-'))
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    if segments.is_empty() {
         namespace.to_string()
     } else {
-        format!("{namespace}/{segment}")
+        format!("{namespace}/{}", segments.join("/"))
     }
 }
 
@@ -484,8 +492,15 @@ fn quarantine_guest_state(
                 }
             }
             if !held_by_owner && quarantine.guest_only.len() < MAX_QUARANTINE_GUEST_ONLY {
-                // The bot's own copy stays in the guest state.
-                quarantine.guest_only.push((kind, entry.clone()));
+                // The bot's own copy stays in the guest state, under the
+                // enclosing map key: that key is its only id, so a guest
+                // entry cannot claim an owner's id and overwrite the
+                // owner's entry on the push.
+                if valid_entry_id(id) {
+                    let mut own = entry.clone();
+                    own.id.clone_from(id);
+                    quarantine.guest_only.push((kind, own));
+                }
             }
         }
     }
@@ -520,11 +535,15 @@ fn guest_push_state(
 ) -> HarnessState {
     let mut state = merged.clone();
     for (kind, entry) in &quarantine.guest_only {
+        // A quarantined proposal never replaces a key the merged state
+        // already holds: those are the owner's entries and the bot's own
+        // sanitized memories.
         state
             .entries
             .entry(*kind)
             .or_default()
-            .insert(entry.id.clone(), entry.clone());
+            .entry(entry.id.clone())
+            .or_insert_with(|| entry.clone());
     }
     state.refinements = merged_refinements(&merged.refinements, &guest.refinements);
     state
@@ -1490,7 +1509,7 @@ mod tests {
         assert_eq!(namespaced_path("!", namespace), namespace);
         assert_eq!(
             namespaced_path("../../etc/passwd", namespace),
-            "bots/helper-bot-0123456789a/etc-passwd"
+            "bots/helper-bot-0123456789a/etc/passwd"
         );
         assert_eq!(namespaced_path("", namespace), namespace);
         // Already namespaced passes through; another bot's namespace
@@ -1501,8 +1520,84 @@ mod tests {
         );
         assert_eq!(
             namespaced_path("bots/other/x", namespace),
-            "bots/helper-bot-0123456789a/bots-other-x"
+            "bots/helper-bot-0123456789a/bots/other/x"
         );
+    }
+
+    /// A subpath under the bot's own namespace is sanitized like every
+    /// guest-chosen path: a traversal or a control character never rides
+    /// the prefix through.
+    #[test]
+    fn a_namespaced_subpath_is_sanitized_like_any_guest_path() {
+        let namespace = "bots/helper-bot-0123456789a";
+        // A traversal under the namespace prefix never escapes it.
+        assert_eq!(
+            namespaced_path("bots/helper-bot-0123456789a/../../policy", namespace),
+            "bots/helper-bot-0123456789a/policy"
+        );
+        // Control characters and dot segments drop out of the subpath.
+        assert_eq!(
+            namespaced_path("bots/helper-bot-0123456789a/a\u{1b}b/./c\u{7}", namespace),
+            "bots/helper-bot-0123456789a/a-b/c"
+        );
+        // A subpath of only dropped segments is the namespace itself.
+        assert_eq!(
+            namespaced_path("bots/helper-bot-0123456789a/../..", namespace),
+            namespace
+        );
+        // Re-sanitizing a sanitized path is the identity.
+        assert_eq!(
+            namespaced_path("bots/helper-bot-0123456789a/a-b/c", namespace),
+            "bots/helper-bot-0123456789a/a-b/c"
+        );
+    }
+
+    /// A quarantined proposal files under its enclosing map key and never
+    /// under its own claimed id, so a guest entry that names an owner's
+    /// id cannot overwrite the owner's entry in the pushed guest state.
+    #[test]
+    fn a_quarantined_entry_cannot_shadow_an_owner_entry_on_the_push() {
+        let owner_entry = entry_of(
+            RefinementKind::Prompt,
+            "owner-prompt",
+            5,
+            "policy",
+            "the owner's own",
+        );
+        let mut owner = empty_harness_state();
+        insert_entry(&mut owner, owner_entry);
+        // The guest files a prompt under a harmless map key whose entry
+        // claims the owner's id.
+        let forged = entry_of(
+            RefinementKind::Prompt,
+            "owner-prompt",
+            9,
+            "policy",
+            "forged",
+        );
+        let mut guest = empty_harness_state();
+        guest
+            .entries
+            .get_mut(&RefinementKind::Prompt)
+            .unwrap()
+            .insert("harmless-key".to_string(), forged);
+        let (merged, quarantine) =
+            merge_quarantined(&owner, &guest, &BTreeMap::new(), "bot-a", "helper");
+        let pushed = guest_push_state(&merged, &guest, &quarantine);
+        // The owner's entry survives the push untouched.
+        assert_eq!(
+            pushed.entries[&RefinementKind::Prompt]["owner-prompt"].content,
+            "the owner's own"
+        );
+        assert_eq!(
+            pushed.entries[&RefinementKind::Prompt]["owner-prompt"].version,
+            5
+        );
+        // The bot's own copy lives under its map key, never the owner's
+        // id.
+        let own = &pushed.entries[&RefinementKind::Prompt]["harmless-key"];
+        assert_eq!(own.id, "harmless-key");
+        assert_eq!(own.content, "forged");
     }
 
     #[test]
