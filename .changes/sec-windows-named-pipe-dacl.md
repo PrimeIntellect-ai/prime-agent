@@ -1,0 +1,1 @@
+- Restricted every Windows daemon named-pipe instance to a protected DACL for the starting user, `SYSTEM`, and Administrators, removing the default Everyone and Anonymous Logon read access.
