@@ -318,21 +318,25 @@ fn environment_section(options: &BuildSystemPromptOptions) -> String {
 }
 
 fn subagent_effort_section(effort: pa_types::ai::SubagentEffort) -> String {
-    let guidance = match effort {
+    let body = match effort {
         pa_types::ai::SubagentEffort::Off => {
-            "Do not spawn subagents unless the user explicitly asks you to; solve the task directly in this session."
+            "Do not call `rlm.spawn` or `rlm.spawn_many` unless the user explicitly asks for subagents; solve the task directly in this session."
         }
         pa_types::ai::SubagentEffort::Low => {
-            "Solve single-step or narrow tasks directly; spawn a subagent only for clearly isolated, heavy parallel work (at most 1-2 focused workers)."
+            "Work directly in this session by default; spawn at most 1-2 focused workers via `rlm.spawn` only for a clearly isolated, context-heavy subtask."
         }
         pa_types::ai::SubagentEffort::Medium => {
-            "Delegate independent parallel research, audits, or disjoint edits to focused subagents when it saves context or wall-clock time; keep direct lookups inline."
+            "1. When a task has 2 or more independent files, modules, or research questions, fan them out in parallel with `handles = await rlm.spawn_many([{\"name\": \"...\", \"prompt\": \"...\"}, ...])`.\n\
+             2. Wait for workers with `await rlm.collect(handles, timeout_ms=120000)` and share intermediate findings via `await rlm.board.post(...)`.\n\
+             3. Keep single lookups inline in this session."
         }
         pa_types::ai::SubagentEffort::High => {
-            "Proactively decompose multi-part or context-heavy problems into parallel specialist subagents (fan-out with `rlm.spawn_many` / `rlm.board` when available), keeping the root session focused on synthesis and verification."
+            "1. On your first or second turn, decompose any multi-part, multi-file, audit, or research task into 2-4 disjoint subtasks and launch them in parallel with `handles = await rlm.spawn_many([{\"name\": \"w1\", \"prompt\": \"...\"}, ...])` — do not work through multi-part tasks sequentially in the root session.\n\
+             2. Coordinate shared findings and avoid duplicate work via `await rlm.board.post(topic, message)` / `await rlm.board.claim(key)`, and wait for workers with `await rlm.collect(handles, timeout_ms=120000)`.\n\
+             3. Keep the root session focused on task decomposition, synthesis, and final verification; work solo only for trivial single-command or single-line lookups."
         }
     };
-    format!("Subagent effort ({effort}): {guidance}")
+    format!("# Subagent effort: {effort}\n\n{body}")
 }
 
 fn session_role_section(options: &BuildSystemPromptOptions, has_ipython: bool) -> String {
@@ -622,19 +626,19 @@ mod tests {
         let cases = [
             (
                 pa_types::ai::SubagentEffort::Off,
-                "Do not spawn subagents unless the user explicitly asks you to",
+                "Do not call `rlm.spawn` or `rlm.spawn_many`",
             ),
             (
                 pa_types::ai::SubagentEffort::Low,
-                "at most 1-2 focused workers",
+                "at most 1-2 focused workers via `rlm.spawn`",
             ),
             (
                 pa_types::ai::SubagentEffort::Medium,
-                "keep direct lookups inline",
+                "handles = await rlm.spawn_many(",
             ),
             (
                 pa_types::ai::SubagentEffort::High,
-                "keeping the root session focused on synthesis and verification",
+                "do not work through multi-part tasks sequentially in the root session",
             ),
         ];
         for (effort, marker) in cases {
@@ -649,7 +653,9 @@ mod tests {
                 .expect("the effort layer renders");
             assert_eq!(segment.kind, SegmentKind::Dynamic);
             assert!(segment.text.contains(marker), "{}", segment.text);
-            assert!(segment.text.contains(&format!("({effort})")));
+            assert!(segment
+                .text
+                .starts_with(&format!("# Subagent effort: {effort}\n\n")));
             assert!(
                 breakdown.assembled[breakdown.cached_prefix_len..].contains(marker),
                 "the effort layer stays in the dynamic tail"

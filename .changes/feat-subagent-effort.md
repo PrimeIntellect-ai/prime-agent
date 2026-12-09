@@ -1,0 +1,1 @@
+- Added the `subagentEffort` setting and `--subagent-effort` flag (off/low/medium/high): an explicit delegation-effort prompt layer with numbered operational rules and concrete `rlm.spawn_many`/`rlm.collect`/`rlm.board` call syntax, whose spawned children inherit the level stepped down one rung; unset (`None`) keeps the prompt byte-identical.
