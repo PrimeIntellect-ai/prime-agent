@@ -369,6 +369,7 @@ impl Worker {
         // The in-flight turn's fetch cancels now, not at its next
         // streamed event.
         self.engine.abort_in_flight_turn();
+        self.idle_notify.notify_waiters();
         // An idle withdrawal has no turn-end event to refresh the roster.
         self.push_roster_delta();
     }
@@ -748,6 +749,7 @@ impl Worker {
         let _ = crate::worker::summary::emit_action_update_fresh(&self.core, &self.events);
         // And the same eager agent abort.
         self.engine.abort_in_flight_turn();
+        self.idle_notify.notify_waiters();
         response_success(None, "abort_and_clear_queue", cleared.data)
     }
 

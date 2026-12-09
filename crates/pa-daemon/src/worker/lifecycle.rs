@@ -808,22 +808,88 @@ impl Worker {
         (detached + queued_completion_deliveries(&self.core.lock().unwrap())) as u64
     }
 
-    /// Detached cells whose terminal notice is not yet admitted.
-    pub(crate) fn pending_detached_completions(&self) -> usize {
+    fn pending_detached_completions_handle(
+        &self,
+    ) -> Option<std::sync::Arc<pa_core::kernel::shared::PendingDetachedCompletions>> {
         self.agent_engine
             .as_ref()
             .and_then(|engine| engine.live_handles())
             .and_then(|handles| handles.kernel_provisioner.upgrade())
-            .map_or(0, |provisioner| provisioner.pending_detached_completions())
+            .map(|provisioner| provisioner.pending_detached_completions_handle())
     }
 
-    /// Whether the headless barrier still holds for backgrounded kernel
-    /// cells: a live detached cell whose terminal notice is not yet
-    /// admitted, a cell completion still queued for delivery, or a turn
-    /// that started behind one (`-p` print parity, `has_background_cells`).
-    /// A lingering background `bash()` handle never holds. An abort that
-    /// suspended queued input, and a shutdown, release the hold instead of
-    /// wedging on a notice the stopped session will not deliver.
+    /// Detached cells whose terminal notice is not yet admitted.
+    pub(crate) fn pending_detached_completions(&self) -> usize {
+        self.pending_detached_completions_handle()
+            .map_or(0, |pending| pending.count())
+    }
+
+    fn headless_aborted_and_idle(&self) -> bool {
+        let core = self.core.lock().unwrap();
+        !core.busy && (core.abort_requested || core.shutdown_requested)
+    }
+
+    async fn wait_until_idle_or_aborted(&self) {
+        loop {
+            let idle = self.idle_notify.notified();
+            tokio::pin!(idle);
+            idle.as_mut().enable();
+            {
+                let core = self.core.lock().unwrap();
+                if self.is_idle(&core)
+                    || (!core.busy && (core.abort_requested || core.shutdown_requested))
+                {
+                    return;
+                }
+            }
+            idle.await;
+        }
+    }
+
+    async fn wait_until_quiescent_or_aborted(&self, payload: &Value) {
+        let children = if payload.get("waitForRlmQuiescence").and_then(Value::as_bool) == Some(true)
+        {
+            self.agent_engine
+                .as_ref()
+                .and_then(|engine| engine.children.clone())
+        } else {
+            None
+        };
+        loop {
+            self.wait_until_idle_or_aborted().await;
+            if self.headless_aborted_and_idle() {
+                return;
+            }
+            let Some(children) = children.as_ref() else {
+                return;
+            };
+            let settled = children.settle_notified();
+            let idle = self.idle_notify.notified();
+            tokio::pin!(idle);
+            idle.as_mut().enable();
+            if self.headless_aborted_and_idle() {
+                return;
+            }
+            if !children.any_running().await {
+                self.wait_until_idle_or_aborted().await;
+                if self.headless_aborted_and_idle() {
+                    return;
+                }
+                if !children.any_running().await
+                    && (!self.engine.refine_outcome_owed()
+                        || self.core.lock().unwrap().shutdown_requested)
+                {
+                    return;
+                }
+                continue;
+            }
+            tokio::select! {
+                () = settled => {}
+                () = idle => {}
+            }
+        }
+    }
+
     fn headless_background_hold(&self) -> bool {
         let pending = self.pending_detached_completions();
         let core = self.core.lock().unwrap();
@@ -832,12 +898,6 @@ impl Worker {
             && (core.busy || pending > 0 || queued_cell_completion_deliveries(&core) > 0)
     }
 
-    /// `wait_for_headless_completion` (TS daemon command): settle the
-    /// headless run first (same idle wait as `wait_for_idle`, plus the
-    /// auto-backgrounded-cell hold — the barrier answers only after the
-    /// last detached cell settled and the continuation turn its terminal
-    /// notice wakes ran), then answer the autonomous-run accounting
-    /// snapshot (`DaemonAutonomousStatus`).
     pub(crate) async fn handle_wait_for_headless_completion(
         &self,
         payload: &Value,
@@ -846,18 +906,35 @@ impl Worker {
             return response;
         }
         loop {
-            self.wait_until_quiescent(payload).await;
-            // The permit registers before the hold read: a cell that
-            // settles between the read and the park still wakes this
-            // waiter (the runner fires the idle notify at the park
-            // boundary behind the notice's continuation turn).
+            if self.headless_aborted_and_idle() {
+                break;
+            }
+            self.wait_until_quiescent_or_aborted(payload).await;
+            if self.headless_aborted_and_idle() {
+                break;
+            }
             let idle = self.idle_notify.notified();
             tokio::pin!(idle);
             idle.as_mut().enable();
+            let detached_handle = self.pending_detached_completions_handle();
+            let detached = detached_handle.as_ref().map(|pending| pending.notified());
+            tokio::pin!(detached);
+            if let Some(detached_wait) = detached.as_mut().as_pin_mut() {
+                detached_wait.enable();
+            }
             if !self.headless_background_hold() {
                 break;
             }
-            idle.await;
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(100), async {
+                match detached.as_pin_mut() {
+                    Some(detached_wait) => tokio::select! {
+                        () = idle => {}
+                        () = detached_wait => {}
+                    },
+                    None => idle.await,
+                }
+            })
+            .await;
         }
         // The idle wait finished, so no turn holds the accounting state;
         // the snapshot read cannot interleave with a running turn.
@@ -1037,5 +1114,148 @@ mod tests {
             }),
             "the cell completion's continuation turn never drained inside the barrier: {events:?}"
         );
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn wait_for_headless_completion_wakes_when_detached_hold_releases_without_idle_notify() {
+        let _faux = crate::agent_engine::tests::FAUX_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("agent")).unwrap();
+        let config = WorkerConfig {
+            socket_path: dir.path().join("worker.sock"),
+            supervisor_socket_path: std::path::PathBuf::new(),
+            token: "token".to_string(),
+            worker_instance_id: String::new(),
+            active_session_id: "hold-release-session".to_string(),
+            agent_dir: dir.path().join("agent"),
+            recovery_journal_path: dir.path().join("recovery.jsonl"),
+            telemetry_disabled: None,
+            script: Some(json!({
+                "engine": "faux",
+                "responses": [{ "text": "seed" }],
+            })),
+        };
+        let worker = std::sync::Arc::new(Worker::new(config, None));
+        let created = worker
+            .dispatch(
+                "create",
+                &json!({ "noSession": true, "cwd": "/tmp", "name": "hold-release" }),
+            )
+            .await;
+        assert!(created.success, "create failed: {created:?}");
+        let seed = worker
+            .dispatch(
+                "prompt_and_wait",
+                &json!({
+                    "activeSessionId": "hold-release-session",
+                    "message": "seed engine",
+                }),
+            )
+            .await;
+        assert!(seed.success, "seed failed: {seed:?}");
+
+        let pending = worker
+            .pending_detached_completions_handle()
+            .expect("live kernel provisioner exists after seed turn");
+        let hold = pending.acquire();
+        assert_eq!(worker.pending_detached_completions(), 1);
+
+        let waiter = {
+            let worker = std::sync::Arc::clone(&worker);
+            tokio::spawn(async move {
+                worker
+                    .dispatch(
+                        "wait_for_headless_completion",
+                        &json!({ "activeSessionId": "hold-release-session" }),
+                    )
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !waiter.is_finished(),
+            "barrier must hold while detached completion hold is active"
+        );
+
+        // Drop the hold without firing `idle_notify` (reproducing the race where
+        // the completion turn's final `idle_notify` ran before `drop(hold)`).
+        drop(hold);
+        let response = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+            .await
+            .expect("barrier must wake when detached hold drops without idle_notify")
+            .expect("waiter join");
+        assert!(response.success, "barrier failed: {response:?}");
+    }
+
+    #[tokio::test]
+    async fn wait_for_headless_completion_exits_when_abort_suspends_queued_cell_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("agent")).unwrap();
+        let config = WorkerConfig {
+            socket_path: dir.path().join("worker.sock"),
+            supervisor_socket_path: std::path::PathBuf::new(),
+            token: "token".to_string(),
+            worker_instance_id: String::new(),
+            active_session_id: "abort-notice-session".to_string(),
+            agent_dir: dir.path().join("agent"),
+            recovery_journal_path: dir.path().join("recovery.jsonl"),
+            telemetry_disabled: None,
+            script: None,
+        };
+        let worker = std::sync::Arc::new(Worker::new(config, None));
+        let created = worker
+            .dispatch(
+                "create",
+                &json!({ "noSession": true, "cwd": "/tmp", "name": "abort-notice" }),
+            )
+            .await;
+        assert!(created.success, "create failed: {created:?}");
+
+        // Park a visible cell completion notice on `core.steering` and abort:
+        // `abort_requested` and `queued_input_suspended` are set while the queue
+        // stays non-empty and no input pause is held.
+        {
+            let mut core = worker.core.lock().unwrap();
+            core.steering.push_back(crate::worker::queue::QueuedItem {
+                message: "<cell-done>".to_string(),
+                priority: crate::worker::QueuePriority::Background,
+                preview: None,
+                custom_message: Some(json!({
+                    "role": "custom",
+                    "customType": pa_core::session_engine::messages::ASYNC_BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE,
+                    "content": "<cell-done>",
+                    "display": true,
+                })),
+                agent_message: None,
+                queue_key: None,
+                admission_id: None,
+                images: Vec::new(),
+                done: None,
+                queue_visible: true,
+                policy: crate::worker::queue::TurnPolicy::Queued,
+                forced_batch: false,
+            });
+        }
+        let aborted = worker
+            .dispatch(
+                "abort",
+                &json!({ "activeSessionId": "abort-notice-session" }),
+            )
+            .await;
+        assert!(aborted.success, "abort failed: {aborted:?}");
+
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            worker.dispatch(
+                "wait_for_headless_completion",
+                &json!({ "activeSessionId": "abort-notice-session" }),
+            ),
+        )
+        .await
+        .expect("barrier must not deadlock on queued cell notice after abort");
+        assert!(response.success, "barrier failed: {response:?}");
     }
 }

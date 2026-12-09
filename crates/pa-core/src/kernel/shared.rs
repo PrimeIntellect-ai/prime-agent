@@ -284,6 +284,7 @@ pub struct BackgroundCellOutcome {
 #[derive(Debug, Default)]
 pub struct PendingDetachedCompletions {
     count: std::sync::atomic::AtomicUsize,
+    notify: tokio::sync::Notify,
 }
 
 impl PendingDetachedCompletions {
@@ -293,7 +294,13 @@ impl PendingDetachedCompletions {
         self.count.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    pub(crate) fn acquire(self: &std::sync::Arc<Self>) -> DetachedCompletionHold {
+    /// Wait for the next detached completion hold release.
+    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
+
+    /// Acquire a residency hold for one detached cell until dropped.
+    pub fn acquire(self: &std::sync::Arc<Self>) -> DetachedCompletionHold {
         self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         DetachedCompletionHold {
             owner: std::sync::Arc::clone(self),
@@ -302,6 +309,7 @@ impl PendingDetachedCompletions {
 
     fn release(&self) {
         self.count.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        self.notify.notify_waiters();
     }
 }
 
