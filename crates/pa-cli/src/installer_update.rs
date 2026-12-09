@@ -250,6 +250,15 @@ fn save_channel(channel: UpdateChannel) {
     }
 }
 
+/// The skip notice for an explicit `--check` under `PI_SKIP_VERSION_CHECK`:
+/// `latest_release` short-circuits on the variable's presence (even `=0`), so
+/// the report says the check was skipped instead of blaming the manifest.
+fn version_check_skip_notice() -> Option<&'static str> {
+    std::env::var("PI_SKIP_VERSION_CHECK")
+        .ok()
+        .map(|_| "Version check skipped: PI_SKIP_VERSION_CHECK is set.")
+}
+
 /// The `--check` report: the running version vs the update channel's
 /// published release (`latest.json` / `beta.json`). Nothing downloads.
 async fn run_check(flag: Option<UpdateChannel>) -> i32 {
@@ -276,6 +285,10 @@ async fn run_check(flag: Option<UpdateChannel>) -> i32 {
     let latest = match latest {
         Ok(Some(latest)) => latest,
         Ok(None) => {
+            if let Some(notice) = version_check_skip_notice() {
+                println!("{notice}");
+                return 0;
+            }
             eprintln!(
                 "Error: could not read the {} release manifest at {base}/{}",
                 channel.wire_name(),
@@ -420,5 +433,34 @@ mod tests {
     fn the_nightly_channel_runs_the_installer_on_beta() {
         assert_eq!(installer_channel(UpdateChannel::Nightly), "beta");
         assert_eq!(installer_channel(UpdateChannel::Stable), "stable");
+    }
+
+    /// An explicit `--check` under `PI_SKIP_VERSION_CHECK` reports the skip
+    /// and exits 0 (a deliberate skip is not a manifest read failure). The
+    /// presence rule matches `latest_release`: even `=0` skips.
+    #[test]
+    fn update_check_says_skipped_when_pi_skip_version_check_is_set() {
+        static UPDATE_CHECK_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = UPDATE_CHECK_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let saved = std::env::var("PI_SKIP_VERSION_CHECK").ok();
+        std::env::remove_var("PI_SKIP_VERSION_CHECK");
+        assert_eq!(version_check_skip_notice(), None);
+        std::env::set_var("PI_SKIP_VERSION_CHECK", "0");
+        assert_eq!(
+            version_check_skip_notice(),
+            Some("Version check skipped: PI_SKIP_VERSION_CHECK is set.")
+        );
+        let code = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime")
+            .block_on(run_check(None));
+        assert_eq!(code, 0);
+        match saved {
+            Some(value) => std::env::set_var("PI_SKIP_VERSION_CHECK", value),
+            None => std::env::remove_var("PI_SKIP_VERSION_CHECK"),
+        }
     }
 }
