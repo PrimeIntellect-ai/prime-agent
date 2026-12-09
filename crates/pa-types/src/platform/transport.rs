@@ -221,9 +221,6 @@ pub async fn bind_transport(path: &Path) -> Result<Box<dyn TransportListener>> {
     let listener = tokio::net::UnixListener::bind(address.effective())?;
     if let Err(error) = restrict_bound_socket(path) {
         drop(listener);
-        // `unlink` does not follow symlinks: removing the path can only drop
-        // the name, never an unrelated file behind a planted symlink.
-        let _ = std::fs::remove_file(address.effective());
         return Err(anyhow::anyhow!(
             "restrict bound socket {}: {error}",
             path.display()
@@ -269,12 +266,18 @@ fn restrict_bound_socket(path: &Path) -> std::io::Result<()> {
         )
     })?;
 
-    // Pin the verified directory: `O_NOFOLLOW` refuses a symlinked parent,
-    // and the descriptor keeps naming that directory inode even if the path
-    // is swapped afterwards.
+    // Pin the verified directory: the descriptor keeps naming that directory
+    // inode even if the path is swapped afterwards. `O_DIRECTORY` refuses a
+    // replaced FIFO (which would otherwise block the open) and any non-
+    // directory entry. On Linux `O_PATH` also drops the read-permission
+    // requirement, so an owner-restricted parent such as `0300` still works.
+    #[cfg(target_os = "linux")]
+    let pin_flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY;
+    #[cfg(not(target_os = "linux"))]
+    let pin_flags = libc::O_NOFOLLOW | libc::O_DIRECTORY;
     let dir = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(pin_flags)
         .open(parent)?;
     let dir_fd = dir.as_raw_fd();
 
@@ -319,8 +322,15 @@ fn restrict_bound_socket(path: &Path) -> std::io::Result<()> {
     }
 
     // `fchmodat` resolves the name inside the pinned directory, which only
-    // this user can write, so the mode change cannot follow a planted symlink.
-    unsafe { io_check(libc::fchmodat(dir_fd, cname.as_ptr(), 0o600, 0)) }
+    // this user can write, so the mode change cannot follow a planted
+    // symlink. On failure the stale entry is removed the same way:
+    // `unlinkat` through the pinned descriptor cannot follow a swapped
+    // parent into another directory and delete an unrelated file.
+    if let Err(error) = unsafe { io_check(libc::fchmodat(dir_fd, cname.as_ptr(), 0o600, 0)) } {
+        let _ = unsafe { libc::unlinkat(dir_fd, cname.as_ptr(), 0) };
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Connect to the endpoint at `path` asynchronously.
