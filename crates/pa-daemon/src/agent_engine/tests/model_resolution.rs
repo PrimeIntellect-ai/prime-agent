@@ -637,6 +637,42 @@ async fn a_model_switch_never_leaks_into_the_replacement_session() {
     assert!(engine.model_fallback_message().is_none());
 }
 
+#[test]
+fn a_model_switch_clears_the_startup_fallback_message() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let agent_dir = dir.path().join("agent");
+    write_prime_auth(&agent_dir);
+    write_custom_provider_models_json(&agent_dir, "http://127.0.0.1:9");
+    // Settings point at a model only in the live catalog (no auth
+    // configured for it here), so the startup chain falls back.
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        serde_json::json!({
+            "defaultProvider": "prime-inference",
+            "defaultModel": "internal/glm-5.3-fast",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let engine = restore_test_engine(dir.path(), None, None);
+    let _ = engine.resolve_model().expect("startup chain resolves");
+    assert!(
+        engine.model_fallback_message().is_some(),
+        "the startup fallback warning must be present before the switch"
+    );
+
+    assert!(engine.switch_model(EngineModelSelection {
+        provider: Some("battery".to_string()),
+        model: Some("mock-1".to_string()),
+        api_key: None,
+        thinking: None,
+    }));
+    assert!(
+        engine.model_fallback_message().is_none(),
+        "an explicit model switch must clear the stale fallback warning"
+    );
+}
+
 #[tokio::test]
 async fn an_unpersisted_session_keeps_its_live_selection() {
     let dir = tempfile::TempDir::new().unwrap();
