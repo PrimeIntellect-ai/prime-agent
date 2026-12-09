@@ -19,6 +19,17 @@ const OVER_CAP_SKIP_REASON: &str = "exceeds per-variable snapshot size cap";
 /// a timed-out stat reads as "not fresh".
 const STAT_TIMEOUT: Duration = Duration::from_millis(250);
 
+/// Bound on the capture-side MAC commit (the pinned payload read plus the
+/// sidecar publish, lock wait included): a stalled artifacts filesystem must
+/// not wedge `capture_snapshot` — and through it the dispose flush — waiting
+/// on I/O the snapshot request's own timeout never covered. A timed-out
+/// commit leaves the capture un-memoized (the next snapshot retries the
+/// sidecar); the abandoned blocking task keeps holding the MAC lock, so any
+/// later capture's sidecar still lands after whatever it eventually writes —
+/// the lock order is the write order, and a timed-out commit can never
+/// overwrite a newer MAC.
+const MAC_COMMIT_TIMEOUT: Duration = Duration::from_secs(10);
+
 impl Inner {
     /// Serialize the user namespace to disk (best-effort, per-variable). `None` when the kernel
     /// isn't running or no snapshot target was configured.
@@ -246,38 +257,47 @@ impl Inner {
         let max_payload_bytes = cfg.max_bytes.unwrap_or(DEFAULT_SNAPSHOT_MAX_BYTES);
         let session_id = self.options.session_id.clone().unwrap_or_default();
         let inner = Arc::clone(self);
-        let written = tokio::task::spawn_blocking(move || {
-            // One lock across the pinned payload read and the sidecar write: a
-            // concurrent capture's replacement can never pair with this
-            // capture's older MAC.
-            let _guard = inner
-                .snapshot_mac_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let payload_stat = snapshot_mac::commit_snapshot_mac(
-                &key_path,
-                &session_id,
-                &payload_path,
-                max_payload_bytes,
-            )?;
-            let manifest_stat = manifest_stat_of(&manifest_path);
-            std::io::Result::Ok((payload_stat, manifest_stat))
-        })
+        let written = tokio::time::timeout(
+            MAC_COMMIT_TIMEOUT,
+            tokio::task::spawn_blocking(move || {
+                // One lock across the pinned payload read and the sidecar write: a
+                // concurrent capture's replacement can never pair with this
+                // capture's older MAC.
+                let _guard = inner
+                    .snapshot_mac_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let payload_stat = snapshot_mac::commit_snapshot_mac(
+                    &key_path,
+                    &session_id,
+                    &payload_path,
+                    max_payload_bytes,
+                )?;
+                let manifest_stat = manifest_stat_of(&manifest_path);
+                std::io::Result::Ok((payload_stat, manifest_stat))
+            }),
+        )
         .await;
         match written {
-            Ok(Ok((payload_stat, manifest_stat))) => Some((
+            Ok(Ok(Ok((payload_stat, manifest_stat)))) => Some((
                 payload_stat.map(|stat| ManifestStat {
                     mtime: stat.modified,
                     size: stat.len,
                 }),
                 manifest_stat,
             )),
-            Ok(Err(error)) => {
+            Ok(Ok(Err(error))) => {
                 self.append_diagnostic(&format!("state snapshot mac write failed: {error}"));
                 None
             }
-            Err(error) => {
+            Ok(Err(error)) => {
                 self.append_diagnostic(&format!("state snapshot mac write join failed: {error}"));
+                None
+            }
+            Err(_elapsed) => {
+                // The blocking task keeps running (and keeps the MAC lock):
+                // see MAC_COMMIT_TIMEOUT for why that cannot reorder writes.
+                self.append_diagnostic("state snapshot mac write timed out");
                 None
             }
         }
@@ -357,9 +377,13 @@ impl Inner {
             g.restore_failure = Some(detail.to_string());
             if !protocol_repair {
                 g.pending_restore = true;
-                g.restore_incomplete = true;
                 g.restore_boot_hold = Some(g.completed_executions);
             }
+            // Unconditional, repair or not: `reprovision_fresh_kernel`
+            // clears `pending_restore` on its fresh boot, and without this
+            // flag the dispose flush would then overwrite the verified
+            // snapshot with the empty or degraded kernel.
+            g.restore_incomplete = true;
         }
         RestoreResult {
             restored: Vec::new(),
@@ -527,7 +551,9 @@ impl Inner {
                 None
             }
             Err(error) => {
-                self.append_diagnostic(&format!("state restore error: {error:#}"));
+                let reason = format!("{error:#}");
+                self.append_diagnostic(&format!("state restore error: {reason}"));
+                lock(&self.guarded).restore_failure = Some(reason);
                 if !protocol_repair {
                     let mut g = lock(&self.guarded);
                     g.pending_restore = true;

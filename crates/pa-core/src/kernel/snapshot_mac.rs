@@ -423,16 +423,10 @@ fn install_completed_key(
     temp: &Path,
     final_path: &Path,
 ) -> io::Result<[u8; SNAPSHOT_MAC_KEY_BYTES]> {
-    let sync_parent = || {
-        if let Some(parent) = final_path.parent() {
-            crate::platform::fs::sync_directory(parent)?;
-        }
-        std::io::Result::Ok(())
-    };
     match std::fs::hard_link(temp, final_path) {
         Ok(()) => {
             let _ = std::fs::remove_file(temp);
-            sync_parent()?;
+            sync_key_parent(final_path)?;
             Ok(key)
         }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => match read_key(final_path) {
@@ -440,13 +434,7 @@ fn install_completed_key(
                 let _ = std::fs::remove_file(temp);
                 Ok(existing)
             }
-            Err(error) if is_partial_key_error(&error) => {
-                crate::platform::rename_onto(temp, final_path)?;
-                sync_parent()?;
-                // Another concurrent replacer may have won the rename race:
-                // answer whatever complete key the final name holds now.
-                read_key(final_path)
-            }
+            Err(error) if is_partial_key_error(&error) => repair_partial_key(temp, final_path),
             Err(error) => {
                 let _ = std::fs::remove_file(temp);
                 Err(error)
@@ -457,6 +445,51 @@ fn install_completed_key(
             Err(error)
         }
     }
+}
+
+/// Replace a partial key at `final_path` under a cross-process lock on the
+/// key file itself, answering the complete key the final name holds when
+/// the lock releases. Concurrent repairers serialize: the first rename
+/// wins, and every later repairer rechecks under the lock and returns that
+/// key instead of replacing it — so no caller can sign with a key another
+/// caller's repair already retired.
+fn repair_partial_key(temp: &Path, final_path: &Path) -> io::Result<[u8; SNAPSHOT_MAC_KEY_BYTES]> {
+    // The lock target is the partial file the recheck just observed; a
+    // repairer arriving after the rename opens the completed key instead
+    // and its recheck returns that key without ever renaming.
+    let lock_target = match std::fs::File::open(final_path) {
+        Ok(file) => file,
+        Err(error) => {
+            let _ = std::fs::remove_file(temp);
+            return Err(error);
+        }
+    };
+    if let Err(error) = crate::platform::lock_exclusive(&lock_target) {
+        let _ = std::fs::remove_file(temp);
+        return Err(error);
+    }
+    let repaired = match read_key(final_path) {
+        // Another repairer won while this one waited: its complete key is
+        // the one every caller must answer.
+        Ok(existing) => Ok(existing),
+        Err(error) if is_partial_key_error(&error) => {
+            crate::platform::rename_onto(temp, final_path)?;
+            sync_key_parent(final_path)?;
+            read_key(final_path)
+        }
+        Err(error) => Err(error),
+    };
+    let _ = crate::platform::unlock_file(&lock_target);
+    let _ = std::fs::remove_file(temp);
+    repaired
+}
+
+/// fsync the key's directory so a published or repaired key survives a crash.
+fn sync_key_parent(final_path: &Path) -> io::Result<()> {
+    if let Some(parent) = final_path.parent() {
+        crate::platform::fs::sync_directory(parent)?;
+    }
+    Ok(())
 }
 
 /// Whether the error describes a missing or partial key file — one that can
@@ -503,8 +536,13 @@ fn read_regular_file_capped(
             .file_name()
             .and_then(std::ffi::OsStr::to_str)
             .ok_or_else(|| io::Error::other(format!("{label} path has no leaf name")))?;
-        let dir = private_fs::open_dir_resolved(parent)
-            .map_err(|error| map_nofollow_open_error(error, label))?;
+        // A missing parent (e.g. no artifact directory yet) is the same
+        // absent snapshot as a missing leaf: `Ok(None)`, never a refusal.
+        let dir = match private_fs::open_dir_resolved(parent) {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(map_nofollow_open_error(error, label)),
+        };
         match private_fs::open_read_at(&dir, leaf) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -513,7 +551,12 @@ fn read_regular_file_capped(
     };
     #[cfg(not(unix))]
     let file = {
-        let stat = std::fs::symlink_metadata(path)?;
+        // A missing path is an absent snapshot (`Ok(None)`), never a refusal.
+        let stat = match std::fs::symlink_metadata(path) {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
         if stat.is_symlink() {
             return Err(io::Error::other(format!("{label} path is a symlink")));
         }
@@ -897,6 +940,56 @@ mod tests {
             .expect("sign through the symlinked agent dir");
         authenticate_snapshot(&key_path, "session-a", &payload_path, TEST_PAYLOAD_CAP)
             .expect("authenticate through the symlinked agent dir");
+    }
+
+    #[test]
+    fn concurrent_partial_key_repairs_agree_on_one_complete_key() {
+        let dir = tempdir();
+        let key_path = dir.path().join("mac.key");
+        std::fs::write(&key_path, b"partial").expect("partial key file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))
+                .expect("owner-only partial key");
+        }
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let key_path = key_path.clone();
+                std::thread::spawn(move || load_or_create_key(&key_path))
+            })
+            .collect();
+        let mut keys = Vec::new();
+        for handle in handles {
+            keys.push(handle.join().expect("thread").expect("repaired key"));
+        }
+        assert!(
+            keys.windows(2).all(|pair| pair[0] == pair[1]),
+            "every concurrent repairer must answer the one key that won the repair"
+        );
+        assert_eq!(
+            std::fs::metadata(&key_path).expect("key metadata").len(),
+            SNAPSHOT_MAC_KEY_BYTES as u64
+        );
+    }
+
+    #[test]
+    fn a_missing_payload_directory_reads_as_no_snapshot() {
+        let dir = tempdir();
+        let key_path = dir.path().join("mac.key");
+        load_or_create_key(&key_path).expect("key");
+        let absent = dir.path().join("no-such-dir").join("kernel-state.dill");
+        let missing = authenticate_snapshot_if_present(
+            Some(&key_path),
+            "session-a",
+            &absent,
+            TEST_PAYLOAD_CAP,
+        )
+        .expect("a missing artifact directory is an absent snapshot, never a refusal");
+        assert!(missing.is_none());
+        let error = authenticate_snapshot(&key_path, "session-a", &absent, TEST_PAYLOAD_CAP)
+            .expect_err("the public wrapper reports not-found");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
     }
 
     #[cfg(unix)]

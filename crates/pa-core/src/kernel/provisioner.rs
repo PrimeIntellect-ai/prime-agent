@@ -688,7 +688,14 @@ async fn start_kernel_impl(
         boot.emit("Restoring Python state...").await;
         let restore = manager.restore_state().await;
         if snapshot_existed {
-            pending_restore = Some(restore.unwrap_or_default());
+            let mut result = restore.unwrap_or_default();
+            // A runtime load failure answers `None` (the reason lives on
+            // the manager's restore-failure record); surface it in the
+            // reported result so the restore notice names it.
+            if result.load_error.is_none() {
+                result.load_error = manager.restore_failure();
+            }
+            pending_restore = Some(result);
         }
     }
     boot.emit("Preparing Python runtime...").await;
@@ -1486,6 +1493,53 @@ for line in sys.stdin:
         assert!(
             report.restored.is_empty() && report.failed.is_empty(),
             "nothing from the untrusted payload revives: {report:?}"
+        );
+        provisioner.dispose(None).await;
+    }
+
+    /// A runtime load failure (the restore request reaches the runtime and
+    /// it answers an error) is reported with its reason: `perform_restore`
+    /// answers `None`, and the manager's restore-failure record surfaces
+    /// through the provisioner's reported result so the restore notice
+    /// names the failure instead of reporting a silent clean boot.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_runtime_load_failure_reports_its_reason_in_the_restore_result() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let python = restore_answering_runtime(
+            dir.path(),
+            Some(
+                r#"{"event": "done", "id": req.get("id"), "status": "error", "reason": "load failed: corrupt frame"}"#,
+            ),
+        );
+        let artifacts = dir.path().join("artifacts");
+        std::fs::create_dir_all(&artifacts).expect("snapshot dir");
+        let payload = crate::kernel::state_snapshot::snapshot_path_in(&artifacts);
+        std::fs::write(&payload, b"\x80\x04authenticated-but-unloadable").expect("payload file");
+        let key = dir.path().join("snapshot-mac.key");
+        authenticate_payload(&key, "", &payload);
+        let provisioner = IpythonKernelProvisioner::new(
+            dir.path(),
+            IpythonKernelProvisionerOptions {
+                python: Some(python),
+                snapshot_dir: Some(artifacts),
+                snapshot_mac_key: Some(key),
+                ..Default::default()
+            },
+        );
+        provisioner
+            .ensure(None, None)
+            .await
+            .expect("the boot completes on a clean kernel");
+        let report = provisioner
+            .last_restore()
+            .expect("the load failure is a reported fact");
+        let reason = report
+            .load_error
+            .expect("the runtime load failure reason surfaces");
+        assert!(
+            reason.contains("load failed: corrupt frame"),
+            "the report names the runtime failure: {reason}"
         );
         provisioner.dispose(None).await;
     }
