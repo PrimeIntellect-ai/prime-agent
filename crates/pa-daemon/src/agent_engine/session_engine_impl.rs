@@ -538,6 +538,7 @@ impl SessionEngine for AgentSessionEngine {
         if let Some(children) = &self.children {
             children.set_model(format!("{}/{}", model.provider, model.id));
         }
+        self.retire_model_fallback_message();
         true
     }
 

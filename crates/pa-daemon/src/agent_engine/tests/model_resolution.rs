@@ -638,6 +638,85 @@ async fn a_model_switch_never_leaks_into_the_replacement_session() {
 }
 
 #[tokio::test]
+async fn a_model_switch_retires_the_recorded_startup_fallback() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let agent_dir = dir.path().join("agent");
+    write_custom_provider_models_json(&agent_dir, "http://127.0.0.1:9");
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        json!({"defaultProvider": "anthropic", "defaultModel": "missing-default"}).to_string(),
+    )
+    .unwrap();
+    let engine = std::sync::Arc::new(restore_test_engine(dir.path(), None, None));
+    let resolved = engine
+        .resolve_registry_model()
+        .expect("fallback resolution");
+    assert_eq!(
+        (resolved.provider.as_str(), resolved.id.as_str()),
+        ("battery", "mock-1")
+    );
+    assert_eq!(
+        engine.model_fallback_message().as_deref(),
+        Some("Default model anthropic/missing-default is not available. Using battery/mock-1"),
+        "the startup default fallback is on the record"
+    );
+
+    let switched_engine = std::sync::Arc::clone(&engine);
+    let switched = tokio::task::spawn_blocking(move || {
+        switched_engine.switch_model(EngineModelSelection {
+            provider: Some("battery".to_string()),
+            model: Some("mock-1".to_string()),
+            api_key: None,
+            thinking: None,
+        })
+    })
+    .await
+    .expect("blocking switch");
+    assert!(switched);
+    assert!(
+        engine.model_fallback_message().is_none(),
+        "an explicit model switch retires the startup fallback warning"
+    );
+}
+
+#[tokio::test]
+async fn a_restored_saved_model_never_replays_the_startup_default_fallback() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let agent_dir = dir.path().join("agent");
+    write_custom_provider_models_json(&agent_dir, "http://127.0.0.1:9");
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        json!({"defaultProvider": "anthropic", "defaultModel": "missing-default"}).to_string(),
+    )
+    .unwrap();
+    let engine = restore_test_engine(dir.path(), None, None);
+    let startup = engine.resolve_registry_model().expect("startup chain");
+    assert_eq!(
+        (startup.provider.as_str(), startup.id.as_str()),
+        ("battery", "mock-1")
+    );
+    assert!(
+        engine.model_fallback_message().is_some(),
+        "the startup default fallback is on the record before the restore"
+    );
+
+    let saved = session_file_pinning_model(dir.path(), "battery", "mock-1");
+    engine.set_session_file(saved.clone());
+    engine.restore_session_model(&saved, None).await;
+    let restored = engine
+        .resolve_registry_model()
+        .expect("restored resolution");
+    assert_eq!(
+        (restored.provider.as_str(), restored.id.as_str()),
+        ("battery", "mock-1")
+    );
+    assert!(
+        engine.model_fallback_message().is_none(),
+        "a resumed session whose saved model is available never replays the stale startup fallback"
+    );
+}
+
+#[tokio::test]
 async fn an_unpersisted_session_keeps_its_live_selection() {
     let dir = tempfile::TempDir::new().unwrap();
     let agent_dir = dir.path().join("agent");
@@ -1328,6 +1407,42 @@ async fn a_fresh_create_falls_back_with_a_recorded_message() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn a_set_model_retires_the_startup_fallback_from_every_later_summary() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let worker = private_default_create_worker(dir.path(), Vec::new()).await;
+    let created = worker
+        .dispatch(
+            "create",
+            &json!({ "sessionPath": dir.path().join("session.jsonl"), "cwd": dir.path() }),
+        )
+        .await;
+    assert!(created.success, "create failed: {created:?}");
+    let summary = created.data.expect("create summary");
+    assert_eq!(
+        summary["modelFallbackMessage"],
+        "Default model prime-inference/internal/glm-5.3-fast is not available. Using prime-inference/z-ai/glm-5.3",
+        "the startup fallback is on the record: {summary}"
+    );
+
+    let switched = worker
+        .dispatch(
+            "set_model",
+            &json!({ "provider": "prime-inference", "modelId": "z-ai/glm-5.3" }),
+        )
+        .await;
+    assert!(switched.success, "set_model failed: {switched:?}");
+    let attached = worker
+        .dispatch("attach", &json!({ "activeSessionId": "race-create" }))
+        .await;
+    assert!(attached.success, "attach failed: {attached:?}");
+    let snapshot = attached.data.expect("attach data");
+    assert!(
+        snapshot["snapshot"]["summary"]["modelFallbackMessage"].is_null(),
+        "an explicit model switch clears the warning from every later summary: {snapshot}"
+    );
 }
 
 /// A flagged selection the catalog misses runs on a custom id: its warning

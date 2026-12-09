@@ -206,6 +206,7 @@ pub(crate) struct SessionUi {
     speed_stats: Option<SpeedStats>,
     service_tier: Option<String>,
     pending_model_fallback_message: Option<String>,
+    shown_model_fallback: Option<(String, String)>,
     client_settings: Option<std::sync::Arc<dyn crate::client_settings::ClientSettings>>,
     /// The ban-risk warning's view-local dedup (TS
     /// `anthropicSubscriptionWarningShown`): this VIEW's own

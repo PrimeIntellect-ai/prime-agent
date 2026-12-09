@@ -86,6 +86,7 @@ impl SessionUi {
             fullscreen_mouse: options.fullscreen_mouse,
             service_tier: None,
             pending_model_fallback_message: None,
+            shown_model_fallback: None,
             speed_display_enabled: false,
             speed_stats: None,
             client_settings: options.client_settings.clone(),
@@ -707,11 +708,20 @@ impl SessionUi {
         let snapshot = self.pending_snapshot.take().unwrap_or_default();
         self.replace_transcript(snapshot, view);
         if let Some(message) = self.pending_model_fallback_message.take() {
-            view.push_entry(ChatEntry::Status {
-                text: format!("\u{26a0} {message}"),
-                kind: crate::chat::StatusKind::Warning,
-            });
-            self.last_status_index = None;
+            let already_shown =
+                self.shown_model_fallback
+                    .as_ref()
+                    .is_some_and(|(session, shown)| {
+                        *session == self.active_session_id && shown == &message
+                    });
+            if !already_shown {
+                view.push_entry(ChatEntry::Status {
+                    text: format!("\u{26a0} {message}"),
+                    kind: crate::chat::StatusKind::Warning,
+                });
+                self.last_status_index = None;
+                self.shown_model_fallback = Some((self.active_session_id.clone(), message));
+            }
         }
         if let Some(model) = self.pending_model.take() {
             view.chrome.model_id = Some(model);
@@ -1699,6 +1709,126 @@ mod backfill_tests {
         drop(session);
         server.abort();
         }).await.expect("mock session open, warning rebuild complete within ten seconds");
+    }
+
+    #[tokio::test]
+    async fn a_reattach_replays_the_model_fallback_warning_once_per_session() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("fallback-reattach.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            write.write_all(b"{\"type\":\"daemon_hello\",\"protocol\":{\"name\":\"prime-agent.daemon\",\"version\":7},\"serverCapabilities\":[],\"clientId\":\"mock\"}\n").await.unwrap();
+            let mut lines = BufReader::new(read).lines();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let kind = request["command"]["type"].as_str().unwrap();
+                let attached = request["command"]["activeSessionId"]
+                    .as_str()
+                    .unwrap_or("s1")
+                    .to_string();
+                let data = match kind {
+                    "attach" => json!({
+                        "activeSessionId": attached, "snapshot": {
+                            "activeSessionId": attached,
+                            "summary": {
+                                "id": attached, "cwd": "/tmp",
+                                "modelFallbackMessage": format!(
+                                    "Default model test/missing is not available. Using test/{attached}"
+                                ),
+                            },
+                            "state": {"sessionId": attached, "cwd": "/tmp", "isStreaming": false},
+                            "messages": [], "lastEventSequence": 0,
+                        }, "replay": {"status": "complete", "toSequence": 0},
+                        "lastEventSequence": 0,
+                    }),
+                    _ => json!({}),
+                };
+                let mut reply = serde_json::to_vec(&json!({
+                    "type": "response", "id": request["id"], "command": kind,
+                    "success": true, "data": data,
+                }))
+                .unwrap();
+                reply.push(b'\n');
+                write.write_all(&reply).await.unwrap();
+            }
+        });
+        let mut options =
+            crate::interactive::tests::options(crate::interactive::ModelSelection::default());
+        options.socket_path = socket.clone();
+        options.session = SessionSelection::Attach("s1".to_string());
+        let (client, _events) = DaemonClient::connect(&socket).await.unwrap();
+        let mut session = SessionUi::open(
+            client,
+            &options,
+            mpsc::unbounded_channel().0,
+            mpsc::unbounded_channel().0,
+            mpsc::unbounded_channel().0,
+            mpsc::unbounded_channel().0,
+            mpsc::unbounded_channel().0,
+            mpsc::unbounded_channel().0,
+            mpsc::unbounded_channel().0,
+            mpsc::unbounded_channel().0,
+            mpsc::unbounded_channel().0,
+            ActivityUpdates {
+                heartbeats: mpsc::unbounded_channel().0,
+                bash: mpsc::unbounded_channel().0,
+                factory: mpsc::unbounded_channel().0,
+                library: mpsc::unbounded_channel().0,
+                commands: mpsc::unbounded_channel().0,
+            },
+            mpsc::unbounded_channel().0,
+        )
+        .await
+        .unwrap();
+        let mut view = AgentView::new(crate::theme::Theme::builtin(
+            "prime",
+            crate::theme::ColorMode::TrueColor,
+        ));
+        let warnings = |view: &AgentView| -> Vec<String> {
+            view.chat
+                .iter()
+                .filter_map(|entry| match entry {
+                    ChatEntry::Status { text, kind } if *kind == crate::chat::StatusKind::Warning => {
+                        Some(text.clone())
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        session.rebuild_view(&mut view, &RebuildKind::Rebind);
+        assert_eq!(
+            warnings(&view),
+            vec!["\u{26a0} Default model test/missing is not available. Using test/s1".to_string()],
+            "the first attach shows the fallback warning once"
+        );
+        session
+            .attach_session("s1", DockFold::Held)
+            .await
+            .unwrap();
+        session.rebuild_view(&mut view, &RebuildKind::Rebind);
+        assert_eq!(
+            warnings(&view),
+            Vec::<String>::new(),
+            "a reattach of the same session with the same fallback never repeats the warning"
+        );
+        session
+            .attach_session("s2", DockFold::Held)
+            .await
+            .unwrap();
+        session.rebuild_view(&mut view, &RebuildKind::Rebind);
+        assert_eq!(
+            warnings(&view),
+            vec![
+                "\u{26a0} Default model test/missing is not available. Using test/s2".to_string()
+            ],
+            "a different session that fell back still warns once for itself"
+        );
+        drop(session);
+        server.abort();
+        }).await.expect("mock session open, reattach and session switch complete within ten seconds");
     }
 
     #[tokio::test]

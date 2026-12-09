@@ -77,6 +77,16 @@ impl AgentSessionEngine {
     /// The runtime-config reset at every session restore: the create's own
     /// flags survive every replacement; the cached thinking level drops (the
     /// clamp follows the moved-to model).
+    pub(super) fn retire_model_fallback_message(&self) {
+        let mut decision = self
+            .restored_model
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(decision) = decision.as_mut() {
+            decision.fallback_message = None;
+        }
+    }
+
     fn reset_selection_to_spawn_fallback(&self) {
         *self
             .effective_thinking

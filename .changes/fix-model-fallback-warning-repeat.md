@@ -1,0 +1,1 @@
+- Fixed the "Default model ... is not available" warning repeating forever: switching models now clears the recorded startup fallback from every later session summary, and the TUI shows the warning at most once per session across daemon reconnects and reattaches (a session that genuinely falls back still warns once).
