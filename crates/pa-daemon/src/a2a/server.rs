@@ -19,10 +19,10 @@ use serde_json::{json, Map, Value};
 use tokio::sync::broadcast;
 
 use super::jsonrpc::{self, A2aError};
-use super::tasks::{ContextKey, SubscribeError, Tasks};
+use super::tasks::{AdmitError, ContextKey, SubscribeError, Tasks};
 use super::types::{
-    prompt_text, ListTasksParams, PartsError, Role, SendMessageRequest, StreamResponse, Task,
-    TaskQuery, TaskState,
+    prompt_text, ListTasksParams, Message, PartsError, Role, SendMessageRequest, StreamResponse,
+    Task, TaskQuery, TaskState,
 };
 use crate::acp::daemon::{
     acquire_session_input_pause, attach_daemon_session, create_daemon_session,
@@ -91,6 +91,32 @@ struct State {
     /// Daemon active session id -> context (the event routing).
     sessions: HashMap<String, ContextKey>,
     shutting_down: bool,
+}
+
+impl State {
+    /// Admit the task, and only then insert its (still empty) context: a
+    /// refused admission must not leave an empty context behind, because
+    /// [`live_contexts`] skips empty contexts, so rejected traffic with
+    /// fresh context ids would otherwise grow the map without bound.
+    fn admit_task(
+        &mut self,
+        task_id: &str,
+        client: &str,
+        context: &ContextKey,
+        message: Message,
+    ) -> Result<(), AdmitError> {
+        self.tasks.admit(task_id, client, message)?;
+        self.contexts
+            .entry(context.clone())
+            .or_insert_with(|| Context {
+                active_session_id: String::new(),
+                session_file: None,
+                running: None,
+                crediting: false,
+                turn: Arc::default(),
+            });
+        Ok(())
+    }
 }
 
 pub(crate) struct Server {
@@ -431,17 +457,7 @@ impl Server {
             }
             message.task_id = Some(task_id.clone());
             message.context_id = Some(context.id.clone());
-            state
-                .contexts
-                .entry(context.clone())
-                .or_insert_with(|| Context {
-                    active_session_id: String::new(),
-                    session_file: None,
-                    running: None,
-                    crediting: false,
-                    turn: Arc::default(),
-                });
-            if let Err(error) = state.tasks.admit(&task_id, client, message) {
+            if let Err(error) = state.admit_task(&task_id, client, &context, message) {
                 return Reply::Json(server_error(&id, "TASK_LIMIT_REACHED", &error.to_string()));
             }
             let (first, frames) = state
@@ -979,4 +995,64 @@ fn write_private_file(path: &std::path::Path, token: &str) -> anyhow::Result<()>
     pa_core::platform::perms::restrict_open_file(&file)?;
     file.write_all(format!("{token}\n").as_bytes())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admission_refusals_do_not_leak_empty_contexts() {
+        // Exhaust the retained request-byte budget (kept far below any
+        // context cap), then keep sending on fresh unique context ids:
+        // every send is refused at task admission, and the refusals must
+        // not grow the context map with empty contexts.
+        let message = |context: &str| Message {
+            message_id: format!("msg-{context}"),
+            context_id: Some(context.into()),
+            task_id: None,
+            role: Role::User,
+            parts: vec![super::super::types::Part::text(
+                "a payload long enough to reserve request bytes",
+            )],
+            metadata: None,
+        };
+        let budget = serde_json::to_vec(&message("ctx-first")).unwrap().len();
+        let mut state = State {
+            tasks: Tasks::with_limits(super::super::tasks::TaskLimits {
+                retained_task_bytes: budget,
+                ..super::super::tasks::TaskLimits::default()
+            }),
+            ..State::default()
+        };
+        let first = ContextKey {
+            client: "alice".into(),
+            id: "ctx-first".into(),
+        };
+        state
+            .admit_task("task-first", "alice", &first, message("ctx-first"))
+            .expect("one admission fits the budget exactly");
+        assert_eq!(state.contexts.len(), 1);
+
+        for idx in 0..64 {
+            let key = ContextKey {
+                client: "alice".into(),
+                id: format!("ctx-rejected-{idx}"),
+            };
+            let error = state
+                .admit_task(
+                    &format!("task-rejected-{idx}"),
+                    "alice",
+                    &key,
+                    message(&key.id),
+                )
+                .expect_err("the retained request-byte budget is spent");
+            assert!(matches!(error, AdmitError::RetainedBytes(_)), "{error}");
+        }
+        assert_eq!(
+            state.contexts.len(),
+            1,
+            "refused admissions must not grow the context map"
+        );
+    }
 }
