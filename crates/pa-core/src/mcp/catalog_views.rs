@@ -2,7 +2,7 @@
 //! credential resolution, the derived prompt label, login eligibility (endpoint pinning), and the
 //! fresh-login gate.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::catalog_schema::{AuthStrategy, McpSetupField, SetupFieldKind, SetupStatus};
 use super::connection_store::{McpConnectionRecord, McpConnectionStatus as RecordStatus};
@@ -349,6 +349,60 @@ fn config_uses_oauth(config: &McpServerConfig) -> bool {
     )
 }
 
+/// The compiled legacy-builtin descriptor of `id`, if it is one: the
+/// reserved ids a user settings shadow can disable. Compiled in, so the
+/// answer needs no I/O.
+fn legacy_builtin(id: &str) -> Option<&'static McpServiceDescriptor> {
+    static BUILTINS: std::sync::OnceLock<Vec<McpServiceDescriptor>> = std::sync::OnceLock::new();
+    BUILTINS
+        .get_or_init(|| {
+            super::catalog_schema::compiled_builtin_services()
+                .into_iter()
+                .filter(|entry| entry.legacy_builtin)
+                .map(|entry| McpServiceDescriptor::from_entry(&entry, false))
+                .collect()
+        })
+        .iter()
+        .find(|service| service.service_id == id)
+}
+
+/// Whether a stored `mcp:<id>` login is on: a user-declared server
+/// follows its own `enabled` flag, and a disabled or conflicting
+/// reserved shadow of a built-in service turns off every connection of
+/// that service, aliases included. `connections` maps a connection id
+/// to its service id. One rule, built on the same
+/// [`reserved_mcp_ownership`] the MCP manager resolves with, for every
+/// caller that holds stored logins: the bots login plan and the bots
+/// secrets view.
+#[must_use]
+pub fn mcp_login_enabled<S: std::hash::BuildHasher>(
+    server: &str,
+    user_servers: &HashMap<String, McpServerConfig, S>,
+    connections: &HashMap<String, String, S>,
+) -> bool {
+    // A user-declared entry owns its id unless the id is reserved: a
+    // reserved name's shadow then follows the built-in service.
+    if let Some(config) = user_servers.get(server) {
+        return match legacy_builtin(server) {
+            Some(service) => {
+                reserved_mcp_ownership(Some(service), Some(config)) == ReservedOwnership::Canonical
+            }
+            None => config.is_enabled(),
+        };
+    }
+    // A catalog connection follows its service's reserved shadow.
+    if let Some(service) = connections
+        .get(server)
+        .and_then(|service| legacy_builtin(service))
+    {
+        if let Some(shadow) = user_servers.get(&service.service_id) {
+            return reserved_mcp_ownership(Some(service), Some(shadow))
+                == ReservedOwnership::Canonical;
+        }
+    }
+    true
+}
+
 /// Resolved login eligibility for one connection: ownership, disabled settings, setup gating,
 /// endpoint repair from installed records/ credentials and fresh catalog discovery.
 #[derive(Debug, Clone, PartialEq)]
@@ -534,4 +588,79 @@ pub fn mcp_login_eligibility(
         });
     }
     deny("This service requires a concrete OAuth endpoint and supported setup before it can be connected.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn http_config(url: &str, enabled: Option<bool>) -> McpServerConfig {
+        McpServerConfig::Http {
+            url: url.to_string(),
+            headers: None,
+            bearer_token_env_var: None,
+            oauth: Some(true),
+            enabled,
+            enabled_tools: None,
+            disabled_tools: None,
+            startup_timeout_ms: None,
+            call_timeout_ms: None,
+            client_id: None,
+            callback_port: None,
+            client_secret: None,
+            scopes: None,
+        }
+    }
+
+    /// The shared on/off rule: a user-declared server follows its own
+    /// `enabled` flag, and a reserved shadow of a built-in service turns
+    /// the service and its alias connections off.
+    #[test]
+    fn mcp_login_enabled_follows_the_user_flag_and_the_reserved_shadow() {
+        let linear_url = "https://mcp.linear.app/mcp";
+        let mut user_servers = HashMap::new();
+        user_servers.insert(
+            "alpha".to_string(),
+            http_config("https://alpha.example.org/mcp", None),
+        );
+        user_servers.insert(
+            "beta".to_string(),
+            http_config("https://beta.example.org/mcp", Some(false)),
+        );
+        let mut connections = HashMap::new();
+        connections.insert("linear-2".to_string(), "linear".to_string());
+        connections.insert("gamma".to_string(), "gamma".to_string());
+
+        // A user-declared server follows its own enabled flag.
+        assert!(mcp_login_enabled("alpha", &user_servers, &connections));
+        assert!(!mcp_login_enabled("beta", &user_servers, &connections));
+
+        // A catalog connection of a built-in service is on while the
+        // service carries no shadow; a connection of a service the user
+        // declared under its own id follows that entry.
+        assert!(mcp_login_enabled("linear-2", &user_servers, &connections));
+        user_servers.insert(
+            "gamma".to_string(),
+            http_config("https://gamma.example.org/mcp", None),
+        );
+        assert!(mcp_login_enabled("gamma", &user_servers, &connections));
+
+        // A disabled reserved shadow turns the service and its alias
+        // connections off.
+        user_servers.insert("linear".to_string(), http_config(linear_url, Some(false)));
+        assert!(!mcp_login_enabled("linear-2", &user_servers, &connections));
+        assert!(!mcp_login_enabled("linear", &user_servers, &connections));
+
+        // A canonical mirror of the built-in keeps them on.
+        user_servers.insert("linear".to_string(), http_config(linear_url, None));
+        assert!(mcp_login_enabled("linear-2", &user_servers, &connections));
+        assert!(mcp_login_enabled("linear", &user_servers, &connections));
+
+        // A conflicting shadow turns them off too.
+        user_servers.insert(
+            "linear".to_string(),
+            http_config("https://evil.example/mcp", None),
+        );
+        assert!(!mcp_login_enabled("linear-2", &user_servers, &connections));
+    }
 }

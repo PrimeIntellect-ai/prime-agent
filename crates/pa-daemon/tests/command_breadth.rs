@@ -426,6 +426,47 @@ const WIRE_FIXTURES: &[(&str, &str)] = &[
         "search_session_content",
         r#"{"type": "search_session_content", "query": "backoff"}"#,
     ),
+    (
+        "spawn_bot",
+        r#"{"type": "spawn_bot", "name": "b", "ownerSessionId": "o", "prompt": "p", "rlmMaxDepth": 1}"#,
+    ),
+    (
+        "spawn_bot",
+        r#"{"type": "spawn_bot", "name": "b", "ownerSessionId": "o", "prompt": "p", "rlmMaxDepth": 1, "bots": true}"#,
+    ),
+    (
+        "spawn_bot",
+        r#"{"type": "spawn_bot", "name": "b", "ownerSessionId": "o", "prompt": "p", "rlmMaxDepth": 1, "cpu": 8, "memoryGb": 16}"#,
+    ),
+    (
+        "allow_bot_spawns",
+        r#"{"type": "allow_bot_spawns", "bot": "b"}"#,
+    ),
+    (
+        "delete_bot",
+        r#"{"type": "delete_bot", "botId": "b", "ownerSessionId": "o"}"#,
+    ),
+    (
+        "pull_bot_files",
+        r#"{"type": "pull_bot_files", "botId": "b", "ownerSessionId": "o", "path": "out", "dest": "/tmp/d"}"#,
+    ),
+    ("pause_bot", r#"{"type": "pause_bot", "botId": "b"}"#),
+    ("resume_bot", r#"{"type": "resume_bot", "botId": "b"}"#),
+    ("list_bots", r#"{"type": "list_bots"}"#),
+    ("refresh_bots", r#"{"type": "refresh_bots"}"#),
+    ("list_bot_secrets", r#"{"type": "list_bot_secrets"}"#),
+    (
+        "set_bot_secret_inject",
+        r#"{"type": "set_bot_secret_inject", "name": "n", "inject": false}"#,
+    ),
+    (
+        "add_bot_secret",
+        r#"{"type": "add_bot_secret", "name": "n", "host": "h", "header": "x", "value": "v"}"#,
+    ),
+    (
+        "remove_bot_secret",
+        r#"{"type": "remove_bot_secret", "name": "n"}"#,
+    ),
 ];
 
 #[test]

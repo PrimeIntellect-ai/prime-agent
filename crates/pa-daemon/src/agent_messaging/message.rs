@@ -39,6 +39,10 @@ impl LinkAgentMessageController {
     }
 }
 
+/// Budget for a supervisor-routed send. A bot target may resume or boot
+/// first, so it outlasts the supervisor's own deadline for a bot send.
+const BOT_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(15);
+
 /// Budget for the peer-ticket request on the supervisor link (the TS
 /// `get_direct_worker_transport` window).
 const PEER_TICKET_TIMEOUT_MS: u64 = 5_000;
@@ -189,8 +193,30 @@ impl AgentMessageController for LinkAgentMessageController {
                 .push(std::mem::replace(&mut member.id, durable));
             child_members.push(member);
         }
+        for bot in super::owned_bot_rows(&self.link, identity.session_id.as_deref()).await {
+            let Some(bot_id) = bot.get("botId").and_then(Value::as_str) else {
+                continue;
+            };
+            child_members.push(AgentFamilyMember {
+                relationship: AgentFamilyRelationship::Child,
+                id: bot_id.to_string(),
+                name: bot.get("name").and_then(Value::as_str).map(str::to_string),
+                aliases: Vec::new(),
+            });
+        }
         // TS `selectAgentFamily` order: parent, siblings by name, then
         // children by name.
+        // A bot's guest daemon: the owner on the Mac is the parent of its
+        // top-level session; a subagent with a restarting parent keeps it.
+        if parent_member.is_none() && identity.is_top_level() {
+            parent_member =
+                crate::bots::remote_parent::remote_parent_name().map(|name| AgentFamilyMember {
+                    relationship: AgentFamilyRelationship::Parent,
+                    id: crate::bots::remote_parent::REMOTE_PARENT_TARGET.to_string(),
+                    name: Some(name),
+                    aliases: Vec::new(),
+                });
+        }
         siblings.sort_by(|left, right| left.member_name().cmp(right.member_name()));
         child_members.sort_by(|left, right| left.member_name().cmp(right.member_name()));
         Ok(parent_member
@@ -252,6 +278,11 @@ impl LinkAgentMessageController {
         }
         if input.target == self.active_session_id {
             anyhow::bail!("Agent messaging cannot target the sending session");
+        }
+        if input.target == crate::bots::remote_parent::REMOTE_PARENT_TARGET {
+            if let Some(name) = crate::bots::remote_parent::remote_parent_name() {
+                return queue_for_remote_parent(input, name);
+            }
         }
         let receipt = match self.deliver_direct(&input, cancelled).await {
             DirectDelivery::Delivered(receipt) => receipt,
@@ -343,6 +374,8 @@ impl LinkAgentMessageController {
         &self,
         input: AgentMessageSendInput,
     ) -> anyhow::Result<AgentMessageReceipt> {
+        // The supervisor bounds every send itself; a bot send may first
+        // resume the bot, so the wait always covers the bot deadline.
         let data = self
             .link
             .request_success(
@@ -354,7 +387,7 @@ impl LinkAgentMessageController {
                     "agentOrigin": true,
                     "deliveryMode": input.delivery_mode,
                 }),
-                std::time::Duration::from_secs(30),
+                BOT_SEND_TIMEOUT,
             )
             .await?;
         receipt_from_wire(&data, input)
@@ -442,6 +475,29 @@ fn child_member(
         name: name.or_else(|| (!child.session_name.is_empty()).then(|| child.session_name.clone())),
         aliases,
     }
+}
+
+/// Queue one message for the bot's owner in the guest outbox; the owner's
+/// daemon delivers it after this turn.
+fn queue_for_remote_parent(
+    input: AgentMessageSendInput,
+    name: String,
+) -> anyhow::Result<AgentMessageReceipt> {
+    let agent_dir = crate::paths::agent_dir()?;
+    let entry = crate::bots::remote_parent::append(&agent_dir, &input.message)?;
+    Ok(AgentMessageReceipt {
+        id: entry.id,
+        target: input.target,
+        target_session_id: None,
+        target_session_name: Some(name),
+        target_runtime_kind: None,
+        message: input.message,
+        delivery_status: AgentMessageDeliveryStatus::Queued,
+        delivery_mode: Some("follow_up"),
+        receiver_role: input.receiver_role,
+        delivered_at: None,
+        queued_at: Some(crate::util::iso_from_unix_ms(entry.at_ms)),
+    })
 }
 
 /// Map a delivery receipt payload (the `worker_deliver_message` response data) onto the

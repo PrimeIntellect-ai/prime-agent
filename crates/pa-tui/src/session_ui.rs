@@ -6,6 +6,7 @@
 mod apply;
 mod auth;
 mod bash;
+mod bots;
 mod commands;
 mod factory;
 mod heartbeats;
@@ -17,6 +18,7 @@ mod notes;
 mod panels;
 mod prompt;
 mod queue;
+mod secrets;
 mod sessions_fork;
 mod settings;
 mod share;
@@ -28,6 +30,7 @@ pub(crate) use apply::CompactionAbortNote;
 use auth::{McpAuthIntent, PendingModelSignIn, SetModelOutcome};
 pub(crate) use bash::BashActivityUpdate;
 use bash::{ResyncBash, SideBashRun};
+pub(crate) use bots::{connect_bot, request_bot_attach, BotsUpdate};
 pub(crate) use factory::FactoryUpdate;
 use heartbeats::paused_heartbeat_count;
 pub(crate) use heartbeats::HeartbeatsUpdate;
@@ -373,6 +376,25 @@ pub(crate) struct SessionUi {
     library_overview_epoch: u64,
     /// The open view's selected run id: the refresh's watch target.
     factory_selected_run: Option<String>,
+    /// Where the `/bots` page's background fetch and attach deliver.
+    bots_updates: mpsc::UnboundedSender<BotsUpdate>,
+    /// The bot this view is attached to: `Some` when the client talks to a bot's guest daemon.
+    bot: Option<crate::interactive::BotAttach>,
+    /// The last `/bots` request number (a fetch or attach result answers one request).
+    bots_requests: u64,
+    /// The last `list_bots` rows (the dock's bots group reads them).
+    bots_catalog: Vec<crate::bots_view::BotRow>,
+    /// The dock's `list_bots` request in flight: the 2s poll skips while one is open.
+    bots_dock_request: Option<u64>,
+    /// The request number of the `list_bots` answer `bots_catalog` holds.
+    bots_catalog_request: u64,
+    /// The `bots.enabled` gate, read once at startup and flipped by
+    /// `/bots on`/`/bots off`: the dock's bots group renders exactly
+    /// while this is true. The settings store is a file read, so the
+    /// dock reads this cache — never the store — per paint.
+    bots_enabled: bool,
+    /// The bot view's link closed (its error row showed once).
+    bot_link_closed: bool,
     /// The activity dock holds keyboard focus (and renders expanded).
     subagents_focused: bool,
     activity_group: crate::chrome::ActivityGroup,

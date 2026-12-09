@@ -1,0 +1,1 @@
+- Bots: a `list_bots` answer from no registry file (`registry: false`) settles nothing in a waiting `rlm.collect`; the last snapshots stay, since the children are not known to be gone.

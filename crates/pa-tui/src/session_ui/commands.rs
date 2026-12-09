@@ -100,6 +100,10 @@ impl SessionUi {
     /// Create a fresh session and rebind the view to it (the `/new` flow,
     /// shared with the `app.session.new` action).
     pub(super) async fn start_new_session(&mut self, view: &mut AgentView) -> Result<()> {
+        if let Some(refusal) = self.bot_refusal("new") {
+            self.error_row(&refusal, view);
+            return Ok(());
+        }
         let id = create_session(&self.client, &self.create_options(), None).await?;
         self.attach_session(&id, DockFold::Fresh).await?;
         // The tray's context usage rode the attach snapshot: the
@@ -122,6 +126,10 @@ impl SessionUi {
         text: &str,
         view: &mut AgentView,
     ) -> Result<()> {
+        if let Some(refusal) = self.bot_refusal(resolved.name) {
+            self.error_row(&refusal, view);
+            return Ok(());
+        }
         match resolved.name {
             // `/clear` stays the no-argument alias of `/new`.
             "new" if resolved.original_name == "clear" && !resolved.args.is_empty() => {
@@ -385,6 +393,60 @@ impl SessionUi {
             // factory surfaces on the next client start (the running
             // connection keeps the advertisement its hello was built
             // with).
+            // Bare `/bots` opens the bots page.
+            // `/bots on|off|status`: the hosted-sandbox spawn opt-in. The
+            // toggle persists `bots.enabled`, the global settings key the
+            // daemon's sandbox-admission gate reads fresh per attempt, so
+            // `/bots off` blocks the next sandbox spawn on a running
+            // daemon. Existing bots keep their lifecycle either way.
+            "bots" if resolved.args.trim().is_empty() => self.open_bots_page(view),
+            "bots" => {
+                let Some(settings) = &self.client_settings else {
+                    self.note("/bots is not available in this client yet", view);
+                    return Ok(());
+                };
+                let arg = resolved.args.trim().to_lowercase();
+                match arg.as_str() {
+                    "on" | "off" => {
+                        let enabled = arg == "on";
+                        if let Err(error) = settings.set_bots_enabled(enabled) {
+                            self.error_row(&format!("{error:#}"), view);
+                            return Ok(());
+                        }
+                        // The dock's gate follows the write live: the
+                        // cached flag flips, the summary repaint mounts
+                        // (with a fresh roster fetch) or unmounts the
+                        // group on this very frame — no client restart.
+                        // A focused selection on the now-hidden group
+                        // heals inside the same repaint (the goal
+                        // group's own unmount rule).
+                        self.bots_enabled = enabled;
+                        if enabled {
+                            self.spawn_bots_dock_refresh();
+                        }
+                        self.update_subagent_summary(view);
+                        let note = if enabled {
+                            "Bots are enabled: new sandbox spawns are admitted. Existing bots keep their lifecycle (collect, delete) either way."
+                        } else {
+                            "Bots are disabled: new sandbox spawns are refused. Existing bots keep their lifecycle (collect, delete) either way."
+                        };
+                        self.note(note, view);
+                    }
+                    "status" => {
+                        let note = if settings.bots_enabled() {
+                            "Bots are enabled. New sandbox spawns are admitted; run /bots off to refuse them."
+                        } else {
+                            "Bots are disabled (off by default). Run /bots on to admit new sandbox spawns."
+                        };
+                        self.note(note, view);
+                    }
+                    _ => {
+                        view.editor
+                            .set_text(&format!("/{} {}", resolved.original_name, resolved.args));
+                        self.error_row("Usage: /bots [on|off|status]", view);
+                    }
+                }
+            }
             "factory" => {
                 let arg = resolved.args.trim().to_lowercase();
                 match arg.as_str() {
@@ -551,6 +613,7 @@ impl SessionUi {
             // The auth flows run in the client process; other management subcommands
             // surface through the `mcp` CLI command instead of the TUI.
             "mcp" => self.handle_mcp_command(resolved, view).await?,
+            "secrets" => self.handle_secrets_command(resolved, view).await?,
             // `/plugins [search]` opens the `/mcp` view (this client folds the
             // catalog into it); an argument prefills its search field.
             "plugins" => {

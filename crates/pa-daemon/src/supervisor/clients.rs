@@ -194,6 +194,9 @@ impl Supervisor {
                     if trimmed.is_empty() {
                         continue;
                     }
+                    // Any inbound line is client activity: a bot guest's
+                    // idle self-pause re-arms on it (a no-op elsewhere).
+                    crate::bots::self_pause::note_client_activity();
                     // The arm's guard proved a slot free (this loop is the only slot
                     // acquirer), so the non-blocking take always succeeds.
                     let dispatch_slot = Arc::clone(&dispatch_slots)
@@ -693,6 +696,12 @@ impl Supervisor {
                 let response = Self::handle_roster_unsubscribe(&command_id, &type_name);
                 (vec![response_line(&response)], false)
             }
+            DaemonCommand::AttachBot { bot_id, .. } => {
+                let response = self
+                    .handle_attach_bot(&command_id, &type_name, bot_id)
+                    .await;
+                (vec![response_line(&response)], false)
+            }
             DaemonCommand::WorkerIdlePassivation {
                 worker_token,
                 idle_minutes,
@@ -816,6 +825,59 @@ impl Supervisor {
                     .await;
                 (vec![response_line(&response)], false)
             }
+            DaemonCommand::SpawnBot { .. } => (
+                vec![response_line(
+                    &self.handle_spawn_bot(&command_id, command).await,
+                )],
+                false,
+            ),
+            DaemonCommand::AllowBotSpawns { .. } => (
+                vec![response_line(
+                    &self.handle_allow_bot_spawns(&command_id, command).await,
+                )],
+                false,
+            ),
+            DaemonCommand::DeleteBot { .. } => (
+                vec![response_line(
+                    &self.handle_delete_bot(&command_id, command).await,
+                )],
+                false,
+            ),
+            DaemonCommand::PullBotFiles { .. } => (
+                vec![response_line(
+                    &self.handle_pull_bot_files(&command_id, command).await,
+                )],
+                false,
+            ),
+            DaemonCommand::PauseBot { bot_id, .. } => (
+                vec![response_line(
+                    &self.handle_pause_bot(&command_id, bot_id).await,
+                )],
+                false,
+            ),
+            DaemonCommand::ResumeBot { bot_id, .. } => (
+                vec![response_line(
+                    &self.handle_resume_bot(&command_id, bot_id).await,
+                )],
+                false,
+            ),
+            DaemonCommand::ListBots { .. } => (
+                vec![response_line(&self.handle_list_bots(&command_id, command))],
+                false,
+            ),
+            DaemonCommand::RefreshBots { .. } => (
+                vec![response_line(&self.handle_refresh_bots(&command_id).await)],
+                false,
+            ),
+            DaemonCommand::ListBotSecrets { .. }
+            | DaemonCommand::SetBotSecretInject { .. }
+            | DaemonCommand::AddBotSecret { .. }
+            | DaemonCommand::RemoveBotSecret { .. } => (
+                vec![response_line(
+                    &self.handle_bot_secrets(&command_id, command).await,
+                )],
+                false,
+            ),
             DaemonCommand::SendMessage { .. } => {
                 let client_id = effective_client_id.lock().unwrap().clone();
                 let response = self
@@ -885,6 +947,28 @@ impl Supervisor {
                 })
                 .await;
                 (vec![line], false)
+            }
+            DaemonCommand::ReadRemoteParent { after_seq, .. } => {
+                // A bot guest's outbox for its owner, read over the bot link.
+                let agent_dir = self.options.agent_dir.clone();
+                let after_seq = *after_seq;
+                let read = tokio::task::spawn_blocking(move || {
+                    crate::bots::remote_parent::read_after(&agent_dir, after_seq)
+                })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|read| read);
+                let response = match read {
+                    Ok(entries) => response_success(
+                        Some(&command_id),
+                        &type_name,
+                        Some(json!({ "entries": entries })),
+                    ),
+                    Err(error) => {
+                        response_failure(Some(&command_id), &type_name, &format!("{error:#}"), None)
+                    }
+                };
+                (vec![response_line(&response)], false)
             }
             DaemonCommand::SearchSessionContent {
                 session_dir, query, ..

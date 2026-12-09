@@ -116,6 +116,14 @@ impl SettingsManager {
         self.global_raw.as_ref()
     }
 
+    /// The recorded global-scope load failure (`Some` when the file
+    /// exists but cannot be read or parsed; saves for that scope are
+    /// then skipped rather than rewriting a document it could not
+    /// load).
+    pub(crate) fn global_load_error(&self) -> Option<&str> {
+        self.global_load_error.as_deref()
+    }
+
     #[must_use]
     pub fn project_settings(&self) -> &Settings {
         &self.project
@@ -1332,6 +1340,303 @@ mod tests {
             .set_factory_enabled(false)
             .expect("set factory disabled");
         assert!(!manager.get_factory_enabled());
+    }
+
+    /// `bots.maxBots` reads the global scope: a positive number caps the
+    /// bot list; unset, malformed, and non-positive values read as the
+    /// default (10).
+    #[test]
+    fn bots_max_bots_reads_the_global_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let manager = SettingsManager::create(&cwd, dir.path());
+        assert_eq!(
+            manager.get_bots_max_bots(),
+            crate::settings::types::DEFAULT_BOTS_MAX_BOTS as u64
+        );
+
+        for document in [
+            r#"{"bots": {"maxBots": "3"}}"#,
+            r#"{"bots": {"maxBots": 0}}"#,
+            r#"{"bots": {"maxBots": -2}}"#,
+            r#"{"bots": [3]}"#,
+            "{ not json",
+        ] {
+            std::fs::write(dir.path().join("settings.json"), document).unwrap();
+            let manager = SettingsManager::create(&cwd, dir.path());
+            assert_eq!(
+                manager.get_bots_max_bots(),
+                crate::settings::types::DEFAULT_BOTS_MAX_BOTS as u64,
+                "{document}"
+            );
+        }
+
+        std::fs::write(
+            dir.path().join("settings.json"),
+            r#"{"bots": {"maxBots": 25}}"#,
+        )
+        .unwrap();
+        let manager = SettingsManager::create(&cwd, dir.path());
+        assert_eq!(manager.get_bots_max_bots(), 25);
+    }
+
+    /// `bots.maxCpu` and `bots.maxMemoryGb` read the global scope: a
+    /// positive number caps the bot sandbox size; unset, malformed, and
+    /// non-positive values read as the defaults (16 and 32).
+    #[test]
+    fn bots_size_caps_read_the_global_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let manager = SettingsManager::create(&cwd, dir.path());
+        assert_eq!(
+            manager.get_bots_max_cpu(),
+            crate::settings::types::DEFAULT_BOTS_MAX_CPU
+        );
+        assert_eq!(
+            manager.get_bots_max_memory_gb(),
+            crate::settings::types::DEFAULT_BOTS_MAX_MEMORY_GB
+        );
+
+        for document in [
+            r#"{"bots": {"maxCpu": "4", "maxMemoryGb": "8"}}"#,
+            r#"{"bots": {"maxCpu": 0, "maxMemoryGb": 0}}"#,
+            r#"{"bots": {"maxCpu": -2, "maxMemoryGb": -2}}"#,
+            r#"{"bots": [4]}"#,
+            "{ not json",
+        ] {
+            std::fs::write(dir.path().join("settings.json"), document).unwrap();
+            let manager = SettingsManager::create(&cwd, dir.path());
+            assert_eq!(
+                manager.get_bots_max_cpu(),
+                crate::settings::types::DEFAULT_BOTS_MAX_CPU,
+                "{document}"
+            );
+            assert_eq!(
+                manager.get_bots_max_memory_gb(),
+                crate::settings::types::DEFAULT_BOTS_MAX_MEMORY_GB,
+                "{document}"
+            );
+        }
+
+        std::fs::write(
+            dir.path().join("settings.json"),
+            r#"{"bots": {"maxCpu": 6, "maxMemoryGb": 12}}"#,
+        )
+        .unwrap();
+        let manager = SettingsManager::create(&cwd, dir.path());
+        assert_eq!(manager.get_bots_max_cpu(), 6);
+        assert_eq!(manager.get_bots_max_memory_gb(), 12);
+    }
+
+    /// `bots.enabled` reads the GLOBAL scope only and only the JSON
+    /// boolean `true` enables it: every malformed, wrong-typed, or
+    /// absent shape stays disabled (the daemon's sandbox-admission
+    /// gate rides this exact read, so a shape that slipped through
+    /// here would provision a sandbox the user never opted into).
+    #[test]
+    fn bots_enabled_requires_true_in_global_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        // No settings file at all: disabled.
+        let agent_dir = dir.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let manager = SettingsManager::create(&cwd, &agent_dir);
+        assert!(!manager.get_bots_enabled(), "no file reads as disabled");
+
+        // Each shape writes its own settings path, so every read is a
+        // cold cache read, never a stale stat-identity hit.
+        let shapes: [(&str, bool); 8] = [
+            (r#"{"bots": [true]}"#, false),
+            (r#"{"bots": {"enabled": "true"}}"#, false),
+            (r#"{"bots": {"enabled": 1}}"#, false),
+            (r#"{"bots": "yes"}"#, false),
+            (r#"{"bots": {}}"#, false),
+            (r#"{"compaction": {}}"#, false),
+            (r#"{"bots": {"enabled": false}}"#, false),
+            (r#"{"bots": {"enabled": true}}"#, true),
+        ];
+        for (index, (document, expected)) in shapes.iter().enumerate() {
+            let agent_dir = dir.path().join(format!("agent-{index}"));
+            std::fs::create_dir_all(&agent_dir).unwrap();
+            std::fs::write(agent_dir.join("settings.json"), document).unwrap();
+            let manager = SettingsManager::create(&cwd, &agent_dir);
+            assert_eq!(
+                manager.get_bots_enabled(),
+                *expected,
+                "the getter reads {document} as {expected}"
+            );
+        }
+
+        // A corrupt document: the disabled default.
+        let agent_dir = dir.path().join("agent-corrupt");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::write(agent_dir.join("settings.json"), "{ not json").unwrap();
+        let manager = SettingsManager::create(&cwd, &agent_dir);
+        assert!(!manager.get_bots_enabled());
+
+        // A project-scope override never enables the gate: only the
+        // agent-dir (global) document the daemon's gate reads counts.
+        let project_dir = dir.path().join("project");
+        std::fs::create_dir_all(project_dir.join(".prime/agent")).unwrap();
+        std::fs::write(
+            project_dir.join(".prime/agent/settings.json"),
+            r#"{ "bots": { "enabled": true } }"#,
+        )
+        .unwrap();
+        let manager = SettingsManager::create(&project_dir, dir.path().join("agent-true"));
+        assert!(
+            !manager.get_bots_enabled(),
+            "a project-scope override never enables the gate"
+        );
+
+        // The persisted off/on round trip through the setter: the write
+        // lands in the global document the daemon's gate reads, and
+        // the write changes only `bots.enabled`.
+        let mut manager = SettingsManager::create(&cwd, dir.path().join("agent-round"));
+        assert!(!manager.get_bots_enabled());
+        manager.set_bots_enabled(true).expect("set bots enabled");
+        assert!(manager.get_bots_enabled());
+        manager.set_bots_enabled(false).expect("set bots disabled");
+        assert!(!manager.get_bots_enabled());
+        let content = std::fs::read_to_string(dir.path().join("agent-round").join("settings.json"))
+            .expect("global file");
+        let value: serde_json::Value = serde_json::from_str(&content).expect("parse");
+        assert_eq!(value["bots"]["enabled"], false);
+    }
+
+    /// The bots relay settings read the GLOBAL scope strictly: the URL
+    /// must be an `https` origin with a host (plain `http` is loopback
+    /// only; anything else reads as unset, so the guest-side self-pause
+    /// stays off and no token rides a clear-text URL), userinfo, a query,
+    /// or a fragment refuses it too, and the token and the idle minutes
+    /// tolerate every malformed shape.
+    #[test]
+    fn bots_relay_settings_read_the_global_scope_strictly() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let read = |document: &str| {
+            let agent_dir = dir.path().join("agent");
+            if agent_dir.join("settings.json").exists() {
+                std::fs::remove_dir_all(&agent_dir).unwrap();
+            }
+            std::fs::create_dir_all(&agent_dir).unwrap();
+            std::fs::write(agent_dir.join("settings.json"), document).unwrap();
+            let manager = SettingsManager::create(&cwd, &agent_dir);
+            (
+                manager.get_bots_relay_url(),
+                manager.get_bots_relay_token(),
+                manager.get_bots_self_pause_minutes(),
+            )
+        };
+
+        // No file at all: everything unset.
+        let agent_dir = dir.path().join("agent-empty");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let manager = SettingsManager::create(&cwd, &agent_dir);
+        assert_eq!(manager.get_bots_relay_url(), None);
+        assert_eq!(manager.get_bots_relay_token(), None);
+        assert_eq!(manager.get_bots_self_pause_minutes(), None);
+
+        assert_eq!(
+            read(r#"{"bots": {"relay": {"url": "https://relay.example/"}}}"#),
+            (Some("https://relay.example/".to_string()), None, None)
+        );
+        // A trimmed URL with a token and minutes.
+        assert_eq!(
+            read(
+                r#"{"bots": {"relay": {"url": " https://relay.example ", "token": " t "}, "selfPauseMinutes": 3}}"#
+            ),
+            (
+                Some("https://relay.example".to_string()),
+                Some("t".to_string()),
+                Some(3)
+            )
+        );
+        // A plain http origin is allowed only on loopback (a local relay).
+        assert_eq!(
+            read(r#"{"bots": {"relay": {"url": "http://127.0.0.1:8080"}}}"#),
+            (Some("http://127.0.0.1:8080".to_string()), None, None)
+        );
+        assert_eq!(
+            read(r#"{"bots": {"relay": {"url": "http://localhost:9000"}}}"#),
+            (Some("http://localhost:9000".to_string()), None, None)
+        );
+        assert_eq!(
+            read(r#"{"bots": {"relay": {"url": "http://[::1]:8080"}}}"#),
+            (Some("http://[::1]:8080".to_string()), None, None)
+        );
+        // Wrong shapes stay unset.
+        for document in [
+            r#"{"bots": {"relay": {"url": "ftp://relay.example"}}}"#,
+            r#"{"bots": {"relay": {"url": "https://"}}}"#,
+            r#"{"bots": {"relay": {"url": ""}}}"#,
+            r#"{"bots": {"relay": {"url": "not a url"}}}"#,
+            r#"{"bots": {"relay": {"url": ["https://relay.example"]}}}"#,
+            r#"{"bots": [true]}"#,
+            // Plain http off loopback would send the relay and pause
+            // tokens in clear text.
+            r#"{"bots": {"relay": {"url": "http://relay.example"}}}"#,
+            r#"{"bots": {"relay": {"url": "http://192.168.1.5:8080"}}}"#,
+            // Userinfo, a query, or a fragment has no place in an origin.
+            r#"{"bots": {"relay": {"url": "https://user:pass@relay.example"}}}"#,
+            r#"{"bots": {"relay": {"url": "https://relay.example/?token=x"}}}"#,
+            r#"{"bots": {"relay": {"url": "https://relay.example/#fragment"}}}"#,
+        ] {
+            let (url, _, _) = read(document);
+            assert_eq!(url, None, "{document} reads as unset");
+        }
+        // An empty token reads as unset; a non-number window as unset.
+        assert_eq!(
+            read(r#"{"bots": {"relay": {"url": "https://r.example", "token": " "}}}"#).1,
+            None
+        );
+        assert_eq!(
+            read(r#"{"bots": {"selfPauseMinutes": "10"}}"#).2,
+            None,
+            "a string window reads as unset"
+        );
+    }
+
+    /// A corrupt global settings file makes the bots setter fail
+    /// loud: the manager never rewrites a scope it failed to load, so
+    /// the opt-in write is refused instead of silently skipped — the
+    /// caller reports the error and the daemon's gate keeps refusing
+    /// spawns (the disabled default), never a success note over a
+    /// write that never landed.
+    #[test]
+    fn set_bots_enabled_fails_when_the_global_file_is_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let agent_dir = dir.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::write(agent_dir.join("settings.json"), "{ not json").unwrap();
+
+        let mut manager = SettingsManager::create(&cwd, &agent_dir);
+        assert!(!manager.get_bots_enabled());
+        let error = manager
+            .set_bots_enabled(true)
+            .expect_err("the skipped save is an error, not a silent success");
+        assert!(
+            error.to_string().contains("bots.enabled not saved"),
+            "the error names the unsaved gate: {error:#}"
+        );
+        // The corrupt document is never replaced or repaired.
+        assert_eq!(
+            std::fs::read_to_string(agent_dir.join("settings.json")).unwrap(),
+            "{ not json"
+        );
+        // A fresh read — the daemon gate's shape — still sees the
+        // disabled default.
+        assert!(!SettingsManager::create(&cwd, &agent_dir).get_bots_enabled());
     }
 
     #[test]

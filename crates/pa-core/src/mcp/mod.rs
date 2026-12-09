@@ -22,7 +22,7 @@ mod url_checks;
 
 pub use catalog_plugin_views::{McpCredentialView, API_KEY_CREDENTIALS};
 pub use catalog_views::{
-    mcp_credential_field_prompt_label, mcp_paste_credential, McpPasteCredential,
+    mcp_credential_field_prompt_label, mcp_login_enabled, mcp_paste_credential, McpPasteCredential,
 };
 pub use fetch_lane::{spawn_hourly_plugins_refresh, startup_plugins_refresh};
 pub use login::{wire_begin_login, McpLoginContext, McpOAuth};

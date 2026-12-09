@@ -1,0 +1,1 @@
+- Bots: review cleanup on the boot pause-grace fix: the stale zero-grace comment and its dead grace lift are gone, and the boot test uses a runtime bot id and cleans the global follow map.

@@ -213,6 +213,14 @@ enum RoutedFire {
 
 impl AgentCronSchedulerHooks for QueueHooks {
     async fn run_job(&self, job: &AgentCronJob) -> anyhow::Result<Option<&'static str>> {
+        // A heartbeat fire advances next_run_at before the turn runs: mirror
+        // the new set at the fire, so a later pause (or a crash mid-turn)
+        // cannot leave the relay stale. The settle writes (the dispatch
+        // result, a deferred next run) land after this returns and notify
+        // through the store's own change listener.
+        if is_heartbeat_cron_job(job) {
+            crate::bots::wakeup_sync::notify();
+        }
         // A persisted job whose target is no longer live (killed — `archived` — or deleted)
         // cancels the session's jobs and skips: a fire can never revive a stopped session.
         if Self::persisted_target_gone(job) {
@@ -369,6 +377,9 @@ impl ScheduledJobs {
         store.on_heartbeat_change(Box::new(move || {
             heartbeat_events.send(crate::worker::OutboundFrame::heartbeats_changed());
         }));
+        // A bot guest mirrors every heartbeat mutation to its relay so a
+        // paused sandbox wakes on schedule. Outside a bot this is a no-op.
+        store.on_heartbeat_change(Box::new(crate::bots::wakeup_sync::notify));
         let store = Arc::new(store);
         ScheduledJobs {
             hooks: Arc::new(QueueHooks {
