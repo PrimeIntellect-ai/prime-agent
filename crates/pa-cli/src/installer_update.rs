@@ -254,9 +254,8 @@ fn save_channel(channel: UpdateChannel) {
 /// `latest_release` short-circuits on the variable's presence (even `=0`), so
 /// the report says the check was skipped instead of blaming the manifest.
 fn version_check_skip_notice() -> Option<&'static str> {
-    std::env::var("PI_SKIP_VERSION_CHECK")
-        .ok()
-        .map(|_| "Version check skipped: PI_SKIP_VERSION_CHECK is set.")
+    pa_core::update::release::version_check_skipped()
+        .then_some("Version check skipped: PI_SKIP_VERSION_CHECK is set.")
 }
 
 /// The `--check` report: the running version vs the update channel's
@@ -438,16 +437,38 @@ mod tests {
     /// An explicit `--check` under `PI_SKIP_VERSION_CHECK` reports the skip
     /// and exits 0 (a deliberate skip is not a manifest read failure). The
     /// presence rule matches `latest_release`: even `=0` skips.
+    /// Restores `PI_SKIP_VERSION_CHECK` on drop so an assertion panic cannot
+    /// leak the skip var to the binary's later tests.
+    struct SkipVersionCheckEnv(Option<String>);
+
+    impl SkipVersionCheckEnv {
+        fn set(value: &str) -> Self {
+            let guard = Self(std::env::var("PI_SKIP_VERSION_CHECK").ok());
+            std::env::set_var("PI_SKIP_VERSION_CHECK", value);
+            guard
+        }
+
+        fn clear() -> Self {
+            let guard = Self(std::env::var("PI_SKIP_VERSION_CHECK").ok());
+            std::env::remove_var("PI_SKIP_VERSION_CHECK");
+            guard
+        }
+    }
+
+    impl Drop for SkipVersionCheckEnv {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(value) => std::env::set_var("PI_SKIP_VERSION_CHECK", value),
+                None => std::env::remove_var("PI_SKIP_VERSION_CHECK"),
+            }
+        }
+    }
+
     #[test]
     fn update_check_says_skipped_when_pi_skip_version_check_is_set() {
-        static UPDATE_CHECK_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = UPDATE_CHECK_ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let saved = std::env::var("PI_SKIP_VERSION_CHECK").ok();
-        std::env::remove_var("PI_SKIP_VERSION_CHECK");
+        let _clean = SkipVersionCheckEnv::clear();
         assert_eq!(version_check_skip_notice(), None);
-        std::env::set_var("PI_SKIP_VERSION_CHECK", "0");
+        let _set = SkipVersionCheckEnv::set("0");
         assert_eq!(
             version_check_skip_notice(),
             Some("Version check skipped: PI_SKIP_VERSION_CHECK is set.")
@@ -458,9 +479,5 @@ mod tests {
             .expect("test runtime")
             .block_on(run_check(None));
         assert_eq!(code, 0);
-        match saved {
-            Some(value) => std::env::set_var("PI_SKIP_VERSION_CHECK", value),
-            None => std::env::remove_var("PI_SKIP_VERSION_CHECK"),
-        }
     }
 }
