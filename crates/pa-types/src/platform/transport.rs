@@ -214,16 +214,15 @@ pub fn socket_parent(path: &Path) -> Option<&Path> {
 /// socket to `0o600` fails.
 #[cfg(unix)]
 pub async fn bind_transport(path: &Path) -> Result<Box<dyn TransportListener>> {
-    use std::os::unix::fs::PermissionsExt;
     if let Some(parent) = socket_parent(path) {
         verify_socket_parent_dir(parent)?;
     }
     let address = UnixSocketAddress::new(path)?;
     let listener = tokio::net::UnixListener::bind(address.effective())?;
-    if let Err(error) =
-        std::fs::set_permissions(address.effective(), std::fs::Permissions::from_mode(0o600))
-    {
+    if let Err(error) = restrict_bound_socket(path) {
         drop(listener);
+        // `unlink` does not follow symlinks: removing the path can only drop
+        // the name, never an unrelated file behind a planted symlink.
         let _ = std::fs::remove_file(address.effective());
         return Err(anyhow::anyhow!(
             "restrict bound socket {}: {error}",
@@ -231,6 +230,97 @@ pub async fn bind_transport(path: &Path) -> Result<Box<dyn TransportListener>> {
         ));
     }
     Ok(Box::new(listener))
+}
+
+/// Restrict the freshly bound socket at `path` to `0o600` without racing a
+/// parent-directory swap.
+///
+/// [`std::fs::set_permissions`] resolves `path` again after the bind, so a
+/// local user who can rename the parent directory (possible in a non-sticky
+/// shared grandparent) could replace the socket entry with a symlink in the
+/// gap and point the mode change at an unrelated file. Pin the verified
+/// directory with a descriptor instead: the `fstatat`/`fchmodat` calls resolve
+/// the socket name inside that pinned directory, which only this user can
+/// write, so the mode change can only land on the socket this process bound.
+#[cfg(unix)]
+fn restrict_bound_socket(path: &Path) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    fn io_check(call: libc::c_int) -> std::io::Result<()> {
+        if call == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    let parent = socket_parent(path).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("socket path has no parent directory: {}", path.display()),
+        )
+    })?;
+    let name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("socket path has no file name: {}", path.display()),
+        )
+    })?;
+
+    // Pin the verified directory: `O_NOFOLLOW` refuses a symlinked parent,
+    // and the descriptor keeps naming that directory inode even if the path
+    // is swapped afterwards.
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(parent)?;
+    let dir_fd = dir.as_raw_fd();
+
+    // Re-verify the pinned directory: a descriptor cannot be redirected, so
+    // these checks cannot be raced by renaming the parent.
+    let mut dir_stat: libc::stat = unsafe { std::mem::zeroed() };
+    unsafe { io_check(libc::fstat(dir_fd, &raw mut dir_stat))? };
+    if (dir_stat.st_mode & libc::S_IFMT) != libc::S_IFDIR
+        || dir_stat.st_uid != unsafe { libc::geteuid() }
+        || (dir_stat.st_mode & 0o022) != 0
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "socket directory {} changed after verification",
+                parent.display()
+            ),
+        ));
+    }
+
+    // The bound socket must be the entry inside the pinned directory: if the
+    // parent name was swapped before the bind, the socket landed elsewhere
+    // and this lookup fails instead of chmod-ing through the swapped path.
+    let cname = std::ffi::CString::new(name.as_bytes())?;
+    let mut sock_stat: libc::stat = unsafe { std::mem::zeroed() };
+    unsafe {
+        io_check(libc::fstatat(
+            dir_fd,
+            cname.as_ptr(),
+            &raw mut sock_stat,
+            libc::AT_SYMLINK_NOFOLLOW,
+        ))?;
+    };
+    if (sock_stat.st_mode & libc::S_IFMT) != libc::S_IFSOCK {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "socket path {} does not name the bound socket",
+                path.display()
+            ),
+        ));
+    }
+
+    // `fchmodat` resolves the name inside the pinned directory, which only
+    // this user can write, so the mode change cannot follow a planted symlink.
+    unsafe { io_check(libc::fchmodat(dir_fd, cname.as_ptr(), 0o600, 0)) }
 }
 
 /// Connect to the endpoint at `path` asynchronously.
@@ -523,6 +613,45 @@ pub fn connect_blocking(path: &Path) -> std::io::Result<Box<dyn BlockingTranspor
     Ok(Box::new(client))
 }
 
+/// Test-only serialization for tests that change the process-wide working
+/// directory: every such test locks the same mutex, so concurrent tests can
+/// neither observe nor restore a foreign directory.
+#[cfg(test)]
+mod cwd_test_support {
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    static CWD_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Holds the shared cwd lock and restores the previous working directory
+    /// on drop (including panic paths).
+    pub struct CwdGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        previous: PathBuf,
+    }
+
+    impl CwdGuard {
+        /// Capture the current directory under the lock: no other
+        /// cwd-mutating test can switch it between capture and restore.
+        pub fn capture() -> Self {
+            let lock = CWD_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let previous = std::env::current_dir().expect("current dir");
+            Self {
+                _lock: lock,
+                previous,
+            }
+        }
+    }
+
+    impl Drop for CwdGuard {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.previous);
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -707,16 +836,11 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     async fn bind_transport_rejects_bare_relative_path_in_unsafe_cwd() {
         use std::os::unix::fs::PermissionsExt;
-        use std::sync::Mutex;
 
-        // The current directory is process-global: hold the module's lock
-        // across the awaited binds (the guard covers panic paths) and
-        // restore it on exit.
-        static CWD_LOCK: Mutex<()> = Mutex::new(());
-        let _lock = CWD_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _guard = CwdGuard::capture();
+        // The current directory is process-global: the shared guard locks
+        // out every other cwd-mutating test in this binary across the
+        // awaited binds and restores the directory on exit.
+        let _guard = super::cwd_test_support::CwdGuard::capture();
 
         let dir = std::env::temp_dir().join(format!(
             "pa-transport-relative-unsafe-{}",
@@ -753,21 +877,6 @@ mod tests {
         let _ = std::fs::remove_file("daemon.sock");
         std::env::set_current_dir("/").expect("leave the temp cwd before cleanup");
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Restores the process working directory on scope exit (including panics).
-    struct CwdGuard(std::path::PathBuf);
-
-    impl CwdGuard {
-        fn capture() -> Self {
-            Self(std::env::current_dir().expect("current dir"))
-        }
-    }
-
-    impl Drop for CwdGuard {
-        fn drop(&mut self) {
-            let _ = std::env::set_current_dir(&self.0);
-        }
     }
 }
 
@@ -809,14 +918,10 @@ mod pipe_name_tests {
 
     #[test]
     fn relative_paths_derive_per_working_directory() {
-        // The current directory is process-global: hold the module's lock
-        // and restore it on exit (the drop guard covers panic paths).
-        use std::sync::Mutex;
-        static CWD_LOCK: Mutex<()> = Mutex::new(());
-        let _lock = CWD_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _guard = CwdGuard::capture();
+        // The current directory is process-global: the shared guard locks
+        // out every other cwd-mutating test in this binary and restores the
+        // directory on exit.
+        let _guard = super::cwd_test_support::CwdGuard::capture();
         let first = tempfile_dir();
         std::env::set_current_dir(&first).expect("chdir first");
         let here = pipe_name(Path::new("daemon.sock")).expect("derives");
@@ -831,21 +936,6 @@ mod pipe_name_tests {
             here.starts_with(r"\\.\pipe\prime-agent-explicit-"),
             "{here}"
         );
-    }
-
-    /// Restores the process working directory on scope exit (including panics).
-    struct CwdGuard(std::path::PathBuf);
-
-    impl CwdGuard {
-        fn capture() -> Self {
-            Self(std::env::current_dir().expect("current dir"))
-        }
-    }
-
-    impl Drop for CwdGuard {
-        fn drop(&mut self) {
-            let _ = std::env::set_current_dir(&self.0);
-        }
     }
 
     /// A fresh directory to chdir into for the relative-path pin.

@@ -320,17 +320,12 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     async fn bare_relative_socket_path_validates_the_cwd() {
         use std::os::unix::fs::PermissionsExt;
-        use std::sync::Mutex;
 
-        // The current directory is process-global: hold the module's lock
-        // across the awaited prepare (the guard covers panic paths) and
-        // restore it on exit.
-        static CWD_LOCK: Mutex<()> = Mutex::new(());
-        let _lock = CWD_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The current directory is process-global: the shared guard locks
+        // out every other cwd-mutating test in this binary across the
+        // awaited prepare and restores the directory on exit.
         let dir = crate::test_support::restricted_temp_dir();
-        let _guard = CwdGuard::capture();
+        let _guard = crate::test_support::CwdGuard::capture();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777))
             .expect("chmod cwd world-writable");
         std::env::set_current_dir(dir.path()).expect("chdir into unsafe cwd");
@@ -343,21 +338,6 @@ mod tests {
             !Path::new("daemon.sock").exists(),
             "no socket file must be created in the unsafe cwd"
         );
-    }
-
-    /// Restores the process working directory on scope exit (including panics).
-    struct CwdGuard(std::path::PathBuf);
-
-    impl CwdGuard {
-        fn capture() -> Self {
-            Self(std::env::current_dir().expect("current dir"))
-        }
-    }
-
-    impl Drop for CwdGuard {
-        fn drop(&mut self) {
-            let _ = std::env::set_current_dir(&self.0);
-        }
     }
 
     #[test]

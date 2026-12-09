@@ -20,6 +20,40 @@ pub(crate) fn restricted_temp_dir() -> tempfile::TempDir {
 #[cfg(test)]
 pub(crate) static TELEMETRY_ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Serializes tests that change the process-wide working directory and
+/// restores the previous directory on drop: every cwd-mutating test in this
+/// binary holds the same lock, so parallel tests can neither observe nor
+/// restore a foreign directory.
+#[cfg(test)]
+pub(crate) struct CwdGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    previous: std::path::PathBuf,
+}
+
+#[cfg(test)]
+impl CwdGuard {
+    /// Capture the current directory under the shared cwd lock: no other
+    /// cwd-mutating test can switch it between capture and restore.
+    pub(crate) fn capture() -> Self {
+        static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let lock = CWD_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let previous = std::env::current_dir().expect("current dir");
+        Self {
+            _lock: lock,
+            previous,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for CwdGuard {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.previous);
+    }
+}
+
 /// Write a harness store holding one factory spec per id (plus a memory, which never counts as a
 /// spec) — the on-disk shape the kernel's harness writes.
 #[cfg(test)]
