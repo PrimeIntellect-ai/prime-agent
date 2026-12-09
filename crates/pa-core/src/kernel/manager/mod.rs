@@ -411,6 +411,11 @@ struct Guarded {
     restored_namespace_skip: Option<RestoredNamespaceSkip>,
     /// The recurring freshness memo every capture entry consults (see `CaptureFreshness`).
     capture_freshness: Option<CaptureFreshness>,
+    /// The payload file identity the kernel's last completed capture left
+    /// at the snapshot path: every MAC commit — including the dispose
+    /// flush's owed retry, which follows no fresh capture — signs only
+    /// bytes with this identity (see `snapshot_mac`).
+    captured_payload_identity: Option<crate::kernel::snapshot_mac::PinnedPayloadStat>,
     /// Bumped by every memo invalidation, so an invalidation landing
     /// mid-capture can never be re-described by that capture's post-await arm.
     freshness_epoch: u64,
@@ -628,6 +633,7 @@ impl ReplKernelManager {
                 restored_manifest_stat: None,
                 restored_namespace_skip: None,
                 capture_freshness: None,
+                captured_payload_identity: None,
                 freshness_epoch: 0,
                 capture_sequence: 0,
                 pending_background_output: String::new(),

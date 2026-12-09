@@ -119,13 +119,37 @@ pub fn compute_mac_hex(
     ))
 }
 
-/// The payload's stat identity taken from the SAME pinned descriptor whose
+/// The payload's file identity taken from the SAME pinned descriptor whose
 /// bytes were MAC'd: a freshness memo built on it can only vouch for bytes
-/// this process authenticated.
-#[derive(Debug, Clone, Copy)]
+/// this process authenticated. Device + inode (Unix) make the identity a
+/// real file identity — a replacement with the same size and timestamp, or
+/// a symlink to one, cannot reuse it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PinnedPayloadStat {
     pub(crate) modified: std::time::SystemTime,
     pub(crate) len: u64,
+    #[cfg(unix)]
+    file_id: (u64, u64),
+}
+
+/// The payload path's current identity: taken with `symlink_metadata`, so a
+/// symlinked swap is an immediate mismatch (never a follow into possibly
+/// wedged foreign storage) and the pinned descriptor's identity can be
+/// compared against it without stalling.
+pub(crate) fn payload_identity(path: &Path) -> io::Result<PinnedPayloadStat> {
+    let meta = std::fs::symlink_metadata(path).map_err(payload_open_error)?;
+    if meta.is_symlink() {
+        return Err(io::Error::other("payload path is a symlink"));
+    }
+    Ok(PinnedPayloadStat {
+        modified: meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+        len: meta.len(),
+        #[cfg(unix)]
+        file_id: {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        },
+    })
 }
 
 /// Commit the MAC sidecar for a just-written payload: read the regular file
@@ -144,7 +168,8 @@ pub fn write_snapshot_mac(
     payload_path: &Path,
     max_payload_bytes: u64,
 ) -> io::Result<()> {
-    write_snapshot_mac_pinned(key_path, session_id, payload_path, max_payload_bytes).map(|_| ())
+    write_snapshot_mac_pinned(key_path, session_id, payload_path, max_payload_bytes, None)
+        .map(|_| ())
 }
 
 /// The capture-side MAC commit: like [`write_snapshot_mac`], but answers the
@@ -158,8 +183,15 @@ pub(crate) fn commit_snapshot_mac(
     session_id: &str,
     payload_path: &Path,
     max_payload_bytes: u64,
+    expected_identity: Option<PinnedPayloadStat>,
 ) -> io::Result<Option<PinnedPayloadStat>> {
-    write_snapshot_mac_pinned(key_path, session_id, payload_path, max_payload_bytes)
+    write_snapshot_mac_pinned(
+        key_path,
+        session_id,
+        payload_path,
+        max_payload_bytes,
+        expected_identity,
+    )
 }
 
 fn write_snapshot_mac_pinned(
@@ -167,6 +199,7 @@ fn write_snapshot_mac_pinned(
     session_id: &str,
     payload_path: &Path,
     max_payload_bytes: u64,
+    expected_identity: Option<PinnedPayloadStat>,
 ) -> io::Result<Option<PinnedPayloadStat>> {
     let key = load_or_create_key(key_path)?;
     let Some((payload, stat)) =
@@ -174,25 +207,35 @@ fn write_snapshot_mac_pinned(
     else {
         return Ok(None);
     };
+    // The anchor: the file identity the kernel's completed capture left at
+    // the payload path. A MAC commit — including the dispose flush's owed
+    // retry, which follows no fresh capture — signs only those bytes; a
+    // swap that landed after the capture refuses before anything is signed.
+    if let Some(expected) = expected_identity {
+        if stat != expected {
+            return Err(io::Error::other("payload was replaced after the capture"));
+        }
+    }
     let mac = compute_mac_hex(&key, session_id, &payload)?;
     // The sidecar must never describe bytes the path no longer holds: a
     // later capture can replace the payload while this (lock-holding)
-    // commit is stalled on its own I/O, and publishing the stale MAC
-    // would pair the new payload with a sidecar it can never verify. The
-    // path's identity is re-checked against the pinned descriptor's right
-    // before the publish, and a replacement refuses the sidecar instead.
-    let current = std::fs::metadata(payload_path)
-        .map(|meta| PinnedPayloadStat {
-            modified: meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
-            len: meta.len(),
-        })
-        .map_err(payload_open_error)?;
-    if current.modified != stat.modified || current.len != stat.len {
+    // commit is stalled on its own I/O. The path's identity is checked
+    // against the pinned descriptor's before the publish, and RE-checked
+    // after it: a replacement that landed while the publish blocked has
+    // the just-published sidecar removed again (a missing sidecar refuses
+    // cleanly; a stale one would mispair) and the commit fails owed.
+    if payload_identity(payload_path)? != stat {
         return Err(io::Error::other(
             "payload was replaced during the mac commit",
         ));
     }
     write_sidecar_atomically(payload_path, mac.as_str())?;
+    if payload_identity(payload_path)? != stat {
+        let _ = std::fs::remove_file(mac_sidecar_path(payload_path));
+        return Err(io::Error::other(
+            "payload was replaced during the mac commit",
+        ));
+    }
     Ok(Some(stat))
 }
 
@@ -609,6 +652,11 @@ fn read_regular_file_capped(
     let stat = PinnedPayloadStat {
         modified: meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
         len: meta.len(),
+        #[cfg(unix)]
+        file_id: {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        },
     };
     let mut bytes = Vec::with_capacity(meta.len().min(max_bytes) as usize);
     file.take(max_bytes.saturating_add(1))
