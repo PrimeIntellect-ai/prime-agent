@@ -1057,6 +1057,16 @@ fn compact_session_command_emits_the_result_on_success() {
 /// Measure the faux provider's baseline token usage for a single `"seed"` turn
 /// so threshold fixtures place headroom cleanly above the seed turn regardless
 /// of system-prompt or checkout-path length.
+///
+/// The caller's headroom must respect the faux cache accounting: the seed
+/// turn double-counts the uncached prompt (input + cacheWrite), while a
+/// later turn's prompt is mostly cache-read (counted once), so a turn whose
+/// 80k-char text lands as OUTPUT totals only ~prompt-tokens above the
+/// baseline, not the full ~20k output tokens. The headroom must stay below
+/// that gap (tool output - prompt tokens), which is why the fixtures add
+/// 5,000 rather than 10,000: the tool turn then crosses with ~5k of margin
+/// and the seed turn stays quiet with ~5k of margin, leaving ~±20k chars of
+/// system-prompt slack on both sides.
 fn probe_seed_baseline(seed_prompt: &str) -> u64 {
     let (probe, _probe_dir) =
         faux_engine_with_settings(&json!({ "responses": [{"text": "seed reply"}] }), 1);
@@ -1078,10 +1088,11 @@ fn probe_seed_baseline(seed_prompt: &str) -> u64 {
 
 #[test]
 fn threshold_crossing_inside_one_run_compacts_before_the_next_model_turn() {
-    // Sit halfway between the baseline seed turn and baseline + the 80k-char
-    // (~20k-token) tool turn so the seed turn stays quiet and the in-run tool
-    // turn crosses the threshold before the next ordinary model call.
-    let headroom = probe_seed_baseline("seed") + 10_000;
+    // Sit halfway between the baseline seed turn and the tool turn's
+    // cache-adjusted total (see `probe_seed_baseline`) so the seed turn
+    // stays quiet and the in-run tool turn crosses the threshold before
+    // the next ordinary model call.
+    let headroom = probe_seed_baseline("seed") + 5_000;
     let (engine, _dir) = faux_engine_with_settings(
         &json!({
             "responses": [
@@ -1124,7 +1135,7 @@ fn threshold_crossing_inside_one_run_compacts_before_the_next_model_turn() {
 
 #[test]
 fn failed_mid_run_compaction_resumes_without_retrying_each_tool_round() {
-    let headroom = probe_seed_baseline("seed") + 10_000;
+    let headroom = probe_seed_baseline("seed") + 5_000;
     let tool_turn = json!({"content":[{"type":"text","text":"x".repeat(80_000)}, {"type":"toolCall","id":"synthetic-call","name":"synthetic_missing_tool","arguments":{}}]});
     // Split-turn compaction runs history + turn-prefix summaries concurrently
     // via `tokio::try_join!(history_call, turn_prefix_call)`. Put the `Ok`

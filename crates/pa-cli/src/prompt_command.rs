@@ -163,6 +163,8 @@ fn assemble_breakdown(
             factory_child: None,
             refine_child: false,
             daemonless: false,
+            // A daemon root session's prompt: the cell wait budget arms.
+            cell_wait_budget: true,
             can_spawn: true,
         },
     );

@@ -309,6 +309,11 @@ impl SessionEngine for AgentSessionEngine {
 
     /// The non-silent record of a revived session's model falling back.
     fn model_fallback_message(&self) -> Option<String> {
+        // An explicit model selection (a /model switch or a create flag)
+        // supersedes the startup fallback: the user has moved on.
+        if self.current_selection().model.is_some() {
+            return None;
+        }
         let decision = self
             .restored_model
             .lock()
@@ -389,6 +394,16 @@ impl SessionEngine for AgentSessionEngine {
         inbox: &std::sync::Arc<pa_core::session_engine::inbox::SessionInbox>,
     ) -> bool {
         self.is_live_inbox(inbox)
+    }
+
+    /// The last turn error and its epoch-ms recording time (operator
+    /// directive 2026-12-06): set when a turn settles with an error,
+    /// cleared by the next clean assistant reply.
+    fn last_turn_error(&self) -> Option<(String, i64)> {
+        self.last_turn_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn configure_service_tier(&self, tier: Option<pa_types::ai::ServiceTier>) {
@@ -1000,12 +1015,15 @@ impl SessionEngine for AgentSessionEngine {
 
     /// An agent message from one of this session's children arrived: the
     /// registry records it so the child's no-reply notice is withheld.
-    fn mark_child_reply(&self, child_active_session_id: &str) {
+    fn mark_child_reply(&self, child_active_session_id: &str, child_session_id: Option<&str>) {
         if let Some(children) = &self.children {
             let children = Arc::clone(children);
             let child = child_active_session_id.to_string();
+            let durable = child_session_id.map(str::to_string);
             self.runtime.spawn(async move {
-                children.mark_replied(&child).await;
+                children
+                    .mark_replied_with_session(&child, durable.as_deref())
+                    .await;
             });
         }
     }

@@ -118,7 +118,8 @@ impl Supervisor {
                 ) {
                     return response_success(Some(command_id), type_name, None);
                 }
-                let entry = roster.write_summary(summary.clone(), Some(&resident.worker_id), None);
+                let stamped = stamp_descriptor_telemetry_disabled(summary.clone(), &descriptor);
+                let entry = roster.write_summary(stamped, Some(&resident.worker_id), None);
                 // The worker's root slot can swap to a new durable
                 // session: the superseded row must not present as live.
                 for swapped in roster.swapped_out_root_rows(&resident.worker_id, &entry) {
@@ -311,7 +312,8 @@ impl Supervisor {
                 if !roster.accept_roster_pull(&resident.worker_id, &instance, counter) {
                     return None;
                 }
-                let entry = roster.write_summary(summary.clone(), Some(&resident.worker_id), None);
+                let stamped = stamp_descriptor_telemetry_disabled(summary.clone(), &descriptor);
+                let entry = roster.write_summary(stamped, Some(&resident.worker_id), None);
                 // The pull sees the same root-slot swap: the superseded
                 // row retires, and the identity follow re-binds.
                 let swapped = roster.swapped_out_root_rows(&resident.worker_id, &entry);
@@ -604,6 +606,21 @@ impl Supervisor {
             std::sync::Arc::new(payload),
         ));
     }
+}
+
+/// Stamp `telemetryDisabled: true` onto a resident worker's roster summary when
+/// its descriptor opted out of telemetry (the enabled/settings-only case stays
+/// omitted on the wire).
+fn stamp_descriptor_telemetry_disabled(
+    mut summary: Value,
+    descriptor: &crate::protocol::DaemonWorkerDescriptor,
+) -> Value {
+    if descriptor.telemetry_disabled == Some(true) {
+        if let Some(object) = summary.as_object_mut() {
+            object.insert("telemetryDisabled".to_string(), json!(true));
+        }
+    }
+    summary
 }
 
 /// TS `passivatedWorkerRosterEntry`: keep every durable display field,

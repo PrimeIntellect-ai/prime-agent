@@ -374,12 +374,17 @@ impl Worker {
         let sender = payload.get("sender").cloned().unwrap_or(Value::Null);
         // A delivery from one of this session's RLM children counts as the
         // child's reply: the settle watcher withholds the no-reply notice.
-        if let Some(child) = sender
+        let sender_active_id = sender
             .get("activeSessionId")
             .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-        {
-            self.engine.mark_child_reply(child);
+            .filter(|id| !id.is_empty());
+        let sender_session_id = sender
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty());
+        if sender_active_id.is_some() || sender_session_id.is_some() {
+            self.engine
+                .mark_child_reply(sender_active_id.unwrap_or_default(), sender_session_id);
         }
         // Sender label precedence (TS `createAgentSessionMessagePrompt`):
         // session name, session id, active session id, client id.

@@ -68,6 +68,7 @@ fn session_options<'a>(
         factory_child: None,
         refine_child: false,
         daemonless: false,
+        cell_wait_budget: false,
         can_spawn: false,
     }
 }
@@ -213,6 +214,8 @@ fn prompt_token_for_host_request(request: &str) -> Option<String> {
             "agent_observe.get" => "agent_observe.get_agent",
             "agent_observe.recent" => "agent_observe.recent_messages",
             "agent_observe.session_messages" => "rlm.session.messages",
+            "rlm.board.post" | "rlm.board.read" | "rlm.board.claim" | "rlm.board.release"
+            | "rlm.board.vote" | "rlm.board.tally" => "rlm.board",
             other => other,
         }
         .to_string(),

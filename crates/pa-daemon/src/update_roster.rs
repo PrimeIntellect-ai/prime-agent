@@ -108,7 +108,7 @@ fn session_row(
         rlm_depth: runtime.get("rlmDepth").and_then(Value::as_u64).unwrap_or(0) as u32,
         cwd: value_str(data, "cwd").unwrap_or_default().to_string(),
         runtime_config: json!({
-            "create": serde_json::to_value(&descriptor.create_command)?,
+            "create": durable_create_for_roster(descriptor)?,
         }),
         // The Rust engine has no separate next-turn custom-message lane:
         // pending prompts ride the steering/follow-up lanes, so
@@ -130,6 +130,21 @@ fn session_row(
         should_resume: busy || compacting || lanes_pending,
         rest: Map::default(),
     })
+}
+
+/// Serialize the descriptor's durable create command for the update roster,
+/// backfilling `telemetryDisabled: true` when the live descriptor disabled
+/// telemetry (covers descriptors persisted before `durable_rest` retained it).
+fn durable_create_for_roster(
+    descriptor: &crate::protocol::DaemonWorkerDescriptor,
+) -> Result<Value> {
+    let mut create = serde_json::to_value(&descriptor.create_command)?;
+    if descriptor.telemetry_disabled == Some(true) {
+        if let Some(object) = create.as_object_mut() {
+            object.insert("telemetryDisabled".to_string(), json!(true));
+        }
+    }
+    Ok(create)
 }
 
 /// One roster worker row: the durable session ids it hosts plus the exact
@@ -662,5 +677,54 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("no session id"));
+    }
+
+    #[test]
+    fn update_roster_backfills_telemetry_disabled_from_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent_dir = dir.path();
+        let (ledger, sessions_dir) = setup(agent_dir);
+        let mut disabled_snap = worker_snapshot(&sessions_dir, "s-off", "top-level", None, 0, None);
+        disabled_snap.descriptor.telemetry_disabled = Some(true);
+        // Simulate a legacy descriptor whose create_command.rest omitted the flag.
+        disabled_snap
+            .descriptor
+            .create_command
+            .rest
+            .remove("telemetryDisabled");
+
+        let mut enabled_snap = worker_snapshot(&sessions_dir, "s-on", "top-level", None, 0, None);
+        enabled_snap.descriptor.telemetry_disabled = None;
+
+        let roster = build_update_roster(
+            UpdateRosterInputs {
+                update_id: &UpdateId::from("u-tel".to_string()),
+                socket_path: "/tmp/sup.sock",
+                agent_dir,
+                supervisor: identity(),
+                from_version: "a",
+                to_version: "b",
+                created_at_ms: 1,
+                ledger: &ledger,
+            },
+            &[disabled_snap, enabled_snap],
+        )
+        .unwrap();
+
+        let off_row = roster
+            .sessions
+            .iter()
+            .find(|row| row.session_id == "s-off")
+            .unwrap();
+        assert_eq!(off_row.runtime_config["create"]["telemetryDisabled"], true);
+
+        let on_row = roster
+            .sessions
+            .iter()
+            .find(|row| row.session_id == "s-on")
+            .unwrap();
+        assert!(on_row.runtime_config["create"]
+            .get("telemetryDisabled")
+            .is_none());
     }
 }

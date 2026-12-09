@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Actual print-mode background completion wake, held until the first turn ends.
+"""Actual print-mode exit with a lingering background command (T-0327).
 
-A loopback HTTP gate holds the background process. Print mode waits for it, so
-the gate opens once the first turn ended, and the completion must wake a second
-turn and persist the notice.
+A loopback HTTP gate holds the background process forever. Print mode must
+NOT wait for it: the run answers with its final text and exits while the
+command is still held, and the exit teardown reaps the process group (the
+owned-process sweep proves it). A completion that lands while the run is
+otherwise held still steers a wake turn — that lane is covered by the Rust
+e2es, not here.
 """
 import argparse
 import http.server
@@ -21,7 +24,6 @@ from lifecycle_lib import OwnedProcesses, TAG, finish
 from check_restore_notice import texts, probe_from
 
 START = 'PRINT_BASH_STARTED='
-DONE = 'PRINT_BASH_FINISHED='
 
 
 class Provider(http.server.ThreadingHTTPServer):
@@ -32,8 +34,7 @@ class Provider(http.server.ThreadingHTTPServer):
         self.release = threading.Event()
         self.requests = []
         self.errors = []
-        self.waiting_seen = False
-        self.first_turn_ended = False
+        self.released_during_run = False
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -44,6 +45,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path != '/background':
             self.send_error(404)
             return
+        # The gate never opens while the run lives: a process still waiting
+        # here when print exits proves the run did not wait for it.
         if not self.server.release.wait(75):
             self.send_error(504)
             return
@@ -66,17 +69,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             command = shlex.join(['python3', '-c',
                 f"import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:{self.server.server_port}/background', timeout=90).read().decode())"])
             code = 'h = bash(' + repr(command) + ")\nprint('PRINT_BASH_STARTED=' + __import__('json').dumps({'pid': h.pid}))"
-        elif count == 3:
-            notice = [t for m in body.get('messages', []) if m.get('role') == 'user'
-                      for t in texts(m.get('content'))
-                      if '<harness_notice kind="bash_completed" pid="' in t]
-            if not notice:
-                self.server.errors.append('wake request lacks actual bash completion notice')
-            code = "print('PRINT_BASH_FINISHED=' + __import__('json').dumps({'completed': 'BG_DONE' in h.output()}))"
-        else:
+        elif count == 2:
             code = None
-        if count not in (1, 2, 3, 4) or (code and name is None):
-            self.server.errors.append('unexpected provider sequence')
+        else:
+            self.server.errors.append('unexpected provider sequence: the run must answer after one turn')
+            self.send_error(422)
+            return
+        if code and name is None:
+            self.server.errors.append('no python tool offered')
             self.send_error(422)
             return
         if code:
@@ -84,7 +84,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 'function': {'name': name, 'arguments': json.dumps({'code': code})}}]}
             reason = 'tool_calls'
         else:
-            delta, reason = {'content': 'WAITING' if count == 2 else 'COMPLETED WOKEN'}, 'stop'
+            delta, reason = {'content': 'DONE FAST'}, 'stop'
         def chunk(delta, reason=None):
             return {'id': 'print-bash-fixture', 'object': 'chat.completion.chunk', 'created': 1,
                 'model': 'print-bash-fixture', 'choices': [{'index': 0, 'delta': delta, 'finish_reason': reason}]}
@@ -98,12 +98,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 def validate(observed):
-    assert observed['first_turn_ended_before_release'] is True
-    assert observed['request_count'] == 4
-    assert observed['finished'] == {'completed': True}
-    assert observed['notice']['exit_code'] == 0
-    assert observed['notice']['display'] is True
-    assert observed['notice']['matches_started_pid'] is True
+    assert observed['exited_while_command_held'] is True
+    assert observed['request_count'] == 2
+    assert observed['final_answer'] == 'DONE FAST'
+    assert observed['notice_count'] == 0
 
 
 def observe(binary, root, observed):
@@ -121,6 +119,7 @@ def observe(binary, root, observed):
     scope = OwnedProcesses(binary, root, root / 'unused.sock')
     process = None
     events = []
+    answers = []
     stderr_path = root / 'stderr.log'
     stderr = stderr_path.open('w')
     try:
@@ -139,38 +138,36 @@ def observe(binary, root, observed):
                 events.append(event)
                 message = event.get('message', {})
                 if event.get('type') == 'message_end' and message.get('role') == 'assistant':
-                    if list(texts(message.get('content'))) == ['WAITING']:
-                        provider.waiting_seen = True
-                if event.get('type') == 'turn_end' and provider.waiting_seen and not provider.first_turn_ended:
-                    provider.first_turn_ended = True
-                    provider.release.set()
+                    answers.append(' '.join(texts(message.get('content'))))
         reader = threading.Thread(target=read_events, daemon=True)
         reader.start()
-        process.wait(timeout=110)
+        # The run must exit while the gate still holds the background
+        # command (the old behavior waited it out — T-0327).
+        process.wait(timeout=30)
         reader.join(timeout=5)
         assert not reader.is_alive(), 'stdout reader never finished'
         assert process.returncode == 0, process.returncode
         assert not provider.errors, provider.errors
+        assert not provider.release.is_set(), 'the gate must never open during the run'
+        provider.released_during_run = False
         started = probe_from(provider.requests, START)
         rows = [json.loads(line) for path in (root / 'sessions').rglob('*.jsonl')
                 for line in path.read_text().splitlines()]
         notices = [row for row in rows if row.get('type') == 'custom_message'
                    and row.get('customType') == 'async_bash_completion']
-        finished = probe_from(provider.requests, DONE)
-        assert len(notices) == 1, notices
-        notice = notices[0]
-        started_pid = started['pid']
-        observed.update(first_turn_ended_before_release=provider.first_turn_ended,
-            request_count=len(provider.requests), finished=finished,
-            raw_notice=notice, notice={'exit_code': notice.get('details', {}).get('exitCode'),
-                'display': notice.get('display'),
-                'matches_started_pid': f'<harness_notice kind="bash_completed" pid="{started_pid}" exit_code="0">' in '\n'.join(texts(notice.get('content')))})
+        observed.update(exited_while_command_held=True,
+            request_count=len(provider.requests), final_answer=answers[-1] if answers else None,
+            started_pid=started['pid'], notice_count=len(notices))
         validate(observed)
     finally:
-        provider.release.set()
+        if process is not None and process.poll() is None:
+            process.kill()
+            process.wait(timeout=10)
         observed['provider_requests'] = provider.requests
         observed['events'] = events
+        observed['answers'] = answers
         finish(scope, None, None, observed)
+        provider.release.set()
         stderr.close()
         observed['stderr'] = stderr_path.read_text(errors='replace')[-10000:]
         provider.shutdown()
@@ -183,7 +180,8 @@ def main():
     parser.add_argument('--receipt', type=Path, required=True)
     args = parser.parse_args()
     result = {'verified': False, 'scope': __doc__, 'not_verified': [
-        'RPC wake/replacement (Rust e2e)', 'inline child background wake (Rust e2e)',
+        'a completion landing while the run is otherwise held (Rust e2e)',
+        'inline child background wake (Rust e2e)',
         'late agent-message receipt delivery (Rust regression)', 'prompt/frame content']}
     try:
         assert sys.platform == 'linux'

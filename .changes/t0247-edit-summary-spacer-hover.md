@@ -1,1 +1,0 @@
-- Excluded the blank spacer row above a Python tool card's edit summary from the diff-toggle click target and cached edit-summary row spans on composed frame sections so mouse hover never re-measures cards.
