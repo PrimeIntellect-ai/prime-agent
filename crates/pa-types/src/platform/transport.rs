@@ -491,10 +491,9 @@ impl TransportStream for tokio::net::windows::named_pipe::NamedPipeClient {
 
 /// The pipe name handed to `CreateNamedPipe`/`CreateFile` (must be UTF-8): an existing pipe path
 /// passes through - the local `\\.\pipe\`/ `\\?\pipe\` and remote `\\server\pipe\` forms,
-/// case-insensitively like the pipe namespace. Any other explicit path (a unix-style socket path)
-/// is
-/// derived deterministically: resolved absolute spelling, lowercased, so bind and connect name the
-/// same endpoint.
+/// case-insensitively like the pipe namespace; clients refuse the remote form before dialing. Any
+/// other explicit path (a unix-style socket path) is derived deterministically: resolved absolute
+/// spelling, lowercased, so bind and connect name the same endpoint.
 #[cfg(windows)]
 fn pipe_name(path: &Path) -> Result<String> {
     let raw = path

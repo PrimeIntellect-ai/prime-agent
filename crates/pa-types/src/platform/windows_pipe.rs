@@ -4,6 +4,7 @@
 //! Endpoint naming lives in `pa-daemon::platform`.
 
 use std::io;
+use std::os::windows::io::AsRawHandle;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -65,9 +66,11 @@ impl NamedPipeListener {
     }
 }
 
-/// The DACL on every pipe instance: full access for the user that started the daemon, `SYSTEM`,
-/// and Administrators, protected from inheritance. Without it Windows applies its default pipe
-/// DACL, which grants Everyone and Anonymous Logon read access.
+/// The security of every pipe instance: owned by the user that started the daemon, with full access
+/// for that user, `SYSTEM`, and Administrators, protected from inheritance. Without the DACL
+/// Windows applies its default pipe DACL, which grants Everyone and Anonymous Logon read access.
+/// Without the explicit owner an elevated daemon's pipe is owned by Administrators (its token's
+/// default owner), and clients verify the owner on connect.
 struct PipeSecurity {
     /// NUL-terminated UTF-16 SDDL, turned into a security descriptor per instance so no raw
     /// pointer outlives the synchronous `CreateNamedPipeW` call.
@@ -78,7 +81,9 @@ impl PipeSecurity {
     fn current_user() -> io::Result<Self> {
         let sid = winapi::current_user_sid()?;
         Ok(Self {
-            sddl: winapi::wide(&format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)(A;;GA;;;BA)")),
+            sddl: winapi::wide(&format!(
+                "O:{sid}D:P(A;;GA;;;{sid})(A;;GA;;;SY)(A;;GA;;;BA)"
+            )),
         })
     }
 
@@ -116,8 +121,12 @@ mod winapi {
     const SDDL_REVISION_1: u32 = 1;
     /// `winerror.h` `ERROR_INSUFFICIENT_BUFFER`.
     const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
+    /// `accctrl.h` `SE_OBJECT_TYPE::SE_KERNEL_OBJECT`.
+    const SE_KERNEL_OBJECT: i32 = 6;
+    /// `winnt.h` `OWNER_SECURITY_INFORMATION`.
+    const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
 
-    type Handle = *mut c_void;
+    pub(super) type Handle = *mut c_void;
 
     /// `minwinbase.h` `SECURITY_ATTRIBUTES`.
     #[repr(C)]
@@ -167,7 +176,6 @@ mod winapi {
             descriptor: *mut *mut c_void,
             size: *mut u32,
         ) -> i32;
-        #[cfg(test)]
         fn GetSecurityInfo(
             handle: Handle,
             object_type: i32,
@@ -295,9 +303,43 @@ mod winapi {
         }
         // SAFETY: on success the buffer starts with a `TOKEN_USER` whose SID points into it.
         let sid = unsafe { (*buffer.as_ptr().cast::<SidAndAttributes>()).Sid };
+        // SAFETY: `sid` stays valid while `buffer` lives.
+        unsafe { sid_string(sid) }
+    }
+
+    /// The string SID of the owner of the kernel object behind `handle`, which must be open with
+    /// `READ_CONTROL`.
+    pub(super) fn owner_sid(handle: Handle) -> io::Result<String> {
+        let mut owner = null_mut();
+        let mut descriptor = null_mut();
+        // SAFETY: on success `descriptor` owns a LocalAlloc'd descriptor and `owner` points into
+        // it.
+        let status = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_KERNEL_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &raw mut owner,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &raw mut descriptor,
+            )
+        };
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status.cast_signed()));
+        }
+        let _descriptor = LocalMemory(descriptor);
+        // SAFETY: `owner` points into `_descriptor`, which outlives the call.
+        unsafe { sid_string(owner) }
+    }
+
+    /// # Safety
+    ///
+    /// `sid` must point at a valid SID.
+    unsafe fn sid_string(sid: *mut c_void) -> io::Result<String> {
         let mut string = null_mut();
-        // SAFETY: `sid` stays valid while `buffer` lives; on success `string` owns a
-        // LocalAlloc'd string.
+        // SAFETY: the caller guarantees `sid`; on success `string` owns a LocalAlloc'd string.
         if unsafe { ConvertSidToStringSidW(sid, &raw mut string) } == 0 {
             return Err(io::Error::last_os_error());
         }
@@ -312,8 +354,6 @@ mod winapi {
         const READ_CONTROL: u32 = 0x0002_0000;
         /// `fileapi.h` `OPEN_EXISTING`.
         const OPEN_EXISTING: u32 = 3;
-        /// `accctrl.h` `SE_OBJECT_TYPE::SE_KERNEL_OBJECT`.
-        const SE_KERNEL_OBJECT: i32 = 6;
         /// `handleapi.h` `INVALID_HANDLE_VALUE`.
         const INVALID_HANDLE_VALUE: Handle = std::ptr::without_provenance_mut(usize::MAX);
 
@@ -387,13 +427,19 @@ mod winapi {
     }
 }
 
-/// Open a client connection; a busy pipe (`ERROR_PIPE_BUSY`) is retried until the server frees one
-/// (Node's clients wait the same way through libuv's connect machinery).
+/// Open a client connection to a local pipe owned by the current user; a busy pipe
+/// (`ERROR_PIPE_BUSY`) is retried until the server frees one (Node's clients wait the same way
+/// through libuv's connect machinery). A pipe owned by anyone else is closed before a byte is
+/// sent: the default pipe names are fixed, so another local user can create them first.
 pub(crate) async fn connect(name: &str) -> io::Result<NamedPipeClient> {
+    ensure_local_pipe(name)?;
     let deadline = tokio::time::Instant::now() + BUSY_RETRY_DEADLINE;
     loop {
         match ClientOptions::new().open(name) {
-            Ok(client) => return Ok(client),
+            Ok(client) => {
+                verify_server_owner(&client, name)?;
+                return Ok(client);
+            }
             Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY) => {}
             Err(error) => return Err(error),
         }
@@ -404,6 +450,50 @@ pub(crate) async fn connect(name: &str) -> io::Result<NamedPipeClient> {
             ));
         }
         tokio::time::sleep(BUSY_RETRY_INTERVAL).await;
+    }
+}
+
+/// Refuse anything but a pipe in the local namespace (`\\.\pipe\<name>` or
+/// `\\?\pipe\<name>`), such as a remote `\\server\pipe\<name>`. Separators are refused in
+/// `<name>` because Win32 normalizes `..` in `\\.\` paths.
+fn ensure_local_pipe(name: &str) -> io::Result<()> {
+    let lowered = name.to_ascii_lowercase();
+    let local = [r"\\.\pipe\", r"\\?\pipe\"].iter().any(|prefix| {
+        lowered
+            .strip_prefix(prefix)
+            .is_some_and(|pipe| !pipe.is_empty() && !pipe.contains(['\\', '/']))
+    });
+    if local {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(r"named pipe {name} is not a local \\.\pipe\ name"),
+        ))
+    }
+}
+
+fn verify_server_owner(client: &NamedPipeClient, name: &str) -> io::Result<()> {
+    let owner = winapi::owner_sid(client.as_raw_handle());
+    let user = winapi::current_user_sid();
+    match (owner, user) {
+        (Ok(owner), Ok(user)) => ensure_owned_by(&owner, &user, name),
+        (Err(error), _) | (_, Err(error)) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("cannot verify the owner of named pipe {name}: {error}"),
+        )),
+    }
+}
+
+/// `owner` and `user` are canonical string SIDs (`ConvertSidToStringSidW` output).
+fn ensure_owned_by(owner: &str, user: &str, name: &str) -> io::Result<()> {
+    if owner == user {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("named pipe {name} is owned by {owner}, not the current user {user}"),
+        ))
     }
 }
 
@@ -530,7 +620,9 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::super::transport::{bind_transport, connect_blocking, connect_transport};
-    use super::{connect, winapi, NamedPipeListener, ERROR_PIPE_BUSY};
+    use super::{
+        connect, ensure_owned_by, winapi, BlockingPipeClient, NamedPipeListener, ERROR_PIPE_BUSY,
+    };
 
     /// Unique pipe name per test process (parallel binaries must not
     /// collide in the global `\.\pipe\` namespace).
@@ -590,6 +682,75 @@ mod tests {
         assert_hardened(&winapi::pipe_dacl(&name).expect("read replacement DACL"));
         let busy = winapi::pipe_dacl(&name).expect_err("only the replacement instance listened");
         assert_eq!(busy.raw_os_error(), Some(ERROR_PIPE_BUSY), "{busy}");
+    }
+
+    #[tokio::test]
+    async fn bound_pipe_is_owned_by_the_current_user() {
+        let name = pipe_name("owner");
+        let listener = NamedPipeListener::bind(&name).expect("bind");
+        let client_name = name.clone();
+        let client = tokio::spawn(async move { connect(&client_name).await.expect("connect") });
+        let _server = listener.accept().await.expect("accept");
+        let client = client.await.expect("client task");
+        let owner = winapi::owner_sid(std::os::windows::io::AsRawHandle::as_raw_handle(&client))
+            .expect("pipe owner");
+        assert_eq!(owner, winapi::current_user_sid().expect("token user SID"));
+    }
+
+    #[test]
+    fn blocking_connect_verifies_the_owner_of_its_own_listener() {
+        let name = pipe_name("blocking-owner");
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let server_name = name.clone();
+        let server = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Runtime::new().expect("server runtime");
+            runtime.block_on(async move {
+                let listener = NamedPipeListener::bind(&server_name).expect("bind");
+                ready_tx.send(()).expect("listener ready");
+                listener.accept().await.expect("accept");
+            });
+        });
+        ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("listener ready");
+        BlockingPipeClient::connect(&name).expect("blocking connect");
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn a_pipe_owned_by_another_sid_is_refused() {
+        let user = "S-1-5-21-1004336348-1177238915-682003330-1001";
+        let error = ensure_owned_by(
+            "S-1-5-21-1004336348-1177238915-682003330-1002",
+            user,
+            r"\\.\pipe\prime-agent-daemon",
+        )
+        .expect_err("another user's pipe");
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        let error = ensure_owned_by("S-1-5-32-544", user, r"\\.\pipe\prime-agent-daemon")
+            .expect_err("an Administrators-owned pipe");
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        ensure_owned_by(user, user, r"\\.\pipe\prime-agent-daemon").expect("own pipe");
+    }
+
+    #[tokio::test]
+    async fn non_local_pipe_names_are_refused_before_dialing() {
+        for name in [
+            r"\\other-host\pipe\prime-agent-daemon",
+            r"\\.\UNC\other-host\pipe\prime-agent-daemon",
+            r"\\.\pipe\..\UNC\other-host\pipe\prime-agent-daemon",
+            r"\\.\pipe\",
+        ] {
+            let error = connect(name).await.expect_err(name);
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{name}");
+            let error = BlockingPipeClient::connect(name).expect_err(name);
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{name}");
+        }
+        let error = connect_blocking(std::path::Path::new(
+            r"\\other-host\pipe\prime-agent-daemon",
+        ))
+        .expect_err("remote pipe");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     }
 
     #[tokio::test]
