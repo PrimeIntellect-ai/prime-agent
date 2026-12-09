@@ -411,11 +411,14 @@ struct Guarded {
     restored_namespace_skip: Option<RestoredNamespaceSkip>,
     /// The recurring freshness memo every capture entry consults (see `CaptureFreshness`).
     capture_freshness: Option<CaptureFreshness>,
-    /// The payload file identity the kernel's last completed capture left
-    /// at the snapshot path: every MAC commit — including the dispose
-    /// flush's owed retry, which follows no fresh capture — signs only
-    /// bytes with this identity (see `snapshot_mac`).
-    captured_payload_identity: Option<crate::kernel::snapshot_mac::PinnedPayloadStat>,
+    /// The payload identity the kernel's last completed capture recorded:
+    /// `None` = no completed capture ever recorded one, `Some(None)` = the
+    /// capture's identity stat failed (stalled artifacts filesystem), and
+    /// `Some(Some(_))` = the exact file the capture left. Every MAC commit
+    /// — including the dispose flush's owed retry — signs only a recorded
+    /// identity (see `snapshot_mac::MacAnchor`).
+    #[allow(clippy::option_option)] // the tri-state IS the semantics
+    captured_payload_identity: Option<Option<crate::kernel::snapshot_mac::PinnedPayloadStat>>,
     /// Bumped by every memo invalidation, so an invalidation landing
     /// mid-capture can never be re-described by that capture's post-await arm.
     freshness_epoch: u64,

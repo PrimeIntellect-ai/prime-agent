@@ -90,17 +90,30 @@ impl Inner {
                     path: cfg.path.clone(),
                 };
                 // The MAC anchor: the file identity the kernel's completed
-                // capture left at the payload path (a symlink-free stat that
-                // cannot stall). Every later MAC commit — including the
-                // dispose flush's owed retry — signs only bytes with this
-                // identity, so a swap that lands after the capture never
-                // earns a sidecar.
-                let anchor = snapshot_mac::payload_identity(&cfg.path).ok();
+                // capture left at the payload path. The stat runs OFF the
+                // executor and bounded (a stalled artifacts filesystem must
+                // not wedge the capture path), and a stat that fails or
+                // times out records an UNVERIFIED anchor — every later MAC
+                // commit (including the dispose flush's owed retry) then
+                // refuses to sign until a later capture records a verifiable
+                // one, so a failed stat can never open the gate for whatever
+                // regular file happens to sit at the path.
+                let anchor = tokio::time::timeout(
+                    MAC_COMMIT_TIMEOUT,
+                    tokio::task::spawn_blocking({
+                        let path = cfg.path.clone();
+                        move || snapshot_mac::payload_identity(&path)
+                    }),
+                )
+                .await
+                .ok()
+                .and_then(std::result::Result::ok)
+                .and_then(std::result::Result::ok);
                 // The commit sequence: the arm may only run while no LATER capture has committed.
                 let capture_sequence = {
                     let mut g = lock(&self.guarded);
                     g.capture_sequence += 1;
-                    g.captured_payload_identity = anchor;
+                    g.captured_payload_identity = Some(anchor);
                     g.capture_sequence
                 };
                 // The MAC commits BEFORE the freshness memo arms, and the
@@ -266,8 +279,13 @@ impl Inner {
         let max_payload_bytes = cfg.max_bytes.unwrap_or(DEFAULT_SNAPSHOT_MAX_BYTES);
         let session_id = self.options.session_id.clone().unwrap_or_default();
         // The anchor the kernel's last completed capture left: this commit
-        // (or the dispose flush's owed retry) signs only those bytes.
-        let expected_identity = lock(&self.guarded).captured_payload_identity;
+        // (or the dispose flush's owed retry) signs only those bytes. A
+        // capture whose identity stat failed (or no completed capture at
+        // all) is UNVERIFIED and signs nothing.
+        let anchor = match lock(&self.guarded).captured_payload_identity {
+            Some(Some(identity)) => snapshot_mac::MacAnchor::Captured(identity),
+            _ => snapshot_mac::MacAnchor::Unverified,
+        };
         let inner = Arc::clone(self);
         let written = tokio::time::timeout(
             MAC_COMMIT_TIMEOUT,
@@ -281,7 +299,7 @@ impl Inner {
                     &session_id,
                     &payload_path,
                     max_payload_bytes,
-                    expected_identity,
+                    anchor,
                 )?;
                 let manifest_stat = manifest_stat_of(&manifest_path);
                 std::io::Result::Ok((payload_stat, manifest_stat))
@@ -1089,7 +1107,7 @@ mod tests {
         // The kernel's completed capture leaves these bytes at the path.
         std::fs::write(&cfg.path, b"captured bytes").expect("write payload");
         let anchor = snapshot_mac::payload_identity(&cfg.path).expect("capture anchor");
-        lock(&manager.inner.guarded).captured_payload_identity = Some(anchor);
+        lock(&manager.inner.guarded).captured_payload_identity = Some(Some(anchor));
         let stats = manager.inner.commit_snapshot_mac(&cfg).await;
         assert!(
             stats.is_some(),
@@ -1112,6 +1130,22 @@ mod tests {
         assert!(
             stderr.contains("replaced"),
             "the refusal is diagnosable: {stderr}"
+        );
+
+        // A capture whose identity stat failed records an UNVERIFIED
+        // anchor: the commit (or the flush's owed retry) must not sign
+        // whatever regular file is at the path, even a genuine capture's.
+        std::fs::write(&cfg.path, b"captured bytes").expect("restore captured payload");
+        lock(&manager.inner.guarded).captured_payload_identity = Some(None);
+        let refused = manager.inner.commit_snapshot_mac(&cfg).await;
+        assert!(
+            refused.is_none(),
+            "an unverified anchor must fail closed, never open the gate"
+        );
+        let stderr = manager.kernel_stderr();
+        assert!(
+            stderr.contains("anchor"),
+            "the unverified refusal is diagnosable: {stderr}"
         );
     }
 
