@@ -1,35 +1,21 @@
-//! `@file` argument expansion for the initial prompt: each argument becomes
-//! either a `<file name>` text block or a base64 image attachment (the
-//! magic-byte sniff, never the extension, plus the same 4.5MB inline limit).
-//! No resize engine: an oversized image under auto-resize falls back to the
-//! converter-unavailable text (`[Image omitted: ...]`) TS emits.
-
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use pa_agent::types::ImageContent;
 
-/// 4.5MB of base64 payload, headroom below the provider's 5MB limit.
 const DEFAULT_MAX_BYTES: usize = 4_500_000;
 
-/// The expanded first prompt: @file text blocks joined into one string,
-/// plus the image attachments.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct ProcessedFiles {
     pub text: String,
     pub images: Vec<ImageContent>,
 }
 
-/// A file-argument failure: the exact stderr line printed before exit 1.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FileProcessingError {
     pub message: String,
 }
 
-/// Expand the `@file` arguments: every argument resolves against the
-/// cwd (with the TS macOS filename variants), a missing file fails the
-/// run, an empty file is skipped, an image attaches as base64, and
-/// anything else embeds as a `<file name>` text block.
 pub fn process_file_arguments(
     file_args: &[String],
     cwd: &Path,
@@ -46,8 +32,6 @@ pub fn process_file_arguments(
             continue;
         }
         match pa_tui::image_load::load_image_from_path(&absolute_path) {
-            // An image: attach the payload (the same sniff the paste path
-            // uses), with the auto-resize setting gating the size limit.
             Ok(Some(image)) => {
                 if auto_resize_images && image.data.len() > DEFAULT_MAX_BYTES {
                     let _ = writeln!(
@@ -145,7 +129,6 @@ mod tests {
     #[test]
     fn images_attach_as_base64_content() {
         let (_guard, dir) = temp_dir();
-        // A minimal 1x1 PNG (the magic prefix the sniffer matches).
         let png: &[u8] = &[
             0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
         ];
@@ -164,7 +147,6 @@ mod tests {
     #[test]
     fn oversized_images_under_auto_resize_get_the_omitted_note() {
         let (_guard, dir) = temp_dir();
-        // A PNG-magic payload whose base64 exceeds the 4.5MB limit.
         let mut png = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
         png.extend(std::iter::repeat_n(0u8, 4_000_000));
         let file = dir.join("huge.png");

@@ -1,6 +1,3 @@
-// large_futures: stack futures on hot paths by design. too_many_lines:
-// style gate only. Casts: 64-bit targets; narrowing sits at bounded
-// OS/protocol boundaries.
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -9,11 +6,6 @@
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-
-//! End-to-end verifier for the agents-view session search (Kevin's
-//! 2026-09-23 directive): queries match the session NAME, the durable
-//! session ID, and the CWD — never first messages, transcript text, or
-//! file paths — and hits render as one flat, relevance-ranked list.
 #![cfg(unix)]
 
 #[path = "../../pa-daemon/tests/support/daemon_socket.rs"]
@@ -37,8 +29,6 @@ struct Supervisor {
 
 impl Drop for Supervisor {
     fn drop(&mut self) {
-        // Stop by protocol so the supervisor shuts its workers down; kill the
-        // child when it fails (a failing test must not leak workers).
         graceful_shutdown(&self.socket);
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -46,7 +36,6 @@ impl Drop for Supervisor {
     }
 }
 
-/// Stop the daemon on `socket` by protocol; kill the child when it fails.
 fn graceful_shutdown(socket: &Path) {
     let Ok(stream) = UnixStream::connect(socket) else {
         return;
@@ -57,7 +46,7 @@ fn graceful_shutdown(socket: &Path) {
     let mut reader = BufReader::new(stream);
     let mut writer = write_half;
     let mut hello = String::new();
-    let _ = reader.read_line(&mut hello); // daemon_hello
+    let _ = reader.read_line(&mut hello);
     let command = serde_json::json!({
         "type": "command",
         "id": "test-shutdown",
@@ -113,8 +102,6 @@ fn spawn_supervisor(dir: &Path) -> Supervisor {
     Supervisor { child, socket }
 }
 
-/// One saved-session fixture: header, display name, and a user/assistant
-/// exchange whose texts feed the name/first-message/transcript search.
 fn write_fixture(dir: &Path, id: &str, name: &str, turns: &[(&str, &str)]) -> PathBuf {
     let path = dir.join(format!("{id}.jsonl"));
     let mut content = format!(
@@ -151,8 +138,6 @@ fn frame_of(frames: &[String], marker: &str) -> String {
         .clone()
 }
 
-/// Writes every captured frame under `PA_SEARCH_FRAMES_DIR` when set: the
-/// before/after evidence capture for the search redesign.
 fn dump_frames(label: &str, frames: &[String]) {
     let Some(dir) = std::env::var("PA_SEARCH_FRAMES_DIR")
         .ok()
@@ -178,8 +163,6 @@ async fn search_matches_names_ids_and_cwd_never_transcripts() {
     std::fs::create_dir_all(&session_dir).expect("session dir");
     let supervisor = spawn_supervisor(dir.path());
 
-    // The fixture roster: a named session whose transcript ALSO mentions the query word,
-    // siblings whose transcripts mention it but names do not, an id-only target.
     let fast_path = write_fixture(
         &session_dir,
         "fast-01",
@@ -233,28 +216,22 @@ async fn search_matches_names_ids_and_cwd_never_transcripts() {
     };
     let plan = AgentsHeadlessPlan {
         steps: vec![
-            // The full-roster gate: all four fixtures sit in the row model before
-            // any query filters them, so every later settle rides the render cadence.
             AgentsStep::WaitRender {
                 needle: "4 inactive".to_string(),
                 timeout_ms: 10_000,
             },
-            // A noisy word: transcripts mention it, names mostly do not.
             AgentsStep::Type("fast".to_string()),
             AgentsStep::WaitSettle { timeout_ms: 300 },
             AgentsStep::Key("escape".to_string()),
             AgentsStep::WaitSettle { timeout_ms: 300 },
-            // Transcript-only text: no identity field carries it.
             AgentsStep::Type("backoff".to_string()),
             AgentsStep::WaitSettle { timeout_ms: 300 },
             AgentsStep::Key("escape".to_string()),
             AgentsStep::WaitSettle { timeout_ms: 300 },
-            // Fuzzy name fragment ranks the gateway session first.
             AgentsStep::Type("gtwy".to_string()),
             AgentsStep::WaitSettle { timeout_ms: 300 },
             AgentsStep::Key("escape".to_string()),
             AgentsStep::WaitSettle { timeout_ms: 300 },
-            // Durable-id targeting: the id fragment lives nowhere else.
             AgentsStep::Type("probe-0".to_string()),
             AgentsStep::WaitSettle { timeout_ms: 300 },
             AgentsStep::Key("escape".to_string()),
@@ -274,8 +251,6 @@ async fn search_matches_names_ids_and_cwd_never_transcripts() {
     assert!(!outcome.frames.is_empty(), "frames were captured");
     dump_frames("lane", &outcome.frames);
 
-    // Name query: only the named hit renders — the sibling transcripts that mention "fast" stay
-    // hidden.
     let fast_frame = frame_of(&outcome.frames, " >  fast");
     assert!(
         fast_frame.contains("fast lane refactor"),
@@ -293,14 +268,12 @@ async fn search_matches_names_ids_and_cwd_never_transcripts() {
         );
     }
 
-    // Transcript-only text never matches: content is not a picker filter.
     let backoff_frame = frame_of(&outcome.frames, " >  backoff");
     assert!(
         backoff_frame.contains("No sessions match"),
         "transcript-only queries match nothing:\n{backoff_frame}"
     );
 
-    // Fuzzy name fragment: the gateway session is the sole hit.
     let gtwy_frame = frame_of(&outcome.frames, " >  gtwy");
     assert!(
         gtwy_frame.contains("gateway worker"),
@@ -311,7 +284,6 @@ async fn search_matches_names_ids_and_cwd_never_transcripts() {
         "unrelated names hide under the fuzzy query:\n{gtwy_frame}"
     );
 
-    // Id targeting: "probe-0" hits only through the session id.
     let id_frame = frame_of(&outcome.frames, " >  probe-0");
     assert!(
         id_frame.contains("alpha probe"),
@@ -339,8 +311,6 @@ async fn ranked_hits_sort_by_relevance_then_recency() {
     std::fs::create_dir_all(&session_dir).expect("session dir");
     let supervisor = spawn_supervisor(dir.path());
 
-    // Three name-prefix hits for "run": two same-length prefixes (tie on tier
-    // quality, title breaks the tie) and one longer prefix ranking below.
     write_fixture(
         &session_dir,
         "run-books-01",
@@ -383,8 +353,6 @@ async fn ranked_hits_sort_by_relevance_then_recency() {
     let plan = AgentsHeadlessPlan {
         steps: vec![
             AgentsStep::Type("run".to_string()),
-            // The full-catalog count gate: the plan cannot reach Done before the scan's rows
-            // rendered under the query (red-agentsview-search-ranked-hits-20260926-1).
             AgentsStep::WaitRender {
                 needle: "3 inactive".to_string(),
                 timeout_ms: 10_000,

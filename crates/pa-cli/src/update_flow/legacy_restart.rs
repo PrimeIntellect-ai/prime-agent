@@ -1,7 +1,3 @@
-//! Post-install restart handoff from shipped TypeScript updaters. Those
-//! callers have already activated the release and supply a fresh status path;
-//! they cannot enter the staged Rust activation transaction.
-
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -115,7 +111,6 @@ async fn restart(
     let (client, _events) = match connection {
         Ok(connection) => connection,
         Err(error) => {
-            // A reachable but incompatible daemon is not an absent daemon.
             if pa_daemon::socket::can_connect(socket, Duration::from_secs(1)).await {
                 return Err(error).context("connect to the previous daemon");
             }
@@ -177,8 +172,6 @@ async fn restart(
             "preparation attempt is pending; retry after its manifest is durable"
         );
         std::fs::create_dir_all(&recovery_dir)?;
-        // Write the owner binding before the RPC: TS commits and stops its
-        // workers before replying, so a disconnected caller must recover disk.
         let previous = match std::fs::read_to_string(&source_path) {
             Ok(text) => Some(pa_daemon::paths::hash_key(&text, 64)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -200,8 +193,6 @@ async fn restart(
                     rest: serde_json::Map::new(),
                 },
                 &format!("daemon_{}-prepare", id.0),
-                // The shipped TS coordinator allows 120s; its own preparation
-                // deadline is 100s, followed by worker commit and shutdown.
                 budget.prepare_ms.max(120_000),
             )
             .await;
@@ -249,17 +240,12 @@ async fn restart(
         value["counts"]["total"] = json!(roster.sessions.len());
         persist(status_path, &value)?;
     }
-    // A lost prepare reply can also close the connection. Reconnect before
-    // shutdown and verify we still address the recorded predecessor.
     drop(client);
     let (client, _events) = pa_tui::daemon_client::DaemonClient::connect(socket).await?;
     anyhow::ensure!(
         identity_from_hello(client.hello()) == predecessor,
         "predecessor changed before shutdown"
     );
-    // TS deduplicates by client ID and envelope ID across connections.
-    // A reconnected client's default counter restarts at daemon_1, which
-    // would replay the prepare result instead of executing shutdown.
     let shutdown = client
         .request_supervisor_with_id(
             DaemonCommand::Shutdown {
@@ -271,8 +257,6 @@ async fn restart(
             30_000,
         )
         .await;
-    // TS shutdown waits for client sockets to close before exiting.
-    // Drop the writer here; `close()` alone leaves its channel alive.
     drop(client);
     anyhow::ensure!(
         wait_for_exit(&predecessor, budget.predecessor_exit_ms).await,
@@ -281,8 +265,6 @@ async fn restart(
     boot_roster(socket, status_path, &roster_path, &roster, status, &budget).await
 }
 
-// A source TS manifest contains no owner identity. Only adopt one written
-// during an attempt whose durable owner/socket binding we recorded ourselves.
 fn recover_prepared(
     roster_path: &Path,
     attempt_path: &Path,
@@ -511,7 +493,6 @@ mod tests {
                 if phase == "prepare_update_restart" {
                     prepare_key = Some(key);
                     persist(&source_copy, &manifest).unwrap();
-                    // The durable commit succeeds but its response disappears.
                     drop(write);
                 } else {
                     assert_ne!(

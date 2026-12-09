@@ -1,5 +1,3 @@
-//! Context overflow detection: the provider pattern table and the silent-overflow heuristics.
-
 use regex::Regex;
 use std::sync::OnceLock;
 
@@ -9,30 +7,30 @@ fn overflow_patterns() -> &'static Vec<Regex> {
     static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
     PATTERNS.get_or_init(|| {
         [
-            r"prompt is too long",                             // Anthropic token overflow
-            r"request_too_large", // Anthropic request byte-size overflow (HTTP 413)
-            r"input is too long for requested model", // Amazon Bedrock
-            r"exceeds the context window", // OpenAI (Completions & Responses API)
-            r"(?i)input token count.*exceeds the maximum", // Google (Gemini)
-            r"(?i)maximum prompt length is \d+", // xAI (Grok)
-            r"(?i)reduce the length of the messages", // Groq
-            r"(?i)maximum context length is \d+ tokens", // OpenRouter (all backends)
-            r"(?i)exceeds the model's maximum context length", // LiteLLM
-            r"(?i)exceeds the limit of \d+", // GitHub Copilot
-            r"(?i)exceeds the available context size", // llama.cpp server
-            r"(?i)greater than the context length", // LM Studio
-            r"(?i)context window exceeds limit", // MiniMax
-            r"(?i)exceeded model token limit", // Kimi For Coding
-            r"(?i)too large for model with \d+ maximum context length", // Mistral
-            r"(?i)model_context_window_exceeded", // z.ai non-standard finish_reason surfaced as error text
-            r"(?i)combined input and output tokens", // Prime Inference-style combined ceilings
-            r"(?i)accepts at most \d+ combined",  // "accepts at most 1048576 combined tokens"
-            r"(?i)reduce the input length or requested output length", // combined-limit remedy text
-            r"(?i)prompt too long; exceeded (?:max )?context length", // Ollama explicit overflow error
-            r"(?i)context[_ ]length[_ ]exceeded",                     // Generic fallback
-            r"(?i)too many tokens",                                   // Generic fallback
-            r"(?i)token limit exceeded",                              // Generic fallback
-            r"(?i)^4(?:00|13)\s*(?:status code)?\s*\(no body\)", // Cerebras: 400/413 with no body
+            r"prompt is too long",
+            r"request_too_large",
+            r"input is too long for requested model",
+            r"exceeds the context window",
+            r"(?i)input token count.*exceeds the maximum",
+            r"(?i)maximum prompt length is \d+",
+            r"(?i)reduce the length of the messages",
+            r"(?i)maximum context length is \d+ tokens",
+            r"(?i)exceeds the model's maximum context length",
+            r"(?i)exceeds the limit of \d+",
+            r"(?i)exceeds the available context size",
+            r"(?i)greater than the context length",
+            r"(?i)context window exceeds limit",
+            r"(?i)exceeded model token limit",
+            r"(?i)too large for model with \d+ maximum context length",
+            r"(?i)model_context_window_exceeded",
+            r"(?i)combined input and output tokens",
+            r"(?i)accepts at most \d+ combined",
+            r"(?i)reduce the input length or requested output length",
+            r"(?i)prompt too long; exceeded (?:max )?context length",
+            r"(?i)context[_ ]length[_ ]exceeded",
+            r"(?i)too many tokens",
+            r"(?i)token limit exceeded",
+            r"(?i)^4(?:00|13)\s*(?:status code)?\s*\(no body\)",
             // Any HTTP 413 is a request-size overflow regardless of provider or body
             // wording: an oversized request body can never succeed on retry, so
             // it belongs with the compact-and-retry arm, not the error ladder.
@@ -45,8 +43,8 @@ fn overflow_patterns() -> &'static Vec<Regex> {
             // "413 Request Entity Too Large" (nginx), "request entity too large"
             // (express/body-parser), "request body too large" (Go MaxBytesReader).
             r"(?i)request[_ ](?:body|entity)[_ ](?:is[_ ])?too[_ ]large",
-            r"(?i)exceeds the body size limit", // Prime Inference 413 wording
-            r"(?i)payload too large",           // the HTTP 413 reason phrase
+            r"(?i)exceeds the body size limit",
+            r"(?i)payload too large", // the HTTP 413 reason phrase
         ]
         .iter()
         .map(|pattern| Regex::new(pattern).expect("static regex"))
@@ -58,9 +56,9 @@ fn non_overflow_patterns() -> &'static Vec<Regex> {
     static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
     PATTERNS.get_or_init(|| {
         [
-            r"(?i)^(Throttling error|Service unavailable):", // AWS Bedrock non-overflow errors
-            r"(?i)rate limit",                               // Generic rate limiting
-            r"(?i)too many requests",                        // Generic HTTP 429 style
+            r"(?i)^(Throttling error|Service unavailable):",
+            r"(?i)rate limit",
+            r"(?i)too many requests",
         ]
         .iter()
         .map(|pattern| Regex::new(pattern).expect("static regex"))
@@ -68,8 +66,6 @@ fn non_overflow_patterns() -> &'static Vec<Regex> {
     })
 }
 
-/// The HTTP status recorded on the message's `provider_stream_failure` diagnostic by the
-/// provider terminal path, when one was recorded.
 fn stream_failure_status(message: &AssistantMessage) -> Option<u16> {
     message
         .diagnostics
@@ -82,17 +78,10 @@ fn stream_failure_status(message: &AssistantMessage) -> Option<u16> {
         .and_then(|status| u16::try_from(status).ok())
 }
 
-/// Check if an assistant message represents a context overflow error.
-///
-/// Handles error-based overflow (`stop_reason` "error" with a pattern-matching message), silent
-/// overflow (usage.input exceeds the context window while the stream reported success), and
-/// length-stop overflow (server truncates input, returns `stop_reason` "length" with zero output).
 #[must_use]
 pub fn is_context_overflow(message: &AssistantMessage, context_window: Option<u64>) -> bool {
     if message.stop_reason == StopReason::Error {
         // A 413 recorded on the failure diagnostic is the request-size overflow regardless of
-        // how the provider composed the message text (`from_http_status_body` rewrites the
-        // text; the structured status covers every provider).
         if stream_failure_status(message) == Some(413) {
             return true;
         }
@@ -133,7 +122,6 @@ pub fn is_context_overflow(message: &AssistantMessage, context_window: Option<u6
     false
 }
 
-/// Convenience used by providers when assembling error messages from a raw body.
 #[must_use]
 pub fn error_message_has_overflow(error_message: &str) -> bool {
     let is_non_overflow = non_overflow_patterns()
@@ -235,12 +223,6 @@ mod tests {
         assert!(is_context_overflow(&m, Some(100_000)));
     }
 
-    /// The live Prime Inference 413 (captured against the gateway, 2026-11):
-    /// `{"error":{"message":"Hosted decision request exceeds the body size
-    /// limit.","type":"invalid_request_error",...}}` on a >=16 MiB request body,
-    /// SDK-composed to `"413 <message>"`. The `invalid_request_error` body type
-    /// makes the retry classifier settle it as a permanent invalid request; the
-    /// overflow table must claim it first so the compact-and-retry arm runs.
     #[test]
     fn four13_status_prefix_classifies() {
         let live = message(
@@ -290,8 +272,6 @@ mod tests {
         }
     }
 
-    /// The byte-oversize wording family without any status prefix: in-stream
-    /// error frames and proxies that quote the 413 wording alone.
     #[test]
     fn byte_oversize_wordings_classify() {
         for text in [
@@ -307,10 +287,6 @@ mod tests {
         }
     }
 
-    /// The byte-oversize class must not swallow other failures: rate-limit
-    /// wording stays with the retry ladder, a 413 that is only the leading
-    /// digits of a larger number is not a status, and a non-413 status on the
-    /// diagnostic does not classify.
     #[test]
     fn byte_oversize_negatives_stay_out() {
         for text in [

@@ -1,5 +1,3 @@
-//! The model-turn runner: the streaming run over the built session agent,
-//! the retry/failover policy application, and the quota-park mid-run arm.
 use super::{
     aborted_message, drop_trailing_assistant, json_round_trip, map_thinking_level,
     retry_event_to_engine_event, AgentSessionEngine, EmptyReplyCompactionRun, EngineEvent,
@@ -7,9 +5,6 @@ use super::{
 };
 
 impl AgentSessionEngine {
-    /// Drive one admitted prompt through the retry-driver model loop and
-    /// emit the turn outcome (provider-failure retries + final-row
-    /// surfacing). The trailing `Done` is owned by the caller.
     pub(super) fn run_model_turn(
         &self,
         admission: TurnAdmission,
@@ -47,10 +42,6 @@ impl AgentSessionEngine {
             }
             self.mark_model_resolution_warning_shown(warning);
         }
-        // The preflight validates the model SERVING the run: a model whose
-        // provider has no configured credential fails the run before the
-        // provider request, with the login-guidance message — a routed
-        // image-model episode authenticates its own image model.
         let preflight_model = self
             .armed_image_route()
             .map_or_else(|| model.clone(), |route| route.target.model);
@@ -99,22 +90,12 @@ impl AgentSessionEngine {
                 };
             }
         };
-        // The delivery's cancel flag is consulted at the admission, before
-        // the agent run registers: an abort landing in the [pickup,
-        // registration] window is otherwise lost. Delivery-scoped by
-        // construction.
         if aborted() {
             return TurnResult::Aborted;
         }
-        // A routed image-model episode applies its override BEFORE the
-        // first provider call: the serving target swaps to the image
-        // model (the agent state itself never swaps — per-run, like TS).
         self.apply_armed_image_route(&agent);
         let policy = self.retry_policy();
         let failover_policy = self.failover_policy();
-        // A routed episode serves (and fails over within) the ROUTED
-        // model: the candidate chain derives from the serving model and keeps
-        // only image-capable provider entries.
         let candidates = match self.armed_image_route() {
             Some(route) => self
                 .failover_candidates(&route.target.model)
@@ -123,30 +104,13 @@ impl AgentSessionEngine {
                 .collect(),
             None => self.failover_candidates(&model),
         };
-        // The pa-core retry driver owns the attempt loop; this engine
-        // owns one turn. The single `emit` reference is handed through
-        // a RefCell slot to whichever closure is currently running.
         let emit_cell = std::cell::RefCell::new(emit);
-        // The overflow compact-and-retry re-issues the loop without a new
-        // user message, so its turn starts as a continuation (TS
-        // `agent.continue()`); ordinary turns start fresh.
         let first_attempt = std::cell::Cell::new(matches!(admission, TurnAdmission::FreshPrompt));
-        // Failover switch/restore re-bind the live agent's model, append
-        // the model-change row, and re-bind the turn-boundary model facts
-        // (`model.info` follows the session model). The first successful
-        // backup response restores session state before tools, like TS; the
-        // captured run still serves backup traffic until it settles.
         let core = {
             let guard = self.session.blocking_lock();
             guard.as_ref().cloned()
         };
         let persistence = core.as_ref().map(|core| core.session.shared_persistence());
-        // Retry/failover adoption telemetry (TS `auto_retry_start` counting):
-        // retries increment `retry_count`, provider switches `failover_count`.
-        // The semantic-edge recorder rides the same snapshot (TS
-        // `prepareTurnRetry` / `clearTurnRetry` ride the retry events: the
-        // parked id makes the retried call reuse the failed attempt's
-        // idempotency key).
         let (telemetry, semantic_edges) = {
             let guard = self.session.blocking_lock();
             (
@@ -156,18 +120,11 @@ impl AgentSessionEngine {
                     .and_then(|engine| engine.session.semantic_edges()),
             )
         };
-        // The failover-captured primary target state (TS `_backupModel`):
-        // Session state restores at successful message_end; request auth
-        // stays on the backup until the active run settles.
         let primary_state = std::sync::Arc::new(std::sync::Mutex::new(None::<FailoverPrimary>));
         let pending_model_changes = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(
             u64,
             pa_types::session::ModelChangeEntry,
         )>::new()));
-        // The quota-park seam (TS #2375): the retry chain consults the
-        // engine at its give-up; a quota failure whose reset exceeds
-        // the wait cap parks the session. The weak self keeps the
-        // callback `'static`.
         let quota_parked_flag = std::sync::Arc::clone(&self.quota_parked_this_run);
         let engine_weak = self
             .self_weak
@@ -211,18 +168,7 @@ impl AgentSessionEngine {
             Some(route) => route.target.model.context_window,
             None => model.context_window,
         };
-        // A final clean-stop reply with no visible text where an answer is
-        // owed becomes a retryable failure for the retry driver. Replies cut
-        // off at the output limit (`StopReason::Length`) settle cleanly with
-        // their own stop reason. Custom-row turns (harness notices, agent
-        // messages) owe no answer: silence acknowledges them.
         let owes_answer = matches!(prompt, TurnPrompt::User { .. });
-        // The empty-reply recovery state (operator directive 2026-12-06):
-        // the context size of the latest reply when it was an empty one
-        // (the compaction arm below reads it before the retry re-issues
-        // the turn), and whether this turn's retry cycle already spent
-        // its one compaction pass. Shared with the retry driver's
-        // re-invoked attempt closure on this single thread, hence the Rc.
         let empty_reply_context = std::rc::Rc::new(std::cell::Cell::new(None::<u64>));
         let empty_reply_compacted = std::rc::Rc::new(std::cell::Cell::new(false));
         let settle_context_slot = std::rc::Rc::clone(&empty_reply_context);
@@ -245,9 +191,6 @@ impl AgentSessionEngine {
             }
         });
         let restore_subscription = self.runtime.block_on(async {
-            // Awaited before tool execution. The agent loop has already
-            // captured its serving model, so restoring session state here
-            // does not redirect the remaining backup provider requests.
             let primary_state = primary_state.clone();
             let pending_model_changes = pending_model_changes.clone();
             let model_switch_generation = std::sync::Arc::clone(&self.model_switch_generation);
@@ -321,8 +264,6 @@ impl AgentSessionEngine {
                                 .await
                                 .append_model_change(&primary.model.provider, &primary.model.id)?;
                         }
-                        // The later run_once subscriber forwards this after the
-                        // assistant row and before tool execution, matching TS.
                         pending_model_changes
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -475,18 +416,8 @@ impl AgentSessionEngine {
                     let empty_reply_compacted = std::rc::Rc::clone(&empty_reply_compacted);
                     let pending_model_changes = pending_model_changes.clone();
                     async move {
-                        // A retry re-issues the failed turn: the failed
-                        // assistant message leaves the loop context first
-                        // (TS `messages.slice(0, -1)`), then `continue`.
                         if !first {
                             drop_trailing_assistant(&agent).await;
-                            // An empty reply on a heavily loaded context
-                            // gets ONE compaction pass before the retry
-                            // re-issues the turn (operator directive
-                            // 2026-12-06): a bloated session recovers
-                            // instead of silently dropping to idle. A skip
-                            // or failure falls through to the ordinary
-                            // retry; at most one pass per turn.
                             if let Some(context_tokens) = empty_reply_context.take() {
                                 if !empty_reply_compacted.get()
                                     && pa_core::session_engine::provider_retry::empty_reply_compaction_due(context_tokens, overflow_window)
@@ -528,8 +459,6 @@ impl AgentSessionEngine {
                             {
                                 return Ok(settle(assistant));
                             }
-                            // Requested boundaries stay owned by run_turns; consuming one here
-                            // would lose its explicit stop and goal-continuation semantics.
                             let core = self.session.lock().await.clone();
                             let pending = match core {
                                 Some(core) => {
@@ -553,9 +482,6 @@ impl AgentSessionEngine {
                             if aborted() {
                                 return Ok(aborted_message(&model));
                             }
-                            // Keep the retry/failover episode alive across this artificial
-                            // yield. The engine owns a multi-thread runtime; the synchronous
-                            // compaction boundary may re-enter it without holding async locks.
                             let outcome = tokio::task::block_in_place(|| {
                                 self.run_auto_compaction(&mut **emit)
                             });
@@ -576,8 +502,6 @@ impl AgentSessionEngine {
                             {
                                 return Ok(settle(assistant));
                             }
-                            // Continue the tool run without dropping its successful assistant
-                            // or inserting another copy of the admitted user prompt.
                             admit_prompt = false;
                         }
                     }
@@ -587,11 +511,6 @@ impl AgentSessionEngine {
                     let telemetry = telemetry.clone();
                     let semantic_edges = semantic_edges.clone();
                     async move {
-                        // TS parks the id at `auto_retry_start` and clears
-                        // it at the settle (`_resolveRetry`), so a
-                        // body-identical retry reuses the failed
-                        // attempt's id; the parked id lives until the
-                        // next turn mints over it otherwise.
                         if let Some(recorder) = &semantic_edges {
                             match &event {
                                 pa_core::session_engine::auto_retry::AutoRetryEvent::Start {
@@ -605,7 +524,6 @@ impl AgentSessionEngine {
                             }
                         }
                         if let Some(telemetry) = &telemetry {
-                            // One retry event in, one telemetry seam out.
                             telemetry.note_auto_retry_event(&event);
                         }
                         let engine_event = retry_event_to_engine_event(event);
@@ -617,8 +535,6 @@ impl AgentSessionEngine {
                 },
                 |delay| {
                     async move {
-                        // Abort-aware wait: the cancel flag stops the retry sleep early (TS
-                        // `_retryAbortController`).
                         let deadline = tokio::time::Instant::now() + delay;
                         loop {
                             if aborted() {
@@ -677,9 +593,6 @@ impl AgentSessionEngine {
                                     let mut primary = primary_state
                                         .lock()
                                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    // Capture the primary state once (TS `_backupModel`),
-                                    // or refresh it if the user ran `set_model` since the
-                                    // last snapshot.
                                     let needs_capture = primary.as_ref().is_none_or(|existing| {
                                         existing.generation != current_generation
                                     });
@@ -756,9 +669,6 @@ impl AgentSessionEngine {
             ),
         );
         self.runtime.block_on(restore_subscription.unsubscribe());
-        // A failing awaited listener (including a failed model-change
-        // append) exits the retry driver before its normal restore callback.
-        // Always restore the transport as well, while preserving both errors.
         let result = match result {
             Err(error) => match self.runtime.block_on(restore_primary()) {
                 Ok(_) => Err(error),
@@ -770,9 +680,6 @@ impl AgentSessionEngine {
         };
         match result {
             Ok(message) => match message.stop_reason {
-                // The failure already reached the transcript as the final
-                // assistant message; the turn error still travels to
-                // headless callers through the turn result.
                 StopReason::Error => TurnResult::Error {
                     error: message
                         .error_message

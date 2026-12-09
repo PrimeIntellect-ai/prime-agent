@@ -1,6 +1,3 @@
-//! Execution bookkeeping: request writes, interrupts, abort forcing, and
-//! active-execution resolution plus late-sent agent message handlers.
-
 use std::fmt::Write as _;
 use std::sync::atomic::Ordering;
 
@@ -14,7 +11,6 @@ use super::{
 };
 
 impl Inner {
-    /// Write one JSON-lines request frame; completes when the OS accepted the bytes.
     pub(crate) async fn write_line(&self, frame: &Value) -> anyhow::Result<()> {
         let stdin = {
             let child = lock(&self.child);
@@ -50,30 +46,12 @@ impl Inner {
         self.resolve_execution(execution, false);
     }
 
-    /// Whether `execution` is still the physically active, unsettled
-    /// execution: the fence every out-of-band stop re-checks after an
-    /// await, so a settled execution's late watcher can never signal or
-    /// retire the next cell.
     pub(crate) fn execution_is_live(&self, execution: &Arc<ActiveExecution>) -> bool {
         let is_active = lock(&self.guarded).holds(execution);
         is_active && !lock(&execution.buffers).settled
     }
 
-    /// Retire the kernel of an execution that ignored its stop interrupt:
-    /// claim the manager terminal (the provisioner lazily revives a fresh
-    /// kernel on the next use), kill the process, and only then publish the
-    /// captured execution's forced-stop completion — the "work ended" claim
-    /// follows the kill, so no code keeps running unchecked behind it. The
-    /// single delivery owner is the result channel: taking the sender first
-    /// keeps the teardown's reject from racing the typed completion.
     pub(crate) fn retire_for_ignored_interrupt(&self, execution: &Arc<ActiveExecution>) {
-        // Claim ATOMICALLY, under the settle path's lock order (the
-        // execution's buffers, then the manager guard): only the still
-        // active, unsettled captured execution may retire the kernel. A
-        // `done` that lands in any gap settles and clears the slot before
-        // a new admission can start, and the Shutdown state this claim
-        // sets blocks admission outright — so a stale watcher can never
-        // kill a replacement cell's kernel.
         let claimed = {
             let buffers = lock(&execution.buffers);
             let mut g = lock(&self.guarded);
@@ -92,17 +70,12 @@ impl Inner {
         live_kernels::remove(self);
         let sender = lock(&execution.result_tx).take();
         self.cleanup_resources(Signal::Kill);
-        // The captured execution ends here: its watchers exit.
         execution.notify_terminated();
         if let Some(sender) = sender {
             let _ = sender.send(Ok(InternalExecuteResult::forced_stop(execution)));
         }
     }
 
-    /// Wait until no running request blocks `admission`, bounded by the
-    /// busy-reuse window. A blocking attached cell is interrupted while it
-    /// waits — a detached (backgrounded) one never is: nobody awaits that
-    /// work any more, so the wait answers the background-cell message instead.
     pub(crate) async fn wait_for_active_execution_to_clear_for_reuse(
         self: &Arc<Self>,
         admission: Admission,
@@ -196,7 +169,6 @@ impl Inner {
             if let Some(tx) = lock(&execution.result_tx).take() {
                 let _ = tx.send(Err(anyhow!("{message}")));
             }
-            // The teardown rejected the execution: its watchers exit.
             execution.notify_terminated();
         }
         self.notify_active_execution_idle();
@@ -209,7 +181,6 @@ impl Inner {
         self.resolve_execution(execution, true);
     }
 
-    /// Drop `execution` from the running requests; `true` when it was there.
     pub(crate) fn remove_active_execution(&self, execution: &Arc<ActiveExecution>) -> bool {
         let mut g = lock(&self.guarded);
         let before = g.active_executions.len();
@@ -223,8 +194,6 @@ impl Inner {
         let mut buffers = lock(&execution.buffers);
         if !buffers.settled {
             buffers.settled = true;
-            // The execution settled: its watchers exit rather than await a
-            // stop signal that will never fire.
             execution.notify_terminated();
             {
                 let mut g = lock(&self.guarded);
@@ -232,8 +201,6 @@ impl Inner {
                 if !execution.opts.internal {
                     g.user_executions += 1;
                 }
-                // The freshness memo describes the namespace as of its commit. A settled request
-                // that runs user-namespace code or replaces the namespace ends that description.
                 if execution.namespace_code || execution.restores_namespace {
                     g.capture_freshness = None;
                     g.freshness_epoch += 1;
@@ -249,7 +216,6 @@ impl Inner {
             let mut status = buffers.status;
             if let Some(text) = &result {
                 if let Some((end, _)) = text.char_indices().nth(execution.max_chars) {
-                    // Match the Unicode-scalar limit used for stdout and stderr.
                     let mut clipped = text[..end].to_string();
                     let _ = write!(
                         clipped,
@@ -293,8 +259,6 @@ impl Inner {
                 status,
                 error: buffers.error.take(),
                 duration_ms: execution.started.elapsed().as_millis() as u64,
-                // A detached execution's marker is stamped on the outcome by
-                // its continuation; a settled call waits, so it never detaches.
                 detached: None,
             };
             drop(buffers);
@@ -349,7 +313,6 @@ impl Inner {
                 .remove(position)
                 .expect("position checked")
                 .1;
-            // Refresh recency, matching the TS map delete+set.
             g.late_handlers
                 .push_back((request_id.to_string(), callback.clone()));
             callback

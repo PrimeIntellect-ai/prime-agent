@@ -237,10 +237,6 @@ def goal_case(binary, root, observation):
                   'images': [IMAGE]})
         response = rpc.until(lambda f: f.get('type') == 'response' and f.get('id') == 'goal-image')
         assert response.get('success'), response
-        # The checked surface is the goal-context carrier. RPC's continuation
-        # path publishes an active update before the model turn, but not the
-        # tool's final complete update; query authoritative host state after
-        # agent_end rather than trusting fixture answer text.
         rpc.until(lambda f: f.get('type') == 'agent_end')
         rpc.send({'type': 'get_state', 'id': 'settled-goal-state'})
         settled = rpc.until(lambda f: f.get('type') == 'response'
@@ -263,8 +259,6 @@ def goal_case(binary, root, observation):
         image_urls = [block.get('image_url') for m in provider.requests[0].get('messages', [])
                       for block in (m.get('content') if isinstance(m.get('content'), list) else [])
                       if block.get('type') == 'image_url']
-        # The existing custom-message/provider image-routing limitation is recorded
-        # separately; this PR repairs the goal context carrier, not model routing.
         observation['provider_image_urls'] = image_urls
         return {'content': content, 'display': contexts[0].get('display'),
                 'complete': True, 'request_count': len(provider.requests)}

@@ -1,7 +1,3 @@
-//! `OpenAI` Chat Completions streaming provider: compat detection and options here,
-//! message/tool/usage conversion in [`convert`], params and header assembly in [`params`], the
-//! SDK-shaped error surface in [`errors`], and the chunk-driven streaming core in [`stream`].
-
 use serde_json::{json, Map, Value};
 
 use crate::env_api_keys::get_env_api_key;
@@ -28,9 +24,8 @@ pub const API_OPENAI_COMPLETIONS: &str = "openai-completions";
 const REASONING_DETAILS_SIGNATURE_TYPE: &str = "openai-completions.reasoning_details.v1";
 pub(crate) const REASONING_FIELDS: [&str; 3] = ["reasoning_content", "reasoning", "reasoning_text"];
 
-/// Tool selection passed to the API.
 #[derive(Clone, Debug, PartialEq)]
-#[allow(dead_code)] // full TS option surface; variants set by callers
+#[allow(dead_code)]
 pub enum ToolChoice {
     Auto,
     None,
@@ -52,13 +47,11 @@ impl ToolChoice {
     }
 }
 
-/// Provider-native options.
 #[derive(Clone, Default)]
 pub struct OpenAICompletionsOptions {
     pub base: StreamOptions,
     pub tool_choice: Option<ToolChoice>,
     pub reasoning_effort: Option<ModelThinkingLevel>,
-    /// Explicit reasoning toggle. `None` preserves the provider/model default.
     pub reasoning_enabled: Option<bool>,
 }
 
@@ -73,10 +66,9 @@ impl OpenAICompletionsOptions {
     }
 }
 
-/// Anthropic-style `cache_control` payload on OpenAI-compat proxies.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct OpenAICompatCacheControl {
-    ttl: Option<&'static str>, // Some("1h") or None (default 5m)
+    ttl: Option<&'static str>,
 }
 
 impl OpenAICompatCacheControl {
@@ -90,7 +82,6 @@ impl OpenAICompatCacheControl {
     }
 }
 
-/// Fully resolved compat settings (`ResolvedOpenAICompletionsCompat`).
 // A flat capability-flag contract mirroring the upstream compat table; reshaping is an API change.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, PartialEq)]
@@ -114,8 +105,6 @@ pub struct ResolvedCompat {
     pub vercel_gateway_routing: Option<pa_types::ai::VercelGatewayRouting>,
 }
 
-/// Detect compatibility settings from provider and baseUrl for known providers.
-/// Provider takes precedence over URL-based detection since it's explicitly configured.
 pub fn detect_compat(model: &Model) -> ResolvedCompat {
     let provider = model.provider.as_str();
     let base_url = model.base_url.as_str();
@@ -193,7 +182,6 @@ pub fn detect_compat(model: &Model) -> ResolvedCompat {
     }
 }
 
-/// Resolve compat for a model: explicit `model.compat` fields override the detected defaults.
 pub fn get_compat(model: &Model) -> ResolvedCompat {
     let detected = detect_compat(model);
     let Some(compat) = model.compat_kind() else {
@@ -378,7 +366,6 @@ pub fn stream_simple_openai_completions(
     stream_openai_completions(model, context, Some(&stream_options))
 }
 
-/// Registry provider for the `openai-completions` API.
 pub struct OpenAICompletionsProvider;
 
 impl Provider for OpenAICompletionsProvider {

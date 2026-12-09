@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Prove stale tool text cannot satisfy a current kernel probe and cell quoting works."""
 import ast
 import asyncio
 from types import SimpleNamespace

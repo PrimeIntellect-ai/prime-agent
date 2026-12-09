@@ -1,20 +1,11 @@
-//! The daemon worker's autonomous continuation loop - the in-run drive. The
-//! TS ruling: the continuation rides the agent loop's natural-turn-end hook
-//! (`_getContinuationMessages`), churning INSIDE the one prompt wait - no
-//! run boundary between continuation turns, one `agent_end` per prompt wait.
-
 use std::sync::Arc;
 
 use pa_core::session_engine::provider_adapter::json_round_trip;
 
 use crate::agent_engine::AgentSessionEngine;
 
-/// The queue key of a held autonomous continuation item: `/autonomous off` withdraws exactly these.
 pub(crate) const AUTONOMOUS_QUEUE_KEY: &str = "autonomous:continuation";
 
-/// The in-run consult's deadlock-free view of the built session: the consult
-/// may run inside a compaction turn that holds the engine's session mutex
-/// across its whole model turn, so it must never take that mutex.
 #[derive(Clone)]
 pub(crate) struct AutonomousBoundaryMirror {
     pub(crate) turn_boundary:
@@ -32,9 +23,6 @@ impl AgentSessionEngine {
 }
 
 impl AgentSessionEngine {
-    /// Install the in-run autonomous continuation hook on the built session's
-    /// agent. The engine holds itself weakly ([`Self::register_arc`]); an
-    /// engine without a registered arc installs nothing.
     pub(crate) fn install_autonomous_continuation_hook_on(
         &self,
         agent: &Arc<pa_agent::agent::Agent>,
@@ -111,8 +99,6 @@ impl AgentSessionEngine {
             }
             return Vec::new();
         }
-        // The threshold arm: the crossing turn mints the continuation BEFORE the loop
-        // stops; the settled boundary compacts and hands the held text to the queue lanes.
         if self.autonomous_threshold_due().await {
             if let Some(text) = self.autonomous_follow_up_text(message).await {
                 *self
@@ -131,8 +117,6 @@ impl AgentSessionEngine {
         }
     }
 
-    /// The driver's decision for one settled turn: `Continue` returns the
-    /// continuation text; a stop or an inactive mode returns `None`.
     async fn autonomous_follow_up_text(
         self: &Arc<Self>,
         message: &pa_agent::types::AssistantMessage,
@@ -155,7 +139,6 @@ impl AgentSessionEngine {
         }
     }
 
-    /// Whether an active thread goal owns the continuation wakeup.
     async fn goal_owns_continuation_wakeup(&self) -> bool {
         let Some(handles) = self.live_handles().map(|live| live.goal.clone()) else {
             return false;
@@ -164,8 +147,6 @@ impl AgentSessionEngine {
         driver.owns_continuation_wakeup()
     }
 
-    /// Whether a pending model-requested compaction consumes the stop (the
-    /// core session's turn-boundary request slot).
     async fn requested_compaction_scheduled(&self) -> bool {
         let Some(mirror) = self.autonomous_boundary_mirror() else {
             return false;
@@ -173,20 +154,13 @@ impl AgentSessionEngine {
         mirror.turn_boundary.compaction_scheduled().await
     }
 
-    /// Whether a threshold compaction is due at this turn boundary (the
-    /// core session's context estimate over the resolved model's window).
     async fn autonomous_threshold_due(&self) -> bool {
-        // The same live model the threshold arm compacts on (the provider
-        // target): the consult and the arm must agree, or a continuation
-        // queues for a threshold crossing the arm never sees (R8).
         let Ok(model) = self.session_model() else {
             return false;
         };
         let Some(mirror) = self.autonomous_boundary_mirror() else {
             return false;
         };
-        // The same check as the core session's `auto_compaction_due`, over
-        // the mirrored agent state and settings (never through the mutex).
         let state = mirror.agent.state().await;
         let messages: Vec<pa_types::session::AgentMessage> = state
             .messages
@@ -209,8 +183,6 @@ impl AgentSessionEngine {
         )
     }
 
-    /// The RLM settle site: deliver the continuation the in-run hook held
-    /// behind descendant work once the descendants settle.
     pub fn retry_owed_autonomous_continuation(self: &Arc<Self>) {
         let engine = Arc::clone(self);
         self.runtime
@@ -218,7 +190,6 @@ impl AgentSessionEngine {
     }
 
     async fn autonomous_children_settled(self: &Arc<Self>) {
-        // A closed session (killed/stopped) drops the retry.
         if self.session_is_closed() {
             return;
         }
@@ -237,10 +208,6 @@ impl AgentSessionEngine {
         {
             self.autonomous_awaits_rlm_work
                 .store(true, std::sync::atomic::Ordering::SeqCst);
-            // A settlement that raced this re-store also raced the retry
-            // that would deliver the owed turn: with every blocker gone the
-            // deferral has no wake left - re-arm. Only the fully-cleared
-            // deferral re-arms, so the loop cannot spin.
             if self.background_work_count() == 0
                 && !self.has_unsettled_rlm_work().await
                 && !self.session_input_queued()
@@ -267,7 +234,6 @@ impl AgentSessionEngine {
         }
     }
 
-    /// The latest settled assistant message of the built session, if any.
     async fn latest_settled_assistant(&self) -> Option<pa_agent::types::AssistantMessage> {
         let guard = self.session.lock().await;
         let engine = guard.as_deref()?;
@@ -284,12 +250,7 @@ impl AgentSessionEngine {
             })
     }
 
-    /// Wire the worker's autonomous admission sink: the turn loop hands the
-    /// held threshold continuation to it at the settled boundary.
-    ///
     /// # Panics
-    ///
-    /// Panics when the admission mutex is poisoned.
     pub fn set_autonomous_admission(&self, sink: crate::agent_engine::AutonomousAdmission) {
         *self
             .autonomous_admission
@@ -297,12 +258,7 @@ impl AgentSessionEngine {
             .expect("autonomous admission lock") = Some(sink);
     }
 
-    /// Wire the worker's queue purge for held autonomous continuations (the
-    /// `/autonomous off` withdrawal).
-    ///
     /// # Panics
-    ///
-    /// Panics when the queue-purge mutex is poisoned.
     pub fn set_autonomous_queue_purge(&self, purge: std::sync::Arc<dyn Fn() + Send + Sync>) {
         *self
             .autonomous_queue_purge
@@ -310,12 +266,7 @@ impl AgentSessionEngine {
             .expect("autonomous queue purge lock") = Some(purge);
     }
 
-    /// `/autonomous off`: clear the held threshold continuation and the
-    /// RLM-work deferral, and withdraw the queued continuation item.
-    ///
     /// # Panics
-    ///
-    /// Panics when an internal mutex is poisoned.
     pub fn clear_autonomous_continuations(&self) {
         *self
             .held_autonomous_continuation
@@ -352,22 +303,18 @@ mod tests {
         engine.set_test_probes(Some(probe), None);
     }
 
-    /// The consult's lost-wakeup guard (Macroscope's #2826 review).
     #[test]
     fn a_handle_settling_between_the_probe_and_the_flag_store_still_wakes() {
         let (engine, _dir) = faux_engine_with_settings(
             &serde_json::json!({ "responses": [{"text": "warm ok"}, {"text": "working"}] }),
             u64::MAX,
         );
-        // The admission itself is the observable event (the sink hands the owed turn to a channel).
         let (admit_tx, admit_rx) = std::sync::mpsc::channel::<String>();
         engine.set_autonomous_admission(std::sync::Arc::new(move |text| {
             let _ = admit_tx.send(text);
         }));
         let mut events: Vec<EngineEvent> = Vec::new();
         admit(&engine, "warm".to_string(), &mut events);
-        // The probe reads live exactly once (the consult's gate); every
-        // later read is settled — the settle tail of the raced window.
         let flip = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1));
         let flip_read = std::sync::Arc::clone(&flip);
         set_background_work_probe(
@@ -380,7 +327,6 @@ mod tests {
             &mut events,
         );
         admit(&engine, "go".to_string(), &mut events);
-        // No settlement callback ever fires here — the consult's re-arm delivers the owed turn.
         let text = admit_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("the re-arm delivered the owed turn without an external retry");
@@ -414,8 +360,6 @@ mod tests {
             sink.lock().unwrap().push(text);
         }));
         let mut events: Vec<EngineEvent> = Vec::new();
-        // The first prompt builds the session; the probe injected after stands in for a live
-        // handle.
         admit(&engine, "warm".to_string(), &mut events);
         set_background_work_probe(&engine, Arc::new(|| 1));
         admit(

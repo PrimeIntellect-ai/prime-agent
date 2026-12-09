@@ -1,7 +1,3 @@
-//! The `SessionEngine` trait impl for [`AgentSessionEngine`]: the
-//! worker-facing engine contract - model and goal config surfaces, the
-//! turn state machine, and the export/telemetry reads.
-
 use super::{
     artifact_reference, json, map_thinking_level, AgentSessionEngine, Arc, BranchSummaryOutcome,
     BranchSummaryRequest, BranchSummaryRun, CompactionOutcome, CompactionRequest, CompactionRun,
@@ -11,7 +7,6 @@ use super::{
 };
 
 impl SessionEngine for AgentSessionEngine {
-    /// Withdraw the queued minted goal-context turns so a state change leaves nothing stale to run.
     fn purge_queued_goal_contexts(&self) {
         let purge = self
             .goal_queue_purge
@@ -48,8 +43,6 @@ impl SessionEngine for AgentSessionEngine {
             if !self.settled_passivation_gates_pass().await {
                 return;
             }
-            // The release itself: best-effort; a retired runtime releases
-            // nothing. The probe lock drops before the await (`Send`).
             let release = self
                 .live_handles()
                 .map(|live| Arc::clone(&live.kernel_release));
@@ -63,8 +56,6 @@ impl SessionEngine for AgentSessionEngine {
         if let Some(goal) = self.current_goal_state() {
             return serde_json::to_value(&goal).unwrap_or(Value::Null);
         }
-        // The driver is mid-mutation or the session is unbuilt: fall back to the published state,
-        // then empty.
         self.built_handles()
             .and_then(|handles| {
                 handles
@@ -103,8 +94,6 @@ impl SessionEngine for AgentSessionEngine {
                 }
                 return None;
             }
-            // Now the failed pair can leave the loop (`last_turn` still
-            // carries the corpse's verdict).
             if last_turn
                 .as_ref()
                 .is_some_and(|turn: &pa_agent::types::AssistantMessage| {
@@ -117,9 +106,6 @@ impl SessionEngine for AgentSessionEngine {
                 driver = handles.driver.lock().await;
             }
             let mut session = handles.session.lock().await;
-            // The OWED delivery, not a fresh mint: arming then taking keeps
-            // one continuation per owed boundary (an inactive goal or a
-            // failed persist ends the boundary without minting).
             driver.mark_continuation_owed();
             let message = match driver.take_owed_continuation(&mut session, last_turn.as_ref()) {
                 Ok(message) => message,
@@ -129,7 +115,6 @@ impl SessionEngine for AgentSessionEngine {
                 }
             };
             if message.is_none() {
-                // A refused mint still changed the state: publish it and arm the backoff wake.
                 let state = driver.state_with_creation_elapsed();
                 let wake_at = driver.backoff_wake_at();
                 drop(driver);
@@ -141,8 +126,6 @@ impl SessionEngine for AgentSessionEngine {
                 return None;
             }
             let message = message?;
-            // This mint's own guard handle: the admission sink releases
-            // exactly it, never the mirror.
             let pending_handle = Some(driver.pending_continuation_handle());
             let goal_update = live.publish_goal(&driver.state_with_creation_elapsed());
             drop(driver);
@@ -192,8 +175,6 @@ impl SessionEngine for AgentSessionEngine {
                 + '_,
         >,
     > {
-        // The turn loop's accounting holds the state lock across awaits, so
-        // the snapshot takes the async lock.
         let autonomous = std::sync::Arc::clone(&self.autonomous);
         Box::pin(async move {
             let state = autonomous.lock().await;
@@ -201,7 +182,6 @@ impl SessionEngine for AgentSessionEngine {
         })
     }
 
-    /// Finalize telemetry on the live session: `agent session ended` + one flush; best-effort.
     fn end_telemetry(
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
@@ -293,9 +273,6 @@ impl SessionEngine for AgentSessionEngine {
             .expect("prompt context boundary lock") = Some(boundary);
     }
 
-    /// Restore through the bounded readiness wait. An explicit create flag
-    /// wins; a failed restore is never silent
-    /// ([`Self::model_fallback_message`]).
     fn restore_session_model(
         &self,
         session_path: &std::path::Path,
@@ -307,7 +284,6 @@ impl SessionEngine for AgentSessionEngine {
         })
     }
 
-    /// The non-silent record of a revived session's model falling back.
     fn model_fallback_message(&self) -> Option<String> {
         let decision = self
             .restored_model
@@ -349,7 +325,6 @@ impl SessionEngine for AgentSessionEngine {
         AgentSessionEngine::clear_refine_outcome_owed(self);
     }
 
-    /// The worker's live session summary, rendered into the sender identity block.
     fn set_session_summary(&self, summary: Value) {
         *self
             .own_summary
@@ -366,15 +341,12 @@ impl SessionEngine for AgentSessionEngine {
         }
     }
 
-    /// The session's newest accepted progress note; `None` before the
-    /// first build and after a run boundary cleared it.
     fn progress_note(&self) -> Option<String> {
         self.built_handles()
             .and_then(|handles| handles.progress_notes.latest_note())
             .map(|(note, _)| note)
     }
 
-    /// Clears the stored note at the run boundary; the throttle clock stays.
     fn clear_progress_note(&self) {
         if let Some(handles) = self.built_handles() {
             handles.progress_notes.clear();
@@ -391,9 +363,6 @@ impl SessionEngine for AgentSessionEngine {
         self.is_live_inbox(inbox)
     }
 
-    /// The last turn error and its epoch-ms recording time (operator
-    /// directive 2026-12-06): set when a turn settles with an error,
-    /// cleared by the next clean assistant reply.
     fn last_turn_error(&self) -> Option<(String, i64)> {
         self.last_turn_error
             .lock()
@@ -418,7 +387,6 @@ impl SessionEngine for AgentSessionEngine {
     }
 
     fn configure_model(&self, selection: EngineModelSelection) {
-        // Merge like the TS runtime config: explicit wire flags replace; absent fields keep.
         let replaces_key = selection.api_key.is_some();
         {
             let mut current = self.selection.write().expect("model selection lock");
@@ -448,8 +416,6 @@ impl SessionEngine for AgentSessionEngine {
     }
 
     fn configure_create_model(&self, selection: EngineModelSelection) {
-        // The create's explicit flags fold into the runtime config (TS
-        // `mergeAgentSessionRuntimeConfig`) and must survive the restore reset.
         {
             let mut initial = self
                 .initial_selection
@@ -556,8 +522,6 @@ impl SessionEngine for AgentSessionEngine {
             thinking: Some(level),
             ..Default::default()
         });
-        // The effective level is the request clamped to the model's support;
-        // the agent follows next turn.
         let effective = self.effective_thinking();
         let session = self.session.blocking_lock();
         if let Some(core) = session.as_deref() {
@@ -597,7 +561,6 @@ impl SessionEngine for AgentSessionEngine {
         })
     }
 
-    /// The export's custom-tool pre-render, against the same registry as [`Self::export_tools`].
     fn export_rendered_tools(
         &self,
         entries: &[Value],
@@ -708,8 +671,6 @@ impl SessionEngine for AgentSessionEngine {
                     custom_instructions.as_deref(),
                     &model,
                     api_key,
-                    // The run's own signal cancels it up to the commit
-                    // (TS `_performCompaction`); a committed run finishes.
                     Some(signal),
                 )
                 .await
@@ -717,7 +678,6 @@ impl SessionEngine for AgentSessionEngine {
         let compaction = match self.runtime.block_on(run) {
             Ok(outcome) => outcome,
             Err(error) => {
-                // Abort-marked errors surface as the TS "Compaction cancelled" outcome.
                 if pa_agent::abort::is_abort_error(&error) {
                     return CompactionOutcome::Aborted;
                 }
@@ -742,12 +702,9 @@ impl SessionEngine for AgentSessionEngine {
                         telemetry.note_compaction(Some(run.duration_ms));
                     }
                 }
-                // The compact-trigger auto-refine review runs after every successful compaction.
                 self.mark_compact_auto_refine_pending();
                 CompactionOutcome::Compacted {
                     run: Box::new(CompactionRun {
-                        // The wire result is the TS `CompactionResult` shape;
-                        // usage and the digest snapshot live on the entry.
                         result: crate::compaction::compaction_result_value(&run.result, &run.entry),
                         usage: run
                             .result
@@ -792,9 +749,6 @@ impl SessionEngine for AgentSessionEngine {
         let custom_instructions = request.custom_instructions;
         let replace_instructions = request.replace_instructions;
         let session_id = request.session_id;
-        // TS #2411: the branch summary resolves its model through the
-        // `auxiliaryModel` setting, keeping its one-off prompt off the
-        // prompt-cache prefix.
         let auxiliary = pa_core::session_engine::auxiliary_model::AuxiliaryModelContext {
             cwd: self.cwd(),
             agent_dir: self.config.agent_dir.clone(),
@@ -851,10 +805,8 @@ impl SessionEngine for AgentSessionEngine {
         branch_entries: Vec<pa_types::session::FileEntry>,
         goal_reload: pa_core::session_engine::goal_driver::GoalBranchReload,
     ) -> anyhow::Result<()> {
-        // The caller parks this call on a blocking thread, so `blocking_lock` is legal here.
         let built = self.session.blocking_lock().is_some();
         if !built {
-            // The session builds lazily; park the branch so the build consumes it.
             *self
                 .pending_branch
                 .lock()
@@ -893,16 +845,12 @@ impl SessionEngine for AgentSessionEngine {
     }
 
     fn goal_update_after_rebuild(&self) -> Option<Value> {
-        // The on-change announcement: already published through the dedupe; taken exactly once.
         self.reloaded_goal_update
             .lock()
             .expect("reloaded goal update lock")
             .take()
     }
 
-    /// Rebind the session cwd: the rebuilt session's kernel-resident tools
-    /// run in the moved-to cwd; the default driver follows, an injected
-    /// driver stays.
     fn set_cwd(&self, cwd: std::path::PathBuf) {
         {
             let mut slot = self.cwd.write().expect("engine cwd lock");
@@ -928,7 +876,6 @@ impl SessionEngine for AgentSessionEngine {
         &self,
         identity: crate::engine::RlmSessionIdentity,
     ) -> anyhow::Result<()> {
-        // This session's own depth gates the kernel `refine.*` host requests (depth-0 only).
         self.rlm_depth
             .store(identity.rlm_depth, std::sync::atomic::Ordering::Relaxed);
         self.factory_child
@@ -951,12 +898,6 @@ impl SessionEngine for AgentSessionEngine {
             &self.config.agent_dir,
         );
         *self.rlm_max_depth_source.lock().expect("depth source lock") = source;
-        // The semantic-edge identity (TS `semanticEdgeLedgerPath` +
-        // provenance): a spawned child's ledger lives in its rlm session
-        // dir (the session file's parent), a top-level session's in its
-        // artifact dir; the durable session id is the ledger identity
-        // (the in-memory engine manager's id is per-build). A session
-        // without a durable id records nothing.
         let semantic_identity = identity.session_id.clone().map(|session_id| {
             let rlm_session_dir = match &identity.semantic_spawn {
                 Some(_) => identity
@@ -1008,8 +949,6 @@ impl SessionEngine for AgentSessionEngine {
         Ok(())
     }
 
-    /// An agent message from one of this session's children arrived: the
-    /// registry records it so the child's no-reply notice is withheld.
     fn mark_child_reply(&self, child_active_session_id: &str) {
         if let Some(children) = &self.children {
             let children = Arc::clone(children);
@@ -1026,7 +965,6 @@ impl SessionEngine for AgentSessionEngine {
         }
     }
 
-    /// The worker's turn completed: release child prompt tasks waiting on the boundary.
     fn on_turn_done(&self) {
         *self
             .prompt_context_boundary
@@ -1064,13 +1002,6 @@ impl SessionEngine for AgentSessionEngine {
         let question = request.question.clone();
         let previous_turns = request.previous_turns;
         let retry_policy = pa_core::session_engine::provider_retry::DEFAULT_PROVIDER_RETRY_POLICY;
-        // TS `unwrapSemanticEdgeStreamFn`: the side call runs on the
-        // session's pre-semantic stream fn, so it carries no request id
-        // and the ledger records nothing. The engine build always wires
-        // it; no fallback to the agent's own fn, which would leak the
-        // id-carrying wrapper into the side call.
-        // The run bills the engine it started on: a replace during the run must
-        // not move the bill to the replacement.
         let built = self.session.blocking_lock().clone();
         let side_stream_fn = built
             .as_deref()
@@ -1092,7 +1023,6 @@ impl SessionEngine for AgentSessionEngine {
                     signal,
                     sink,
                 ));
-        // The answer never enters the history, but the run's model calls bill the session.
         self.runtime
             .block_on(built.session.record_model_usage(result.usage.clone()));
         match result.status {
@@ -1188,7 +1118,6 @@ impl SessionEngine for AgentSessionEngine {
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<Value>> + Send + '_>> {
         Box::pin(async move {
-            // This port builds the core session lazily; a read before any turn builds it now.
             if let Ok(model) = self.resolve_model() {
                 if let Err(error) = self.ensure_core_session_async(&model).await {
                     eprintln!("get_commands session build failed: {error:#}");
@@ -1199,7 +1128,6 @@ impl SessionEngine for AgentSessionEngine {
             let Some(engine) = guard.as_deref() else {
                 return Vec::new();
             };
-            // Order: prompt templates, then skills.
             let mut commands = Vec::new();
             for template in &engine.prompt_templates {
                 let mut entry = json!({
@@ -1320,8 +1248,6 @@ impl SessionEngine for AgentSessionEngine {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<String>> + Send + '_>>
     {
         Box::pin(async move {
-            // The core session builds lazily; a prompt read before any turn
-            // builds it on the async path (the caller's runtime).
             let model = self.resolve_model()?;
             self.ensure_core_session_async(&model).await?;
             let engine = self
@@ -1389,8 +1315,6 @@ impl SessionEngine for AgentSessionEngine {
         options: pa_core::session_engine::refine::RefineOptions,
         source: pa_core::session_engine::refine::RefinementSource,
     ) -> anyhow::Result<String> {
-        // Fire-and-wake: the spawn returns once the child is admitted; the
-        // child's proposal applies when it settles.
         self.runtime
             .block_on(async { self.spawn_refine_child(&options, source).await })
     }
@@ -1435,12 +1359,7 @@ impl SessionEngine for AgentSessionEngine {
             children.set_rlm_max_depth(max_depth.min(u64::from(u32::MAX)) as u32);
         }
         *self.rlm_max_depth_source.lock().expect("depth source lock") = "chat";
-        // The durable `rlm_max_depth_state` entry: a resumed session
-        // re-seeds from it; an unbuilt session parks it (the
-        // `pending_branch` pattern).
         self.persist_max_depth_state(max_depth);
-        // The global settings write: errors join the `globalError` field,
-        // they do not fail the command.
         let mut result = json!({
             "maxDepth": max_depth,
             "source": "chat",
@@ -1495,10 +1414,6 @@ impl SessionEngine for AgentSessionEngine {
                 emit(EngineEvent::Done(Err(error.clone())));
                 return;
             }
-            // A goal start/resume schedules its continuation context as the
-            // turn (an injected custom row): the durable pair precedes the
-            // turn it drives — one representation (unchanged `/goal` stays
-            // silent).
             if let Some(message) = execution.continuation_message {
                 if !emit(EngineEvent::CustomMessage(
                     crate::session_commands::custom_message_value(&message),
@@ -1511,8 +1426,6 @@ impl SessionEngine for AgentSessionEngine {
             }
             return;
         }
-        // The injected custom row parses to its session shape first: an
-        // unparseable row fails the turn, not double-represents it.
         let injected = match &request.custom_message {
             Some(custom) => {
                 // A missing `timestamp` fills from the type's own serde
@@ -1578,9 +1491,6 @@ impl SessionEngine for AgentSessionEngine {
                 batch: request.batch,
             },
         };
-        // A batch with image blocks routes to `settings.imageModel` when the
-        // session model cannot serve them, or the turn fails with the
-        // actionable refusal naming the setting.
         let carries_images = match &turn_prompt {
             TurnPrompt::User { images, batch, .. } => {
                 !images.is_empty() || batch.iter().any(|row| !row.images.is_empty())

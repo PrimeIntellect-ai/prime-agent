@@ -1,8 +1,3 @@
-//! The overflow arm of the automatic compaction check (TS `_checkCompaction` Case 1):
-//! a context-overflow error turn is dropped from the loop context, compacted
-//! once, and the turn re-issues on the compacted context. One attempt per
-//! overflow; a new prompt or a settled non-error turn resets it.
-
 use crate::agent_engine::AgentSessionEngine;
 use crate::auto_compaction::{ForcedCompactionRun, ForcedCompactionSpec};
 use crate::engine::EngineEvent;
@@ -10,12 +5,8 @@ use pa_core::session_engine::messages::{CompactionOutcomeKind, CompactionOutcome
 use pa_core::session_engine::provider_adapter::json_round_trip;
 use pa_core::session_engine::TrailingAssistantFilter;
 
-/// The failure text when one compact-and-retry attempt could not save the
-/// turn.
 pub(crate) const OVERFLOW_RECOVERY_FAILED_MESSAGE: &str = "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model.";
 
-/// One recovery attempt per overflow: "attempted" marks a
-/// compact-and-retry in flight; "reported" dedups the failure notice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum OverflowRecovery {
     #[default]
@@ -24,24 +15,14 @@ pub(crate) enum OverflowRecovery {
     Reported,
 }
 
-/// What the overflow arm decided for the failed turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OverflowArmRun {
-    /// Not an overflow (or a guard failed): the run ends like the plain
-    /// error path.
     NotApplicable,
-    /// The compact-and-retry ran: the turn re-issues on the compacted
-    /// context without re-adding the user message (TS `agent.continue()`).
     RetryTurn,
-    /// The failure surface went out (a skipped or failed compaction, or the
-    /// reported second overflow): the run ends.
     Finished,
-    /// The emitter asked to stop.
     Cancelled,
 }
 
-/// The shared overflow-check body: guards, the one-attempt state machine,
-/// and the compaction run; the pre-turn caller treats `Retry` as done.
 enum OverflowAttempt {
     None,
     Retry,
@@ -50,8 +31,6 @@ enum OverflowAttempt {
 }
 
 impl AgentSessionEngine {
-    /// Reset the overflow recovery state (TS: a message that starts an
-    /// agent run and every settled non-error assistant message reset it).
     pub(crate) fn reset_overflow_recovery(&self) {
         *self
             .overflow_recovery
@@ -59,8 +38,6 @@ impl AgentSessionEngine {
             .expect("overflow recovery lock") = OverflowRecovery::Idle;
     }
 
-    /// The overflow arm at the settled-turn boundary: `assistant` is the
-    /// failed turn's message.
     pub(crate) fn run_overflow_compaction(
         &self,
         assistant: &pa_agent::types::AssistantMessage,
@@ -74,9 +51,6 @@ impl AgentSessionEngine {
         }
     }
 
-    /// The overflow arm before an admitted prompt: a stale overflow error
-    /// from the previous run gets its recovery attempt here. The prompt
-    /// proceeds regardless; returns whether the emitter stayed alive.
     pub(crate) fn run_pre_turn_overflow_compaction(
         &self,
         emit: &mut dyn FnMut(EngineEvent) -> bool,
@@ -90,7 +64,6 @@ impl AgentSessionEngine {
         )
     }
 
-    /// The last assistant message of the live loop context in the wire shape.
     pub(crate) fn last_loop_assistant_message(&self) -> Option<pa_agent::types::AssistantMessage> {
         let guard = self.session.blocking_lock();
         let engine = guard.as_deref()?;
@@ -103,9 +76,6 @@ impl AgentSessionEngine {
         }
     }
 
-    /// [`Self::last_loop_assistant_message`]'s async form, for callers
-    /// already inside the engine runtime (a nested `block_on` would
-    /// panic).
     pub(crate) async fn last_loop_assistant_message_async(
         &self,
     ) -> Option<pa_agent::types::AssistantMessage> {
@@ -118,8 +88,6 @@ impl AgentSessionEngine {
         }
     }
 
-    /// Drop the failed continuation pair from the live loop context: the
-    /// goal boundary consult calls this after reading the settled turn.
     pub(crate) async fn drop_failed_goal_continuation_pair(&self) {
         let guard = self.session.lock().await;
         let Some(engine) = guard.as_deref() else {
@@ -128,40 +96,23 @@ impl AgentSessionEngine {
         engine.session.drop_failed_goal_continuation().await;
     }
 
-    /// The shared Case-1 body. Guard order is the TS one: the message may
-    /// not predate the latest compaction, compaction must be enabled (or a
-    /// pending model request covers it), the message must come from the
-    /// session's current model, and it must be a context overflow.
     fn overflow_recovery_attempt(
         &self,
         assistant: &pa_agent::types::AssistantMessage,
         emit: &mut dyn FnMut(EngineEvent) -> bool,
     ) -> OverflowAttempt {
-        // TS runs the check and the summarizer on `this.model` — the
-        // session's live model. The Rust equivalent is the provider target
-        // the turn stream reads; a fresh startup-chain resolution can land
-        // the summarizer on a provider the session never used (R8).
         let Ok(model) = self.session_model() else {
             return OverflowAttempt::None;
         };
-        // TS's overflow check reads `_runModel()` — the routed image model
-        // while a routed turn is armed — so the routed turn's overflow
-        // errors recover like the session model's own.
         let run_model = self
             .armed_image_route()
             .map_or_else(|| model.clone(), |route| route.target.model);
-        // Skip when the message came from a different model: a model
-        // switch must not compact for the old model's overflow (TS
-        // `sameModel`).
         if assistant.provider != run_model.provider || assistant.model != run_model.id {
             return OverflowAttempt::None;
         }
         let Some(wire) = json_round_trip::<_, pa_types::ai::AssistantMessage>(assistant) else {
             return OverflowAttempt::None;
         };
-        // Skip the check when the message predates the latest compaction
-        // boundary (TS `assistantIsFromBeforeCompaction`): a stale
-        // pre-compaction overflow must not retrigger.
         if self
             .session
             .blocking_lock()
@@ -174,8 +125,6 @@ impl AgentSessionEngine {
         {
             return OverflowAttempt::None;
         }
-        // Enablement: the compaction settings gate, or a pending model
-        // request (the run below consumes it and honors its instructions).
         let pending_scheduled = self
             .session
             .blocking_lock()
@@ -195,7 +144,6 @@ impl AgentSessionEngine {
         if !pa_ai::is_context_overflow(&wire, Some(run_model.context_window)) {
             return OverflowAttempt::None;
         }
-        // One recovery attempt per overflow.
         {
             let mut recovery = self
                 .overflow_recovery
@@ -206,9 +154,6 @@ impl AgentSessionEngine {
                 OverflowRecovery::Attempted => {
                     *recovery = OverflowRecovery::Reported;
                     drop(recovery);
-                    // The retry still overflows: report once (the durable
-                    // outcome row plus the `compaction_end` failure, no
-                    // error severity on the wire — TS passes none).
                     if !self.emit_unsuccessful_compaction(
                         CompactionOutcomeReason::Overflow,
                         CompactionOutcomeKind::Failed,
@@ -223,8 +168,6 @@ impl AgentSessionEngine {
                 OverflowRecovery::Reported => return OverflowAttempt::None,
             }
         }
-        // Remove the error turn from the loop context first (TS: it stays in
-        // the session history, but the retry must not re-send it).
         {
             let guard = self.session.blocking_lock();
             if let Some(engine) = guard.as_deref() {
@@ -268,9 +211,6 @@ mod tests {
     use crate::engine::EngineEvent;
     use serde_json::{json, Value};
 
-    /// The TS overflow error shape: an Anthropic token-overflow message.
-    /// `delay_ms` paces the stream so the settled message timestamp lands
-    /// strictly after the compaction entry's (the guard compares ms).
     fn overflow_error(delay_ms: u64) -> Value {
         let mut entry = json!({
             "text": "",
@@ -283,8 +223,6 @@ mod tests {
         entry
     }
 
-    /// The combined input+output limit 400 (the live Prime Inference
-    /// shape): only the combined ceiling text.
     fn combined_limit_error(delay_ms: u64) -> Value {
         let mut entry = json!({
             "text": "",
@@ -297,8 +235,6 @@ mod tests {
         entry
     }
 
-    /// One faux-driven engine over its own tempdir with explicit compaction
-    /// settings.
     fn faux_engine_with_compaction_settings(
         script: &Value,
         settings: &Value,
@@ -371,7 +307,6 @@ mod tests {
             .collect()
     }
 
-    /// The user-message rows (the retry must not re-add one).
     fn user_messages(events: &[EngineEvent]) -> Vec<&Value> {
         events
             .iter()
@@ -403,8 +338,6 @@ mod tests {
             1,
         );
         let mut events: Vec<EngineEvent> = Vec::new();
-        // A large seed turn, so the overflow recovery has pre-cut history
-        // to summarize (the `keepRecentTokens` cut keeps ~10 tokens).
         admit(
             &engine,
             format!("seed turn {}", "x".repeat(48_000)),
@@ -531,8 +464,6 @@ mod tests {
             1,
         );
         let mut events: Vec<EngineEvent> = Vec::new();
-        // A large seed turn, so the overflow recovery has pre-cut history
-        // to summarize (the `keepRecentTokens` cut keeps ~10 tokens).
         admit(
             &engine,
             format!("seed turn {}", "x".repeat(48_000)),
@@ -560,8 +491,6 @@ mod tests {
 
     #[test]
     fn overflow_recovery_skip_surfaces_the_warning_row() {
-        // `keepRecentTokens` beyond the whole session: the cut keeps
-        // everything, so the compaction has no history to summarize.
         let (engine, _dir) = faux_engine_with_compaction_settings(
             &json!({ "responses": [overflow_error(0)] }),
             &json!({ "compaction": { "enabled": true, "reserveTokens": 1, "keepRecentTokens": 100_000 } }),
@@ -620,8 +549,6 @@ mod tests {
             format!("seed turn {}", "x".repeat(48_000)),
             &mut events,
         );
-        // The reported run: its stale overflow error stays the loop
-        // context's last assistant message.
         let mut probe_events: Vec<EngineEvent> = Vec::new();
         admit(
             &engine,
@@ -634,8 +561,6 @@ mod tests {
                 "prompt is too long: 213462 tokens > 200000 maximum".to_string()
             ))
         );
-        // The pre-turn arm recovers first (a fresh attempt: the admission
-        // reset the recovery state).
         let mut next_events: Vec<EngineEvent> = Vec::new();
         admit(&engine, "next prompt".to_string(), &mut next_events);
         let starts = compaction_starts(&next_events);
@@ -692,8 +617,6 @@ mod tests {
                 "responses": [
                     {"text": "seed reply"},
                     overflow_error(0),
-                    // The summarizer held in flight: the abort lands while
-                    // the request is open.
                     {"text": "the summary", "delayMs": 30_000},
                 ]
             }),
@@ -701,8 +624,6 @@ mod tests {
         );
         let engine = std::sync::Arc::new(engine);
         let mut seed_events: Vec<EngineEvent> = Vec::new();
-        // A large seed turn, so the overflow recovery has pre-cut history
-        // to summarize (the `keepRecentTokens` cut keeps ~10 tokens).
         crate::agent_engine::tests::admit(
             &engine,
             format!("seed turn {}", "x".repeat(48_000)),

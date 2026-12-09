@@ -45,8 +45,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path != '/background':
             self.send_error(404)
             return
-        # The gate never opens while the run lives: a process still waiting
-        # here when print exits proves the run did not wait for it.
         if not self.server.release.wait(75):
             self.send_error(504)
             return
@@ -141,8 +139,6 @@ def observe(binary, root, observed):
                     answers.append(' '.join(texts(message.get('content'))))
         reader = threading.Thread(target=read_events, daemon=True)
         reader.start()
-        # The run must exit while the gate still holds the background
-        # command (the old behavior waited it out — T-0327).
         process.wait(timeout=30)
         reader.join(timeout=5)
         assert not reader.is_alive(), 'stdout reader never finished'

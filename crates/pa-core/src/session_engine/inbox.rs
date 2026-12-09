@@ -67,10 +67,6 @@ pub struct InboxMessage {
     pub meta: Value,
 }
 
-/// The inbox projection of one routed kernel notice: the class label, the
-/// sender (the command for a bash completion, the run id for a factory
-/// milestone), the row's text, and its metadata. `None` for rows the
-/// inbox does not route.
 #[derive(Debug, Clone)]
 pub struct InboxNotice {
     pub class: &'static str,
@@ -386,10 +382,6 @@ impl SessionInbox {
             .clone()
     }
 
-    /// One notice text with the degradation named while the journal's
-    /// last write failed (the arrival, reminder, and withdrawal
-    /// re-render sites share this decoration, so a re-rendered queued row
-    /// never loses the clause its row was queued with).
     #[must_use]
     pub fn with_persistence_error_clause(&self, text: String) -> String {
         if self.persistence_error().is_some() {
@@ -426,14 +418,6 @@ impl SessionInbox {
         message
     }
 
-    /// Withdraw one bash completion: the kernel read the finished
-    /// command's result through its handle (`bash.consumed`), so the
-    /// message the collection already answered leaves the store (and
-    /// the journal's pending set) instead of waiting for a `read`. Pids
-    /// are reused, so the command disambiguates — the same pair the
-    /// queued-row withdrawal matches. Journal first, then the store
-    /// (the push/drain order): a crash between them never resurrects
-    /// a collected message.
     pub fn withdraw_bash_completion(&self, pid: u32, command: &str) -> Option<InboxMessage> {
         let mut state = self
             .state
@@ -451,8 +435,6 @@ impl SessionInbox {
         Some(state.messages.remove(position))
     }
 
-    /// Read drains: the waiting messages return in arrival order and
-    /// leave the store (and the journal's pending set).
     pub fn drain(&self) -> Vec<InboxMessage> {
         let mut state = self
             .state
@@ -779,7 +761,6 @@ fn replay_journal(journal: &Path) -> (Vec<InboxMessage>, u64, bool) {
     (messages, next_id, true)
 }
 
-/// UTC `HH:MM` of one epoch-ms timestamp (the notice time signature).
 #[must_use]
 pub fn utc_hh_mm(ms: u64) -> String {
     let seconds_of_day = (ms / 1000) % 86_400;
@@ -790,7 +771,6 @@ pub fn utc_hh_mm(ms: u64) -> String {
     )
 }
 
-/// Frequency-based routing configuration resolved from `agentInbox` settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InboxRoutingConfig {
     pub enabled: bool,
@@ -1117,7 +1097,6 @@ mod tests {
         assert_eq!(drained[0].meta, json!({"pid": 1}));
         assert_eq!(drained[0].arrived_at_ms, 1_000);
         assert_eq!(inbox.count(), (0, None, BTreeMap::new()));
-        // Ids keep counting after a drain.
         let third = inbox.push(
             notice("echo 4", INBOX_CLASS_BASH_DONE, "next", json!({})),
             3_000,
@@ -1232,14 +1211,6 @@ mod tests {
         assert_eq!(next.id, "inbox-3", "the id counter replayed");
     }
 
-    /// The withdrawal's crash window is the order of its two steps: the
-    /// Withdrawn record must be durable before the store drops the
-    /// message (the push/drain order), because a torn write between
-    /// them resurrects the collected bash-done on restart. The window
-    /// has no runtime seam — both steps run under the state lock, and
-    /// a failed append leaves the same journal either way — so the pin
-    /// holds the function's own source order and goes red when the
-    /// remove moves ahead of the journal append.
     #[test]
     fn the_withdrawal_journals_before_the_store_remove() {
         let source = include_str!("inbox.rs");
@@ -1298,7 +1269,6 @@ mod tests {
             error.contains("inbox.jsonl"),
             "the error names the journal: {error}"
         );
-        // The in-process surface stays truthful: both messages wait.
         assert_eq!(inbox.count().0, 2);
         std::fs::remove_dir(&journal).unwrap();
         inbox.push(
@@ -1365,7 +1335,6 @@ mod tests {
         assert_eq!(drained[0].id, "inbox-1");
         assert_eq!(drained[0].text, "first");
         assert_eq!(drained[1].text, "second");
-        // The drain marker survives a restart as an empty inbox.
         let reopened = SessionInbox::open(Some(dir.path()));
         assert_eq!(reopened.count(), (0, None, BTreeMap::new()));
         let next = reopened.push(
@@ -1395,10 +1364,6 @@ mod tests {
         assert_eq!(count, 1, "the torn tail is skipped, the record replays");
     }
 
-    /// A torn append ending in invalid UTF-8 (a crash mid-write of a
-    /// multi-byte character) still replays the complete records: the
-    /// journal is replayed per record, never decoded as one string, and
-    /// the compaction rewrites it without the fragment.
     #[test]
     fn a_torn_tail_with_invalid_utf8_replays_the_complete_records() {
         let dir = tempfile::tempdir().unwrap();
@@ -1412,8 +1377,6 @@ mod tests {
         )))
         .unwrap();
         writeln!(file, "{}", serde_json::to_string(&record).unwrap()).unwrap();
-        // The torn tail: a partial record whose last write stopped mid
-        // multi-byte character (invalid UTF-8, no newline).
         file.write_all(b"{\"kind\":\"message\",\"id\":\"inbox-2\",\"text\":\"ca")
             .unwrap();
         file.write_all(&[0xc3]).unwrap();
@@ -1621,8 +1584,6 @@ mod tests {
             inbox.drain();
         }
         {
-            // The reopen replays the drain and compacts: only the
-            // counter record remains (the high-water mark, not zero).
             let reopened = SessionInbox::open(Some(dir.path()));
             assert_eq!(reopened.count(), (0, None, BTreeMap::new()));
             let content = std::fs::read_to_string(&journal).unwrap();
@@ -1632,8 +1593,6 @@ mod tests {
                 "the counter record persists: {content}"
             );
         }
-        // The restart over the drained journal still counts past the
-        // spent ids.
         let reopened = SessionInbox::open(Some(dir.path()));
         let next = reopened.push(
             notice("echo 3", INBOX_CLASS_BASH_DONE, "third", json!({})),
@@ -1642,8 +1601,6 @@ mod tests {
         assert_eq!(next.id, "inbox-3", "the drained counter replayed");
     }
 
-    /// The notice fields project one bash completion and one factory
-    /// milestone; other custom rows stay unrouted.
     #[test]
     fn inbox_notice_fields_route_by_custom_type() {
         let bash = KernelNotice::bash_completion(4321, "sleep 1", 7);
@@ -2005,8 +1962,6 @@ mod tests {
                 delivers_agent_message,
                 1_730_000_000_000,
             );
-            // Whole-object equality: the exact wire shape, no extra keys,
-            // every field present at once.
             let expected = json!({
                 "role": "custom",
                 "customType": INBOX_NOTICE_CUSTOM_TYPE,
@@ -2242,7 +2197,6 @@ mod tests {
         assert_eq!(messages[0]["text"], "the command finished");
         assert_eq!(messages[0]["meta"], json!({"pid": 1}));
         assert_eq!(messages[1]["sender"], "r1");
-        // The read drained.
         let reply = count(HostRequestPayload { data: json!({}) }).await.unwrap();
         assert_eq!(
             reply,

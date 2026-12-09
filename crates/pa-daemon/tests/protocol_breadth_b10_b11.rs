@@ -1,18 +1,11 @@
-//! Supervisor wire-shape tests for the protocol-breadth waves (roadmap item 7): every new
-//! command rides the real supervisor + worker over the socket and answers the exact TS
-//! wire shape (success and error paths), the same harness the supervisor e2e suite uses.
-// Stack-resident futures by design; boxing for a lint tick is a perf regression.
 #![allow(clippy::large_futures)]
-// 64-bit-only targets; narrowing casts sit at bounded OS/protocol boundaries.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-// Fn length is a style gate, not correctness.
 #![allow(clippy::too_many_lines)]
-// API-shape opinions, not defects; the surfaces are deliberate.
 #![allow(
     clippy::unnecessary_wraps,
     clippy::zero_sized_map_values,
@@ -46,7 +39,6 @@ impl Drop for Daemon {
     }
 }
 
-// The timeout panic path cannot wait on the child; the test exits and reaps it.
 #[allow(clippy::zombie_processes)]
 fn spawn_daemon(socket: &std::path::Path, agent_dir: &std::path::Path) -> Daemon {
     let binary = env!("CARGO_BIN_EXE_pa-daemon");
@@ -58,8 +50,6 @@ fn spawn_daemon(socket: &std::path::Path, agent_dir: &std::path::Path) -> Daemon
         .arg(agent_dir)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        // A supervisor killed at teardown must not leak its session workers into later
-        // test binaries: the supervisor-lost exit runs here.
         .env(
             pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
             "15000",
@@ -140,7 +130,6 @@ impl Client {
         }
     }
 
-    /// Read lines until one answers the given command id.
     fn read_response(&mut self, id: &str) -> serde_json::Value {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
@@ -152,8 +141,6 @@ impl Client {
         }
     }
 
-    /// Read until the response for `id`, buffering the outbound lines first: the daemon
-    /// emits events before the command reply (TS order).
     fn read_response_and_lines(
         &mut self,
         id: &str,
@@ -173,8 +160,6 @@ impl Client {
         }
     }
 
-    /// The first buffered-or-live outbound line of `line_type`; other types stay
-    /// buffered or are skipped, like a filtering read loop.
     fn next_line_of_type(
         &mut self,
         lines: &mut std::collections::VecDeque<serde_json::Value>,
@@ -193,7 +178,6 @@ impl Client {
         }
     }
 
-    /// The first buffered-or-live `session_event` of `event_type`.
     fn take_session_event(
         &mut self,
         lines: &mut std::collections::VecDeque<serde_json::Value>,
@@ -210,8 +194,6 @@ impl Client {
     }
 }
 
-/// The wave tests spawn real supervisor + worker process trees; the box is small, so one
-/// daemon tree runs at a time (tests otherwise race each other's startup windows).
 static SERIAL: Mutex<()> = Mutex::new(());
 
 fn serial_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -221,7 +203,6 @@ fn serial_lock() -> std::sync::MutexGuard<'static, ()> {
     }
 }
 
-/// Create one scripted session; returns (daemon, client, session id, socket path).
 fn scripted_session(
     dir: &std::path::Path,
     agent_dir: &std::path::Path,
@@ -256,8 +237,6 @@ fn scripted_session(
     (daemon, client, session_id, socket)
 }
 
-/// Wave b10: the scheduling catalog rides the supervisor route and answers
-/// the TS wire shapes against a live scripted session.
 #[test]
 fn wave_b10_scheduling_wire_shapes() {
     let _serial = serial_lock();
@@ -404,8 +383,6 @@ fn wave_b10_scheduling_wire_shapes() {
     assert_eq!(response["error"], "No active heartbeat found: ghost-beat");
 }
 
-/// Wave b10: a scheduled once job actually fires into the session and the run bookkeeping
-/// lands in the catalog.
 #[test]
 fn wave_b10_scheduled_prompt_fires() {
     let _serial = serial_lock();
@@ -414,7 +391,6 @@ fn wave_b10_scheduled_prompt_fires() {
     std::fs::create_dir_all(&agent_dir).expect("agent dir");
     let (_daemon, mut client, session_id, _socket) = scripted_session(dir.path(), &agent_dir);
 
-    // A one-shot `at` schedule a couple of seconds out (the `in` form takes no unit).
     let at = format!(
         "at {}",
         pa_daemon::util::iso_from_unix_ms(pa_daemon::util::now_ms() + 2500)
@@ -433,7 +409,6 @@ fn wave_b10_scheduled_prompt_fires() {
         .expect("id")
         .to_string();
 
-    // The once job fires, its turn settles, and the catalog records the run.
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         assert!(
@@ -463,7 +438,6 @@ fn wave_b10_scheduled_prompt_fires() {
     }
 }
 
-/// Wave b10 selector-less catalog shapes on a fresh supervisor: the empty objects and refusals.
 #[test]
 fn wave_b10_fresh_supervisor_catalog() {
     let _serial = serial_lock();
@@ -515,8 +489,6 @@ fn wave_b10_fresh_supervisor_catalog() {
     assert_eq!(response["error"], "Unknown active session: bogus-1");
 }
 
-/// Wave b11: the saved-session catalog and peer-roster wire shapes — the fresh-supervisor
-/// error paths, the offline rename/delete, and the live rename.
 #[test]
 fn wave_b11_saved_sessions_wire_shapes() {
     let _serial = serial_lock();
@@ -524,7 +496,6 @@ fn wave_b11_saved_sessions_wire_shapes() {
     let agent_dir = dir.path().join("agent");
     std::fs::create_dir_all(&agent_dir).expect("agent dir");
 
-    // A fresh supervisor: the unknown-path and auth error paths.
     {
         let socket = dir.path().join("daemon.sock");
         let _daemon = spawn_daemon(&socket, &agent_dir);
@@ -553,7 +524,6 @@ fn wave_b11_saved_sessions_wire_shapes() {
             }),
         );
         let response = client.read_response("d0");
-        // The delete answers the TS DeleteSessionFileResult failure object (ok:false).
         assert_eq!(response["success"], true, "{response}");
         assert_eq!(response["data"]["ok"], false, "{response}");
 
@@ -563,10 +533,8 @@ fn wave_b11_saved_sessions_wire_shapes() {
         assert_eq!(response["error"], "Worker authentication failed");
     }
 
-    // A live session plus a saved one: the offline rename/delete and the live rename.
     let (_daemon, mut client, session_id, _socket) = scripted_session(dir.path(), &agent_dir);
     let live_file = {
-        // The live session's file: read it off the worker's state.
         client.send_command(
             "g0",
             &json!({ "type": "get_state", "activeSessionId": session_id }),
@@ -579,7 +547,6 @@ fn wave_b11_saved_sessions_wire_shapes() {
             .to_string()
     };
 
-    // A second, saved session in the catalog.
     let saved_path = {
         let sessions_dir = agent_dir.join("sessions");
         std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
@@ -596,7 +563,6 @@ fn wave_b11_saved_sessions_wire_shapes() {
         path
     };
 
-    // The offline rename: the session_info entry lands in the file.
     client.send_command(
         "r1",
         &json!({
@@ -612,7 +578,6 @@ fn wave_b11_saved_sessions_wire_shapes() {
         pa_daemon::session_store::read_session_info(&saved_path).expect("saved session readable");
     assert_eq!(info.name.as_deref(), Some("renamed"));
 
-    // The offline delete: the file and its artifact partition go.
     client.send_command(
         "d1",
         &json!({
@@ -625,7 +590,6 @@ fn wave_b11_saved_sessions_wire_shapes() {
     assert_eq!(response["data"]["ok"], true, "{response}");
     assert!(!saved_path.is_file(), "saved session deleted");
 
-    // The live rename: the owning worker's arm answers the TS no-data success.
     client.send_command(
         "r2",
         &json!({
@@ -646,7 +610,6 @@ fn wave_b11_saved_sessions_wire_shapes() {
     assert_eq!(response["success"], true, "{response}");
     assert_eq!(response["data"]["sessionName"], "live name", "{response}");
 
-    // The active session refuses the delete.
     client.send_command(
         "d2",
         &json!({
@@ -662,9 +625,6 @@ fn wave_b11_saved_sessions_wire_shapes() {
     );
 }
 
-/// The heartbeat-catalog snapshot fallback (TS `worker.heartbeatSnapshot`): a worker too
-/// busy to answer a fresh `heartbeats_list` serves its last-good rows; a worker whose snapshot
-/// went stale fails the response instead (TS `failed`).
 #[test]
 fn wave_b10_heartbeat_snapshot_fallback() {
     let _serial = serial_lock();
@@ -673,7 +633,6 @@ fn wave_b10_heartbeat_snapshot_fallback() {
     std::fs::create_dir_all(&agent_dir).expect("agent dir");
     let (_daemon, mut client, session_id, _socket) = scripted_session(dir.path(), &agent_dir);
 
-    // One live heartbeat, then a good catalog read: the worker's snapshot holds the row.
     client.send_command(
         "s1",
         &json!({
@@ -689,8 +648,6 @@ fn wave_b10_heartbeat_snapshot_fallback() {
     let heartbeats = response["data"]["heartbeats"].as_array().expect("rows");
     assert_eq!(heartbeats.len(), 1, "{heartbeats:?}");
 
-    // Freeze the worker: the supervisor's 5s forward cannot answer, and the last-good
-    // snapshot keeps the row in the merged catalog.
     let pid = worker_pid(&agent_dir, &session_id);
     stop(pid);
     client.send_command("s3", &json!({ "type": "heartbeats_list" }));
@@ -701,8 +658,6 @@ fn wave_b10_heartbeat_snapshot_fallback() {
     assert_eq!(heartbeats[0]["job"]["prompt"], "check in");
     cont(pid);
 
-    // A worker-side mutation marks the snapshot stale; a frozen worker then fails the
-    // response instead of serving the stale rows (TS `failed`).
     client.send_command(
         "s4",
         &json!({
@@ -719,8 +674,6 @@ fn wave_b10_heartbeat_snapshot_fallback() {
     cont(pid);
 }
 
-/// TS #2487, the single-worker catalog: the served slice is the worker's own, so the merged
-/// responses are byte-identical to the fresh-forward ones.
 #[test]
 fn wave_b10_single_worker_slice_is_byte_identical() {
     let _serial = serial_lock();
@@ -754,8 +707,6 @@ fn wave_b10_single_worker_slice_is_byte_identical() {
     let first_cron = client.read_response("cron1");
     assert_eq!(first_cron["success"], true, "{first_cron}");
 
-    // Freeze the worker: the served slices answer both catalogs fast, byte-identical
-    // to the fresh-forward responses.
     let pid = worker_pid(&agent_dir, &session_id);
     stop(pid);
     let started = Instant::now();
@@ -778,9 +729,6 @@ fn wave_b10_single_worker_slice_is_byte_identical() {
     cont(pid);
 }
 
-/// TS #2487: the supervisor serves each worker's own catalog slice without reforwarding;
-/// a worker-side mutation bumps that worker's generation, so the next list consults it
-/// again (a frozen worker with no fresh slice fails the response, TS `failed`).
 #[test]
 fn wave_b10_catalog_slices_served_without_reforwarding() {
     let _serial = serial_lock();
@@ -808,7 +756,6 @@ fn wave_b10_catalog_slices_served_without_reforwarding() {
         assert_eq!(response["success"], true, "{response}");
     }
 
-    // The merged catalog carries each worker's own slice.
     client_a.send_command("list1", &json!({ "type": "heartbeats_list" }));
     let response = client_a.read_response("list1");
     assert_eq!(response["success"], true, "{response}");
@@ -823,8 +770,6 @@ fn wave_b10_catalog_slices_served_without_reforwarding() {
         "{prompts:?}"
     );
 
-    // Both slices serve without re-consulting: both workers frozen, the second list still
-    // answers fast.
     let pid_a = worker_pid(&agent_dir, &session_a);
     let pid_b = worker_pid(&agent_dir, &session_b);
     assert_ne!(pid_a, pid_b, "sessions must own distinct workers");
@@ -842,13 +787,7 @@ fn wave_b10_catalog_slices_served_without_reforwarding() {
         "a re-forward to a frozen worker would hold the 5s timeout: {served:?}"
     );
 
-    // A fresh observer has no earlier heartbeat broadcasts buffered and issues no
-    // catalog read that could refresh a slice. The pause broadcast below proves the
-    // supervisor has processed that mutation's generation invalidation.
     let (mut observer, _hello) = Client::connect(&socket);
-    // Hello is written before this connection subscribes to broadcasts. A local,
-    // read-only RPC response proves the subscribed command loop is now running;
-    // it neither consults a worker nor refreshes or invalidates a catalog slice.
     observer.send_command(
         "observer-ready",
         &json!({ "type": "update_restore_status" }),
@@ -856,8 +795,6 @@ fn wave_b10_catalog_slices_served_without_reforwarding() {
     let ready = observer.read_response("observer-ready");
     assert_eq!(ready["success"], true, "{ready}");
 
-    // A worker-side mutation bumps that worker's generation: its slice is stale, so the
-    // next list consults it again (the frozen mutated worker fails, TS `failed`).
     cont(pid_a);
     cont(pid_b);
     client_b.send_command(
@@ -881,7 +818,6 @@ fn wave_b10_catalog_slices_served_without_reforwarding() {
     cont(pid_b);
 }
 
-/// The paused/active prompts in a merged `heartbeats_list` response.
 fn heartbeat_prompts(response: &Value) -> Vec<String> {
     response["data"]["heartbeats"]
         .as_array()
@@ -891,8 +827,6 @@ fn heartbeat_prompts(response: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Create one scripted live session on `client` (the `scripted_session` helper's shape,
-/// for a second session on a shared daemon).
 fn create_scripted_session(
     client: &mut Client,
     agent_dir: &std::path::Path,
@@ -925,7 +859,6 @@ fn create_scripted_session(
         .to_string()
 }
 
-/// The resident worker's pid from its persisted descriptor.
 fn worker_pid(agent_dir: &std::path::Path, active_session_id: &str) -> u32 {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -967,8 +900,6 @@ fn stop(pid: u32) {
             .success(),
         "SIGSTOP {pid} failed"
     );
-    // kill's exit status acknowledges sending the signal, not completion of the
-    // worker's group stop. Observe the state before issuing any catalog command.
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let output = Command::new("ps")

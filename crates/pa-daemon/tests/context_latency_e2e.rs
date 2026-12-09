@@ -1,18 +1,11 @@
-//! Latency guard for the operator's `/context` timeout (2026-09-24):
-//! `get_context_tree` must answer from memory, never by walking the artifact
-//! tree inline (measured 14-19s per call before the cache). Every round trip
-//! stays under the sub-second ceiling, and the seeded children DO appear.
 #![allow(clippy::large_futures)]
-// 64-bit-only targets; the narrowing casts sit at bounded OS boundaries.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-// Fn length is a style gate, not correctness.
 #![allow(clippy::too_many_lines)]
-// API-shape opinions, not defects; the surfaces are deliberate.
 #![allow(
     clippy::unnecessary_wraps,
     clippy::zero_sized_map_values,
@@ -30,18 +23,10 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// The response ceiling: `/context` is in-memory data, so a healthy round trip is
-/// milliseconds — 750ms is an order of magnitude under the 10s client timeout,
-/// calibrated so the seeded tree's INLINE walk cannot squeeze under it.
 const CONTEXT_RESPONSE_CEILING: Duration = Duration::from_millis(750);
 
-/// How long the test waits for the background refresh to fill the cache (the
-/// warm fires at create/attach; the walk is a bounded disk read).
 const CACHE_FILL_DEADLINE: Duration = Duration::from_secs(30);
 
-/// The seeded tree: enough child session bytes (~300MB) that an inline walk blows
-/// the ceiling by a wide margin (the pre-cache code parsed every child file per
-/// request), while the seeded write stays a bounded test-setup cost.
 const SEEDED_CHILDREN: usize = 60;
 const SEEDED_MESSAGES_PER_CHILD: usize = 800;
 const SEEDED_ASSISTANT_CONTENT_KB: usize = 12;
@@ -59,7 +44,6 @@ impl Drop for Daemon {
     }
 }
 
-// The timeout panic path cannot wait on the child; the test process exits and reaps it.
 #[allow(clippy::zombie_processes)]
 fn spawn_daemon(socket: &std::path::Path, agent_dir: &std::path::Path) -> Daemon {
     let binary = env!("CARGO_BIN_EXE_pa-daemon");
@@ -131,7 +115,6 @@ impl Client {
         serde_json::from_str(line.trim()).expect("a valid daemon line")
     }
 
-    /// One command round trip with its elapsed wall time; non-response frames are skipped.
     fn read_response(&mut self, id: &str) -> (Duration, serde_json::Value) {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
@@ -145,8 +128,6 @@ impl Client {
     }
 }
 
-/// One scripted turn: prompt then drain until the turn-done boundary (the `session_tree_e2e`
-/// contract).
 fn scripted_turn(client: &mut Client, session_id: &str, text: &str, id: &str) {
     client.send_command(
         id,
@@ -160,9 +141,6 @@ fn scripted_turn(client: &mut Client, session_id: &str, text: &str, id: &str) {
     );
 }
 
-/// Seed one persisted child session file: a version-3 header plus a parent-
-/// chained message run with usage records, sized in the megabytes so an inline
-/// walk pays a real parse cost per child.
 fn seed_child_session(dir: &std::path::Path, child_id: &str) {
     std::fs::create_dir_all(dir).expect("child dir");
     let file = dir.join(format!("{child_id}.jsonl"));
@@ -250,8 +228,6 @@ fn get_context_tree_answers_from_memory_on_a_grown_store() {
     scripted_turn(&mut client, &active_session_id, "first question", "p1");
     scripted_turn(&mut client, &active_session_id, "second question", "p2");
 
-    // The grown artifact tree: the durable id's `sub-*` children, each a
-    // multi-megabyte session file (the walk's per-child parse cost).
     let artifacts_root = agent_dir
         .join("session-artifacts")
         .join(&durable_session_id);
@@ -271,8 +247,6 @@ fn get_context_tree_answers_from_memory_on_a_grown_store() {
         })
         .sum();
 
-    // The attach warms the cache (the background walk fires here), like the
-    // operator's chat surface attaching at open.
     client.send_command(
         "a1",
         &serde_json::json!({
@@ -284,8 +258,6 @@ fn get_context_tree_answers_from_memory_on_a_grown_store() {
     let (_, attached) = client.read_response("a1");
     assert_eq!(attached["success"], true, "attach failed: {attached}");
 
-    // Every read must answer under the ceiling, cold or warm: the root is in-memory
-    // and the children come from the cache (a cold cache serves the live rows alone).
     let mut saw_seeded_children = false;
     let deadline = Instant::now() + CACHE_FILL_DEADLINE;
     let mut reads = 0;
@@ -314,8 +286,6 @@ fn get_context_tree_answers_from_memory_on_a_grown_store() {
              seeded tree: {seeded_bytes} bytes",
         );
         if children.len() >= SEEDED_CHILDREN {
-            // The persisted rows carry the seeded files' real usage (the background walk parsed
-            // them, not the request path).
             let with_usage = children
                 .iter()
                 .filter(|node| node["totalUsage"]["input"].as_u64().unwrap_or(0) > 0)

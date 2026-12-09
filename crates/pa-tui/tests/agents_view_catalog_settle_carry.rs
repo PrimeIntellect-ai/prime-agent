@@ -1,7 +1,3 @@
-//! The saved-catalog lifecycle: a successful load that still does not
-//! carry the entry anchor's row settles the wait (TS
-//! `resolveMissingSelectionAnchor`), and the carried catalog paints the
-//! next view run's first frame with no re-fetch.
 #![cfg(unix)]
 #![warn(clippy::allow_attributes_without_reason)]
 
@@ -19,17 +15,11 @@ use serde_json::{json, Value};
 
 use support::{read_line, respond, respond_failure, write_json};
 
-/// The catalog request is held long enough that a keyed step lands while the load is still in
-/// flight (the pre-load Enter that arms the hint).
 const CATALOG_ANSWER_DELAY_MS: u64 = 400;
 
 struct MockSupervisor {
     listener: UnixListener,
-    /// Every recorded `list_saved_sessions` request (the carry test's no-refetch assertion reads it
-    /// across BOTH view runs).
     saved_requests: Arc<Mutex<Vec<Value>>>,
-    /// One extra `session_list_item` delivered AFTER the terminal response (a frame that raced the
-    /// reader's event delivery).
     late_frame: bool,
 }
 
@@ -46,8 +36,6 @@ impl MockSupervisor {
         }
     }
 
-    /// Serve the agents-view connections (the carry test hands the SAME connection back, so one
-    /// serve loop answers both runs): `roster_unsubscribe` only answers, never ending the link.
     fn serve(self) {
         let (stream, _) = self.listener.accept().expect("accept view connection");
         stream
@@ -104,8 +92,6 @@ impl MockSupervisor {
                 "list_saved_sessions" => {
                     self.saved_requests.lock().unwrap().push(command.clone());
                     std::thread::sleep(Duration::from_millis(CATALOG_ANSWER_DELAY_MS));
-                    // The streamed rows (newest first), then the terminal response — the same wire
-                    // the daemon sends.
                     for row in saved_catalog() {
                         write_json(
                             &mut writer,
@@ -124,8 +110,6 @@ impl MockSupervisor {
                         &json!({ "sessions": saved_catalog() }),
                     );
                     if self.late_frame {
-                        // The late frame: the same session under a stale name, delivered after the
-                        // terminal response named the authoritative row.
                         let mut stale =
                             saved_catalog_row("/tmp/sessions/s2.jsonl", "s2", "stale clobber");
                         stale["messageCount"] = json!(9);
@@ -151,8 +135,6 @@ impl MockSupervisor {
     }
 }
 
-/// The mock's saved catalog (TS `serializeSavedSessionInfo`'s shape): two rows the roster does not
-/// carry, so the Inactive section is catalog-fed.
 fn saved_catalog() -> Vec<Value> {
     vec![
         saved_catalog_row("/tmp/sessions/s2.jsonl", "s2", "carried alpha"),
@@ -173,8 +155,6 @@ fn saved_catalog_row(path: &str, id: &str, name: &str) -> Value {
     })
 }
 
-/// One view options set: `anchor` seeds the entry anchor (a session whose row can only come from
-/// the saved catalog).
 fn view_options(socket: &std::path::Path, anchor: Option<&str>) -> AgentsViewOptions {
     AgentsViewOptions {
         anchor_session_id: anchor.map(str::to_string),
@@ -182,9 +162,6 @@ fn view_options(socket: &std::path::Path, anchor: Option<&str>) -> AgentsViewOpt
     }
 }
 
-/// A SUCCESSFUL catalog load that still does not carry the anchor's row settles the entry anchor's
-/// wait (TS `resolveMissingSelectionAnchor`'s finally arm): the Enter after the load opens the
-/// default row instead of re-arming "Still loading sessions" behind a catalog that already settled.
 #[tokio::test]
 async fn a_successful_load_settles_the_anchor_wait_when_the_row_is_missing() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -195,11 +172,8 @@ async fn a_successful_load_settles_the_anchor_wait_when_the_row_is_missing() {
 
     let plan = AgentsHeadlessPlan {
         steps: vec![
-            // Enter while the catalog is still loading: the wait arms the hint.
             AgentsStep::Key("enter".to_string()),
-            // The load lands without the anchor's row; the settle retires the hint with it.
             AgentsStep::WaitSettle { timeout_ms: 2500 },
-            // Enter after the settled load: the default row opens.
             AgentsStep::Key("enter".to_string()),
         ],
         width: 120,
@@ -244,8 +218,6 @@ async fn a_successful_load_settles_the_anchor_wait_when_the_row_is_missing() {
     let _ = server.join();
 }
 
-/// The flow's carried catalog (TS `persistentState.savedSessions`): the flow's NEXT view run
-/// paints the Inactive rows on its FIRST frame with no second fetch.
 #[tokio::test]
 async fn the_carried_catalog_paints_the_first_frame_and_skips_the_refetch() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -254,8 +226,6 @@ async fn the_carried_catalog_paints_the_first_frame_and_skips_the_refetch() {
     let saved_requests = Arc::clone(&mock.saved_requests);
     let server = std::thread::spawn(move || mock.serve());
 
-    // Run 1: the catalog loads and the anchor (a saved row) opens — the run ends with a selection,
-    // so the link hands back to the flow.
     let plan = AgentsHeadlessPlan {
         steps: vec![
             AgentsStep::WaitSettle { timeout_ms: 2500 },
@@ -283,8 +253,6 @@ async fn the_carried_catalog_paints_the_first_frame_and_skips_the_refetch() {
         .link
         .expect("the opening run hands its roster link back to the flow");
 
-    // Run 2 (the chat handoff's re-entry): the SAME link; the carried catalog paints on the first
-    // frame with no second fetch.
     let plan = AgentsHeadlessPlan {
         steps: vec![AgentsStep::WaitSettle { timeout_ms: 600 }],
         width: 120,
@@ -319,8 +287,6 @@ async fn the_carried_catalog_paints_the_first_frame_and_skips_the_refetch() {
     let _ = server.join();
 }
 
-/// A carried catalog settles the entry anchor AT OPEN (TS `start()`'s `armSavedSearchFetch` +
-/// `resolveMissingSelectionAnchor`): the next view run arms no fetch.
 #[tokio::test]
 async fn a_carried_catalog_settles_the_entry_anchor_at_open() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -329,7 +295,6 @@ async fn a_carried_catalog_settles_the_entry_anchor_at_open() {
     let saved_requests = Arc::clone(&mock.saved_requests);
     let server = std::thread::spawn(move || mock.serve());
 
-    // Run one loads the catalog and opens a row, handing the link back.
     let plan = AgentsHeadlessPlan {
         steps: vec![
             AgentsStep::WaitSettle { timeout_ms: 2500 },
@@ -348,8 +313,6 @@ async fn a_carried_catalog_settles_the_entry_anchor_at_open() {
     assert!(run.outcome.selection.is_some(), "run one opened a row");
     let link = run.link.expect("the opening run hands its link back");
 
-    // Run two: anchored on a session the carried catalog does NOT carry. The open-time settle ends
-    // the wait, so Enter opens the default row — and the catalog never re-fetches.
     let plan = AgentsHeadlessPlan {
         steps: vec![
             AgentsStep::Key("enter".to_string()),
@@ -388,8 +351,6 @@ async fn a_carried_catalog_settles_the_entry_anchor_at_open() {
     let _ = server.join();
 }
 
-/// A late `session_list_item` frame delivered after the terminal response never clobbers
-/// the settled catalog: the response is the authoritative array, so a late frame cannot upsert.
 #[tokio::test]
 async fn a_late_stream_frame_never_clobbers_the_settled_catalog() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -398,8 +359,6 @@ async fn a_late_stream_frame_never_clobbers_the_settled_catalog() {
     let _saved_requests = Arc::clone(&mock.saved_requests);
     let server = std::thread::spawn(move || mock.serve());
 
-    // Run one: the catalog loads, the late frame arrives behind the response, and the anchor opens
-    // — the handoff link carries what the run settled.
     let plan = AgentsHeadlessPlan {
         steps: vec![
             AgentsStep::WaitSettle { timeout_ms: 2500 },
@@ -422,8 +381,6 @@ async fn a_late_stream_frame_never_clobbers_the_settled_catalog() {
     );
     let link = run.link.expect("the opening run hands its link back");
 
-    // Run two: the carried Inactive section carries the SETTLED row — the response's name, never
-    // the late frame's stale one.
     let plan = AgentsHeadlessPlan {
         steps: vec![AgentsStep::WaitSettle { timeout_ms: 600 }],
         width: 120,

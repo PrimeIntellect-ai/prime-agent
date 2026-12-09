@@ -22,15 +22,8 @@ pub mod usage;
 
 use serde::{Deserialize, Serialize};
 
-/// JSON object map used for opaque payloads and unknown-field catch-alls.
 pub type JsonMap = serde_json::Map<String, serde_json::Value>;
 
-/// An f64 that (de)serializes with JavaScript `JSON.stringify` number parity. TypeScript numbers
-/// are
-/// f64 and `JSON.stringify` prints integral values without a fractional part (`0`, not `0.0`);
-/// Rust's `f64` serialization always prints `0.0`, which would break lossless round-trips against
-/// TS-produced files. This newtype prints integral values as integers, everything else via the
-/// shortest f64 representation.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct JsNumber(pub f64);
 

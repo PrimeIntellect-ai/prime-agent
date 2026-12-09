@@ -1,5 +1,3 @@
-//! The incident timeline report.
-
 use pa_types::incident::{
     collect_incident_events, collect_worker_pid_map, compute_incident_anomalies,
     format_incident_duration, IncidentCategory, IncidentEvent, IncidentLogEntry, IncidentSeverity,
@@ -24,8 +22,6 @@ pub(crate) struct IncidentReport {
     pub(crate) text: String,
 }
 
-/// Colorize by severity (auto-disabled off-TTY and under `NO_COLOR`):
-/// red for critical/error, yellow for warn, dim for info.
 fn colorize_severity(severity: IncidentSeverity, label: &str) -> String {
     match severity {
         IncidentSeverity::Critical | IncidentSeverity::Error => paint("31", label),
@@ -38,8 +34,6 @@ fn dim(text: &str) -> String {
     paint("2", text)
 }
 
-/// The ANSI wrapper honoring chalk's enable rule (TTY + no `NO_COLOR`),
-/// with chalk's reset codes (bold/dim close with 22, colors with 39).
 fn paint(code: &str, text: &str) -> String {
     if use_color() {
         let reset = if code == "2" { "22" } else { "39" };
@@ -53,18 +47,13 @@ fn use_color() -> bool {
     std::env::var_os("NO_COLOR").is_none() && std::io::stdout().is_terminal()
 }
 
-/// One aggregated timeline row: identical events collapse to a count
-/// with their first and last timestamps.
 struct AggregatedEvent {
     first: IncidentEvent,
     last: IncidentEvent,
     count: usize,
-    /// The section-arrival index, breaking exact first-time ties.
     arrival: usize,
 }
 
-/// Group identical events (`category|subject|summary`), keeping the first and
-/// last time and the repeat count, ordered by first timestamp.
 fn aggregate_incident_events(events: &[IncidentEvent]) -> Vec<AggregatedEvent> {
     let mut groups: HashMap<String, AggregatedEvent> = HashMap::new();
     for (arrival, incident) in events.iter().enumerate() {
@@ -102,21 +91,12 @@ fn aggregate_incident_events(events: &[IncidentEvent]) -> Vec<AggregatedEvent> {
     aggregated
 }
 
-/// True when the event names the session filter: session ids, worker
-/// ids, and quoted session names prefix-match in both directions. An
-/// empty token (a missing session name) is a prefix of every value and
-/// must not match every session filter.
 fn session_matches(incident: &IncidentEvent, session: &str) -> bool {
     incident.tokens.iter().any(|token| {
         !token.is_empty() && (token.starts_with(session) || session.starts_with(token))
     })
 }
 
-/// Build the full incident timeline text for a window: classified
-/// events are grouped into Supervisor events / Session anomalies /
-/// Recovery sections, repeated identical events are aggregated with
-/// counts, and per-subject stalls, error bursts, and event gaps are
-/// surfaced as anomalies.
 pub(crate) fn build_incident_report(
     entries: &[IncidentLogEntry],
     options: &IncidentReportOptions,
@@ -228,8 +208,6 @@ pub(crate) fn build_incident_report(
         header.push(format!("Session filter: {session}"));
     }
 
-    // `[...header, "", ...sections.flatMap(section => [section.title,
-    // ...section.lines, ""])]` joined and trimmed.
     let mut lines = header;
     lines.push(String::new());
     for section in &sections {

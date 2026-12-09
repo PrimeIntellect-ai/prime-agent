@@ -1,15 +1,7 @@
-//! Strict schema for the MCP service catalog: the `plugins/catalog.v2.json`
-//! client contract (spec §1.2) and the user-authored `mcp-services.json`
-//! local sources (v1), both validated with the shipped TS contract
-//! (`validateMcpServiceEntry`). Whole-file fail-closed: a bad catalog falls
-//! back to the last-good snapshot.
-
 use serde::Deserialize;
 
 use super::url_checks::is_literal_private_or_loopback_host;
 
-/// Envelope of the plugins catalog (`catalog.v2.json`): exactly `version`,
-/// `counts`, `entries`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CatalogFileEnvelope {
@@ -18,8 +10,6 @@ struct CatalogFileEnvelope {
     entries: Vec<McpServiceEntry>,
 }
 
-/// informational so a missing one never fails the payload but an unknown one does (additive changes
-/// need a version bump).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct CatalogCounts {
@@ -48,8 +38,6 @@ pub struct CatalogCounts {
     pub readiness_unknown: Option<u64>,
 }
 
-/// The validated plugins catalog: `version` (1 or 2), the informational
-/// counts, and entries sorted by server id with unique ids.
 #[derive(Debug, Clone)]
 pub struct PluginsCatalog {
     pub version: u8,
@@ -57,16 +45,12 @@ pub struct PluginsCatalog {
     pub entries: Vec<McpServiceEntry>,
 }
 
-/// One catalog entry = one reviewed connection of a service (spec §1.2). `server` is the stable id,
-/// the kernel dispatch id, and the `mcp:<server>` credential key.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct McpServiceEntry {
     pub server: String,
-    /// Brand grouping id; defaults to `server` in the aggregate.
     pub service: String,
     pub label: String,
-    /// Default reviewed endpoint; empty for stdio/tenant-template transports.
     pub url: String,
     pub description: Option<String>,
     pub category: Option<String>,
@@ -75,18 +59,13 @@ pub struct McpServiceEntry {
     pub docs_url: Option<String>,
     pub privacy_url: Option<String>,
     pub support_url: Option<String>,
-    /// Lowercase, sorted, distinct from the server id.
     pub aliases: Vec<String>,
     pub transport: McpServiceTransport,
     pub auth: McpServiceAuth,
     pub setup: McpServiceSetup,
     pub verification: McpServiceVerification,
-    /// True only for legacy built-in integrations (linear, notion); their ids
-    /// stay reserved — local sources can never shadow them.
     pub legacy_builtin: bool,
     pub provenance: Vec<McpServiceProvenance>,
-    /// OAuth-strategy entries only; never carries a client id or secret
-    /// (both keys are rejected).
     pub oauth: Option<McpServiceOauth>,
 }
 
@@ -107,7 +86,6 @@ pub enum McpServiceTransport {
 }
 
 impl McpServiceTransport {
-    /// The concrete HTTP/SSE endpoint when the transport carries one.
     pub fn endpoint(&self) -> Option<&str> {
         match self {
             McpServiceTransport::Http { url } | McpServiceTransport::Sse { url } => {
@@ -141,8 +119,6 @@ pub struct StdioServerDef {
 pub struct McpServiceAuth {
     pub strategy: AuthStrategy,
     pub client_registration: ClientRegistration,
-    /// Reviewed upstream scope hints; the connect flow joins them into the
-    /// requested scopes only when nothing is configured.
     #[serde(default)]
     pub reviewed_scopes: Option<Vec<String>>,
 }
@@ -169,12 +145,9 @@ pub enum ClientRegistration {
 #[serde(deny_unknown_fields)]
 pub struct McpServiceSetup {
     pub status: SetupStatus,
-    /// Required on `requires-setup` entries (picker copy).
     pub reason: Option<String>,
-    /// Setup fields the entry collects; credential kinds drive the paste flow.
     #[serde(default)]
     pub fields: Option<Vec<McpSetupField>>,
-    /// INFORMATIONAL readiness; never a connect gate.
     pub readiness: Option<Readiness>,
     pub requirement: Option<SetupRequirement>,
 }
@@ -222,10 +195,7 @@ pub struct McpSetupField {
     pub label: String,
     pub description: Option<String>,
     pub required: bool,
-    /// What the field collects; absent means the importer had no signal.
     pub kind: Option<SetupFieldKind>,
-    /// Fields sharing a credential-set id are ALTERNATIVE NAMES for one
-    /// credential (GitHub's `GITHUB_PAT_TOKEN` / `GITHUB_PERSONAL_ACCESS_TOKEN`).
     #[serde(rename = "credentialSet", default)]
     pub credential_set: Option<String>,
 }
@@ -286,7 +256,6 @@ pub enum ProvenanceSource {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpServiceOauth {
-    /// Literal `"oauth"` marker.
     pub kind: OauthKind,
     pub scopes: Option<String>,
 }
@@ -297,8 +266,6 @@ pub enum OauthKind {
     Oauth,
 }
 
-/// A bounded echo of an entry id in errors: never reprint untrusted long
-/// (possibly secret-ish) input.
 fn safe_entry_id(entry_id: &str) -> String {
     if entry_id.len() > 64 {
         format!("{}\u{2026}", &entry_id[..64])
@@ -320,7 +287,6 @@ fn require_string(entry_id: &str, field: &str, value: &str) -> Result<String, St
 
 fn require_https_url(entry_id: &str, field: &str, url: &str) -> Result<String, String> {
     require_string(entry_id, field, url)?;
-    // Do not echo the input value: it may carry query tokens or secrets.
     let parsed = url::Url::parse(url).map_err(|_| {
         format!(
             "catalog entry {}: {field} is not an absolute URL",
@@ -344,8 +310,6 @@ fn require_https_url(entry_id: &str, field: &str, url: &str) -> Result<String, S
 }
 
 impl McpServiceEntry {
-    /// Structural validation for one entry (TS `validateMcpServiceEntry`): id pattern,
-    /// transport/url consistency, aliases rules, setup honesty, and the no-secrets invariant.
     pub fn validate(&self) -> Result<(), String> {
         let at = safe_entry_id(&self.server);
         let fail = |message: String| Err(message);
@@ -456,7 +420,6 @@ impl McpServiceEntry {
     }
 }
 
-/// Stable service id pattern (also the kernel dispatch id grammar).
 pub(crate) fn server_id_valid(server: &str) -> bool {
     let mut chars = server.chars();
     let first = match chars.next() {
@@ -471,10 +434,7 @@ pub(crate) fn server_id_valid(server: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-')
 }
 
-/// Parse and validate a plugins catalog payload (v1 local or v2 remote/ bundled). Whole-file
-/// fail-closed: any invalid entry rejects the entire file.
 pub fn parse_plugins_catalog(bytes: &[u8]) -> Result<PluginsCatalog, String> {
-    // Never echo parser text: it can quote raw (possibly secret) input.
     let envelope: CatalogFileEnvelope = serde_json::from_slice(bytes)
         .map_err(|_| "catalog is not a valid catalog document".to_string())?;
     if envelope.version != 1 && envelope.version != 2 {
@@ -506,7 +466,6 @@ pub fn parse_plugins_catalog(bytes: &[u8]) -> Result<PluginsCatalog, String> {
     })
 }
 
-/// The compiled integrations, available offline alongside the remote catalog.
 pub fn compiled_builtin_services() -> Vec<McpServiceEntry> {
     let json = serde_json::json!([
         {
@@ -580,15 +539,12 @@ pub fn compiled_builtin_services() -> Vec<McpServiceEntry> {
 mod tests {
     use super::*;
 
-    /// The REAL shipped catalog payload projected to the v2 client contract: envelope {version,
-    /// counts, entries}, 68 entries, provenance [{"source":"prime"}]).
     const REAL_PAYLOAD: &str = include_str!("../../tests/fixtures/mcp/plugins-catalog.v2.json");
 
     fn parse(bytes: &[u8]) -> PluginsCatalog {
         parse_plugins_catalog(bytes).expect("catalog parses")
     }
 
-    /// Parity gate: the real 68-service payload parses with zero failures.
     #[test]
     fn real_sixty_eight_service_payload_parses_cleanly() {
         let catalog = parse(REAL_PAYLOAD.as_bytes());
@@ -610,7 +566,6 @@ mod tests {
                 VerificationStatus::MetadataReviewed
             );
         }
-        // The declared counts match the entries (the catalog CI drift check).
         let counts = &catalog.counts;
         assert_eq!(counts.total, Some(68));
         assert_eq!(counts.http, Some(68));
@@ -623,8 +578,6 @@ mod tests {
         assert_eq!(counts.readiness_user_setup, Some(11));
         assert_eq!(counts.readiness_prime_restricted, Some(0));
         assert_eq!(counts.readiness_unknown, Some(0));
-        // The pasteable credential shapes survive parsing (GitHub's
-        // credentialSet alias pair).
         let github = catalog
             .entries
             .iter()
@@ -651,8 +604,6 @@ mod tests {
             .all(|f| f.credential_set.as_deref() == Some("github-pat")));
     }
 
-    /// Fail-closed: one malformed entry rejects the ENTIRE file (plugins do
-    /// not use skip-invalid; a bad file falls back to the last-good snapshot).
     #[test]
     fn one_malformed_entry_rejects_the_whole_file() {
         let catalog: serde_json::Value = serde_json::from_str(REAL_PAYLOAD).unwrap();
@@ -678,8 +629,6 @@ mod tests {
         );
     }
 
-    /// Fail-closed: unsupported versions are rejected silently-forever (old
-    /// clients stay on their snapshot).
     #[test]
     fn unsupported_version_rejects() {
         for version in [0u8, 3, 255] {
@@ -690,8 +639,6 @@ mod tests {
         }
     }
 
-    /// Fail-closed: unknown keys reject (additive schema changes need a
-    /// version bump) — envelope, counts, entry, and auth.
     #[test]
     fn unknown_keys_reject() {
         let base = serde_json::json!({
@@ -741,8 +688,6 @@ mod tests {
         })
     }
 
-    /// The compiled legacy built-ins match the shipped catalog entries for
-    /// linear/notion (reserved ids, metadata-reviewed, OAuth dynamic).
     #[test]
     fn compiled_builtins_match_the_catalog_entries() {
         let catalog = parse(REAL_PAYLOAD.as_bytes());

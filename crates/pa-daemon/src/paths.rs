@@ -1,5 +1,3 @@
-//! Filesystem layout: agent dir, sessions dir, logs, worker descriptors.
-
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -10,24 +8,13 @@ pub const AGENT_DIR_ENV: &str = "PRIME_AGENT_CODING_AGENT_DIR";
 pub const SESSION_DIR_ENV: &str = "PRIME_AGENT_SESSION_DIR";
 pub const CONFIG_DIR_NAME: &str = ".prime/agent";
 
-/// The home directory for state layout. Unresolvable home is an explicit
-/// error, not a degraded `/tmp` default: the daemon must refuse to start
-/// rather than write durable state outside the user profile.
-///
 /// # Errors
-///
-/// Returns an error when the home directory cannot be resolved.
 pub fn home_dir() -> Result<PathBuf> {
     pa_types::platform::home_dir()
         .ok_or_else(|| anyhow!("home directory not found: set HOME (or USERPROFILE on Windows)"))
 }
 
-/// Expand a leading `~`/`~/` against [`home_dir`]; other paths pass through.
-///
 /// # Errors
-///
-/// Returns an error when expanding `~`/`~/` needs the home directory and
-/// [`home_dir`] cannot resolve it.
 pub fn expand_tilde(path: &str) -> Result<PathBuf> {
     if let Some(rest) = path.strip_prefix("~/") {
         Ok(home_dir()?.join(rest))
@@ -38,13 +25,7 @@ pub fn expand_tilde(path: &str) -> Result<PathBuf> {
     }
 }
 
-/// The agent state root: the `PRIME_AGENT_CODING_AGENT_DIR` override when
-/// set (tilde expanded), else `.prime/agent` under the home directory.
-///
 /// # Errors
-///
-/// Returns an error when the override cannot be tilde-expanded, or when the
-/// fallback needs the home directory and [`home_dir`] cannot resolve it.
 pub fn agent_dir() -> Result<PathBuf> {
     match std::env::var_os(AGENT_DIR_ENV) {
         Some(dir) if !dir.is_empty() => expand_tilde(&dir.to_string_lossy()),
@@ -52,12 +33,7 @@ pub fn agent_dir() -> Result<PathBuf> {
     }
 }
 
-/// The sessions root: the `PRIME_AGENT_SESSION_DIR` override when set
-/// (tilde expanded), else `<agent-dir>/sessions`.
-///
 /// # Errors
-///
-/// Returns an error when the override cannot be tilde-expanded.
 pub fn sessions_dir(agent_dir: &Path) -> Result<PathBuf> {
     match std::env::var_os(SESSION_DIR_ENV) {
         Some(dir) if !dir.is_empty() => expand_tilde(&dir.to_string_lossy()),
@@ -70,20 +46,13 @@ pub fn logs_dir(agent_dir: &Path) -> PathBuf {
     agent_dir.join("logs")
 }
 
-/// Create the directory (and any missing parents), then restrict its
-/// permissions to the current user.
-///
 /// # Errors
-///
-/// Returns an error when directory creation fails; the permission
-/// restriction is best effort.
 pub fn ensure_dir(path: &Path) -> Result<()> {
     std::fs::create_dir_all(path)?;
     let _ = pa_core::platform::perms::restrict_dir(path);
     Ok(())
 }
 
-/// sha256 hex, first `chars` characters.
 #[must_use]
 pub fn hash_key(input: &str, chars: usize) -> String {
     let digest = Sha256::digest(input.as_bytes());
@@ -95,8 +64,6 @@ pub fn hash_key(input: &str, chars: usize) -> String {
         .to_string()
 }
 
-/// Log path for a daemon socket: readable basename plus an 8-char hash of
-/// the normalized socket path (TS `getDaemonLogPath`).
 #[must_use]
 pub fn daemon_log_path(socket_path: &Path, agent_dir: &Path) -> PathBuf {
     let normalized = socket_path.to_string_lossy().to_string();
@@ -107,8 +74,6 @@ pub fn daemon_log_path(socket_path: &Path, agent_dir: &Path) -> PathBuf {
     logs_dir(agent_dir).join(format!("{base}.{}.log", hash_key(&normalized, 8)))
 }
 
-/// Rotating log appender: keep the file bounded with one generation
-/// rotation (TS `appendRotatingLog`).
 pub struct RotatingLog {
     path: PathBuf,
     max_bytes: u64,
@@ -124,8 +89,6 @@ impl RotatingLog {
     }
 
     pub fn append(&self, line: &str) {
-        // The log lives in `<agent-dir>/logs`; create it if this is the first
-        // write (a fresh agent dir has no logs directory yet).
         if let Some(parent) = self.path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -153,7 +116,6 @@ impl RotatingLog {
 
 use std::io::Write as _;
 
-/// Age of a file's mtime, for stale-lease detection.
 #[must_use]
 pub fn mtime_age(path: &Path) -> Option<Duration> {
     let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;

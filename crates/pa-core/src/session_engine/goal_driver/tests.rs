@@ -1,13 +1,9 @@
-//! The goal driver's test battery.
-
 use super::*;
 use crate::goals::MAX_THREAD_GOAL_OBJECTIVE_CHARS;
 use crate::session::manager::SessionManager;
 use pa_types::ai::UserContent;
 use std::fmt::Write as _;
 
-/// The latest persisted goal state with the terminal row reverted:
-/// the newest ACTIVE streak-3 row.
 fn session_rows_with_reverted_terminal(session: &mut SessionManager) -> GoalState {
     let mut state = session.active_goal_state().unwrap_or_else(empty_goal_state);
     if state.status == GoalStatus::Error {
@@ -31,8 +27,6 @@ fn persisted_session() -> SessionManager {
     session
 }
 
-/// A failed provider turn in the pa-agent wire shape, carrying the
-/// `provider_stream_failure` diagnostic.
 fn test_error_turn(
     kind: &str,
     status: Option<u16>,
@@ -63,7 +57,6 @@ fn test_error_turn(
     }
 }
 
-/// A turn that settled without output and without a provider failure.
 fn test_empty_turn(timestamp: i64) -> pa_agent::types::AssistantMessage {
     pa_agent::types::AssistantMessage {
         content: Vec::new(),
@@ -103,8 +96,6 @@ fn test_progress_turn(timestamp: i64) -> pa_agent::types::AssistantMessage {
     }
 }
 
-/// A failed provider turn in the session wire shape (the durable
-/// row the stale-row scan reads).
 fn wire_error_turn(
     kind: &str,
     status: Option<u16>,
@@ -269,8 +260,6 @@ fn usage_accounting_and_budget_limit() {
     assert_eq!(driver.state().status, GoalStatus::BudgetLimited);
 }
 
-/// A call billed while the goal ran still charges it across a pause and
-/// resume; a call billed during the pause does not.
 #[test]
 fn a_pause_keeps_the_calls_billed_while_the_goal_ran() {
     let mut session = persisted_session();
@@ -325,7 +314,6 @@ fn continuations_increment() {
     };
     assert!(text.contains("- status: active"));
     assert_eq!(driver.state().continuations_used, 1);
-    // The first mint's admission releases the pending guard: the next boundary mints again.
     driver.continuation_consumed();
     assert!(driver
         .next_continuation_message(&mut session, None)
@@ -375,7 +363,6 @@ fn the_mint_refuses_and_finishes_on_an_errored_turn() {
     );
 }
 
-/// A rate-limited corpse never triggers the hard finish; it counts toward the no-output backoff.
 #[test]
 fn a_rate_limited_turn_keeps_the_goal_alive() {
     let mut session = persisted_session();
@@ -394,14 +381,11 @@ fn a_rate_limited_turn_keeps_the_goal_alive() {
         .is_none());
     assert_eq!(driver.state().status, GoalStatus::Active);
     assert!(driver.state().last_error.is_none());
-    // Inside the refusal's backoff window even a progress row refuses.
     let wake_progress = test_progress_turn(created_at as i64 + 2);
     assert!(driver
         .next_continuation_message(&mut session, Some(&wake_progress))
         .unwrap()
         .is_none());
-    // The park's wake, minutes later: both refusal windows have
-    // elapsed, and the NEW progress turn mints.
     driver.no_progress_backoff_until_ms = 0;
     driver.parked_refusal_until_ms = 0;
     assert!(driver
@@ -418,8 +402,6 @@ fn no_output_turns_count_to_the_cap_and_backoff() {
     driver.start(&mut session, "work", None).unwrap();
     let created_at = driver.state().created_at.unwrap();
     let empty_one = test_empty_turn(created_at as i64 + 1);
-    // The streak is DURABLE (the persisted row carries it, so a worker
-    // restart cannot reset the strikes).
     assert!(driver
         .next_continuation_message(&mut session, Some(&empty_one))
         .unwrap()
@@ -432,21 +414,15 @@ fn no_output_turns_count_to_the_cap_and_backoff() {
         .unwrap()
         .is_none());
     assert_eq!(driver.state().no_progress_streak, Some(1));
-    // A rebuilt driver adopts the persisted strikes and the counted-turn key:
-    // the same corpse never strikes twice across rebuilds.
     let mut driver = GoalDriver::load_persisted(&session);
     assert_eq!(driver.state().no_progress_streak, Some(1));
     assert_eq!(driver.no_progress_streak(), 1);
-    // Re-consulted after the restart: NOT re-counted (the dedup is durable),
-    // and the backoff window does not survive the restart.
     let reconsult = driver
         .next_continuation_message(&mut session, Some(&empty_one))
         .unwrap();
     assert!(reconsult.is_some(), "the restart retries the mint");
     assert_eq!(driver.no_progress_streak(), 1);
     driver.continuation_consumed();
-    // A fresh corpse after the restart: counted again (the restart's
-    // counted-turn key starts empty).
     let empty_two = test_empty_turn(created_at as i64 + 2);
     assert!(driver
         .next_continuation_message(&mut session, Some(&empty_two))
@@ -454,7 +430,6 @@ fn no_output_turns_count_to_the_cap_and_backoff() {
         .is_none());
     assert_eq!(driver.state().no_progress_streak, Some(2));
     assert_eq!(driver.state().status, GoalStatus::Active);
-    // A progress turn resets the streak and mints.
     let progress = test_progress_turn(created_at as i64 + 3);
     assert!(driver
         .next_continuation_message(&mut session, Some(&progress))
@@ -480,7 +455,6 @@ fn no_output_turns_count_to_the_cap_and_backoff() {
     );
 }
 
-/// Only a turn the goal's own lifetime produced (timestamp after `created_at`) can judge it.
 #[test]
 fn a_stale_pre_goal_corpse_never_finishes_the_new_goal() {
     let mut session = persisted_session();
@@ -499,7 +473,6 @@ fn a_stale_pre_goal_corpse_never_finishes_the_new_goal() {
         .is_some());
     assert_eq!(driver.state().status, GoalStatus::Active);
     assert_eq!(driver.state().continuations_used, 1);
-    // A stale pre-goal EMPTY row does not count toward the cap either.
     driver.continuation_consumed();
     let stale_empty = test_empty_turn(created_at as i64 - 500);
     assert!(driver
@@ -556,7 +529,6 @@ fn rate_limit_and_empty_text_corpses_and_the_examined_gate() {
     driver.start(&mut session, "work", None).unwrap();
     let created_at = driver.state().created_at.unwrap();
 
-    // (1) Three parked corpses: no strikes, the goal stays alive.
     for offset in 1..=3 {
         let parked = test_error_turn(
             "rate_limit",
@@ -572,8 +544,6 @@ fn rate_limit_and_empty_text_corpses_and_the_examined_gate() {
     assert_eq!(driver.no_progress_streak(), 0);
     assert_eq!(driver.state().status, GoalStatus::Active);
 
-    // (2) The abort conversion's empty-text corpse counts as no-output
-    // (the bare is_empty check would have mistaken it for progress).
     let mut empty_text = test_progress_turn(created_at as i64 + 10);
     empty_text.content = vec![pa_agent::types::AssistantContent::Text(
         pa_agent::types::TextContent {
@@ -587,8 +557,6 @@ fn rate_limit_and_empty_text_corpses_and_the_examined_gate() {
         .is_none());
     assert_eq!(driver.no_progress_streak(), 1);
 
-    // (3) The drop-revealed OLDER progress row: the examined gate
-    // skips it — the strike survives.
     let older_progress = test_progress_turn(created_at as i64 + 5);
     assert!(driver
         .next_continuation_message(&mut session, Some(&older_progress))
@@ -596,7 +564,6 @@ fn rate_limit_and_empty_text_corpses_and_the_examined_gate() {
         .is_none());
     assert_eq!(driver.no_progress_streak(), 1, "the older row never resets");
 
-    // A NEWER progress row still resets.
     let newer_progress = test_progress_turn(created_at as i64 + 20);
     assert!(driver
         .next_continuation_message(&mut session, Some(&newer_progress))
@@ -606,8 +573,6 @@ fn rate_limit_and_empty_text_corpses_and_the_examined_gate() {
     driver.continuation_consumed();
 }
 
-/// The examined-turn dedup keys on the millisecond timestamp (the operator's
-/// ruling) — NOT a total order across settle paths: the kill is UNCONDITIONAL.
 #[test]
 fn a_terminal_error_sharing_the_millisecond_still_refuses() {
     let mut session = persisted_session();
@@ -615,7 +580,6 @@ fn a_terminal_error_sharing_the_millisecond_still_refuses() {
     driver.start(&mut session, "work", None).unwrap();
     let created_at = driver.state().created_at.unwrap();
 
-    // Strike one: a no-output turn at millisecond T (the examined key adopts T).
     let empty = test_empty_turn(created_at as i64 + 1000);
     assert!(driver
         .next_continuation_message(&mut session, Some(&empty))
@@ -623,8 +587,6 @@ fn a_terminal_error_sharing_the_millisecond_still_refuses() {
         .is_none());
     assert_eq!(driver.no_progress_streak(), 1);
 
-    // A TERMINAL provider error at the same millisecond T: the dedup alone
-    // would skip it (`T > T` is false); the unconditional kill finishes the goal.
     let same_ms_corpse = test_error_turn(
         "invalid_request",
         Some(400),
@@ -640,8 +602,6 @@ fn a_terminal_error_sharing_the_millisecond_still_refuses() {
         driver.state().last_error.as_deref(),
         Some("402 Insufficient balance (team wallet drained)")
     );
-    // An EARLIER-millisecond terminal error on a fresh goal refuses
-    // too (the wall clock is not monotonic across settle paths).
     let mut session = persisted_session();
     let mut driver = GoalDriver::new();
     driver.start(&mut session, "work", None).unwrap();
@@ -668,8 +628,6 @@ fn a_terminal_error_sharing_the_millisecond_still_refuses() {
     assert_eq!(driver.state().status, GoalStatus::Error);
 }
 
-/// A same-ms pre-goal row never judges the new goal — the gate requires a
-/// STRICTLY later turn — and a parked refusal clears an earlier strike's window.
 #[test]
 fn a_same_ms_pre_goal_corpse_never_judges_the_new_goal() {
     let mut session = persisted_session();
@@ -677,8 +635,6 @@ fn a_same_ms_pre_goal_corpse_never_judges_the_new_goal() {
     driver.start(&mut session, "work", None).unwrap();
     let created_at = driver.state().created_at.unwrap();
 
-    // A pre-goal corpse at the goal's own creation millisecond: the
-    // strict-later gate excludes it.
     let same_ms = test_error_turn(
         "invalid_request",
         Some(400),
@@ -692,7 +648,6 @@ fn a_same_ms_pre_goal_corpse_never_judges_the_new_goal() {
     assert_eq!(driver.state().status, GoalStatus::Active);
     driver.continuation_consumed();
 
-    // A turn a millisecond LATER is the goal's own and judges it.
     let next_ms = test_error_turn(
         "invalid_request",
         Some(400),
@@ -713,7 +668,6 @@ fn a_parked_refusal_clears_an_earlier_strikes_window() {
     driver.start(&mut session, "work", None).unwrap();
     let created_at = driver.state().created_at.unwrap();
 
-    // Strike one: the backoff window arms.
     let empty = test_empty_turn(created_at as i64 + 1);
     assert!(driver
         .next_continuation_message(&mut session, Some(&empty))
@@ -722,8 +676,6 @@ fn a_parked_refusal_clears_an_earlier_strikes_window() {
     assert_eq!(driver.no_progress_streak(), 1);
     assert!(driver.backoff_wake_at().is_some());
 
-    // The parked refusal CLEARS the strike's window: no wake during
-    // the park.
     let parked = test_error_turn(
         "rate_limit",
         Some(429),
@@ -741,10 +693,6 @@ fn a_parked_refusal_clears_an_earlier_strikes_window() {
     assert_eq!(driver.no_progress_streak(), 1, "the strike stays durable");
 }
 
-/// The print surface's wake take owns an armed window even after its
-/// deadline passed during the settled run: the take still yields the
-/// overdue deadline once — the sleep saturates to zero — and consuming
-/// it admits exactly one wake per strike.
 #[test]
 fn the_print_wake_take_yields_an_overdue_window_once() {
     let mut session = persisted_session();
@@ -752,19 +700,15 @@ fn the_print_wake_take_yields_an_overdue_window_once() {
     driver.start(&mut session, "work", None).unwrap();
     let created_at = driver.state().created_at.unwrap();
 
-    // Strike one: the backoff window arms.
     let empty = test_empty_turn(created_at as i64 + 1);
     assert!(driver
         .next_continuation_message(&mut session, Some(&empty))
         .unwrap()
         .is_none());
 
-    // The settled boundary outlasted the window: the armed deadline sits
-    // in the past, still non-zero.
     let overdue = now_millis().saturating_sub(1);
     driver.no_progress_backoff_until_ms = overdue;
 
-    // The take yields the overdue deadline once, and consumes it.
     assert_eq!(driver.take_backoff_wake_at(), Some(overdue));
     assert_eq!(driver.take_backoff_wake_at(), None);
 }
@@ -816,8 +760,6 @@ fn a_restored_goal_at_the_cap_finishes_at_the_first_consult() {
             .unwrap();
     }
     assert_eq!(driver.state().status, GoalStatus::Error);
-    // Simulate the interrupted terminal transition: the streak-3
-    // Active row stays newest.
     let rows = session_rows_with_reverted_terminal(&mut session);
     let mut driver = GoalDriver::restore_persisted(rows);
     assert_eq!(driver.state().status, GoalStatus::Active);
@@ -838,8 +780,6 @@ fn load_persisted_adopts_the_stale_active_failure() {
     let mut session = persisted_session();
     let mut driver = GoalDriver::new();
     driver.start(&mut session, "work", None).unwrap();
-    // The corpse message persists after the newest goal row: the
-    // interrupted-settle ordering.
     driver
         .next_continuation_message(&mut session, None)
         .unwrap();
@@ -857,8 +797,6 @@ fn load_persisted_adopts_the_stale_active_failure() {
         rehydrated.state().last_error.as_deref(),
         Some("402 Insufficient balance")
     );
-    // The rate-limit corpse is the park's pause: the goal
-    // resurrects.
     let mut session = persisted_session();
     let mut driver = GoalDriver::new();
     driver.start(&mut session, "work", None).unwrap();
@@ -877,7 +815,6 @@ fn load_persisted_adopts_the_stale_active_failure() {
         GoalDriver::load_persisted(&session).state().status,
         GoalStatus::Active
     );
-    // A settled terminal row is the newest row: no stale adoption.
     let mut session = persisted_session();
     let mut driver = GoalDriver::new();
     driver.start(&mut session, "work", None).unwrap();
@@ -1059,8 +996,6 @@ fn branch_seedable_rules() {
     assert!(!GoalDriver::is_branch_seedable(&other));
 }
 
-/// Append one raw `thread_goal_state` row so a reload can observe a
-/// branch entry the driver did not write itself.
 fn append_goal_row(session: &mut SessionManager, state: &GoalState) {
     let value = serde_json::to_value(state).unwrap();
     session
@@ -1084,8 +1019,6 @@ fn same_timeline_reload_never_regresses_the_same_goal() {
     );
     assert!(driver.state().tokens_used >= 50);
 
-    // A stale persisted snapshot for the SAME goal: an older
-    // accounting entry re-persisted after the newer usage.
     append_goal_row(
         &mut session,
         &GoalState {
@@ -1121,7 +1054,6 @@ fn same_timeline_reload_keeps_a_fired_budget_gate() {
     );
     assert_eq!(driver.state().status, GoalStatus::BudgetLimited);
 
-    // A stale branch snapshot for the same goal predates the gate.
     append_goal_row(
         &mut session,
         &GoalState {
@@ -1138,8 +1070,6 @@ fn same_timeline_reload_keeps_a_fired_budget_gate() {
     assert!(driver.state().tokens_used >= 110);
 }
 
-/// A different goal adopts faithfully even under the same-timeline
-/// rule (the clamp is same-goal only).
 #[test]
 fn same_timeline_reload_adopts_a_different_goal_faithfully() {
     let mut session = persisted_session();
@@ -1170,8 +1100,6 @@ fn same_timeline_reload_adopts_a_different_goal_faithfully() {
     assert_eq!(driver.state().objective.as_deref(), Some("second goal"));
     assert_eq!(driver.state().tokens_used, 3);
 
-    // A newer persisted state adopts faithfully as well: the branch's
-    // own row wins when the ids differ.
     append_goal_row(
         &mut session,
         &GoalState {
@@ -1197,7 +1125,6 @@ fn reload_skips_invalid_rows() {
     let mut driver = GoalDriver::new();
     driver.start(&mut session, "do work", None).unwrap();
 
-    // An invalid row lands after the valid one.
     session
         .append_custom_entry(
             GOAL_STATE_CUSTOM_TYPE,
@@ -1225,8 +1152,6 @@ fn reload_skips_invalid_rows() {
     assert_eq!(driver.state(), &empty_goal_state());
 }
 
-/// The operator's exact case (2026-09-28): a goal created ~2 hours
-/// ago reads ~2 hours, and no accounting write compounds it.
 #[test]
 fn creation_based_timer_reads_the_goals_age() {
     let mut session = persisted_session();
@@ -1234,15 +1159,11 @@ fn creation_based_timer_reads_the_goals_age() {
     driver
         .start(&mut session, "make the visualizer", None)
         .unwrap();
-    // The goal was created 2 hours ago (a rehydrated driver adopts the
-    // persisted `created_at`).
     let two_hours_ago = now_millis().saturating_sub(2 * 60 * 60 * 1000);
     let mut reloaded = GoalDriver::restore_persisted(GoalState {
         created_at: Some(two_hours_ago),
         ..GoalDriver::latest_persisted_state(&session)
     });
-    // A dozen accounting events must not compound the timer: the read
-    // recomputes `now - created_at` fresh every time.
     for index in 0..12 {
         let mut usage = usage(30, 10);
         usage.output += index;
@@ -1255,15 +1176,11 @@ fn creation_based_timer_reads_the_goals_age() {
     }
     let elapsed = reloaded.state_with_creation_elapsed();
     assert_eq!(elapsed.status, GoalStatus::Active);
-    // The generous upper bound tolerates a descheduled CI worker
-    // between the fabricated anchor and the read.
     assert!(
         (7_190..=7_260).contains(&elapsed.time_used_seconds),
         "a 2h-old goal reads ~2h, got {}",
         elapsed.time_used_seconds
     );
-    // The persisted rows carry the age at write, never an accumulated
-    // value.
     assert!(
         (7_190..=7_260).contains(&reloaded.state().time_used_seconds),
         "the durable row carries the age: {}",
@@ -1273,8 +1190,6 @@ fn creation_based_timer_reads_the_goals_age() {
     assert_eq!(idle.state_with_creation_elapsed().time_used_seconds, 0);
 }
 
-/// The paused goal displays the same creation-based age (the
-/// operator's ruling).
 #[test]
 fn paused_goal_reads_its_age() {
     let mut session = persisted_session();
@@ -1360,15 +1275,11 @@ fn pending_continuation_never_re_arms() {
         "a pending continuation must not re-arm another"
     );
     assert_eq!(driver.state().continuations_used, 1);
-    // The arm never fires BESIDE a pending mint: the pending mint IS
-    // this boundary's queued delivery.
     driver.mark_continuation_owed();
     assert!(
         !driver.owes_continuation(),
         "the arm is a no-op while a mint is pending"
     );
-    // An arm that fired BEFORE the mint waits behind it: the take
-    // refuses until the admission releases the guard.
     driver.continuation_consumed();
     assert!(!driver.pending_continuation());
     driver.mark_continuation_owed();

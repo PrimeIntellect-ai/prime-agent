@@ -1,5 +1,3 @@
-//! Line editor ported from `packages/tui/src/components/editor.ts`.
-
 use crate::autocomplete::SlashCommandEntry;
 use crate::keybindings::KeybindingsManager;
 use crate::width::is_whitespace_char;
@@ -28,7 +26,6 @@ pub use text_utils::normalize_text;
 pub use wrap::{is_atomic_marker, word_wrap_line, LayoutLine, Segment, TextChunk, VisualLine};
 
 pub const MAX_HISTORY: usize = 100;
-/// Large paste threshold: >10 lines or >1000 chars becomes a marker.
 const LARGE_PASTE_LINES: usize = 10;
 const LARGE_PASTE_CHARS: usize = 1000;
 
@@ -57,15 +54,10 @@ struct EditorSnapshot {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PasteDisposition {
-    /// Paste applied inline (content merged into the buffer).
     Inline,
-    /// Large paste stored as an atomic `[paste #N ...]` marker.
     Marker { id: usize },
 }
 
-/// The collapsed-paste registry: the id/content map behind `[paste #N ...]`
-/// markers plus the id counter, so a draft moved to another editor still
-/// expands.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EditorPasteSnapshot {
     pub pastes: Vec<(usize, String)>,
@@ -74,23 +66,17 @@ pub struct EditorPasteSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubmitOutcome {
-    /// Expanded + trimmed text, as delivered to `on_submit`.
     pub text: String,
 }
 
-/// Events produced by the editor for the host app.
 #[derive(Debug, Clone)]
 pub enum EditorEvent {
     Changed(String),
     Submitted(String),
-    /// Autocomplete overlay visibility changed.
     AutocompleteToggled(bool),
-    /// A selection cut/copy asks the host to write `text` to the system
-    /// clipboard (the copy chain lives with the host, which owns the terminal).
     ClipboardWrite(String),
 }
 
-/// The multi-line editor.
 pub struct Editor {
     pub lines: Vec<String>,
     pub cursor_line: usize,
@@ -103,8 +89,6 @@ pub struct Editor {
     kill_ring: KillRing,
     undo_stack: Vec<EditorSnapshot>,
     redo_stack: Vec<EditorSnapshot>,
-    /// The selection anchor (TS has no editor selection; the selection spans
-    /// the anchor to the cursor). `None` = no selection.
     selection_anchor: Option<(usize, usize)>,
     last_action: Option<LastAction>,
     jump_mode: Option<JumpDirection>,
@@ -118,12 +102,7 @@ pub struct Editor {
 
     autocomplete_provider: Option<Box<dyn crate::autocomplete::AutocompleteProvider + Send>>,
     autocomplete: Option<crate::autocomplete::AutocompleteState>,
-    /// A suggestion request waiting to materialize (TS `getSuggestions` is
-    /// async: a typed command plus Enter in one burst submits as typed). The
-    /// host loop materializes it once the input queue drains.
     pending_autocomplete: Option<PendingAutocomplete>,
-    /// The in-flight `@` file search with the editor state it answers: a
-    /// result that lands after the lines or cursor moved is dropped.
     autocomplete_search: Option<AutocompleteSearch>,
     /// Typing `:name` suggests emoji (the host enables it from the
     /// `emojiShortcodes` setting).
@@ -198,7 +177,6 @@ impl Editor {
         &self.keybindings
     }
 
-    /// Terminal height, used for editor scroll window sizing.
     pub fn set_terminal_rows(&mut self, rows: u16) {
         self.terminal_rows = rows;
     }
@@ -211,8 +189,6 @@ impl Editor {
         self.autocomplete_provider = Some(provider);
     }
 
-    /// Drop the installed autocomplete provider: an editor that must not complete
-    /// (`Editor::new()` installs the builtin registry by default) answers nothing.
     pub fn clear_autocomplete_provider(&mut self) {
         self.cancel_autocomplete();
         self.autocomplete_provider = None;
@@ -223,16 +199,12 @@ impl Editor {
         self.autocomplete.as_ref()
     }
 
-    /// Replace the autocomplete provider's hidden-command set (the `/fast` model-eligibility
-    /// filter).
     pub fn set_autocomplete_hidden_commands(&mut self, hidden: std::collections::HashSet<String>) {
         if let Some(provider) = self.autocomplete_provider.as_mut() {
             provider.set_hidden_commands(hidden);
         }
     }
 
-    /// Replace one command's argument completions on the installed provider (e.g. the `/tier` tier
-    /// choices).
     pub fn set_autocomplete_argument_completions(
         &mut self,
         command: &'static str,
@@ -263,15 +235,11 @@ impl Editor {
         self.autocomplete.is_some()
     }
 
-    /// Whether a completion request is parked or a background `@` search is
-    /// running: a menu may open, so the guards that close it treat this like
-    /// an open menu.
     #[must_use]
     pub fn has_pending_autocomplete(&self) -> bool {
         self.pending_autocomplete.is_some() || self.autocomplete_search.is_some()
     }
 
-    /// Drain pending editor events (change/submit) for the host loop.
     pub fn take_events(&mut self) -> Vec<EditorEvent> {
         std::mem::take(&mut self.events)
     }
@@ -301,9 +269,6 @@ impl Editor {
     }
 
     fn expand_paste_markers(&self, text: &str) -> String {
-        // One scan with the shared marker shape (TS builds one regex per
-        // registered id): a marker expands only when its parsed id is
-        // registered, so a typed look-alike stays literal.
         let mut result = String::with_capacity(text.len());
         let mut rest = text;
         while let Some(idx) = rest.find("[paste #") {
@@ -313,13 +278,10 @@ impl Editor {
                 if let Some(content) = self.pastes.get(&id) {
                     result.push_str(content);
                 } else {
-                    // Well-formed but unregistered: keep it literal.
                     result.push_str(&candidate[..len]);
                 }
                 rest = &candidate[len..];
             } else {
-                // Malformed marker head: keep up to the next `]` (or the
-                // rest when none remains) so the scan still progresses.
                 let skip = candidate.find(']').map_or(candidate.len(), |p| p + 1);
                 result.push_str(&candidate[..skip]);
                 rest = &candidate[skip..];
@@ -339,16 +301,12 @@ impl Editor {
         (self.cursor_line, self.cursor_col)
     }
 
-    /// Test-only direct cursor placement (the runtime paths position the
-    /// cursor only through the motions).
     #[cfg(test)]
     pub(crate) fn set_cursor_for_tests(&mut self, line: usize, col: usize) {
         self.cursor_line = line;
         self.set_cursor_col(col);
     }
 
-    /// The prompt prefix the first line renders in place of its leading
-    /// `!`/`!!`: `! `/`!! ` for a bang command, `None` for the default `> `.
     #[must_use]
     pub fn bash_prompt_prefix(&self) -> Option<&'static str> {
         self.lines
@@ -357,9 +315,6 @@ impl Editor {
             .map(|(prefix, _)| prefix)
     }
 
-    /// The hidden text prefix length of one line: the bang prefix the prompt
-    /// renders in place on line 0, zero everywhere else. The cursor cannot
-    /// move into it and edits treat it as the line's start.
     #[must_use]
     pub fn line_start_col(&self, line_index: usize) -> usize {
         if line_index != 0 {
@@ -371,7 +326,6 @@ impl Editor {
             .map_or(0, |(_, hidden)| hidden)
     }
 
-    /// The cursor sits at the end of the last logical line.
     #[must_use]
     pub fn is_cursor_at_end(&self) -> bool {
         let last = self.lines.len() - 1;
@@ -416,7 +370,6 @@ impl Editor {
         let col = self.lines[self.cursor_line].chars().count();
         self.set_cursor_col(col);
         self.scroll_offset = 0;
-        // A whole-text replacement has no spanning selection left.
         self.selection_anchor = None;
         self.emit(EditorEvent::Changed(self.get_text()));
     }
@@ -426,9 +379,6 @@ impl Editor {
             return;
         }
         self.cancel_autocomplete();
-        // The injected text lands at the cursor: a stale selection anchor
-        // would make the NEXT keystroke splice a wrong range, so the
-        // selection collapses first.
         self.selection_anchor = None;
         self.push_undo_snapshot();
         self.last_action = None;
@@ -486,21 +436,16 @@ impl Editor {
         }
     }
 
-    /// History browsing holds the editor: the state that parks the
-    /// move-below-prompt hand-off.
     #[must_use]
     pub fn is_history_navigation_active(&self) -> bool {
         self.history_index > -1
     }
 
     fn push_undo_snapshot(&mut self) {
-        // A new edit invalidates the redo history (standard editor semantics; the TS product has no
-        // redo).
         self.redo_stack.clear();
         self.undo_stack.push(self.current_snapshot());
     }
 
-    /// The undoable state of the editor right now.
     fn current_snapshot(&self) -> EditorSnapshot {
         EditorSnapshot {
             lines: self.lines.clone(),
@@ -534,8 +479,6 @@ impl Editor {
         self.apply_snapshot(snapshot);
     }
 
-    /// Redo the last undone edit (no TS counterpart — the TS editor has no
-    /// redo): each undone edit lands on the redo stack, and any new edit clears it.
     fn redo(&mut self) {
         self.history_index = -1;
         let Some(snapshot) = self.redo_stack.pop() else {
@@ -551,9 +494,6 @@ impl Editor {
 
     fn insert_character_opts(&mut self, ch: &str, skip_undo_coalescing: bool) {
         self.history_index = -1;
-        // Typing over an active selection replaces it in one undo step:
-        // the snapshot below is taken with the selection still in place,
-        // so undo restores the original text in a single press.
         let replacing = !skip_undo_coalescing && self.has_selection();
         if !skip_undo_coalescing {
             let is_ws = ch.chars().any(is_whitespace_char);
@@ -606,7 +546,6 @@ impl Editor {
         self.history_index = -1;
         self.last_action = None;
         self.push_undo_snapshot();
-        // A newline over a selection replaces it (one undo step).
         if self.has_selection() {
             self.remove_selection();
         }
@@ -619,8 +558,6 @@ impl Editor {
         self.emit(EditorEvent::Changed(self.get_text()));
     }
 
-    /// Submit the current text outside the Enter key path (the
-    /// `app.message.followUp` key): the same clear-and-emit submit.
     pub fn submit(&mut self) {
         self.submit_value();
     }
@@ -646,7 +583,6 @@ impl Editor {
         self.emit(EditorEvent::Submitted(result));
     }
 
-    /// Handle a bracketed-paste payload (including the large-paste marker logic).
     pub fn handle_paste(&mut self, pasted_text: &str) -> PasteDisposition {
         self.cancel_autocomplete();
         self.history_index = -1;
@@ -661,21 +597,13 @@ impl Editor {
             .filter(|&c| c == '\n' || (c as u32) >= 32)
             .collect();
         let mut filtered = filtered_raw;
-        // A payload that filters to nothing (control-only bytes, empty
-        // bracketed paste) changes nothing: no undo step, no selection
-        // removal — the editor stays exactly as it was.
         if filtered.is_empty() {
             return PasteDisposition::Inline;
         }
         self.push_undo_snapshot();
-        // Pasting over a selection replaces it (one undo step). The removal runs
-        // BEFORE the path-space check below: the check inspects the character
-        // before the INSERTION point, which after a selection replace is the
-        // selection's start, not the live cursor a forward selection leaves.
         if self.has_selection() {
             self.remove_selection();
         }
-        // File paths get a leading space when following a word char.
         if filtered.starts_with(['/', '~', '.']) {
             let line = &self.lines[self.cursor_line];
             let char_before = char_at(line, self.cursor_col.saturating_sub(1));
@@ -809,8 +737,6 @@ mod tests {
         );
     }
 
-    /// The session's Esc guard treats the parked-request window as an open
-    /// menu; a cancel there must stop the request from ever opening.
     #[test]
     fn cancel_clears_a_parked_request_before_it_opens() {
         let mut e = ed();
@@ -833,9 +759,6 @@ mod tests {
 
     #[test]
     fn picker_argument_context_requires_the_cursor_at_the_argument_end() {
-        // A cursor inside the argument would filter the picker on the head
-        // and drop the tail on accept, so the Tab interception only fires
-        // when the cursor sits at the argument's end.
         let mut e = ed();
         e.set_text("/model gp");
         assert_eq!(
@@ -851,9 +774,6 @@ mod tests {
         );
     }
 
-    /// Applying from the picker clears the editor, so draft text on a later
-    /// line must stop the Tab interception: opening the picker there would
-    /// silently discard the draft on apply.
     #[test]
     fn picker_argument_context_rejects_later_draft_lines() {
         let mut e = ed();
@@ -878,8 +798,6 @@ mod tests {
 
     #[test]
     fn tab_on_an_empty_prompt_is_a_noop() {
-        // Tab on an empty prompt must not open a completion menu: the forced
-        // pass would list the whole cwd, with no anchor token to complete.
         let mut e = ed();
         e.handle_input("tab");
         e.materialize_autocomplete();
@@ -898,8 +816,6 @@ mod tests {
         );
     }
 
-    /// An editor completing `@` tokens over a base holding the
-    /// `prime-agent/` directory with two children beside an unrelated file.
     fn at_editor() -> (tempfile::TempDir, Editor) {
         let base = tempfile::TempDir::new().expect("temp dir");
         std::fs::create_dir_all(base.path().join("prime-agent")).expect("mkdir");
@@ -915,8 +831,6 @@ mod tests {
         (base, e)
     }
 
-    /// The host loop's idle ticks until no request is parked and no
-    /// background search runs; the open menu's item values, if any.
     fn settled_menu(e: &mut Editor) -> Option<Vec<String>> {
         e.settle_autocomplete_search();
         e.autocomplete_state()
@@ -929,7 +843,6 @@ mod tests {
             "@prime-agent/a.rs".to_string(),
             "@prime-agent/b.rs".to_string(),
         ]);
-        // Tab on the open menu applies the directory item.
         let (_base, mut e) = at_editor();
         for ch in "@prime-ag".chars() {
             e.handle_input(&ch.to_string());
@@ -941,7 +854,6 @@ mod tests {
         e.handle_input("tab");
         assert_eq!(e.get_text(), "@prime-agent/");
         assert_eq!(settled_menu(&mut e), children);
-        // Tab before the menu opens applies the single match inline.
         let (_base, mut e) = at_editor();
         for ch in "@prime-ag".chars() {
             e.handle_input(&ch.to_string());

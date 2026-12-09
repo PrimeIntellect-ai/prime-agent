@@ -1,27 +1,13 @@
-//! Shared simple-stream option assembly.
-
 use crate::types::{
     Model, ModelThinkingLevel, SimpleStreamOptions, StreamOptions, ThinkingBudgets,
 };
 
-/// The default ceiling on requested output tokens (TS
-/// `DEFAULT_MAX_OUTPUT_TOKENS`): most catalog models advertise a far larger
-/// `maxTokens` than a turn needs, so requests are capped unless the value
-/// was configured explicitly.
 pub const REQUEST_MAX_TOKENS_CAP: u64 = 32_000;
 
-/// The smallest output budget a request may keep after clamping (TS `adjustMaxTokensForThinking`:
-/// `minOutputTokens`).
 pub const MIN_OUTPUT_TOKENS: u64 = 1_024;
 
-/// The smallest thinking budget accepted by budget-based thinking providers
-/// (Anthropic, Bedrock).
 pub const MIN_THINKING_TOKENS: u64 = 1_024;
 
-/// The default per-request output budget for a model (TS `resolveMaxTokens`):
-/// an explicitly configured `maxTokens` passes through unchanged; a catalog
-/// value is capped at [`REQUEST_MAX_TOKENS_CAP`]; `None` when the model
-/// declares no max output (providers that default server-side).
 #[must_use]
 pub fn default_request_max_tokens(model: &Model) -> Option<u64> {
     if model.max_tokens == 0 {
@@ -33,14 +19,6 @@ pub fn default_request_max_tokens(model: &Model) -> Option<u64> {
     Some(model.max_tokens.min(REQUEST_MAX_TOKENS_CAP))
 }
 
-/// Clamp a requested output budget to the model's advertised `maxTokens`
-/// ceiling (discussion #4104: `DeepSeek` models advertise 8 192 output
-/// tokens, and a request asking for more — the compaction summary's
-/// `0.8 × reserveTokens` budget, a pinned per-request budget — fails
-/// provider validation with a `HarnessError`). A model declaring no ceiling
-/// (`maxTokens` 0) leaves the request alone; a request below the ceiling
-/// is never raised, only an excessive one is lowered, so an explicitly
-/// configured `maxTokens` pin caps every request against the model.
 #[must_use]
 pub fn clamp_to_model_max_tokens(model: &Model, requested: u64) -> u64 {
     if model.max_tokens == 0 {
@@ -83,7 +61,6 @@ pub fn build_base_options(
     }
 }
 
-/// Clamp `xhigh`/`max` to `high` (mirrors `clampReasoning`).
 pub fn clamp_reasoning(effort: ModelThinkingLevel) -> ModelThinkingLevel {
     match effort {
         ModelThinkingLevel::Xhigh | ModelThinkingLevel::Max => ModelThinkingLevel::High,
@@ -91,10 +68,6 @@ pub fn clamp_reasoning(effort: ModelThinkingLevel) -> ModelThinkingLevel {
     }
 }
 
-/// Budget-based thinking token adjustment (mirrors `adjustMaxTokensForThinking`).
-///
-/// Returns an error mirroring the TS throw when there is not enough room for thinking tokens plus
-/// the response.
 pub fn adjust_max_tokens_for_thinking(
     base_max_tokens: u64,
     model_max_tokens: u64,
@@ -148,12 +121,6 @@ pub fn adjust_max_tokens_for_thinking(
     Ok((max_tokens, thinking_budget))
 }
 
-/// The `max_tokens` the provider will actually send for a request against `model` with this
-/// reasoning level: budget-folding providers (Anthropic and Bedrock models without adaptive
-/// thinking) add the level's thinking budget on top of the base per-request budget, capped at the
-/// model's declared max output ([`adjust_max_tokens_for_thinking`]); every other provider sends the
-/// base budget itself. Compaction thresholds must reserve this effective budget, or a request can
-/// claim `input + max_tokens > contextWindow` while the trigger still says "not due".
 #[must_use]
 pub fn effective_request_max_tokens(model: &Model, reasoning: ModelThinkingLevel) -> u64 {
     let base = default_request_max_tokens(model).unwrap_or(0);
@@ -164,8 +131,6 @@ pub fn effective_request_max_tokens(model: &Model, reasoning: ModelThinkingLevel
         crate::providers::anthropic::API_ANTHROPIC_MESSAGES => {
             !crate::providers::anthropic::supports_adaptive_thinking(&model.id)
         }
-        // The Bedrock fold runs only on Claude models without adaptive thinking
-        // (`streamSimpleBedrock`'s own gate).
         crate::providers::bedrock::API_BEDROCK_CONVERSE_STREAM => {
             crate::providers::bedrock::is_anthropic_claude_model(model)
                 && !crate::providers::bedrock::supports_adaptive_thinking(
@@ -212,8 +177,8 @@ mod tests {
 
     #[test]
     fn the_request_budget_caps_catalog_values_and_keeps_explicit_ones() {
-        // TS resolveMaxTokens: a catalog value above the ceiling clamps to 32000 — most catalog
-        // models advertise far more than a turn needs. The #755 fix: a configured value bypasses
+        // A catalog value above the ceiling clamps to 32000 — most catalog
+        // models advertise far more than a turn needs; a configured value bypasses
         // the ceiling — the reporter's models.json entry asking for 131072 arrives whole — and an
         // explicit 8000 stays 8000.
         for (entry, expected) in [
@@ -301,8 +266,6 @@ mod tests {
         use crate::providers::anthropic::API_ANTHROPIC_MESSAGES;
         use crate::providers::bedrock::API_BEDROCK_CONVERSE_STREAM;
 
-        // A non-adaptive Anthropic model: `high` folds 16_384 thinking tokens onto the 32_000 base
-        // budget (adjustMaxTokensForThinking).
         let anthropic = model(API_ANTHROPIC_MESSAGES, "claude-sonnet-4-5", 65_536);
         assert_eq!(
             effective_request_max_tokens(&anthropic, ModelThinkingLevel::Off),
@@ -316,7 +279,6 @@ mod tests {
             effective_request_max_tokens(&anthropic, ModelThinkingLevel::High),
             32_000 + 16_384
         );
-        // Non-adaptive Bedrock Claude models fold the same way; non-Claude Bedrock models do not.
         let bedrock_claude = model(
             API_BEDROCK_CONVERSE_STREAM,
             "anthropic.claude-sonnet-4-5-20250929-v1:0",
@@ -368,10 +330,9 @@ mod tests {
 
     #[test]
     fn a_per_request_max_tokens_wins_over_the_model_value_and_the_ceiling() {
-        // TS `buildBaseOptions`: a per-request `options.maxTokens` keeps
+        // A per-request `options.maxTokens` keeps
         // precedence over both the model's declared value and the default
-        // ceiling (the bypass #755's reporter observed, unchanged by the
-        // explicit-flag fix).
+        // ceiling.
         let openai = model("openai-completions", "gpt-x", 65_536);
         let options = SimpleStreamOptions {
             base: crate::types::StreamOptions {

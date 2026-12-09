@@ -1,11 +1,5 @@
-//! A final clean-stop reply with no visible text where an answer is owed
-//! gets one retry through the provider retry driver, then surfaces as the
-//! turn's error. A reply cut off at the output limit (`StopReason::Length`)
-//! settles cleanly without retrying.
-
 use super::*;
 
-/// The assistant rows one run settled.
 fn assistant_rows(events: &[EngineEvent]) -> Vec<serde_json::Value> {
     events
         .iter()
@@ -16,7 +10,6 @@ fn assistant_rows(events: &[EngineEvent]) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// One reply's joined text.
 fn text_of(message: &serde_json::Value) -> String {
     message["content"]
         .as_array()
@@ -29,7 +22,6 @@ fn text_of(message: &serde_json::Value) -> String {
         .unwrap_or_default()
 }
 
-/// The `(retry starts, retry end successes)` one run emitted.
 fn retry_events(events: &[EngineEvent]) -> (usize, Vec<bool>) {
     let starts = events
         .iter()
@@ -59,7 +51,6 @@ fn cut_off_while_thinking() -> serde_json::Value {
     })
 }
 
-/// Run one request through a fresh faux engine.
 fn run_request(
     script: &serde_json::Value,
     message: &str,
@@ -69,7 +60,6 @@ fn run_request(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = tempfile::TempDir::new().unwrap();
-    // A near-zero retry backoff keeps the multi-retry battery fast.
     std::fs::create_dir_all(dir.path().join("agent")).unwrap();
     std::fs::write(
         dir.path().join("agent").join("settings.json"),
@@ -140,8 +130,6 @@ fn a_silent_reply_to_a_user_prompt_retries_once_and_lands() {
 
 #[test]
 fn persistent_silent_replies_surface_the_turn_error() {
-    // A fifth queued reply would answer a fourth retry: the turn must end
-    // after exactly MAX_EMPTY_REPLY_RETRIES (3) retries.
     let events = run_request(
         &json!({
             "engine": "faux",
@@ -273,9 +261,6 @@ fn a_visible_answer_ends_the_turn_without_a_retry() {
     assert_eq!(events.last(), Some(&EngineEvent::Done(Ok(()))));
 }
 
-/// One faux-driven engine over its own tempdir with full settings,
-/// returned with its events so tests can read the engine's recorded
-/// turn state.
 fn run_request_with_settings(
     script: &serde_json::Value,
     message: &str,
@@ -284,9 +269,6 @@ fn run_request_with_settings(
     run_prompts_with_settings(script, std::slice::from_ref(&message), settings)
 }
 
-/// The multi-prompt form of [`run_request_with_settings`]: one admitted
-/// prompt per entry, the events of the LAST prompt returned (a seed turn
-/// first gives a later compaction pre-cut history to summarize).
 fn run_prompts_with_settings(
     script: &serde_json::Value,
     messages: &[&str],
@@ -345,7 +327,6 @@ fn run_prompts_with_settings(
     (engine, events)
 }
 
-/// The compaction events one run emitted.
 fn compaction_events(events: &[EngineEvent]) -> Vec<&serde_json::Value> {
     events
         .iter()
@@ -358,8 +339,6 @@ fn compaction_events(events: &[EngineEvent]) -> Vec<&serde_json::Value> {
         .collect()
 }
 
-/// The compaction events of one reason (the turn-boundary threshold arm
-/// may fire its own pair after the recovery).
 fn compaction_events_of<'a>(events: &'a [EngineEvent], reason: &str) -> Vec<&'a serde_json::Value> {
     compaction_events(events)
         .into_iter()
@@ -367,9 +346,6 @@ fn compaction_events_of<'a>(events: &'a [EngineEvent], reason: &str) -> Vec<&'a 
         .collect()
 }
 
-/// Compaction settings whose threshold arm stays silent below the
-/// window's half (the empty-reply arm owns the compaction), plus a
-/// near-zero retry backoff.
 fn empty_reply_settings() -> serde_json::Value {
     json!({
         "compaction": { "enabled": true, "reserveTokens": 1000, "keepRecentTokens": 10 },
@@ -603,10 +579,6 @@ fn a_normal_context_empty_reply_never_compacts() {
     assert_eq!(events.last(), Some(&EngineEvent::Done(Ok(()))));
 }
 
-/// Persistent empty replies on a bloated context still fail cleanly
-/// after the one compaction pass and the full retry budget — and the
-/// failure populates the summary's `lastError`, cleared by the next
-/// clean turn.
 #[test]
 fn persistent_bloated_empty_replies_fail_with_the_recorded_error() {
     let (engine, events) = run_prompts_with_settings(
@@ -619,8 +591,6 @@ fn persistent_bloated_empty_replies_fail_with_the_recorded_error() {
                 thinking_only_stop(),
                 thinking_only_stop(),
                 thinking_only_stop(),
-                // The clearing turn: one response for its pre-turn
-                // threshold compaction, one for the turn itself.
                 {"text": "the second summary"},
                 {"text": "the clean reply"}
             ]
@@ -631,7 +601,6 @@ fn persistent_bloated_empty_replies_fail_with_the_recorded_error() {
         ],
         &empty_reply_settings(),
     );
-    // One compaction pass only, never a second.
     let compactions = compaction_events_of(&events, "empty_reply");
     assert_eq!(
         compactions
@@ -651,8 +620,6 @@ fn persistent_bloated_empty_replies_fail_with_the_recorded_error() {
     assert_eq!(error, "The model ended its reply with no visible answer");
     assert!(at > 0);
 
-    // A subsequent clean turn clears it (its responses queued in the
-    // script above).
     let mut follow_up = Vec::new();
     engine.run_prompt(
         1,

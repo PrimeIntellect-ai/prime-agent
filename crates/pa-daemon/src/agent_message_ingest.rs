@@ -1,8 +1,3 @@
-//! The agent-message ingestion surface: the worker arms for
-//! `agent_messages_status`/`_pause`/`_resume`/`_clear`, plus the paused
-//! delivery gate. Deliberate deviation from TS: no per-sender rate bucket
-//! (the daemon's queue capacity bound is the enforced limit).
-
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{json, Value};
@@ -15,7 +10,6 @@ use pa_core::session_engine::agent_messaging::{
 use crate::protocol::{response_failure, response_success, DaemonResponse};
 use crate::worker::Worker;
 
-/// The worker's agent-message ingestion state: the pause flag.
 pub(crate) struct AgentMessageIngest {
     paused: AtomicBool,
 }
@@ -43,8 +37,6 @@ impl Default for AgentMessageIngest {
 }
 
 impl Worker {
-    /// The safety-status wire object (see the module note for the rate-limiter
-    /// deviation).
     fn agent_message_safety_status(&self) -> Value {
         json!({
             "paused": self.agent_messages.paused(),
@@ -55,7 +47,6 @@ impl Worker {
         })
     }
 
-    /// `agent_messages_status`: the safety status, no side effects.
     pub(crate) fn handle_agent_messages_status(&self) -> DaemonResponse {
         if let Err(response) = self.require_created("agent_messages_status") {
             return response;
@@ -83,7 +74,6 @@ impl Worker {
         )
     }
 
-    /// `agent_messages_resume`: clear the flag, answer the safety status.
     pub(crate) fn handle_agent_messages_resume(&self) -> DaemonResponse {
         if let Err(response) = self.require_created("agent_messages_resume") {
             return response;
@@ -106,8 +96,6 @@ impl Worker {
         response_success(None, "agent_messages_clear", Some(cleared))
     }
 
-    /// The delivery gate's paused check: the exact TS error string, surfaced
-    /// through `worker_deliver_message`.
     #[allow(clippy::result_large_err)]
     pub(crate) fn refuse_delivery_if_paused(&self) -> Result<(), DaemonResponse> {
         if self.agent_messages.paused() {
@@ -199,7 +187,6 @@ impl Worker {
         }
         crate::worker::clear_withdrawn_progress_note(&core, self.engine.as_ref());
         drop(core);
-        // The sweep may have settled the session: the verdict follows the remaining lanes.
         self.checkpoint_queue(crate::worker::QueueCheckpoint::Settle {
             operation: "queue_mutated",
         });
@@ -242,7 +229,6 @@ mod tests {
         worker
     }
 
-    /// A pause clears queued agent messages but keeps client prompts.
     #[tokio::test]
     async fn status_pause_resume_and_clear_match_ts_shapes() {
         let worker = created_worker().await;
@@ -260,7 +246,6 @@ mod tests {
             }))
         );
 
-        // One agent-message delivery and one client steer, both on the steering lane.
         let delivered = worker
             .dispatch(
                 "worker_deliver_message",
@@ -279,7 +264,6 @@ mod tests {
             )
             .await;
 
-        // Pause: the flag flips and the queued agent message is dropped; the client prompt stays.
         let paused = worker.dispatch("agent_messages_pause", &json!({})).await;
         assert!(paused.success);
         assert_eq!(paused.data.as_ref().unwrap()["paused"], json!(true));
@@ -293,7 +277,6 @@ mod tests {
             assert_eq!(texts, vec!["client text"]);
         }
 
-        // A delivery while paused answers the TS gate error.
         let refused = worker
             .dispatch(
                 "worker_deliver_message",
@@ -307,11 +290,9 @@ mod tests {
         assert!(!refused.success);
         assert_eq!(refused.error.as_deref(), Some("Agent messaging is paused"));
 
-        // Resume flips the flag back.
         let resumed = worker.dispatch("agent_messages_resume", &json!({})).await;
         assert_eq!(resumed.data.as_ref().unwrap()["paused"], json!(false));
 
-        // Clear answers the TS removed-prompts shape; the client prompt stays.
         let cleared = worker.dispatch("agent_messages_clear", &json!({})).await;
         assert!(cleared.success);
         assert_eq!(
@@ -345,7 +326,6 @@ mod tests {
             .await;
         assert!(delivered.success, "delivery failed: {delivered:?}");
         let cleared = worker.dispatch("agent_messages_clear", &json!({})).await;
-        // The removed text is the queued turn's prompt (TS `payload.text`).
         assert_eq!(
             cleared.data,
             Some(json!({

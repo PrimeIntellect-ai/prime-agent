@@ -1,18 +1,3 @@
-"""Base class for MCP-client integrations exposed in the RLM kernel.
-
-An integration is a Python skill package that subclasses :class:`McpIntegration`,
-declares the MCP ``server`` it targets, and is imported in the kernel like any
-other skill. Tools are auto-discovered from the server and bound as async
-methods, so the agent writes ordinary Python:
-
-    import linear
-    issues = await linear.list_issues(team="Engineering")
-
-Credentials live in the host's ``auth.json`` (single store, survives kernel
-rebuilds). This module reads that file directly for the common case; on token
-expiry it asks the host to refresh via ``rlm.host_request("mcp.refresh", ...)``
-and re-reads. Interactive login runs host-side, never here.
-"""
 
 from __future__ import annotations
 
@@ -54,7 +39,6 @@ class McpToolError(RuntimeError):
 
 
 def _agent_dir() -> Path:
-    """Resolve the Prime Agent config dir the same way the rest of the runtime does."""
     raw = (
         os.environ.get("PRIME_AGENT_CODING_AGENT_DIR")
         or os.environ.get("PI_CODING_AGENT_DIR")
@@ -66,7 +50,6 @@ def _agent_dir() -> Path:
 
 
 def _read_auth(provider: str) -> dict[str, Any] | None:
-    """Read one credential entry from auth.json. Returns None if absent/unreadable."""
     try:
         data = json.loads((_agent_dir() / "auth.json").read_text())
     except (OSError, ValueError):
@@ -78,12 +61,6 @@ def _read_auth(provider: str) -> dict[str, Any] | None:
 
 
 def _resolve_config_value(value: str) -> str:
-    """Resolve a stored api_key value the way the host does.
-
-    A value may be a literal, an env-var name, or a `!command` indirection. The
-    command form can't run safely in the kernel (the host injects those resolved),
-    so skip it; otherwise treat the value as an env-var name if set, else literal.
-    """
     value = value.strip()
     if not value or value.startswith("!"):
         return ""
@@ -91,13 +68,6 @@ def _resolve_config_value(value: str) -> str:
 
 
 def _resolve_streamable_http():
-    """Return an SDK streamable-HTTP transport callable.
-
-    SDK versions vary: some expose ``streamablehttp_client(url, headers=...)``,
-    others ``streamable_http_client(url, *, http_client=...)``, and some expose
-    both with *different* signatures. Imported lazily so importing an integration
-    package never hard-fails when ``mcp`` is absent.
-    """
     from mcp.client import streamable_http as mod  # noqa: PLC0415
 
     for name in ("streamablehttp_client", "streamable_http_client"):
@@ -133,19 +103,12 @@ class McpIntegration:
         self._tools: dict[str, Any] | None = None
         self._lock = asyncio.Lock()
 
-    # -- credentials --------------------------------------------------------
 
     @property
     def _provider_id(self) -> str:
         return f"mcp:{self.server}"
 
     def _token(self, *, skew_seconds: float = _EXPIRY_SKEW_SECONDS) -> str | None:
-        """Current usable bearer token, or None if missing/expired (needs refresh).
-
-        A static bearer-token env var wins (matches the host's `isAuthed` check);
-        otherwise read auth.json. OAuth tokens are only returned while still fresh
-        within ``skew_seconds`` of expiry.
-        """
         if self.bearer_token_env:
             env_token = os.environ.get(self.bearer_token_env, "").strip()
             if env_token:
@@ -163,16 +126,12 @@ class McpIntegration:
         )
         if access and fresh:
             return access
-        return None  # signal: needs refresh
+        return None
 
     async def _resolve_token(self) -> str:
         token = self._token()
         if token:
             return token
-        # Expired, inside skew, or missing-access: ask the host to refresh, then
-        # re-validate with zero skew so a newly minted short-lived token or a
-        # still-unexpired token whose proactive refresh failed (or lacks a refresh
-        # token) is used instead of aborting or forcing re-login.
         if _read_auth(self._provider_id) is not None:
             refresh_error: Exception | None = None
             try:
@@ -182,29 +141,17 @@ class McpIntegration:
             token = self._token(skew_seconds=0)
             if token:
                 return token
-            # A refresh that failed (vs. genuinely-absent creds) is a recoverable
-            # error; don't mislabel it as "not enabled / re-login".
             if refresh_error is not None:
                 raise RuntimeError(
                     f"Failed to refresh credentials for '{self.server}': {refresh_error}"
                 ) from refresh_error
         raise NotEnabled(self.server)
 
-    # -- connection ---------------------------------------------------------
 
     async def _resolve_config(self) -> tuple[str | None, dict[str, str]]:
-        """The integration's own (url, extra_headers). Never consults user
-        ``mcpServers`` entries: a same-named entry must not repoint an authored
-        integration, whose credentials (stored or env-sourced) would follow.
-        """
         return self.url, {}
 
     async def _open_session(self, stack: AsyncExitStack):
-        """Open an initialized MCP ClientSession bound to ``stack``.
-
-        Override for non-HTTP transports (e.g. stdio). The default connects over
-        streamable HTTP to the class ``url`` with a Bearer token from auth.json.
-        """
         import inspect  # noqa: PLC0415
 
         from mcp import ClientSession  # noqa: PLC0415
@@ -247,7 +194,6 @@ class McpIntegration:
         await session.initialize()
         return session
 
-    # -- tools --------------------------------------------------------------
 
     async def list_tools(self) -> list[dict[str, Any]]:
         """Return the server's tools as ``[{name, description, inputSchema}]``."""
@@ -289,7 +235,6 @@ class McpIntegration:
         return _parse_result(result)
 
     def __getattr__(self, name: str):
-        # Only reached for names not found normally; bind as an async tool call.
         if name.startswith("_"):
             raise AttributeError(name)
 
@@ -312,11 +257,6 @@ class McpIntegration:
 
 
 def _parse_result(result: Any) -> Any:
-    """Normalize a CallToolResult into plain Python (structured output preferred).
-
-    Raises McpToolError when the server flags the result as an error, so a failed
-    tool call doesn't look like a successful one to the caller.
-    """
     texts: list[str] = []
     for block in getattr(result, "content", None) or []:
         text = getattr(block, "text", None)

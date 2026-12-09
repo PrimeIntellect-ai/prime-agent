@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Focused checks for the binary verifier's evidence parsing and assertions."""
 import copy
 import json
 import unittest

@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Execute release workflow shell with local gh/aws fakes; never publish anything."""
 import hashlib
 import json
 import os
@@ -335,7 +334,6 @@ class PublicationTests(unittest.TestCase):
         self.assertTrue(deletes)
         self.assertTrue(all(i < upload for i in deletes))
         deleted_ids = [int(calls[i][-1].rsplit('/', 1)[1]) for i in deletes]
-        # Keeps target (beta.10), current (beta.9), and beta.8 (top 3); deletes beta.7 and 0.9.9-beta.17.
         self.assertEqual(deleted_ids, [10, 11, 20])
 
     def test_prune_failure_stops_upload_and_metadata(self):

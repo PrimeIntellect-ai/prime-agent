@@ -1,6 +1,3 @@
-//! The TS log-message regexes (src/cli/incident.ts) the classifier
-//! matches against, kept 1:1 with their TypeScript sources.
-
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -27,7 +24,6 @@ pub(super) static CRASH_LINE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:uncaught exception|unhandled rejection): (.+)$").expect("valid crash pattern")
 });
 
-/// Prefix-test form of [`CRASH_LINE`] (no capture of the message).
 pub(super) static CRASH_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:uncaught exception|unhandled rejection): ").expect("valid crash prefix")
 });

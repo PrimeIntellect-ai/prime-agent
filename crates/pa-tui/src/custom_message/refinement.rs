@@ -1,6 +1,3 @@
-//! The refinement-outcome row: decode and rendering of the applied-edit
-//! list with its -/+ change rows. The shared row types live in `super`.
-
 use super::render::{pad_with, spacer, text_rows};
 use super::{EditField, LabelPart, RefinementEditRow, RefinementOutcomeRow};
 use crate::chat::{ChatEntry, Detail, StatusKind};
@@ -10,8 +7,6 @@ use crate::width::{str_width, truncate_line, wrap_text};
 use crate::{Line, Span};
 use serde_json::Value;
 
-/// Summary + scope + applied-edit list; malformed payloads render the
-/// notice.
 pub(crate) fn refinement_outcome_entries(message: &Value, details: &Value) -> Vec<ChatEntry> {
     let summary = details.get("summary").and_then(Value::as_str);
     let scope_ok = matches!(
@@ -86,7 +81,6 @@ pub(crate) fn refinement_outcome_entries(message: &Value, details: &Value) -> Ve
     ))]
 }
 
-/// The outcome line over the applied edit list.
 fn refinement_outcome_line(
     edits: &[Value],
     applied: &[&Value],
@@ -132,8 +126,6 @@ fn refinement_outcome_line(
         .iter()
         .all(|edit| edit.get("kind").and_then(Value::as_str) == Some(first_kind));
     if same_kind {
-        // `memory` pluralizes to `memories`; mixed actions collapse to
-        // `changed`.
         let kind = if first_kind == "memory" {
             if count == 1 {
                 "memory".to_string()
@@ -162,7 +154,6 @@ fn refinement_outcome_line(
     format!("Harness refined \u{b7} {count} edits applied")
 }
 
-/// One edit; the edit's own scope, else the message scope.
 fn refinement_edit_row(edit: &Value, fallback_scope: &str) -> RefinementEditRow {
     let scope = edit
         .get("after")
@@ -216,7 +207,6 @@ fn refinement_edit_row(edit: &Value, fallback_scope: &str) -> RefinementEditRow 
     }
 }
 
-/// The editable harness fields shown per edit, in display order.
 const EDIT_FIELDS: [&str; 6] = [
     "title",
     "content",
@@ -226,8 +216,6 @@ const EDIT_FIELDS: [&str; 6] = [
     "metadata",
 ];
 
-/// Strings split on newlines, objects one JSON row, everything else no
-/// rows.
 fn field_value_lines(value: &Value) -> Vec<String> {
     match value {
         Value::String(text) => {
@@ -248,7 +236,6 @@ fn field_value_lines(value: &Value) -> Vec<String> {
     }
 }
 
-/// One entry's field rows.
 fn entry_field_rows(entry: &Value) -> Vec<EditField> {
     EDIT_FIELDS
         .iter()
@@ -276,8 +263,6 @@ fn key_title_case(key: &str) -> String {
     .to_string()
 }
 
-/// The edit fields for one edit: failed edits show before/proposed,
-/// updates show -/+ changes, create and delete show added/removed rows.
 fn edit_field_rows(edit: &Value) -> Vec<EditField> {
     let applied = edit.get("applied").and_then(Value::as_bool) == Some(true);
     let before = edit.get("before").filter(|v| v.is_object());
@@ -309,7 +294,6 @@ fn edit_field_rows(edit: &Value) -> Vec<EditField> {
         };
     }
     if let (Some(before), Some(after)) = (before, after) {
-        // One plain row per unchanged field, -/+ for changed ones.
         return EDIT_FIELDS
             .iter()
             .filter_map(|key| {
@@ -341,8 +325,6 @@ fn edit_field_rows(edit: &Value) -> Vec<EditField> {
     fields
         .into_iter()
         .map(|field| {
-            // Delete moves the value to the removed rows, create to the
-            // added rows — never both.
             let (removed, added) = if action == "delete" {
                 (field.value, Vec::new())
             } else if action == "create" {
@@ -362,15 +344,12 @@ fn edit_field_rows(edit: &Value) -> Vec<EditField> {
 mod layout;
 pub(crate) use layout::{count_refinement_outcome, render_refinement_outcome};
 
-/// One line-diff op over the field's removed/added values.
 enum DiffOp {
     Context(String),
     Removed(String),
     Added(String),
 }
 
-/// Longest-common-subsequence line diff: equal runs stay in order,
-/// removals come before the additions that replace them.
 fn line_diff(removed: &[String], added: &[String]) -> Vec<DiffOp> {
     let mut table = vec![vec![0usize; added.len() + 1]; removed.len() + 1];
     for (i, r) in removed.iter().enumerate().rev() {
@@ -418,7 +397,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    // Deliberate decomposed/non-NFC fixtures: the width engine measures the raw sequences.
     #[allow(clippy::unicode_not_nfc)]
     fn geometry_matches_refinement_rows() {
         let theme = theme();
@@ -542,7 +520,6 @@ mod tests {
         assert_eq!(row.edits[0].label[0].text, "Created");
         assert_eq!(row.edits[0].label[1].text, " local memory `mission`");
         assert_eq!(row.edits[0].reason.as_deref(), Some("durable"));
-        // Create edits show their value as added change rows.
         let field = &row.edits[0].fields[0];
         assert_eq!(field.label, "Title");
         assert_eq!(
@@ -550,8 +527,6 @@ mod tests {
             vec!["Mission".to_string()]
         );
 
-        // An outcome with no edits is valid and renders the `Harness
-        // unchanged` row.
         let empty = decoded(&json!({
             "role": "custom",
             "customType": REFINEMENT_OUTCOME_CUSTOM_TYPE,
@@ -564,7 +539,6 @@ mod tests {
         };
         assert_eq!(row.header, "Harness unchanged \u{b7} no edits applied");
 
-        // An unknown scope fails the envelope check and renders the notice.
         let malformed = decoded(&json!({
             "role": "custom",
             "customType": REFINEMENT_OUTCOME_CUSTOM_TYPE,
@@ -583,9 +557,7 @@ mod tests {
 
     #[test]
     fn refinement_outcome_lines_match_ts() {
-        // The header across the applied/total matrix.
         let edit = |applied: bool, kind: &str, action: &str| json!({ "action": action, "kind": kind, "id": "e", "applied": applied });
-        // Only the applied edits count against the total.
         let line = |edits: Vec<serde_json::Value>, rollback: bool| {
             let applied: Vec<&Value> = edits
                 .iter()
@@ -628,8 +600,6 @@ mod tests {
             ),
             "Harness rollback completed \u{b7} 2 edits applied"
         );
-        // Edits present but none applied: the operation-failed line,
-        // distinct from the empty-edit "unchanged" line.
         assert_eq!(
             line(vec![edit(false, "memory", "create")], false),
             "Harness refinement failed \u{b7} 0/1 edits applied"
@@ -666,7 +636,6 @@ mod tests {
             )
         );
         assert_eq!(flat(&rows[2]), " add a memory for the mission");
-        // The inset space is part of the styled text: one styled span.
         assert_eq!(
             rows[2],
             vec![Span::styled(
@@ -684,12 +653,7 @@ mod tests {
             meta: String::new(),
             edits: Vec::new(),
         };
-        // Collapsed: whitespace-collapsed and clamped to two lines at width 14, the second
-        // line keeps its ellipsis. `Detail::Details` expands edit diffs but not tool
-        // output, so the summary stays collapsed there too.
         let rows = render_refinement_outcome(&row, Detail::Overview, &theme(), 14);
-        // TS `Text(…, 1, 0)` wraps the header at content width 12, so the
-        // `◆ Harness refined` header spans rows[1..3] before the summary.
         assert_eq!(flat(&rows[1]).trim_end(), " \u{25c6} Harness");
         assert_eq!(flat(&rows[2]).trim_end(), " refined");
         assert_eq!(flat(&rows[3]), " one two three");
@@ -698,14 +662,11 @@ mod tests {
         assert!(rows
             .iter()
             .any(|r| flat(r) == " one two three four five six seven"));
-        // Expanded (`Detail::All`): the raw summary hangs on the branch grammar — the first
-        // row carries the dim `╰─ ` gutter, the newline-joined source rows the continuation indent.
         let rows = render_refinement_outcome(&row, Detail::All, &theme(), 60);
         assert_eq!(
             flat(&rows[2]),
             format!(" {}one   two", crate::branch::BRANCH_GUTTER)
         );
-        // The empty source-line segment renders as an indented blank row.
         assert_eq!(flat(&rows[3]), crate::branch::BRANCH_INDENT.to_string());
         assert_eq!(
             flat(&rows[4]),
@@ -751,9 +712,6 @@ mod tests {
             .iter()
             .map(|r| flat(r).trim_end().to_string())
             .collect();
-        // The expanded block hangs on the branch grammar: the meta row and every
-        // edit-section row sit on the continuation indent, each edit section's label row
-        // re-branches with the `\u{2570}\u{2500} ` gutter.
         let meta = text
             .iter()
             .position(|r| {

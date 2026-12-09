@@ -1,4 +1,3 @@
-//! The registry unit battery: catalog, auth filters, cache merges, headers.
 use super::*;
 use crate::auth::manager::{AuthStorage, NoOAuth};
 use crate::auth::types::AuthStorageData;
@@ -9,9 +8,6 @@ fn auth_with(data: &serde_json::Value) -> AuthStorage {
     AuthStorage::in_memory(&data, Arc::new(NoOAuth))
 }
 
-/// Like [`auth_with`] but with ambient `PRIME_API_KEY`/`PRIME_TEAM_ID`
-/// ignored: the stored credential is the only source, so credential
-/// tests are hermetic on boxes that carry Prime Inference env vars.
 fn auth_without_env(data: &serde_json::Value) -> AuthStorage {
     let data = AuthStorageData(data.as_object().cloned().unwrap_or_default());
     AuthStorage::in_memory_without_env(&data, Arc::new(NoOAuth))
@@ -34,10 +30,6 @@ fn in_memory_loads_built_in_catalog() {
     assert!(!registry.get_all().is_empty());
 }
 
-/// TS `755-configured-max-tokens.test.ts`: built-in catalog models stay
-/// unmarked when no override configures `maxTokens` — the default 32000
-/// ceiling keeps applying to them (901 of the catalog's models declare
-/// more than 32000 and their request size must not change).
 #[test]
 fn built_in_catalog_models_stay_unmarked() {
     let registry = ModelRegistry::in_memory(auth_with(&serde_json::json!({})));
@@ -55,8 +47,6 @@ fn available_filters_by_configured_auth() {
     }));
     let registry = ModelRegistry::in_memory(auth);
     assert!(registry.has_configured_auth(&model("m", "anthropic")));
-    // An unconfigured provider is auth-gated out; the name is deliberately
-    // obscure so ambient environment variables cannot authorize it.
     assert!(!registry.has_configured_auth(&model("m", "zz-no-provider")));
     let all = registry.get_all();
     let available = registry.get_available();
@@ -69,9 +59,6 @@ fn available_filters_by_configured_auth() {
 
 #[test]
 fn rlm_searchable_models_gate_one_stale_provider_across_its_models() {
-    // The per-provider status memo must answer every model of a provider
-    // with the same probe result: a stale provider's whole model list stays
-    // gated while a second authed provider keeps its models searchable.
     let mut auth = auth_without_env(&serde_json::json!({
         "anthropic": { "type": "api_key", "key": "sk-ant" },
         "openai": { "type": "api_key", "key": "sk-oai" }
@@ -81,9 +68,6 @@ fn rlm_searchable_models_gate_one_stale_provider_across_its_models() {
     let searchable = registry.get_rlm_searchable_models();
     assert!(searchable.iter().all(|model| model.provider != "anthropic"));
     assert!(searchable.iter().any(|model| model.provider == "openai"));
-    // `has_auth` is stale-aware (a marked credential is not
-    // "configured"), so the available set gates the stale provider's
-    // models too - the same semantics at the tip and with the memo.
     let available = registry.get_available();
     assert!(!available.iter().any(|model| model.provider == "anthropic"));
     assert!(available.iter().any(|model| model.provider == "openai"));
@@ -292,7 +276,6 @@ fn header_precedence_model_over_provider() {
         result.headers.as_ref().unwrap().get("X-Model").unwrap(),
         "model"
     );
-    // Request headers win over everything.
     let request = BTreeMap::from([("X-Model".to_string(), "request".to_string())]);
     let result = registry.get_api_key_and_headers(&m, Some(&request));
     assert_eq!(
@@ -314,10 +297,6 @@ fn live_scope_keyed_cache_merges_over_the_compiled_prime_inference_models() {
         } } }"#,
     )
     .unwrap();
-    // A live-catalog snapshot scoped to these credentials: one compiled
-    // model repriced, one new entry, well past the coverage floor so
-    // the build accepts it. The scope-keyed cache serves this scope's
-    // snapshot only; another credential never sees it.
     let auth = auth_without_env(&serde_json::json!({
         "prime-inference": { "type": "api_key", "key": "live-key",
             "primeTeam": { "teamId": "team-1", "name": "Team 1" } }
@@ -366,8 +345,6 @@ fn live_scope_keyed_cache_merges_over_the_compiled_prime_inference_models() {
     .unwrap();
     let mut registry = ModelRegistry::create(auth, &models_path);
     let all = registry.get_all().to_vec();
-    // The live repriced model replaced its compiled template (other
-    // providers may serve the same id; match the provider too).
     let repriced_model = all
         .iter()
         .find(|model| model.id == repriced.id && model.provider == "prime-inference")
@@ -428,8 +405,6 @@ fn a_missing_or_corrupt_cache_falls_back_to_the_bundled_catalog() {
 
 #[test]
 fn a_stored_copilot_credential_rewrites_its_models_base_url() {
-    // TS `githubCopilotOAuthProvider.modifyModels`: the token's
-    // proxy endpoint wins.
     let auth = auth_without_env(&serde_json::json!({
         "github-copilot": {
             "type": "oauth",
@@ -444,8 +419,6 @@ fn a_stored_copilot_credential_rewrites_its_models_base_url() {
         .find(|model| model.provider == "github-copilot")
         .expect("the copilot models render");
     assert_eq!(grok.base_url, "https://api.enterprise.githubcopilot.com");
-    // An enterprise credential without a proxy endpoint routes onto
-    // the enterprise API.
     let auth = auth_without_env(&serde_json::json!({
         "github-copilot": {
             "type": "oauth",
@@ -480,21 +453,13 @@ fn a_stored_xai_subscription_switches_its_models_onto_responses() {
         .expect("the xai model renders");
     assert_eq!(grok.api, "openai-responses");
     assert_eq!(grok.base_url, "https://api.x.ai/v1");
-    // The catalog's xai model is non-reasoning: "off" is the only
-    // supported level whatever the subscription map nulls (the
-    // helper answers the non-reasoning branch first).
     let supported = pa_types::ai::thinking_levels::get_supported_thinking_levels(grok);
     assert_eq!(supported, vec![ModelThinkingLevel::Off]);
-    // The compat is the shared-key-only object (TS
-    // `supportsLongCacheRetention: false`); the responses provider
-    // decodes it directly (its own test covers the decode).
     let compat = grok.compat.as_ref().expect("the compat rides the model");
     assert_eq!(
         compat.raw.get("supportsLongCacheRetention"),
         Some(&serde_json::json!(false))
     );
-    // The TS flow's explicit maps stay per model id (unit level;
-    // the offline catalog no longer carries those models).
     let map_46 = xai_subscription_thinking_map("grok-4.6");
     assert_eq!(map_46.get(&ModelThinkingLevel::Off), Some(&None));
     assert_eq!(
@@ -508,9 +473,6 @@ fn a_stored_xai_subscription_switches_its_models_onto_responses() {
     );
 }
 
-/// A model that already declares addressable levels keeps them under the
-/// subscription — a blanket replacement collapsed a thinking-capable route
-/// onto the all-null default arm (the `/effort` false refusal).
 #[test]
 fn a_subscription_model_keeps_its_own_thinking_level_map() {
     let mut grok = model("grok-build-0.1", "xai");
@@ -881,8 +843,6 @@ fn models_json_stub_inherits_built_in_limits_thinking_map_and_compat() {
         .unwrap(),
     );
 
-    // Stub entry matching verifiers' `{id, reasoning, input}` shape (omits
-    // contextWindow, maxTokens, thinkingLevelMap, compat) plus a new model.
     let parsed = load_custom_models(
         r#"{ "providers": { "openai": {
             "baseUrl": "http://127.0.0.1:8080/v1",
@@ -945,9 +905,6 @@ fn models_json_explicit_limits_and_compat_override_built_in() {
         .unwrap(),
     );
 
-    // Explicitly configuring 128_000 / 16_384 (matching the standalone default
-    // values) must still override the built-in entry, and model compat must
-    // merge on top of built-in compat.
     let parsed = load_custom_models(
         r#"{ "providers": { "openai": {
             "baseUrl": "http://127.0.0.1:8080/v1",

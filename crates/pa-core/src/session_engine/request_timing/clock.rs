@@ -1,14 +1,9 @@
-//! The per-request clock: the request identity + usage records, the
-//! outcome + timing state machine, and the phase entries' emit (TS
-//! `RequestTiming`).
-
 use super::{
     elapsed_ms, json, round_ms, Instant, Map, Mutex, PromptBuildTiming, RequestTimingLog,
     StreamRequestOptions, Value,
 };
 use pa_agent::types::Usage;
 
-/// Provider request identity fields shared by every phase entry.
 #[derive(Debug, Clone)]
 struct RequestInfo {
     model: String,
@@ -18,7 +13,6 @@ struct RequestInfo {
 }
 
 impl RequestInfo {
-    /// TS `identity()`: empty/absent fields are omitted.
     fn fields(&self) -> Map<String, Value> {
         let mut fields = Map::new();
         fields.insert("model".to_string(), json!(self.model));
@@ -35,7 +29,6 @@ impl RequestInfo {
     }
 }
 
-/// Final usage carried by the summary.
 #[derive(Debug, Clone, Copy)]
 struct TimingUsage {
     input: u64,
@@ -66,7 +59,6 @@ impl TimingUsage {
     }
 }
 
-/// The summary outcome ("done" | "aborted" | "failed").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Outcome {
     Done,
@@ -84,9 +76,6 @@ impl Outcome {
     }
 }
 
-/// Mutable phase clock for one provider request (TS `RequestTiming`);
-/// phase transitions are logged as they happen so a hung request shows
-/// the last completed phase in the live log.
 #[derive(Debug)]
 pub(super) struct RequestTiming {
     request_seq: u64,
@@ -137,7 +126,6 @@ impl RequestTiming {
         }
     }
 
-    /// request-sent: payload handed to the provider client.
     pub(super) fn mark_request_sent(&self) {
         let (phase_ms, total_ms) = {
             let now = Instant::now();
@@ -167,8 +155,6 @@ impl RequestTiming {
         self.emit("request timing", fields);
     }
 
-    /// Serialized request body size, measured before request-sent so its
-    /// cost lands in the client-side phase.
     pub(super) fn record_request_bytes(&self, request_bytes: Option<u64>) {
         self.inner
             .lock()
@@ -176,7 +162,6 @@ impl RequestTiming {
             .request_bytes = request_bytes;
     }
 
-    /// first-byte: HTTP response headers received (provider TTFB complete).
     pub(super) fn mark_first_byte(&self) {
         let (phase_ms, phase_from, total_ms, request_bytes) = {
             let now = Instant::now();
@@ -188,9 +173,6 @@ impl RequestTiming {
                 return;
             }
             inner.first_byte_at = Some(now);
-            // Without a request-sent timestamp (the provider never invoked
-            // the payload hook) the delta spans from prompt-built, not
-            // just the wire wait (TS `phaseFrom`).
             let (from, phase_from) = match inner.request_sent_at {
                 Some(sent) => (sent, None),
                 None => (
@@ -220,8 +202,6 @@ impl RequestTiming {
         self.emit("request timing", fields);
     }
 
-    /// first-content-token: first streamed content block (thinking/text/
-    /// toolcall), which clears the TUI Waiting state.
     pub(super) fn mark_first_token(&self) {
         let (phase_ms, total_ms) = {
             let now = Instant::now();
@@ -251,7 +231,6 @@ impl RequestTiming {
         self.emit("request timing", fields);
     }
 
-    /// stream-done: terminal event observed on the provider stream.
     pub(super) fn mark_stream_done(&self, stop_reason: String, error_message: Option<String>) {
         let mut inner = self
             .inner
@@ -262,8 +241,6 @@ impl RequestTiming {
         inner.stream_done_at = Some(Instant::now());
     }
 
-    /// Final usage from the completed assistant message; cache read/write
-    /// answers prompt-cache misses.
     pub(super) fn mark_usage(&self, usage: &Usage) {
         self.inner
             .lock()
@@ -271,8 +248,6 @@ impl RequestTiming {
             .usage = Some(TimingUsage::from(usage));
     }
 
-    /// Emit the summary with every known phase delta (TS `emitSummary`).
-    /// Safe to call once; later calls are ignored.
     pub(super) fn emit_summary(&self, outcome: Outcome) {
         let fields = {
             let mut inner = self
@@ -349,7 +324,6 @@ impl RequestTiming {
         self.log.info("request timing summary", fields);
     }
 
-    /// TS `emit`: phase entry with the request sequence and identity.
     fn emit(&self, msg: &str, mut fields: Map<String, Value>) {
         fields.insert("requestSeq".to_string(), json!(self.request_seq));
         for (key, value) in self.info.fields() {
@@ -358,7 +332,6 @@ impl RequestTiming {
         self.log.info(msg, fields);
     }
 
-    /// Elapsed since turn dispatch, when the dispatch seam ran.
     fn total_from_dispatch(&self, at: Instant) -> Option<f64> {
         self.dispatched_at
             .map(|dispatched| round_ms(elapsed_ms(dispatched, at)))

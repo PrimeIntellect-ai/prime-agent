@@ -1,18 +1,11 @@
-//! Session-hold refusal e2e: a create whose file's holder is a live FOREIGN
-//! process (the TypeScript product's daemon or workers, on the shared session
-//! store) rejects with the descriptive refusal and its typed wire info, and
-//! the daemon logs the conflict. Untyped create failures keep the wrap (control).
 #![allow(clippy::large_futures)]
-// 64-bit-only targets; the narrowing casts sit at bounded OS boundaries.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-// Fn length is a style gate, not correctness.
 #![allow(clippy::too_many_lines)]
-// API-shape opinions, not defects; the surfaces are deliberate.
 #![allow(
     clippy::unnecessary_wraps,
     clippy::zero_sized_map_values,
@@ -45,7 +38,6 @@ impl Drop for Daemon {
     }
 }
 
-// The timeout panic path cannot wait on the child; the test process exits and reaps it.
 #[allow(clippy::zombie_processes)]
 fn spawn_daemon(socket: &Path, agent_dir: &Path) -> Daemon {
     let mut command = Command::new(env!("CARGO_BIN_EXE_pa-daemon"));
@@ -181,17 +173,12 @@ fn create_session(client: &mut Client, request_id: &str, config: &Value) -> (Str
     (id, created)
 }
 
-/// A create over a file a live FOREIGN process holds (this test process stands in for the
-/// other product's worker) answers the session-hold refusal with the typed wire info.
 #[test]
 fn a_foreign_lease_holder_rejects_the_create_with_the_hold_refusal() {
     let dir = tempfile::TempDir::new().expect("temp dir");
     let socket = dir.path().join("daemon.sock");
     let agent_dir = dir.path().join("agent");
     std::fs::create_dir_all(&agent_dir).expect("agent dir");
-    // The sessions dir must exist before the create: on macOS a not-yet-existing
-    // parent canonicalizes differently than the existing file (the /var ->
-    // /private/var symlink), which breaks the kill path's append ownership.
     std::fs::create_dir_all(agent_dir.join("sessions")).expect("sessions dir");
     let _daemon = spawn_daemon(&socket, &agent_dir);
 
@@ -206,8 +193,6 @@ fn a_foreign_lease_holder_rejects_the_create_with_the_hold_refusal() {
     let (worker_id, _created) = create_session(&mut client, "c1", &create_config);
     let session_file = session_file_of(&mut client, &worker_id, "s1");
 
-    // The worker dies so no resident serves the file: the holder below is
-    // genuinely foreign to this daemon.
     client.send_command(
         "k1",
         &json!({ "type": "kill", "activeSessionId": worker_id }),
@@ -215,8 +200,6 @@ fn a_foreign_lease_holder_rejects_the_create_with_the_hold_refusal() {
     let killed = client.read_response("k1");
     assert_eq!(killed["success"], true, "kill failed: {killed}");
 
-    // The foreign holder: THIS test process takes the runtime lease, naming a known
-    // active session — the same record the TypeScript product's holder writes.
     std::env::set_var(pa_daemon::lease::SESSION_LEASES_ENABLED_ENV, "1");
     std::env::set_var(
         pa_daemon::lease::SESSION_LEASE_OWNER_ID_ENV,
@@ -263,8 +246,6 @@ fn a_foreign_lease_holder_rejects_the_create_with_the_hold_refusal() {
         error.contains("Session: foreign01ab3c"),
         "the footer names the session: {error}"
     );
-    // This test process runs a build of this product, so the holder classification
-    // reads as another Rust build, never the TypeScript product.
     assert!(
         error.starts_with("This session is currently open in another Rust build of Prime Agent"),
         "the holder is classified, not guessed: {error}"
@@ -278,8 +259,6 @@ fn a_foreign_lease_holder_rejects_the_create_with_the_hold_refusal() {
         "the typed rejection relays verbatim, never under the untyped wrap: {error}"
     );
 
-    // The typed wire info carries the raw fields (the TS `serializeDaemonError` shape)
-    // for clients that render or act on it.
     assert_eq!(
         rejected["errorInfo"]["code"], "session_already_active",
         "{rejected}"
@@ -298,8 +277,6 @@ fn a_foreign_lease_holder_rejects_the_create_with_the_hold_refusal() {
         "the wire info carries the canonical session path: {rejected}"
     );
 
-    // The daemon logs the detected conflict itself in the rotating log beside its
-    // socket.
     let log_path = pa_daemon::paths::daemon_log_path(&socket, &agent_dir);
     let log = std::fs::read_to_string(&log_path).unwrap_or_default();
     assert!(
@@ -315,8 +292,6 @@ fn a_foreign_lease_holder_rejects_the_create_with_the_hold_refusal() {
         "the daemon log carries the refusal: {log}"
     );
 
-    // An untyped create failure keeps the supervisor's wrap (the control): a
-    // corrupt session file fails inside the worker's open.
     let corrupt = dir.path().join("corrupt-session.jsonl");
     std::fs::write(&corrupt, "this is not session jsonl\n").expect("write corrupt file");
     client.send_command(

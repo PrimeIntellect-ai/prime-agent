@@ -1,12 +1,5 @@
-//! The one-shot daemon/worker event trackers: the `daemon event` and
-//! `model refused` surfaces the supervisor and model-allowlist seams call
-//! once per lifecycle event. Counts/categories only, never session
-//! payload (the module's privacy contract).
 use super::{base_properties, model_category, provider_category, TelemetryClient, Value};
 
-/// Track the supervision summary (`daemon event`, kind `summary`): the
-/// frequent supervision events of one window as `<kind>_count`
-/// properties. Kinds and counts only, never session payload.
 pub fn track_daemon_event_summary(
     client: &TelemetryClient,
     window_ms: u64,
@@ -28,9 +21,6 @@ pub fn track_daemon_event_summary(
     client.track("daemon event", properties);
 }
 
-/// Track a daemon model-allowlist refusal (`model refused`, schema v1): a daemon model
-/// resolution refused a model outside the settings `allowedModels` allowlist. Categories and
-/// surface only — never the refused selector, pattern content, or session payload.
 pub fn track_model_refused(
     client: &TelemetryClient,
     surface: &str,
@@ -47,9 +37,6 @@ pub fn track_model_refused(
     client.track("model refused", properties);
 }
 
-/// Track the boot descriptor-adoption pass's `daemon event` (schema v1, kind
-/// `worker_adoption`): the boot kind and per-outcome counts, never session payload.
-/// `skipped_idle` counts the dead descriptors the busy-evidence filter parked.
 pub fn track_worker_adoption(
     client: &TelemetryClient,
     boot: &str,
@@ -70,9 +57,6 @@ pub fn track_worker_adoption(
     client.track("daemon event", properties);
 }
 
-/// Track the live-catalog warm-up settle's `daemon event` (schema v1, kind
-/// `catalog_refresh`): how many models the resolved no-cold-start chain serves after the
-/// startup refresh. A count only, never model ids, credentials, or catalog payloads.
 pub fn track_catalog_refresh(client: &TelemetryClient, count: usize) {
     let mut properties = base_properties("daemon");
     properties.set("kind", Value::from("catalog_refresh"));
@@ -80,10 +64,6 @@ pub fn track_catalog_refresh(client: &TelemetryClient, count: usize) {
     client.track("daemon event", properties);
 }
 
-/// Track the abort supervision's terminal declaration (`daemon event`,
-/// schema v1, kind `compaction_abort_declared`): the supervisor declared
-/// a wedged worker's compaction aborted after its abort grace expired. A
-/// count only, never session payload.
 pub fn track_compaction_abort_declared(client: &TelemetryClient) {
     let mut properties = base_properties("daemon");
     properties.set("kind", Value::from("compaction_abort_declared"));
@@ -91,9 +71,6 @@ pub fn track_compaction_abort_declared(client: &TelemetryClient) {
     client.track("daemon event", properties);
 }
 
-/// Track the parent-death child close's `daemon event` (kind `worker_children_closed`):
-/// how many resident RLM children the supervisor stopped with a hard-killed parent worker.
-/// A count only, never session payload.
 pub fn track_worker_children_closed(client: &TelemetryClient, count: usize) {
     let mut properties = base_properties("daemon");
     properties.set("kind", Value::from("worker_children_closed"));

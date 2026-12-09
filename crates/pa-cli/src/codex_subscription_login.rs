@@ -1,9 +1,3 @@
-//! The Codex Subscription login: the browser authorization URL block, the
-//! manual paste racing the localhost callback, the token exchange, and the
-//! credential write under `openai-codex`, all through the inline auth panel.
-//! Cancellation (#2770): the pane marks the shared flag on exit; this flow
-//! checks it before the credential write.
-
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
@@ -59,8 +53,6 @@ impl CodexLoginUi for PanelCodexLoginUi {
     }
 }
 
-/// Run the flow, store the credential, and report the status; a
-/// cancelled surface stays silent.
 pub(crate) async fn run_codex_subscription_login(
     agent_dir: &Path,
     provider_name: &str,
@@ -78,7 +70,6 @@ pub(crate) async fn run_codex_subscription_login(
             ));
         }
     };
-    // The pane exited while the login ran: no credential write lands.
     if ui.is_cancelled() {
         return ProviderAuthOutcome::Cancelled;
     }
@@ -154,7 +145,6 @@ mod tests {
         fn on_manual_code_input(
             &self,
         ) -> Option<Pin<Box<dyn Future<Output = Option<String>> + Send>>> {
-            // A paste with no state echoes: the code is used as-is.
             Some(Box::pin(std::future::ready(Some(
                 "http://localhost:1455/auth/callback?code=abc".to_string(),
             ))))
@@ -235,7 +225,6 @@ mod tests {
             }
             other => panic!("expected the logged-in status, got {other:?}"),
         }
-        // The packaged `auth.json` wire shape, with its `accountId`.
         let document: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(agent.join("auth.json")).unwrap())
                 .unwrap();
@@ -243,7 +232,6 @@ mod tests {
         assert_eq!(stored["type"], "oauth");
         assert_eq!(stored["access"], account_jwt("acct-1"));
         assert_eq!(stored["refresh"], "r-1");
-        // The expiry is `now + expires_in * 1000`.
         let expires = stored["expires"].as_i64().expect("the expiry is numeric");
         assert!(
             expires >= before_ms + 3_600_000 && expires <= before_ms + 3_600_000 + 5_000,
@@ -277,7 +265,6 @@ mod tests {
         std::fs::create_dir_all(&agent).expect("agent dir");
         let http = token_http(&account_jwt("acct-1"));
         let ui = ScriptedUi::new();
-        // The pane exits right before the flow returns.
         ui.flag().store(true, Ordering::Relaxed);
         assert_eq!(
             run_codex_subscription_login(
@@ -319,7 +306,6 @@ mod tests {
         );
     }
 
-    /// Through the default provider integration.
     #[tokio::test]
     async fn the_stored_credential_round_trips_and_refreshes() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -328,15 +314,11 @@ mod tests {
         let http = token_http(&account_jwt("acct-1"));
         let ui = ScriptedUi::new();
         run_codex_subscription_login(&agent, "Codex", &http, &ui).await;
-        // An unexpired credential resolves its access token through the
-        // default integration (the daemon's path).
         let mut auth = AuthStorage::create(&agent);
         assert_eq!(
             auth.get_api_key("openai-codex"),
             Some(account_jwt("acct-1"))
         );
-        // An expired credential refreshes through the integration's
-        // scripted endpoint.
         let mut data = auth.get_all();
         if let Some(document) = data.0.get_mut("openai-codex") {
             document["expires"] = serde_json::json!(1);

@@ -1,4 +1,3 @@
-//! Compact-session tests.
 use super::*;
 use pa_types::ai::{AssistantMessage, UserContent};
 
@@ -46,8 +45,6 @@ fn session_with_turns(cwd: &std::path::Path, turns: usize) -> SessionManager {
     session
 }
 
-/// The faux provider with one scripted summarizer response. The faux
-/// seam is process-global, so every registration unregisters on drop.
 fn faux_registration() -> pa_ai::faux::FauxProviderRegistration {
     let registration =
         pa_ai::faux::register_faux_provider(pa_ai::faux::RegisterFauxProviderOptions {

@@ -1,13 +1,5 @@
-//! BUG 2: auto-background wake starvation. Every wake mechanism — the
-//! cell wake, its pending probe, and the run-stop probe — reads the
-//! steering lane alone, so a busy turn holding a sleeping cell must see
-//! an arriving user steer or a wakesCell notice on that lane, never
-//! parked on the follow-up lane where it starves until the cell settles.
-
 use super::*;
 
-/// A created worker over the faux agent engine (the engine that wires the
-/// worker's cell wake), with no runner started: rows stay queued.
 async fn faux_engine_worker(name: &str) -> (std::sync::Arc<Worker>, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("pa-worker-wake-{}-{name}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -36,10 +28,6 @@ async fn faux_engine_worker(name: &str) -> (std::sync::Arc<Worker>, std::path::P
     (worker, dir)
 }
 
-/// The busy-window user steer (the ACP adapter's wire shape after BUG 2's
-/// fix: `streamingBehavior: "steer"`) takes the steering lane and fires
-/// the cell wake, so a sleeping cell auto-backgrounds and the turn stops
-/// at its next boundary instead of starving the message.
 #[tokio::test]
 async fn a_busy_sessions_user_steer_takes_the_steering_lane_and_wakes_the_cell() {
     let (worker, dir) = faux_engine_worker("steer").await;
@@ -71,9 +59,6 @@ async fn a_busy_sessions_user_steer_takes_the_steering_lane_and_wakes_the_cell()
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A wakesCell kernel notice (the bash-completion shape) takes the
-/// steering lane and fires the cell wake while the session is busy — the
-/// inbox-routed arrival and the legacy full-row steer share the lane.
 #[tokio::test]
 async fn a_busy_sessions_wakes_cell_notice_takes_the_steering_lane_and_wakes() {
     let (worker, dir) = faux_engine_worker("notice").await;
@@ -83,8 +68,6 @@ async fn a_busy_sessions_wakes_cell_notice_takes_the_steering_lane_and_wakes() {
         .clone()
         .expect("the faux engine wires the worker cell wake");
     let mut wake = engine.cell_wake.subscribe();
-    // Drive the real `bash.completed` host handler: its sink admits the
-    // notice through the worker's lanes and fires the wake.
     let mut handlers = pa_core::kernel::shared::HostRequestHandlers::default();
     engine.register_kernel_notice_host_handlers(&mut handlers);
     let completion = handlers

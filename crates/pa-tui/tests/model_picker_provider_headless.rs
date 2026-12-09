@@ -1,7 +1,3 @@
-//! Headless e2e for the `/model` picker's current-model resolution across
-//! providers: with the session on `prime-inference/z-ai/glm-5.3` and the
-//! catalog listing the SAME id under openrouter too, the picker must
-//! resolve the session's OWN provider's entry, not the openrouter row.
 #![cfg(unix)]
 #![warn(clippy::allow_attributes_without_reason)]
 
@@ -19,8 +15,6 @@ use support::{
     Request,
 };
 
-/// One catalog model: the id `z-ai/glm-5.3` under a provider, with a provider-distinct name so the
-/// picker's rows identify by name.
 fn duplicate_id_model(provider: &str, name: &str) -> Model {
     serde_json::from_value(json!({
         "id": "z-ai/glm-5.3", "name": name, "api": "openai-completions", "provider": provider,
@@ -32,8 +26,6 @@ fn duplicate_id_model(provider: &str, name: &str) -> Model {
     .expect("mock model deserializes")
 }
 
-/// The catalog the daemon serves and the run opens with: openrouter's z-ai/glm-5.3 entry FIRST,
-/// prime-inference's second — the first-match order the id-only find resolved from before the fix.
 fn duplicate_id_catalog() -> Vec<Model> {
     vec![
         duplicate_id_model("openrouter", "GLM 5.3 Open"),
@@ -41,8 +33,6 @@ fn duplicate_id_catalog() -> Vec<Model> {
     ]
 }
 
-/// The mock supervisor: one attached session whose state reports `prime-inference/z-ai/glm-5.3`,
-/// serving the duplicate-id catalog to both the startup snapshot and the refresh.
 struct MockSupervisor {
     listener: UnixListener,
     catalog: Vec<Model>,
@@ -104,8 +94,6 @@ impl MockSupervisor {
         });
     }
 
-    /// The slim attach result: the state carries the current model identity — the id AND the
-    /// provider (`state.model.provider`).
     fn attach_data(id: &str) -> Value {
         let mut response = attach_response(id, "provider session");
         response["data"]["snapshot"]["state"]["model"] =
@@ -113,7 +101,6 @@ impl MockSupervisor {
         response
     }
 
-    /// The live session state: the same prime-inference model identity.
     fn state_data(id: &str, command: &str) -> Value {
         json!({
             "type": "response",
@@ -131,8 +118,6 @@ impl MockSupervisor {
 }
 
 fn options(socket: PathBuf, catalog: Vec<Model>) -> InteractiveOptions {
-    // The startup snapshot mirrors the daemon's `get_model_catalog` answer exactly: the background
-    // refresh can land before or after the picker opens; either snapshot must render the same rows.
     let mut configured_providers = std::collections::HashSet::new();
     configured_providers.insert("prime-inference".to_string());
     configured_providers.insert("openrouter".to_string());
@@ -159,8 +144,6 @@ fn run_plan(steps: Vec<HeadlessStep>) -> Vec<String> {
     outcome.frames
 }
 
-/// The operator's duplicate-id repro: the session runs `prime-inference/z-ai/glm-5.3`, the catalog
-/// lists the same id under openrouter FIRST — the prime-inference row carries `current`.
 #[test]
 fn the_picker_marks_the_sessions_own_provider_current() {
     let frames = run_plan(vec![

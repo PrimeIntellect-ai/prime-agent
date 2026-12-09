@@ -1,8 +1,3 @@
-//! The owned-session and worker-recovery surface: `complete_owned_session`
-//! stops the owned worker, `promote_owned_session` clears the owner so the
-//! session outlives its creating client, and `retry_worker` is the
-//! supervisor's manual recovery trigger (the worker never sees it).
-
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -16,12 +11,6 @@ use crate::registry::ResidentWorker;
 use crate::supervisor::{Supervisor, ROUTE_TIMEOUT_MS};
 
 impl Supervisor {
-    /// Resolve the resident a `retry_worker` targets: the direct match on
-    /// the root active session id or the root persisted session id, then
-    /// the generic selector resolution. This is the ONE descriptor-scan
-    /// primitive behind the owned-session arms, so the boot-reconciliation
-    /// quarantine fences HERE: a quarantined resident never matches, and
-    /// the refusal reads as the unknown session.
     async fn resolve_retry_target(&self, selector: &str) -> Result<Arc<ResidentWorker>, String> {
         for resident in self.registry.list().await {
             if resident.identity_quarantined() {
@@ -42,8 +31,6 @@ impl Supervisor {
         }
     }
 
-    /// `complete_owned_session`: the owner stops its session worker (the
-    /// TS ownership check, then `stopWorker`).
     pub(crate) async fn handle_complete_owned_session(
         self: &Arc<Self>,
         command: &DaemonCommand,
@@ -69,10 +56,6 @@ impl Supervisor {
                 "Session is not owned by this client",
             );
         }
-        // TS `stopWorker`: the owned stop tears the worker down; the
-        // ephemeral schedule cancel rides `stop_worker` itself. The stop's
-        // durable intent persists before the worker is told, and a persist
-        // failure fails the owned stop.
         if let Err(error) = self.stop_worker(&resident).await {
             return Self::owned_failure(
                 command_id,
@@ -90,8 +73,6 @@ impl Supervisor {
         )
     }
 
-    /// `promote_owned_session`: the owner clears the ownership so the
-    /// session outlives its creating client (TS `promoteOwnedWorker`).
     pub(crate) async fn handle_promote_owned_session(
         self: &Arc<Self>,
         command: &DaemonCommand,
@@ -114,21 +95,16 @@ impl Supervisor {
             match descriptor.owner_client_id.clone() {
                 Some(owner) if owner == effective_client_id => {
                     descriptor.owner_client_id = None;
-                    // The promotion marker (TS `promotedOwnerClientId`): a
-                    // repeat promote by the same client stays a no-op.
                     descriptor
                         .rest
                         .insert("promotedOwnerClientId".to_string(), json!(owner));
                     if let Err(error) = persist_worker(&resident.descriptor_path, &descriptor) {
                         return Self::owned_failure(command_id, type_name, &error.to_string());
                     }
-                    // The promotion clear (TS `promoteOwnedWorker`).
                     resident.clear_launch_env();
                     true
                 }
                 None => {
-                    // Already promoted: a repeat by the promoting client is
-                    // a no-op, anyone else never owned it.
                     descriptor
                         .rest
                         .get("promotedOwnerClientId")
@@ -145,7 +121,6 @@ impl Supervisor {
                 "Session is not owned by this client",
             );
         }
-        // The fresh public summary (TS `publicSummary`).
         let summary = self.retry_summary(&resident).await;
         (
             vec![response_line(&response_success(
@@ -157,10 +132,6 @@ impl Supervisor {
         )
     }
 
-    /// `retry_worker`: the supervisor's manual recovery trigger (TS
-    /// supervisor arm - the worker never sees it): clear the stop
-    /// markers, reconnect or relaunch the worker, and answer the
-    /// session's summary (`data: null` when none can be read).
     pub(crate) async fn handle_retry_worker(
         self: &Arc<Self>,
         command: &DaemonCommand,
@@ -178,8 +149,6 @@ impl Supervisor {
             Ok(resident) => resident,
             Err(error) => return Self::owned_failure(command_id, type_name, &error),
         };
-        // The client access gate (TS `assertWorkerAccessibleToClient`): a
-        // worker another client owns is invisible through this selector.
         {
             let descriptor = resident.descriptor.lock().await;
             if let Some(owner) = descriptor.owner_client_id.as_deref() {
@@ -215,21 +184,13 @@ impl Supervisor {
         };
         let connected = resident.route_state().connected;
         if connected {
-            // A live worker's recovery is the marker reset itself: the
-            // connection answers the lifecycle (TS `effectiveWorkerState`
-            // reports a ready, connected worker as ready).
             let mut descriptor = resident.descriptor.lock().await;
             descriptor.lifecycle = DaemonWorkerLifecycle::Ready;
             let _ = persist_worker(&resident.descriptor_path, &descriptor);
         } else {
-            // Retire the crash watch before anything awaits: past its backoff it would
-            // relaunch a second worker beside this one.
             resident
                 .monitor_epoch
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            // The retired watch may not have reached its crash bookkeeping: the dead
-            // parent's resident children close before the replacement, as the crash
-            // path closes them.
             self.close_children_of_dead_parent(&resident).await;
             if let Err(error) = self.relaunch_supervised(&resident).await {
                 return Self::owned_failure(
@@ -258,8 +219,6 @@ impl Supervisor {
         )
     }
 
-    /// The worker's current summary via `get_state` (`None` when the
-    /// worker cannot answer - the TS arm answers `data: null` then).
     async fn retry_summary(&self, resident: &Arc<ResidentWorker>) -> Option<Value> {
         match self
             .route_command_typed(
@@ -300,8 +259,6 @@ mod tests {
     use crate::supervisor::Supervisor;
     use crate::supervisor_roster::WorkerRosterDelta;
 
-    /// One supervisor with one registered resident whose persisted identity
-    /// (`s0` / `s0.jsonl`) the quarantine fence must never serve.
     async fn supervisor_with_stale_identity(dir: &std::path::Path) -> Arc<Supervisor> {
         let supervisor = Arc::new(
             Supervisor::new(crate::supervisor::SupervisorOptions {
@@ -339,11 +296,6 @@ mod tests {
         supervisor
     }
 
-    /// The boot-reconciliation quarantine fences the owned-session scan:
-    /// the address OR the OLD durable id never reaches the unreconciled
-    /// worker; the live word (the worker's own roster push) reconciles
-    /// the identity and the scan serves again — on the reconciled
-    /// identity only.
     #[tokio::test]
     async fn the_owned_session_scan_refuses_a_quarantined_identity() {
         let dir = std::env::temp_dir().join(format!("pa-own-{}", uuid::Uuid::new_v4()));
@@ -361,8 +313,6 @@ mod tests {
             "the stale persisted durable id never reaches the worker"
         );
 
-        // The live word: the worker's own roster push (no command
-        // channel involved) reconciles the identity onto sA.
         let summary = json!({
             "id": "w-a",
             "lifecycle": "live",
@@ -395,8 +345,6 @@ mod tests {
             .await;
         assert!(response.success, "the delta applied: {response:?}");
 
-        // The scan serves again: the address resolves, the OLD durable id
-        // never does.
         let resolved = supervisor
             .resolve_retry_target("w-a")
             .await

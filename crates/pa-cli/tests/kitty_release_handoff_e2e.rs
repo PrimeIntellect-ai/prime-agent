@@ -1,5 +1,3 @@
-// large_futures: stack futures on hot paths by design. too_many_lines: style gate
-// only. Casts: 64-bit targets; narrowing sits at bounded OS/protocol boundaries.
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -8,11 +6,6 @@
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-
-//! Real-pty e2e for the kitty key-release contract around the chat->agents
-//! handoff (the `enhanced_keys` drain): the LEFT press's companion release is
-//! in flight during the teardown, and later releases arrive on the adopting
-//! surface — none may become user-visible input; the exit pops the flags.
 #![cfg(unix)]
 
 use std::io::{BufRead, Read, Write};
@@ -31,36 +24,24 @@ use pa_tui::interactive::{
     run_interactive, InteractiveOptions, ModelSelection, SessionSelection, UiMode,
 };
 
-/// The kitty flags push the app writes when armed (flags `1|2|4`, TS `ProcessTerminal`).
 const KITTY_FLAGS_PUSH: &[u8] = b"\x1b[>7u";
-/// The kitty flags pop every teardown writes.
 const KITTY_FLAGS_POP: &[u8] = b"\x1b[<u";
-/// The probe's capability query (flags query followed by the DA1 query).
 const KITTY_QUERY: &[u8] = b"\x1b[?u";
-/// The harness's answer: flags `1|2|4` supported, then primary device attributes.
 const KITTY_ANSWER: &[u8] = b"\x1b[?7u\x1b[?62;c";
-/// The kitty CSI-u release of the LEFT arrow (key 57417, event type 3): the
-/// companion of the handoff-triggering press, injected around the teardown.
 const LEFT_RELEASE: &[u8] = b"\x1b[57417;1:3u";
-/// Releases of the Up/Down arrows and `a`: late arrivals on the adopting surface.
 const UP_RELEASE: &[u8] = b"\x1b[57419;1:3u";
 const DOWN_RELEASE: &[u8] = b"\x1b[57420;1:3u";
 const A_RELEASE: &[u8] = b"\x1b[97;1:3u";
-/// The alt-screen leave (the real-exit restore tail).
 const ALT_SCREEN_LEAVE: &[u8] = b"\x1b[?1049l";
 
-/// Set (with the socket path) only when re-executed as the product-under-test.
 const CHILD_SOCKET_ENV: &str = "PA_KITTY_CHILD_SOCKET";
 
-/// The child half of the e2e: runs the real chat surface against the mock
-/// supervisor, then hands off like the CLI composition (a plain `cargo test` passes).
 #[test]
 fn kitty_child_mode() {
     let Ok(socket) = std::env::var(CHILD_SOCKET_ENV) else {
         return;
     };
     let options = child_options(PathBuf::from(socket));
-    // A current-thread runtime keeps the child's thread count down.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -69,7 +50,6 @@ fn kitty_child_mode() {
         let outcome = run_interactive(options.clone(), UiMode::Terminal)
             .await
             .expect("the chat surface ran");
-        // TS `main.ts`'s agents-back arm: hand the terminal to the agents view.
         if outcome.return_to_agents_view {
             let anchor = (!outcome.session_id.is_empty()).then(|| outcome.session_id.clone());
             let view_options = AgentsViewOptions {
@@ -106,7 +86,6 @@ fn kitty_child_mode() {
     });
 }
 
-/// The pty harnesses serialize: concurrent process-group signals and raw ptys flake on shared CPUs.
 static HARNESS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]
@@ -117,15 +96,12 @@ fn releases_around_the_handoff_never_become_visible() {
     };
     let mut harness = HandoffHarness::start();
 
-    // Answer the probe like a kitty terminal; require the flags push (the arm proof).
     harness.wait_from_start(KITTY_QUERY, "the kitty capability query");
     harness.write(KITTY_ANSWER);
     harness.wait_from_start(KITTY_FLAGS_PUSH, "the kitty flags push");
 
     harness.wait_from_start(b"row 0", "the attach snapshot rendered");
 
-    // The handoff: the LEFT press with its release injected in flight — the exact
-    // window the teardown drain guards. The view must mount regardless.
     let mark_left = harness.mark();
     harness.write(b"\x1b[D");
     harness.write(LEFT_RELEASE);
@@ -135,8 +111,6 @@ fn releases_around_the_handoff_never_become_visible() {
         "the child survived the handoff with an in-flight release"
     );
 
-    // Late releases on the adopting surface drop at dispatch (TS tui.ts). The
-    // settle window keeps the assert away from the mount's trailing paints.
     harness.drain_until_quiet(40);
     let mark_late = harness.mark();
     harness.write(UP_RELEASE);
@@ -150,8 +124,6 @@ fn releases_around_the_handoff_never_become_visible() {
         after_late.len()
     );
 
-    // A real press still works: the search editor repaints on input. The frame
-    // paints styled cells one at a time, so the needle is the painted `z` cell.
     let mark_query = harness.mark();
     harness.write(b"zz");
     harness.wait_from(mark_query, b"z", "the search editor repaints");
@@ -183,8 +155,6 @@ fn releases_around_the_handoff_never_become_visible() {
         last_pop > last_push,
         "the stream's last kitty-mode write is a push at {last_push} after          the last pop at {last_pop} — the exit left CSI-u reporting armed"
     );
-    // No release bytes echo back after the alt-screen leave: the exit consumed
-    // them through the drain, and the restore handed a quiet terminal to the shell.
     let leave = find_subsequence_last(&stream, ALT_SCREEN_LEAVE)
         .expect("the alt-screen leave is in the stream");
     assert!(
@@ -199,10 +169,8 @@ fn releases_around_the_handoff_never_become_visible() {
     harness.finish();
 }
 
-/// One pty-backed product child plus the mock supervisor it attaches to.
 struct HandoffHarness {
     child: Child,
-    /// The mock-supervisor server thread's join handle (exits with the child's connection).
     _server: std::thread::JoinHandle<()>,
     master: PtyReader,
 }
@@ -226,8 +194,6 @@ impl HandoffHarness {
         .expect("open pty");
 
         let child = spawn_child(&socket, &pty.slave);
-        // Leak the temp dir's socket path on purpose: the child needs it, and the
-        // whole tree dies with the child at teardown.
         std::mem::forget(dir);
         HandoffHarness {
             child,
@@ -297,7 +263,6 @@ impl Drop for HandoffHarness {
     }
 }
 
-/// Non-blocking reader over the pty master, collecting the child's byte stream.
 struct PtyReader {
     file: std::fs::File,
     output: Vec<u8>,
@@ -321,8 +286,6 @@ impl PtyReader {
         self.file.write_all(payload).expect("write to the pty");
     }
 
-    /// Drain until quiet for `quiet_polls` polls: a settle window keeps every
-    /// later byte (the pty driver drops writes on a full kernel buffer).
     fn drain_until_quiet(&mut self, quiet_polls: usize) {
         let mut quiet = 0;
         while quiet < quiet_polls {
@@ -338,7 +301,6 @@ impl PtyReader {
         }
     }
 
-    /// Drain until the needle appears since the mark (bounded by a generous deadline).
     fn wait_from(&mut self, mark: usize, needle: &[u8], what: &str) {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -386,8 +348,6 @@ fn find_subsequence_last(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .map(|at| haystack.len() - at - needle.len())
 }
 
-/// A child of this very binary, re-executed with the pty as its CONTROLLING
-/// terminal (`setsid` + `TIOCSCTTY`): raw-mode and event reads go through `/dev/tty`.
 fn spawn_child(socket: &Path, slave: &OwnedFd) -> Child {
     // Runs between fork and exec: become a session leader and claim the pty slave.
     fn claim_controlling_tty(fd: i32) -> std::io::Result<()> {
@@ -460,7 +420,6 @@ fn child_options(socket: PathBuf) -> InteractiveOptions {
     }
 }
 
-/// One attached session behind a mock supervisor socket (the family's frame contract).
 struct MockSupervisor {
     listener: std::os::unix::net::UnixListener,
 }
@@ -472,8 +431,6 @@ impl MockSupervisor {
         }
     }
 
-    /// One listener, every connection served in turn: the handoff opens a second
-    /// connection, which a single-accept mock would refuse.
     fn serve(self) {
         for stream in self.listener.incoming() {
             match stream {

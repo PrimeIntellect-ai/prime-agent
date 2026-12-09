@@ -1,14 +1,3 @@
-//! The `factory_activity` worker arm: the `/factory` view's daemon lane.
-
-//! One session-addressed command reaches this session's kernel factory
-//! executor (the bridge registered by the pa-core session engine): the
-//! payload's `action` rides the out-of-band kernel frame, and the kernel's
-//! reply returns verbatim (the run registry stays kernel-owned); the
-//! unscoped graph also carries the session's stored spec count. The
-//! `run` action's model preflight (the allowlist pin, request auth)
-//! happens in the session engine before the frame — a doomed run fails
-//! before any child spawns.
-
 use std::path::Path;
 
 use serde_json::{json, Value};
@@ -40,10 +29,6 @@ pub(crate) fn stored_factory_spec_count(session_artifact_dir: &Path) -> usize {
     })
 }
 
-/// The capabilities a hello advertises: the default set, minus the
-/// `factory_activity` lane while the factory stays disabled (the opt-in
-/// gate; the settings read is fresh per connection, so a `/factory on`
-/// toggle surfaces on the next client start).
 pub(crate) fn advertised_server_capabilities(agent_dir: &Path) -> Vec<String> {
     let mut capabilities = crate::protocol::default_server_capabilities();
     if !factory_lane_enabled(agent_dir) {
@@ -53,11 +38,6 @@ pub(crate) fn advertised_server_capabilities(agent_dir: &Path) -> Vec<String> {
 }
 
 impl Worker {
-    /// `factory_activity`: one factory action over this session's kernel.
-    /// The arm mirrors `handle_kernel_bash_activity`: the engine owns the
-    /// kernel scope, and a missing session answers with the same "Kernel
-    /// is not running" refusal — except the unscoped graph, which still
-    /// answers the session's stored specs.
     pub(crate) async fn handle_factory_activity(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("factory_activity") {
             return response;
@@ -124,10 +104,6 @@ impl Worker {
                 pa_types::daemon::KERNEL_NOT_RUNNING_MESSAGE
             )),
         };
-        // The unscoped graph (the dock's and the agents view's poll) and
-        // the overview's arming-free peek both list runs: a live session
-        // without a kernel (not booted yet, or passivated) answers them
-        // with no runs instead of the refusal.
         let lists_runs =
             matches!(action.as_str(), "graph" | "peek") && run_id.is_none() && spec_id.is_none();
         let reply = match reply {
@@ -141,8 +117,6 @@ impl Worker {
         };
         match reply {
             Ok(mut result) => {
-                // The graph (the dock's and the agents view's poll) also
-                // carries the session's stored specs: durable harness entries.
                 if action == "graph" && run_id.is_none() && spec_id.is_none() {
                     match self.stored_factory_specs().await {
                         Ok(count) => result["factorySpecs"] = json!(count),
@@ -162,7 +136,6 @@ impl Worker {
         }
     }
 
-    /// This session's stored factory specs; an in-memory session has none.
     async fn stored_factory_specs(&self) -> anyhow::Result<usize> {
         let artifacts = {
             let core = self
@@ -173,8 +146,6 @@ impl Worker {
                 crate::scheduled_jobs::session_artifact_dir(&store.path, store.session_id())
             })
         };
-        // Harness files may live on slow storage. Keep reads and JSON parsing
-        // off the async executor used by the worker's dispatch loop.
         tokio::task::spawn_blocking(move || {
             artifacts.as_deref().map_or(0, stored_factory_spec_count)
         })
@@ -187,9 +158,6 @@ impl Worker {
 mod tests {
     use super::*;
 
-    /// A live session without a kernel (not booted yet, or passivated) still answers the unscoped
-    /// graph: no runs, and its own stored specs from its local harness store — never the global
-    /// store's.
     #[tokio::test]
     async fn a_live_session_without_a_kernel_answers_its_stored_specs() {
         let dir = tempfile::TempDir::new().expect("temp dir");
@@ -333,7 +301,6 @@ mod tests {
         let _ = worker.dispatch("kill", &serde_json::json!({})).await;
     }
 
-    /// The opt-in default: no settings file, no factory lane.
     #[test]
     fn the_factory_lane_stays_unadvertised_until_enabled() {
         let dir = tempfile::TempDir::new().expect("temp dir");
@@ -348,8 +315,6 @@ mod tests {
             "the default factory gate stays off: {disabled:?}"
         );
 
-        // `/factory on` persists `factory.enabled` in the settings file —
-        // the exact shared key the lane advertisement reads.
         let settings = serde_json::json!({ "factory": { "enabled": true } });
         std::fs::write(
             agent_dir.join("settings.json"),
@@ -364,8 +329,6 @@ mod tests {
             "the enabled factory advertises its lane: {enabled:?}"
         );
 
-        // `/factory off` re-reads as disabled: the lane leaves the
-        // advertisement again.
         let off = serde_json::json!({ "factory": { "enabled": false } });
         std::fs::write(
             agent_dir.join("settings.json"),

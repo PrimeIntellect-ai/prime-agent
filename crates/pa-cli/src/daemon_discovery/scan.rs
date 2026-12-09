@@ -1,24 +1,14 @@
-//! OS-level daemon discovery scans: the listening-socket census (`ss` on
-//! Linux, `lsof` on macOS), the pid census, and uptime enrichment. Parsing
-//! is pure and unit-tested against the exact tool output shapes; the process
-//! spawning is Unix-only (Windows daemons live on one named pipe per machine).
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::{state_root_matches, DaemonStateRoot, DiscoveredDaemonProcess};
 
-/// Linux comm names (and thus the process name `ss` reports) cap at 15 chars.
 const MAX_COMM_LENGTH: usize = 15;
 
-/// True when an `ss`/`ps`-reported process name is this product: the exact
-/// app name, or its 15-char comm truncation.
 fn process_name_matches(name: &str, app_name: &str) -> bool {
     name == app_name || app_name.get(..MAX_COMM_LENGTH) == Some(name)
 }
 
-/// Lexical socket identity: the absolute path, without requiring the
-/// socket to exist.
 fn normalize_socket_path(path: &str) -> PathBuf {
     let absolute = Path::new(path);
     if absolute.is_absolute() {
@@ -30,8 +20,6 @@ fn normalize_socket_path(path: &str) -> PathBuf {
     }
 }
 
-/// Parse `ss -lxp` output into the product daemons listening on unix sockets:
-/// LISTEN rows with a socket path and an owner named like the app.
 pub(crate) fn parse_ss_listeners(stdout: &str, app_name: &str) -> Vec<DiscoveredDaemonProcess> {
     let mut daemons = Vec::new();
     for line in stdout.split('\n') {
@@ -58,7 +46,6 @@ pub(crate) fn parse_ss_listeners(stdout: &str, app_name: &str) -> Vec<Discovered
     daemons
 }
 
-/// `users:(("name",pid=123,...))` — the first owner of a listening socket.
 fn ss_listener_owner(line: &str) -> Option<(&str, u32)> {
     let marker = line.find("users:((\"")?;
     let rest = &line[marker + "users:((\"".len()..];
@@ -70,8 +57,6 @@ fn ss_listener_owner(line: &str) -> Option<(&str, u32)> {
     Some((name, pid))
 }
 
-/// Parse `lsof -nP -F pn -U` output into listening unix socket owners,
-/// one per (pid, socket) pair.
 pub(crate) fn parse_lsof_listeners(stdout: &str) -> Vec<DiscoveredDaemonProcess> {
     let mut daemons = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -98,8 +83,6 @@ pub(crate) fn parse_lsof_listeners(stdout: &str) -> Vec<DiscoveredDaemonProcess>
     daemons
 }
 
-/// Parse `ps -axo pid=,comm=,args=` output into pids whose command or
-/// argv0 names this product.
 pub(crate) fn parse_prime_agent_process_ids(stdout: &str, app_name: &str) -> Vec<u32> {
     let mut pids = Vec::new();
     for line in stdout.split('\n') {
@@ -130,7 +113,6 @@ pub(crate) fn parse_prime_agent_process_ids(stdout: &str, app_name: &str) -> Vec
     pids
 }
 
-/// Parse `ps -o pid=,etimes=` output into a pid → uptime-seconds map.
 pub(crate) fn parse_ps_etimes(stdout: &str) -> HashMap<u32, u64> {
     let mut uptimes = HashMap::new();
     for line in stdout.split('\n') {
@@ -146,8 +128,6 @@ pub(crate) fn parse_ps_etimes(stdout: &str) -> HashMap<u32, u64> {
     uptimes
 }
 
-/// Run one command, capturing stdout; a missing tool or failure yields
-/// `None`.
 fn capture_stdout(program: &str, args: &[&str]) -> Option<String> {
     let output = std::process::Command::new(program)
         .args(args)
@@ -173,12 +153,6 @@ pub(crate) fn merge_discovered(
     by_identity.into_values().collect()
 }
 
-/// Parse `/proc/net/unix` rows into (inode, path) pairs for *listening* unix
-/// sockets: the accept-connections flag `SS_ACCEPTCONN` (hex `00010000`)
-/// plus a filesystem path. Byte-level on purpose: a socket pathname may
-/// contain any byte sequence and spaces, so the seven columns scan with
-/// padding collapsed and the path keeps the row remainder; invalid UTF-8,
-/// header, and unnamed/non-listening rows drop out on their own.
 #[cfg(target_os = "linux")]
 fn parse_proc_net_unix(bytes: &[u8]) -> Vec<(String, String)> {
     const SS_ACCEPTCONN: u32 = 0x0001_0000;
@@ -242,9 +216,6 @@ fn split_first_token(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((&bytes[..end], &bytes[end..]))
 }
 
-/// Every live process and the unix-socket inodes it holds, from `/proc/<pid>/fd/*`
-/// symlinks shaped `socket:[<inode>]`, with the pid's comm name (ascending pid
-/// order keeps the census deterministic).
 #[cfg(target_os = "linux")]
 fn proc_socket_inodes() -> Vec<(u32, String, std::collections::HashSet<String>)> {
     let mut processes = Vec::new();
@@ -284,10 +255,6 @@ fn proc_socket_inodes() -> Vec<(u32, String, std::collections::HashSet<String>)>
     processes
 }
 
-/// The dependency-free Linux listening census (operator-mandated fallback for
-/// tool-less root-user systems): map `/proc/net/unix` listeners to their
-/// owning pids and keep those whose comm name is this product. Visibility
-/// matches `ss -lxp`; TS has no equivalent fallback.
 #[cfg(target_os = "linux")]
 fn scan_proc_listeners(app_name: &str) -> Vec<DiscoveredDaemonProcess> {
     let Ok(unix) = std::fs::read("/proc/net/unix") else {
@@ -315,7 +282,6 @@ fn scan_proc_listeners(app_name: &str) -> Vec<DiscoveredDaemonProcess> {
     daemons
 }
 
-/// Non-Linux platforms have no `/proc`; the fallback census finds nothing.
 #[cfg(not(target_os = "linux"))]
 fn scan_proc_listeners(_app_name: &str) -> Vec<DiscoveredDaemonProcess> {
     Vec::new()
@@ -339,10 +305,6 @@ fn enrich_uptimes(mut daemons: Vec<DiscoveredDaemonProcess>) -> Vec<DiscoveredDa
     daemons
 }
 
-/// Every listening product daemon the OS reports inside the given state root:
-/// `ss -lxp` on Linux, `lsof` on macOS. The root filter runs here — before
-/// the uptime enrichment and before any caller sees a result — so a daemon
-/// outside the root is never enumerated, probed, or signaled.
 pub(crate) fn scan_all_listening_daemons(
     app_name: &str,
     root: &DaemonStateRoot,
@@ -355,8 +317,6 @@ pub(crate) fn scan_all_listening_daemons(
     enrich_uptimes(in_root)
 }
 
-/// The raw OS census, machine-wide: callers must filter to a state root before
-/// acting on any result. The `/proc` fallback joins the `lsof` groups.
 fn scan_listening_daemons_machine_wide(app_name: &str) -> Vec<DiscoveredDaemonProcess> {
     if let Some(stdout) = capture_stdout("ss", &["-lxp"]) {
         return parse_ss_listeners(&stdout, app_name);
@@ -389,7 +349,6 @@ fn scan_listening_daemons_machine_wide(app_name: &str) -> Vec<DiscoveredDaemonPr
 mod tests {
     use super::*;
 
-    /// The exact row shapes observed on Linux 6.1 (bookworm).
     #[cfg(target_os = "linux")]
     #[test]
     fn parse_proc_net_unix_keeps_listening_rows_with_paths_only() {
@@ -432,8 +391,6 @@ mod tests {
         let proc_rows = parse_proc_net_unix(
             b"Num RefCount Protocol Flags Type St Inode Path\n0000000047ecc27d: 00000002 00000000 00010000 0001 01  9703 /tmp/agent/daemon.sock\n",
         );
-        // The /proc half maps inode 9703 to pid 123 through fd symlinks;
-        // the parser-level parity check uses the matching shape.
         assert_eq!(ss.len(), 1);
         assert_eq!(proc_rows.len(), 1);
         assert_eq!(ss[0].socket_path.to_string_lossy(), proc_rows[0].1);

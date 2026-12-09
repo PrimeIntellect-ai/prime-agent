@@ -1,5 +1,3 @@
-//! Durations written as words: `90s`, `30m`, `6h`, `1d`, `1h30m`.
-
 use std::fmt::Write as _;
 
 const UNITS: [(char, u64); 4] = [
@@ -9,8 +7,6 @@ const UNITS: [(char, u64); 4] = [
     ('s', 1_000),
 ];
 
-/// Parse a duration into milliseconds.
-///
 /// # Errors
 /// Returns the reason the text is not a positive duration.
 pub(crate) fn parse_duration_ms(text: &str) -> Result<u64, String> {
@@ -44,7 +40,6 @@ pub(crate) fn parse_duration_ms(text: &str) -> Result<u64, String> {
     Ok(total)
 }
 
-/// Milliseconds back into words, the largest exact units first.
 #[must_use]
 pub fn format_duration_ms(ms: u64) -> Option<String> {
     if ms == 0 || !ms.is_multiple_of(1_000) {

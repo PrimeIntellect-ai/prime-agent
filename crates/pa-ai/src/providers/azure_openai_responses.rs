@@ -1,7 +1,3 @@
-//! Azure `OpenAI` Responses API streaming provider: deployment name resolution (options/env map),
-//! base-URL normalization with the /openai/v1 path, the `<base>/responses?api-version=<v>` route
-//! (deployment in the body), and the shared Responses stream processor.
-
 use std::collections::HashMap;
 
 use serde_json::{json, Map, Value};
@@ -71,7 +67,6 @@ fn resolve_deployment_name(model: &Model, options: Option<&AzureOpenAIResponsesO
     mapped.unwrap_or_else(|| model.id.clone())
 }
 
-/// Provider-native options.
 #[derive(Clone, Default)]
 pub struct AzureOpenAIResponsesOptions {
     pub base: StreamOptions,
@@ -121,11 +116,6 @@ fn build_default_base_url(resource_name: &str) -> String {
     format!("https://{resource_name}.openai.azure.com/openai/v1")
 }
 
-/// Resolves the Responses request URL. Azure's Responses API has no per-deployment route: the
-/// deployment travels as `model` in the body and the URL is `<base>/responses?api-version=<v>`.
-/// The query is always sent (`v1` by default), as the TS `AzureOpenAI` client did. Azure hosts
-/// are normalized to `/openai/v1`, where Azure documents only `v1` and `preview`; a dated version
-/// only reaches a `/openai` path on a non-Azure gateway base URL.
 fn resolve_responses_url(
     model: &Model,
     options: Option<&AzureOpenAIResponsesOptions>,
@@ -191,7 +181,7 @@ fn build_params(
     params.insert("model".into(), json!(deployment_name));
     params.insert("input".into(), json!(messages));
     params.insert("stream".into(), json!(true));
-    // TS #2948: Azure stores responses server-side by default — pin `store: false`, and drop
+    // Azure stores responses server-side by default — pin `store: false`, and drop
     // `prompt_cache_key` when the caller pinned cacheRetention to none; Azure does not send
     // `prompt_cache_retention` (support unclear) — that stays as-is.
     if options.base.cache_retention != Some(CacheRetention::None) {
@@ -393,8 +383,6 @@ async fn run_stream(
             crate::providers::openai_responses_shared::ResponsesStreamProcessor::new(
                 model, output, writer, hooks,
             );
-        // The TS try/catch encloses the streaming section and the abort and stop-reason checks; the
-        // catch settles partial tool calls before the error event carries the message.
         stream_result = async {
             let mut decoder = SseDecoder::new();
             loop {
@@ -503,7 +491,6 @@ pub fn stream_simple_azure_openai_responses(
     stream_azure_openai_responses(model, context, Some(&stream_options))
 }
 
-/// Registry provider for the `azure-openai-responses` API.
 pub struct AzureOpenAIResponsesProvider;
 
 impl Provider for AzureOpenAIResponsesProvider {
@@ -551,11 +538,6 @@ mod tests {
         resolve_responses_url(&model, Some(&options)).unwrap()
     }
 
-    /// Discussion #3712: the v1 API posts to `<resource>/openai/v1/responses?api-version=v1` with
-    /// the deployment in the body (byte parity with the TS `AzureOpenAI` client); the old
-    /// `/deployments/<name>/responses` route 404s. An empty version falls back to `v1`, as in TS.
-    /// Other versions ride the same query: `preview` on the v1 path, or a dated version against a
-    /// non-Azure gateway's `/openai` base.
     #[test]
     fn requests_post_to_the_responses_route_with_the_api_version() {
         let v1 = "https://res.openai.azure.com/openai/v1/responses?api-version=v1";
@@ -586,9 +568,6 @@ mod tests {
         );
     }
 
-    /// The request pins `store: false` (Azure stores responses server-side by default) and drops
-    /// `prompt_cache_key` when the caller set cacheRetention to none; the key still ships by
-    /// default.
     #[test]
     fn pins_store_false_and_gates_prompt_cache_key_on_cache_retention() {
         let model = serde_json::from_value::<Model>(json!({

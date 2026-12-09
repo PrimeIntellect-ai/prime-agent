@@ -1,31 +1,16 @@
-//! The goal continuation loop at the natural turn end: an active goal
-//! mints a continuation, deferred behind unsettled RLM descendant work
-//! or a live background `bash()` handle until they settle. The goal
-//! takes exclusive priority over autonomous continuation.
-
 use std::sync::Arc;
 
 use crate::agent_engine::{AgentSessionEngine, GoalWakeKind};
 use crate::engine::{GoalContinuation, GoalTurnEndWork, PromptRequest};
 
-/// The outcome of the natural-boundary goal consult.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GoalBoundary {
-    /// The goal owns the boundary: work was minted (or defers), the run
-    /// ends, and the autonomous continuation hook never runs.
     End,
-    /// No active goal: the boundary proceeds to the autonomous hook.
     Proceed,
 }
 
 impl AgentSessionEngine {
-    /// Wire the worker's session-input probe, goal admission sink, and
-    /// queued-goal-context purge, and register the RLM settle hook; the
-    /// hook holds a weak engine reference so the registry never pins it.
-    ///
     /// # Panics
-    ///
-    /// Panics when an internal mutex is poisoned.
     pub fn set_goal_admission(
         self: &Arc<Self>,
         probe: crate::engine::SessionInputProbe,
@@ -41,8 +26,6 @@ impl AgentSessionEngine {
         let weak = Arc::downgrade(self);
         children.set_settle_hook(Arc::new(move || {
             if let Some(engine) = weak.upgrade() {
-                // The settle site retries both owed continuations
-                // (goal and autonomous share it).
                 engine.retry_owed_goal_continuation();
                 engine.retry_owed_autonomous_continuation();
             }
@@ -56,15 +39,7 @@ impl AgentSessionEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sink);
     }
 
-    /// Wire the registered-jobs gate (TS #2483's
-    /// `canPassivateSettledSession` `hasRegisteredCronJob`): the worker calls
-    /// this once with a probe over the shared cron store; the settled-child
-    /// kernel release defers while the probe reports an active or paused
-    /// scheduled job for the current session.
-    ///
     /// # Panics
-    ///
-    /// Panics when the probe lock is poisoned.
     pub fn set_registered_jobs_probe(
         self: &Arc<Self>,
         probe: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
@@ -75,13 +50,7 @@ impl AgentSessionEngine {
             .expect("registered jobs probe lock") = Some(probe);
     }
 
-    /// Retire the session's continuations: clear the autonomous one, drop
-    /// the queued goal contexts, and pause an active goal. Returns the paused
-    /// goal's state for the caller to persist and publish.
-    ///
     /// # Errors
-    ///
-    /// Returns an error when the goal pause cannot be recorded.
     pub(crate) async fn retire_continuations(&self) -> anyhow::Result<Option<serde_json::Value>> {
         use crate::engine::SessionEngine as _;
         self.clear_autonomous_continuations();
@@ -101,8 +70,6 @@ impl AgentSessionEngine {
         Ok(live.publish_goal(&state))
     }
 
-    /// An error assistant message fails an active goal (an abort keeps
-    /// it); the state change surfaces through the run's tracking wrapper.
     pub(crate) fn finish_goal_for_terminal_error(&self, error: &str) {
         let Some(handles) = self.live_handles().map(|live| live.goal.clone()) else {
             return;
@@ -115,17 +82,12 @@ impl AgentSessionEngine {
                 pa_types::ai::StopReason::Error,
                 Some(error),
             ) {
-                // The best-effort terminal hook must not reject the caller.
                 eprintln!("pa-daemon: goal terminal finish persist failed: {persist_error:#}");
             }
         });
     }
 
-    /// The natural-turn-end goal consult: the goal arm runs before the
-    /// autonomous arm; a budget steer ends the run first.
     pub(crate) fn goal_turn_end_boundary(&self) -> GoalBoundary {
-        // The turn that crossed the budget ends the run and its wrap-up
-        // steer queues (the steering lane owns the next turn).
         if self
             .goal_budget_crossed
             .swap(false, std::sync::atomic::Ordering::SeqCst)
@@ -185,9 +147,6 @@ impl AgentSessionEngine {
         let message = match driver.take_owed_continuation(&mut session, last_turn.as_ref()) {
             Ok(Some(message)) => message,
             Ok(None) => {
-                // An inactive goal drops the deferral; a live goal in the
-                // no-progress backoff arms the one-shot wake. The refusal
-                // changed the durable state — publish it outside the turn.
                 let state = driver.state_with_creation_elapsed();
                 let wake_at = driver.backoff_wake_at();
                 drop(driver);
@@ -199,24 +158,14 @@ impl AgentSessionEngine {
                 return;
             }
             Err(error) => {
-                // A failed persist drops the deferral without minting.
                 eprintln!("pa-daemon: owed goal continuation mint persist failed: {error:#}");
                 return;
             }
         };
-        // The mint succeeded: retire the pending wake instead of firing
-        // one more marker turn.
         self.cancel_goal_wake();
-        // This mint's own guard handle: later releases clear exactly this
-        // handle, never the mutable mirror (a core rebuild may have
-        // re-swapped it meanwhile).
         let pending_handle = Some(driver.pending_continuation_handle());
-        // Input or a close arriving during the mint cancels it: the owed
-        // slot survives (a later resumed session retries), and the stopped
-        // session's durable state stays as the close left it.
         if self.session_input_queued() || self.session_is_closed() {
             if let Err(error) = driver.rollback_continuation_mint(&mut session) {
-                // Warn, do not reject: a re-owed mint would double-charge.
                 eprintln!("pa-daemon: goal mint rollback persist failed: {error:#}");
             } else {
                 driver.mark_continuation_owed();
@@ -225,11 +174,7 @@ impl AgentSessionEngine {
         }
         let goal_update = live.publish_goal(&driver.state_with_creation_elapsed());
         drop(driver);
-        // A close that lands while the awaits above ran: the mint is
-        // consumed (the owed flag was already taken) and the unconsumed
-        // mint releases the pending guard with it.
         if self.session_is_closed() {
-            // Release the mint's own pending guard.
             AgentSessionEngine::release_goal_continuation_handle(pending_handle.as_ref());
             return;
         }
@@ -240,8 +185,6 @@ impl AgentSessionEngine {
         }));
     }
 
-    /// Whether unsettled RLM child work holds the boundary: any admitted
-    /// child run without a terminal state.
     pub(crate) async fn has_unsettled_rlm_work(&self) -> bool {
         let Some(children) = self.children.clone() else {
             return false;
@@ -302,9 +245,6 @@ impl AgentSessionEngine {
         !probe.is_some_and(|probe| probe())
     }
 
-    /// The worker's session-input probe: `true` while queued user work or
-    /// the queued-input suspension owns the next turn boundary. An
-    /// unwired probe answers `false`.
     pub(crate) fn session_input_queued(&self) -> bool {
         self.goal_input_probe
             .lock()
@@ -356,9 +296,6 @@ impl AgentSessionEngine {
                 }
                 return GoalBoundary::End;
             }
-            // Now the trailing failed continuation pair can leave the
-            // live loop (the captured `last_turn` still carries the
-            // corpse's verdict for the check below).
             if last_turn
                 .as_ref()
                 .is_some_and(|turn: &pa_agent::types::AssistantMessage| {
@@ -380,16 +317,11 @@ impl AgentSessionEngine {
             let message = match message {
                 Ok(message) => message,
                 Err(error) => {
-                    // The hook must not reject: a failed persist ends the
-                    // boundary without a continuation.
                     eprintln!("pa-daemon: goal continuation mint persist failed: {error:#}");
                     return GoalBoundary::End;
                 }
             };
             if message.is_none() {
-                // A refused mint with the window still armed schedules the
-                // one-shot retry (without a wake the refusal would stall
-                // the goal); publish the refused state.
                 let state = driver.state_with_creation_elapsed();
                 let wake_at = driver.backoff_wake_at();
                 drop(driver);
@@ -400,18 +332,10 @@ impl AgentSessionEngine {
                 }
                 return GoalBoundary::End;
             }
-            // The mint succeeded: retire any stale wake instead of firing
-            // one more marker turn.
             self.cancel_goal_wake();
-            // This mint's own guard handle.
             let pending_handle = Some(driver.pending_continuation_handle());
-            // Input that arrived while the mint ran rolls the slot back
-            // so the next boundary re-mints without double-counting.
             if self.session_input_queued() {
                 if let Err(error) = driver.rollback_continuation_mint(&mut session) {
-                    // Warn, do not reject: re-owing would re-mint and
-                    // double-charge the eventual turn, so the cancelled
-                    // boundary absorbs the spent slot.
                     eprintln!("pa-daemon: goal mint rollback persist failed: {error:#}");
                 } else if was_owed {
                     driver.mark_continuation_owed();
@@ -430,9 +354,6 @@ impl AgentSessionEngine {
         })
     }
 
-    /// The budget-limit wrap-up steer (the context message queued as a
-    /// steer); carries no `goal_update` — the budget transition already
-    /// surfaced through the crossing turn's tracking wrapper.
     fn mint_budget_limit_steer(&self) -> Option<GoalTurnEndWork> {
         let handles = self.live_handles()?.goal.clone();
         let message = self.runtime.block_on(async {
@@ -456,13 +377,7 @@ impl AgentSessionEngine {
         }))
     }
 
-    /// Hand one minted follow-up to the worker's admission sink. An
-    /// unwired sink (engine without a worker) drops the turn: the mint
-    /// is durable, a later retry re-consults.
     fn deliver_goal_work(&self, work: GoalTurnEndWork) {
-        // The final gate: a closed session admits no minted goal work
-        // (keeps the queue free of zombie rows); the pending guard
-        // releases with it (a wedged guard would block every later mint).
         if self.session_is_closed() {
             AgentSessionEngine::release_goal_work_continuation(&work);
             return;
@@ -481,9 +396,6 @@ impl AgentSessionEngine {
     }
 }
 
-/// The minted goal-context row as one admitted turn request: the
-/// continuation text drives the model turn, the durable row rides as
-/// the injected custom message.
 fn goal_prompt_request(message: &pa_types::session::CustomMessage) -> PromptRequest {
     PromptRequest {
         message: message.content.text(),
@@ -527,8 +439,6 @@ mod tests {
         let engine = Arc::new(engine);
         let goal_work = goal_admission_collector(&engine);
         let mut events: Vec<EngineEvent> = Vec::new();
-        // The first prompt builds the session; the probe then stands in
-        // for a kernel running a background bash handle.
         admit(&engine, "warm".to_string(), &mut events);
         set_background_work_probe(&engine, Arc::new(|| 1));
         admit(

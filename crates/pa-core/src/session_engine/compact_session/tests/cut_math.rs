@@ -1,6 +1,3 @@
-//! Compact-session tests, the cut-math family: the cut-and-tokens
-//! computation, the entry-message extraction, the tokens-before
-//! anchoring, and the summary-request window estimate.
 use super::*;
 use pa_types::session::EntryBase;
 
@@ -9,7 +6,7 @@ fn cut_and_tokens_computed_from_entries() {
     let tmp = tempfile::tempdir().unwrap();
     let session = session_with_turns(tmp.path(), 3);
     let (cut, tokens) = compute_cut(&session, 10_000);
-    assert_eq!(cut.first_kept_entry_index, 1); // after the header
+    assert_eq!(cut.first_kept_entry_index, 1);
     assert_eq!(tokens, 120);
 }
 
@@ -56,13 +53,9 @@ fn message_extraction_skips_compaction_and_tool_results() {
     assert!(message_from_entry(&tool_result).is_none());
 }
 
-/// A usage-less error turn never anchors `tokensBefore`: the estimate uses
-/// the last settled usage plus a chars/4 estimate of what trails it.
 #[test]
 fn tokens_before_anchors_on_last_valid_usage_plus_trailing() {
     let reply = |usage: pa_types::ai::Usage, error: bool| {
-        // A failed request carries no content: the failure lives in
-        // `errorMessage`.
         let content = if error {
             Vec::new()
         } else {
@@ -116,20 +109,15 @@ fn tokens_before_anchors_on_last_valid_usage_plus_trailing() {
     session
         .append_message(probe(&("overflow probe ".to_string() + &"x".repeat(400))))
         .unwrap();
-    // The overflow error turn: zeroed usage, what the provider
-    // returns for a failed request.
     session
         .append_message(reply(pa_types::ai::Usage::default(), true))
         .unwrap();
-    // TS: 110 (last valid usage) + ceil(415/4) (the probe turn) = 214.
     assert_eq!(
         context_tokens(session.get_all_entries(), session.get_leaf_id()),
         214
     );
 }
 
-/// A split turn estimates BOTH the history request and the turn-prefix
-/// request; the no-history split arm estimates only the prefix call.
 #[test]
 fn summary_window_estimate_covers_both_split_requests() {
     let history = vec![user_message("some history to summarize")];
@@ -140,11 +128,8 @@ fn summary_window_estimate_covers_both_split_requests() {
         estimate_summary_request_tokens(&history, &[], false, None, None, None, 10_000);
     let prefix_only =
         estimate_summary_request_tokens(&[], &turn_prefix, true, None, None, None, 10_000);
-    // The estimate is the larger of the two arms' estimates.
     assert_eq!(full, history_only.max(prefix_only));
     assert!(full > history_only);
-    // The previous summary, the recency anchor, and the custom instructions
-    // grow the history request, so they grow the estimate.
     let with_anchors = estimate_summary_request_tokens(
         &history,
         &[],
@@ -155,7 +140,6 @@ fn summary_window_estimate_covers_both_split_requests() {
         10_000,
     );
     assert!(with_anchors > history_only);
-    // The recency anchor alone grows the estimate.
     let with_anchor = estimate_summary_request_tokens(
         &history,
         &[],

@@ -22,8 +22,6 @@ fn row_pack_expands_byte_exact() {
     ];
     let pack = RowPack::pack(&rows).expect("representable rows pack");
     assert_eq!(pack.len(), rows.len());
-    // every range expands to the exact original spans (empty spans
-    // included).
     assert_eq!(pack.range(0, rows.len()), rows);
     assert_eq!(pack.range(0, 1), rows[0..1].to_vec());
     assert_eq!(pack.range(1, 3), rows[1..3].to_vec());
@@ -33,8 +31,6 @@ fn row_pack_expands_byte_exact() {
 
 #[test]
 fn row_pack_expands_every_range_byte_exact_with_many_styles() {
-    // The style-table and running-offset encodings must be invisible: many distinct styles,
-    // long spans, repeated styles, empty rows, empty spans, over EVERY contiguous range.
     let styles: Vec<ratatui::style::Style> = (0..48u8)
         .map(|i| {
             let mut style = ratatui::style::Style::new();
@@ -291,16 +287,12 @@ fn paused_detail_toggle_revisits_only_the_window_for_100k_entries() {
     ENTRY_VISITS.with(|count| count.set(0));
     view.detail = Detail::All;
     view.render_frame(80, 24);
-    // Zero off-window visits: the paused toggle re-renders the walked
-    // window without measuring the transcript around it.
     assert!(ENTRY_VISITS.with(std::cell::Cell::get) < 40);
 }
 
 #[test]
 fn paused_detail_round_trip_restores_the_window_without_a_walk() {
     let mut view = view();
-    // The round trip starts from the collapsed overview level; the
-    // scenario pins its own start.
     view.detail = Detail::Overview;
     for index in 0..200 {
         view.push_entry(ChatEntry::Assistant(Box::new(AssistantMessage {
@@ -323,8 +315,6 @@ fn paused_detail_round_trip_restores_the_window_without_a_walk() {
     let expanded = view.render_frame(37, 24);
     view.detail = Detail::Overview;
     assert_eq!(view.render_frame(37, 24), overview);
-    // The detail round trip re-rendered the walked window twice without
-    // visiting the transcript around it.
     assert!(ENTRY_VISITS.with(std::cell::Cell::get) < 80);
     assert_ne!(expanded, overview);
 }
@@ -357,8 +347,6 @@ fn paused_offscreen_growth_matches_the_full_rebuild() {
     full.resolve_sparse_geometry();
     full.sparse_enabled = false;
     assert_eq!(sparse.render_frame(37, 24), full.render_frame(37, 24));
-    // Grow an entry far above the paused window: the full rebuild keeps
-    // the absolute scroll start, so the sparse window must keep it too.
     sparse.prepare_entry_mutation(3);
     let before = sparse.count_entry_rows(3, 37);
     for view in [&mut sparse, &mut full] {
@@ -583,8 +571,6 @@ fn height_cache_tracks_mutations_and_spacing_in_all_details() {
 
 #[test]
 fn a_push_after_a_user_row_folds_at_its_own_slot() {
-    // [T x5, USER, tail rows...]: one tool card lands after the user row; the append folds at
-    // the push's own tail slot and the selection keeps its content.
     let card = |id: &str| {
         ChatEntry::Tool(Box::new(crate::chat::ToolCallCard {
             id: id.to_string(),
@@ -643,8 +629,6 @@ fn a_push_after_a_user_row_folds_at_its_own_slot() {
 
 #[test]
 fn an_orphan_result_keeps_its_own_row() {
-    // Two real calls plus an unmatched wire result: the orphan keeps
-    // its standalone card row in the collapsed view.
     let mut view = view();
     view.detail = Detail::Overview;
     for index in 0..2 {
@@ -683,8 +667,6 @@ fn an_orphan_result_keeps_its_own_row() {
 
 #[test]
 fn a_card_push_folds_at_the_pushed_slot() {
-    // [user, status rows..., T]: one more card lands at the tail; the push owns its own slot
-    // exactly like a plain append.
     let card = |id: &str| {
         ChatEntry::Tool(Box::new(crate::chat::ToolCallCard {
             id: id.to_string(),
@@ -744,8 +726,6 @@ fn a_card_push_folds_at_the_pushed_slot() {
 
 #[test]
 fn a_card_growth_folds_at_its_own_slot() {
-    // [status rows..., T x2]: the card MUTATES in place; the mutation folds at the card's own
-    // slot exactly like every other self-contained mutation.
     let card = |id: &str| {
         ChatEntry::Tool(Box::new(crate::chat::ToolCallCard {
             id: id.to_string(),
@@ -813,8 +793,6 @@ fn a_card_growth_folds_at_its_own_slot() {
 
 #[test]
 fn a_card_pop_folds_at_the_popped_slot() {
-    // [status rows..., T x2]: the LAST card pops (the retry-episode collapse); the shrink
-    // folds at the popped card's own slot.
     let card = |id: &str| {
         ChatEntry::Tool(Box::new(crate::chat::ToolCallCard {
             id: id.to_string(),
@@ -876,8 +854,6 @@ fn a_card_pop_folds_at_the_popped_slot() {
 
 #[test]
 fn a_replayed_result_into_a_pending_card_folds_its_row_delta() {
-    // [status rows..., T x2 (a pair of QUEUED cards)]: the result REPLAYS into the pending card,
-    // preparing the sparse fold exactly like the live settle path.
     let queued_card = |id: &str| {
         ChatEntry::Tool(Box::new(crate::chat::ToolCallCard {
             id: id.to_string(),
@@ -928,8 +904,6 @@ fn a_replayed_result_into_a_pending_card_folds_its_row_delta() {
 
 #[test]
 fn a_background_shell_card_stays_uncached() {
-    // An ipython cell whose final result carries a still-running background shell keeps its
-    // card LIVE (the summary line renders the working icon).
     let card = |id: &str, shell: bool| {
         ChatEntry::Tool(Box::new(crate::chat::ToolCallCard {
             id: id.to_string(),
@@ -977,8 +951,6 @@ fn a_background_shell_card_stays_uncached() {
 
 #[test]
 fn an_assistant_growth_folds_at_its_own_slot() {
-    // [T x5, ASSISTANT(text), tail rows...]: the assistant STREAMS (a block grows); the growth
-    // folds at the assistant's own slot, exactly like every other self-contained mutation.
     let card = |id: &str| {
         ChatEntry::Tool(Box::new(crate::chat::ToolCallCard {
             id: id.to_string(),

@@ -1,5 +1,3 @@
-//! Classification tests for [`super`] (TS `incident.test.ts`'s unit-level checks).
-
 use super::*;
 
 fn log_line(fields: &[(&str, serde_json::Value)]) -> IncidentLogEntry {
@@ -67,7 +65,6 @@ fn attributes_provider_failures_to_the_worker_owning_the_pid_at_that_time() {
     let entries = vec![
         worker_start_line("2026-09-10T20:00:00.000Z", worker_a, 53615),
         provider_failure_line("2026-09-10T20:01:00.000Z", 53615),
-        // The same pid is reused by a replacement worker an hour later.
         worker_start_line("2026-09-10T21:00:00.000Z", worker_b, 53615),
         provider_failure_line("2026-09-10T21:01:00.000Z", 53615),
     ];
@@ -86,7 +83,6 @@ fn attributes_provider_failures_to_the_worker_owning_the_pid_at_that_time() {
     );
     let entries = vec![
         provider_failure_line("2026-09-10T10:00:00.000Z", 53615),
-        // A future sighting is never evidence of ownership.
         worker_start_line("2026-09-10T10:10:00.000Z", worker_b, 53615),
     ];
     let events = collect_incident_events(&entries, &collect_worker_pid_map(&entries));
@@ -106,7 +102,6 @@ fn classifies_worker_events_for_windows_named_pipe_sockets() {
     let socket_path = r"\\.\pipe\prime-agent-worker-98ed5cb228d2-5b1d3aeb91ee";
     let entries = vec![
         worker_start_line("2026-09-10T20:00:00.000Z", socket_path, 53615),
-        // The worker's own crash line: the daemon component with the named-pipe path.
         log_line(&[
             ("ts", serde_json::json!("2026-09-10T20:23:24.945Z")),
             ("component", serde_json::json!("coding-agent.daemon")),
@@ -138,8 +133,6 @@ fn a_same_component_restart_within_two_seconds_is_a_real_event() {
     ];
     let events = collect_incident_events(&entries, &collect_worker_pid_map(&entries));
     assert_eq!(events.len(), 2);
-    // The cross-component duplicate drops instead: the same crash is
-    // logged by the worker and forwarded over stderr.
     let crashed = vec![
         log_line(&[
             ("ts", serde_json::json!("2026-09-10T20:23:24.945Z")),
@@ -244,7 +237,6 @@ fn command_failures_classify_by_their_error_body() {
         assert_eq!(events[0].severity, severity, "{msg}");
         assert_eq!(events[0].summary, summary, "{msg}");
     }
-    // Quoted session names ride along as tokens.
     let events = collect_incident_events(
         &[entry(
             r#"Supervisor command set_session_name failed: Error: Agent name "Faerie" is unavailable"#,

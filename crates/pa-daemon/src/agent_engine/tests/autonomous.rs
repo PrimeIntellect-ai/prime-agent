@@ -1,4 +1,3 @@
-//! The autonomous tests (the driver loop, its gate and its limit).
 use super::*;
 
 #[test]
@@ -7,7 +6,6 @@ fn autonomous_on_enables_the_driver_loop() {
         &serde_json::json!({ "responses": ["unused"] }),
         &["/autonomous on --max-continuations 1 --max-turns 5"],
     );
-    // The enable prompt runs the session command; no model turn admits.
     let status = custom_rows(&events);
     assert!(status
         .iter()
@@ -52,7 +50,6 @@ fn autonomous_limit_stops_the_run_without_a_row() {
         .count();
     assert_eq!(turn_ends, 2);
     assert_eq!(turn_starts, 1, "the continuation turn's inner start");
-    // The stop surfaces no `autonomous_status` row: the enable announcement is the only one.
     let status_rows: Vec<_> = custom_rows(&events)
         .into_iter()
         .filter(|row| row["customType"] == "autonomous_status")
@@ -71,7 +68,6 @@ fn autonomous_limit_stops_the_run_without_a_row() {
 
 #[test]
 fn autonomous_gate_pass_and_failure_drive_the_loop() {
-    // The gate passes only on its second run (a counter file in the cwd).
     let dir = tempfile::TempDir::new().unwrap();
     let gate = format!(
         "n=$(cat {0}/cnt 2>/dev/null || echo 0); echo $((n+1)) > {0}/cnt; [ $n -ge 1 ]",
@@ -97,7 +93,6 @@ fn autonomous_gate_pass_and_failure_drive_the_loop() {
         })
         .unwrap(),
     );
-    // The in-run continuation hook upgrades the engine's registered arc.
     engine.register_arc();
     let on = format!("/autonomous on --gate {gate:?}");
     let mut events: Vec<EngineEvent> = Vec::new();
@@ -119,8 +114,6 @@ fn autonomous_gate_pass_and_failure_drive_the_loop() {
             },
         );
     }
-    // Turn 1 fails the gate -> a gate-failure continuation in the same
-    // run; turn 2 passes -> the run stops with no row.
     assert_eq!(assistant_texts(&events), vec!["first attempt", "fixed it"]);
     let texts = user_texts(&events);
     assert_eq!(texts.len(), 2);
@@ -141,11 +134,8 @@ fn autonomous_gate_pass_and_failure_drive_the_loop() {
     assert_eq!(events.last(), Some(&EngineEvent::Done(Ok(()))));
 }
 
-/// A scripted policy driver: inject what the trait returns, consult after every turn, account
-/// every settled message.
 #[cfg(test)]
 struct ScriptedDriver {
-    /// Pops from the end, so reverse the desired order when building.
     follow_ups: std::sync::Mutex<Vec<pa_core::autonomous::AutonomousFollowUp>>,
     accounted: std::sync::atomic::AtomicUsize,
 }
@@ -198,11 +188,8 @@ fn the_turn_loop_is_driven_by_the_driver_trait() {
         })
         .unwrap(),
     );
-    // The in-run continuation hook upgrades the engine's registered arc.
     engine.register_arc();
     let status = pa_core::autonomous::autonomous_status(&engine.autonomous.blocking_lock());
-    // The queue pops from the end: the continuation is consulted first,
-    // the stop on the second settled turn.
     let driver = std::sync::Arc::new(ScriptedDriver {
         follow_ups: std::sync::Mutex::new(vec![
             pa_core::autonomous::AutonomousFollowUp::Stop {
@@ -237,9 +224,6 @@ fn the_turn_loop_is_driven_by_the_driver_trait() {
             true
         },
     );
-    // The engine holds no autonomous logic of its own: the injected text
-    // and the turn count come straight from the trait, minted by the
-    // in-run hook (the continuation runs inside the one agent run).
     assert_eq!(
         user_texts(&events),
         vec!["go".to_string(), "scripted continuation".to_string()]
@@ -248,12 +232,10 @@ fn the_turn_loop_is_driven_by_the_driver_trait() {
         assistant_texts(&events),
         vec!["one".to_string(), "two".to_string()]
     );
-    // The stop surfaces no row (the TS shape).
     assert!(custom_rows(&events)
         .into_iter()
         .all(|row| row["customType"] != "autonomous_status"));
     assert_eq!(events.last(), Some(&EngineEvent::Done(Ok(()))));
-    // Per-message accounting ran through the trait for both settled turns.
     assert_eq!(
         driver.accounted.load(std::sync::atomic::Ordering::SeqCst),
         2

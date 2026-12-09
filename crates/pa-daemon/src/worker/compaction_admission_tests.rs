@@ -1,15 +1,5 @@
-//! The compaction admission-gate tests: the racing class a manual compaction
-//! must defer, the post-window delivery that keeps a mid-window-cleared
-//! suspension's parked work from stranding, and the frozen admission classes the
-//! gate must not touch.
-//!
-//! TS anchor: a resume site that clears the suspension mid-compaction still
-//! cannot dispatch — the pump parks on `isCompacting` until `compact()`'s
-//! `finally` re-schedules it.
 use super::*;
 
-/// A created worker carrying one compaction script (the `delayMs`
-/// sleep IS the mid-compaction window).
 async fn compaction_admission_worker(compaction: Value) -> Arc<Worker> {
     let dir = std::env::temp_dir().join(format!("pa-compacting-gate-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -38,8 +28,6 @@ async fn compaction_admission_worker(compaction: Value) -> Arc<Worker> {
     worker
 }
 
-/// The session events seen by an attached client, in wire order (one
-/// `event` payload per frame).
 fn session_events(
     subscription: &mut tokio::sync::broadcast::Receiver<Arc<OutboundFrame>>,
 ) -> Vec<Value> {
@@ -54,15 +42,10 @@ fn session_events(
     events
 }
 
-/// The text of one content part (a text part carries `text`; any other
-/// block has none).
 fn part_text(part: &Value) -> &str {
     part.get("text").and_then(Value::as_str).unwrap_or_default()
 }
 
-/// Whether one session event is a delivered row whose message carries
-/// `text` (a plain user row carries its content as the string, an
-/// assistant reply as content parts).
 fn delivered_row_with_text(event: &Value, text: &str) -> bool {
     let frame = event
         .get("type")
@@ -83,8 +66,6 @@ fn delivered_row_with_text(event: &Value, text: &str) -> bool {
             .is_some_and(|parts| parts.iter().any(|part| part_text(part) == text))
 }
 
-/// Poll until `ready` (a bounded wait for a state the worker reaches on
-/// its own).
 async fn wait_for_state(readiness: impl Fn() -> bool) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while !readiness() {
@@ -96,8 +77,6 @@ async fn wait_for_state(readiness: impl Fn() -> bool) {
     }
 }
 
-/// A steer whose resume site fires MID-COMPACTION must DEFER: it delivers after
-/// the window (the tail wake), `compaction_end` preceding the racing row.
 #[tokio::test]
 async fn steer_mid_compaction_defers_and_delivers_after_the_window() {
     let worker = compaction_admission_worker(json!({
@@ -106,8 +85,6 @@ async fn steer_mid_compaction_defers_and_delivers_after_the_window() {
     .await;
     let mut subscription = worker.events.subscribe();
 
-    // The compact runs on its own task: the scripted delay is the
-    // mid-compaction window.
     let compacting_worker = Arc::clone(&worker);
     let compact = tokio::spawn(async move {
         compacting_worker
@@ -119,21 +96,15 @@ async fn steer_mid_compaction_defers_and_delivers_after_the_window() {
     });
     wait_for_state(|| worker.core.lock().unwrap().compacting).await;
 
-    // The racing steer: a resume site inside the window. It answers
-    // queued.
     let steered = worker
         .dispatch("steer", &json!({ "message": "racing steer" }))
         .await;
     assert!(steered.success, "the racing steer was refused: {steered:?}");
-    // The resume site cleared the suspension MID-WINDOW (the TS resume
-    // shape): the cleared flag alone must not admit.
     assert!(
         !worker.core.lock().unwrap().queued_input_suspended,
         "the resume site did not clear the suspension mid-window"
     );
 
-    // The racing class defers: no turn starts, the item stays parked, and
-    // no row lands (a row that landed before a tick must not be drained away).
     let mut seen = Vec::new();
     let observation = std::time::Duration::from_millis(300);
     let started = std::time::Instant::now();
@@ -161,7 +132,6 @@ async fn steer_mid_compaction_defers_and_delivers_after_the_window() {
         );
     }
 
-    // The window ends; the compact settled.
     let joined = tokio::time::timeout(std::time::Duration::from_secs(10), compact).await;
     let compact = match joined {
         Ok(joined) => joined.expect("the compact task panicked"),
@@ -173,8 +143,6 @@ async fn steer_mid_compaction_defers_and_delivers_after_the_window() {
         "the window never closed"
     );
 
-    // Post-window delivery: the tail wake is the parked steer's only
-    // deliverer here, and the wire order carries it AFTER `compaction_end`.
     let idle = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         worker.dispatch("wait_for_idle", &json!({})),
@@ -205,7 +173,6 @@ async fn steer_mid_compaction_defers_and_delivers_after_the_window() {
     let _ = std::fs::remove_dir_all(worker.config.recovery_journal_path.parent().unwrap());
 }
 
-/// With no compaction in flight the same steer and a plain prompt admit as before.
 #[tokio::test]
 async fn idle_sessions_admit_the_steering_and_plain_prompt_classes() {
     let worker = compaction_admission_worker(json!({})).await;
@@ -236,8 +203,6 @@ async fn idle_sessions_admit_the_steering_and_plain_prompt_classes() {
         "the idle steer's reply never landed: {events:?}"
     );
 
-    // A plain prompt admits on the same idle session (no suspension
-    // was armed).
     let plain = worker
         .dispatch(
             "prompt_and_wait",

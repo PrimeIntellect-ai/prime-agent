@@ -1,20 +1,11 @@
-//! The stop-escalation e2e (the Codex daemon-comparison finding #5): a
-//! worker that ignores the graceful stop dies inside one bounded escalation
-//! window and its session lease frees; a well-behaved worker keeps the
-//! clean stop.
-// Stack-resident futures by design on the daemon's hot paths.
 #![allow(clippy::large_futures)]
-// Narrowing casts sit at OS boundaries (pid/fd/time/size) where the kernel
-// bounds the values.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-// Style gate only, not correctness.
 #![allow(clippy::too_many_lines)]
-// API-shape opinions, not defects; the surfaces are deliberate.
 #![allow(
     clippy::unnecessary_wraps,
     clippy::zero_sized_map_values,
@@ -44,8 +35,6 @@ impl Drop for Daemon {
     }
 }
 
-// The timeout panic path cannot wait on the child; the test process exits
-// immediately afterwards, reaping it.
 #[allow(clippy::zombie_processes)]
 fn spawn_supervisor(socket: &Path, agent_dir: &Path) -> Daemon {
     std::fs::create_dir_all(agent_dir).expect("agent dir");
@@ -75,8 +64,6 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path) -> Daemon {
     panic!("supervisor socket never appeared");
 }
 
-/// Liveness that ignores zombies (a killed child nobody has reaped yet
-/// keeps its `/proc` entry until the status is collected).
 fn process_alive(pid: u32) -> bool {
     let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
         return false;
@@ -88,9 +75,6 @@ fn process_alive(pid: u32) -> bool {
     !state.starts_with('Z') && !state.starts_with('X')
 }
 
-/// SIGSTOP the worker and wait until every one of its threads is parked:
-/// `kill` returns once the stop is queued, and a runtime thread still running
-/// serves the next command before it stops.
 fn freeze(pid: u32) {
     let status = Command::new("kill")
         .arg("-STOP")
@@ -105,7 +89,6 @@ fn freeze(pid: u32) {
     }
 }
 
-/// Whether every `/proc/<pid>/task/<tid>/stat` reads `T` (stopped).
 fn all_threads_stopped(pid: u32) -> bool {
     let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
         return false;
@@ -185,8 +168,6 @@ impl Client {
     }
 }
 
-/// The addressable id and the durable id the descriptor and the session
-/// file carry.
 struct Session {
     active_id: String,
     session_id: String,
@@ -249,8 +230,6 @@ fn session_file_of(client: &mut Client, active_id: &str) -> PathBuf {
     )
 }
 
-/// The descriptor's path and the worker pid it names (the retirement
-/// removes the file when the stop proves the process gone).
 fn worker_descriptor_of(agent_dir: &Path, socket: &Path, session_id: &str) -> (PathBuf, u32) {
     let descriptor_dir = pa_daemon::descriptor::descriptor_dir(agent_dir, socket);
     let found = std::fs::read_dir(&descriptor_dir)
@@ -291,8 +270,6 @@ fn session_state(session_file: &Path) -> String {
 fn a_hung_worker_is_killed_within_the_escalation_window_and_its_lease_frees() {
     let dir = tempfile::TempDir::new().expect("temp dir");
     let agent_dir = dir.path().join("agent");
-    // The sessions dir exists before the create: the lease keys on the
-    // canonical session path.
     std::fs::create_dir_all(agent_dir.join("sessions")).expect("sessions dir");
     let socket = dir.path().join("escalation.sock");
     let daemon = spawn_supervisor(&socket, &agent_dir);
@@ -306,12 +283,8 @@ fn a_hung_worker_is_killed_within_the_escalation_window_and_its_lease_frees() {
         "the live worker must hold the session lease"
     );
 
-    // SIGSTOP freezes the worker's command pump: the routed kill and the
-    // stop's graceful `shutdown` both go unanswered.
     freeze(worker_pid);
 
-    // THE STOP: the route times out; the stop completes anyway (TS's
-    // root-kill `finally`) and escalates.
     let sent = Instant::now();
     let killed = client.request(
         "kill",
@@ -337,7 +310,6 @@ fn a_hung_worker_is_killed_within_the_escalation_window_and_its_lease_frees() {
         "the escalation must stay bounded: {elapsed:?}"
     );
 
-    // Only the SIGKILL half of the escalation can end a SIGSTOPped process.
     assert!(
         !process_alive(worker_pid),
         "the escalation must have killed the hung worker"
@@ -369,8 +341,6 @@ fn a_hung_worker_is_killed_within_the_escalation_window_and_its_lease_frees() {
         "the stopped session must reopen: {reopened}"
     );
 
-    // The reopened worker is a normal citizen: the wire kill cleans it up
-    // (no leftovers for the test machine).
     let reopened_id = reopened["data"]["activeSessionId"]
         .as_str()
         .or_else(|| reopened["data"]["id"].as_str())
@@ -449,8 +419,6 @@ fn a_well_behaved_worker_keeps_the_clean_stop() {
         "the stopped session must reopen: {reopened}"
     );
 
-    // The reopened worker is a normal citizen: the wire kill cleans it up
-    // (no leftovers for the test machine).
     let reopened_id = reopened["data"]["activeSessionId"]
         .as_str()
         .or_else(|| reopened["data"]["id"].as_str())

@@ -1,18 +1,11 @@
-//! The compaction completion contract: the settled compaction's completion
-//! event and the next prompt's admission never wait on the compact-trigger
-//! auto-refine round's child spawn (TS `_scheduleAutoRefineAfterCompaction`
-//! runs it as a background round, never between the compaction and the settle).
 #![allow(clippy::large_futures)]
-// 64-bit-only targets; the narrowing casts sit at bounded OS boundaries.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-// Fn length is a style gate, not correctness.
 #![allow(clippy::too_many_lines)]
-// API-shape opinions, not defects; the surfaces are deliberate.
 #![allow(
     clippy::unnecessary_wraps,
     clippy::zero_sized_map_values,
@@ -38,26 +31,16 @@ use serde_json::{json, Value};
 const FATTENING_TURNS: usize = 3;
 const FATTEN_REPLY_CHARS: usize = 4 * 1024 * 1024;
 
-/// The mocked-slow summarizer's reply delay (the interrupted-compaction
-/// window the ctrl+c lands in).
 const SUMMARIZER_DELAY_MS: u64 = 6_000;
 
-/// The bounded window between the durable summary persist and the completion
-/// event: sub-second is the measured contract; the bound leaves headroom for
-/// a loaded gate VM.
 const COMPLETION_BOUND_MS: u64 = 2_000;
 
-/// The refinement plan the mock answers the refinement child's planning call with:
-/// an empty edits array, the shape the wake-side apply parses.
 const REFINE_EMPTY_PLAN: &str = r#"{"edits": [], "rationale": "no durable evidence"}"#;
 
-/// The fixed compaction summary the mock answers the summarizer with
-/// (the marker the compacted context must carry on the next request).
 const CHECKPOINT_SUMMARY: &str = "the checkpoint summary";
 
 struct Supervisor {
     child: Child,
-    // Spawn bookkeeping only: the test drives the daemon through the client port, never this field.
     #[allow(dead_code)]
     socket: PathBuf,
 }
@@ -69,9 +52,6 @@ impl Drop for Supervisor {
     }
 }
 
-/// An OpenAI-compatible SSE mock with per-request-type behavior: turns answer the
-/// scripted reply, the summarizer the fixed summary (optionally delayed — the in-flight
-/// compaction the ctrl+c interrupts).
 struct StallMock {
     requests: Arc<Mutex<Vec<Value>>>,
     turn_requests: Arc<Mutex<Vec<Instant>>>,
@@ -261,7 +241,6 @@ fn write_sse(stream: &mut TcpStream, reply: &str, usage: &Value) -> std::io::Res
     )
 }
 
-// One Arc per captured concern keeps the mock's handlers independent.
 #[allow(clippy::too_many_arguments)]
 fn serve(
     mut stream: TcpStream,
@@ -300,8 +279,6 @@ fn serve(
     let crossing_index = FATTENING_TURNS + 1;
     let (reply, usage) = match index {
         0 => ("seed reply".to_string(), small_usage()),
-        // Each fattening reply carries its own marker: the last rides the cut's kept tail;
-        // the earlier ones are the compacted-away bulk the context assertions read.
         index if (1..=FATTENING_TURNS).contains(&index) => (
             format!("fatten-{}-{}", index - 1, "a".repeat(FATTEN_REPLY_CHARS)),
             small_usage(),
@@ -312,12 +289,10 @@ fn serve(
     write_sse(&mut stream, &reply, &usage)
 }
 
-/// The daemon child's stderr lands beside the trace (a failed background round names its error).
 fn daemon_stderr_path(trace_path: &Path) -> std::path::PathBuf {
     trace_path.with_file_name("daemon-stderr.log")
 }
 
-// The child is reaped in Supervisor::drop (kill + wait); the lint cannot see the Drop guard.
 #[allow(clippy::zombie_processes)]
 fn spawn_supervisor(socket: &Path, agent_dir: &Path, trace_path: &Path) -> Supervisor {
     std::fs::create_dir_all(agent_dir).expect("agent dir");
@@ -459,8 +434,6 @@ fn read_trace(path: &Path) -> Vec<(String, u128)> {
         .collect()
 }
 
-/// Entry id -> parent id map of the session file; panics on an unparsable line (the consistency
-/// contract).
 fn session_chain(session_dir: &Path) -> (bool, Vec<(String, String)>) {
     let session_file = session_dir
         .read_dir()
@@ -567,8 +540,6 @@ fn prompt_and_wait(client: &mut TimedClient, id: &str, session_id: &str, message
     response
 }
 
-/// The seeded mega session (~12MB): seed and fattening turns, then the crossing turn whose usage
-/// fires the threshold arm.
 fn seed_mega_session(client: &mut TimedClient, session_id: &str, mock: &StallMock) {
     prompt_and_wait(client, "p0", session_id, "seed turn");
     for turn in 0..FATTENING_TURNS {
@@ -579,8 +550,6 @@ fn seed_mega_session(client: &mut TimedClient, session_id: &str, mock: &StallMoc
             &format!("fattening turn {turn}"),
         );
     }
-    // Every fattening turn reached the mock before the crossing turn admits (the seeded bulk is on
-    // the wire).
     let expected_turns = 1 + FATTENING_TURNS;
     assert!(
         mock.turn_request_count() >= expected_turns,
@@ -609,8 +578,6 @@ fn the_settled_compaction_never_waits_for_the_background_round() {
     let _settle_at = Instant::now();
     let settle_duration = settle_started.elapsed();
 
-    // The round is the refinement child's spawn — fire-and-wake — so the
-    // settle resolved without any planning model call on the parent.
     assert!(
         mock.requests
             .lock()
@@ -624,10 +591,6 @@ fn the_settled_compaction_never_waits_for_the_background_round() {
         "the settle took {settle_duration:?} — it must not wait for the round"
     );
 
-    // A prompt admitted while the round's child runs operates against the
-    // COMPACTED context: the summary rides the request, the compacted-away
-    // bulk does not. The assertion targets the last TURN request — the
-    // round's child makes its own calls off the parent's context.
     prompt_and_wait(
         &mut client,
         "pn",
@@ -647,8 +610,6 @@ fn the_settled_compaction_never_waits_for_the_background_round() {
         "the compacted context did not carry the summary: {}",
         request_text.chars().take(2_000).collect::<String>()
     );
-    // The compacted-away bulk is gone: the earlier fattening replies never ride the
-    // request (the kept tail keeps whole messages, so the LAST may remain).
     for dropped in 0..FATTENING_TURNS.saturating_sub(1) {
         assert!(
             !request_text.contains(&format!("fatten-{dropped}-")),
@@ -672,8 +633,6 @@ fn the_settled_compaction_never_waits_for_the_background_round() {
         end_emitted.1.saturating_sub(persist_elapsed),
         COMPLETION_BOUND_MS
     );
-    // The trace line fires for every settle's round (no-op rounds trace too): the invariant
-    // is a round started past this compaction's completion, never before it.
     assert!(
         trace.iter().any(|(phase, elapsed)| {
             phase == "autorefine.round_started" && *elapsed > end_emitted.1
@@ -694,7 +653,6 @@ fn interrupted_threshold_compaction_settles_consistent() {
     let session_dir = agent_dir.join("sessions");
     let mock = StallMock::start();
     write_fixture(&agent_dir, &session_dir, &mock.url());
-    // The summarizer's reply is held in flight: the ctrl+c lands in the loader window.
     mock.summarizer_delay_ms
         .store(SUMMARIZER_DELAY_MS, Ordering::SeqCst);
     let trace_path = dir.path().join("compaction-trace.jsonl");
@@ -709,8 +667,6 @@ fn interrupted_threshold_compaction_settles_consistent() {
         &json!({"type": "prompt_and_wait", "activeSessionId": session_id, "message": "crossing turn"}),
     );
 
-    // The compaction_start broadcast arrives, then the ctrl+c (`abort_compaction` on the wire) from
-    // a second client.
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if client
@@ -796,8 +752,6 @@ fn interrupted_threshold_compaction_settles_consistent() {
         .cloned()
         .unwrap_or(Value::Null);
     let request_text = serde_json::to_string(&last_turn_request).unwrap_or_default();
-    // The interrupted run left the session usable: the next prompt served
-    // against a consistent context, either the un-compacted or the compacted one.
     let un_compacted =
         (0..FATTENING_TURNS).all(|kept| request_text.contains(&format!("fatten-{kept}-")));
     let legitimately_compacted = request_text.contains(CHECKPOINT_SUMMARY);

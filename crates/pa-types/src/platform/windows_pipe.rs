@@ -1,8 +1,3 @@
-//! Named-pipe transport for Windows endpoints (`\\.\pipe\` namespace): byte-mode duplex instances,
-//! local-only, clients waiting while every instance is busy (Node's `net` on Windows); implements
-//! the shared [`TransportListener`] / [`TransportStream`] / [`BlockingTransportStream`] contracts.
-//! Endpoint naming lives in `pa-daemon::platform`.
-
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,28 +11,16 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use super::transport::BlockingTransportStream;
 
-/// `winerror.h` `ERROR_PIPE_BUSY`: the pipe name exists but no instance is
-/// listening (pinned constant, no windows-sys dependency).
 const ERROR_PIPE_BUSY: i32 = 231;
-/// Busy-pipe poll interval; Node's clients wait the same way.
 const BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(50);
-/// Overall cap on busy-pipe waiting, so a wedged server surfaces as an
-/// error instead of hanging the caller.
 const BUSY_RETRY_DEADLINE: Duration = Duration::from_secs(10);
 
-/// A listening named-pipe endpoint. One instance waits for the next client at all times; `accept`
-/// connects that instance and has already created its replacement, so the pipe name stays
-/// connectable - the named-pipe equivalent of a backlog.
 pub(crate) struct NamedPipeListener {
     name: String,
-    /// The instance currently listening for the next client.
     pending: AsyncMutex<Option<NamedPipeServer>>,
 }
 
 impl NamedPipeListener {
-    /// Create the first pipe instance at `name`. `first_pipe_instance`
-    /// fails when another process owns the name (a live Unix socket blocking
-    /// `bind`); a stale pipe cannot exist - instances die with their process.
     pub(crate) fn bind(name: &str) -> io::Result<Self> {
         let first = ServerOptions::new()
             .first_pipe_instance(true)
@@ -48,9 +31,6 @@ impl NamedPipeListener {
         })
     }
 
-    /// Hand the next client a connected server instance. The next instance is created before
-    /// waiting, so a creation failure surfaces first; two instances listen while this call waits,
-    /// keeping clients off the busy path.
     pub(crate) async fn accept(&self) -> io::Result<NamedPipeServer> {
         let mut pending = self.pending.lock().await;
         let next = ServerOptions::new().create(&self.name)?;
@@ -62,8 +42,6 @@ impl NamedPipeListener {
     }
 }
 
-/// Open a client connection; a busy pipe (`ERROR_PIPE_BUSY`) is retried until the server frees one
-/// (Node's clients wait the same way through libuv's connect machinery).
 pub(crate) async fn connect(name: &str) -> io::Result<NamedPipeClient> {
     let deadline = tokio::time::Instant::now() + BUSY_RETRY_DEADLINE;
     loop {
@@ -82,18 +60,12 @@ pub(crate) async fn connect(name: &str) -> io::Result<NamedPipeClient> {
     }
 }
 
-/// State shared by the read and write halves of a blocking client: one pipe handle driven by a
-/// dedicated single-threaded runtime, because std exposes no read deadline for named pipes; the
-/// runtime gives `set_read_timeout` a real bounded wait.
 struct BlockingPipeState {
     runtime: Runtime,
     client: AsyncMutex<NamedPipeClient>,
-    /// Read deadline for pending reads; `None` blocks indefinitely.
     read_timeout: Mutex<Option<Duration>>,
 }
 
-/// A blocking named-pipe client for one-shot command surfaces (the CLI
-/// daemon client). Cloning shares the underlying connection.
 pub(crate) struct BlockingPipeClient {
     name: String,
     state: Arc<BlockingPipeState>,
@@ -108,7 +80,6 @@ impl std::fmt::Debug for BlockingPipeClient {
 }
 
 impl BlockingPipeClient {
-    /// Connect to the pipe at `name`, blocking until connected.
     pub(crate) fn connect(name: &str) -> io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -124,8 +95,6 @@ impl BlockingPipeClient {
         })
     }
 
-    /// Duplicate this handle so reads and writes can proceed on separate
-    /// owned halves of the same connection.
     pub(crate) fn try_clone(&self) -> Self {
         Self {
             name: self.name.clone(),
@@ -133,7 +102,6 @@ impl BlockingPipeClient {
         }
     }
 
-    /// One blocking read, bounded by the configured deadline when present.
     fn read_bounded(&self, buf: &mut [u8]) -> io::Result<usize> {
         let deadline = self
             .state
@@ -145,7 +113,6 @@ impl BlockingPipeClient {
             Some(timeout) => match self
                 .state
                 .runtime
-                // Construct the timer only after entering this client's runtime.
                 .block_on(async { tokio::time::timeout(timeout, read).await })
             {
                 Ok(result) => result,
@@ -195,8 +162,6 @@ impl BlockingTransportStream for BlockingPipeClient {
 
 #[cfg(all(test, windows))]
 mod tests {
-    //! Round-trips through the public transport API. Windows-only; the sandbox verifies compilation
-    //! for the cross target, a real Windows runner executes them.
 
     use std::io::{Read, Write};
     use std::path::PathBuf;
@@ -206,8 +171,6 @@ mod tests {
 
     use super::super::transport::{bind_transport, connect_blocking, connect_transport};
 
-    /// Unique pipe name per test process (parallel binaries must not
-    /// collide in the global `\.\pipe\` namespace).
     fn test_pipe(tag: &str) -> PathBuf {
         PathBuf::from(format!(
             r"\\.\pipe\prime-agent-pa-types-test-{}-{tag}",

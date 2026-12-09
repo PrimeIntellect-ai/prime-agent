@@ -33,8 +33,6 @@ pub(crate) struct IpythonError {
     pub(crate) traceback: Vec<String>,
 }
 
-/// The `bashCommands` details field: the first executed `bash()` command,
-/// how many ran, and their summed non-blank line count.
 pub(crate) struct BashCommands {
     pub(crate) first: String,
     pub(crate) count: usize,
@@ -56,13 +54,11 @@ fn read_bash_commands(value: &Value) -> Option<BashCommands> {
     })
 }
 
-/// One `transcriptReads` record: what one `rlm.session.messages` read returned.
 pub(crate) struct TranscriptRead {
     returned: u64,
     first: Option<u64>,
     total: u64,
     roles: Vec<String>,
-    /// The family member whose transcript was read; `None` for the session's own.
     agent: Option<String>,
 }
 
@@ -87,9 +83,6 @@ impl TranscriptRead {
     }
 }
 
-/// The card row for a cell's reads: `read 5 messages (role user) #12–#16 of 17`
-/// for one read, `read 13 messages in 3 reads` for several. Reads of one family
-/// member's transcript name it: `read 10 messages from worker-a #0–#9 of 40`.
 pub(crate) fn transcript_reads_summary(reads: &[TranscriptRead]) -> Option<String> {
     let plural =
         |count: u64, noun: &str| format!("{count} {noun}{}", if count == 1 { "" } else { "s" });
@@ -249,7 +242,6 @@ fn inbox_message_entries(message: &Value) -> Vec<ChatEntry> {
     }))
 }
 
-/// `formatDuration`: whole `ms` below a second, tenths above.
 pub(crate) fn format_duration(duration_ms: f64) -> String {
     if duration_ms < 1000.0 {
         format!("{}ms", duration_ms.round())
@@ -258,8 +250,6 @@ pub(crate) fn format_duration(duration_ms: f64) -> String {
     }
 }
 
-/// Strip one layer of repr quotes so an `execute_result` string compares
-/// cleanly (TS `stripReprQuotes`).
 pub(crate) fn strip_repr_quotes(text: &str) -> &str {
     let trimmed = text.trim();
     if trimmed.len() >= 2
@@ -272,8 +262,6 @@ pub(crate) fn strip_repr_quotes(text: &str) -> &str {
     }
 }
 
-/// True when `text` is the edit skill's "Edited <path>" confirmation for one
-/// of the cell's diffs (TS `isEditConfirmation`).
 pub(crate) fn is_edit_confirmation(text: Option<&str>, diffs: &[Value]) -> bool {
     let Some(text) = text else {
         return false;
@@ -286,9 +274,6 @@ pub(crate) fn is_edit_confirmation(text: Option<&str>, diffs: &[Value]) -> bool 
     })
 }
 
-/// True when the cell is nothing but an `rlm.end_turn()` call: an optional
-/// `await`, a trailing `;`, and `#` comments are allowed; any other statement
-/// makes it a real cell.
 pub(crate) fn is_end_turn_cell(code: &str) -> bool {
     let mut statements = code
         .lines()
@@ -305,8 +290,6 @@ pub(crate) fn is_end_turn_cell(code: &str) -> bool {
     statements.next().is_none() && call == "rlm.end_turn()"
 }
 
-/// True when `text` is the `agent_message.send` receipt dict for one of
-/// the sent messages already summarized above the output.
 pub(crate) fn is_agent_message_receipt(text: Option<&str>, messages: &[Value]) -> bool {
     let Some(text) = text else {
         return false;
@@ -324,15 +307,10 @@ pub(crate) fn is_agent_message_receipt(text: Option<&str>, messages: &[Value]) -
     })
 }
 
-/// A background shell launched by the cell (TS `readBackgroundShellHandle`:
-/// the result is a `<BashHandle pid=... running|exit_code=N command=...>`
-/// repr).
 pub(crate) struct BackgroundShell {
     pub(crate) exit_code: Option<i64>,
 }
 
-/// TS `readLiteralShellLaunch`: the cell is a single `bash('...')` call
-/// (optionally assigned, optionally preceded by the rlm import).
 pub(crate) fn literal_shell_command(code: &str) -> Option<String> {
     let launch: Vec<&str> = code
         .trim()
@@ -349,7 +327,6 @@ pub(crate) fn literal_shell_command(code: &str) -> Option<String> {
     }
     let head = &source[..open];
     let call = head.trim_end();
-    // `(?:([A-Za-z_]\w*)\s*=\s*)?(?:rlm\.)?bash`
     let call_name = call.strip_suffix("bash")?;
     let call_name = call_name.strip_suffix(".rlm").unwrap_or(call_name);
     if !call_name.is_empty() {
@@ -368,8 +345,6 @@ pub(crate) fn literal_shell_command(code: &str) -> Option<String> {
     read_python_string(source[open + 1..source.len() - 1].trim())
 }
 
-/// A single-quoted or double-quoted python string literal body (TS
-/// `readPythonString`).
 pub(crate) fn read_python_string(text: &str) -> Option<String> {
     let mut chars = text.chars();
     let quote = chars.next()?;

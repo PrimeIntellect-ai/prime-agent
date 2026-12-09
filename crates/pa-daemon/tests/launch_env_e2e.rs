@@ -1,13 +1,3 @@
-//! The client launch-env e2e (contract audit #1 + #9): the environment a
-//! client forwards on its `create` reaches ITS session's worker process
-//! (and the kernel under it) under the supervisor's internal identity
-//! overrides; `RLM_DEPTH` never reaches a worker — not from the daemon's
-//! own boot env, not from a client's forward (a daemon or client running
-//! inside an agent must not stamp the new root's recursion identity);
-//! one session's forwarded env never bleeds into another's worker; the
-//! durable artifacts (descriptor, update-restart roster) never carry the
-//! client env; and an `rlm.spawn` child inherits the parent worker's env.
-// Pedantic-gate dispositions (fleet-uniform ruling; see kernel_dispose_e2e).
 #![allow(clippy::large_futures)]
 #![allow(clippy::too_many_lines)]
 #![cfg(unix)]
@@ -20,10 +10,6 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-/// Remove one env var at scope end: a test that must run with a var in
-/// its own process env (the parent-worker stand-in) restores the
-/// process to its pre-test state (the supervisor tests'
-/// save-and-restore pattern).
 #[cfg(target_os = "linux")]
 struct RemoveEnvVarAtDrop(&'static str);
 
@@ -45,9 +31,6 @@ impl Drop for Daemon {
     }
 }
 
-/// The kernel Python (the same resolution the other kernel e2es use):
-/// an explicit `PA_E2E_KERNEL_PYTHON`, else the machine's live install.
-/// Skipped (with a note) on machines without one.
 fn kernel_python() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("PA_E2E_KERNEL_PYTHON") {
         let explicit = PathBuf::from(explicit);
@@ -72,10 +55,6 @@ fn kernel_python() -> Option<PathBuf> {
     None
 }
 
-/// Boot the real supervisor in the HOSTILE boot env (audit #9): the
-/// daemon itself "runs inside an agent" (`RLM_DEPTH=1`) and has NEVER
-/// seen the client's marker. `PA_MARKER` is scrubbed so the only path it
-/// can ever take into a worker is the create's launch env.
 fn spawn_supervisor(socket: &Path, agent_dir: &Path, kernel_python: Option<&Path>) -> Daemon {
     std::fs::create_dir_all(agent_dir).expect("agent dir");
     let log_file = std::fs::File::create(socket.with_extension("daemon.log")).expect("log file");
@@ -90,22 +69,13 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path, kernel_python: Option<&Path
         .env("PRIME_AGENT_CODING_AGENT_DIR", agent_dir)
         .env_remove("PRIME_API_KEY")
         .env_remove("PA_MARKER")
-        // THE HOSTILE BOOT CONTEXT (audit #9): a supervisor started from
-        // inside an agent's shell. Every worker it spawns would inherit
-        // the recursion marker without the spawn-time strip.
         .env("RLM_DEPTH", "1")
-        // The daemon-base sentinel: a var only the daemon's own env
-        // carries. It MUST still reach the workers (the inherited base
-        // layer under the client env).
         .env("PA_DAEMON_BASE_SENTINEL", "daemon-boot")
         .stdout(Stdio::null())
         .stderr(Stdio::from(log_err));
     if let Some(kernel_python) = kernel_python {
         command.env("PRIME_AGENT_KERNEL_PYTHON", kernel_python);
     }
-    // A supervisor killed at teardown must not leak its session workers
-    // into later test binaries: the worker's supervisor-lost exit runs
-    // on this short window instead of the 5-minute default.
     command.env(
         pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
         "15000",
@@ -126,7 +96,6 @@ fn wait_socket_ready(socket: &Path) {
     }
 }
 
-/// JSONL supervisor client (command envelopes, id-matched responses).
 struct Client {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
@@ -180,8 +149,6 @@ impl Client {
     }
 }
 
-/// One scripted session on the supervisor: create with the given extra
-/// create fields, then prompt its single turn and wait for idle.
 fn create_session(
     client: &mut Client,
     dir: &Path,
@@ -228,7 +195,6 @@ fn run_one_turn(client: &mut Client, session_id: &str, id: &str) {
     assert_eq!(prompted["success"], true, "prompt {id} failed: {prompted}");
 }
 
-/// A plain one-text-turn script (no kernel).
 fn write_plain_script(dir: &Path) -> PathBuf {
     let script = dir.join("plain-script.json");
     std::fs::write(
@@ -239,11 +205,6 @@ fn write_plain_script(dir: &Path) -> PathBuf {
     script
 }
 
-/// The pid of a live session worker, read from its on-disk descriptor
-/// (written by the create path before the create response returns). A
-/// descriptor that is not yet parseable, or whose pid is not a positive
-/// number yet (a transitional rewrite), means "not yet": keep polling
-/// until the deadline — never panic mid-write.
 #[cfg(target_os = "linux")]
 fn worker_pid(socket: &Path, agent_dir: &Path, active_session_id: &str) -> u32 {
     let descriptor_dir = pa_daemon::descriptor::descriptor_dir(agent_dir, socket);
@@ -267,7 +228,6 @@ fn worker_pid(socket: &Path, agent_dir: &Path, active_session_id: &str) -> u32 {
     }
 }
 
-/// The raw NUL-separated environ bytes, one entry per line.
 #[cfg(target_os = "linux")]
 fn parse_environ(bytes: &[u8]) -> String {
     bytes
@@ -278,16 +238,11 @@ fn parse_environ(bytes: &[u8]) -> String {
         .join("\n")
 }
 
-/// The raw environ of a live process.
 #[cfg(target_os = "linux")]
 fn proc_environ(pid: u32) -> String {
     parse_environ(&std::fs::read(format!("/proc/{pid}/environ")).expect("worker environ readable"))
 }
 
-/// The child descriptor's pid: the one descriptor whose session file
-/// lives under the child's session dir. A descriptor that is not yet
-/// parseable, or whose pid is missing or zero, means "not yet" — the
-/// caller polls.
 #[cfg(target_os = "linux")]
 fn child_descriptor_pid(descriptor_dir: &Path, child_id: &str) -> Option<u32> {
     for entry in std::fs::read_dir(descriptor_dir).ok()?.flatten() {
@@ -309,7 +264,6 @@ fn child_descriptor_pid(descriptor_dir: &Path, child_id: &str) -> Option<u32> {
     None
 }
 
-/// The `rlmDepth` of a session file's header line.
 #[cfg(target_os = "linux")]
 fn session_header_depth(session_file: &Path) -> u64 {
     let file = std::fs::File::open(session_file).expect("session file open");
@@ -320,12 +274,7 @@ fn session_header_depth(session_file: &Path) -> u64 {
     header["rlmDepth"].as_u64().unwrap_or(0)
 }
 
-/// The client launch env travels only to the session it created: A's
-/// worker runs in it, B's never sees it, the daemon's own env still
-/// reaches both (the inherited base), `RLM_DEPTH` reaches NEITHER, the
-/// workers stamp depth-0 root headers, and the durable descriptor for
-/// A carries no trace of the client env.
-#[cfg(target_os = "linux")] // /proc/<pid>/environ
+#[cfg(target_os = "linux")]
 #[test]
 fn the_client_launch_env_reaches_only_its_own_worker() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -338,7 +287,6 @@ fn the_client_launch_env_reaches_only_its_own_worker() {
     let (mut client, hello) = Client::connect(&socket);
     assert_eq!(hello["type"], "daemon_hello");
 
-    // CREATE A: the client forwards its whole env (here: just the marker).
     let (session_a, file_a) = create_session(
         &mut client,
         dir.path(),
@@ -346,38 +294,30 @@ fn the_client_launch_env_reaches_only_its_own_worker() {
         "a",
         json!({ "launchEnv": { "PA_MARKER": marker } }),
     );
-    // CREATE B: no launch env at all.
     let (session_b, file_b) = create_session(&mut client, dir.path(), &script, "b", json!({}));
 
     let environ_a = proc_environ(worker_pid(&socket, &agent_dir, &session_a));
     let environ_b = proc_environ(worker_pid(&socket, &agent_dir, &session_b));
 
-    // A's worker runs in the client's env (audit #1).
     assert!(
         environ_a.contains(&format!("PA_MARKER={marker}")),
         "session A's worker never received the client's launch env:\n{environ_a}"
     );
-    // B's worker does NOT: one session's env never bleeds into another's.
     assert!(
         !environ_b.contains("PA_MARKER="),
         "session B's worker saw session A's client env:\n{environ_b}"
     );
-    // The daemon-base var still reaches both (the inherited base layer).
     for (name, environ) in [("A", &environ_a), ("B", &environ_b)] {
         assert!(
             environ.contains("PA_DAEMON_BASE_SENTINEL=daemon-boot"),
             "session {name}'s worker lost the daemon's own env:\n{environ}"
         );
-        // `RLM_DEPTH` never reaches a worker (audit #9): not from the
-        // daemon's hostile boot env, not from any client forward.
         assert!(
             !environ.contains("RLM_DEPTH="),
             "session {name}'s worker inherited RLM_DEPTH:\n{environ}"
         );
     }
 
-    // The recursion identity follows: a new root session is stamped
-    // depth 0 even though the daemon itself "ran inside an agent".
     assert_eq!(
         session_header_depth(Path::new(&file_a)),
         0,
@@ -389,9 +329,6 @@ fn the_client_launch_env_reaches_only_its_own_worker() {
         "session B's header is stamped with the daemon's RLM_DEPTH"
     );
 
-    // The durable descriptor never carries the client env (TS parity:
-    // `withoutSupervisorCreateFields` strips launchEnv from the durable
-    // create command).
     let descriptor_dir = pa_daemon::descriptor::descriptor_dir(&agent_dir, &socket);
     let descriptor_bytes =
         std::fs::read_to_string(descriptor_dir.join(format!("{session_a}.json")))
@@ -408,9 +345,6 @@ fn the_client_launch_env_reaches_only_its_own_worker() {
     );
 }
 
-/// The kernel under the worker runs in the client's env too (the audit
-/// #1 repro: `bash()`/kernel subprocesses see the terminal's PATH, not
-/// the daemon's). One scripted cell writes its `os.environ` to a receipt.
 #[test]
 fn the_kernel_runs_in_the_client_launch_env() {
     let Some(kernel_python) = kernel_python() else {
@@ -421,7 +355,6 @@ fn the_kernel_runs_in_the_client_launch_env() {
     let agent_dir = dir.path().join("agent");
     let marker = format!("a-{}", uuid::Uuid::new_v4());
     let receipt = dir.path().join("kernel-receipt.txt");
-    // The cell records exactly the two vars the contract cares about.
     let cell = format!(
         "import os\nopen({receipt:?}, \"w\").write((os.environ.get(\"PA_MARKER\") or \"ABSENT\") + \"\\n\" + (os.environ.get(\"RLM_DEPTH\") or \"ABSENT\"))\nprint(\"cell done\")",
         receipt = receipt.to_string_lossy(),
@@ -457,8 +390,6 @@ fn the_kernel_runs_in_the_client_launch_env() {
     );
     run_one_turn(&mut client, &session_a, "a");
 
-    // The receipt proves the kernel executed the cell (a skipped kernel
-    // never writes it).
     let deadline = Instant::now() + Duration::from_secs(30);
     let content = loop {
         if let Ok(content) = std::fs::read_to_string(&receipt) {
@@ -476,8 +407,6 @@ fn the_kernel_runs_in_the_client_launch_env() {
         format!("{marker}\nABSENT"),
         "the kernel env must carry the client's marker and no RLM_DEPTH"
     );
-    // The ran-proof (the skip gate must not be a hollow pass): the
-    // receipt exists only because the live kernel executed the cell.
     eprintln!(
         "launch-env kernel e2e ran: kernel {} executed the cell, receipt={:?}",
         kernel_python.display(),
@@ -485,12 +414,7 @@ fn the_kernel_runs_in_the_client_launch_env() {
     );
 }
 
-/// An `rlm.spawn` child is a separate worker process in the Rust port;
-/// TS runs it in-process inside the parent worker. Parity: the child
-/// create forwards the parent worker's own env (filtered), so the child
-/// worker inherits it — while the parent's `RLM_DEPTH` never rides
-/// along.
-#[cfg(target_os = "linux")] // /proc/<pid>/environ
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn an_rlm_spawn_child_inherits_the_parent_worker_env() {
     use pa_core::session_engine::rlm_host::{RlmSpawnKind, RlmSpawnRequest, RlmSubagentHost};
@@ -510,11 +434,6 @@ async fn an_rlm_spawn_child_inherits_the_parent_worker_env() {
     let _daemon = spawn_supervisor(&socket, &agent_dir, None);
     wait_socket_ready(&socket);
 
-    // The test process stands in for the parent worker: its env is what
-    // the spawn arm forwards. The daemon itself was scrubbed of the
-    // marker at boot, so the ONLY way the child can see it is the
-    // spawn arm's forward. The var never leaks past this test: the
-    // guard removes it at scope end.
     std::env::set_var("PA_MARKER", &marker);
     let _marker_guard = RemoveEnvVarAtDrop("PA_MARKER");
     let children = SupervisorChildSessions::new(
@@ -523,10 +442,8 @@ async fn an_rlm_spawn_child_inherits_the_parent_worker_env() {
         "parent-active-id".to_string(),
         std::sync::Arc::new(pa_daemon::model_allowlist::ModelRefusalTelemetry::new(
             agent_dir.clone(),
-            /*telemetry_disabled*/ true,
+            true,
         )),
-        // This process stands in for the parent and has no worker token;
-        // this fixture reads the child's env, not authenticated roster joins.
         String::new(),
     );
     children.set_identity(ParentIdentity {
@@ -553,13 +470,6 @@ async fn an_rlm_spawn_child_inherits_the_parent_worker_env() {
         })
         .await
         .expect("spawn");
-    // The child worker's env exists from its first exec: read it while
-    // the worker is guaranteed alive — BEFORE the settle pass, after
-    // which the child may passivate or exit (its pid can vanish from
-    // /proc, and a mid-flight descriptor rewrite can read as pid-less).
-    // A descriptor that is not yet parseable or pid-less, or a pid whose
-    // /proc read fails, means "not yet": keep polling until the deadline,
-    // never panic mid-transition.
     let descriptor_dir = pa_daemon::descriptor::descriptor_dir(&agent_dir, &socket);
     let deadline = Instant::now() + Duration::from_secs(15);
     let environ = loop {
@@ -578,16 +488,10 @@ async fn an_rlm_spawn_child_inherits_the_parent_worker_env() {
         environ.contains(&format!("PA_MARKER={marker}")),
         "the spawned child's worker never received the parent worker's env:\n{environ}"
     );
-    // The supervisor itself "runs inside an agent" (the hostile boot
-    // env): the child must not inherit that stale recursion marker.
     assert!(
         !environ.contains("RLM_DEPTH="),
         "the spawned child inherited the supervisor's RLM_DEPTH:\n{environ}"
     );
-    // The registry sits outside a live worker turn here: release the
-    // detached task prompt at the boundary the worker would signal (the
-    // existing rlm-children e2e's contract), wait for the settle, and
-    // clean the child up.
     children.notify_turn_done();
     let _ = children
         .collect(vec![handle.rlm_child_id.clone()], 5_000, false)
@@ -595,9 +499,6 @@ async fn an_rlm_spawn_child_inherits_the_parent_worker_env() {
     let _ = children.delete_subagent(handle.rlm_child_id.clone()).await;
 }
 
-/// The update-restart roster's `launch_env` rows respawn workers with the
-/// supervisor's INTERNAL identity only: the client env a session was
-/// created with never lands in the durable roster.
 #[test]
 fn the_update_roster_never_carries_the_client_env() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -618,10 +519,6 @@ fn the_update_roster_never_carries_the_client_env() {
     );
     run_one_turn(&mut client, &session_a, "a");
 
-    // The prepare transaction snapshots every resident and writes the
-    // roster (the same file a new binary revives workers from). The
-    // update id stays disjoint from the marker: the marker's absence
-    // must be about the env rows, not the id string.
     let prepared = client.request(
         "prepare",
         &json!({ "type": "prepare_update_restart", "updateId": format!("u-{}", uuid::Uuid::new_v4()) }),
@@ -653,14 +550,10 @@ fn the_update_roster_never_carries_the_client_env() {
     let roster = roster.expect("the prepared roster file");
     for worker in roster["workers"].as_array().expect("worker rows") {
         let launch_env = worker["launch_env"].as_object().expect("launch_env row");
-        // The row is the supervisor's internal identity only: the
-        // client's marker key never lands in it (the raw-bytes check
-        // above covers the value).
         assert!(
             !launch_env.contains_key("PA_MARKER"),
             "the roster row's launch env carries a client var: {worker}"
         );
-        // And the row IS populated: the respawn env is really there.
         assert!(
             launch_env.contains_key(pa_daemon::worker::WORKER_TOKEN_ENV),
             "the roster row's launch env lost the internal identity: {worker}"

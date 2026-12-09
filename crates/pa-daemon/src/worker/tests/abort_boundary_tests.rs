@@ -1,4 +1,3 @@
-//! Post-abort/post-compact queued-input suspension e2e tests.
 use super::*;
 
 #[tokio::test]
@@ -25,7 +24,6 @@ async fn abort_suspends_plain_prompts_until_steer_resumes() {
         rejected_prompt.error.as_deref(),
         Some(QUEUED_INPUT_SUSPENDED)
     );
-    // A prompt carrying streamingBehavior is a resume site.
     let admitted_with_behavior = worker
         .dispatch(
             "prompt_and_wait",
@@ -121,7 +119,6 @@ async fn abort_and_send_queued_delivers_the_parked_queue_at_the_boundary() {
         .await;
     assert!(created.success, "create failed: {created:?}");
     let mut subscription = worker.events.subscribe();
-    // The held turn parks the queue behind it (60s fetch hold).
     let prompt = worker
         .dispatch(
             "prompt",
@@ -144,7 +141,6 @@ async fn abort_and_send_queued_delivers_the_parked_queue_at_the_boundary() {
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    // Parked steering and one follow-up behind the running turn.
     for message in ["steering one", "steering two"] {
         let steered = worker
             .dispatch("steer", &json!({ "message": message }))
@@ -190,9 +186,6 @@ async fn abort_and_send_queued_delivers_the_parked_queue_at_the_boundary() {
         ],
         "the parked queue never delivered in order: {texts:?}"
     );
-    // The two parked steers deliver as ONE co-delivered turn — a single
-    // `agent_start` and ONE assistant reply for the batch; the follow-up
-    // stays a turn of its own.
     let events = session_events_since(&mut subscription);
     let agent_starts = events
         .iter()
@@ -237,8 +230,6 @@ async fn abort_and_send_queued_delivers_the_parked_queue_at_the_boundary() {
         }),
         "the held turn never surfaced its aborted row: {events:?}"
     );
-    // The queue drained and the suspension is gone (a plain prompt is
-    // admissible again, unlike the plain-abort path).
     let queue = worker.dispatch("get_queue", &json!({})).await;
     assert!(queue.success, "get_queue failed: {queue:?}");
     let lanes = queue.data.as_ref().expect("the queue lanes");
@@ -324,8 +315,6 @@ async fn abort_and_send_queued_with_only_follow_ups_starts_the_oldest() {
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    // Two follow-ups park behind the running turn; the steering
-    // lane stays empty — nothing armable.
     for message in ["follow-up one", "follow-up two"] {
         let follow = worker
             .dispatch("follow_up", &json!({ "message": message }))
@@ -340,7 +329,6 @@ async fn abort_and_send_queued_with_only_follow_ups_starts_the_oldest() {
         !worker.core.lock().unwrap().queued_input_suspended,
         "the abort must resume a follow-up-only queue"
     );
-    // While the oldest runs, the second follow-up stays queued.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         let (busy, queued) = {
@@ -487,10 +475,6 @@ async fn abort_and_clear_queue_suspends_plain_prompts() {
     assert!(idle.success, "never went idle: {idle:?}");
 }
 
-/// TS commits admission before queue delivery: a queued prompt answers
-/// `owned` but does not affect the running turn unless cancelled with
-/// `cancelOwned`. The running admission's `cancelOwned` aborts its turn
-/// and the settle clears the admission.
 #[tokio::test]
 async fn cancel_owned_admission_aborts_the_running_prompt() {
     let dir = std::env::temp_dir().join(format!("pa-worker-cancel-owned-{}", uuid::Uuid::new_v4()));
@@ -530,7 +514,6 @@ async fn cancel_owned_admission_aborts_the_running_prompt() {
                 .await
         }
     });
-    // The turn commits its admission before it emits `agent_start`.
     loop {
         let frame = subscription.recv().await.unwrap();
         if frame.outbound_type == "session_event"
@@ -540,8 +523,6 @@ async fn cancel_owned_admission_aborts_the_running_prompt() {
             break;
         }
     }
-    // The held turn keeps the session busy, so a second prompt queues
-    // behind it. Admission is already owned before delivery, as in TS.
     let queued_wait = tokio::spawn({
         let worker = Arc::clone(&worker);
         async move {
@@ -557,8 +538,6 @@ async fn cancel_owned_admission_aborts_the_running_prompt() {
                 .await
         }
     });
-    // The queued prompt has been accepted while its response waits on the
-    // held turn; its admission is already owned, not yet settled.
     loop {
         if worker.prompt_admissions.cancel("adm-2")
             == Some(crate::prompt_admission::AdmissionStatus::Owned)
@@ -579,7 +558,6 @@ async fn cancel_owned_admission_aborts_the_running_prompt() {
         Some(json!({ "status": "owned" })),
         "{queued_owned:?}"
     );
-    // Without cancelOwned, the queued prompt remains queued.
     let queue = worker.dispatch("get_queue", &json!({})).await;
     assert!(serde_json::to_string(&queue.data)
         .unwrap()
@@ -599,7 +577,6 @@ async fn cancel_owned_admission_aborts_the_running_prompt() {
         .dispatch("cancel_prompt_admission", &queued_cancel)
         .await;
     assert_eq!(cleared_queued.data, Some(json!({ "status": "unknown" })));
-    // clear_queue withdraws the drained row: its admission clears with it (TS clearAdmission).
     let queued_three = worker
         .dispatch(
             "prompt",
@@ -634,8 +611,6 @@ async fn cancel_owned_admission_aborts_the_running_prompt() {
         !queued_result.success,
         "the withdrawn prompt cannot complete"
     );
-    // Simulate the narrow settle gap: an earlier owned admission still
-    // exists in the registry, but this different turn is now running.
     worker.register_prompt_admission("stale-owned", None);
     assert!(worker.prompt_admissions.commit("stale-owned"));
     let stale = worker
@@ -678,9 +653,6 @@ async fn cancel_owned_admission_aborts_the_running_prompt() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Forwards to the worker's faux provider and signals each request it
-/// serves. The provider takes the scripted step inside `stream`, so a
-/// signal means that request owns its step.
 struct RequestProbe {
     inner: std::sync::Arc<dyn pa_ai::Provider>,
     requested: std::sync::Arc<tokio::sync::Notify>,
@@ -765,9 +737,6 @@ async fn held_turn_worker(
         )
         .await;
     assert!(created.success, "create failed: {created:?}");
-    // Resolving the model registers the script's provider once per engine.
-    // The create's background build resolves through the same slot on this
-    // single-threaded runtime, so no later registration replaces the probe.
     let engine = worker
         .agent_engine
         .as_ref()
@@ -782,10 +751,6 @@ async fn held_turn_worker(
     (worker, dir, requested)
 }
 
-/// Start the held turn and wait until its provider request is in flight
-/// (ENG-5991's `waitForToolStart` discipline): the abort must land on the
-/// held fetch. A registered run is not enough: an abort before the loop
-/// reaches the provider leaves the held step queued for the next turn.
 async fn start_in_flight_held_turn(
     worker: &Worker,
     requested: &tokio::sync::Notify,
@@ -804,7 +769,6 @@ async fn start_in_flight_held_turn(
         .expect("the held turn's provider request never started");
 }
 
-/// Queue one agent message from `source-agent` on the busy session.
 async fn queue_agent_message(worker: &Worker, active_session_id: &str, body: &str) {
     let delivered = worker
         .dispatch(
@@ -825,8 +789,6 @@ async fn queue_agent_message(worker: &Worker, active_session_id: &str, body: &st
     );
 }
 
-/// The delivered `agent_message` card (the custom row the turn renders) and
-/// the transcript's assistant texts, in one read.
 async fn agent_message_transcript(worker: &Worker) -> (Option<Value>, Vec<String>) {
     let messages = worker.dispatch("get_messages", &json!({})).await;
     assert!(messages.success, "get_messages failed: {messages:?}");
@@ -875,8 +837,6 @@ async fn abort_and_send_queued_delivers_the_parked_agent_message() {
     .await;
     assert!(idle.is_ok(), "the session never went idle after the abort");
     assert!(idle.unwrap().success, "wait_for_idle failed");
-    // The next turn's prompt IS the agent-message prompt: the delivered card
-    // renders the sender-labeled body, and the turn ran to its reply.
     let (row, replies) = agent_message_transcript(&worker).await;
     let row = row.expect("the parked agent message delivered as the agent_message row");
     assert_eq!(
@@ -888,7 +848,6 @@ async fn abort_and_send_queued_delivers_the_parked_agent_message() {
         replies.iter().any(|reply| reply == "agent message reply"),
         "the agent-message turn ran to its reply: {replies:?}"
     );
-    // The aborted held turn ends BEFORE the agent message's turn starts.
     let events = session_events_since(&mut subscription);
     let agent_starts: Vec<usize> = events
         .iter()
@@ -909,7 +868,6 @@ async fn abort_and_send_queued_delivers_the_parked_agent_message() {
         aborted_row < agent_starts[1],
         "the abort must end the held turn before the agent message's turn starts: {events:?}"
     );
-    // The queue drained and the suspension is gone.
     {
         let core = worker.core.lock().unwrap();
         assert!(
@@ -938,7 +896,6 @@ async fn abort_and_send_queued_under_a_held_pause_delivers_on_the_release() {
         "held turn for the pause abort probe",
     )
     .await;
-    // The input pause holds the pump while the abort lands.
     let pause = worker
         .dispatch(
             "acquire_session_input_pause",
@@ -959,7 +916,6 @@ async fn abort_and_send_queued_under_a_held_pause_delivers_on_the_release() {
     queue_agent_message(&worker, "abort-pause-session", "the parked agent body").await;
     let aborted = worker.dispatch("abort_and_send_queued", &json!({})).await;
     assert!(aborted.success, "abort_and_send_queued failed: {aborted:?}");
-    // The aborted turn settles; the pause holds the parked row.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
         let (busy, queued) = {
@@ -980,7 +936,6 @@ async fn abort_and_send_queued_under_a_held_pause_delivers_on_the_release() {
         row.is_none(),
         "the agent message must not deliver while the pause holds"
     );
-    // The release arms notify the pump; the parked row delivers.
     let released = worker
         .dispatch(
             "release_session_input_pause",

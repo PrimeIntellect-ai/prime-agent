@@ -1,5 +1,3 @@
-//! ACP stdio mode served over a daemon session; see `daemon.rs`.
-
 mod config_options;
 pub mod daemon;
 mod jsonrpc;
@@ -24,18 +22,6 @@ fn internal_error(id: &Value, details: &str) -> Value {
     )
 }
 
-/// The failed-prompt reply: the nano-rlm #200 `kind`/`retryable` contract.
-/// `kind` is `"model_transport"` for the exhausted model connection family
-/// (`network_error`/`stream_drop`/`timeout` — the one class a host may
-/// re-prompt on) or a context overflow (pa-ai's provider pattern table);
-/// every other failure carries the #2117 classifier's category. The fine
-/// #2117 category rides separately in `category`. `retryable` is true only
-/// for `model_transport`: the harness auto-retry is already exhausted by
-/// the time this reply exists, and a host retry is a fresh prompt, not an
-/// idempotent replay — `session/prompt` persists the user row and
-/// side-effecting tools may already have run, so a rate limit, an empty
-/// balance, or a lost supervisor link must not be marked retryable. The
-/// flag is advisory: the host's own retry policy decides.
 fn turn_failure_error(id: &Value, failure: &str, details: &str) -> Value {
     let classification = pa_core::session_engine::error_classify::classify_error_message(failure);
     let context_overflow = pa_ai::utils::overflow::error_message_has_overflow(failure);
@@ -64,9 +50,6 @@ fn turn_failure_error(id: &Value, failure: &str, details: &str) -> Value {
     )
 }
 
-/// Two paths are the same cwd when their canonical forms match, or when they
-/// are the same directory on disk (dev/inode) — the bind-mount and
-/// case-normalized-FS cases a lexical comparison misses.
 fn same_cwd(requested: &Path, actual: &Path) -> bool {
     let canonical = |path: &Path| -> PathBuf {
         std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
@@ -97,8 +80,6 @@ fn same_cwd(requested: &Path, actual: &Path) -> bool {
 mod tests {
     use super::*;
 
-    /// The error-data view of one failed prompt arm, as the #200 host
-    /// contract reads it.
     fn error_data(failure: &str) -> Value {
         turn_failure_error(&json!(1), failure, "prime-agent turn failed")["error"]["data"].clone()
     }
@@ -115,7 +96,6 @@ mod tests {
             assert_eq!(data["retryable"], true, "{failure}: {data}");
             assert_eq!(data["details"], "prime-agent turn failed");
         }
-        // The fine #2117 category rides separately.
         let network = error_data("ECONNRESET: model connection reset mid-stream");
         assert_eq!(network["category"], "network");
         let timeout = error_data("Request timed out.");
@@ -124,9 +104,6 @@ mod tests {
 
     #[test]
     fn only_model_transport_is_retryable() {
-        // The auto-retry verdicts (rate limit, balance) do not transfer
-        // to the boundary: a host retry is a fresh prompt, not an
-        // idempotent replay (#200: 400/401 are never marked retryable).
         for failure in [
             "API Error: 429 rate limit exceeded",
             "402 insufficient credits",
@@ -147,14 +124,10 @@ mod tests {
 
     #[test]
     fn context_overflow_keeps_the_context_limit_kind() {
-        // The structured provider pattern table catches the Anthropic
-        // overflow the #2117 keyword set misses.
         let data = error_data("prompt is too long: 213462 tokens > 200000 maximum");
         assert_eq!(data["kind"], "context_limit");
         assert_eq!(data["category"], "context_limit");
         assert_eq!(data["retryable"], false);
-        // The OpenAI wire `code` reaches the same kind through the
-        // classifier.
         let data = error_data("context_length_exceeded");
         assert_eq!(data["kind"], "context_limit");
         assert_eq!(data["retryable"], false);
@@ -162,9 +135,6 @@ mod tests {
 
     #[test]
     fn an_http_408_is_a_provider_category_not_transport() {
-        // A 408 is an HTTP status answer over a live connection (#200:
-        // HTTP status errors retain the existing behavior): the `timeout`
-        // subtype must not leak into the transport family.
         let data = error_data("408 Request Timeout");
         assert_eq!(data["kind"], "timeout");
         assert_eq!(data["category"], "timeout");
@@ -173,8 +143,6 @@ mod tests {
 
     #[test]
     fn unclassified_and_link_failures_are_classified_not_retryable() {
-        // A host can tell "classified, not retryable" from an untyped
-        // error: every failed-prompt arm carries the typed data.
         for failure in [
             "Prompt cannot be empty",
             "the daemon connection closed mid-request",

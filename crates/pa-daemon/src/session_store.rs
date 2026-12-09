@@ -1,9 +1,3 @@
-//! Append-only session store on disk: one JSONL file per session under
-//! `<agent-dir>/sessions/<uuid>.jsonl`, first line is the `session` header,
-//! entries form a parent-id chain (tree). Layout compatibility with the TS
-//! product is load-bearing: TUI reattach, checkpoint/resume, and external
-//! tooling read the same files.
-
 use anyhow::{anyhow, Context, Result};
 use pa_types::ai::Usage;
 use serde::{Deserialize, Serialize};
@@ -11,7 +5,6 @@ use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
-// `BufRead` re-exports to the session-store children through this facade.
 #[allow(unused_imports)]
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
@@ -27,13 +20,11 @@ mod stream_tests;
 #[path = "session_store_window_tests.rs"]
 mod window_tests;
 
-// The index concern lives in session_store::index; the facade re-imports keep the callers in scope.
 mod index;
 
 use index::fold_child_usage_attributions;
 pub(crate) use index::new_entry_id;
 
-// The read arm lives in session_store::read; the facade re-exports keep the crate paths stable.
 mod read;
 
 pub use read::{
@@ -44,25 +35,19 @@ pub(crate) use read::{
     parse_session_header_line, read_first_line_bounded, read_first_line_bounded_from,
 };
 
-// The write arm lives in session_store::write; the facade re-export keeps the API path stable.
 mod write;
 
 pub use write::session_header_line;
 
-// The loaded-session view lives in session_store::view; the facade bindings keep callers in scope.
 mod view;
 
 use view::{message_text, normalize_state_status};
 
-// The message-role helper's remaining bare-path callers are the test children; the binding
-// rides the test builds only.
 #[cfg(test)]
 use view::message_role;
 
-// The per-file info scan lives in session_store::info; the facade re-exports keep the paths stable.
 mod info;
 
-// The persisted scan-state sidecar.
 mod info_sidecar;
 
 pub(crate) use info::read_session_info_from;
@@ -75,17 +60,13 @@ use info::{
 };
 pub(crate) use info_sidecar::persist_info_sidecar;
 
-// The inline unit battery lives in session_store::tests.
 #[cfg(test)]
 mod tests;
 
 pub use pa_types::session::SessionHeader;
 
-/// The roster scan lives in `session_scan`; re-exported for the listing call sites.
 pub use crate::session_scan::list_sessions;
 
-/// One stored entry: message lifecycle, bookkeeping, or a custom record.
-/// Fields beyond the entry envelope are preserved as raw JSON.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionEntry {
@@ -99,29 +80,21 @@ pub struct SessionEntry {
     pub fields: Value,
 }
 
-/// One display-transcript page ([`SessionFile::transcript_page`]).
 #[derive(Debug, Clone)]
 pub struct TranscriptPageRows {
     pub messages: Vec<Value>,
     pub first_entry_id: Option<String>,
     pub last_entry_id: Option<String>,
-    /// Rows exist past the page's far side: older ones for an end page, newer
-    /// ones before `until` for a start page.
     pub more: bool,
 }
 
-/// One display-transcript slice ([`SessionFile::session_messages`]).
 #[derive(Debug, Clone)]
 pub struct SessionMessages {
-    /// Each row's index among the matching rows, entry id, and wire message, oldest first.
     pub rows: Vec<(usize, String, Value)>,
-    /// How many rows match on the active branch.
     pub total: usize,
 }
 
 impl SessionMessages {
-    /// The `get_session_messages` reply `{messages: [{index, id, message}], total}`,
-    /// snapshot image payloads left out.
     #[must_use]
     pub fn into_reply(self) -> Value {
         let messages: Vec<Value> = self
@@ -138,7 +111,6 @@ impl SessionMessages {
     }
 }
 
-/// One `get_session_messages` request: the slice bounds and the compiled role globs.
 pub struct SessionMessagesQuery {
     start: i64,
     limit: usize,
@@ -146,11 +118,7 @@ pub struct SessionMessagesQuery {
 }
 
 impl SessionMessagesQuery {
-    /// Compile the role globs.
-    ///
     /// # Errors
-    ///
-    /// Returns an error when a role is not a valid glob.
     pub fn new(start: i64, limit: u64, roles: &[String]) -> Result<Self, globset::Error> {
         let mut globs = globset::GlobSetBuilder::new();
         for role in roles {
@@ -163,7 +131,6 @@ impl SessionMessagesQuery {
         })
     }
 
-    /// The slice from `store`; `None` when it reaches a windowed store's unloaded prefix.
     pub fn read(
         &self,
         store: &mut SessionFile,
@@ -276,13 +243,9 @@ pub(crate) struct SessionWindow {
     has_thinking_level: bool,
     has_service_tier: bool,
     model: Option<(String, String)>,
-    /// The model in effect at the retained-window boundary (the newest
-    /// `model_change` in the discarded prefix): the per-model fold's timeline seed.
     boundary_model: Option<(String, String)>,
     thinking_level: String,
     service_tier: Option<pa_types::ai::ServiceTier>,
     retained_ids: std::collections::HashSet<String>,
-    /// The discarded prefix's on-chain spend (attribution-folded): added by the
-    /// active stats when no compaction bounds the region.
     pub(crate) older_path_stats: pa_core::session::window::WindowStats,
 }

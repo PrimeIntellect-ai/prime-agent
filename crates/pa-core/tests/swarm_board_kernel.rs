@@ -1,9 +1,3 @@
-//! The tree-scoped swarm board over the real session wiring: a parent and
-//! its child session — the exact layouts the daemon worker and the inline
-//! print child build — share one board file for posts, claims, and votes.
-
-// too_many_lines: a style gate, not correctness — one wiring-level
-// scenario per test reads best unsplit.
 #![allow(clippy::too_many_lines)]
 
 use std::path::PathBuf;
@@ -14,15 +8,11 @@ use pa_core::session_engine::runtime_wiring::{wire_session_runtime, RlmWiring};
 use pa_core::session_engine::swarm_board::{swarm_board_path, SWARM_BOARD_FILE_NAME};
 use serde_json::{json, Value};
 
-/// One session's wiring inputs: the session manager plus the durable file
-/// the daemon worker would pass as its conversation log.
 struct Session {
     manager: SessionManager,
     log_path: Option<PathBuf>,
 }
 
-/// A persisted session created in `session_dir`, optionally parented at
-/// `parent` with `depth`.
 fn session_in(
     cwd: &std::path::Path,
     session_dir: &std::path::Path,
@@ -45,9 +35,6 @@ fn session_in(
     }
 }
 
-/// Wire one session's kernel host surface; `log_path` mimics the daemon
-/// worker's conversation-log pin (its in-memory manager is pathless, so
-/// the board resolves through the wiring input instead).
 fn wired(session: Session) -> pa_core::session_engine::runtime_wiring::SessionKernelWiring {
     wire_session_runtime(
         session.manager,
@@ -76,25 +63,17 @@ async fn call(
         .unwrap_or_else(|error| panic!("{request_type} failed: {error}"))
 }
 
-/// The parent (a top-level session in `<agent>/sessions`), its child (the
-/// daemon's `session-artifacts/<parent>/<child>` layout, wired like the
-/// daemon worker), and its grandchild (keyed by the child's own session
-/// id) read, write, claim, and vote on ONE board.
 #[tokio::test]
 async fn parent_child_and_grandchild_share_one_board() {
     let dir = tempfile::TempDir::new().unwrap();
     let agent = dir.path().join("agent");
     let sessions = agent.join("sessions");
 
-    // The parent: a top-level persisted session.
     let parent = session_in(dir.path(), &sessions, None, None);
     let parent_file = parent.log_path.clone().expect("parent session file");
     let parent_id = parent.manager.get_session_id().to_string();
     let parent = wired(parent);
 
-    // The child: the daemon layout under the parent's artifacts tree,
-    // wired exactly like the daemon worker (an in-memory manager pinned
-    // to the child's dir, the durable file through the log path).
     let child_dir = agent
         .join("session-artifacts")
         .join(&parent_id)
@@ -102,8 +81,6 @@ async fn parent_child_and_grandchild_share_one_board() {
     let child_durable = session_in(dir.path(), &child_dir, Some(&parent_file), Some(1));
     let child_file = child_durable.log_path.clone().expect("child session file");
     let child_id = child_durable.manager.get_session_id().to_string();
-    // The daemon worker's engine manager: in-memory, pinned to the child's
-    // dir, carrying the durable file's header id.
     let mut child_manager = SessionManager::in_memory_in_session_dir(dir.path(), &child_dir);
     child_manager.new_session(&NewSessionOptions {
         id: Some(child_id.clone()),
@@ -114,8 +91,6 @@ async fn parent_child_and_grandchild_share_one_board() {
         log_path: Some(child_file.clone()),
     });
 
-    // The grandchild: keyed by the CHILD's session id (the daemon's
-    // `rlm_child_session_dir` rule), parented at the child.
     let grandchild_dir = agent
         .join("session-artifacts")
         .join(&child_id)
@@ -127,14 +102,12 @@ async fn parent_child_and_grandchild_share_one_board() {
         Some(2),
     ));
 
-    // All three wirings resolve the root's board file.
     let expected = agent
         .join("session-artifacts")
         .join(&parent_id)
         .join(SWARM_BOARD_FILE_NAME);
     assert_eq!(swarm_board_path(Some(&parent_file)), Some(expected.clone()));
 
-    // The parent posts; the child and grandchild read it.
     let posted = call(
         &parent,
         "rlm.board.post",
@@ -161,8 +134,6 @@ async fn parent_child_and_grandchild_share_one_board() {
         assert_eq!(read["latest_seq"], 1);
     }
 
-    // The child claims; the parent and the grandchild are refused with the
-    // child's claim, and neither can release it.
     let claimed = call(
         &child,
         "rlm.board.claim",
@@ -191,7 +162,6 @@ async fn parent_child_and_grandchild_share_one_board() {
     .await;
     assert_eq!(renewed["acquired"], true, "the owner renews");
 
-    // Votes from all three sessions land on the one tally.
     call(
         &parent,
         "rlm.board.vote",
@@ -222,18 +192,12 @@ async fn parent_child_and_grandchild_share_one_board() {
     assert_eq!(tally["leader"], "red");
     assert_eq!(tally["tied"], false);
 
-    // The board file on disk is the one shared document.
     let store: Value = serde_json::from_str(&std::fs::read_to_string(&expected).unwrap()).unwrap();
     assert_eq!(store["posts"].as_array().unwrap().len(), 1);
     assert_eq!(store["votes"]["p-1"].as_object().unwrap().len(), 3);
     assert_eq!(store["claims"]["build-lane"]["owner_session_id"], child_id);
 }
 
-/// A freshly created child wires its kernel before its first flush: the
-/// board still resolves the tree's root (the walk seeds from the
-/// manager's in-memory header when the session file's is not yet
-/// readable), so the parent and the unflushed child share one board from
-/// the very first post.
 #[tokio::test]
 async fn unflushed_child_wires_the_trees_board() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -246,8 +210,6 @@ async fn unflushed_child_wires_the_trees_board() {
     let parent_id = parent.manager.get_session_id().to_string();
     let parent = wired(parent);
 
-    // The child: created (the in-memory header carries the parent link)
-    // but NOT flushed — exactly the inline print child's wiring moment.
     let child_dir = agent
         .join("session-artifacts")
         .join(&parent_id)

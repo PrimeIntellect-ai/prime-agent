@@ -1,15 +1,3 @@
-//! The A2A server over daemon sessions. Each `contextId` owns one daemon
-//! session, and its tasks run one at a time. A task is one `PromptAndWait`
-//! turn, then the idle wait with RLM quiescence, so the follow-up turns of
-//! the task's child agents and background cells belong to the task.
-//!
-//! Only runs whose `agent_start` carries the task's admission id or the
-//! `continuation` tag reach the task.
-//!
-//! Between tasks the server detaches from the session, so the daemon's idle
-//! passivation can reclaim the worker; the next task re-opens the session
-//! file (a live worker is reused) and attaches again.
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -88,7 +76,6 @@ struct Context {
 struct State {
     tasks: Tasks,
     contexts: HashMap<ContextKey, Context>,
-    /// Daemon active session id -> context (the event routing).
     sessions: HashMap<String, ContextKey>,
     shutting_down: bool,
 }
@@ -123,7 +110,6 @@ impl Server {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Route the link's frames until the daemon connection closes.
     pub(crate) async fn pump_events(&self) {
         while let Some(frame) = self.link.next_frame().await {
             match frame {
@@ -134,8 +120,6 @@ impl Server {
         }
     }
 
-    /// A worker re-host moved a context's session to a new active id: route
-    /// its events under the new id and attach to it.
     fn on_session_binding(&self, binding: &Value) {
         let field = |key: &str| binding.get(key).and_then(Value::as_str).unwrap_or_default();
         let (previous, current) = (field("previousActiveSessionId"), field("activeSessionId"));
@@ -320,9 +304,6 @@ impl Server {
         }
     }
 
-    /// The caller's own task named by `params`. Another client's task
-    /// answers exactly like an unknown one, checked before anything touches
-    /// the task (spec 3.3.2, 13.1).
     fn own_task(&self, id: &Value, params: Value, client: &str) -> Result<TaskQuery, Value> {
         let query = parse::<TaskQuery>(id, params)?;
         if self.state().tasks.owned(client, &query.id) {
@@ -332,8 +313,6 @@ impl Server {
         }
     }
 
-    /// The task runs detached from the HTTP request, so a client disconnect
-    /// never strands it.
     async fn send_message(
         self: &Arc<Self>,
         id: Value,
@@ -367,8 +346,6 @@ impl Server {
                 ))
             }
         };
-        // Every reply part is the card's one output mode; a client that takes
-        // none of it gets no task (the error table's "implied for an artifact").
         if !config.accepts_output(super::http::OUTPUT_MODE) {
             return Reply::Json(jsonrpc::a2a_error(
                 &id,
@@ -399,8 +376,6 @@ impl Server {
                 .clone()
                 .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
         };
-        // New contexts are admitted one at a time, so the count and the
-        // admission cannot interleave with another new context's.
         let new_context_gate = if self.state().contexts.contains_key(&context) {
             None
         } else {
@@ -508,7 +483,6 @@ impl Server {
         )
     }
 
-    /// The contexts that hold a worker or a live task.
     async fn live_contexts(&self) -> usize {
         let resident: HashSet<String> = self
             .link
@@ -548,8 +522,6 @@ impl Server {
             .count()
     }
 
-    /// One task's flow: wait for the context's turn, run the prompt, and
-    /// settle, unless `CancelTask` took the verdict.
     async fn run_task(self: Arc<Self>, task_id: String, key: ContextKey, text: String) {
         let turn = Arc::clone(&self.state().contexts[&key].turn);
         let _turn = turn.lock().await;
@@ -575,8 +547,6 @@ impl Server {
                 };
             }
         }
-        // A cancel that took the verdict settles once its stop finished;
-        // the detach and the next task wait for that.
         let _ = terminal.wait_for(|terminal| *terminal).await;
         let session = self.current_session(&key);
         if !session.is_empty() {
@@ -595,14 +565,10 @@ impl Server {
         context.crediting = false;
     }
 
-    /// The context's current daemon session id (a worker re-host moves it).
     fn current_session(&self, context: &ContextKey) -> String {
         self.state().contexts[context].active_session_id.clone()
     }
 
-    /// Host the session, send the prompt, and wait for the run to settle.
-    /// `Ok` once the turn and its child-agent work finished (or a cancel
-    /// settled the task); `Err` is the FAILED status text.
     async fn run_turn(
         &self,
         task_id: &str,
@@ -625,8 +591,6 @@ impl Server {
                 run_error: None,
                 started: false,
             });
-            // Queued under the lock: a cancel that sees the task running
-            // sends its stop after this prompt.
             self.link
                 .dispatch(prompt_command(&session, text, admission_id))
                 .map_err(|error| error.to_string())?
@@ -637,8 +601,6 @@ impl Server {
             _ = terminal.wait_for(|terminal| *terminal) => return Ok(()),
         };
         settled_ok(response)?;
-        // The child-settle barrier: idle, every child agent settled, and
-        // every background-cell notice delivered.
         let quiescent = self
             .link
             .dispatch(DaemonCommand::WaitForIdle {
@@ -656,9 +618,6 @@ impl Server {
         }
     }
 
-    /// Make the context's session live and attached: the first task creates
-    /// it; later tasks re-open its file (the daemon reuses a live worker and
-    /// revives a passivated one) and attach.
     async fn host_session(&self, key: &ContextKey) -> Result<String, String> {
         let (mut active, file) = {
             let state = self.state();
@@ -692,10 +651,6 @@ impl Server {
         Ok(active)
     }
 
-    /// `CancelTask`: a queued task settles CANCELED at once. A running one
-    /// gets its session stopped and settles CANCELED, or FAILED when the
-    /// stop failed. A repeated cancel while the stop runs waits for it and
-    /// answers the same task.
     async fn cancel_task(self: &Arc<Self>, task_id: &str) -> Result<Task, A2aError> {
         let stop = {
             let mut guard = self.state();
@@ -731,7 +686,6 @@ impl Server {
             }
         };
         let Some((session, admission_id)) = stop else {
-            // A stop is already running: answer the task it settles.
             let mut terminal = self
                 .state()
                 .tasks
@@ -744,8 +698,6 @@ impl Server {
                 .snapshot(task_id, None)
                 .ok_or(A2aError::TaskNotFound);
         };
-        // Detached, so a client that drops the request cannot drop the verdict
-        // the task flow is waiting for.
         let server = Arc::clone(self);
         let task = task_id.to_string();
         let stop = tokio::spawn(async move {
@@ -761,8 +713,6 @@ impl Server {
         stop.await.ok().flatten().ok_or(A2aError::TaskNotCancelable)
     }
 
-    /// Refuse new tasks, then stop every live task and wait until each
-    /// settled (the server is exiting).
     pub(crate) async fn cancel_all(self: &Arc<Self>) {
         let live = {
             let mut state = self.state();
@@ -819,9 +769,6 @@ fn prompt_command(session: &str, text: String, admission_id: String) -> DaemonCo
         input: PromptInput {
             content: None,
             images: None,
-            // A follow-up never joins a run already going (another client's
-            // turn, a scheduled fire); it runs as its own delivery and still
-            // resumes a post-abort queue suspension.
             streaming_behavior: Some(pa_types::daemon::StreamingBehavior::FollowUp),
             queue_if_busy: Some(true),
             expand_prompt_templates: None,
@@ -837,7 +784,6 @@ fn prompt_command(session: &str, text: String, admission_id: String) -> DaemonCo
     }
 }
 
-/// A daemon answer as the task's outcome: the failure text on error.
 fn settled_ok(
     response: Result<DaemonResponse, tokio::sync::oneshot::error::RecvError>,
 ) -> Result<(), String> {
@@ -864,8 +810,6 @@ fn task_reply(id: &Value, task: &Task) -> Value {
     jsonrpc::response(id, &to_json(task))
 }
 
-/// A server-side refusal (JSON-RPC internal error) with an `ErrorInfo`
-/// detail naming the reason.
 fn server_error(id: &Value, reason: &str, message: &str) -> Value {
     jsonrpc::error_response(
         id,
@@ -887,13 +831,7 @@ fn task_not_found(id: &Value, task_id: &str) -> Value {
     )
 }
 
-/// Serve `--mode a2a` until SIGINT/SIGTERM or the daemon connection closes.
-///
 /// # Errors
-///
-/// Fails before serving when the clients are invalid or the daemon
-/// connect, the bind, or the minted token file write fails, and when the
-/// daemon connection closes.
 pub async fn run_daemon_attached_a2a_mode(options: A2aOptions) -> anyhow::Result<i32> {
     let clients = super::http::Clients::new(&options.clients)?;
     let link = Arc::new(DaemonLink::connect(&options.socket_path, "a2a").await?);
@@ -906,13 +844,10 @@ pub async fn run_daemon_attached_a2a_mode(options: A2aOptions) -> anyhow::Result
             "Warning: --mode a2a is listening on {bound}: the bearer token authenticates but does not encrypt; put TLS in front of it."
         );
     }
-    // Written only once this run owns the address, named for it, and
-    // removed at every graceful exit.
     let token_file = options.minted_token_dir.map(|dir| {
         let address = bound.ip().to_string().replace([':', '.'], "-");
         dir.join(format!("a2a-token-{}-{address}", bound.port()))
     });
-    // A minted token is the only client's.
     if let Some((path, token)) = token_file.as_ref().zip(options.clients.values().next()) {
         write_private_file(path, token)?;
         eprintln!(
@@ -928,7 +863,6 @@ pub async fn run_daemon_attached_a2a_mode(options: A2aOptions) -> anyhow::Result
         options.product_version,
         options.public_url,
     );
-    // The pump outlives the select: the exit's cancels need its responses.
     let mut pump = tokio::spawn({
         let server = Arc::clone(&server);
         async move { server.pump_events().await }
@@ -964,7 +898,6 @@ async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-/// Write `token` to an owner-only file (created private, never widened).
 fn write_private_file(path: &std::path::Path, token: &str) -> anyhow::Result<()> {
     use std::io::Write;
     if let Some(parent) = path.parent() {

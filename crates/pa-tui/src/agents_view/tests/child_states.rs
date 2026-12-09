@@ -1,7 +1,3 @@
-//! Spawned child state rendering (T-0207 / Discussion #4268): running,
-//! settled with answer, settled empty, failed/cancelled (with or without
-//! detail), and explicit reply delivery render as distinct states.
-
 use super::*;
 use serde_json::json;
 
@@ -52,10 +48,6 @@ fn rendered_detail_text(mode: &AgentsViewMode, title: &str, width: usize) -> Str
         .join("\n")
 }
 
-/// Discussion #4268 acceptance: feed synthetic snapshots for running, settled
-/// with answer (no explicit reply), settled with answer + explicit reply,
-/// settled without an answer, and error with no detail, and verify every one
-/// renders distinctly on both the row and the selected detail block.
 #[test]
 fn spawned_children_render_distinct_row_and_detail_states() {
     let mode = expanded_mode(vec![
@@ -162,7 +154,6 @@ fn spawned_children_render_distinct_row_and_detail_states() {
         "cancelled row: {cancel_row:?}"
     );
 
-    // Distinct row icons and tones.
     let layout = build_layout(&mode.rows, 120);
     let icon_span = |title: &str| {
         let index = find_row_index(&mode, title);
@@ -188,8 +179,6 @@ fn spawned_children_render_distinct_row_and_detail_states() {
     );
     assert_eq!(icon_span("kid-can").content, "\u{2298}");
 
-    // Selected-row detail blocks carry full state, reply channel, answer
-    // preview, and error detail (or explicit no-detail notice).
     let run_detail = rendered_detail_text(&mode, "kid-run", 120);
     let ans_detail = rendered_detail_text(&mode, "kid-ans", 120);
     let rep_detail = rendered_detail_text(&mode, "kid-rep", 120);
@@ -233,8 +222,6 @@ fn spawned_children_render_distinct_row_and_detail_states() {
     );
 }
 
-/// Discussion #4268: a client-side wait timeout returning an unsettled running
-/// snapshot is NOT a reported child failure, even if an error field is attached.
 #[test]
 fn unsettled_running_snapshot_is_never_classified_as_failure() {
     let mode = expanded_mode(vec![child_snapshot(
@@ -260,10 +247,6 @@ fn unsettled_running_snapshot_is_never_classified_as_failure() {
     );
 }
 
-/// Explicit reply delivery is orthogonal to answer presence: a child can settle
-/// empty with an explicit reply, or keep running after an explicit reply, and
-/// `camelCase` daemon wire fields (`answerPreview`, `repliedSinceTask`,
-/// `taskState`) classify identically to `snake_case` `RlmChildResult` fields.
 #[test]
 fn explicit_reply_and_camel_case_wire_fields_render_distinctly() {
     let mode = expanded_mode(vec![
@@ -319,8 +302,6 @@ fn explicit_reply_and_camel_case_wire_fields_render_distinctly() {
     );
 }
 
-/// Direct children lifted into a scoped subagents view (`parent › subagents`)
-/// have `RowKind::Agent` and must still render their distinct child states.
 #[test]
 fn scoped_subagents_view_renders_distinct_child_states() {
     let mut mode = scoped_mode(
@@ -361,8 +342,6 @@ fn scoped_subagents_view_renders_distinct_child_states() {
     );
 }
 
-/// Narrow panes drop the inline state tag cleanly before shifting the Model or
-/// Cost/Age columns, and daemon control bytes in answer/error text are scrubbed.
 #[test]
 fn narrow_panes_keep_column_alignment_and_scrub_control_bytes() {
     let mut mode = expanded_mode(vec![child_snapshot(
@@ -410,9 +389,6 @@ fn narrow_panes_keep_column_alignment_and_scrub_control_bytes() {
     );
 }
 
-/// Daemon summaries carry `repliedSinceTask` as a live runtime flag independent
-/// of settlement; an idle child with only that flag must stay unclassified
-/// rather than rendering as `no answer`.
 #[test]
 fn reply_flag_without_settlement_stays_unclassified_in_row_and_detail() {
     let mode = expanded_mode(vec![
@@ -447,9 +423,6 @@ fn reply_flag_without_settlement_stays_unclassified_in_row_and_detail() {
     }
 }
 
-/// Real wire projection path: stamp a `ChildOutcomeSummary` onto a plain daemon
-/// `SessionSummary` (the exact operation `AgentRoster` performs), merge it
-/// through `summary_for_record`, and verify the agents-view row and detail block.
 #[test]
 fn stamped_child_outcome_flows_through_summary_for_record_into_rendered_row() {
     use pa_types::daemon::agent_roster::ChildOutcomeSummary;

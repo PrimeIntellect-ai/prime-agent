@@ -1,8 +1,3 @@
-//! Shared helpers for the integration verifiers: a scripted local HTTP
-//! server that records every request head (headers included) and answers
-//! from a queue of raw responses. Nothing leaves loopback.
-
-// Different test binaries consume different subsets of the helpers.
 #![allow(dead_code)]
 
 use std::collections::VecDeque;
@@ -25,14 +20,10 @@ pub struct MockServer {
 }
 
 impl MockServer {
-    /// Start a server answering with `responses` in order; the last
-    /// response repeats when the queue drains.
     pub async fn start(responses: Vec<Vec<u8>>) -> Self {
         Self::start_scripted(responses.into_iter().map(Scripted::Response).collect()).await
     }
 
-    /// Start a server answering with `scripts` in order (raw, delayed, or
-    /// held connections); the queue draining answers 500.
     pub async fn start_scripted(scripts: Vec<Scripted>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -60,7 +51,6 @@ impl MockServer {
         self.requests.borrow().len()
     }
 
-    /// Resolve once the server has recorded `count` request heads.
     pub async fn wait_for_requests(&self, count: usize) {
         self.requests
             .subscribe()
@@ -72,8 +62,6 @@ impl MockServer {
 
 type ResponseQueue = Arc<Mutex<VecDeque<Scripted>>>;
 
-/// One scripted server behavior: raw bytes, raw bytes after a delay (a
-/// slow fetch), or a held connection that never answers.
 pub enum Scripted {
     Response(Vec<u8>),
     Delayed(Vec<u8>, std::time::Duration),
@@ -90,7 +78,6 @@ async fn run(listener: TcpListener, requests: RequestLog, responses: ResponseQue
         tokio::spawn(async move {
             let mut buffer = [0u8; 8_192];
             let mut read = 0usize;
-            // Read until the end of the request head (GET bodies are empty).
             loop {
                 let Ok(n) = socket.read(&mut buffer[read..]).await else {
                     return;
@@ -121,8 +108,6 @@ async fn run(listener: TcpListener, requests: RequestLog, responses: ResponseQue
                     let _ = socket.write_all(&response).await;
                     let _ = socket.flush().await;
                 }
-                // A held connection: the request records, the fetch never
-                // settles (a caller's bounded wait must return first).
                 Scripted::Hang => {
                     tokio::time::sleep(std::time::Duration::from_hours(1)).await;
                     let _ = socket.write_all(&[]).await;
@@ -132,7 +117,6 @@ async fn run(listener: TcpListener, requests: RequestLog, responses: ResponseQue
     }
 }
 
-/// Convenience builders for raw HTTP responses.
 pub fn ok_json(body: impl AsRef<str>, etag: Option<&str>) -> Vec<u8> {
     let body = body.as_ref();
     let etag = etag
@@ -157,12 +141,10 @@ pub fn redirect() -> Vec<u8> {
     b"HTTP/1.1 301 Moved Permanently\r\nlocation: https://elsewhere.example/catalog\r\ncontent-length: 0\r\n\r\n".to_vec()
 }
 
-/// 200 with a content-length header over the cap but an empty body.
 pub fn oversized_header() -> Vec<u8> {
     b"HTTP/1.1 200 OK\r\ncontent-length: 999999999\r\n\r\n".to_vec()
 }
 
-/// 200 with a chunked body streamed past the cap (no content-length).
 pub fn oversized_stream() -> Vec<u8> {
     let mut response = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n".to_vec();
     let chunk = format!("{:x}\r\n", 1024 * 1024);
@@ -183,8 +165,6 @@ pub struct TlsCatalogServer {
 
 impl Drop for TlsCatalogServer {
     fn drop(&mut self) {
-        // Also cancel the owned listener/socket if a client assertion panics
-        // or the bounded fixture run times out.
         self.task.abort();
     }
 }
@@ -256,8 +236,6 @@ pub struct CaBundleEnv {
 }
 
 impl CaBundleEnv {
-    // The env var keeps pointing at the deleted path: the next native load
-    // must fail to find the CA on its own.
     pub fn delete_bundle(&self) {
         std::fs::remove_file(self.bundle.path()).expect("delete ca bundle");
     }
@@ -307,7 +285,6 @@ pub fn ca_bundle_env(env_var: &str, ca_pem: &str) -> CaBundleEnv {
 pub async fn fetch_trusting_test_ca(env_var: &str) {
     let mut server = tls_catalog_server(1).await;
     let pem = if env_var == "NODE_EXTRA_CA_CERTS" {
-        // Keep native-loader input pure; only Node extra-cert parsing retains a prefix.
         format!(
             "{}-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n",
             server.ca_pem

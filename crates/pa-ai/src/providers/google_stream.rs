@@ -1,8 +1,3 @@
-//! Shared Google stream-chunk processing: the single Rust implementation of the chunk handler the
-//! TS duplicates across `google.ts` and `google-vertex.ts` — text/thinking part transitions with
-//! thought-signature retention, function-call tool calls, finish-reason mapping, and usage
-//! accounting.
-
 use serde_json::{Map, Value};
 
 use crate::event_stream::{AssistantMessageEvent, AssistantMessageEventWriter};
@@ -13,9 +8,7 @@ use crate::types::{
     Usage, UsageCost,
 };
 
-/// Streaming state shared by the Gemini and Vertex providers.
 pub struct GoogleStreamState {
-    /// Currently open block kind ("text" or "thinking").
     current_kind: Option<&'static str>,
     tool_call_counter: u64,
 }
@@ -59,7 +52,6 @@ impl GoogleStreamState {
         }
     }
 
-    /// Process one streamed `GenerateContentResponse` chunk.
     // Long by design: mirrors the provider's stream shape.
     #[allow(clippy::too_many_lines)]
     pub fn handle_chunk(
@@ -263,7 +255,7 @@ impl GoogleStreamState {
             let tool_use_tokens = get("toolUsePromptTokenCount");
             let cached_tokens = get("cachedContentTokenCount");
             // Google lists tool-use tokens separately from promptTokenCount (inside
-            // totalTokenCount only); they are input tokens fed back as tool results (#4455).
+            // totalTokenCount only); they are input tokens fed back as tool results.
             output.usage = Usage {
                 input: prompt_tokens.saturating_sub(cached_tokens) + tool_use_tokens,
                 output: get("candidatesTokenCount") + get("thoughtsTokenCount"),
@@ -278,7 +270,6 @@ impl GoogleStreamState {
         Ok(())
     }
 
-    /// Close any remaining open block at end of stream.
     pub fn finish(&mut self, output: &AssistantMessage, writer: &AssistantMessageEventWriter) {
         self.close_current_block(output, writer);
     }
@@ -348,8 +339,6 @@ mod tests {
         }
     }
 
-    /// Discussion #4455: Google lists tool-use tokens separately from `promptTokenCount` (inside
-    /// `totalTokenCount` only); they are input tokens fed back as tool results.
     #[test]
     fn tool_use_prompt_tokens_count_as_input() {
         let model: Model = serde_json::from_value(json!({
@@ -363,7 +352,6 @@ mod tests {
         let mut state = GoogleStreamState::new();
         let mut output = initial_assistant_message(&model.api, &model.provider, &model.id);
 
-        // A published Gemini usage sample: 149 = 70 prompt + 79 tool-use input tokens.
         state
             .handle_chunk(
                 &json!({
@@ -391,7 +379,6 @@ mod tests {
         );
         assert!((output.usage.cost.input.as_f64() - 0.000_298).abs() < 1e-12);
 
-        // Cache hits still leave ordinary input only, with tool-use tokens added on top.
         state
             .handle_chunk(
                 &json!({

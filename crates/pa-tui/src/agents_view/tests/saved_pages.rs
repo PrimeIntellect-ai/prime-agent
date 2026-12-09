@@ -124,7 +124,6 @@ fn a_failed_continuation_retries_from_its_cursor() {
     mode.apply_saved_loaded(vec![saved_catalog_row("/x/new.jsonl", "new", "newer")]);
     mode.rebuild_rows();
     mode.finish_saved_page(more());
-    // The continuation page fails (the loop's `SavedFailed` arm).
     mode.saved_fetch_failed = true;
     assert!(mode.next_saved_fetch().is_none());
     mode.handle_key("o");

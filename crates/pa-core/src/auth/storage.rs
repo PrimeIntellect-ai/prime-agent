@@ -1,6 +1,3 @@
-//! Auth storage backends: locked JSON file (0o600, atomic writes) and
-//! in-memory (tests, embedded hosts).
-
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,13 +7,7 @@ use anyhow::Result;
 
 use super::types::AuthStorageData;
 
-/// Locked read/modify/write over the auth document. `update` returns
-/// `(result, next)`; `next: Some` writes it back atomically.
 pub trait AuthStorageBackend: Send + Sync {
-    /// The document's current content, exactly what [`Self::with_lock`]'s read
-    /// arm would deliver, without a write-back channel. Writers must still go
-    /// through [`Self::with_lock`].
-    ///
     /// # Errors
     ///
     /// Returns an error when preparing or locking the document fails.
@@ -107,15 +98,12 @@ impl FileAuthStorageBackend {
         Ok(())
     }
 
-    /// Exclusive create: a racing initializer must never replace saved
-    /// credentials.
     fn ensure_file_exists(&self) -> Result<()> {
         let mut options = fs::OpenOptions::new();
         options.create_new(true).write(true);
         crate::platform::perms::set_private_mode(&mut options);
         match options.open(&self.auth_path) {
             Ok(mut file) => {
-                // The TS initializer writes exactly "{}".
                 use std::io::Write;
                 let _ = file.write_all(b"{}");
             }
@@ -125,8 +113,6 @@ impl FileAuthStorageBackend {
         Ok(())
     }
 
-    /// TS `acquireLockSyncWithRetry`: 10 attempts, 20ms apart, retrying only
-    /// contention (ELOCKED); other errors fail fast.
     fn acquire_lock(&self) -> Result<LockGuard> {
         let mut last_error: Option<std::io::Error> = None;
         for _ in 1..=10 {
@@ -148,11 +134,6 @@ impl FileAuthStorageBackend {
     }
 }
 
-/// Same-process serialization for one auth document.
-///
-/// TS's synchronous auth lock runs on one thread, so same-process calls never
-/// contend; the threaded Rust engine would pay the 10x20ms retry against itself.
-/// The file protocol is the correctness mechanism.
 fn process_lock(path: &Path) -> MutexGuard<'static, ()> {
     static LOCKS: OnceLock<Mutex<HashMap<PathBuf, &'static Mutex<()>>>> = OnceLock::new();
     let registry = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
@@ -166,8 +147,6 @@ fn process_lock(path: &Path) -> MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The stat identity a cached read is validated against: every writer renames the document in
-/// place, so a matching identity means the cached content is byte-identical to a locked read now.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FileIdentity {
     dev: u64,
@@ -177,8 +156,6 @@ struct FileIdentity {
     len: u64,
 }
 
-// The fallible non-Unix twin pins the Option shape across
-// platforms - unwrapping only this arm would split the contract.
 #[allow(clippy::unnecessary_wraps)]
 #[cfg(unix)]
 fn stat_identity(metadata: &fs::Metadata) -> Option<FileIdentity> {
@@ -210,14 +187,11 @@ fn stat_identity(_metadata: &fs::Metadata) -> Option<FileIdentity> {
     None
 }
 
-/// One validated document read held in the process-wide read-through cache.
 struct CachedRead {
     identity: FileIdentity,
     content: String,
 }
 
-/// Validated content per auth document: the read-through cache for
-/// [`FileAuthStorageBackend::read`]. A stat identity that no longer matches simply misses.
 static READ_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedRead>>> = OnceLock::new();
 
 fn read_cache() -> &'static Mutex<HashMap<PathBuf, CachedRead>> {
@@ -225,8 +199,6 @@ fn read_cache() -> &'static Mutex<HashMap<PathBuf, CachedRead>> {
 }
 
 impl AuthStorageBackend for FileAuthStorageBackend {
-    /// On a hit, one `stat` and the cached content; on a miss, the full
-    /// locked protocol cycle, which also populates the cache.
     fn read(&self) -> Result<Option<String>> {
         let _process_guard = process_lock(&self.auth_path);
         let now_identity = fs::metadata(&self.auth_path)
@@ -244,8 +216,6 @@ impl AuthStorageBackend for FileAuthStorageBackend {
         }
         self.ensure_parent_dir()?;
         self.ensure_file_exists()?;
-        // A read can arrive before the initializer created the document,
-        // so re-stat for the identity that pairs with this read.
         let now_identity = fs::metadata(&self.auth_path)
             .ok()
             .and_then(|metadata| stat_identity(&metadata));
@@ -374,9 +344,6 @@ impl AuthStorageBackend for InMemoryAuthStorageBackend {
     }
 }
 
-/// Parse an auth document; invalid JSON or a non-object root is a load error
-/// (the TS throws too).
-///
 /// # Errors
 ///
 /// Returns an error when the content is not valid JSON or its root is not a JSON object.
@@ -419,8 +386,6 @@ mod tests {
         assert!(data.credential("prime-inference").is_some());
     }
 
-    /// The auth save goes through the real `with_lock` writer and takes exactly one fsync branch
-    /// landing the exact document bytes.
     #[test]
     fn auth_write_takes_exactly_one_fsync() {
         let dir = tempfile::tempdir().unwrap();
@@ -464,8 +429,6 @@ mod tests {
         let path = dir.path().join("auth.json");
         let backend = FileAuthStorageBackend::new(&path);
         backend.read().unwrap();
-        // The first read populated the process-wide cache, so this
-        // second instance's read is a hit.
         let backend2 = FileAuthStorageBackend::new(&path);
         assert_eq!(backend2.read().unwrap().as_deref(), Some("{}"));
         assert!(
@@ -480,7 +443,6 @@ mod tests {
         let path = dir.path().join("auth.json");
         let backend = FileAuthStorageBackend::new(&path);
         backend.read().unwrap();
-        // The rename changes the inode, so the next read must miss.
         let temp = dir.path().join("external.tmp");
         fs::write(&temp, r#"{ "written": "externally" }"#).unwrap();
         fs::rename(&temp, &path).unwrap();
@@ -496,7 +458,6 @@ mod tests {
         let path = dir.path().join("auth.json");
         let backend = FileAuthStorageBackend::new(&path);
         backend.read().unwrap();
-        // Keeps the inode but changes the mtime: the identity must not match.
         fs::write(&path, r#"{ "rewritten": "in place" }"#).unwrap();
         assert_eq!(
             backend.read().unwrap().as_deref(),
@@ -510,8 +471,6 @@ mod tests {
         let path = dir.path().join("auth.json");
         let backend = FileAuthStorageBackend::new(&path);
         assert_eq!(backend.read().unwrap().as_deref(), Some("{}"));
-        // A foreign lock directory would make `with_lock` retry 10x and
-        // fail; a validated hit serves the cached copy instead.
         fs::create_dir(crate::platform::lock_dir::LockDir::path_for(&path)).unwrap();
         assert_eq!(backend.read().unwrap().as_deref(), Some("{}"));
         fs::remove_dir(crate::platform::lock_dir::LockDir::path_for(&path)).unwrap();
@@ -546,20 +505,16 @@ mod tests {
             .unwrap()
             .expect("file backend returns a refresh lock guard");
 
-        // Another provider's refresh lock is independent and acquires immediately.
         let granola_guard = backend
             .refresh_lock("mcp:granola")
             .unwrap()
             .expect("independent provider acquires immediately");
         drop(granola_guard);
 
-        // The document lock (`with_lock`) stays unblocked while a refresh lock is held.
         backend
             .with_lock(&mut |_| Ok(((), Some(r#"{ "other": "ok" }"#.to_string()))))
             .unwrap();
 
-        // A second acquirer for the same provider blocks while the first guard
-        // is held and acquires only after it drops.
         let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let released_peer = std::sync::Arc::clone(&released);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();

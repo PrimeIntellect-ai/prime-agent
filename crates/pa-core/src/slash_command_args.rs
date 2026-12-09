@@ -1,13 +1,9 @@
-//! Session slash-command argument parsing and status formatting for `/goal`
-//! and `/autonomous`; the strings are user-facing and byte-identical to TS.
-
 use crate::autonomous::{AgentAutonomousConfig, AgentAutonomousStatus, UNLIMITED_AUTONOMOUS_LIMIT};
 use crate::goals::{validate_goal_objective, MAX_THREAD_GOAL_OBJECTIVE_CHARS};
 use crate::skills::parse_command_args;
 
 pub const AUTONOMOUS_BUDGET_USAGE: &str = "Usage: /autonomous [status|off] or /autonomous on [--max-continuations <n|unlimited>] [--max-turns <n|unlimited>] [--max-tokens <n|unlimited>] [--timeout-ms <n|unlimited>] [--gate <command>] [--gate-retries <n>] [--gate-timeout-ms <n>] [--subagent-keep-alive-ms <n>]";
 
-/// A parsed `/goal` argument string.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GoalCommand {
     Status,
@@ -20,8 +16,6 @@ pub enum GoalCommand {
     },
 }
 
-/// Parse `/goal [status|clear|stop|pause|resume|[--budget <tokens>] <objective>]`.
-///
 /// # Errors
 ///
 /// Returns a usage-error string when the budget or objective is missing or invalid.
@@ -83,7 +77,6 @@ pub fn parse_goal_command(args: &str) -> Result<GoalCommand, String> {
     })
 }
 
-/// `parseGoalBudgetValue`: a positive integer.
 fn parse_goal_budget_value(value: &str) -> Result<u64, String> {
     if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) || value.starts_with('0') {
         return Err("Goal token budget must be a positive integer.".to_string());
@@ -94,7 +87,6 @@ fn parse_goal_budget_value(value: &str) -> Result<u64, String> {
     }
 }
 
-/// A parsed `/autonomous` argument string.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AutonomousCommand {
     Status,
@@ -102,8 +94,6 @@ pub enum AutonomousCommand {
     Off,
 }
 
-/// Parse `/autonomous [status|off|on [--max-continuations <n>] ...]`.
-///
 /// # Errors
 ///
 /// Returns a usage-error string for an unexpected subcommand, trailing
@@ -137,8 +127,6 @@ pub fn parse_autonomous_command(args: &str) -> Result<AutonomousCommand, String>
     Err(AUTONOMOUS_BUDGET_USAGE.to_string())
 }
 
-/// `/autonomous` budget flags mirror the `--autonomous-*` CLI options; the
-/// CLI spelling is accepted as an alias.
 const AUTONOMOUS_BUDGET_FLAGS: [&str; 8] = [
     "max-continuations",
     "max-turns",
@@ -150,8 +138,6 @@ const AUTONOMOUS_BUDGET_FLAGS: [&str; 8] = [
     "subagent-keep-alive-ms",
 ];
 
-/// `parseAutonomousBudgetOptions`: `--flag value` and `--flag=value` pairs.
-///
 /// # Errors
 ///
 /// Returns a usage-error string for an unknown budget flag or a missing or invalid flag value.
@@ -228,8 +214,6 @@ pub fn parse_autonomous_budget_options(tokens: &[String]) -> Result<AgentAutonom
         let gates = config.gates.get_or_insert_with(Default::default);
         gates.commands = Some(gate_commands);
     }
-    // Named budget flags define the whole budget: any limit the user did not name stops cutting the
-    // run short. With no budget flags at all, the configured or default limits still apply.
     if config.max_continuations.is_some()
         || config.max_turns.is_some()
         || config.max_tokens.is_some()
@@ -245,8 +229,6 @@ pub fn parse_autonomous_budget_options(tokens: &[String]) -> Result<AgentAutonom
     Ok(config)
 }
 
-/// `parseAutonomousBudgetInt`: positive integer, commas/underscores accepted
-/// as digit separators, `unlimited` when allowed.
 fn parse_budget_int(flag: &str, value: &str, allow_unlimited: bool) -> Result<u64, String> {
     if allow_unlimited && value.to_lowercase() == "unlimited" {
         return Ok(UNLIMITED_AUTONOMOUS_LIMIT);
@@ -274,7 +256,6 @@ fn parse_budget_int(flag: &str, value: &str, allow_unlimited: bool) -> Result<u6
     })
 }
 
-/// Keep-alive windows accept 0 (disable the valve) or a positive integer.
 fn parse_subagent_keep_alive_ms(value: &str) -> Result<u64, String> {
     let digits: String = value.chars().filter(|c| *c != ',' && *c != '_').collect();
     if digits == "0" {
@@ -294,7 +275,6 @@ fn parse_subagent_keep_alive_ms(value: &str) -> Result<u64, String> {
     ))
 }
 
-/// `formatCount` for autonomous status values: unlimited or en-US grouping.
 fn format_count(value: u64) -> String {
     if value == UNLIMITED_AUTONOMOUS_LIMIT {
         "unlimited".to_string()
@@ -311,7 +291,6 @@ fn format_count(value: u64) -> String {
     }
 }
 
-/// `_formatAutonomousStatus`: the `[autonomous-status: ...]` block.
 #[must_use]
 pub fn format_autonomous_status(status: &AgentAutonomousStatus) -> String {
     let state = if status.enabled { "on" } else { "off" };

@@ -51,7 +51,6 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-# Same-directory release scripts (the packer + gates are reused, never re-implemented).
 from assemble_artifacts import (
     TARGET_ALIASES,
     fail_if_decoder_in_archive,
@@ -62,8 +61,6 @@ from bundle_catalog import validate_bundled_catalog_dir
 from native_compat import validate_compatibility_archive
 from verify_release import CONTINUOUS_EXTRA_TOP_LEVEL, CONTINUOUS_SUFFIX, EXPECTED_TOP_LEVEL, NATIVE_COMPAT_TOP_LEVEL
 
-# The runner-host target triple -> the binary this process can execute
-# (installer.rs `target_for` parity: the same four continuous targets).
 HOST_TARGETS = {
     ("linux", "x86_64"): "x86_64-unknown-linux-gnu",
     ("linux", "aarch64"): "aarch64-unknown-linux-gnu",
@@ -82,7 +79,6 @@ def host_target() -> str | None:
 
 
 def read_sums(path: Path) -> dict[str, str]:
-    """SHA256SUMS rows as {basename: digest}."""
     sums: dict[str, str] = {}
     for line in path.read_text(encoding="utf-8").splitlines():
         if not line.strip():
@@ -93,13 +89,6 @@ def read_sums(path: Path) -> dict[str, str]:
 
 
 def _member_target(archive: Path, staging: Path, member: tarfile.TarInfo) -> Path:
-    """The extraction path for one member, proven inside `staging` first.
-
-    A member name with an absolute path or a `..` component would write
-    OUTSIDE the staging tree (the tarfile tar-slip class); the payload gate
-    below runs only after the whole archive is read, so the traversal check
-    belongs here, before any byte is written.
-    """
     candidate = staging / member.name
     if member.name.startswith("/") or ".." in Path(member.name).parts:
         fail(f"archive {archive.name} carries an escaping member {member.name!r}; "
@@ -112,7 +101,6 @@ def _member_target(archive: Path, staging: Path, member: tarfile.TarInfo) -> Pat
 
 
 def unpack_archive(archive: Path, staging: Path) -> list[str]:
-    """Extract a plain-file archive to `staging`; return its top-level entries."""
     with tarfile.open(archive, "r:gz") as tar:
         members = tar.getmembers()
         for member in members:
@@ -133,11 +121,6 @@ def unpack_archive(archive: Path, staging: Path) -> list[str]:
 
 
 def glibc_baseline_ok(binary: Path) -> bool:
-    """No symbol above GLIBC_2.35 (the Ubuntu 22.04 release baseline).
-
-    The continuous build gated this inside its build container; the restamp
-    re-proves it on the host it can execute.
-    """
     result = subprocess.run(["objdump", "-T", str(binary)],
                             capture_output=True, text=True, check=False)
     if result.returncode != 0:
@@ -164,7 +147,6 @@ def restamp_target(incoming: Path, out_dir: Path, version: str,
     old_version = manifest["version"].removeprefix("v")
     old_archive_name = binary["file"]
 
-    # 1. The download is intact: its own SHA256SUMS + manifest must agree.
     archive = incoming / old_archive_name
     if not archive.is_file():
         fail(f"{incoming.name}: archive {old_archive_name} missing")
@@ -174,7 +156,6 @@ def restamp_target(incoming: Path, out_dir: Path, version: str,
         fail(f"{incoming.name}: {old_archive_name} does not match its "
              "SHA256SUMS/manifest digest — the download is not intact")
 
-    # 2. The decoder rows (Linux) must be present and match their files.
     decoders = manifest.get("decoders", [])
     decoder_files = sorted(incoming.glob("*.debug.gz"))
     if target.endswith("-unknown-linux-gnu"):
@@ -190,7 +171,6 @@ def restamp_target(incoming: Path, out_dir: Path, version: str,
 
     validate_compatibility_archive(archive)
 
-    # 3. Unpack; assert the continuous payload shape.
     staging = Path(tempfile.mkdtemp(prefix="prime-agent-restamp-"))
     try:
         entries = unpack_archive(archive, staging)
@@ -209,12 +189,9 @@ def restamp_target(incoming: Path, out_dir: Path, version: str,
                  "manifest's executableSha256")
         validate_bundled_catalog_dir(staging)
 
-        # 4. The runtime version manifest moves to the release version; the
-        #    built bytes stay the continuous build's.
         package["version"] = version
         (staging / "package.json").write_text(json.dumps(package, indent=2) + "\n")
 
-        # 5. Repack deterministically (the same packer that built the archive).
         new_archive_name = f"prime-agent-{version}-{alias}.tar.gz"
         target_dir = out_dir / incoming.name
         target_dir.mkdir(parents=True, exist_ok=True)
@@ -223,7 +200,6 @@ def restamp_target(incoming: Path, out_dir: Path, version: str,
         fail_if_decoder_in_archive(new_archive)
         new_sha = sha256_file(new_archive)
 
-        # 6. The decoder rides along unchanged (bytes), renamed to the release version.
         new_lines = [f"{new_sha}  {new_archive_name}"]
         if target.endswith("-unknown-linux-gnu"):
             new_decoder_name = f"prime-agent-{version}-{alias}.debug.gz"
@@ -232,20 +208,12 @@ def restamp_target(incoming: Path, out_dir: Path, version: str,
             decoders[0]["file"] = new_decoder_name
         (target_dir / "SHA256SUMS").write_text("\n".join(new_lines) + "\n")
 
-        # 7. The per-target manifest moves to the release version, keeping
-        #    the commit provenance of the build it consumed.
         binary["version"] = f"v{version}"
         binary["file"] = new_archive_name
         binary["sha256"] = new_sha
         manifest["version"] = f"v{version}"
         (target_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
-        # 8. The live gates, on the target this host can execute: the shipped
-        #    binary's `--version` must report the release version (the runtime
-        #    version manifest is what the update flow reads), and a GNU target
-        #    re-proves the GLIBC baseline. The other targets' binaries cannot
-        #    execute here; verify_release.py livechecked each on its native
-        #    continuous runner (the manifest's `commit` row names that build).
         livecheck = None
         if target == host_target():
             env = {k: v for k, v in os.environ.items() if k != "PI_PACKAGE_DIR"}

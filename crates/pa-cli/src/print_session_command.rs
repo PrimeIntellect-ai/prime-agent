@@ -1,8 +1,3 @@
-//! Print-mode session slash-command execution: `/compact`, `/refine`,
-//! `/goal`, and `/autonomous` run through the pa-core session-command
-//! executor and stream the TS print-json shapes; a failed command rejects
-//! the prompt wait (stderr, exit 1, never the later prompts).
-
 use std::sync::Arc;
 
 use pa_core::autonomous::AutonomousRuntimeState;
@@ -17,13 +12,11 @@ use serde_json::{json, Value};
 
 use crate::print_goal::PrintGoalSurface;
 
-/// `/compact <args>`: the args are the summary-focus instructions.
 fn compact_custom_instructions(command: &SessionSlashCommand) -> Option<String> {
     let args = command.args.trim();
     (!args.is_empty()).then(|| args.to_string())
 }
 
-/// The successful manual `compaction_end` event: the TS `CompactionResult` wire shape.
 fn manual_compaction_end_success(
     execution: &SessionCommandExecution,
     custom_instructions: Option<&str>,
@@ -55,8 +48,6 @@ fn manual_compaction_end_success(
     event
 }
 
-/// The unsuccessful manual `compaction_end` event: a skip carries its message at
-/// `warning` severity, a failure the `Compaction failed: <message>` text.
 fn manual_compaction_end_unsuccessful(
     message: &str,
     severity: &str,
@@ -76,8 +67,6 @@ fn manual_compaction_end_unsuccessful(
     event
 }
 
-/// Execute one session command and stream its surface. The driver owns the exit
-/// contract: the execution's `error` field carries the raw failure (stderr, exit 1).
 /// A `/refine` hands its background planning to `boundary` — the same disposal
 /// drain that finishes every other in-flight refinement.
 #[allow(clippy::too_many_arguments)]
@@ -91,8 +80,6 @@ pub(crate) async fn execute_prompt_session_command(
     command: &SessionSlashCommand,
     images: &[pa_agent::types::ImageContent],
 ) -> SessionCommandExecution {
-    // The `preparing`/`running` phase frames bookend the durable echo row, and
-    // `/compact`'s `compaction_start` goes out before the summarizer runs.
     goal.emit_command_phase("preparing", &command.text).await;
     goal.emit_command_phase("running", &command.text).await;
     goal.emit_row_pair(&session_command_echo_row(command));
@@ -115,8 +102,6 @@ pub(crate) async fn execute_prompt_session_command(
         };
         execute_session_command(engine, &mut params, command, images).await
     };
-    // `/compact`: the settled `compaction_end` precedes any failure result row; a skip stays silent
-    // beyond the event.
     if is_compact {
         if let Some(message) = execution
             .compaction
@@ -145,19 +130,13 @@ pub(crate) async fn execute_prompt_session_command(
     if let Some(pending) = execution.pending_refinement.take() {
         boundary.report_background_refinement(pending, /*fails_run*/ true);
     }
-    // `/goal`: the state change publishes unconditionally, before the queue frame of a scheduled
-    // continuation.
     if command.name == "goal" {
         goal.publish_goal_update_forced(engine).await;
     }
-    // The queued continuation's preview frame rides while the command action is still the active
-    // one.
     if let Some(continuation) = &execution.continuation_message {
         goal.emit_command_queue_hold(&command.text, continuation)
             .await;
     }
-    // The executor's first row is the echo (already streamed); the rest — result
-    // rows, the `autonomous_status` row, the failure row — follow in order.
     for row in execution.messages.iter().skip(1) {
         goal.emit_row_pair(row);
     }
@@ -190,8 +169,6 @@ mod tests {
         (frames, sink)
     }
 
-    /// The captured stream's compact event trace: one line per event with the
-    /// kind and the distinguishing fields (phases, row types, goal status).
     fn trace(frames: &Frames) -> Vec<String> {
         frames
             .lock()
@@ -241,7 +218,6 @@ mod tests {
             .collect()
     }
 
-    /// One durable transcript row as (customType, text head).
     async fn custom_rows(engine: &Arc<SessionEngine>) -> Vec<(String, String)> {
         engine
             .session
@@ -267,14 +243,10 @@ mod tests {
         goal: Arc<PrintGoalSurface>,
         autonomous: Arc<tokio::sync::Mutex<AutonomousRuntimeState>>,
         frames: Frames,
-        /// Keeps the composed hook's autonomous arm alive for the bed's lifetime (the hook holds it
-        /// weakly).
         _run: Arc<crate::headless_autonomous::HeadlessAutonomous>,
         _dir: tempfile::TempDir,
     }
 
-    /// The faux engine bed (the `print_goal` test pattern): a persisted session
-    /// over its own tempdir, the wired goal surface, the default autonomous state.
     async fn bed(script: Value) -> Bed {
         bed_with_settings(script, json!({})).await
     }
@@ -364,7 +336,7 @@ mod tests {
             &model,
             &goal,
             &run,
-            /*root_node*/ None,
+            None,
         );
         let autonomous = run.state_handle();
         Bed {
@@ -383,7 +355,6 @@ mod tests {
         parse_session_command(&registry, text).expect("the test text is a session command")
     }
 
-    /// The driver's session-command branch (`print_runtime`'s loop body).
     async fn run_command(bed: &Bed, text: &str) -> Option<String> {
         let mut boundary = TurnBoundary::new(false);
         let execution = execute_prompt_session_command(
@@ -460,7 +431,6 @@ mod tests {
                 ),
             ]
         );
-        // The live context carries the rows: the headless terminal selection sees the result.
         let state = test.engine.session.agent().state().await;
         let messages: Vec<pa_types::session::AgentMessage> = state
             .messages
@@ -476,8 +446,6 @@ mod tests {
     async fn goal_start_admits_the_continuation() {
         let test = bed(script(&json!([{"text": "goal turn reply"}]))).await;
         assert_eq!(run_command(&test, "/goal ship it").await, None);
-        // The queued continuation ran to the faux queue's exhaustion and the terminal error failed
-        // the goal.
         assert_eq!(
             trace(&test.frames),
             vec![
@@ -493,8 +461,6 @@ mod tests {
                 "sau:turn:preparing",
                 "sau:turn:committing",
                 "sau:turn:running",
-                // The continuation turn's usage publish and the in-loop mint's bump (both
-                // `goal_update:active`), then the terminal error fails the goal.
                 "goal_update:active",
                 "goal_update:active",
                 "goal_update:error",
@@ -507,13 +473,8 @@ mod tests {
         assert!(rows.iter().any(|row| row.0 == "goal_context"));
     }
 
-    /// The clear's reply reflects the action it took (the operator's 2026-09-25 bug
-    /// report): a held goal record answers "Goal cleared.", never "No active goal."; an
-    /// empty clear keeps the plain status.
     #[tokio::test]
     async fn goal_clear_answers_the_action_it_took() {
-        // One scripted reply: the start's continuation turn consumes it, the next
-        // mint hits the exhausted faux queue — a goal record is what a clear removes.
         let test = bed(script(&json!([{"text": "goal turn reply"}]))).await;
         assert_eq!(run_command(&test, "/goal ship it").await, None);
         let rows = custom_rows(&test.engine).await;
@@ -533,7 +494,6 @@ mod tests {
             last_result(&custom_rows(&test.engine).await),
             "Goal cleared."
         );
-        // The clear's forced publish announced the empty state.
         assert!(
             trace(&test.frames)[trace_before_clear..].contains(&"goal_update:idle".to_string()),
             "the clear never published the empty state: {:?}",
@@ -576,8 +536,6 @@ mod tests {
 
     #[tokio::test]
     async fn failed_command_carries_the_raw_error() {
-        // Two long seed turns consume the queue; the compactable session's /compact then fails its
-        // summarizer call.
         let settings = json!({
             "compaction": {"enabled": true, "reserveTokens": 1, "keepRecentTokens": 10}
         });

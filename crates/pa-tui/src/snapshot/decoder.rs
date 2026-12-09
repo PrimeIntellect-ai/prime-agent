@@ -13,9 +13,13 @@ pub enum TurnUpdate {
     TurnStarted,
     /// `session_info_changed`: the session display name (cleared when
     /// the event carries none).
-    SessionInfoChanged { name: Option<String> },
+    SessionInfoChanged {
+        name: Option<String>,
+    },
     /// `service_tier_changed`: the session's effective service tier.
-    ServiceTierChanged { tier: String },
+    ServiceTierChanged {
+        tier: String,
+    },
     /// `message_start` with a user message.
     UserMessage(String),
     /// An assistant message; `streaming` distinguishes in-flight from
@@ -76,7 +80,9 @@ pub enum TurnUpdate {
     /// `agent_end`: the prompt queue drained; `aborted` marks a run that
     /// ended under an abort (the daemon's wire marker — absent when the
     /// run settled on its own).
-    Idle { aborted: bool },
+    Idle {
+        aborted: bool,
+    },
     /// `compaction_start`: a compaction run began.
     CompactionStart {
         /// Why the compaction runs (`manual`/`requested`/`overflow`/`threshold`).
@@ -122,18 +128,15 @@ pub enum TurnUpdate {
         injected_prompts: crate::queued::QueueLaneIndices,
         suspended: bool,
     },
-    /// `bash_start` (the user-bash slot): a command run outside the model
-    /// loop; `transient` marks a side-conversation run rendering only
-    /// in the owning client's pane.
     BashStart {
         command: String,
         exclude_from_context: bool,
         transient: bool,
         run_id: Option<String>,
     },
-    /// `bash_output` (the user-bash slot): one streamed output chunk.
-    BashOutput { chunk: String },
-    /// `bash_end` (the user-bash slot): the settled run.
+    BashOutput {
+        chunk: String,
+    },
     BashEnd {
         exit_code: Option<i64>,
         cancelled: bool,
@@ -210,15 +213,12 @@ pub fn event_to_update(event: &Value) -> Option<TurnUpdate> {
                 .unwrap_or(false),
         }),
         "agent_start" | "turn_start" => Some(TurnUpdate::TurnStarted),
-        // Every attached client re-reads the session display name.
         "session_info_changed" => Some(TurnUpdate::SessionInfoChanged {
             name: event
                 .get("name")
                 .and_then(Value::as_str)
                 .map(str::to_string),
         }),
-        // The client patches its connection state (the `/fast` status
-        // reads the tier from it).
         "service_tier_changed" => Some(TurnUpdate::ServiceTierChanged {
             tier: event
                 .get("serviceTier")
@@ -266,9 +266,6 @@ pub fn event_to_update(event: &Value) -> Option<TurnUpdate> {
             let event_type = event.get("type").and_then(Value::as_str);
             let streaming = event_type != Some("message_end");
             match message.get("role").and_then(Value::as_str) {
-                // The message_end twin must not re-render the full
-                // user payload (TS interactive ignores user
-                // message_end frames).
                 Some("user")
                     if event_type == Some("message_update")
                         || event_type == Some("message_end") =>
@@ -277,7 +274,6 @@ pub fn event_to_update(event: &Value) -> Option<TurnUpdate> {
                 }
                 Some("user") => Some(match user_display_text(&message) {
                     Some(text) => TurnUpdate::UserMessage(text),
-                    // Nothing to show: no blank row.
                     None => TurnUpdate::StatusUpdate,
                 }),
                 Some("assistant") => Some(TurnUpdate::AssistantMessage {
@@ -285,8 +281,6 @@ pub fn event_to_update(event: &Value) -> Option<TurnUpdate> {
                     streaming,
                     stream_event: event.get("assistantMessageEvent").cloned(),
                 }),
-                // Custom rows arrive as a message_start + message_end pair
-                // carrying the same payload; only the start adds the row.
                 Some("custom") if event_type == Some("message_start") => {
                     custom_row_update(&message)
                 }
@@ -395,7 +389,6 @@ pub fn event_to_update(event: &Value) -> Option<TurnUpdate> {
                     .unwrap_or(false),
             })
         }
-        // The identity fields ride the same frame.
         "bash_start" => Some(TurnUpdate::BashStart {
             command: event
                 .get("command")
@@ -450,15 +443,10 @@ pub fn event_to_update(event: &Value) -> Option<TurnUpdate> {
                 .map(str::to_string),
         }),
 
-        // Queue churn and unknown events only affect the status line.
         _ => Some(TurnUpdate::StatusUpdate),
     }
 }
 
-/// The loader note from a `tool_execution_update` partial result, if any:
-/// the python-kernel bootstrap reports startup stages with
-/// `details.status = "starting"`. `None` leaves the current note
-/// untouched (streamed `ok` is not a note change).
 pub fn working_message_from_update(partial: &Value) -> Option<String> {
     let status = partial
         .get("details")
@@ -481,9 +469,6 @@ pub fn working_message_from_update(partial: &Value) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
-/// Decode one `custom`-role wire message into its transcript update: the
-/// session-command echo/result rows render; an invalid payload renders
-/// the malformed notice; everything else renders nothing.
 fn custom_row_update(message: &Value) -> Option<TurnUpdate> {
     let entries = custom_message_entries(message);
     match entries.first() {
@@ -492,15 +477,11 @@ fn custom_row_update(message: &Value) -> Option<TurnUpdate> {
     }
 }
 
-/// The transcript entries for one `custom`-role message (the dispatch
-/// lives in [`crate::custom_message::custom_message_entries`]).
 #[must_use]
 pub fn custom_message_entries(message: &Value) -> Vec<ChatEntry> {
     crate::custom_message::custom_message_entries(message)
 }
 
-/// The user-message display text: the text blocks joined, the `[image]`
-/// placeholder for image-only content, or `None` for nothing to show.
 #[must_use]
 pub fn user_display_text(message: &Value) -> Option<String> {
     let text = message_text(message);
@@ -514,7 +495,6 @@ pub fn user_display_text(message: &Value) -> Option<String> {
     }
 }
 
-/// Concatenated text of a raw daemon message (string or block content).
 pub fn message_text(message: &Value) -> String {
     match message.get("content") {
         Some(Value::String(text)) => text.clone(),
@@ -523,8 +503,6 @@ pub fn message_text(message: &Value) -> String {
     }
 }
 
-/// Text of one content block: tagged text blocks and the engine's
-/// untagged `{"text": ...}` form; fragments concatenate without separators.
 fn block_text(block: &Value) -> Option<String> {
     match block {
         Value::Object(_) => block
@@ -536,16 +514,12 @@ fn block_text(block: &Value) -> Option<String> {
     }
 }
 
-/// Fold one raw message into chat entries; assistant messages expand
-/// into blocks plus one card per tool call, in content order.
 pub fn message_value_to_entries(message: &Value) -> Vec<ChatEntry> {
     let role = message
         .get("role")
         .and_then(Value::as_str)
         .unwrap_or_default();
     match role {
-        // A skill-block text renders the skill-invocation card (+ the
-        // trailing argument text); every other text renders the user block.
         "user" => user_display_text(message)
             .map(|text| {
                 crate::custom_message::skill_invocation_entries(&text)
@@ -555,13 +529,10 @@ pub fn message_value_to_entries(message: &Value) -> Vec<ChatEntry> {
         "assistant" => assistant_value_to_entries(message),
         "custom" => custom_message_entries(message),
         "compactionSummary" => compaction_summary_entries(message),
-        // Other roles (tool results, bookkeeping) have no rendering here:
-        // live tool results arrive as tool_execution events instead.
         _ => Vec::new(),
     }
 }
 
-/// The compaction summary row from its wire message.
 fn compaction_summary_entries(message: &Value) -> Vec<ChatEntry> {
     let summary = message
         .get("summary")

@@ -1,8 +1,3 @@
-//! The read-only state getters: the worker arms for the daemon `get_*`
-//! commands. Each handler answers the exact TS wire shape; the data comes
-//! from the worker's persisted session store, the engine seams, and the
-//! model registry.
-
 use serde_json::{json, Value};
 
 use pa_core::models::ModelRegistry;
@@ -11,8 +6,6 @@ use crate::protocol::{response_failure, response_success, DaemonResponse};
 use crate::worker::Worker;
 
 impl Worker {
-    /// `get_connection_state`: the connection state block with the TS
-    /// `createConnectionState` `heartbeat` overlay (the TS null here).
     pub(crate) fn handle_get_connection_state(&self) -> DaemonResponse {
         if let Err(response) = self.require_created("get_connection_state") {
             return response;
@@ -25,8 +18,6 @@ impl Worker {
         response_success(None, "get_connection_state", Some(value))
     }
 
-    /// `get_rlm_children`: the authoritative child roster plus the session's
-    /// event sequence captured before the walk (the freshness contract).
     pub(crate) async fn handle_get_rlm_children(&self) -> DaemonResponse {
         if let Err(response) = self.require_created("get_rlm_children") {
             return response;
@@ -36,8 +27,6 @@ impl Worker {
             core.last_event_sequence
         };
         let mut children = self.engine.rlm_child_snapshots().await;
-        // The parent's own RLM node id overlays each child's `parentId`
-        // (absent for top-level sessions, serialized out on the wire).
         let parent_id = {
             let core = self.core.lock().unwrap();
             core.rlm_child_id.clone()
@@ -54,9 +43,6 @@ impl Worker {
         )
     }
 
-    /// `get_semantic_edges`: the session tree's folded Verifiers semantic-edge
-    /// set (root + descendant child ledgers, including in-memory `--no-session`
-    /// runs).
     pub(crate) async fn handle_get_semantic_edges(&self) -> DaemonResponse {
         if let Err(response) = self.require_created("get_semantic_edges") {
             return response;
@@ -66,19 +52,10 @@ impl Worker {
         response_success(None, "get_semantic_edges", Some(value))
     }
 
-    /// `get_context_tree`: the root is the session itself (usage totals over
-    /// the persisted branch, ghost-parent gaps bridged); the children are the
-    /// live RLM roster plus every persisted child dir (tombstoned ids stay
-    /// hidden; their spend rides `deleted` rows from the ledger's
-    /// deleted-spend fold). The disk walk runs in the background cache refresh: this path
-    /// serves the cached walk with fresh live identity overlaid (usage lags;
-    /// a child's status never lags).
     pub(crate) async fn handle_get_context_tree(&self) -> DaemonResponse {
         if let Err(response) = self.require_created("get_context_tree") {
             return response;
         }
-        // The root node is in-memory data: the usage walk reads the live store
-        // borrow-based, so the request answers from memory even on a grown store.
         let (label, context_usage, own_usage, branch_total, session_file, session_id, by_model) = {
             let core = self.core.lock().unwrap();
             let store = core.store.as_ref();
@@ -89,8 +66,6 @@ impl Worker {
                 crate::session_stats::store_context_usage(store, self.engine.model_context_window())
             });
             let session_id = store.map(|store| store.session_id().to_string());
-            // The per-model own-usage breakdown rides the node when every
-            // usage-carrying row resolved to a model (`None` degrades to the plain totals).
             let (own_usage, branch_total, by_model) = match store {
                 Some(store) => {
                     let branch = store.branch_bridged();
@@ -151,12 +126,9 @@ impl Worker {
             }))
         });
         let snapshots = self.engine.rlm_child_snapshots().await;
-        // The children come from the cache instantly (fresh live-roster identity and status
-        // over the cached bodies) — the walk itself never blocks this response.
         let children = self
             .context_tree
             .serve_children(session_id.as_deref(), &snapshots);
-        // Re-arm the background refresh for the next read.
         self.poke_context_tree_refresh();
         let mut tree = json!({
             "id": "root",
@@ -178,8 +150,6 @@ impl Worker {
         response_success(None, "get_context_tree", Some(tree))
     }
 
-    /// Arm the background context-tree walk (the inputs resolve against the
-    /// current store): called on reads older than the TTL and as the warm at open.
     pub(crate) fn poke_context_tree_refresh(&self) {
         let (session_id, session_file) = {
             let core = self.core.lock().unwrap();
@@ -196,8 +166,6 @@ impl Worker {
         );
     }
 
-    /// `get_commands` (TS `createAgentConnectionCommands`): prompt
-    /// templates, then skills.
     pub(crate) async fn handle_get_commands(&self) -> DaemonResponse {
         if let Err(response) = self.require_created("get_commands") {
             return response;
@@ -206,7 +174,6 @@ impl Worker {
         response_success(None, "get_commands", Some(json!({ "commands": commands })))
     }
 
-    /// `get_resource_snapshot` (TS `createAgentConnectionResourceSnapshot`).
     pub(crate) async fn handle_get_resource_snapshot(&self) -> DaemonResponse {
         if let Err(response) = self.require_created("get_resource_snapshot") {
             return response;
@@ -215,8 +182,6 @@ impl Worker {
         response_success(None, "get_resource_snapshot", Some(snapshot))
     }
 
-    /// `get_session_context`: the resolved model context at the branch leaf
-    /// (messages, thinking level, service tier, last model selector).
     pub(crate) fn handle_get_session_context(&self) -> DaemonResponse {
         if let Err(response) = self.require_created("get_session_context") {
             return response;
@@ -254,7 +219,6 @@ impl Worker {
         )
     }
 
-    /// `get_system_prompt` (TS `{ systemPrompt }`).
     pub(crate) async fn handle_get_system_prompt(&self) -> DaemonResponse {
         if let Err(response) = self.require_created("get_system_prompt") {
             return response;
@@ -270,8 +234,6 @@ impl Worker {
         }
     }
 
-    /// `get_tool_definition { name }`: the definition of one active tool; an
-    /// unknown name answers success with the key omitted (the TS `undefined` field).
     pub(crate) async fn handle_get_tool_definition(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("get_tool_definition") {
             return response;
@@ -292,7 +254,6 @@ impl Worker {
         response_success(None, "get_tool_definition", Some(Value::Object(data)))
     }
 
-    /// `get_rlm_max_depth_status` (TS `getRlmMaxDepthStatus`).
     pub(crate) fn handle_get_rlm_max_depth_status(&self) -> DaemonResponse {
         if let Err(response) = self.require_created("get_rlm_max_depth_status") {
             return response;
@@ -304,7 +265,6 @@ impl Worker {
         )
     }
 
-    /// `get_available_models` (TS `refreshAvailableModels`): the auth-configured models.
     pub(crate) fn handle_get_available_models(&self) -> DaemonResponse {
         if let Err(response) = self.require_created("get_available_models") {
             return response;
@@ -322,13 +282,11 @@ impl Worker {
         )
     }
 }
-// The usage math lives in state_getters::usage; the re-exports keep the facade's paths stable.
 mod usage;
 
 pub(crate) use usage::{
     compute_own_and_total_usage, compute_own_usage_by_model, empty_usage, worker_model_registry,
 };
 
-// The getter battery lives in state_getters::state_getters_tests.
 #[cfg(test)]
 mod state_getters_tests;

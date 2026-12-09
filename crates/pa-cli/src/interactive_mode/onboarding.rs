@@ -43,9 +43,6 @@ impl StartupModelProbe {
         (startup_model, ready)
     }
 
-    /// The completion telemetry's category columns: the resolved startup model's
-    /// provider category and the credential source's auth category. A model the
-    /// storage cannot explain is ready through a models.json key or `--api-key`.
     fn telemetry_categories(&self) -> (String, String) {
         use pa_core::auth::AuthSource;
         let Some(model) = self.resolve().0 else {
@@ -57,7 +54,6 @@ impl StartupModelProbe {
         let status = auth.get_auth_status(&model.provider);
         let credential = auth.get_all().credential(&model.provider);
         let auth_category = match status.source {
-            // The stored credential reports its type.
             Some(AuthSource::Stored) => credential.as_ref().map_or_else(
                 || "stored".to_string(),
                 |credential| credential.credential_type().to_string(),
@@ -71,8 +67,6 @@ impl StartupModelProbe {
             Some(AuthSource::Fallback) => "fallback".to_string(),
             Some(AuthSource::Stale) => "stale".to_string(),
             None => {
-                // The `--api-key` flag rides as a runtime key the daemon installs; a
-                // models.json provider key counts only when one actually resolves.
                 if self.api_key.is_some() {
                     "runtime_api_key".to_string()
                 } else {
@@ -96,30 +90,17 @@ impl StartupModelProbe {
     }
 }
 
-/// Persistence for the first-run onboarding answers: the global
-/// settings file.
 pub(super) struct SettingsOnboardingSink {
     pub(super) cwd: PathBuf,
     pub(super) agent_dir: PathBuf,
-    /// When the onboarding task was created: the `onboarding completed`
-    /// duration measures sink creation to completion.
     pub(super) created_at: std::time::Instant,
-    /// The flow's `onboarding_id`: pairs the `onboarding stage` events and the
-    /// `onboarding completed` enrichment.
     pub(super) onboarding_id: String,
-    /// Whether the `ready` stage already fired (the mount-time snapshot);
-    /// a mid-flow sign-in's completion-time readiness emits it then, once.
     pub(super) ready_emitted: std::sync::atomic::AtomicBool,
-    /// The startup-model probe for the completion telemetry's columns.
     pub(super) probe: StartupModelProbe,
-    /// The success outcome was reported (the completion marker ran).
     pub(super) completion_reported: std::sync::atomic::AtomicBool,
 }
 
 impl SettingsOnboardingSink {
-    /// The `onboarding completed` properties (TS
-    /// `captureOnboardingCompleted`): the auth and provider categories read
-    /// the resolved startup model (`getCurrentModel` + its auth status).
     fn completed_properties(&self, outcome: &str, duration_ms: u64) -> pa_telemetry::Properties {
         let mut properties = pa_telemetry::base_properties("interactive");
         properties.set("duration_ms", serde_json::Value::from(duration_ms));
@@ -137,11 +118,7 @@ impl SettingsOnboardingSink {
         properties
     }
 
-    /// Track `onboarding completed` with an unfinished `outcome` on a fresh
-    /// client and return it, or `None` when nothing is reported.
     pub(super) fn track_incomplete(&self, outcome: &str) -> Option<pa_telemetry::TelemetryClient> {
-        // A completed flow whose marker failed to persist already reported
-        // its success.
         if self
             .completion_reported
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -181,9 +158,6 @@ impl pa_tui::interactive::OnboardingSink for SettingsOnboardingSink {
     fn mark_onboarding_complete(&self) -> Result<()> {
         let mut settings = pa_core::settings::SettingsManager::create(&self.cwd, &self.agent_dir);
         settings.set_onboarding_shown(true)?;
-        // `onboarding completed` (schema v1) with the success outcome: the
-        // marker writes only on a completed flow. Best-effort like all
-        // telemetry.
         self.completion_reported
             .store(true, std::sync::atomic::Ordering::SeqCst);
         if !crate::mode::telemetry_disabled(&settings) {
@@ -194,14 +168,6 @@ impl pa_tui::interactive::OnboardingSink for SettingsOnboardingSink {
                 "onboarding completed",
                 self.completed_properties("success", duration_ms),
             );
-            // The `exit` stage (#2117 `onboarding stage`): the completion
-            // marker's own stage event, paired by `onboarding_id`. The
-            // final flush rides the client's drop (the worker drains once
-            // every handle is gone - no missed fires).
-            // A sign-in during the flow makes the readiness land late:
-            // the `ready` stage fires at the completion moment when the
-            // probe resolves ready and it never fired at mount time (the
-            // stage facts carry no time data).
             if !self.ready_emitted.load(std::sync::atomic::Ordering::SeqCst)
                 && self.probe.resolve().1
             {
@@ -238,9 +204,6 @@ impl pa_tui::interactive::OnboardingSink for SettingsOnboardingSink {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
         let client = self.track_incomplete(outcome);
         Box::pin(async move {
-            // The exit keys quit the app right after: wait out the final
-            // flush (bounded by the sink's request timeout) so the runtime
-            // teardown cannot abort the worker before it delivers.
             if let Some(client) = client {
                 let _ = client.shutdown().await;
             }
@@ -248,11 +211,6 @@ impl pa_tui::interactive::OnboardingSink for SettingsOnboardingSink {
     }
 }
 
-/// First launch is defined by the settings flag alone — credentials found on
-/// disk never skip the flow, they only make the sign-in step instant. The task
-/// carries the startup model state (the readiness probe decides the branch and
-/// gates the completion marker) and the provider auth surface the full flow
-/// signs in through.
 pub(super) fn onboarding_task(
     options: &RunOptions,
     provider_auth: Option<pa_tui::provider_auth::ProviderAuthCommandsHandle>,
@@ -275,10 +233,6 @@ pub(super) fn onboarding_task(
     let (current_model, model_ready_now) = probe.resolve();
     let readiness_probe = probe.clone();
     let onboarding_id = uuid::Uuid::new_v4().to_string();
-    // `onboarding stage` (v2): the flow's REAL stages only — `entry` when the
-    // task mounts, `ready` once the startup model resolved with configured
-    // auth; no invented provider-selection or login steps. The records return to
-    // the caller because THIS call runs before the interactive runtime exists.
     let mount_ready = model_ready_now;
     let pending_stages = if crate::mode::telemetry_disabled(&settings) {
         Vec::new()

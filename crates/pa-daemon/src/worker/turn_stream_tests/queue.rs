@@ -1,6 +1,3 @@
-//! The queue-admission family: the suspension park, the
-//! steering/follow-up batching policies, the forced batch, the
-//! abort-and-send-queued flow, and the pump fixtures.
 use super::*;
 
 #[tokio::test]
@@ -49,7 +46,6 @@ async fn suspended_runner_parks_a_queued_item_until_resumed() {
     running.abort();
 }
 
-/// The session-event frames off the runner's event pump.
 fn runner_events(
     subscription: &mut tokio::sync::broadcast::Receiver<Arc<OutboundFrame>>,
 ) -> Vec<Value> {
@@ -64,7 +60,6 @@ fn runner_events(
     events
 }
 
-/// A queued plain-prompt item for the pump tests.
 fn queued_prompt(message: &str, policy: TurnPolicy) -> QueuedItem {
     QueuedItem {
         priority: QueuePriority::Human,
@@ -82,8 +77,6 @@ fn queued_prompt(message: &str, policy: TurnPolicy) -> QueuedItem {
     }
 }
 
-/// Run the pump until both lanes drain (the runner keeps idling; the
-/// task is aborted by the test's end).
 async fn drain_pump(core: &Arc<Mutex<SessionCore>>, work_notify: &Arc<crate::worker::WorkNotify>) {
     work_notify.notify_one();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -103,8 +96,6 @@ async fn drain_pump(core: &Arc<Mutex<SessionCore>>, work_notify: &Arc<crate::wor
     }
 }
 
-/// The settled user/assistant rows of the session events, in wire
-/// order (`message_end` frames; string content or content parts).
 fn delivered_rows(events: &[Value]) -> Vec<(String, String)> {
     events
         .iter()
@@ -237,9 +228,6 @@ async fn the_default_mode_co_delivers_the_queued_steering_prefix() {
 
 #[tokio::test]
 async fn one_at_a_time_delivers_each_queued_steer_as_its_own_turn() {
-    // The burst harness has no session store, so the scripted engine serves
-    // its first response for EVERY turn (prompt_index stays 0): the turns
-    // are discriminated by the agent_start count and the user-row order.
     let engine: Arc<dyn SessionEngine> = Arc::new(
         ScriptedEngine::from_value(&json!({ "responses": ["settled reply"] })).unwrap_or_default(),
     );
@@ -278,7 +266,6 @@ async fn one_at_a_time_delivers_each_queued_steer_as_its_own_turn() {
     );
 }
 
-/// An item queued after the arm stays out of the batch.
 #[tokio::test]
 async fn forced_batch_delivers_the_armed_prefix_as_one_turn() {
     let engine: Arc<dyn SessionEngine> = Arc::new(
@@ -441,7 +428,6 @@ async fn abort_and_send_queued_delivers_the_steering_batch_then_the_follow_ups()
         .await;
     assert!(created.success, "create failed: {created:?}");
     let mut subscription = worker.events.subscribe();
-    // The held turn parks the queue behind it (the 600s fetch hold).
     let prompt = worker
         .dispatch(
             "prompt",
@@ -463,10 +449,6 @@ async fn abort_and_send_queued_delivers_the_steering_batch_then_the_follow_ups()
         );
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
-    // The abort must land on the REGISTERED run (ENG-5991's `waitForToolStart`
-    // discipline): `core.busy` flips at the runner's pickup, before the
-    // engine's admission, so a busy-only sync races the session build. The
-    // run slot is the registration signal.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         let registered = worker
@@ -489,7 +471,6 @@ async fn abort_and_send_queued_delivers_the_steering_batch_then_the_follow_ups()
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-    // Two steers and one follow-up behind the streaming turn.
     for message in ["steering one", "steering two"] {
         let steered = worker
             .dispatch("steer", &json!({ "message": message }))
@@ -503,7 +484,6 @@ async fn abort_and_send_queued_delivers_the_steering_batch_then_the_follow_ups()
         )
         .await;
     assert!(follow.success, "follow_up failed: {follow:?}");
-    // The funnel: arm the steering, abort the run, resume the pump.
     let sent = worker.abort_and_send_queued();
     assert!(sent, "the armed steering batch sent with the abort");
     let idle = tokio::time::timeout(
@@ -651,8 +631,6 @@ async fn abort_and_send_queued_acks_before_the_follow_up_delivery() {
         .dispatch("follow_up", &json!({ "message": "ack follow-up" }))
         .await;
     assert!(follow.success, "follow_up failed: {follow:?}");
-    // Both the aborted turn's settle and the follow-up's reply are held, so
-    // a funnel that awaited either would never answer inside the bound.
     let aborted = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         worker.dispatch("abort_and_send_queued", &json!({})),
@@ -702,9 +680,6 @@ async fn abort_and_send_queued_acks_before_the_follow_up_delivery() {
         ],
         "the follow-up row must deliver exactly once: {texts:?}"
     );
-    // A bare `abort` ends the follow-up's turn cleanly and parks the emptied
-    // queue behind the suspension (the TS plain-abort park the Ctrl+C
-    // funnel deliberately does not take).
     let aborted_again = worker.dispatch("abort", &json!({})).await;
     assert!(
         aborted_again.success,
@@ -780,8 +755,6 @@ impl SessionEngine for NoteWitnessEngine {
     ) {
         emit(EngineEvent::AgentStart);
         if self.turns.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-            // Turn one: the mid-run note acceptance (the model's
-            // `rlm.progress_note`).
             *self.note.lock().unwrap() = Some("halfway through the review".to_string());
         } else {
             *self.note_at_notice_turn.lock().unwrap() = self.note.lock().unwrap().clone();
@@ -791,7 +764,6 @@ impl SessionEngine for NoteWitnessEngine {
             aborted: false,
         });
         if let Some(core) = self.withdraw_follow_up_after_end.lock().unwrap().take() {
-            // A queue withdrawal can land after AgentEnd but before the runner settles.
             core.lock().unwrap().follow_up.clear();
         }
     }
@@ -837,13 +809,10 @@ impl SessionEngine for NoteWitnessEngine {
     }
 }
 
-/// The queued async bash completion's delivery keeps the note its cut run
-/// accepted mid-flight; the note clears only at the run's true end.
 #[tokio::test]
 async fn the_async_completion_notice_delivery_keeps_the_live_note() {
     let engine = Arc::new(NoteWitnessEngine::default());
     let runner = burst_runner(engine.clone());
-    // The busy-session row `admit_kernel_notice` queues.
     runner
         .core
         .lock()
@@ -853,8 +822,6 @@ async fn the_async_completion_notice_delivery_keeps_the_live_note() {
             "[bash-done pid:4321 exit:137]",
             TurnPolicy::Queued,
         ));
-    // Turn one's end is the steering cut; the runner then hands the queued
-    // notice its own turn.
     runner
         .run_turn(
             engine.clone(),
@@ -886,7 +853,6 @@ async fn the_async_completion_notice_delivery_keeps_the_live_note() {
     );
 }
 
-/// An ordinary queued follow-up retains the note until its own final end, like steering.
 #[tokio::test]
 async fn queued_follow_up_keeps_the_note_until_its_final_end() {
     let engine = Arc::new(NoteWitnessEngine::default());
@@ -922,8 +888,6 @@ async fn queued_follow_up_keeps_the_note_until_its_final_end() {
     assert_eq!(engine.progress_note(), None);
 }
 
-/// `AgentEnd`'s queued-work decision must be reconsidered if the queue is withdrawn
-/// before the final idle snapshot.
 #[tokio::test]
 async fn withdrawing_follow_up_after_agent_end_clears_the_note_at_settle() {
     let engine = Arc::new(NoteWitnessEngine::default());
@@ -950,8 +914,6 @@ async fn withdrawing_follow_up_after_agent_end_clears_the_note_at_settle() {
     );
 }
 
-/// Clearing queued work while a run is active preserves its note, but clearing the
-/// last queued work after the run settled ends the retained note's lifetime.
 #[tokio::test]
 async fn clearing_an_idle_queue_drops_the_retained_note() {
     let dir = tempfile::tempdir().unwrap();
@@ -999,9 +961,6 @@ async fn clearing_an_idle_queue_drops_the_retained_note() {
     );
 }
 
-/// An engine whose run parks mid-flight until the worker aborts, then
-/// ends with the abort gate armed and no `agent_end` of its own: the
-/// user stop that cuts the run at the source.
 #[derive(Default)]
 struct AbortSwallowedEngine {
     note: Mutex<Option<String>>,
@@ -1038,9 +997,7 @@ impl SessionEngine for AbortSwallowedEngine {
         emit: &mut dyn FnMut(EngineEvent) -> bool,
     ) {
         emit(EngineEvent::AgentStart);
-        // The mid-run note acceptance (the model's `rlm.progress_note`).
         *self.note.lock().unwrap() = Some("halfway through the review".to_string());
-        // Park until the user's stop lands mid-flight.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while !aborted() {
             assert!(
@@ -1049,8 +1006,6 @@ impl SessionEngine for AbortSwallowedEngine {
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        // The stop cuts the next event before it settles: the abort gate
-        // arms on the sighting and the run ends with NO `agent_end`.
         emit(EngineEvent::AgentStart);
     }
 
@@ -1095,9 +1050,6 @@ impl SessionEngine for AbortSwallowedEngine {
     }
 }
 
-/// The abort gate swallows the stopped run's `agent_end`, but the pane
-/// still settles idle at the same settle: the note — the roster
-/// summary's `progressNote` source — must not survive that idle settle.
 #[tokio::test]
 async fn an_aborted_run_clears_the_note_at_its_idle_settle() {
     let engine = Arc::new(AbortSwallowedEngine::default());
@@ -1113,7 +1065,6 @@ async fn an_aborted_run_clears_the_note_at_its_idle_settle() {
             )
             .await;
     });
-    // The run parks mid-flight: wait for the note, then stop the run.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while engine.progress_note().is_none() {
         assert!(
@@ -1130,9 +1081,6 @@ async fn an_aborted_run_clears_the_note_at_its_idle_settle() {
     );
 }
 
-/// Pause the note clear so a roster reader can attempt the same
-/// core-then-note snapshot as `SummaryInputs`. Idle must never become
-/// observable with the stopped run's note still present.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_aborted_run_never_exposes_an_idle_summary_with_its_old_note() {
     let (release, receiver) = std::sync::mpsc::channel();
@@ -1185,12 +1133,6 @@ async fn an_aborted_run_never_exposes_an_idle_summary_with_its_old_note() {
 
 mod withdrawal;
 
-/// The runner-level durable pin for the inbox read's drain seam: a
-/// turn whose cell reads the inbox (`rlm.inbox.read` drained the store
-/// and fired the sweep at the drain) parks with the journal settled —
-/// the queued reminder never wakes a second turn, the durable snapshot
-/// loses it while the turn still runs (a crash in that window revives no
-/// stale wake), and the parked verdict reads idle.
 struct DrainSweepEngine {
     core: std::sync::OnceLock<Arc<Mutex<SessionCore>>>,
     recovery: std::sync::OnceLock<Arc<Mutex<Option<WorkerRecoveryJournal>>>>,
@@ -1209,9 +1151,6 @@ impl SessionEngine for DrainSweepEngine {
         emit: &mut dyn FnMut(EngineEvent) -> bool,
     ) {
         self.prompts.lock().unwrap().push(request.message);
-        // The kernel's rlm.inbox.read drained the store inside the cell
-        // and fired the drain seam: the sweep runs inside the read's own
-        // host handler.
         self.inbox.drain();
         withdraw_drained_inbox_notice(
             self.recovery.get().expect("the runner's recovery"),
@@ -1220,8 +1159,6 @@ impl SessionEngine for DrainSweepEngine {
             &self.inbox,
             self,
         );
-        // The durable snapshot read back MID-TURN (the crash window):
-        // the swept reminder must already be gone from the journal.
         let snapshot = {
             let recovery = self.recovery.get().expect("the runner's recovery");
             let recovery = recovery.lock().unwrap();
@@ -1282,7 +1219,6 @@ async fn a_draining_turn_sweeps_the_queued_reminder_and_parks_settled() {
     let dir = tempfile::tempdir().unwrap();
     let journal_path = dir.path().join("recovery.jsonl");
     let inbox = Arc::new(pa_core::session_engine::inbox::SessionInbox::in_memory());
-    // The unread message a reminder row announces.
     inbox.push(
         pa_core::session_engine::inbox::InboxNotice {
             class: pa_types::inbox_notice::INBOX_CLASS_BASH_DONE,
@@ -1301,14 +1237,11 @@ async fn a_draining_turn_sweeps_the_queued_reminder_and_parks_settled() {
         mid_turn_snapshot: Mutex::new(Vec::new()),
     });
     let runner = burst_runner(Arc::clone(&engine) as Arc<dyn SessionEngine>);
-    // The runner's journal: the admission and the sweep checkpoint against
-    // the same durable file.
     *runner.recovery.lock().unwrap() = Some(WorkerRecoveryJournal::open(&journal_path).unwrap());
     let _ = engine.core.set(Arc::clone(&runner.core));
     let _ = engine.recovery.set(Arc::clone(&runner.recovery));
     {
         let mut core = runner.core.lock().unwrap();
-        // The human turn runs first; the reminder row parks behind it.
         core.steering
             .push_back(queued_prompt("drain the inbox", TurnPolicy::Queued));
     }
@@ -1321,8 +1254,6 @@ async fn a_draining_turn_sweeps_the_queued_reminder_and_parks_settled() {
         None,
     );
     let running = tokio::spawn(async move { runner.run().await });
-    // The park readiness: exactly one prompt ran (the reminder never
-    // woke) and the runner parked idle with empty lanes.
     let parked = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             {

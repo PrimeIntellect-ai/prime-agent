@@ -1,18 +1,11 @@
-//! Live `compaction_summary_delta` e2e: a forced auto-compaction forwards
-//! the summarizer's chunks in generation order, strictly between the owning
-//! `compaction_start` and the settling `compaction_end`; the frames stay
-//! ephemeral and the end's result carries the same text.
 #![allow(clippy::large_futures)]
-// 64-bit-only targets; the narrowing casts sit at bounded OS boundaries.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-// Fn length is a style gate, not correctness.
 #![allow(clippy::too_many_lines)]
-// API-shape opinions, not defects; the surfaces are deliberate.
 #![allow(
     clippy::unnecessary_wraps,
     clippy::zero_sized_map_values,
@@ -34,8 +27,6 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-/// The compaction summarizer request marker (the fixed summarization prompt rides the first
-/// message).
 const SUMMARIZER_MARKER: &str = "context summarization assistant";
 
 const SUMMARY_CHUNKS: [&str; 4] = [
@@ -57,9 +48,6 @@ impl Drop for Supervisor {
     }
 }
 
-/// An OpenAI-compatible SSE mock: turn requests answer the fixed reply; the summarizer
-/// streams the scripted summary in chunks (the live delta source). The usage list
-/// makes the second turn cross the threshold (f14-auto shape: `126_010` vs a 500 headroom).
 struct CompactionMock {
     requests: Arc<Mutex<Vec<Value>>>,
     port: u16,
@@ -172,8 +160,6 @@ fn serve(mut stream: TcpStream, requests: &Arc<Mutex<Vec<Value>>>) -> std::io::R
     requests.lock().expect("mock lock").push(body.clone());
     let mut payload = String::new();
     if is_summarizer_request(&body) {
-        // The summarizer streams the scripted summary one content chunk at a time:
-        // the daemon forwards each as one `compaction_summary_delta` in generation order.
         for piece in SUMMARY_CHUNKS {
             let _ = write!(
                 payload,
@@ -192,8 +178,6 @@ fn serve(mut stream: TcpStream, requests: &Arc<Mutex<Vec<Value>>>) -> std::io::R
         );
         payload.push_str("data: [DONE]\n\n");
     } else {
-        // Turn 2 reports the over-threshold usage; every other request reports the
-        // small usage so the session does not re-cross.
         let usage = if index == 1 {
             crossing_usage()
         } else {
@@ -228,8 +212,6 @@ fn serve(mut stream: TcpStream, requests: &Arc<Mutex<Vec<Value>>>) -> std::io::R
     )
 }
 
-// The supervisor child is reaped by `Supervisor`'s `Drop` (kill + wait); the detached-process lint
-// does not apply.
 #[allow(clippy::zombie_processes)]
 fn spawn_supervisor(socket: &Path, agent_dir: &Path) -> Supervisor {
     std::fs::create_dir_all(agent_dir).expect("agent dir");
@@ -309,8 +291,6 @@ impl Client {
         }
     }
 
-    /// Park broadcast events still in flight after a response (the turn's
-    /// trailing frames can land right after the prompt completes).
     fn drain_events(&mut self, quiet_ms: u64) {
         let deadline = Instant::now() + Duration::from_millis(quiet_ms);
         self.reader
@@ -338,8 +318,6 @@ impl Client {
         }
     }
 
-    /// Read lines until the response for `id` arrives, parking broadcast
-    /// events on the way.
     fn read_response(&mut self, id: &str) -> Value {
         let deadline = Instant::now() + Duration::from_mins(1);
         loop {
@@ -385,9 +363,6 @@ fn threshold_compaction_streams_summary_deltas_to_attached_clients() {
         .to_string(),
     )
     .expect("write models.json");
-    // The f14-auto shape: a tiny reserve (the 4_096 estimate-error floor governs the
-    // headroom) puts the combined ceiling at 119_808 on the 128k window — the 126_010
-    // crossing fires; a tiny keep-recent budget keeps the seeded turns summarizable.
     std::fs::write(
         agent_dir.join("settings.json"),
         json!({ "compaction": {"enabled": true, "reserveTokens": 500, "keepRecentTokens": 10} })
@@ -433,10 +408,6 @@ fn threshold_compaction_streams_summary_deltas_to_attached_clients() {
     let seeded = client.read_response("p1");
     assert_eq!(seeded["success"], true, "seed prompt failed: {seeded}");
 
-    // The crossing turn reports `126_010` tokens: the threshold check fires a compaction
-    // and the mock streams the summary chunk by chunk. The turn's user message is big
-    // so the 10-token keep-recent budget cuts at its own boundary — a non-split cut with
-    // the seed turn as the summarizable history (a split-turn compaction does not stream).
     client.send_command(
         "p2",
         &json!({"type": "prompt_and_wait", "activeSessionId": session_id, "message": format!("crossing turn {}", "x".repeat(4_000))}),
@@ -446,7 +417,7 @@ fn threshold_compaction_streams_summary_deltas_to_attached_clients() {
         crossed["success"], true,
         "crossing prompt failed: {crossed}"
     );
-    let summarizer_index = 2; // turn 1, turn 2, then the compaction summarizer
+    let summarizer_index = 2;
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline && mock.request_count() <= summarizer_index {
         std::thread::sleep(Duration::from_millis(50));
@@ -487,7 +458,6 @@ fn threshold_compaction_streams_summary_deltas_to_attached_clients() {
         delta_indexes.iter().all(|index| *index > start_index && *index < end_index),
         "every delta lives between the start and the settling end: {delta_indexes:?} in {start_index}..{end_index}"
     );
-    // The deltas arrive in generation order and concatenate to the full summary.
     let deltas: Vec<&str> = delta_indexes
         .iter()
         .map(|index| client.events[*index]["delta"].as_str().expect("delta text"))
@@ -495,8 +465,6 @@ fn threshold_compaction_streams_summary_deltas_to_attached_clients() {
     assert_eq!(deltas, SUMMARY_CHUNKS.to_vec(), "generation order holds");
     let streamed = deltas.concat();
     assert_eq!(streamed, FULL_SUMMARY);
-    // The settled end carries the same text: the streamed block resolves into the
-    // final summary entry.
     let end_event = client.events[end_index].clone();
     assert_eq!(
         end_event["result"]["summary"]
@@ -505,8 +473,6 @@ fn threshold_compaction_streams_summary_deltas_to_attached_clients() {
         FULL_SUMMARY
     );
 
-    // The delta frames are ephemeral: the session file carries the compaction entry but never a
-    // delta frame.
     let session_file = std::fs::read_dir(&session_dir)
         .expect("list session dir")
         .flatten()

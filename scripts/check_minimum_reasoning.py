@@ -46,8 +46,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_error(404)
             return
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-        # A tool-less side call, or the refinement child's turn (an agent turn
-        # with the normal tools, recognized by its task's refinement section).
         auxiliary = not body.get('tools') or any(
             '<refinement_child>' in text for message in body.get('messages', [])
             if message.get('role') == 'user' for text in texts(message.get('content')))
@@ -66,7 +64,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.server.main_requests += 1
             number = self.server.main_requests
             if number == 1 or self.server.scenario == 'branch':
-                # Enough history for a real summary after a second user turn.
                 delta, finish = {'content': 'Seed observation. ' * 300}, 'stop'
             elif number == 2:
                 offered = {tool.get('function', {}).get('name') for tool in body.get('tools', [])}
@@ -109,7 +106,6 @@ def summarize_branch(client, active, session_file):
 
 
 def wait_for_operation(server, scenario, sessions, timeout_seconds=90):
-    """Turn-idle can precede the deferred operation and its continuation."""
     deadline = time.monotonic() + timeout_seconds
     while True:
         assert server.error is None, server.error
@@ -126,11 +122,8 @@ def wait_for_operation(server, scenario, sessions, timeout_seconds=90):
             try:
                 data = path.read_bytes()
             except FileNotFoundError:
-                complete = False  # Listed inode retired before the read.
+                complete = False
                 break
-            # Both writers terminate persisted records with a newline. Do not
-            # decode an in-flight tail, which may even split a UTF-8 character.
-            # Malformed complete records and other I/O errors remain failures.
             if data and not data.endswith(b'\n'):
                 complete = False
                 break
@@ -165,8 +158,6 @@ def run_case(binary, scenario, root, observation):
     thread.start()
     (agent / 'models.json').write_text(json.dumps({'providers': {'fixture': {
         'api': 'openai-completions', 'apiKey': 'fixture-only',
-        # The custom loader honors provider-level compat (it ignores model-level
-        # compat). Require the exact zai wire toggle, not another adapter's format.
         'compat': {'thinkingFormat': 'zai'},
         'baseUrl': 'http://127.0.0.1:%s/v1' % server.server_address[1],
         'models': [{'id': 'mandatory-fixture', 'name': 'Mandatory thinking fixture',
@@ -224,7 +215,6 @@ def run_case(binary, scenario, root, observation):
     finally:
         observation['requests'] = server.requests
         observation['daemon_wire'] = list(client.wire) if client else []
-        # Owning the supervisor gives an acknowledged shutdown before temporary files vanish.
         finish(scope, client, process, observation)
         log.close()
         observation['daemon_log'] = (root / 'daemon.log').read_text(errors='replace')[-6000:]

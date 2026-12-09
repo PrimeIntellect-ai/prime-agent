@@ -1,4 +1,3 @@
-"""Tiny rlm-compatible kernel shim for Prime Agent."""
 
 from __future__ import annotations
 
@@ -307,10 +306,6 @@ async def _spawn(
     factory_contract: dict[str, Any] | None = None,
     kind: str | None = None,
 ) -> RLMSpawnHandle:
-    """``spawn`` plus the factory executor's run tag (``{runId, specId,
-    stateId}``), which the host records on the child's ledger spawn edge,
-    and the state's output contract, which the child's ``factory.emit``
-    checks against."""
     if not isinstance(prompt, str):
         raise TypeError(f"prompt must be str, got {type(prompt).__name__}")
     kwargs: dict[str, Any] = {"name": name}
@@ -331,7 +326,6 @@ async def _spawn(
     return _spawn_handle_from_payload(payload)
 
 
-# The spawn kwargs `spawn_many` specs accept (everything `spawn` takes).
 _SPAWN_MANY_KWARGS = frozenset(
     {
         "prompt",
@@ -411,9 +405,6 @@ async def spawn_many(
 
     async def spawn_one(spec: Mapping[str, Any]) -> RLMSpawnHandle:
         nonlocal failed
-        # The gate reads before and after the semaphore: once one spawn
-        # failed, a coroutine still waiting on a slot must not admit
-        # another child, and one that just acquired it must not either.
         if failed:
             raise RuntimeError("spawn_many stopped: an earlier spawn failed")
         async with semaphore:
@@ -427,14 +418,8 @@ async def spawn_many(
 
     tasks = [asyncio.ensure_future(spawn_one(spec)) for spec in specs]
     try:
-        # gather keeps the input order and raises the first failure; the
-        # spawns already admitted keep running as ordinary children.
         return list(await asyncio.gather(*tasks))
     except BaseException:
-        # The first failure stops the batch: every remaining task —
-        # semaphore waiters included — is cancelled and awaited, so a
-        # failed spawn never leaves later coroutines admitting more
-        # `rlm.run` requests without returned handles.
         failed = True
         for task in tasks:
             task.cancel()
@@ -586,7 +571,6 @@ async def list_subagents() -> list[RLMSubagent]:
 
 
 def _collect_target_selector(target: Any, what: str = "collect target") -> str:
-    """Normalize a child selector: spawn handle, subagent row, or a name/id string."""
     if isinstance(target, RLMSpawnHandle):
         return target.rlm_child_id
     if isinstance(target, RLMSubagent):
@@ -902,16 +886,6 @@ async def rename(new_name: str, *, session_id: str | RLMSpawnHandle | RLMSubagen
 
 
 class _HarnessProxy:
-    """Resolve the harness state against the current environment on every access.
-
-    Session env vars may be applied after import, so a state bound at import
-    time could freeze an env-less resolution. Resolution must never raise (a
-    failure inside the kernel namespace would take down the kernel). When the
-    local store is genuinely unconfigured (no session env, e.g. --no-session)
-    reads see an empty view but local writes raise instructively instead of
-    vanishing on kernel exit; any other resolution failure degrades to a shared
-    in-memory store until local resolution starts succeeding.
-    """
 
     _fallback: HarnessState | None = None
     _unpersisted: HarnessState | None = None
@@ -1039,21 +1013,15 @@ class _RLMFactoryNamespace:
         return await watch_factory(run_id, timeout)
 
     async def emit(self, /, **outputs: Any) -> dict[str, Any]:
-        """Hand this factory child's outputs back: ``await
-        rlm.factory.emit(verdict={...})``. A wrong value raises
-        ``FactoryEmitError`` naming the field; fix it and call again."""
         return await emit_factory_outputs(outputs)
 
     async def inputs(self) -> dict[str, Any]:
-        """This factory child's bound inputs (and the machine's params) as values."""
         return await factory_inputs()
 
     def help(self) -> str:
-        """Return the embedded factory authoring reference and API guide."""
         return FACTORY_HELP
 
 
-# Display MIME the host collects into the cell card's transcript row: one per read.
 _TRANSCRIPT_READ_MIME = "application/vnd.prime-agent.transcript-read+json"
 
 
@@ -1082,7 +1050,6 @@ def _roles(role: str | tuple[str, ...]) -> list[str]:
 
 
 class _RLMSessionNamespace:
-    """A session's transcript as data: ``await rlm.session.messages()``."""
 
     async def messages(
         self,
@@ -1092,16 +1059,6 @@ class _RLMSessionNamespace:
         role: str | tuple[str, ...] = "*",
         agent: str | RLMSpawnHandle | RLMSubagent | None = None,
     ) -> list[RLMMessage]:
-        """Return ``rows[start:][:limit]`` of a session's transcript on the active branch.
-
-        ``rows`` are the messages whose role matches ``role`` (an fnmatch glob or a
-        tuple of globs), oldest first, including the messages compaction summarized
-        away (each compaction appears in place as a ``compactionSummary`` message).
-        ``start`` counts from the end when negative. Each message's ``index`` is its
-        position in ``rows``. ``agent`` reads a nuclear-family member's transcript
-        instead of this session's: a name, child id, session id, spawn handle, or
-        ``list_subagents()`` row.
-        """
         if limit < 0:
             raise ValueError("limit must not be negative")
         roles = _roles(role)
@@ -1130,7 +1087,6 @@ class _RLMSessionNamespace:
         *,
         agent: str | RLMSpawnHandle | RLMSubagent | None = None,
     ) -> int:
-        """Return how many messages of the transcript match ``role`` (``agent`` as in ``messages``)."""
         reply = await _read_transcript(0, 0, _roles(role), agent)
         return reply["total"]
 
@@ -1212,7 +1168,6 @@ class _RLMNamespace:
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         raise TypeError(_NOT_CALLABLE_MESSAGE)
 
-    # AttributeError keeps hasattr() semantics intact while still naming the replacement.
     def __getattr__(self, name: str) -> Any:
         if name == "run":
             raise AttributeError(_RENAMED_RUN_MESSAGE)
@@ -1271,8 +1226,6 @@ __all__ = [
     "spawn_many",
 ]
 
-# Lazily re-export the MCP base class. Kept lazy so `import rlm` never requires
-# the optional `mcp` SDK — only integration packages that subclass it do.
 _LAZY_MCP = {"McpIntegration", "McpToolError", "NotEnabled"}
 
 

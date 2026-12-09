@@ -1,11 +1,7 @@
-//! Compaction/branch-summarization utilities: file-operation tracking
-//! and conversation serialization.
-
 use std::collections::BTreeSet;
 
 use pa_types::session::AgentMessage;
 
-/// File operations extracted from tool calls and results.
 #[derive(Debug, Default, Clone)]
 pub struct FileOperations {
     pub read: BTreeSet<String>,
@@ -13,14 +9,9 @@ pub struct FileOperations {
     pub edited: BTreeSet<String>,
 }
 
-/// Maximum files kept per summary block.
 const FILE_LIST_MAX_ENTRIES: usize = 200;
-/// Maximum combined characters the two file blocks may add to a summary:
-/// without a cap the merged lists grow without bound.
 const FILE_LIST_MAX_COMBINED_CHARS: usize = 6_000;
 
-/// Combined characters the two lists occupy (each path plus its
-/// newline).
 fn file_list_chars(read_files: &[String], modified_files: &[String]) -> usize {
     read_files
         .iter()
@@ -28,13 +19,9 @@ fn file_list_chars(read_files: &[String], modified_files: &[String]) -> usize {
         .map(|file| file.chars().count() + 1)
         .sum()
 }
-/// Maximum characters for a serialized tool result.
 const TOOL_RESULT_MAX_CHARS: usize = 2_000;
-/// Characters kept from the end of a truncated tool result.
 const TOOL_RESULT_TAIL_CHARS: usize = 500;
 
-/// Extract file ops from an assistant tool call (edit paths) or a tool
-/// result (kernel edit-skill diffs in `details`).
 pub fn extract_file_ops_from_message(message: &AgentMessage, file_ops: &mut FileOperations) {
     match message {
         AgentMessage::ToolResult(result) => {
@@ -72,8 +59,6 @@ pub fn extract_file_ops_from_message(message: &AgentMessage, file_ops: &mut File
     }
 }
 
-/// Final file lists, sorted and capped: read-only entries drop first, from
-/// the alphabetical end; modified entries only after read-only is empty.
 #[must_use]
 pub fn compute_file_lists(file_ops: &FileOperations) -> (Vec<String>, Vec<String>) {
     let mut modified: BTreeSet<String> = file_ops.edited.clone();
@@ -102,7 +87,6 @@ pub fn compute_file_lists(file_ops: &FileOperations) -> (Vec<String>, Vec<String
     (read_files, modified_files)
 }
 
-/// Format file lists as XML tags (empty when no files).
 #[must_use]
 pub fn format_file_operations(read_files: &[String], modified_files: &[String]) -> String {
     let mut sections = Vec::new();
@@ -124,15 +108,11 @@ pub fn format_file_operations(read_files: &[String], modified_files: &[String]) 
     format!("\n\n{}", sections.join("\n\n"))
 }
 
-/// Remove `<read-files>`/`<modified-files>` blocks from a stored summary:
-/// re-appended after every summarization, they would compound and drift;
-/// an open tag without its close stays.
 #[must_use]
 pub fn strip_file_list_blocks(summary: &str) -> String {
     let mut result = String::with_capacity(summary.len());
     let mut rest = summary;
     loop {
-        // The earliest open tag wins.
         let next = ["read-files", "modified-files"]
             .iter()
             .filter_map(|tag| rest.find(&format!("<{tag}>")).map(|pos| (pos, *tag)))
@@ -144,14 +124,11 @@ pub fn strip_file_list_blocks(summary: &str) -> String {
         let close = format!("</{tag}>");
         let after_open = pos + tag.len() + 2;
         let Some(close_offset) = rest[after_open..].find(&close) else {
-            // An open tag without its close stays; the scan resumes
-            // after it and still strips later complete blocks.
             result.push_str(&rest[..after_open]);
             rest = &rest[after_open..];
             continue;
         };
         let end = after_open + close_offset + close.len();
-        // The block's introducing newlines strip with it.
         let before = &rest[..pos];
         result.push_str(before.trim_end_matches('\n'));
         rest = &rest[end..];
@@ -159,7 +136,6 @@ pub fn strip_file_list_blocks(summary: &str) -> String {
     result.trim_end().to_string()
 }
 
-/// Truncate keeping head and tail within the budget, marking the elision.
 fn truncate_for_summary(text: &str, max_chars: usize) -> String {
     let char_count = text.chars().count();
     if char_count <= max_chars {
@@ -192,14 +168,9 @@ fn user_text(content: &pa_types::ai::UserContent) -> String {
     }
 }
 
-/// Serialize conversation messages to text so the model summarizes rather
-/// than continues. Tool calls carry a sequential `#N` prefix and results
-/// repeat the matching index, so repeated calls pair unambiguously.
 #[must_use]
 pub fn serialize_conversation(messages: &[AgentMessage]) -> String {
     let mut parts: Vec<String> = Vec::new();
-    // The short index stands in for the raw provider tool call id,
-    // which can exceed 450 characters on some providers.
     let mut tool_call_indices: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
     let mut tool_call_index: usize = 0;
@@ -264,8 +235,6 @@ pub fn serialize_conversation(messages: &[AgentMessage]) -> String {
                     })
                     .collect::<String>();
                 if !content.is_empty() {
-                    // Results whose call is not part of the input fall
-                    // back to the name-only label.
                     let index_suffix = tool_call_indices
                         .get(&result.tool_call_id)
                         .map(|index| format!(" #{index}"))
@@ -301,7 +270,6 @@ pub fn serialize_conversation(messages: &[AgentMessage]) -> String {
     parts.join("\n\n")
 }
 
-/// The summarizer's system prompt.
 pub const SUMMARIZATION_SYSTEM_PROMPT: &str = "You are a context summarization assistant. Your task is to read a conversation between a user and an AI coding assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.";
 
 #[cfg(test)]
@@ -499,8 +467,6 @@ mod tests {
 
     #[test]
     fn file_lists_cap_combined_chars_dropping_read_only_first() {
-        // 37-char entries: each contributes 38 chars, so the cap keeps
-        // 157 (157*38 = 5966; 158*38 = 6004).
         let long: Vec<String> = (0..250).map(|i| format!("read-{i:032}")).collect();
         let file_ops = FileOperations {
             read: long.iter().cloned().collect(),
@@ -519,8 +485,6 @@ mod tests {
         assert_eq!(read_files, long[..157].to_vec());
         assert_eq!(modified_files, vec!["modified.rs".to_string()]);
 
-        // 36-char entries contribute 37 chars each, so the cap keeps
-        // 162 (162*37 = 5994; 163*37 = 6031).
         let modified_all: Vec<String> = (0..250).map(|i| format!("mod-{i:032}")).collect();
         let file_ops = FileOperations {
             edited: modified_all.iter().cloned().collect(),
@@ -557,22 +521,17 @@ mod tests {
             ),
             ""
         );
-        // No blocks: unchanged except the trailing trim.
         assert_eq!(strip_file_list_blocks("plain summary\n\n"), "plain summary");
         assert_eq!(
             strip_file_list_blocks("a <read-files> b"),
             "a <read-files> b"
         );
-        // The scan resumes after an unclosed tag: a later complete
-        // block still strips.
         assert_eq!(
             strip_file_list_blocks(
                 "alpha\n\n<read-files> unclosed\n\n<modified-files>\na.txt\n</modified-files>\nend"
             ),
             "alpha\n\n<read-files> unclosed\nend"
         );
-        // The outer close makes one block either way (the lazy span
-        // swallows the inner block).
         assert_eq!(
             strip_file_list_blocks(
                 "<read-files> x <modified-files>a</modified-files> y </read-files> tail"

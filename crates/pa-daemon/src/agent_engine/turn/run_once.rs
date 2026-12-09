@@ -1,6 +1,3 @@
-//! The once-runner: one model-turn attempt with its retry/failover
-//! selection and the wire-shape serializers for stream events, tool
-//! results, and agent messages.
 use crate::engine::{session_wire_value, AssistantSnapshot};
 
 use super::{
@@ -16,7 +13,6 @@ impl AgentSessionEngine {
             .get_provider_retry_policy()
     }
 
-    /// The provider-failover policy from settings (`retry.failover`).
     pub(super) fn failover_policy(
         &self,
     ) -> pa_core::session_engine::provider_failover::ProviderFailoverPolicy {
@@ -24,10 +20,6 @@ impl AgentSessionEngine {
             .get_provider_failover_policy()
     }
 
-    /// The failover chain for `model`: the other auth-configured providers
-    /// serving the same model id, in catalog order after the current one,
-    /// filtered by the daemon model allowlist. Faux-script sessions never
-    /// fail over.
     pub(super) fn failover_candidates(
         &self,
         model: &pa_types::ai::Model,
@@ -140,9 +132,6 @@ impl AgentSessionEngine {
                             {
                                 let mut state = autonomous_state.lock().await;
                                 autonomous_driver.account_message(&mut state, &message);
-                                // Goal accounting: only turns neither errors
-                                // nor aborted spend the budget, only while
-                                // active.
                                 if let Some(handles) = goal_runtime.as_ref() {
                                     if !matches!(
                                         message.stop_reason,
@@ -151,14 +140,7 @@ impl AgentSessionEngine {
                                     ) {
                                         let mut driver = handles.driver.lock().await;
                                         let mut session = handles.session.lock().await;
-                                // The timestamp is the double-counting guard identity (no
-                                // in-process ids).
                                         let message_id = format!("a-{}", message.timestamp);
-                                        // A budget crossing moves the goal to
-                                        // `budget_limited` (the wrapper publishes
-                                        // the `goal_update`; the boundary mints
-                                        // the wrap-up steer); a failed persist
-                                        // only warns.
                                         match driver
                                             .record_assistant_usage(&mut session, &message_id, &message.usage)
                                         {
@@ -218,9 +200,6 @@ impl AgentSessionEngine {
                             AgentEvent::MessageEnd {
                                 message: agent_message,
                             } => {
-                                // Settled messages persist as entries and reach
-                                // clients: every assistant and tool-result
-                                // message.
                                 match agent_message {
                                     pa_agent::types::AgentMessage::Standard(
                                         pa_agent::types::Message::Assistant(_)
@@ -265,9 +244,6 @@ impl AgentSessionEngine {
                                     _ => {}
                                 }
                             }
-                            // The loop-boundary frames: the run-opening frames stay with the
-                            // worker's first run (the `boundary_passed` gate); `turn_end` carries
-                            // the terminal message plus tool results, `agent_end` the whole set.
                             AgentEvent::TurnStart => {
                                 if boundary_passed.load(std::sync::atomic::Ordering::SeqCst) {
                                     let _ = tx.send(EngineEvent::TurnStart);
@@ -369,9 +345,6 @@ impl AgentSessionEngine {
                 return Ok(());
             }
             if first_attempt {
-                // The session lock covers the clone only: holding it across
-                // the turn serialized every client read seam (the 2026-09-22
-                // dogfood failure); the Arc clone keeps reads free.
                 let session = self.session.lock().await.clone();
                 if aborted() {
                     abort_raced_admission.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -390,15 +363,11 @@ impl AgentSessionEngine {
                     );
                 }
                 match &prompt {
-                    // A plain turn admits a user prompt; an injected turn admits the
-                    // custom row itself — ONE representation.
                     TurnPrompt::User {
                         text,
                         images,
                         batch,
                     } => {
-                        // The batched co-delivery rows ride the same admission: one run over
-                        // the primary plus every batched row.
                         let options = pa_core::session_engine::PromptOptions {
                             batch: batch
                                 .iter()
@@ -429,9 +398,6 @@ impl AgentSessionEngine {
         let mut admission_error: Option<anyhow::Error> = None;
         let mut settled = false;
         loop {
-            // Register the abort-notify permit BEFORE checking `aborted()` so
-            // an `abort_in_flight_turn` firing between the check and `select!`
-            // still wakes this loop immediately.
             let abort_wake = self.turn_abort_notify.notified();
             tokio::pin!(abort_wake);
             abort_wake.as_mut().enable();
@@ -478,17 +444,10 @@ impl AgentSessionEngine {
             }
         }
         if aborted_turn && !settled {
-            // The emit callback or an eager turn abort cancelled the turn:
-            // arm the subscriber guard (in case `AgentStart` has not run yet),
-            // stop any already-active run, and wait out its abort path. A
-            // settled admission must not be re-polled (pinned futures panic
-            // after completion).
             abort_armed.store(true, std::sync::atomic::Ordering::SeqCst);
             agent.abort();
             let _ = (&mut admitted).await;
         }
-        // The settled run's tail still holds the aborted assistant row: drain
-        // every queued event.
         while let Ok(event) = rx.try_recv() {
             let _ = emit(event);
         }
@@ -516,7 +475,6 @@ impl AgentSessionEngine {
                 assistant,
             )) = message
             {
-                // A round-trip failure means no usable outcome.
                 if json_round_trip::<_, pa_types::ai::AssistantMessage>(assistant).is_none() {
                     return Ok(TurnOnce::None);
                 }
@@ -558,8 +516,6 @@ impl Drop for TurnSubscription {
     }
 }
 
-/// Wire form of one provider stream event: the event `type` plus the
-/// `delta` when the event carries one.
 fn stream_event_value(event: &pa_agent::stream::AssistantMessageEvent) -> Option<Value> {
     use pa_agent::stream::AssistantMessageEvent;
     let (kind, delta) = match event {
@@ -585,7 +541,6 @@ fn stream_event_value(event: &pa_agent::stream::AssistantMessageEvent) -> Option
     }
 }
 
-/// Wire form of one tool result (the TS tool-execution event payload).
 fn tool_result_wire_value(result: &pa_agent::types::AgentToolResult) -> Value {
     let content: Vec<Value> = result
         .content

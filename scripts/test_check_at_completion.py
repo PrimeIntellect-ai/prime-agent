@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Mock-only evidence guards. Never starts a product binary."""
 import copy
 import unittest
 from unittest.mock import Mock, patch

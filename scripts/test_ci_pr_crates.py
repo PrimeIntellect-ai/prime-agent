@@ -1,24 +1,4 @@
 #!/usr/bin/env python3
-"""Test battery for the PR-files-to-crates mapping (ci.yml's changes job).
-
-The contracts, pinned on real pulls/files-API shapes (the `filename` +
-`previous_filename` rows — the API's own field names, so a field-name
-regression fails safe instead of silently narrowing to nothing):
-  - a crate-only PR maps to those crates and their transitive dependents;
-  - guaranteed-metadata paths (.changes/ fragments) are skipped and logged,
-    and never narrow alone: a crate PR plus a fragment still narrows (to
-    the crate's wave, not the union), a fragment-only PR keeps the full
-    selection;
-  - ANY other non-crate path - and a rename's removed side too - fails
-    safe to the full selection;
-  - an undecidable list (empty input, an empty filename row, the API's
-    3000-file ceiling) fails safe to the full selection, never to an empty
-    selection: a narrowed wave that runs nothing would masquerade as green;
-  - WORKSPACE_DEPS covers every crates/*/Cargo.toml package with all its
-    direct workspace deps, plus only the listed intended over-selection.
-
-Run: python3 scripts/test_ci_pr_crates.py  (or: make shard-gates)
-"""
 
 from __future__ import annotations
 
@@ -39,7 +19,6 @@ import ci_pr_crates  # noqa: E402  (the tool under test)
 MAPPER = SCRIPTS_DIR / "ci_pr_crates.py"
 REPO_ROOT = SCRIPTS_DIR.parent
 
-# Deliberate conservative edges with no Cargo.toml link (over-selecting is safe).
 INTENDED_OVER_SELECTION = {
     "pa-agent": {"pa-ai", "pa-types"},
     "pa-tui": {"pa-core"},
@@ -48,8 +27,6 @@ INTENDED_OVER_SELECTION = {
 
 
 def manifest_direct_workspace_deps(manifest: dict) -> set[str]:
-    """The workspace crates a manifest depends on directly: `path = ...`
-    deps and `workspace = true` deps the root declares with a path."""
     root = tomllib.loads((REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8"))
     workspace_paths = {name for name, spec in root["workspace"]["dependencies"].items()
                        if isinstance(spec, dict) and "path" in spec}
@@ -114,11 +91,6 @@ class TheMappingTestCase(unittest.TestCase):
         self.assertIn("non-crate path .github/workflows/ci.yml", out)
 
     def test_a_changes_fragment_never_defeats_the_narrowing(self):
-        # Every shipped PR carries a `.changes/` fragment: the
-        # changelog-fragment job requires one whenever a shipped path
-        # changes. The fragment is guaranteed metadata (skipped, logged),
-        # so the crate's own wave - units + reverse deps, NOT the union -
-        # still runs.
         rc, out, outputs = run_mapper([
             "crates/pa-daemon/src/main.rs",
             ".changes/daemon-fix.md",
@@ -143,9 +115,6 @@ class TheMappingTestCase(unittest.TestCase):
         self.assertEqual(outputs["scope"], "all")
 
     def test_a_fragment_only_pr_keeps_the_full_selection(self):
-        # Metadata never narrows on its own: with no crate path in the
-        # list the full selection runs (an empty selection would run no
-        # units and masquerade as green).
         rc, out, outputs = run_mapper([".changes/fix.md"])
         self.assertEqual(rc, 0, out)
         self.assertEqual(outputs["crates"], "")
@@ -153,9 +122,6 @@ class TheMappingTestCase(unittest.TestCase):
         self.assertIn("no crate paths in the change list", out)
 
     def test_a_lookalike_prefix_is_not_the_metadata_class(self):
-        # The class key is the `.changes/` DIRECTORY (the trailing
-        # slash), not any name that starts with `.changes`: a sibling
-        # path still fails safe to the full selection.
         rc, out, outputs = run_mapper([
             "crates/pa-core/src/lib.rs",
             ".changes-archive/old.md",
@@ -165,8 +131,6 @@ class TheMappingTestCase(unittest.TestCase):
         self.assertIn("non-crate path .changes-archive/old.md", out)
 
     def test_a_metadata_crate_rename_counts_the_crate_side(self):
-        # A rename between the metadata class and a crate: the crate side
-        # selects, the fragment side is skipped (it can add nothing).
         rc, out, outputs = run_mapper([
             "crates/pa-tui/src/moved.rs\t.changes/old-fragment.md",
         ])
@@ -174,9 +138,6 @@ class TheMappingTestCase(unittest.TestCase):
         self.assertEqual(outputs["crates"], "pa-cli,pa-tui")
 
     def test_the_infrastructural_classes_still_fail_safe(self):
-        # The fail-safe classes the metadata skip must never absorb: the
-        # workflows, CI tooling, vendor/ (the patched crossterm), the
-        # runtime sidecar, workspace-level Cargo files, install scripts.
         for path in [
             ".github/workflows/ci.yml",
             "scripts/ci_test_shard.py",
@@ -196,8 +157,6 @@ class TheMappingTestCase(unittest.TestCase):
                 self.assertIn(f"non-crate path {path}", out)
 
     def test_a_renames_removed_side_counts_too(self):
-        # A rename from a non-crate path INTO a crate: the PR removed the
-        # old path, so the full selection runs.
         rc, out, outputs = run_mapper([
             "crates/pa-cli/src/new.rs\tREADME.md",
         ])
@@ -235,10 +194,6 @@ class TheMappingTestCase(unittest.TestCase):
         self.assertIn("unknown crate pa-future", out)
 
     def test_an_empty_filename_row_fails_safe(self):
-        # The field-name regression the reviewer demanded pinned: a row whose
-        # filename column is empty (e.g. reading `.path` from the files API,
-        # whose field is `filename`) must never narrow the wave to nothing -
-        # the run fails safe to the full selection instead.
         rc, out, outputs = run_mapper([
             "\tcrates/pa-core/src/lib.rs",
             "crates/pa-daemon/src/lib.rs",
@@ -249,8 +204,6 @@ class TheMappingTestCase(unittest.TestCase):
         self.assertIn("empty filename", out)
 
     def test_a_null_field_read_also_fails_safe(self):
-        # jq renders a missing field as the string "null": not a crate path,
-        # so the full selection runs (nothing narrows on a broken column).
         rc, out, outputs = run_mapper([
             "null\tdocs/removed.md",
             "crates/pa-core/src/lib.rs",
@@ -265,8 +218,6 @@ class TheMappingTestCase(unittest.TestCase):
         self.assertEqual(outputs["scope"], "all")
 
     def test_a_whitespace_prefixed_path_is_a_non_crate_path(self):
-        # The fields are read raw: a path with a leading space (or any
-        # non-crate prefix) must never be stripped into a crate mapping.
         rc, out, outputs = run_mapper([
             " crates/pa-core/src/lib.rs",
             "crates/pa-tui/src/lib.rs",

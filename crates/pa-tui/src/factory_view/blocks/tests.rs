@@ -65,7 +65,6 @@ fn draws_boxes_forward_edges_back_edges_and_labels() {
     ] {
         assert!(text.contains(needle), "missing {needle:?}:\n{text}");
     }
-    // Each state's box starts on its own row, top to bottom.
     assert!(
         diagram.node_rows.windows(2).all(|pair| pair[0] < pair[1]),
         "{:?}",
@@ -94,7 +93,6 @@ fn a_join_fans_in_and_a_long_edge_runs_through_the_skipped_layers() {
         text.contains("skip exists"),
         "the guard labels the long edge:\n{text}"
     );
-    // b and c share a layer: their boxes sit on one row.
     let row_of = |id: &str| {
         text.lines()
             .position(|line| line.contains(&format!("│ {id}")))

@@ -1,7 +1,3 @@
-//! The frame compose: the fullscreen frame (top bar, padded transcript
-//! window, dock at the bottom), the inline exit layout, the hardware-
-//! cursor query, and the compose free helpers.
-
 use super::click::{
     self, PickerClickSurface, PickerKind, CHOICE_PICKER_CHROME_ROWS, MODEL_PICKER_CHROME_ROWS,
 };
@@ -174,9 +170,6 @@ impl AgentView {
             .len()
             .min(height.saturating_sub(FULLSCREEN_MIN_TRANSCRIPT_ROWS));
         let cropped = dock.len().saturating_sub(dock_height);
-        // The hardware cursor rides the dock's rows: a front crop removes
-        // the first `cropped` rows, so subtract — or the reported cursor
-        // lands below the editor.
         self.dock_cursor = self
             .dock_cursor
             .map(|(row, col)| (row.saturating_sub(cropped), col));
@@ -190,8 +183,6 @@ impl AgentView {
             .max(FULLSCREEN_MIN_TRANSCRIPT_ROWS.min(height.saturating_sub(top_rows + dock.len())));
         let (window_rows, start) = self.visible_transcript_window(width, window_height);
         self.window_rows = window_height;
-        // The selection restyle diff: only the rows the selection change
-        // touched re-style.
         let window_rows = self.selection_styled_window(window_rows, start);
         let mut frame: Vec<Line> = Vec::with_capacity(height);
         frame.push(pad_row(top, width));
@@ -201,14 +192,10 @@ impl AgentView {
         while frame.len() < height.saturating_sub(dock.len()) {
             frame.push(vec![Span::raw(" ".repeat(width))]);
         }
-        // The click surface's frame scalars: a click's dock row indexes
-        // the un-cropped dock.
         self.click.note_frame(top_rows, frame.len(), cropped);
         for line in dock {
             frame.push(pad_row(line, width));
         }
-        // The hover affordance (operator directive 2026-09-26): the hovered card row brightens,
-        // revalidated against THIS frame's click surface.
         if let Some((row, col)) = self.hover_pos {
             match self.click_target_at(row, col) {
                 Some(
@@ -219,9 +206,6 @@ impl AgentView {
                         apply_hover_affordance(line, &self.theme);
                     }
                 }
-                // The dock's hover affordance (operator directive 2026-09-29): the hovered
-                // segment or tray hint carries the ONE light band; the focused group's
-                // selection band stays.
                 Some(click::ClickAction::OpenDockGroup(_) | click::ClickAction::OpenAgentsView) => {
                     if let Some(region) = self.dock_region_at(row, col) {
                         if let Some(line) = frame.get_mut(row) {
@@ -232,8 +216,6 @@ impl AgentView {
                 _ => self.hover_pos = None,
             }
         }
-        // A paused viewport carries the follow hint over the last window row — only when
-        // following would actually scroll (operator directive 2026-09-26).
         if !self.following && !self.window_shows_tail {
             if let Some(row) = frame.get_mut(window_height) {
                 let key = self
@@ -243,7 +225,6 @@ impl AgentView {
                     .unwrap_or_else(|| "ctrl+shift+down".to_string());
                 let label = format!(" {key} to follow ");
                 *row = composite_follow_hint(row, &label, width);
-                // The hint's row never reads as the content beneath it.
                 self.click.mask_rows(window_height, window_height + 1);
             }
         }
@@ -253,9 +234,6 @@ impl AgentView {
             crate::selection::HEADER_ROWS + self.window_rows,
             width,
         );
-        // The action toasts overlay the transcript window's top rows. The overlay sits out an
-        // in-progress selection drag: releasing over covered text could copy content that was
-        // not visible.
         let now = std::time::Instant::now();
         let toasts: Vec<String> = if self.selection.is_dragging() {
             Vec::new()
@@ -263,9 +241,6 @@ impl AgentView {
             self.toasts.active(now)
         };
         if !toasts.is_empty() {
-            // The action ack renders as the brand-purple pill (the
-            // operator directive): the theme's Accent token flipped onto
-            // the pill's background by REVERSED.
             let style = self
                 .theme
                 .fg_style(crate::theme::ThemeColor::Accent)
@@ -278,8 +253,6 @@ impl AgentView {
                 width,
                 style,
             );
-            // A click on the transient pill must not fire the hidden
-            // row's target.
             let covered = toasts.len().min(window_height);
             self.click.mask_rows(top_rows, top_rows + covered);
         }
@@ -306,8 +279,6 @@ impl AgentView {
         frame
     }
 
-    /// Hardware cursor position within the last composed frame, when the
-    /// editor surface drew the cursor.
     pub fn frame_cursor(&self) -> Option<(usize, usize)> {
         // Every overlay but the `/mcp` view hides the editor's cursor.
         if self
@@ -321,21 +292,14 @@ impl AgentView {
             .map(|(row, col)| (row + 1 + self.window_rows, col))
     }
 
-    /// The inline layout the exit flush paints onto the main screen: the full transcript plus
-    /// the dock, without the fullscreen window. These rows persist in the terminal's native
-    /// scrollback.
     pub fn render_inline_frame(&mut self, width: usize) -> Vec<Line> {
         let mut rows = self.render_transcript(width);
         rows.extend(self.render_dock(width));
-        // The inline layout has no fullscreen window on screen: a click
-        // must never resolve against a dock the terminal does not show.
         self.click.clear();
         rows
     }
 }
 
-/// The hover affordance's row restyle (operator directive 2026-09-26): Muted spans brighten to
-/// the theme's foreground, Dim to Muted.
 fn apply_hover_affordance(row: &mut Line, theme: &crate::theme::Theme) {
     let muted = theme.fg_style(crate::theme::ThemeColor::Muted).fg;
     let dim = theme.fg_style(crate::theme::ThemeColor::Dim).fg;
@@ -351,15 +315,12 @@ fn apply_hover_affordance(row: &mut Line, theme: &crate::theme::Theme) {
 }
 
 pub(super) fn indicator_row(indicator: &str, bg: Style, border: Style, width: usize) -> Line {
-    // The indicator text paints on the editor surface's background too (operator directive
-    // 2026-09-26): the `↑/↓ N more` rows read as part of the prompt bar.
     let mut row: Line = vec![Span::styled(indicator.to_string(), border.patch(bg))];
     let used = str_width(indicator);
     row.push(Span::styled(" ".repeat(width.saturating_sub(used)), bg));
     row
 }
 
-/// Pad a rendered row to the full width (default background).
 pub(super) fn pad_row(line: Line, width: usize) -> Line {
     let used: usize = line.iter().map(|s| str_width(&s.content)).sum();
     let mut out = line;
@@ -369,8 +330,6 @@ pub(super) fn pad_row(line: Line, width: usize) -> Line {
     out
 }
 
-/// Composite the follow hint over one frame row (TS `renderFullscreen`: reversed, centered).
-/// Leading OSC-133 zone markers stay at the row head so the marker plan keeps flagging.
 pub(super) fn composite_follow_hint(row: &Line, label: &str, width: usize) -> Line {
     let label_width = str_width(label);
     let (markers, rest) = crate::osc133::split_leading_markers(row);

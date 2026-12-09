@@ -1,23 +1,4 @@
 #!/usr/bin/env python3
-"""Test battery for the continuous-artifact restamp (the consume route's
-packaging half, release.yml's beta channel).
-
-The beta release consumes the continuous build's artifacts and restamps
-them to the beta version (scripts/release/restamp_continuous.py): no
-rebuild, the built bytes stay the continuous build's. This battery pins the
-restamp's contracts on a SYNTHETIC continuous artifact set built by the
-real assembler (`assemble_artifacts.py --sha`, the exact shape continuous.yml
-uploads), with the security case first: the restamp must refuse anything
-that is not the named commit's continuous build.
-
-The fixture binary mirrors the shipped runtime contract the restamp
-relies on (pa-cli config::version): it prints the version from the
-exe-adjacent `package.json` at runtime, falling back to a compiled-in
-version when the manifest is unreadable — so the livecheck proves the
-version restamp through the same mechanism the update flow reads.
-
-Run: python3 scripts/release/test_restamp.py  (or: make restamp-gates)
-"""
 
 from __future__ import annotations
 
@@ -52,10 +33,6 @@ HOST_ALIAS = TARGET_ALIASES[HOST_TARGET]
 DARWIN_TARGET = "x86_64-apple-darwin"
 DARWIN_ALIAS = TARGET_ALIASES[DARWIN_TARGET]
 
-# The runtime version resolver the shipped binary implements
-# (pa-cli config::version parity: the exe-adjacent package.json wins at
-# runtime; the compiled-in version is the fallback when the manifest is
-# missing or malformed).
 VERSION_RESOLVER_C = r'''#include <stdio.h>
 #include <string.h>
 
@@ -99,9 +76,6 @@ def digest(path: Path) -> str:
 
 
 class ContinuousFixture:
-    """A synthetic continuous artifact set, the exact shape continuous.yml
-    uploads: a real (tiny) ELF with a split-debug decoder, assembled by the
-    real assembler with the commit stamp."""
 
     def __init__(self, root: Path, version: str, sha: str):
         self.root = root
@@ -154,17 +128,12 @@ class ContinuousFixture:
         result = run_cli(ASSEMBLER, args)
         if result.returncode:
             raise AssertionError(result.stderr)
-        # The CI build jobs point --decoder at the dist tree (split_debug
-        # writes it there), so the decoder rides the assembled set; the
-        # fixture mirrors that layout.
         if target.endswith("-unknown-linux-gnu"):
             shutil.copyfile(self.decoder,
                             out_dir / f"prime-agent-{self.version}-{HOST_ALIAS}.debug.gz")
         return out_dir
 
     def artifact_dir(self, out_dir: Path, target: str = HOST_TARGET) -> Path:
-        """The per-target layout continuous.yml uploads (download-artifact
-        places one directory per artifact when a run has more than one)."""
         dist = out_dir / f"artifacts-{target}"
         dist.mkdir()
         archive = out_dir / f"prime-agent-{self.version}-{TARGET_ALIASES[target]}.tar.gz"
@@ -201,7 +170,6 @@ class RestampTestCase(unittest.TestCase):
 
 
 class TheProvenanceCase(RestampTestCase):
-    """The restamp consumes ONLY the named commit's continuous build."""
 
     def test_a_foreign_commit_is_refused(self):
         result, _ = self.restamp(commit="b" * 40, expect=1)
@@ -210,12 +178,10 @@ class TheProvenanceCase(RestampTestCase):
     def test_a_release_build_without_the_continuous_stamp_is_refused(self):
         plain = self.root / "plain-dist"
         plain.mkdir()
-        self.fixture.assemble_into(plain, sha=None)  # a release-shaped set, no package.json
+        self.fixture.assemble_into(plain, sha=None)
         shutil.rmtree(self.incoming / f"artifacts-{HOST_TARGET}")
         shutil.copytree(self.fixture.artifact_dir(plain), self.incoming / f"artifacts-{HOST_TARGET}")
         result, _ = self.restamp(expect=1)
-        # The provenance gate fires first (a release-shaped set carries no
-        # commit row); either refusal names the missing continuous stamp.
         self.assertTrue(
             "not the continuous builds of the commit" in result.stderr
             or "not a continuous build's artifact" in result.stderr,
@@ -231,12 +197,8 @@ class TheProvenanceCase(RestampTestCase):
 
 
 class TheRestampCase(RestampTestCase):
-    """The restamped set is the release shape at the beta version, built
-    bytes unchanged."""
 
     def test_the_continuous_artifact_passes_its_native_livecheck(self):
-        # The continuous matrix now runs this verifier on every native runner
-        # before uploading: exercise its --sha path on the assembled set.
         verified = run_cli(VERIFIER, [
             "--dist-dir", str(self.incoming / f"artifacts-{HOST_TARGET}"),
             "--version", self.fixture.version, "--target", HOST_TARGET,
@@ -261,11 +223,9 @@ class TheRestampCase(RestampTestCase):
                 for line in (target_dir / "SHA256SUMS").read_text().splitlines() if line.strip()}
         decoder_name = f"prime-agent-{version}-{HOST_ALIAS}.debug.gz"
         self.assertEqual(set(sums), {archive.name, decoder_name})
-        # The decoder's bytes are the continuous build's, only renamed.
         old_decoder = self.incoming / f"artifacts-{HOST_TARGET}" / f"prime-agent-9.9.9-{HOST_ALIAS}.debug.gz"
         self.assertEqual(digest(target_dir / decoder_name), digest(old_decoder))
         self.assertEqual(manifest["decoders"][0]["file"], decoder_name)
-        # The inner runtime version manifest is what the update flow reads.
         with tarfile.open(archive) as tar:
             package = json.load(tar.extractfile("package.json"))
         self.assertEqual(package["version"], version)
@@ -276,16 +236,10 @@ class TheRestampCase(RestampTestCase):
         version = "9.9.9-beta.2"
         result, out = self.restamp(version=version)
         self.restamped_assertions(out, version)
-        # The shipped binary reports the beta version through the package.json
-        # the restamp rewrote (config::version parity: the exe-adjacent
-        # manifest wins at runtime), and the promote-side decoder gate passes
-        # on the restamped set — the two integration seams of the consume route.
         self.assertIn(f'"livecheck": "{version}"', result.stdout)
         verify = run_cli(DECODER_VERIFIER, [str(out)])
         self.assertEqual(verify.returncode, 0, verify.stderr)
         self.assertIn("OK", verify.stdout)
-        # The release verifier accepts the restamped shape with its exact
-        # gate set: payload, checksums, manifest, catalog assets, livecheck.
         target_dir = out / f"artifacts-{HOST_TARGET}"
         verified = run_cli(VERIFIER, [
             "--dist-dir", str(target_dir), "--version", version,
@@ -306,14 +260,9 @@ class TheRestampCase(RestampTestCase):
         self.assertNotIn("decoders", manifest)
         sums = (target_dir / "SHA256SUMS").read_text().splitlines()
         self.assertEqual(len(sums), 1)
-        # The foreign-arch set cannot execute on this host: restamp skips its
-        # livecheck; continuous verified it earlier on its native runner.
         self.assertIn('"livecheck": null', result.stdout)
 
     def test_an_escaping_tar_member_is_refused_before_any_write(self):
-        """The tar-slip class: a member named `..`/absolute must never be
-        extracted outside the staging tree (the payload gate runs only
-        after the unpack, so the traversal guard is the unpack's own)."""
         import tarfile
         staging = self.root / "sneak"
         staging.mkdir()
@@ -352,9 +301,6 @@ class TheRestampCase(RestampTestCase):
         self.assertEqual(first_archive, second_archive)
 
     def test_a_foreign_payload_is_refused(self):
-        # Sneak an unexpected top-level file into the set and rebuild the
-        # archive deterministically; the sums stay stale, so this also proves
-        # the integrity gate fires before the payload gate ever matters.
         staging = self.root / "sneak"
         staging.mkdir()
         archive = self.incoming / f"artifacts-{HOST_TARGET}" / f"prime-agent-9.9.9-{HOST_ALIAS}.tar.gz"

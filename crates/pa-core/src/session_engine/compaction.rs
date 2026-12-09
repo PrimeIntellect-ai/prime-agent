@@ -1,7 +1,3 @@
-//! Context compaction: pure decision logic — token estimation, cut
-//! points, summarization prompts. The LLM summarizer call and file-op
-//! details land with the provider integration slice.
-
 use pa_types::session::{AgentMessage, FileEntry};
 use std::fmt::Write as _;
 
@@ -12,23 +8,15 @@ mod threshold_tests;
 pub const DEFAULT_RESERVE_TOKENS: u64 = 16_384;
 pub const DEFAULT_KEEP_RECENT_TOKENS: u64 = 20_000;
 
-/// The percentage of the context window past which a threshold compaction
-/// always fires (guards estimate drift on large windows).
 pub const COMPACT_THRESHOLD_RATIO: f64 = 0.95;
 pub const DEFAULT_THRESHOLD_PERCENT: f64 = COMPACT_THRESHOLD_RATIO * 100.0;
 
-/// The smallest headroom kept under the combined input+output ceiling (the
-/// chars/4 estimate error); `reserve_tokens` raises it when larger.
 pub const COMBINED_LIMIT_HEADROOM_FLOOR: u64 = 4_096;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CompactionSettings {
     pub enabled: bool,
-    /// Requested percentage ceiling; output and reserve headroom can trigger earlier.
     pub threshold_percent: f64,
-    /// Headroom under the combined input+output ceiling (a floor of
-    /// [`COMBINED_LIMIT_HEADROOM_FLOOR`]): combined-limit providers reject
-    /// `input + requested output > contextWindow`.
     pub reserve_tokens: u64,
     pub keep_recent_tokens: u64,
 }
@@ -44,8 +32,6 @@ impl Default for CompactionSettings {
     }
 }
 
-/// Context tokens from usage: `totalTokens` when present, else the sum.
-/// Output counts: the response becomes part of the next prompt.
 #[must_use]
 pub fn calculate_context_tokens(usage: &pa_types::ai::Usage) -> u64 {
     if usage.total_tokens > 0 {
@@ -65,7 +51,6 @@ fn assistant_usage(message: &AgentMessage) -> Option<pa_types::ai::Usage> {
     }
 }
 
-/// Last non-aborted assistant usage from session entries.
 #[must_use]
 pub fn get_last_assistant_usage(entries: &[FileEntry]) -> Option<pa_types::ai::Usage> {
     for entry in entries.iter().rev() {
@@ -78,7 +63,6 @@ pub fn get_last_assistant_usage(entries: &[FileEntry]) -> Option<pa_types::ai::U
     None
 }
 
-/// Chars/4 heuristic token estimate (conservative; overestimates).
 #[must_use]
 pub fn estimate_tokens(message: &AgentMessage) -> u64 {
     let chars = |text: &str| text.chars().count() as u64;
@@ -151,20 +135,13 @@ pub fn estimate_tokens(message: &AgentMessage) -> u64 {
         AgentMessage::BranchSummary(summary) => div4(chars(&summary.summary)),
         AgentMessage::CompactionSummary(summary) => div4(chars(&summary.summary)),
     }
-    .saturating_add(0) // keep type u64
+    .saturating_add(0)
 }
 
 fn div4(chars: u64) -> u64 {
     chars.div_ceil(4)
 }
 
-/// The effective compaction threshold: a retention-floored percentage capped by model safety.
-/// PERCENTAGE: `context_window * threshold_percent / 100` (estimate drift on
-/// large windows). COMBINED-LIMIT: `context_window - max_output_tokens -
-/// max(reserve_tokens, COMBINED_LIMIT_HEADROOM_FLOOR)`: the output budget
-/// must still fit. TS checks only `contextWindow - reserveTokens`; reserving
-/// the output budget is a deliberate Rust-side fix. A non-positive threshold
-/// disables the trigger.
 #[must_use]
 pub fn compaction_threshold(
     context_window: u64,
@@ -177,9 +154,6 @@ pub fn compaction_threshold(
         DEFAULT_THRESHOLD_PERCENT
     };
     let requested = (context_window as f64 * (percent / 100.0)) as u64;
-    // Retained history and both summary passes must fit below the trigger,
-    // otherwise a low percentage re-summarizes the same retained context on
-    // every tool turn. Two reserves cover both summary completion budgets.
     let retention_floor = settings
         .keep_recent_tokens
         .saturating_add(settings.reserve_tokens.saturating_mul(2))
@@ -209,15 +183,6 @@ pub fn should_compact(
     threshold > 0 && context_tokens > threshold
 }
 
-/// The effective requested output budget of the session's next model call:
-/// the per-request default output budget (an explicitly configured
-/// `maxTokens` unchanged; a catalog value `min(model.maxTokens, 32000)`),
-/// plus the thinking budget budget-folding providers (Anthropic/Bedrock
-/// models without adaptive thinking) add on top of it for the session's
-/// reasoning level, capped at the model's declared max output; 0 when the
-/// model declares no max output. The combined input+output ceiling reserves
-/// what the request will actually claim, or a budget-folded request can
-/// overflow while the trigger still says "not due".
 #[must_use]
 pub fn request_output_budget(
     model: &pa_types::ai::Model,
@@ -226,19 +191,12 @@ pub fn request_output_budget(
     pa_ai::effective_request_max_tokens(model, thinking)
 }
 
-/// The message-anchored context estimate: the last valid assistant usage
-/// anchors it, and messages after it add chars/4 estimates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContextTokensEstimate {
     pub tokens: u64,
-    /// The live-message index the estimate anchored on; `None` when the
-    /// context carries no valid assistant usage.
     pub last_usage_index: Option<usize>,
 }
 
-/// Estimate the context tokens: the last valid assistant usage plus
-/// chars/4 estimates for the messages that trail it.
-///
 /// # Panics
 ///
 /// The `expect` cannot fire: the index comes from an `rposition` over
@@ -263,7 +221,6 @@ pub fn estimate_context_tokens(messages: &[AgentMessage]) -> ContextTokensEstima
     }
 }
 
-/// A message's timestamp (millis since the epoch; every role carries one).
 fn message_timestamp(message: &AgentMessage) -> u64 {
     match message {
         AgentMessage::User(user) => user.timestamp,
@@ -276,9 +233,6 @@ fn message_timestamp(message: &AgentMessage) -> u64 {
     }
 }
 
-/// Whether the live context crossed the effective threshold
-/// ([`compaction_threshold`]) and an automatic compaction should run. Usage
-/// from before the newest `CompactionSummary` never re-triggers.
 #[must_use]
 pub fn threshold_compaction_due(
     messages: &[AgentMessage],
@@ -295,17 +249,13 @@ pub fn threshold_compaction_due(
     });
     let estimate = estimate_context_tokens(messages);
     let context_tokens = if let Some(index) = estimate.last_usage_index {
-        // The usage anchor must postdate the latest compaction.
         if compaction_timestamp
             .is_some_and(|timestamp| message_timestamp(&messages[index]) <= timestamp)
         {
             return false;
         }
         estimate.tokens
-    }
-    // No valid usage: the last assistant's raw usage decides; error
-    // turns never trigger.
-    else {
+    } else {
         let Some(AgentMessage::Assistant(assistant)) = messages
             .iter()
             .rev()
@@ -324,8 +274,6 @@ pub fn threshold_compaction_due(
     should_compact(context_tokens, context_window, max_output_tokens, settings)
 }
 
-/// Valid cut point indices: user/assistant/custom/branch/compaction-summary
-/// messages plus `branch_summary` and `custom_message` entries. Never tool results.
 #[must_use]
 pub fn find_valid_cut_points(
     entries: &[FileEntry],
@@ -358,8 +306,6 @@ pub fn find_valid_cut_points(
     cut_points
 }
 
-/// The user/bashExecution message (or branch boundary) starting the turn
-/// containing `entry_index`; None when no turn start exists before it.
 fn find_turn_start_index(
     entries: &[FileEntry],
     entry_index: usize,
@@ -383,13 +329,10 @@ fn find_turn_start_index(
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CutPointResult {
     pub first_kept_entry_index: usize,
-    /// Turn start when splitting mid-turn (None otherwise).
     pub turn_start_index: Option<usize>,
     pub is_split_turn: bool,
 }
 
-/// Find the cut point keeping approximately `keep_recent_tokens`.
-///
 /// # Panics
 ///
 /// The `unwrap` on the last cut point cannot fire: the cut-point list was
@@ -435,7 +378,6 @@ pub fn find_cut_point(
             break;
         }
     }
-    // Walk back to a message or compaction boundary.
     while cut_index > start_index {
         match &entries[cut_index - 1] {
             FileEntry::Compaction { .. } | FileEntry::Message { .. } => break,
@@ -465,23 +407,15 @@ const SUMMARIZATION_PROMPT: &str = "The messages above are a conversation to sum
 
 const KERNEL_PERSIST_SUMMARY_NOTE: &str = "Note: the Python kernel keeps running after this summary — every Python variable, import, and helper you defined stays available. The cells that defined them won't appear above, so record in the summary any names worth remembering so you reuse them instead of redefining them.";
 
-/// A split turn keeps its suffix; this prompt summarizes the cut turn's
-/// prefix for the retained recent work.
 pub const TURN_PREFIX_SUMMARIZATION_PROMPT: &str = "This is the PREFIX of a turn that was too large to keep. The SUFFIX (recent work) is retained.\n\nSummarize the prefix to provide context for the retained suffix:\n\n## Original Request\n[What did the user ask for in this turn?]\n\n## Early Progress\n- [Key decisions and work done in the prefix]\n\n## Outstanding Work\n- [Running subagents, background bash handles, active heartbeats/goal started in the prefix and still in flight; or \"(none)\"]\n\n## Context for Suffix\n- [Information needed to understand the retained recent work]\n\nBe concise. Focus on what's needed to understand the kept suffix.";
 
 const UPDATE_SUMMARIZATION_PROMPT: &str = "The messages above are NEW conversation messages to incorporate into the existing summary provided in <previous-summary> tags.\n\nUpdate the existing structured summary with new information. RULES:\n- PRESERVE all existing information from the previous summary\n- ADD new progress, decisions, and context from the new messages\n- UPDATE the Progress section: move items from \"In Progress\" to \"Done\" when completed\n- UPDATE \"Next Steps\" based on what was accomplished\n- PRESERVE exact file paths, function names, and error messages\n- PRESERVE the Outstanding Work section: update in-flight subagents, background bash handles, heartbeats, and the goal from the new messages\n- If something is no longer relevant, you may remove it\n\nUse this EXACT format:\n\n## Goal\n[Preserve existing goals, add new ones if the task expanded]\n\n## Constraints & Preferences\n- [Preserve existing, add new ones discovered]\n\n## Progress\n### Done\n- [x] [Include previously done items AND newly completed items]\n\n### In Progress\n- [ ] [Current work - update based on progress]\n\n### Blocked\n- [Current blockers - remove if resolved]\n\n## Outstanding Work\n- [Preserve in-flight subagents, background bash handles, heartbeats, and the goal; update statuses from the new messages]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale] (preserve all previous, add new)\n\n## Next Steps\n1. [Update based on current state]\n\n## Critical Context\n- [Preserve important context, add new if needed]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages.";
 
-/// The retry instruction for a summary the output cap cut off: the retry
-/// wire call appends it as one more text block on the summarization request.
 pub(crate) const SHORTER_SUMMARY_INSTRUCTION: &str = "Your previous summary was cut off at the output limit. Write a shorter summary that fits: keep every required section and compress the detail.";
 
-/// The line a twice-capped summary commits behind: the retry's text still
-/// replaces the transcript, so it rides in front of this disclosure.
 pub(crate) const SUMMARY_TRUNCATED_MARKER: &str =
     "[summary truncated: earlier detail may be missing]";
 
-/// The instruction part of the summarization prompt (initial or update
-/// template, user instructions, kernel persistence note).
 #[must_use]
 pub fn build_summarization_prompt(
     custom_instructions: Option<&str>,
@@ -641,7 +575,7 @@ mod tests {
         let messages = vec![
             user_message("turn one", 1),
             assistant_message(1_000, 2),
-            user_message("12345678", 3), // 8 chars -> 2 trailing tokens
+            user_message("12345678", 3),
         ];
         let estimate = estimate_context_tokens(&messages);
         assert_eq!(estimate.last_usage_index, Some(1));
@@ -654,8 +588,6 @@ mod tests {
 
     #[test]
     fn threshold_crosses_the_reserve_headroom() {
-        // 126_010 tokens on a 128k window with a 127_500 reserve leaves
-        // a 500-token combined ceiling — the crossing fires.
         let settings = CompactionSettings {
             threshold_percent: 95.0,
             enabled: true,
@@ -686,9 +618,6 @@ mod tests {
 
     #[test]
     fn threshold_fires_before_a_combined_limit_overflow() {
-        // The live 400 shape: 1_017_457 input tokens under the old trigger
-        // (window - reserve = 1_032_192) but over the combined ceiling once the
-        // 32_000 requested output no longer fits — the new trigger fires first.
         let settings = CompactionSettings::default();
         let messages = vec![
             user_message("live session turn", 1),
@@ -704,9 +633,6 @@ mod tests {
         assert!(!threshold_compaction_due(
             &messages, 1_048_576, 32_000, &settings
         ));
-        // A 64k output budget pushes the combined ceiling below the percentage
-        // one (1_048_576 - 65_536 - 16_384 = 966_656): 970_000 fires on the
-        // combined ceiling alone — under the old reserve line AND 95% of the window.
         let messages = vec![
             user_message("live session turn", 1),
             assistant_message(970_000, 2),
@@ -721,8 +647,6 @@ mod tests {
 
     #[test]
     fn threshold_percentage_ceiling_guards_large_windows() {
-        // Past 95% of a large window the percentage ceiling fires before
-        // the combined ceiling (1_048_576 * 0.95 = 996_147).
         let settings = CompactionSettings::default();
         assert!(should_compact(996_148, 1_048_576, 32_000, &settings));
         assert!(!should_compact(996_000, 1_048_576, 32_000, &settings));
@@ -730,8 +654,6 @@ mod tests {
 
     #[test]
     fn threshold_combined_ceiling_guards_small_windows() {
-        // A 128k window with a 32k output budget: pure 95% (124_518) would under-reserve
-        // — the combined ceiling (131_072 - 32_768 - 16_384 = 81_920) comes first.
         let settings = CompactionSettings::default();
         assert_eq!(compaction_threshold(131_072, 32_768, &settings), 81_920);
         assert!(should_compact(82_000, 131_072, 32_768, &settings));
@@ -740,8 +662,6 @@ mod tests {
 
     #[test]
     fn threshold_headroom_floor_covers_estimate_error() {
-        // A tiny reserve still keeps the 4_096 estimate-error floor:
-        // 131_072 - 32_768 - 4_096 = 94_208 < the 95% ceiling.
         let settings = CompactionSettings {
             threshold_percent: 95.0,
             enabled: true,
@@ -749,8 +669,6 @@ mod tests {
             keep_recent_tokens: 10,
         };
         assert_eq!(compaction_threshold(131_072, 32_768, &settings), 94_208);
-        // An output budget that cannot fit any context disables the
-        // trigger.
         assert_eq!(
             compaction_threshold(128_000, 124_000, &CompactionSettings::default()),
             0
@@ -788,7 +706,7 @@ mod tests {
     #[test]
     fn token_estimation() {
         let user = AgentMessage::User(pa_types::ai::UserMessage {
-            content: pa_types::ai::UserContent::Text("12345678".to_string()), // 8 chars -> 2 tokens
+            content: pa_types::ai::UserContent::Text("12345678".to_string()),
             timestamp: 0,
             rest: serde_json::Map::default(),
         });
@@ -807,7 +725,7 @@ mod tests {
     #[test]
     fn should_compact_threshold() {
         let settings = CompactionSettings::default();
-        assert!(should_compact(120_000, 128_000, 0, &settings)); // > 128k - 16k
+        assert!(should_compact(120_000, 128_000, 0, &settings));
         assert!(!should_compact(100_000, 128_000, 0, &settings));
         let disabled = CompactionSettings {
             enabled: false,
@@ -862,7 +780,6 @@ mod tests {
         assert!(keep_little.first_kept_entry_index > 0);
         assert!(!keep_little.is_split_turn);
 
-        // An assistant-final session cuts mid-turn.
         let assistant_final = vec![
             user_entry("u1", "root", "turn one"),
             assistant_entry("a1", "u1"),

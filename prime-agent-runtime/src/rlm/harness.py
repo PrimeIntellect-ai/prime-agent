@@ -1,11 +1,3 @@
-"""Persistent harness-state helpers for Prime Agent's RLM kernel.
-
-The state model is intentionally small: it records prompt notes, memory,
-skills, subagent specs, and refinement events in the session-local harness
-store by default; pass ``global_=True`` for the cross-session global store.
-Execution still belongs to Prime Agent's TypeScript host and the existing
-``rlm.spawn`` recursion bridge.
-"""
 
 from __future__ import annotations
 
@@ -64,13 +56,6 @@ _CJK_TERM_CHARS = re.compile(
 
 
 def _harness_query_runs(text: str) -> list[str]:
-    """Split lowercase text into word runs.
-
-    Letters, digits, and combining marks of any script share a run;
-    punctuation and symbols end it. Runs break only at CJK boundaries:
-    accented Latin stays whole (naïve) while spacing-free CJK is cut
-    apart from adjacent words it would otherwise swallow (修复login).
-    """
     runs: list[str] = []
     run: list[str] = []
     run_is_cjk = False
@@ -91,31 +76,14 @@ def _harness_query_runs(text: str) -> list[str]:
 
 
 def _harness_query_terms(query: str) -> list[str]:
-    """Tokenize a search query into lowercase substring terms.
-
-    Letters and digits of every script form terms; punctuation and symbols
-    only separate them, so ``worktree?`` never ranks entries by question
-    marks. CJK runs carry no spaces between words, so each run becomes
-    overlapping bigrams: ``修复登录`` yields ``修复``/``复登``/``登录`` and
-    still matches an entry containing ``登录故障``. Each term counts once.
-    Minimum lengths stay below the digest builder's four-character cut
-    because ``search`` tokenizes explicit queries, not mined conversation:
-    three ASCII characters keep real terms (rlm, api, cli), two characters
-    keep short words of other scripts (мир), and single characters are
-    terms only for CJK, where one character is a word.
-    """
     terms: list[str] = []
     seen: set[str] = set()
     for run in _harness_query_runs(query.lower()):
         if _CJK_TERM_CHARS.search(run):
-            # Bigrams keep whitespace-free CJK findable without single
-            # characters matching too loosely.
             candidates = [run[i : i + 2] for i in range(len(run) - 1)] or [run]
         elif run.isascii():
             candidates = [run] if len(run) >= 3 else []
         else:
-            # Other scripts space out words: lone characters match too
-            # broadly, so two characters is the floor.
             candidates = [run] if len(run) >= 2 else []
         for term in candidates:
             if term not in seen:
@@ -134,7 +102,6 @@ def _agent_dir() -> Path:
 
 
 def _require_refinements_enabled() -> None:
-    """Read the host's global-only master switch, without caching it."""
     try:
         document = json.loads((_agent_dir() / "settings.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -237,8 +204,6 @@ _REFINEMENT_FIELDS = {field.name for field in fields(RefinementEvent)}
 
 
 def _validate_python_skill_reference(reference: dict[str, Any] | None, entry_name: str = "") -> dict[str, Any]:
-    # Rejections name the entry so the caller can repair the right skill; the
-    # suffix keeps the historical message text greppable.
     prefix = f"skill entry {entry_name!r} rejected: " if entry_name else ""
 
     def reject(message: str) -> None:
@@ -265,7 +230,6 @@ def _type_name(value: Any) -> str:
 
 
 def _describe_entry(id: Any, title: Any) -> str:
-    """Best available entry name for rejection messages."""
     if isinstance(id, str) and id:
         return id
     if isinstance(title, str) and title:
@@ -295,12 +259,6 @@ def _require_optional_record(kind: str, entry_name: str, field: str, value: Any)
 def _factory_spec_argument(
     dag: Any, machine: Any
 ) -> "tuple[Any, Literal['dag', 'machine']]":
-    """Pick the factory spec payload and its arguments key from the call.
-
-    Supplying both forms at once is an error. A bare ``dag=None,
-    machine=None`` passes ``None`` through in the dag slot so the write-time
-    validation rejects it with the standard wording.
-    """
     if dag is not None and machine is not None:
         raise ValueError("pass either dag or machine, not both")
     if machine is not None:
@@ -309,14 +267,6 @@ def _factory_spec_argument(
 
 
 def _validate_factory_arguments(entry_name: str, arguments: dict[str, Any]) -> None:
-    """Shared-path dry run for every factory write.
-
-    ``create_factory``/``update_factory`` validate their own spec, but a
-    generic ``create``/``update`` (or a refinement edit) writes
-    ``arguments`` directly; an invalid spec must never reach the store
-    through any writer, so the spec found in ``arguments`` is validated
-    here too.
-    """
     dag, machine = arguments.get("dag"), arguments.get("machine")
     if dag is not None and machine is not None:
         raise ValueError(f"factory entry {entry_name!r} rejected: pass either dag or machine, not both")
@@ -343,13 +293,6 @@ def _validate_entry_shape(
     source: Any,
     existing: "HarnessEntry | None",
 ) -> None:
-    """Reject an invalid harness entry before anything is persisted.
-
-    Every create/update/upsert write funnels through here, so a malformed
-    entry (content as a list, title as a number) fails with an actionable
-    error naming the entry and the field instead of being saved and later
-    crashing the host digest that renders every session's system prompt.
-    """
     entry_name = _describe_entry(entry_id, title)
     _require_text(kind, entry_name, "id", entry_id)
     _require_text(kind, entry_name, "title", title)
@@ -361,23 +304,11 @@ def _validate_entry_shape(
     _require_text(kind, entry_name, "source", source)
     if kind == "skill":
         if reference is None:
-            # A new skill without a Python reference is invalid; an update that
-            # omits it preserves the existing reference instead.
             if existing is None:
                 raise ValueError(f"skill entry {entry_name!r} rejected: skill entries require a Python reference")
         else:
             _validate_python_skill_reference(reference, entry_name)
     if kind == "factory":
-        # Every factory writer funnels through here, so the opt-in gate and
-        # the spec dry run cover them all: create_factory validates, and the
-        # generic create/update path (a refinement edit) gets the same
-        # treatment. The gate comes first: while `factory.enabled` is off
-        # (the default) every factory write refuses with the one disabled
-        # message, before any spec work. A
-        # NEW factory requires its spec (an arguments-less factory would
-        # store an unusable entry that run() later rejects); an update that
-        # omits arguments (None) preserves the stored spec and skips
-        # validation, exactly like update_skill treats reference.
         require_factory_enabled()
         if arguments is None and existing is None:
             raise ValueError(
@@ -388,7 +319,6 @@ def _validate_entry_shape(
 
 
 def _validate_refinement_event(trigger: Any, changes: Any, *, evidence: Any, outcome: Any) -> None:
-    """Reject a refinement event whose persisted shape would break the digest."""
     if not isinstance(trigger, str) or not trigger:
         raise ValueError(f"refinement event rejected: trigger must be a non-empty string, got {_type_name(trigger)}")
     if isinstance(changes, str):
@@ -418,8 +348,6 @@ class HarnessState:
         scope: HarnessScope = "local",
         local_write_error: str | None = None,
     ):
-        # in_memory mode never resolves or touches a path. It is the safe fallback when
-        # path resolution itself fails, so constructing it cannot re-raise that error.
         if in_memory:
             self.file_path: Path | None = None
         else:
@@ -429,19 +357,12 @@ class HarnessState:
                 else _state_file(global_=(scope == "global"))
             )
         self.scope: HarnessScope = scope
-        # When set, local mutations raise instead of vanishing into a volatile
-        # store; reads and global_=True delegation keep working.
         self._local_write_error = local_write_error
         self.entries: dict[HarnessKind, dict[str, HarnessEntry]] = {kind: {} for kind in _KINDS}
         self.refinements: list[RefinementEvent] = []
         self._global_target_state_dir: Path | None = None
-        # (mtime, size) of the file as of the last load/save, used to detect
-        # out-of-process writes (e.g. the host `/refine` command) and avoid
-        # clobbering them.
         self._loaded_signature: tuple[int, int] | None = None
         self._held_lock: tuple[Path, str] | None = None
-        # The proxy's empty fallback must remain constructible for kernel API
-        # introspection while disabled; every actual read/write still checks the gate.
         if not in_memory:
             self.load()
 
@@ -452,11 +373,6 @@ class HarnessState:
             raise RuntimeError(self._local_write_error)
 
     def _disk_signature(self) -> tuple[int, int] | None:
-        """Cheap on-disk change marker: (mtime_ns, size) of the state file.
-
-        Size joins the mtime so a same-tick rewrite on a coarse-resolution
-        filesystem is still noticed when its length differs.
-        """
         if self.file_path is None:
             return None
         try:
@@ -466,14 +382,6 @@ class HarnessState:
         return (info.st_mtime_ns, info.st_size)
 
     def _sync_from_disk(self) -> None:
-        """Reload if another process rewrote the state file since we last touched it.
-
-        The kernel keeps a long-lived ``HarnessState`` in memory while the host
-        ``/refine`` command rewrites the same file from a separate process. Without
-        this guard the next in-kernel ``save()`` would overwrite host edits with a
-        stale snapshot. We re-read whenever the on-disk signature (mtime and size)
-        no longer matches the one recorded at our last load/save.
-        """
         _require_refinements_enabled()
         if self._disk_signature() != self._loaded_signature:
             self.load()
@@ -565,8 +473,6 @@ class HarnessState:
             with self.file_path.open("r", encoding="utf-8") as f:
                 data = json.load(f)
         except (OSError, ValueError):
-            # A corrupt or unreadable state file must not crash the kernel or block
-            # refinement. Treat it as empty; the next save() rewrites it cleanly.
             data = {}
         # json.load returns non-dict types for valid JSON like `null`, `[]`, or a bare
         # string; coerce those to an empty object before attribute access.
@@ -645,7 +551,6 @@ class HarnessState:
     def save(self) -> "HarnessState":
         _require_refinements_enabled()
         if self.file_path is None:
-            # in_memory fallback: nothing to persist.
             return self
         if self._held_lock is None:
             raise RuntimeError("harness state lock not acquired")
@@ -658,7 +563,6 @@ class HarnessState:
             },
             "refinements": [asdict(event) for event in self.refinements],
         }
-        # Atomic replace on the real file: aliases survive, readers never see a torn file.
         target_path = Path(os.path.realpath(self.file_path))
         temp_path = target_path.with_name(f"{target_path.name}.{os.getpid()}.{uuid4().hex}.tmp")
         try:
@@ -748,17 +652,9 @@ class HarnessState:
         metadata: dict[str, Any] | None = None,
         source: str = "agent",
     ) -> HarnessEntry:
-        # Caller is responsible for syncing from disk first. create()/update() sync
-        # once and then call this directly so their existence check and the write are
-        # not separated by a second reload (which could turn create-or-fail into a
-        # silent update).
         if kind not in self.entries:
             raise ValueError(f"unknown harness kind {kind!r}; expected one of {_KINDS}")
 
-        # Guard before the id slug and the dict lookup: a non-string title or a
-        # non-string id (falsy ids included, which the slug fallback would
-        # silently collapse) must fail with a clear rejection, not an
-        # AttributeError inside slug normalization or a TypeError from the lookup.
         _require_text(kind, _describe_entry(id, title), "title", title)
         if id is not None:
             _require_text(kind, _describe_entry(id, title), "id", id)
@@ -779,18 +675,11 @@ class HarnessState:
         if existing:
             existing.title = title
             existing.content = content
-            # Preserve path/reference/arguments/metadata when the caller omits them
-            # (None) so updating only an entry's title or content does not reset its
-            # grouping path or wipe a skill's reference/argument contract. An explicit
-            # value (including {}) still overwrites.
             if path is not None:
                 existing.path = path
             if reference is not None:
                 existing.reference = dict(reference)
             if arguments is not None:
-                # Factory specs are deep-copied: the nested dag/machine object
-                # is caller-owned, and a later mutation must never change the
-                # stored (validated) spec without a write-time dry run.
                 existing.arguments = copy.deepcopy(arguments) if kind == "factory" else dict(arguments)
             if metadata is not None:
                 existing.metadata = dict(metadata)
@@ -1044,9 +933,6 @@ class HarnessState:
         global_: bool = False,
         **kwargs: Any,
     ) -> HarnessEntry:
-        # Only validate a reference when one is supplied; omitting it preserves the
-        # existing reference (see _upsert) rather than forcing every title/content-only
-        # update to re-send the full Python reference.
         validated_reference = (
             _validate_python_skill_reference(reference, _describe_entry(id, title)) if reference is not None else None
         )
@@ -1108,13 +994,7 @@ class HarnessState:
         global_: bool = False,
         **kwargs: Any,
     ) -> HarnessEntry:
-        # The opt-in gate precedes the dry run, so a disabled factory
-        # refuses with the one disabled message whatever the spec looks like.
         require_factory_enabled()
-        # Write-time dry run: an invalid spec (either form) never reaches the
-        # store. The spec is deep-copied before storing: mutating the caller's
-        # dict after creation must not change the live entry (a later update
-        # that omits both forms would preserve the mutated, unvalidated spec).
         spec, key = _factory_spec_argument(dag, machine)
         errors = check_factory_spec(spec)
         if errors:
@@ -1144,13 +1024,7 @@ class HarnessState:
         global_: bool = False,
         **kwargs: Any,
     ) -> HarnessEntry:
-        # The opt-in gate precedes the spec and existence checks, so a
-        # disabled factory refuses with the one disabled message whatever the
-        # update carries.
         require_factory_enabled()
-        # Only validate a spec when one is supplied; omitting both preserves the
-        # stored arguments (see _upsert) rather than forcing every title/content
-        # update to re-send the full spec, exactly like update_skill treats reference.
         if dag is not None or machine is not None:
             spec, key = _factory_spec_argument(dag, machine)
             errors = check_factory_spec(spec)
@@ -1309,9 +1183,6 @@ class HarnessState:
 
         entries = self.list(kind, **kwargs) if kind is not None else self.list(None, **kwargs)
 
-        # Document frequency per term over the ranked corpus: a term in
-        # every entry weighs log(2), a term in one entry of N weighs
-        # log(1 + N), so rare distinctive terms outrank ubiquitous ones.
         matches: dict[str, int] = {term: 0 for term in terms}
         for entry in entries:
             title = entry.title.lower()
@@ -1373,11 +1244,6 @@ def get_harness_state(
     state = _state_cache.get(cache_key)
     if state is None:
         state = HarnessState(file_path, scope=scope)
-        # Recorded at construction only: an instance created from env defaults must
-        # keep targeting RLM_GLOBAL_HARNESS_STATE_DIR even when a later explicit
-        # state_dir call aliases the same local file. An explicit dir that merely
-        # aliases the env resolution must not sandbox later global_=True writes
-        # either, so pin only when the explicit dir actually diverges.
         if state_dir is not None:
             try:
                 env_file: Path | None = _state_file(global_=global_)

@@ -19,7 +19,6 @@ _EOF = object()
 
 
 class ReplProcess:
-    """Drives one `python -m rlm.repl` subprocess over the JSON-lines protocol."""
 
     def __init__(self, env: dict[str, str] | None = None) -> None:
         env = {
@@ -46,7 +45,7 @@ class ReplProcess:
             for line in self.proc.stdout:
                 self._lines.put(line)
         except ValueError:
-            pass  # stdout closed by close() while the thread was blocked on it
+            pass
         self._lines.put(_EOF)
 
     def read_event(self, timeout: float = 30.0) -> dict:
@@ -145,7 +144,6 @@ class ReplTest(unittest.TestCase):
 
     def test_bash_activity_is_available_while_cell_is_running(self):
         self.repl.send({"type": "execute", "id": "cell", "code": "from rlm import bash\nimport asyncio\nh = bash('echo ready; sleep 20'); await asyncio.sleep(20)"})
-        # Wait for the activity start display before requesting list.
         while True:
             event = self.repl.read_event()
             data = event.get("data", {}).get("application/vnd.prime-agent.bash-activity+json")
@@ -156,9 +154,6 @@ class ReplTest(unittest.TestCase):
         listed = self.repl.until_done("list")[-1]
         self.assertEqual(listed["status"], "ok")
         self.assertEqual(next(row for row in listed["activities"] if row["id"] == activity_id)["status"], "running")
-        # The tail can race the child's first output flush: poll the
-        # bounded tail until the marker lands (the handle's own test does
-        # the same wait).
         deadline = time.time() + 10
         tail = {}
         while time.time() < deadline:
@@ -185,13 +180,10 @@ class ReplTest(unittest.TestCase):
     def test_factory_activity_is_available_while_cell_is_running(self):
         repl = self.enabled_factory_repl()
         repl.send({"type": "execute", "id": "cell", "code": "import asyncio\nawait asyncio.sleep(20)"})
-        # The factory graph answers out of band while the cell runs: no
-        # live runs exist yet, so the graph action lists the empty registry.
         repl.send({"type": "factory_activity", "id": "g", "action": "graph"})
         listed = repl.until_done("g")[-1]
         self.assertEqual(listed["status"], "ok")
         self.assertEqual(listed["result"]["runs"], [])
-        # unknown-run watch answers with the error reply (not a hang)
         repl.send({"type": "factory_activity", "id": "w", "action": "watch", "runId": "nope", "timeoutMs": 100})
         missing = repl.until_done("w")[-1]
         self.assertEqual(missing["status"], "error")
@@ -220,7 +212,6 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(self.ready_event["protocol"], 3)
         major, minor = sys.version_info[:2]
         self.assertTrue(self.ready_event["python"].startswith(f"{major}.{minor}."))
-        # Loose bound for loaded CI machines; still catches an order-of-magnitude regression.
         print(f"\n[startup] spawn -> ready: {self.ready_ms:.0f} ms")
         self.assertLess(self.ready_ms, 500)
 
@@ -255,7 +246,6 @@ class ReplTest(unittest.TestCase):
         self.assertIn("fd-out", out)
         self.assertIn("py-err", err)
         self.assertIn("fd-err", err)
-        # Python-level writes carry the cell id; raw fd bytes are never attributed.
         for event in events:
             if event.get("event") not in ("stdout", "stderr"):
                 continue
@@ -263,7 +253,6 @@ class ReplTest(unittest.TestCase):
                 self.assertEqual(event["id"], "io")
             if "fd-" in event["text"]:
                 self.assertIsNone(event["id"])
-        # done arrives last, after every byte the cell wrote.
         self.assertEqual(events[-1]["event"], "done")
 
     def test_top_level_await(self):
@@ -305,11 +294,8 @@ class ReplTest(unittest.TestCase):
             )
             events = self.repl.execute("late", code)
             self.assertEqual(one(events, "done")["status"], "ok")
-            # `done` is the last event carrying this cell's id.
             tagged = [e for e in events if e.get("id") == "late"]
             self.assertEqual(tagged[-1]["event"], "done")
-            # Release the background writer only after `done` was observed; its
-            # between-cell output must be emitted with a null id.
             with open(trigger, "w"):
                 pass
             deadline = time.monotonic() + 5
@@ -327,8 +313,6 @@ class ReplTest(unittest.TestCase):
                 self.assertIsNone(event.get("id"))
 
     def test_background_thread_and_fd_output_during_later_cell_is_null(self):
-        # Cross-cell misattribution repro: a thread and a direct fd write from
-        # cell1 land while cell2 runs; neither may carry cell2's id.
         code = "\n".join(
             [
                 "import os, threading, time",
@@ -346,7 +330,6 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(one(events, "done")["status"], "ok")
         events = self.repl.execute("cell2", "import time\ntime.sleep(1.2)")
         self.assertEqual(one(events, "done")["status"], "ok")
-        # The SECRET lines may land during cell2 or right after; scan until both seen.
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             text = stream_text(events, "stdout")
@@ -383,8 +366,6 @@ class ReplTest(unittest.TestCase):
         self.assertNotIn("€", stream_text(second, "stdout"))
 
     def test_hostile_deeply_nested_json_line_does_not_kill_reader(self):
-        # json.loads raises RecursionError on pathological nesting; the reader
-        # thread must survive and keep serving.
         self.repl.send_raw("[" * 100_000)
         error = self.repl.read_event()
         self.assertEqual(error["event"], "error")
@@ -413,7 +394,6 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(error["event"], "error")
         self.assertEqual(error["ename"], "ProtocolError")
         self.assertIn("duplicate", error["evalue"])
-        # The original request is unaffected and its targeted interrupt still lands.
         self.repl.send({"type": "interrupt", "id": "dup"})
         events = self.repl.until_done("dup")
         self.assertEqual(one(events, "error")["ename"], "KeyboardInterrupt")
@@ -423,8 +403,6 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(one(follow, "result")["text"], "2")
 
     def test_large_buffer_write_survives_short_pipe_writes(self):
-        # 256 KiB exceeds the 64 KiB pipe capacity; the binary proxy must loop
-        # until every byte is written.
         code = "\n".join(
             [
                 "import sys",
@@ -439,16 +417,12 @@ class ReplTest(unittest.TestCase):
             e["text"] for e in events if e.get("event") == "stdout" and e.get("id") is None
         )
         self.assertEqual(raw.count("x"), 262144)
-        # Cross-channel ordering is not guaranteed: raw x-chunks may interleave
-        # between print()'s tagged fragments, so join only the tagged channel.
         tagged = "".join(
             e["text"] for e in events if e.get("event") == "stdout" and e.get("id") == "bigbuf"
         )
         self.assertIn("wrote 262144", tagged)
 
     def test_interrupt_without_pthread_kill_cancels_awaited_cell(self):
-        # Windows fallback seam: with pthread_kill absent the reader cancels
-        # the active task on the loop; an await-suspended cell still interrupts.
         code = "\n".join(
             [
                 "import signal",
@@ -467,9 +441,6 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(one(events, "done")["status"], "error")
 
     def test_interrupt_without_pthread_kill_breaks_sync_cell_and_recovers(self):
-        # Windows fallback seam: without signal.pthread_kill, _thread.interrupt_main()
-        # must still break a pure-Python synchronous loop via _sigint_handler and
-        # leave the kernel ready for subsequent cells.
         code = "\n".join(
             [
                 "import signal, time",
@@ -503,8 +474,6 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(one(follow, "result")["text"], "2")
 
     def test_interrupt_without_pthread_kill_breaks_finishing_repr(self):
-        # Windows fallback seam: finishing-phase repr runs synchronously on the
-        # main thread and must also break via _thread.interrupt_main().
         code = "\n".join(
             [
                 "import signal, time",
@@ -541,8 +510,6 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(one(follow, "result")["text"], "42")
 
     def test_stdout_buffer_write_works_and_surfaces_as_null(self):
-        # Libraries write bytes via sys.stdout.buffer; the tagged writer must
-        # expose a working buffer whose bytes surface (null-attributed) before done.
         events = self.repl.execute(
             "bufw", "import sys\nsys.stdout.buffer.write(b'buffer-bytes\\n')\nsys.stdout.buffer.flush()"
         )
@@ -552,7 +519,6 @@ class ReplTest(unittest.TestCase):
         self.assertLess(events.index(buffered), events.index(one(events, "done")))
 
     def test_stdout_buffer_write_rejects_int(self):
-        # A real stdout.buffer raises TypeError for ints; bytes(5) would emit five NULs.
         events = self.repl.execute("bufint", "import sys\nsys.stdout.buffer.write(5)")
         self.assertEqual(one(events, "error")["ename"], "TypeError")
         self.assertEqual(one(events, "done")["status"], "error")
@@ -574,8 +540,6 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(late["id"], "spawn")
 
     def test_interrupted_await_bash_leaves_no_side_effects(self):
-        # One-shot `await bash(...)` (the %%bash-rewrite pattern) must not leak
-        # the command past an interrupt.
         with tempfile.TemporaryDirectory() as tmp:
             marker = os.path.join(tmp, "marker")
             code = f"from rlm import bash\nr = await bash('sleep 1.5 && touch {marker}')"
@@ -590,8 +554,6 @@ class ReplTest(unittest.TestCase):
             self.assertFalse(os.path.exists(marker))
 
     def test_interrupted_await_inside_bounded_window_still_kills(self):
-        # The bounded wait observes an interrupt instead of abandoning on it:
-        # inside the window the owned await keeps its kill-on-cancel contract.
         with tempfile.TemporaryDirectory() as tmp:
             marker = os.path.join(tmp, "marker")
             code = "\n".join(
@@ -619,7 +581,6 @@ class ReplTest(unittest.TestCase):
 
     def _interrupt_after_running(self, rid: str, code: str) -> list[dict]:
         self.repl.send({"type": "execute", "id": rid, "code": code})
-        # Give the cell time to enter its blocking region before interrupting.
         time.sleep(0.4)
         self.repl.send({"type": "interrupt"})
         return self.repl.until_done(rid)
@@ -636,7 +597,6 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(one(follow, "result")["text"], "2")
 
     def test_interrupt_survives_cell_rebinding_sigint(self):
-        # A cell that ignores SIGINT must not break protocol interrupts for later cells.
         events = self.repl.execute(
             "rebind", "import signal\nsignal.signal(signal.SIGINT, signal.SIG_IGN)"
         )
@@ -673,8 +633,6 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(one(follow, "result")["text"], "6")
 
     def test_interrupt_await_with_loop_hogging_background_task(self):
-        # A sync-blocked background task hogs the only thread; the interrupt kills it
-        # so the foreground cancel can take effect.
         code = "\n".join(
             [
                 "import asyncio, time",
@@ -708,13 +666,10 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(one(follow, "result")["text"], "10")
 
     def test_stale_target_from_finished_interrupt_ignores_later_sigint_on_reused_id(self):
-        # A targeted interrupt completes "reuse"; a later request reusing the id
-        # must not be cancelled by a delayed/external SIGINT that only matches
-        # the stale target of the finished request.
         events = self._interrupt_after_running("reuse", "import time\nwhile True:\n    time.sleep(0.05)")
         self.assertEqual(one(events, "error")["ename"], "KeyboardInterrupt")
         self.repl.send({"type": "execute", "id": "reuse", "code": "import time\ntime.sleep(1.5)\nprint('survived')"})
-        time.sleep(0.4)  # let the cell enter its sleep before the stray SIGINT
+        time.sleep(0.4)
         os.kill(self.repl.proc.pid, signal.SIGINT)
         events = self.repl.until_done("reuse")
         self.assertIsNone(one(events, "error"))
@@ -722,8 +677,6 @@ class ReplTest(unittest.TestCase):
         self.assertIn("survived", stream_text(events, "stdout"))
 
     def test_interrupt_during_slow_repr_cancels_finishing_request(self):
-        # The cell body finishes instantly; the interrupt lands while the
-        # trailing-expression repr is sleeping (post-run finishing window).
         code = "\n".join(
             [
                 "import time",
@@ -785,7 +738,7 @@ class ReplTest(unittest.TestCase):
             self.assertNotIn("asyncio", done["saved"])
             self.assertEqual(
                 sorted(os.listdir(tmp)), ["kernel-state.dill", "kernel-state.json"]
-            )  # no temp files survive a successful commit
+            )
             with open(manifest_path) as fh:
                 manifest = json.load(fh)
             self.assertEqual(manifest["version"], 1)
@@ -806,10 +759,6 @@ class ReplTest(unittest.TestCase):
             self.assertEqual(fresh.shutdown(), 0)
 
     def test_snapshot_skips_off_cell_bash_handles(self):
-        # A handle created outside any cell (here: a plain thread) carries no
-        # unpicklable cell-task reference, so dill would happily persist its
-        # pipe fds; restoring a saved fd number reopens (and closes) it in the
-        # new kernel, killing whatever owns the fd there.
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "kernel-state.dill")
             manifest_path = os.path.join(tmp, "kernel-state.json")
@@ -839,9 +788,6 @@ class ReplTest(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "pickled raw fd numbers are a POSIX landmine")
     def test_restore_refuses_to_reopen_pickled_raw_fds(self):
-        # dill serializes a pipe-backed file as its raw fd NUMBER; restoring a
-        # saved closed one reopens that number in the new kernel and closes it
-        # again, killing whatever owns the fd now (the event loop's self-pipe).
         import dill
 
         sys.path.insert(0, SRC)
@@ -851,9 +797,6 @@ class ReplTest(unittest.TestCase):
         fresh = ReplProcess()
         self.addCleanup(fresh.close)
         fresh.ready()
-        # The loop's self-pipe READ end is the wakeup fd the selector waits on:
-        # reopening its number from a snapshot and closing it parks the kernel
-        # in select forever (nothing left can wake the loop).
         events = fresh.execute(
             "fd", "import asyncio\nasyncio.get_running_loop()._ssock.fileno()"
         )
@@ -861,8 +804,6 @@ class ReplTest(unittest.TestCase):
 
         class Landmine:
             def __reduce__(self):
-                # The exact reconstructor dill saves for a closed pipe-backed
-                # file: name is the fd NUMBER.
                 return (dill._dill._create_filehandle, (fd, "rb", 0, True, open, False, 0, b""))
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -884,10 +825,6 @@ class ReplTest(unittest.TestCase):
             failed = {entry["name"]: entry["reason"] for entry in done["failed"]}
             self.assertIn(f"refusing to reopen raw file descriptor {fd}", failed["boom"])
             self.assertEqual(done["restored"], ["keep"])
-            # The bare await parks the loop with no timer of its own: only a
-            # live self-pipe wakeup can resolve it, and if the guard regressed
-            # the request would never be served at all (the harness's read
-            # timeout bounds that failure).
             probe = (
                 "import asyncio, threading\n"
                 "loop = asyncio.get_running_loop()\n"
@@ -901,9 +838,6 @@ class ReplTest(unittest.TestCase):
             self.assertEqual(one(events, "result")["text"], "'woken'")
 
     def test_restore_never_reopens_pickled_file_handles(self):
-        # dill saves a file object as (name, mode) and its revival reopens the
-        # path with that mode: "w" truncated the user's file on every restore
-        # even when the handle was closed (discussion #3085).
         sys.path.insert(0, SRC)
         self.addCleanup(sys.path.remove, SRC)
         from rlm import repl as repl_module
@@ -914,7 +848,6 @@ class ReplTest(unittest.TestCase):
             handle.close()
             with open(target, "w") as fh:
                 fh.write("precious")
-            # A handle nested in a container takes the same reconstructor.
             ns = {"handle": handle, "nested": {"inner": [handle]}}
             path = os.path.join(tmp, "state", "kernel-state.dill")
             manifest_path = os.path.join(tmp, "state", "kernel-state.json")
@@ -941,8 +874,6 @@ class ReplTest(unittest.TestCase):
                     call()
 
     def test_stdin_eof_flushes_final_snapshot(self):
-        # Host death (EOF, no shutdown request) must persist the namespace
-        # tail that postdates the last explicit snapshot.
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "kernel-state.dill")
             manifest_path = os.path.join(tmp, "kernel-state.json")
@@ -983,9 +914,6 @@ class ReplTest(unittest.TestCase):
             self.assertEqual(one(events, "result")["text"], "42")
 
     def test_stdin_eof_without_prior_snapshot_keeps_payload(self):
-        # Until this process committed a snapshot of its own, an EOF must
-        # not overwrite the on-disk payload with a namespace the host never
-        # considered durable (e.g. a restore that failed to run).
         import dill
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -1029,7 +957,6 @@ class ReplTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "state.dill")
             self.repl.execute("fn1", "G = 1\ndef reader():\n    return G\ndef prober():\n    return late")
-            # priv.__globals__ is the private exec dict pn, not ns: drives backfill.
             self.repl.execute("fn0", "exec('SECRET = 42\\ndef priv():\\n    return SECRET', pn:={'__name__': '__main__'})\npriv = pn['priv']")
             self.repl.send({"type": "snapshot", "id": "fn2", "path": path, "manifest_path": os.path.join(tmp, "state.json")})
             self.repl.send({"type": "restore", "id": "fn3", "path": path})
@@ -1042,7 +969,6 @@ class ReplTest(unittest.TestCase):
             self.assertEqual(one(events, "result")["text"], "42")
 
     def test_restore_revives_partial_wrapped_functions_pr2471(self):
-        # dill revives a partial's wrapped __main__ function with frozen globals.
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "state.dill")
             self.repl.execute("pt1", "import functools\nG = 1\ndef base():\n    return G\nwrapped = functools.partial(base)")
@@ -1113,19 +1039,12 @@ class ReplTest(unittest.TestCase):
             "p = functools.partial(base)\np.self = p\nq = functools.partial(base)\nr = functools.partial(base)\nq.peer = r\nr.peer = q"
         )
         self._snapshot_restore("sp", code, self.enterContext(tempfile.TemporaryDirectory()))
-        # Cross-record identity is the documented per-record aliasing limit
-        # (each record unpickles independently); the cycle guarantees are:
-        # no RecursionError, the self-cycle identity within one record, and
-        # live globals through the revived peers.
         events = self.repl.execute("sp4", "G = 2\n(p(), p.self is p, q.peer(), r.peer())")
         self.assertEqual(one(events, "result")["text"], "(2, True, 2, 2)")
 
     def test_restore_revives_function_dictionary_keys_pr2471(self):
         code = "G = 1\ndef reader():\n    return G\ntable = {reader: 'v'}"
         self._snapshot_restore("dk", code, self.enterContext(tempfile.TemporaryDirectory()))
-        # The revived key observes live globals and keeps the dict usable;
-        # identity with the separately-restored `reader` name is the
-        # documented per-record aliasing limit.
         events = self.repl.execute(
             "dk4", "G = 2\nk = next(iter(table))\n(k(), table[k])"
         )
@@ -1148,8 +1067,6 @@ class ReplTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "kernel-state.dill")
             manifest_path = os.path.join(tmp, "kernel-state.json")
-            # A lone surrogate cannot ride a source literal (compile rejects
-            # it); runtime-constructed keys are the reachable path.
             self.repl.execute("sg1", "globals()[chr(0xD800)] = 1\nkeep = 2")
             self.repl.send({"type": "snapshot", "id": "sg2", "path": path, "manifest_path": manifest_path})
             done = one(self.repl.until_done("sg2"), "done")
@@ -1182,7 +1099,6 @@ class ReplTest(unittest.TestCase):
             self.assertEqual(one(events, "result")["text"], "False")
 
     def test_prune_measures_the_current_value_2478(self):
-        # Redefinition or in-place shrink after an oversized skip: prune must re-measure.
         for cell in ("def big(): pass", "big.clear()"):
             with self.subTest(cell=cell):
                 with tempfile.TemporaryDirectory() as tmp:
@@ -1234,8 +1150,6 @@ class ReplTest(unittest.TestCase):
             self.assertEqual(display["id"], f"emit{i}")
 
     def test_emit_nan_payload_errors_in_cell_and_keeps_framing(self):
-        # NaN would serialize as non-JSON text and tear protocol framing;
-        # emit() must raise in the caller's cell instead.
         code = "from rlm.repl import emit\nemit({'application/json': float('nan')})"
         events = self.repl.execute("emit-nan", code)
         self.assertEqual(one(events, "error")["ename"], "ValueError")
@@ -1276,7 +1190,6 @@ class ReplTest(unittest.TestCase):
         )
         pid = int(one(events, "result")["text"])
         self.assertEqual(self.repl.shutdown(), 0)
-        # Shutdown kills live bash process groups; the sleep must be gone.
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             try:
@@ -1318,9 +1231,6 @@ class ReplTest(unittest.TestCase):
         self.assertIn("detached", one(inspected, "result")["text"])
 
     def test_degraded_await_in_creating_cell_still_sends_bash_completion(self):
-        # A bounded await that degrades inside the creating cell must count as
-        # neither awaited nor consumed, or the [bash-done] notice (the only
-        # wake-up) would never fire.
         code = "\n".join(
             [
                 "import os, rlm",
@@ -1359,8 +1269,6 @@ class ReplTest(unittest.TestCase):
                 "from rlm import bash",
                 "handle = bash('sleep 2.5')",
                 "snapshot = await handle",
-                # Liveness is live through the handle (T-0328), so it must be
-                # read before the cleanup kill reaps the group.
                 "state = (snapshot.running, snapshot.duration < 2.2)",
                 "handle.kill(grace=0.1)",
                 "state",
@@ -1370,8 +1278,6 @@ class ReplTest(unittest.TestCase):
         events: list[dict] = []
         request = wait_for_host_request(self.repl, events)
         self.assertEqual(request["data"], {"type": "rlm.active_subagent_count"})
-        # Delay past the old 0.1s cap to prove slow replies under heavy fan-out
-        # are awaited directly rather than silently falling back to 0 subagents.
         time.sleep(0.2)
         self.repl.send(
             {"type": "host_reply", "id": request["id"], "data": {"status": "ok", "result": {"count": 16}}}
@@ -1380,9 +1286,6 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(one(events, "result")["text"], "(True, True)")
 
     def test_degraded_await_of_a_persistent_shell_keeps_it_running_to_its_notice(self):
-        # The yield window and persistent= compose: the persistent handle's await
-        # degrades like any handle's, and the shell (never owned by an await)
-        # runs on to its [bash-done] notice.
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         repl = ReplProcess(
@@ -1436,15 +1339,12 @@ class ReplTest(unittest.TestCase):
                 reply_ok(self.repl, notice)
                 read = self.repl.execute(f"withdraw-{label}-read", read_code)
                 self.assertIn(f"withdrawn-{label}", one(read, "result")["text"])
-                # The withdrawal must ship ahead of the reading cell's done, or the
-                # notice is delivered as a stale turn-boundary notice instead.
                 kinds = [event.get("event") for event in read]
                 self.assertLess(kinds.index("host_request"), kinds.index("done"))
                 request = wait_for_host_request(self.repl, read)
                 self.assertEqual(
                     request["data"], {"type": "bash.consumed", "pid": pid, "command": command}
                 )
-                # Old host: the error reply is dropped silently and the withdrawal never repeats.
                 self.repl.send(
                     {"type": "host_reply", "id": request["id"], "data": {"status": "error", "error": "unknown"}}
                 )
@@ -1461,7 +1361,6 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(withdrawal, {"type": "bash.consumed", "pid": notice["data"]["pid"], "command": "printf early"})
 
     def accepted_notice(self, rid: str, code: str) -> tuple[dict, list[dict]]:
-        """Run code that starts `handle`, accept its [bash-done] notice."""
         events = self.repl.execute(rid, f"from rlm import bash\nimport asyncio, os\n{code}")
         notice = wait_for_host_request(self.repl, events)
         self.assertEqual(notice["data"]["type"], "bash.completed")
@@ -1497,8 +1396,6 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(requests, [{"type": "bash.consumed", "pid": notice["pid"], "command": command}])
 
     def test_read_with_no_live_cell_keeps_the_notice(self):
-        # A watcher reading the handle with no cell running reaches nobody: the
-        # notice is the only wake-up an idle session gets, so it must survive.
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         gate = os.path.join(temp.name, "gate")
@@ -1805,8 +1702,6 @@ class ReplTest(unittest.TestCase):
             events = self.repl.execute(f"n{i + 1}", f"{i} * 10")
             self.assertEqual(one(events, "result")["text"], str(i * 10))
         self.repl.execute("n-stop", "stop.set()")
-        # Every protocol line parsed as JSON (until_done would have raised
-        # otherwise); noise text only ever arrived inside stdout events.
         for line in self.repl.raw_lines:
             event = json.loads(line)
             if "noise-" in line:
@@ -1957,7 +1852,6 @@ class ReplTest(unittest.TestCase):
         self.repl.send({"type": "interrupt"})
         events = self.repl.until_done("hr-cancel")
         self.assertEqual(one(events, "error")["ename"], "KeyboardInterrupt")
-        # A reply arriving after the cancel must be dropped, not crash the runtime.
         self.repl.send({"type": "host_reply", "id": request["id"], "data": {"status": "ok"}})
         follow = self.repl.execute("after-cancel", "8+8")
         self.assertEqual(one(follow, "result")["text"], "16")
@@ -2002,11 +1896,6 @@ class ReplTest(unittest.TestCase):
             request = self.repl.read_event()
 
     def test_owner_death_kills_orphan_kernel(self):
-        # A kernel must never outlive its owner process. The owner here is a
-        # short-lived wrapper that names itself via the same env var the host
-        # always sets (PRIME_AGENT_KERNEL_OWNER_PID); it exits while the kernel
-        # keeps an open stdin (the write end is held by this test), so the EOF
-        # path cannot be what stops it: only the owner watchdog can.
         with tempfile.TemporaryDirectory() as tmp:
             wrapper = os.path.join(tmp, "owner_wrapper.py")
             with open(wrapper, "w") as fh:
@@ -2031,9 +1920,6 @@ class ReplTest(unittest.TestCase):
                 **os.environ,
                 "PYTHONPATH": SRC + os.pathsep + os.environ.get("PYTHONPATH", ""),
             }
-            # Hermeticity: an ambient PRIME_AGENT_KERNEL_OWNER_PID (this test
-            # itself may run inside a product kernel) would pin the watchdog
-            # to a live host pid instead of the wrapper this test controls.
             env.pop("PRIME_AGENT_KERNEL_OWNER_PID", None)
             owner = subprocess.Popen(
                 [sys.executable, wrapper, str(read_fd)],
@@ -2082,7 +1968,6 @@ class ReplTest(unittest.TestCase):
         protocol_errors = [e for e in events if e.get("ename") == "ProtocolError"]
         self.assertEqual(len(protocol_errors), 1)
         self.assertIn("interrupt request id must be a string", protocol_errors[0]["evalue"])
-        # The running cell was not interrupted by the malformed request.
         self.assertEqual(one(events, "result")["text"], "'done'")
         self.assertEqual(one(events, "done")["status"], "ok")
 
@@ -2114,7 +1999,6 @@ class ReplTest(unittest.TestCase):
             self.assertEqual(done["status"], "error")
             self.assertIn("max_bytes must be a non-negative integer", done["reason"])
 
-            # An explicit JSON null is present-but-invalid, not "use the default".
             self.repl.send(
                 {"type": "snapshot", "id": "v5", "path": path, "manifest_path": manifest_path, "max_bytes": None}
             )
@@ -2135,8 +2019,6 @@ class ReplTest(unittest.TestCase):
             self.assertEqual(done["status"], "error")
             self.assertIn("max_variable_bytes must be a non-negative integer", done["reason"])
 
-            # A negative cap with prune_oversized would delete every user variable: reject it
-            # before the snapshot runs, leaving the namespace untouched.
             self.repl.send(
                 {
                     "type": "snapshot",
@@ -2201,8 +2083,6 @@ class ReplTest(unittest.TestCase):
             self.assertEqual(one(events, "result")["text"], "True")
 
     def test_closed_stdio_cell_still_completes_and_serves_next(self):
-        # Closing sys.stdout/sys.stderr must not kill the serve loop: done still
-        # arrives and the runtime keeps serving cells.
         events = self.repl.execute("close-io", "import sys\nsys.stdout.close()\nsys.stderr.close()")
         self.assertEqual(one(events, "done")["status"], "ok")
         follow = self.repl.execute("after-close", "1+1")
@@ -2210,8 +2090,6 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(one(follow, "done")["status"], "ok")
 
     def test_compile_crash_reports_error_and_serves_next(self):
-        # A compile-phase crash outside SyntaxError/ValueError (RecursionError or
-        # MemoryError depending on build) must fail the one cell, not the runtime.
         events = self.repl.execute("deep", "a" + ".b" * 100000)
         self.assertIsNotNone(one(events, "error"))
         self.assertEqual(one(events, "done")["status"], "error")
@@ -2220,7 +2098,6 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(one(follow, "done")["status"], "ok")
 
     def test_rebound_stdout_without_flush_still_completes(self):
-        # Rebinding sys.stdout/sys.stderr to flush-less objects must not kill drain.
         events = self.repl.execute("rebind-io", "import sys\nsys.stdout = None\nsys.stderr = None")
         self.assertEqual(one(events, "done")["status"], "ok")
         follow = self.repl.execute("after-rebind", "1+1")
@@ -2228,8 +2105,6 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(one(follow, "done")["status"], "ok")
 
     def test_closed_fds_reclaimed_by_files_still_completes(self):
-        # A cell closing fds 1/2 with open() reclaiming the numbers must not wedge
-        # drain: tokens go through a private dup, so done still arrives.
         code = "\n".join(
             [
                 "import os",
@@ -2241,7 +2116,6 @@ class ReplTest(unittest.TestCase):
         )
         events = self.repl.execute("reclaim-fds", code)
         self.assertEqual(one(events, "done")["status"], "ok")
-        # print() writes via sys.stdout's own dup, so the event must arrive and drain stays exact.
         follow = self.repl.execute("after-reclaim", "print('hi')")
         self.assertEqual(stream_text(follow, "stdout"), "hi\n")
         self.assertEqual(one(follow, "done")["status"], "ok")
@@ -2257,8 +2131,6 @@ class ReplTest(unittest.TestCase):
 
 
 class ConcurrentCellTest(unittest.TestCase):
-    """A new cell runs beside a running cell that waits at an await point,
-    and is refused while the running cell executes synchronous code."""
 
     def setUp(self) -> None:
         self.repl = ReplProcess()
@@ -2266,8 +2138,6 @@ class ConcurrentCellTest(unittest.TestCase):
         self.repl.ready()
 
     def until_started(self, cell: str, events: list[dict]) -> None:
-        """Read events until `cell` printed its start marker: the cell is
-        past compile and into its body."""
         while True:
             event = self.repl.read_event()
             events.append(event)
@@ -2345,7 +2215,6 @@ class ConcurrentCellTest(unittest.TestCase):
 
 
 class EofFinalFlushTest(unittest.TestCase):
-    """In-process check of the EOF shutdown's second final flush."""
 
     def test_a_cell_that_settles_during_the_mcp_status_wait_is_flushed(self):
         import rlm.repl as repl_module
@@ -2373,7 +2242,6 @@ class EofFinalFlushTest(unittest.TestCase):
                 task = asyncio.get_running_loop().create_task(coro)
                 tasks.add(task)
                 task.add_done_callback(tasks.discard)
-            # Both tasks reach their first await before the shutdown cancels.
             await asyncio.sleep(0)
             queue: asyncio.Queue[dict] = asyncio.Queue()
             queue.put_nowait({"type": "shutdown", "eof": True})
@@ -2387,7 +2255,6 @@ class EofFinalFlushTest(unittest.TestCase):
 
 
 class SyncHostRequestTeardownTest(unittest.TestCase):
-    """In-process checks of the synchronous host-request teardown."""
 
     def test_teardown_keeps_a_reply_that_already_arrived(self) -> None:
         import rlm.repl as repl
@@ -2405,7 +2272,6 @@ class SyncHostRequestTeardownTest(unittest.TestCase):
 
 
 class FinishRequestTest(unittest.TestCase):
-    """In-process checks of the parked-interrupt bookkeeping on request finish."""
 
     def setUp(self) -> None:
         import rlm.repl as repl_module
@@ -2435,7 +2301,6 @@ class FinishRequestTest(unittest.TestCase):
             repl._loop = loop
             errors: list[dict] = []
             loop.set_exception_handler(lambda _loop, context: errors.append(context))
-            # A stand-in signal module without pthread_kill, as on Windows.
             with (
                 mock.patch.object(repl, "signal", object()),
                 mock.patch.object(repl._thread, "interrupt_main") as interrupt_main,
@@ -2452,9 +2317,6 @@ class FinishRequestTest(unittest.TestCase):
         self.assertIn("fin", repl._sigint_targets)
 
     def test_interrupt_without_pthread_kill_dispatches_via_sigint_handler_and_honors_parking(self):
-        # _thread.interrupt_main() routes through the active Python SIGINT handler,
-        # so snapshot/restore SIGINT parking captures the interrupt instead of
-        # raising mid-commit, and stale/unknown targets do not call interrupt_main.
         repl = self.repl_module
         repl._inflight.add("snap")
         repl._finishing_rid = "snap"
@@ -2466,12 +2328,9 @@ class FinishRequestTest(unittest.TestCase):
         self.addCleanup(signal.signal, signal.SIGINT, previous_handler)
 
         with mock.patch.object(repl, "signal", object()):
-            # Unknown target must be ignored without tripping SIGINT.
             repl._request_interrupt("unknown")
             self.assertEqual(parked, [])
-            # Matching target trips SIGINT through the parked handler cleanly.
             repl._request_interrupt("snap")
-            # Run one bytecode step so CPython dispatches the pending signal.
             _ = sum(range(10))
 
         self.assertEqual(parked, [signal.SIGINT])
@@ -2513,10 +2372,6 @@ class FinishRequestTest(unittest.TestCase):
         self.assertFalse(repl._pending_interrupts["any"])
 
     def test_compile_error_consumes_parked_untargeted_interrupt(self):
-        # An untargeted interrupt parked while a compile-broken request was
-        # inflight belongs to that request: its compile-error finish must
-        # consume it even while another request is still inflight, so the
-        # interrupt cannot leak onto the next cell.
         repl = self.repl_module
         repl._inflight.update({"bad", "other"})
         repl._pending_interrupts["any"] = True
@@ -2526,14 +2381,11 @@ class FinishRequestTest(unittest.TestCase):
         self.assertIn("other", repl._inflight)
 
     def test_post_run_error_leaves_parked_interrupt_for_next_request(self):
-        # Once _run_guarded finished a request (_finish_locked already ran), a
-        # later exception in the same handler must not consume an untargeted
-        # interrupt parked for the still-inflight next request.
         repl = self.repl_module
 
         async def finished_then_broken(req, ns):
-            repl._finish_request(req["id"])  # simulate _run_guarded completion
-            repl._pending_interrupts["any"] = True  # parked while "other" is inflight
+            repl._finish_request(req["id"])
+            repl._pending_interrupts["any"] = True
             raise RuntimeError("post-execution failure")
 
         repl._inflight.update({"done", "other"})
@@ -2542,9 +2394,6 @@ class FinishRequestTest(unittest.TestCase):
         self.assertIn("other", repl._inflight)
 
     def test_sigint_in_post_run_guarded_window_reports_snapshot_ok(self):
-        # A finishing-targeted SIGINT between _run_guarded's return and
-        # _finish_request raises KeyboardInterrupt into _handle_state; the
-        # completed destructive snapshot must still report done status ok.
         import signal
         from unittest import mock
 
@@ -2589,15 +2438,10 @@ class FinishRequestTest(unittest.TestCase):
         done = next(e for e in sent if e.get("event") == "done")
         self.assertEqual(done["status"], "ok")
         self.assertEqual(done["pruned"], ["big"])
-        # The prune ran (destructive success) and the request is fully finished.
         self.assertEqual(ns, {})
         self.assertNotIn("snap", repl._inflight)
 
     def test_protocol_interrupt_during_restore_commit_is_consumed_and_next_request_runs(self):
-        # A protocol interrupt (_request_interrupt -> SIGINT on the main thread)
-        # landing while the restore applies its staged names is consumed: the
-        # restore reports done ok with every name applied, and a following
-        # request runs normally with no interrupt bleed.
         import signal
         from unittest import mock
 
@@ -2644,8 +2488,6 @@ class FinishRequestTest(unittest.TestCase):
 
     @staticmethod
     def _run_resuming(coro):
-        # Mimic main(): a KI escaping a task stops run_until_complete; the
-        # runtime resumes the loop and serving continues.
         loop = asyncio.new_event_loop()
         try:
             outer = loop.create_task(coro)
@@ -2658,9 +2500,6 @@ class FinishRequestTest(unittest.TestCase):
             loop.close()
 
     def test_protocol_interrupt_after_restore_returned_before_task_done_reports_ok(self):
-        # The interrupt raises into the state task AFTER _restore_state returned
-        # but before the task completes; every binding is committed, so the
-        # request must report ok from the committed box, not interrupted.
         import signal
         from unittest import mock
 
@@ -2675,7 +2514,7 @@ class FinishRequestTest(unittest.TestCase):
         def restore_then_interrupt(*args, **kwargs):
             result = real_restore(*args, **kwargs)
             repl._sigint_targets.add("restore")
-            repl._sigint_handler(signal.SIGINT, None)  # raises into the still-running task
+            repl._sigint_handler(signal.SIGINT, None)
             return result
 
         ns: dict = {}
@@ -2708,9 +2547,6 @@ class FinishRequestTest(unittest.TestCase):
         self.assertFalse(repl._pending_interrupts["ids"])
 
     def test_nonprotocol_keyboardinterrupt_after_committed_restore_is_not_recovered(self):
-        # A user-originated KeyboardInterrupt (no _sigint_handler provenance:
-        # the rid never joins _interrupted) after the restore committed must
-        # keep the interrupted error, not be converted to snapshot success.
         from unittest import mock
 
         repl = self.repl_module
@@ -2720,7 +2556,7 @@ class FinishRequestTest(unittest.TestCase):
         real_restore = repl._restore_state
 
         def restore_then_user_interrupt(*args, **kwargs):
-            real_restore(*args, **kwargs)  # fills the committed box
+            real_restore(*args, **kwargs)
             raise KeyboardInterrupt("nonprotocol")
 
         ns: dict = {}
@@ -2745,8 +2581,6 @@ class FinishRequestTest(unittest.TestCase):
         self.assertEqual(done["reason"], "interrupted")
 
     def test_protocol_interrupt_after_destructive_snapshot_returned_reports_ok(self):
-        # Same post-return window for snapshot: the pruning commit already ran,
-        # so the interrupt must not misreport the destructive snapshot as failed.
         import signal
         from unittest import mock
 
@@ -2761,7 +2595,7 @@ class FinishRequestTest(unittest.TestCase):
         def snapshot_then_interrupt(*args, **kwargs):
             result = real_snapshot(*args, **kwargs)
             repl._sigint_targets.add("snap")
-            repl._sigint_handler(signal.SIGINT, None)  # raises into the still-running task
+            repl._sigint_handler(signal.SIGINT, None)
             return result
 
         ns = {"small": 1, "big": "x" * 100000}
@@ -2792,10 +2626,6 @@ class FinishRequestTest(unittest.TestCase):
         self.assertFalse(repl._sigint_targets)
 
     def test_untargeted_interrupt_in_done_task_handoff_is_not_parked(self):
-        # The cell task is done but _run_guarded's finally has not run yet
-        # (_active still names the rid, _finishing_rid is unset). An untargeted
-        # interrupt in that handoff belongs to THIS request: it must be recorded
-        # for its finishing phase, never parked where the next request eats it.
         import signal
 
         repl = self.repl_module
@@ -2823,7 +2653,6 @@ class FinishRequestTest(unittest.TestCase):
 
 
 class SnapshotPruneShieldTest(unittest.TestCase):
-    """The prune-deletion window must not be split by a SIGINT-raised KeyboardInterrupt."""
 
     def test_sigint_mid_prune_is_consumed_after_all_deletions_ran(self):
         import signal
@@ -2838,7 +2667,6 @@ class SnapshotPruneShieldTest(unittest.TestCase):
             def pop(self, key, default=None):
                 if not self.fired:
                     self.fired = True
-                    # Synchronous SIGINT on the main thread: lands exactly mid-loop.
                     signal.raise_signal(signal.SIGINT)
                 return super().pop(key, default)
 
@@ -2852,10 +2680,8 @@ class SnapshotPruneShieldTest(unittest.TestCase):
                 max_variable_bytes=1024,
                 prune_oversized=True,
             )
-        # The parked SIGINT is consumed: the committed snapshot reports success.
         self.assertEqual(result["pruned"], ["big1", "big2"])
         self.assertNotIn("error", result)
-        # Both deletions ran: ns matches the manifest.
         self.assertEqual(dict(ns), {})
 
     def test_sigint_after_manifest_commit_before_deletions_is_consumed(self):
@@ -2874,7 +2700,6 @@ class SnapshotPruneShieldTest(unittest.TestCase):
 
             def replace_then_sigint(src, dst):
                 real_replace(src, dst)
-                # Synchronous SIGINT right after the manifest commit, before any deletion.
                 if dst == manifest_path:
                     signal.raise_signal(signal.SIGINT)
 
@@ -2887,18 +2712,14 @@ class SnapshotPruneShieldTest(unittest.TestCase):
                     max_variable_bytes=1024,
                     prune_oversized=True,
                 )
-            # The parked SIGINT is consumed: the committed destructive snapshot
-            # reports success instead of surfacing KeyboardInterrupt.
             self.assertEqual(result["pruned"], ["big1", "big2"])
             self.assertNotIn("error", result)
-            # The deletions still ran: ns is consistent with the committed manifest.
             self.assertEqual(ns, {})
             with open(manifest_path) as fh:
                 self.assertEqual(json.load(fh)["pruned"], ["big1", "big2"])
 
 
 class RestoreApplyShieldTest(unittest.TestCase):
-    """The restore assignment loop must not be split by a SIGINT-raised KeyboardInterrupt."""
 
     def _write_snapshot(self, tmp: str, source: dict[str, object]) -> str:
         path = os.path.join(tmp, "kernel-state.dill")
@@ -2918,14 +2739,10 @@ class RestoreApplyShieldTest(unittest.TestCase):
     def setUp(self):
         sys.path.insert(0, SRC)
         self.addCleanup(sys.path.remove, SRC)
-        # These tests raise SIGINT in this process and expect Python's own
-        # KeyboardInterrupt handler. A runner started as a background job
-        # inherits SIGINT as ignored, and Python then installs no handler.
         previous = signal.signal(signal.SIGINT, signal.default_int_handler)
         self.addCleanup(signal.signal, signal.SIGINT, previous)
 
     class SigintOnNthSet(dict):
-        """Fires one synchronous SIGINT right after its Nth assignment."""
 
         def __init__(self, fire_on: int) -> None:
             super().__init__()
@@ -2953,7 +2770,6 @@ class RestoreApplyShieldTest(unittest.TestCase):
                 def load(self):
                     calls["n"] += 1
                     if calls["n"] == 2:
-                        # Synchronous SIGINT mid-deserialize: nothing may have touched ns yet.
                         signal.raise_signal(signal.SIGINT)
                     return super().load()
 
@@ -2965,7 +2781,6 @@ class RestoreApplyShieldTest(unittest.TestCase):
             with mock.patch.object(repl_module, "_snapshot_unpickler", unpickler_then_sigint):
                 with self.assertRaises(KeyboardInterrupt):
                     _restore_state(ns, path)
-        # The old namespace is byte-identical: no partial old/new mixture.
         self.assertEqual(ns, {"a": "old", "unrelated": "keep"})
 
     def test_sigint_mid_apply_is_consumed_and_all_names_applied(self):
@@ -2975,7 +2790,6 @@ class RestoreApplyShieldTest(unittest.TestCase):
             path = self._write_snapshot(tmp, {"a": 1, "b": 2})
             ns = self.SigintOnNthSet(fire_on=1)
             result = _restore_state(ns, path)
-        # The parked SIGINT is consumed: the committed restore reports success.
         self.assertNotIn("error", result)
         self.assertEqual(result["restored"], ["a", "b"])
         self.assertEqual(dict(ns), {"a": 1, "b": 2})
@@ -3001,7 +2815,6 @@ class RestoreApplyShieldTest(unittest.TestCase):
         self.assertEqual((result["restored"], ns["SECRET"]), (["reader"], 42))
 
     def _restore_with_sigint_at_unpark(self):
-        """Real unparking swap, then the newly restored handler fires immediately."""
         from rlm.repl import _restore_state
 
         real_signal = signal.signal
@@ -3011,8 +2824,6 @@ class RestoreApplyShieldTest(unittest.TestCase):
             prev = real_signal(sig, handler)
             state["calls"] += 1
             if state["calls"] == 2:
-                # A SIGINT delivered while parked but first seen after the swap
-                # runs the restored raising handler inside _restore_state's tail.
                 state["fired"] = True
                 handler(sig, None)
             return prev
@@ -3028,8 +2839,6 @@ class RestoreApplyShieldTest(unittest.TestCase):
         return committed, ns
 
     def test_sigint_at_handler_restoration_publishes_committed_result(self):
-        # Every binding is applied by unpark time: the KeyboardInterrupt escapes
-        # this frame, but the filled box lets _handle_state report success.
         previous = signal.signal(signal.SIGINT, signal.default_int_handler)
         self.addCleanup(signal.signal, signal.SIGINT, previous)
         committed, ns = self._restore_with_sigint_at_unpark()
@@ -3062,7 +2871,6 @@ class RestoreApplyShieldTest(unittest.TestCase):
             result = _restore_state(ns, path)
         self.assertNotIn("error", result)
         self.assertIs(signal.getsignal(signal.SIGINT), original)
-        # Nothing parked bleeds into later work: a fresh SIGINT raises normally.
         with self.assertRaises(KeyboardInterrupt):
             signal.raise_signal(signal.SIGINT)
 
@@ -3097,7 +2905,7 @@ class SnapshotTempCleanupTest(unittest.TestCase):
                         max_variable_bytes=1 << 20,
                         prune_oversized=False,
                     )
-            self.assertEqual(os.listdir(tmp), [])  # no temp (or final) files survive
+            self.assertEqual(os.listdir(tmp), [])
 
     def test_name_deleted_by_background_thread_mid_snapshot_is_skipped(self):
         sys.path.insert(0, SRC)
@@ -3105,8 +2913,6 @@ class SnapshotTempCleanupTest(unittest.TestCase):
         from rlm.repl import _snapshot_state
 
         class RacyNs(dict):
-            # Simulates a background thread deleting "gone" between the key
-            # listing and the per-name lookup.
             def keys(self):
                 yield from ("gone", "kept")
 
@@ -3127,10 +2933,6 @@ class SnapshotTempCleanupTest(unittest.TestCase):
 
 
 class SnapshotRestoreBoundsTest(unittest.TestCase):
-    """The restore's record reader enforces the writer's own byte caps: a
-    sparse multi-gigabyte snapshot file cannot OOM the process (Macroscope
-    PR #2744 HIGH repl.py:731), and a failed revival merges no backfill
-    (Macroscope PR #2744 MED repl.py:1077)."""
 
     def setUp(self):
         sys.path.insert(0, SRC)
@@ -3154,16 +2956,11 @@ class SnapshotRestoreBoundsTest(unittest.TestCase):
         import dill
 
         magic = self.repl_module._SNAPSHOT_MAGIC
-        # A sparse file whose APPARENT size covers a declared 2 GiB record:
-        # the file-size bounds check alone would pass it (the allocation is
-        # the attack), so the per-record cap must reject it first.
         huge_len = 2 * 1024 * 1024 * 1024
         path = os.path.join(self.dir, "sparse-state.dill")
         with open(path, "wb") as fh:
             fh.write(magic)
             fh.write(self._frame(b"victim", dill.dumps(b"x")))
-        # Truncate-declare: append the header of a huge record, then make the
-        # file's apparent size cover it (a sparse file: no real bytes).
         with open(path, "ab") as fh:
             fh.write((4).to_bytes(4, "little"))
             fh.write(b"huge")
@@ -3174,9 +2971,6 @@ class SnapshotRestoreBoundsTest(unittest.TestCase):
                 self.repl_module._read_snapshot_records(fh, 256 * 1024 * 1024, 16 * 1024 * 1024)
 
     def test_oversized_declared_record_name_is_capped_before_reading(self):
-        """A corrupt or sparse snapshot declaring a multi-gigabyte RECORD NAME must
-        fail the aggregate cap BEFORE fh.read(name_len) allocates it (the same OOM
-        class the blob caps close; Macroscope PR #2744 HIGH repl.py:729)."""
         import dill
 
         magic = self.repl_module._SNAPSHOT_MAGIC
@@ -3184,16 +2978,8 @@ class SnapshotRestoreBoundsTest(unittest.TestCase):
         path = os.path.join(self.dir, "sparse-name-state.dill")
         with open(path, "wb") as fh:
             fh.write(magic)
-            # A valid first record the reader must survive past.
             fh.write(self._frame(b"ok", dill.dumps(b"x")))
-            # Then the huge-name header, with the file's APPARENT size made to
-            # cover it (a sparse file: no real bytes, so the size check alone
-            # passes it — the cap must reject first).
             fh.write(huge_len.to_bytes(4, "little"))
-            # The file's APPARENT size must cover the declared name PLUS the
-            # 8-byte blob-length field that follows it, so the pre-existing
-            # truncated-record size check passes and the NAME cap is the
-            # guard that actually fires.
             fh.truncate(fh.tell() + huge_len + 8)
         with open(path, "rb") as fh:
             with self.assertRaises(ValueError):
@@ -3213,8 +2999,6 @@ class SnapshotRestoreBoundsTest(unittest.TestCase):
 
         def revive(value, live_ns, backfill):
             if value == "BAD":
-                # The buggy shape appended to the shared backfill BEFORE the
-                # revival completed: a failed name still merged its globals.
                 backfill.append(("leaked_from_bad", 42))
                 raise RuntimeError("revival boom")
             backfill.append(("good_global", 1))
@@ -3239,8 +3023,6 @@ class SnapshotRestoreBoundsTest(unittest.TestCase):
 
 
 class SnapshotPairConsistencyTest(unittest.TestCase):
-    # Direct fault injection into _snapshot_state: portable and deterministic
-    # (chmod-based injection breaks as root and has different Windows semantics).
     def setUp(self):
         sys.path.insert(0, SRC)
         self.addCleanup(sys.path.remove, SRC)
@@ -3294,8 +3076,6 @@ class SnapshotPairConsistencyTest(unittest.TestCase):
         dill.settings["recurse"] = True
         source = {"a": "first", "b": "second"}
         blobs = {name: dill.dumps(value) for name, value in source.items()}
-        # One byte short of the full single-pass payload (magic + both records),
-        # so "a" fits exactly and "b" overflows the remaining aggregate budget.
         cap = len(_SNAPSHOT_MAGIC) + 13 + len(blobs["a"]) + 13 + len(blobs["b"]) - 1
 
         result = self._snap(source, max_bytes=cap, max_variable_bytes=cap)
@@ -3319,7 +3099,7 @@ class SnapshotPairConsistencyTest(unittest.TestCase):
         self.assertTrue(result["error"].startswith("manifest write failed"))
         self._assert_pair(old_payload, old_manifest)
         self._assert_only_pair_files()
-        self.assertIn("big", ns)  # not pruned
+        self.assertIn("big", ns)
 
     def test_payload_replace_failure_preserves_prior_pair(self):
         old_payload, old_manifest = self._old_pair()
@@ -3372,7 +3152,6 @@ class SnapshotPairConsistencyTest(unittest.TestCase):
         self._assert_only_pair_files()
 
     def test_sigint_after_payload_replace_is_parked_and_consumed(self):
-        # SIGINT is parked from before the payload replace through the deletions.
         real_replace = os.replace
         ns = {"keep": 1, "big": b"x" * 100_000}
 
@@ -3385,13 +3164,12 @@ class SnapshotPairConsistencyTest(unittest.TestCase):
             result = self._snap(ns, max_variable_bytes=1024, prune_oversized=True)
         self.assertNotIn("error", result)
         self.assertEqual(result["pruned"], ["big"])
-        self.assertNotIn("big", ns)  # the prune still ran; the SIGINT was consumed
+        self.assertNotIn("big", ns)
         self._assert_only_pair_files()
         with open(self.manifest_path) as fh:
             self.assertEqual(json.load(fh)["pruned"], ["big"])
 
     def test_signal_install_failure_propagates_and_cleans_temps(self):
-        # A SIGINT-handler install failure (e.g. off-main-thread) must not leak temps.
         old_payload, old_manifest = self._old_pair()
         with mock.patch("signal.signal", side_effect=ValueError("main thread only")):
             with self.assertRaises(ValueError):
@@ -3413,13 +3191,12 @@ class SnapshotPairConsistencyTest(unittest.TestCase):
                 result = self._snap({"keep": 2})
         self.assertTrue(result["error"].startswith("write failed"))
         with self.assertRaises(OSError):
-            os.fstat(seen["fd"])  # the raw mkstemp fd was closed
+            os.fstat(seen["fd"])
         self.assertFalse(os.path.exists(seen["name"]))
         self._assert_pair(old_payload, old_manifest)
         self._assert_only_pair_files()
 
     def test_manifest_replace_failure_leaves_new_payload_old_manifest(self):
-        # The documented unavoidable failure state between the two renames.
         old_payload, old_manifest = self._old_pair()
         ns = {"keep": 2, "big": b"x" * 100_000}
         real_replace = os.replace
@@ -3433,14 +3210,13 @@ class SnapshotPairConsistencyTest(unittest.TestCase):
             result = self._snap(ns, max_variable_bytes=1024, prune_oversized=True)
         self.assertTrue(result["error"].startswith("manifest write failed"))
         with open(self.path, "rb") as fh:
-            self.assertNotEqual(fh.read(), old_payload)  # new payload committed
+            self.assertNotEqual(fh.read(), old_payload)
         with open(self.manifest_path, "rb") as fh:
-            self.assertEqual(fh.read(), old_manifest)  # old manifest intact
+            self.assertEqual(fh.read(), old_manifest)
         self._assert_only_pair_files()
-        self.assertIn("big", ns)  # not pruned
+        self.assertIn("big", ns)
 
     def test_sigint_during_final_temp_cleanup_is_parked_and_consumed(self):
-        # The handler must stay parked through discard_temps and restore last.
         original = signal.getsignal(signal.SIGINT)
         real_remove = os.remove
         fired = []
@@ -3454,15 +3230,14 @@ class SnapshotPairConsistencyTest(unittest.TestCase):
 
         with mock.patch("os.remove", remove_then_sigint):
             result = self._snap(ns, max_variable_bytes=1024, prune_oversized=True)
-        self.assertNotIn("error", result)  # no KeyboardInterrupt escaped
+        self.assertNotIn("error", result)
         self.assertEqual(result["pruned"], ["big"])
-        self.assertNotIn("big", ns)  # pruning completed
-        self.assertTrue(fired)  # the SIGINT really fired during cleanup
-        self.assertIs(signal.getsignal(signal.SIGINT), original)  # handler restored
+        self.assertNotIn("big", ns)
+        self.assertTrue(fired)
+        self.assertIs(signal.getsignal(signal.SIGINT), original)
         self._assert_only_pair_files()
 
     def test_cleanup_failure_still_restores_sigint_handler(self):
-        # A non-OSError from cleanup (e.g. an audit hook) must not skip the restore.
         original = signal.getsignal(signal.SIGINT)
         with mock.patch("os.remove", side_effect=RuntimeError("audit hook")):
             with self.assertRaisesRegex(RuntimeError, "audit hook"):
@@ -3470,10 +3245,9 @@ class SnapshotPairConsistencyTest(unittest.TestCase):
         self.assertIs(signal.getsignal(signal.SIGINT), original)
 
     def test_aliased_temp_style_names_never_clobber_the_pair(self):
-        # Regression: fixed path+'.tmp' temp names aliased the OTHER final path.
         layouts = (
-            ("kernel-state.dill", "kernel-state.dill.tmp"),  # manifest == payload + '.tmp'
-            ("kernel-state.json.tmp", "kernel-state.json"),  # payload == manifest + '.tmp'
+            ("kernel-state.dill", "kernel-state.dill.tmp"),
+            ("kernel-state.json.tmp", "kernel-state.json"),
         )
         for payload_name, manifest_name in layouts:
             with self.subTest(payload=payload_name, manifest=manifest_name):
@@ -3518,7 +3292,6 @@ class SnapshotPairConsistencyTest(unittest.TestCase):
 
 
 class ErrorEventCapTest(unittest.TestCase):
-    """The error event's traceback must fit one protocol frame in aggregate."""
 
     def setUp(self):
         sys.path.insert(0, SRC)
@@ -3546,16 +3319,13 @@ class ErrorEventCapTest(unittest.TestCase):
 
 class OwnerWatchdogTest(unittest.TestCase):
     def test_owner_watchdog_exits_busy_runtime(self):
-        # The reproduced F4 scenario: stdin stays open (no EOF shutdown), a
-        # synchronous cell monopolizes the loop, and only the watchdog thread
-        # can notice the owner's death and exit the runtime.
         owner = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"])
         try:
             repl = ReplProcess(env={"PRIME_AGENT_KERNEL_OWNER_PID": str(owner.pid)})
             self.addCleanup(repl.close)
             repl.ready()
             repl.send({"type": "execute", "id": "busy", "code": "while True: pass"})
-            time.sleep(1.0)  # let the busy cell start monopolizing the loop
+            time.sleep(1.0)
             self.assertIsNone(repl.proc.poll())
             owner.kill()
             owner.wait(timeout=10)
@@ -3646,7 +3416,7 @@ class OwnerExitWaitTest(unittest.TestCase):
         real_alive = self.repl_module._owner_alive_posix
 
         def owner_exits_once_watched(*args):
-            alive = real_alive(*args)  # runs after the exit registration, before the wait
+            alive = real_alive(*args)
             self.owner.kill()
             return alive
 
@@ -3704,9 +3474,6 @@ class InheritedSigintMaskTest(unittest.TestCase):
 
 
 class ProtocolFrameAtomicityTest(unittest.TestCase):
-    """An interrupt raised by the handler must not tear a protocol frame: the
-    write blocks SIGINT on the main thread, so the signal lands after the last
-    byte instead of splitting the frame the host is parsing."""
 
     def test_interrupt_during_a_display_write_keeps_the_frame_whole(self):
         repl = ReplProcess()
@@ -3722,8 +3489,6 @@ class ProtocolFrameAtomicityTest(unittest.TestCase):
                 "    if fd == repl_module._protocol_fd and len(data) > 4096 and not armed:",
                 "        armed.append(True)",
                 "        sent = real_write(fd, bytes(data[:4096]))",
-                # The request-interrupt path: mark the rid, then SIGINT the
-                # main thread while the frame is only partly on the wire.
                 "        repl_module._request_interrupt('tear')",
                 "        return sent",
                 "    return real_write(fd, data)",
@@ -3746,9 +3511,6 @@ class ProtocolFrameAtomicityTest(unittest.TestCase):
         self.assertEqual(one(events, "result")["text"], "42")
 
     def test_interrupt_without_pthread_sigmask_keeps_display_frame_whole(self):
-        # Windows seam: without pthread_kill or pthread_sigmask, _send parks
-        # the Python SIGINT handler across the write loop so _thread.interrupt_main
-        # cannot raise mid-frame and tear a JSON line.
         repl = ReplProcess()
         self.addCleanup(repl.close)
         repl.ready()
@@ -3788,9 +3550,6 @@ class ProtocolFrameAtomicityTest(unittest.TestCase):
         self.assertEqual(one(events, "result")["text"], "42")
 
     def test_interrupt_without_pthread_sigmask_keeps_tagged_stdout_frame_whole(self):
-        # Windows seam for _TaggedWriter.write(): interrupting mid-frame during
-        # a large print() must finish the in-flight stdout frame intact before
-        # delivering KeyboardInterrupt, leaving the protocol stream valid.
         repl = ReplProcess()
         self.addCleanup(repl.close)
         repl.ready()
@@ -3851,7 +3610,6 @@ class BashActivityFrameCapTest(unittest.TestCase):
         ]
         frame = {"event": "done", "id": "b1", "status": "ok", "activities": list(rows)}
 
-        # Compute exact step-by-step reference output.
         expected_rows = list(rows)
         expected_frame = {"event": "done", "id": "b1", "status": "ok", "activities": expected_rows}
         while len(json.dumps(expected_frame)) > 16_384 and len(expected_rows) > 1:
@@ -3907,7 +3665,6 @@ class BashActivityFrameCapTest(unittest.TestCase):
         self.assertLessEqual(len(real_dumps(frame)), 16_384)
         self.assertLessEqual(dumps_calls, 20)
 
-        # Oversized metadata cannot fit even with an empty tail: must set tail="" cleanly.
         huge_meta = {
             "event": "done",
             "id": "x" * 20_000,

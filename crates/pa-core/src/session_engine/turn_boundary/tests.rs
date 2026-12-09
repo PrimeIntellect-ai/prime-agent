@@ -1,5 +1,3 @@
-//! The turn-boundary unit battery: the model-info reports, the compact
-//! family round trips, the refine scheduling, and the context usage.
 use super::*;
 use crate::kernel::shared::{HostRequestHandlers, HostRequestPayload};
 use crate::session::manager::SessionManager;
@@ -77,8 +75,6 @@ fn assistant_entry(text: &str) -> SessionMessage {
     })
 }
 
-/// A persisted session manager with a small conversation to summarize
-/// (`end_with_compaction` flips it into the `already compacted` shape).
 fn session_with_history(end_with_compaction: bool) -> SessionManager {
     let dir = tempfile::TempDir::new().unwrap();
     let session_dir = dir.path().join("session");
@@ -109,7 +105,6 @@ fn session_with_history(end_with_compaction: bool) -> SessionManager {
 }
 
 impl SessionManager {
-    /// Strip the conversation entries (the fresh-session prepare case).
     fn without_history(mut self) -> Self {
         let dir = tempfile::TempDir::new().unwrap();
         let session_dir = dir.path().join("session");
@@ -123,8 +118,6 @@ impl SessionManager {
 fn registered(requests: &Arc<TurnBoundaryRequests>) -> HostRequestHandlers {
     let mut handlers = HostRequestHandlers::default();
     requests.register_model_info_handler(&mut handlers, model_info());
-    // A tiny keep-recent budget: a short conversation has history to
-    // summarize above it.
     requests.register_compact_handlers(&mut handlers, 1);
     requests.register_refine_handlers(&mut handlers);
     handlers
@@ -141,14 +134,12 @@ fn handler(
 async fn model_info_reports_the_bound_model() {
     let requests = Arc::new(TurnBoundaryRequests::new());
     let handlers = registered(&requests);
-    // Before the runtime binds, the registration-time facts answer.
     let response = handler(&handlers, "model.info")(payload(json!({})))
         .await
         .unwrap();
     assert_eq!(response["id"], "faux-1");
     assert_eq!(response["provider"], "faux");
     assert_eq!(response["input"], json!(["text"]));
-    // A bound runtime stays authoritative.
     let session = Arc::new(Mutex::new(SessionManager::in_memory(std::path::Path::new(
         "/tmp",
     ))));
@@ -185,7 +176,6 @@ async fn model_info_reports_the_bound_model() {
 async fn compact_run_validates_and_reports_no_active_turn() {
     let requests = Arc::new(TurnBoundaryRequests::new());
     let handlers = registered(&requests);
-    // Non-string instructions error with the exact TS message.
     let error = handler(&handlers, "compact.run")(payload(json!({
         "instructions": 5
     })))
@@ -195,7 +185,6 @@ async fn compact_run_validates_and_reports_no_active_turn() {
         error.to_string(),
         "compact.run instructions must be a string when provided"
     );
-    // Without a bound runtime there is no turn to schedule against.
     let response = handler(&handlers, "compact.run")(payload(json!({})))
         .await
         .unwrap();
@@ -204,7 +193,6 @@ async fn compact_run_validates_and_reports_no_active_turn() {
         response["reason"],
         "no active turn; compaction can only be requested while a turn is running"
     );
-    // An idle agent answers the same way, and status stays clear.
     let session = Arc::new(Mutex::new(session_with_history(false)));
     let agent = Arc::new(Agent::new(AgentOptions {
         initial_state: AgentInitialState {
@@ -236,15 +224,12 @@ async fn compact_run_validates_and_reports_no_active_turn() {
 #[tokio::test]
 async fn compact_run_prepare_skips_report_the_ts_reasons() {
     for (case, expected) in [
-        // A branch ending in a compaction has nothing new to summarize.
         (session_with_history(true), "already compacted"),
-        // A fresh session has no summarizable history.
         (
             session_with_history(false).without_history(),
             "session is too short to compact",
         ),
     ] {
-        // A fresh request cell per case: the runtime binds once.
         let requests = Arc::new(TurnBoundaryRequests::new());
         registered(&requests);
         let session = Arc::new(Mutex::new(case));
@@ -269,8 +254,6 @@ async fn compact_run_prepare_skips_report_the_ts_reasons() {
             context_window: Some(100_000),
             model_info: model_info(),
         });
-        // The empty-history case: strip the conversation entries (the
-        // handler sees them through the bound session).
         let agent = requests.bound().expect("bound").agent.clone();
         agent.prompt("run the probe tool").await.unwrap();
         agent.wait_for_idle().await;
@@ -316,15 +299,12 @@ async fn compact_run_schedules_inside_a_tool_call_and_status_sees_it() {
     agent.prompt("run the probe tool").await.unwrap();
     agent.wait_for_idle().await;
 
-    // The handler ran inside the tool call (mid-turn) and scheduled.
     let response = probe.result().await;
     assert_eq!(response["scheduled"], true);
     assert_eq!(
         response["note"],
         "Compaction runs when the current turn ends; you resume automatically afterwards. Continue working normally."
     );
-    // compact.status reports the estimate over the session entries and
-    // the scheduled flag (the estimate is the chars/4 sum: no usage).
     let status = handler(&handlers, "compact.status")(payload(json!({})))
         .await
         .unwrap();
@@ -372,8 +352,6 @@ async fn refine_run_and_status_round_trip_inside_a_tool_call() {
         context_window: Some(100_000),
         model_info: model_info(),
     });
-    // refine.status before the turn: not pending, never in flight (the
-    // consumption runs synchronously between turns).
     let status = handler(&handlers, "refine.status")(payload(json!({})))
         .await
         .unwrap();
@@ -447,7 +425,6 @@ async fn disabled_refine_run_reports_refusal_and_does_not_schedule() {
         })
     );
     assert_eq!(requests.take_refine().await, None);
-    // The already-registered handler observes the live setting on the next turn.
     settings.set_harness_refinements(true).unwrap();
     provider.push_tool_call_turn(None, vec![("enabled-call", "probe", json!({}))]);
     provider.push_text_turn("done");
@@ -480,9 +457,6 @@ async fn refine_run_validates_and_merges_into_a_pending_request() {
         error.to_string(),
         "refine.run global must be a boolean when provided"
     );
-    // Merge semantics through the real handler path: two `refine.run` calls inside one
-    // turn — the second without instructions keeps the first ones and ORs the global
-    // flag (TS merge).
     let session = Arc::new(Mutex::new(session_with_history(false)));
     let provider = Arc::new(ScriptedProvider::new(agent_model()));
     provider.push_tool_call_turn(None, vec![("call-1", "probe-a", json!({}))]);
@@ -644,7 +618,6 @@ fn context_usage_anchors_on_the_last_valid_assistant_usage() {
     let entries = session.get_all_entries().to_vec();
     assert!(context_usage(&entries, None).is_none());
     let usage = context_usage(&entries, Some(100_000)).unwrap();
-    // The usage anchor plus the trailing estimate (chars/4).
     let trailing = "a somewhat long trailing message".chars().count() as u64 / 4;
     assert_eq!(usage.tokens, Some(130 + trailing));
     assert_eq!(usage.context_window, 100_000);
@@ -674,9 +647,6 @@ fn context_usage_after_a_compaction_without_post_usage_is_null_tokens() {
     assert_eq!(usage.context_window, 100_000);
 }
 
-/// One scripted probe: a tool whose execution calls a registered host handler with `data` (the
-/// kernel-cell shape — host requests fire inside a tool call while the turn streams) and records
-/// the response.
 struct Probe {
     tool: Arc<dyn pa_agent::types::AgentTool>,
     slot: Arc<std::sync::Mutex<Option<Value>>>,

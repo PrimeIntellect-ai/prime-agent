@@ -1,10 +1,3 @@
-//! Headless e2e for the loader during a quiet turn: while a turn runs
-//! with no stream events (a foreground tool, a provider gap, silent
-//! thinking), the spinner keeps its 80ms cadence and the elapsed
-//! counter advances one second at a time. The regression: every paint
-//! cleared the frame deadline and nothing re-armed the spinner's phase
-//! boundary, so the quiet select parked — the loader froze and the
-//! counter skipped whole seconds.
 #![cfg(unix)]
 
 mod support;
@@ -19,11 +12,7 @@ use support::{
     write_json, MockSupervisor, Request,
 };
 
-/// One mock daemon: serves one client connection, answering the attach
-/// with a mid-turn snapshot and then staying silent until the turn ends.
 impl MockSupervisor {
-    /// Serve one client connection until it goes quiet (bounded, so the
-    /// plan teardown join always finishes).
     fn serve(self) {
         let Some(stream) = accept_within_idle_window(&self.listener) else {
             return;
@@ -35,10 +24,6 @@ impl MockSupervisor {
                 }
                 "attach" => {
                     write_json(writer, &attach_data(id));
-                    // No stream event arrives until the turn ends from a
-                    // side thread (the reader loop keeps answering the
-                    // client's post-attach requests): the quiet window a
-                    // running tool or a provider gap leaves.
                     let mut event_writer = writer.try_clone().expect("clone event socket");
                     std::thread::spawn(move || {
                         std::thread::sleep(std::time::Duration::from_millis(QUIET_TURN_MS));
@@ -61,8 +46,6 @@ impl MockSupervisor {
     }
 }
 
-/// The attach result: a streaming mid-turn snapshot whose prompt landed
-/// just now, so the loader's elapsed counter starts at 0s.
 fn attach_data(id: &str) -> Value {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -80,7 +63,6 @@ fn attach_data(id: &str) -> Value {
     response
 }
 
-/// How long the mock's turn stays silent before `turn_end`.
 const QUIET_TURN_MS: u64 = 3500;
 
 #[test]
@@ -96,8 +78,6 @@ fn a_quiet_turn_keeps_the_loader_animating() {
         .enable_all()
         .build()
         .expect("tokio runtime");
-    // No input during the window: the loader's own phase boundary is
-    // the only thing that can wake the loop.
     let plan = HeadlessPlan {
         steps: vec![HeadlessStep::WaitMs(3000)],
         width: 100,
@@ -132,9 +112,6 @@ fn a_quiet_turn_keeps_the_loader_animating() {
         })
         .collect();
     let transcript = loader_lines.join("\n");
-    // The plan's 3s of quiet at the 80ms cadence paints ~37 loader
-    // frames before the counter reaches 3s; the parked loop painted the
-    // 0s frame and nothing else until the plan ended.
     let quiet_frames = elapsed.iter().filter(|secs| **secs < 3).count();
     assert!(
         quiet_frames >= 10,

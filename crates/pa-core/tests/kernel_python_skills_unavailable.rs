@@ -1,4 +1,3 @@
-// Pedantic-gate dispositions as src/lib.rs (large_futures/too_many_lines/casts).
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -7,11 +6,6 @@
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-
-//! Verifier integration tests for the Python-skills-unavailable notice: a
-//! kernel boot whose bootstrap fails to import a configured Python skill
-//! reports it through `onUnavailableSkills`; the session-level row rides
-//! the next admitted turn. The kernel Python is ambient; skipped if absent.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -27,12 +21,8 @@ use pa_core::session_engine::skills_unavailable_notice::{
 use pa_core::session_engine::{PromptOptions, PromptOutcome};
 use pa_types::session::FileEntry;
 
-/// The faux provider registry is process-global and the session test
-/// drives it: the std lock serializes the contenders (the only ones).
 static FAUX_LOCK: Mutex<()> = Mutex::new(());
 
-/// The kernel Python with prime-agent-runtime installed (see
-/// `kernel_lifecycle.rs`); skipped with a note when absent.
 fn kernel_python() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("PA_CORE_KERNEL_PYTHON") {
         let explicit = PathBuf::from(explicit);
@@ -57,8 +47,6 @@ fn kernel_python() -> Option<PathBuf> {
     None
 }
 
-/// A configured skill shape; the provisioner's explicit-python path never reads the package paths
-/// (they only feed the venv sync, which the override skips).
 fn skill(name: &str) -> KernelPythonSkill {
     KernelPythonSkill {
         name: name.to_string(),
@@ -68,8 +56,6 @@ fn skill(name: &str) -> KernelPythonSkill {
     }
 }
 
-/// One boot with an explicit kernel python reports the broken import (and only it): the marker line
-/// carries `json`'s healthy import nowhere, so the report stays honest about what actually failed.
 /// The broken skill's placeholder then raises that import error on use.
 #[tokio::test]
 async fn broken_skill_import_reports_and_healthy_skills_stay_silent() {
@@ -88,8 +74,6 @@ async fn broken_skill_import_reports_and_healthy_skills_stay_silent() {
         IpythonKernelProvisionerOptions {
             python: Some(python),
             host_handlers: HostRequestHandlers::new(),
-            // One broken import (nothing named this in the kernel) and
-            // one healthy stdlib import ride the same bootstrap.
             python_skills: vec![skill("broken-skill-lane"), skill("json")],
             on_unavailable_skills: Some(on_unavailable_skills),
             ..Default::default()
@@ -132,10 +116,7 @@ async fn broken_skill_import_reports_and_healthy_skills_stay_silent() {
     provisioner.dispose(None).await;
 }
 
-/// The notice rides the next admitted turn as model context: the
-/// durable row keeps the multi-skill content and `details.skills`.
 #[tokio::test]
-// The faux lock is held across the turn's awaits (see `FAUX_LOCK`).
 #[allow(clippy::await_holding_lock)]
 async fn notice_rides_the_next_turn_as_model_context() {
     let _guard = FAUX_LOCK
@@ -197,8 +178,6 @@ async fn notice_rides_the_next_turn_as_model_context() {
     .await
     .expect("create the session");
 
-    // The boot-notice queue seam (the engine's `onUnavailableSkills` pushes exactly this row; TS
-    // drives `_onPythonSkillsUnavailable` the same way in its regression).
     let errors: UnavailablePythonSkills = vec![
         (
             "websearch".to_string(),

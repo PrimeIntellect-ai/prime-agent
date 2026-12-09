@@ -1,8 +1,5 @@
-//! The ai wire-type unit battery: tier eligibility, round trips, serde shapes.
 use super::*;
 
-/// A minimal model for the tier-eligibility predicate (the same combinations as TS #2144's gating
-/// tests).
 fn tier_model(provider: &str, api: &str, id: &str) -> Model {
     let zero_cost = || ModelCost {
         input: JsNumber(0.0),
@@ -33,7 +30,6 @@ fn tier_model(provider: &str, api: &str, id: &str) -> Model {
 #[test]
 fn service_tier_eligibility_matches_ts() {
     use ServiceTier::*;
-    // `default` is always accepted (it means no tier request at all).
     for (provider, api, id) in [
         ("anthropic", "anthropic-messages", "claude-fable-5"),
         ("openrouter", "openai-completions", "openai/gpt-5.5"),
@@ -42,14 +38,11 @@ fn service_tier_eligibility_matches_ts() {
         let model = tier_model(provider, api, id);
         assert!(supports_service_tier(&model, Default));
     }
-    // OpenRouter accepts flex/priority for every completions model and nothing else.
     let openrouter = tier_model("openrouter", "openai-completions", "openai/qwen-4.9");
     assert!(supports_service_tier(&openrouter, Flex));
     assert!(supports_service_tier(&openrouter, Priority));
     assert!(!supports_service_tier(&openrouter, Auto));
     assert!(!supports_service_tier(&openrouter, Scale));
-    // The Responses APIs take auto/scale everywhere, priority on the
-    // eligible ids (#2144), and flex only on the API-key backend's ids.
     let codex = tier_model("openai-codex", "openai-codex-responses", "gpt-5.5");
     assert!(supports_service_tier(&codex, Auto));
     assert!(supports_service_tier(&codex, Scale));
@@ -61,10 +54,8 @@ fn service_tier_eligibility_matches_ts() {
     assert!(supports_service_tier(&openai, Flex));
     let codex_ineligible = tier_model("openai-codex", "openai-codex-responses", "gpt-5.1");
     assert!(!supports_service_tier(&codex_ineligible, Priority));
-    // Completions models outside OpenRouter never take a tier.
     let direct = tier_model("openai", "openai-completions", "gpt-5.5");
     assert!(!supports_service_tier(&direct, Priority));
-    // #2144 makes the OpenRouter completions models fast-mode-eligible too.
     assert!(supports_fast_mode(&codex));
     assert!(supports_fast_mode(&openrouter));
     assert!(!supports_fast_mode(&codex_ineligible));
@@ -81,9 +72,7 @@ fn clamp_service_tier_degrades_unsupported_requests() {
         clamp_service_tier(Some(&other), Some(Priority)),
         Some(Default)
     );
-    // An absent model clamps every non-default tier (TS `model == null`).
     assert_eq!(clamp_service_tier(None, Some(Priority)), Some(Default));
-    // Default and an unset preference pass through untouched.
     assert_eq!(clamp_service_tier(None, Some(Default)), Some(Default));
     assert_eq!(clamp_service_tier(None, None), None);
 }
@@ -136,7 +125,6 @@ fn wire_shapes_roundtrip_losslessly() {
     assert_roundtrip::<Message>(
         r#"{"role":"toolResult","toolCallId":"c1","toolName":"ipython","content":[{"type":"text","text":"out"}],"details":{"durationMs":3},"isError":false,"timestamp":4}"#,
     );
-    // Anthropic-flavored compat is recognized by its distinctive key.
     assert_roundtrip::<Model>(
         r#"{"id":"m","name":"M","api":"anthropic-messages","provider":"anthropic","baseUrl":"https://x","reasoning":true,"input":["text","image"],"cost":{"input":3,"output":15,"cacheRead":0.3,"cacheWrite":3.75},"contextWindow":200000,"maxTokens":8192,"thinkingLevelMap":{"minimal":null,"low":"low"},"compat":{"supportsEagerToolInputStreaming":false},"headers":{"x":"y"},"featured":true}"#,
     );
@@ -152,14 +140,11 @@ fn wire_shapes_roundtrip_losslessly() {
 
 #[test]
 fn user_content_untagged_text_block_roundtrips_losslessly() {
-    // Live session files carry user text blocks without a `type` tag (earlier daemon builds); the
-    // block round-trips verbatim, no injected tag.
     assert_roundtrip::<Message>(r#"{"role":"user","content":[{"text":"hi"}],"timestamp":3}"#);
 }
 
 #[test]
 fn user_content_unknown_block_kind_is_preserved() {
-    // A newer build's block kind must never fail the load.
     assert_roundtrip::<Message>(
         r#"{"role":"user","content":[{"type":"video","url":"x","meta":{"a":1}}],"timestamp":4}"#,
     );
@@ -171,12 +156,10 @@ fn bare_block_payload_views() {
         r#"[{"text":"hi"},{"type":"image","data":"QQ==","mimeType":"image/png"},{"type":"file","id":"f"}]"#,
     )
     .unwrap();
-    // Tag-strict display text ignores un-modeled blocks (TS `block.type === "text"`).
     assert_eq!(content.text(), "");
     let UserContent::Blocks(blocks) = content else {
         panic!("expected blocks");
     };
-    // Provider payload views recover the bare text/image structurally.
     assert_eq!(blocks[0].text(), Some("hi"));
     assert_eq!(blocks[1].image(), Some(("QQ==", "image/png")));
     assert_eq!(blocks[2].text(), None);

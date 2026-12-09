@@ -1,8 +1,3 @@
-//! Anthropic Messages streaming provider: request headers and options here, message/tool conversion
-//! in [`convert`], params assembly in [`params`], and the SSE streaming core in [`stream`].
-//! OAuth/Claude-Code header modes, beta headers, and adaptive vs budget-based thinking selection
-//! live here.
-
 use serde_json::{json, Map, Value};
 
 use crate::env_api_keys::get_env_api_key;
@@ -29,9 +24,6 @@ mod stream_tests;
 
 pub const API_ANTHROPIC_MESSAGES: &str = "anthropic-messages";
 
-/// Claude Code version mimicked in OAuth mode. The API gates newer models on the claimed client
-/// version (e.g. claude-opus-5.5 requires >= 2.280), so keep this at or above the latest released
-/// Claude Code.
 const CLAUDE_CODE_VERSION: &str = "2.1.281";
 const FINE_GRAINED_TOOL_STREAMING_BETA: &str = "fine-grained-tool-streaming-2025-05-14";
 const INTERLEAVED_THINKING_BETA: &str = "interleaved-thinking-2025-05-14";
@@ -75,7 +67,6 @@ pub(crate) fn from_claude_code_name(name: &str, tools: Option<&[Tool]>) -> Strin
     name.to_string()
 }
 
-/// Effort levels for adaptive thinking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AnthropicEffort {
     Low,
@@ -97,9 +88,8 @@ impl AnthropicEffort {
     }
 }
 
-/// Thinking display mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // full TS option surface; variants set by callers
+#[allow(dead_code)]
 pub enum AnthropicThinkingDisplay {
     Summarized,
     Omitted,
@@ -114,9 +104,8 @@ impl AnthropicThinkingDisplay {
     }
 }
 
-/// Tool selection passed to the API.
 #[derive(Clone, Debug, PartialEq)]
-#[allow(dead_code)] // full TS option surface; variants set by callers
+#[allow(dead_code)]
 pub enum AnthropicToolChoice {
     Auto,
     Any,
@@ -135,7 +124,6 @@ impl AnthropicToolChoice {
     }
 }
 
-/// Provider-native options.
 #[derive(Clone, Default)]
 pub struct AnthropicOptions {
     pub base: StreamOptions,
@@ -147,17 +135,12 @@ pub struct AnthropicOptions {
     pub tool_choice: Option<AnthropicToolChoice>,
 }
 
-/// Resolved anthropic compat (`Required<AnthropicMessagesCompat>`).
 pub struct ResolvedAnthropicCompat {
     pub supports_eager_tool_input_streaming: bool,
     pub supports_long_cache_retention: bool,
-    /// Unsigned thinking is dropped from replayed history instead of replayed as a `thinking`
-    /// block. Claude rejects a thinking block without a valid signature; Anthropic-compatible
-    /// endpoints that never sign (`MiMo`, Kimi, `DeepSeek`) expect their reasoning passed back.
     pub requires_thinking_signature: bool,
 }
 
-/// Whether `model` is a Claude model, whichever provider routes it.
 fn is_claude_model(model: &Model) -> bool {
     model.provider == "anthropic" || model.id.to_ascii_lowercase().contains("claude")
 }
@@ -193,7 +176,6 @@ pub(crate) fn resolve_cache_retention(cache_retention: Option<CacheRetention>) -
     CacheRetention::Short
 }
 
-/// `cache_control` payload derived from the retention preference.
 pub struct CacheControl {
     pub ttl: Option<&'static str>,
 }
@@ -235,8 +217,6 @@ pub(crate) fn get_cache_control(
     (retention, Some(CacheControl { ttl }))
 }
 
-/// Fable/Mythos models — and Claude Opus 5.5 — think every turn and reject an explicit `thinking:
-/// {type: "disabled"}` (and any sampling params) with a 400.
 pub(crate) fn is_always_on_adaptive_thinking_model(model_id: &str) -> bool {
     model_id.contains("fable-5")
         || model_id.contains("mythos-5")
@@ -245,12 +225,6 @@ pub(crate) fn is_always_on_adaptive_thinking_model(model_id: &str) -> bool {
         || model_id.contains("opus-5.5")
 }
 
-/// The `thinking` payload a model needs when thinking is OFF.
-///
-/// `None` for a model that thinks every turn: it takes no field, and an
-/// explicit `disabled` is a 400. Sonnet 5.5 rejects `disabled` too but does
-/// accept `between_tools`, which is how it turns thinking off between tool
-/// calls - the value Anthropic's own error names.
 pub(crate) fn thinking_disabled_payload(model_id: &str) -> Option<serde_json::Value> {
     if is_always_on_adaptive_thinking_model(model_id) {
         return None;
@@ -261,8 +235,6 @@ pub(crate) fn thinking_disabled_payload(model_id: &str) -> Option<serde_json::Va
     Some(json!({ "type": "disabled" }))
 }
 
-/// Check if a model supports adaptive thinking (Opus 4.6+, Sonnet 4.6+, Haiku 5+). Haiku 5.x
-/// rejects `thinking: {type: "enabled", budget_tokens}` with a 400, like the other 5.x families.
 pub(crate) fn supports_adaptive_thinking(model_id: &str) -> bool {
     model_id.contains("opus-4-6")
         || model_id.contains("opus-4.6")
@@ -343,8 +315,6 @@ pub(crate) fn headers_to_pairs(headers: &Map<String, Value>) -> Vec<(String, Str
         .collect()
 }
 
-/// Build the request headers for the messages endpoint, mirroring the SDK client configurations
-/// (OAuth/Claude Code mode, cloudflare gateway, github-copilot, plain API key).
 pub(crate) fn build_request_headers(
     model: &Model,
     api_key: &str,
@@ -558,7 +528,6 @@ impl AnthropicOptions {
     }
 }
 
-/// Registry provider for the `anthropic-messages` API.
 pub struct AnthropicMessagesProvider;
 
 impl Provider for AnthropicMessagesProvider {
@@ -612,8 +581,7 @@ mod subscription_identity_tests {
     use super::build_request_headers;
     use crate::types::{zero_model_cost, Model, ModelInput};
 
-    // TS #2645's wire-contract assertions (anthropic-thinking-disable.test.ts): subscription
-    // requests claim the Claude Code client identity, and the claimed version must stay at or above
+    // Requests claim the Claude Code client identity, and the claimed version must stay at or above
     // what the API's model gates require (the opus-5.5 family rejects anything below 2.280).
     fn test_model() -> Model {
         Model {
@@ -669,7 +637,6 @@ mod subscription_identity_tests {
         model.max_tokens = 65_536;
         model.base_url = "http://127.0.0.1:9".into();
 
-        // ~10_000 estimated input tokens -> 10_000 room left in a 20_000 context window.
         let context = Context {
             system_prompt: None,
             messages: vec![Message::User(UserMessage {

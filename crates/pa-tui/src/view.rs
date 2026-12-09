@@ -1,8 +1,3 @@
-//! Interactive agent view: fullscreen chat frame — a pinned top bar, a
-//! scrollable transcript window (splash, chat rows, loader), and a dock.
-//! The session loop folds events into the view; this module owns row
-//! geometry and scroll behavior only.
-
 use crate::chat::{ChatEntry, CompactionState, Detail, WorkingState};
 use crate::chrome::{conversation_detail_status, ChromeState};
 use crate::editor::Editor;
@@ -25,11 +20,8 @@ mod rows;
 
 use layout::EntryLayout;
 
-/// Minimum transcript rows when the dock would crowd them out.
 pub const FULLSCREEN_MIN_TRANSCRIPT_ROWS: usize = 3;
 
-/// A `/share` gist upload in flight: the spinner rows that replace the
-/// editor while `gh gist create` runs.
 #[derive(Debug, Clone)]
 pub struct ShareLoader {
     pub message: String,
@@ -374,8 +366,6 @@ impl AgentView {
             queue_selected: None,
             chat: Vec::new(),
             pending_bash: Vec::new(),
-            // A chat starts at the collapsed conversation-detail level
-            // (operator directive 2026-09-28): only thinking is hidden.
             detail: Detail::Overview,
             working: None,
             compaction: None,
@@ -429,8 +419,6 @@ impl AgentView {
         self.terminal_rows = rows;
     }
 
-    /// Append one chat component (no cached layout yet). A paused window
-    /// folds the append into its tail bookkeeping, never a geometry resolve.
     pub fn push_entry(&mut self, entry: ChatEntry) {
         self.pending_handoff = None;
         self.chat.push(entry);
@@ -442,9 +430,6 @@ impl AgentView {
         self.chat.len()
     }
 
-    /// Pop the LAST chat entry with its cached layout (SANCTIONED
-    /// DIVERGENCE from TS, operator ruling 2026-09-23: the retry collapse
-    /// drops the superseded failed attempt's error row).
     pub fn pop_chat_entry(&mut self) -> Option<ChatEntry> {
         self.pending_handoff = None;
         let index = self.chat.len().checked_sub(1)?;
@@ -461,8 +446,6 @@ impl AgentView {
         self.chat.pop()
     }
 
-    /// Replace the text and tone of the status entry at `index` in place;
-    /// `false` when the entry is not a status row.
     pub fn update_status_row(
         &mut self,
         index: usize,
@@ -483,8 +466,6 @@ impl AgentView {
         true
     }
 
-    /// Append a replay transcript item (mapped onto chat components). A
-    /// tool result completes the pending tool card with the same id.
     pub fn push(&mut self, item: TranscriptItem) {
         if let TranscriptItem::ToolResult {
             tool_call_id,
@@ -499,13 +480,9 @@ impl AgentView {
                 matches!(entry, ChatEntry::Tool(card) if card.id == *tool_call_id && card.result.is_none())
             });
             if let Some(index) = pending {
-                // The result settles IN PLACE: the card's rows can grow
-                // when it lands, so the sparse fold must be prepared first.
                 self.prepare_entry_mutation(index);
                 if let Some(ChatEntry::Tool(card)) = self.chat.get_mut(index) {
                     card.started = true;
-                    // Replayed cards never saw the live execution: the
-                    // timing collapses to the rebuild instant.
                     let now = std::time::Instant::now();
                     card.started_at = Some(now);
                     card.ended_at = Some(now);
@@ -567,12 +544,9 @@ impl AgentView {
         self.note_prepended_entries(count, seam_before, cursor_spacing_before);
     }
 
-    /// Replace `range`, which lies below the viewport, with `entries`: a paused
-    /// viewport keeps its rows.
     pub fn replace_entries(&mut self, range: std::ops::Range<usize>, entries: Vec<ChatEntry>) {
         self.pending_handoff = None;
         let width = self.layout_width;
-        // The entry after the range re-measures too: its spacing follows its neighbor.
         let follower = usize::from(range.end < self.chat.len());
         let rows = |view: &Self, from: usize, to: usize| -> usize {
             (from..to)
@@ -593,8 +567,6 @@ impl AgentView {
         }
     }
 
-    /// Drop the first `count` entries, which lie above the viewport: the window
-    /// re-anchors to the tail, which they do not touch.
     pub fn drop_leading_entries(&mut self, count: usize) {
         if count == 0 {
             return;
@@ -605,7 +577,6 @@ impl AgentView {
         self.note_dropped_entries(count);
     }
 
-    /// Splice the chat and every per-entry cache keyed by its index.
     fn splice_chat(&mut self, range: std::ops::Range<usize>, entries: Vec<ChatEntry>) {
         let inserted = entries.len();
         let removed = range.len();
@@ -656,7 +627,6 @@ impl AgentView {
         self.chat.splice(range, entries);
     }
 
-    /// The first and last chat entries the last frame showed.
     pub(crate) fn visible_entries(&self) -> Option<(usize, usize)> {
         let entries = self
             .click
@@ -666,8 +636,6 @@ impl AgentView {
         Some((entries.clone().min()?, entries.max()?))
     }
 
-    /// Drop the whole transcript and its cached layout (a fresh snapshot
-    /// rebuild re-renders every row).
     pub fn clear_chat(&mut self) {
         self.pending_handoff = None;
         self.sparse_enabled = true;
@@ -683,8 +651,6 @@ impl AgentView {
         self.older_history_loading = false;
     }
 
-    /// Prepare an in-place mutation of one entry: capture its current
-    /// height for `mark_entry_stale`'s tail bookkeeping fold.
     pub fn prepare_entry_mutation(&mut self, index: usize) {
         self.pending_handoff = None;
         if self.sparse_window_is_tail_anchored() && self.layout_width > 0 {
@@ -693,8 +659,6 @@ impl AgentView {
         }
     }
 
-    /// Mark one chat entry's cached rows stale: the next frame lays it out again. A mutated
-    /// entry changes every LATER spacing-driven row, so those go stale too.
     pub fn mark_entry_stale(&mut self, index: usize) {
         self.pending_handoff = None;
         if let Some((pending, before)) = self.sparse_mutation.take() {
@@ -721,7 +685,6 @@ impl AgentView {
         }
     }
 
-    /// The conversation-detail label for the prompt-context row.
     fn detail_label(&self) -> String {
         let key = self
             .editor
@@ -736,8 +699,6 @@ impl AgentView {
         )
     }
 
-    /// Scroll the transcript window: scrolling up pauses following and
-    /// reaching the bottom resumes it.
     pub fn scroll_by(&mut self, delta: isize) {
         if let Some(window) = &mut self.sparse_window {
             window.scroll_by(delta);
@@ -756,7 +717,6 @@ impl AgentView {
         }
     }
 
-    /// Jump to the transcript start; an empty transcript keeps following.
     pub fn scroll_to_top(&mut self) {
         if self.has_selection() {
             self.resolve_sparse_geometry();
@@ -780,8 +740,6 @@ impl AgentView {
         self.following = true;
     }
 
-    /// One page of the transcript window: the window minus one row, at
-    /// least one.
     pub fn page_size(&self) -> usize {
         self.window_rows.saturating_sub(1).max(1)
     }
@@ -799,8 +757,6 @@ impl AgentView {
         }
     }
 
-    /// Render the scrollable transcript: splash rows, chat rows, and the
-    /// working loader (the full compose; fullscreen composes only its window).
     pub fn render_transcript(&mut self, width: usize) -> Vec<Line> {
         let layout = self.layout_pass(width);
         self.transcript_window(&layout, 0, usize::MAX)
@@ -842,8 +798,6 @@ fn item_to_entry(item: TranscriptItem) -> ChatEntry {
             started: false,
             ..Default::default()
         })),
-        // A replayed tool result normally folds onto its pending card through `AgentView::push`;
-        // this arm keeps a standalone card when unmatched.
         TranscriptItem::ToolResult {
             tool_call_id,
             tool_name,
@@ -876,8 +830,6 @@ fn item_to_entry(item: TranscriptItem) -> ChatEntry {
             full_output_path,
             excluded,
         } => {
-            // The same component the live events render, completed over
-            // the recorded output.
             let mut card = crate::bash_card::BashExecutionCard::settled(&command, excluded);
             card.append_output(&output);
             card.set_complete(exit_code, cancelled, truncated, full_output_path);
@@ -899,8 +851,6 @@ mod tests;
 mod chunk_selection_tests {
     use super::chunk_selection;
 
-    /// A fully-covered line highlights to the chunk's own end (the
-    /// chunk-local length), not `chunk length - source start`.
     #[test]
     fn wrapped_chunks_on_fully_covered_lines_highlight_to_their_end() {
         let sel = Some(((0, 10), (2, 5)));

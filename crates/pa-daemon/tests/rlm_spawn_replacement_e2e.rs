@@ -1,20 +1,11 @@
-//! RLM child admission vs worker replacement: concurrent spawns stay
-//! admitted, a child whose worker is replaced after admission still
-//! receives its task prompt exactly once and keeps its answer, and no
-//! admitted child is torn down.
-// Stack-resident futures by design on the daemon's hot paths.
 #![allow(clippy::large_futures)]
-// Narrowing casts sit at OS boundaries (pid/fd/time/size) where the kernel
-// bounds the values.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-// Style gate only, not correctness.
 #![allow(clippy::too_many_lines)]
-// API-shape opinions, not defects; the surfaces are deliberate.
 #![allow(
     clippy::unnecessary_wraps,
     clippy::zero_sized_map_values,
@@ -48,8 +39,6 @@ impl Drop for Daemon {
     }
 }
 
-// The timeout panic path cannot wait on the child; the test process exits
-// immediately afterwards, reaping it.
 #[allow(clippy::zombie_processes)]
 fn spawn_daemon(socket: &Path, agent_dir: &Path) -> Daemon {
     let binary = env!("CARGO_BIN_EXE_pa-daemon");
@@ -60,22 +49,14 @@ fn spawn_daemon(socket: &Path, agent_dir: &Path) -> Daemon {
         .arg("--agent-dir")
         .arg(agent_dir)
         .stdout(Stdio::null())
-        // The supervisor's debug stream lands next to the agent dir so a
-        // failing wait can print the routing story.
         .stderr(Stdio::from(
             std::fs::File::create(agent_dir.join("supervisor.stderr")).expect("stderr file"),
         ))
         .env("PA_DAEMON_DEBUG", "1")
-        // A supervisor killed at teardown must not leak its session workers
-        // into later test binaries: the worker's supervisor-lost exit runs
-        // on this short window instead of the 5-minute default.
         .env(
             pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
             "15000",
         )
-        // The worker-connect budget must survive parallel-load e2e runs
-        // (four workers while the whole workspace runs around them); stays
-        // under the spawn admission's 120s link budget.
         .env("PA_DAEMON_WORKER_CONNECT_TIMEOUT_MS", "90000")
         .spawn()
         .expect("spawn pa-daemon supervisor");
@@ -133,8 +114,6 @@ impl Client {
 
     fn read_line(&mut self) -> Value {
         let mut line = String::new();
-        // Generous: under parallel load a line can lag far past an
-        // interactive box's latency.
         let deadline = Instant::now() + Duration::from_mins(1);
         self.reader
             .get_mut()
@@ -208,14 +187,13 @@ fn children(socket: &Path, agent_dir: &Path, script: &Path) -> SupervisorChildSe
         "parent-active-id".to_string(),
         std::sync::Arc::new(pa_daemon::model_allowlist::ModelRefusalTelemetry::new(
             agent_dir.to_path_buf(),
-            /*telemetry_disabled*/ true,
+            true,
         )),
         String::new(),
     );
     sessions.set_identity(ParentIdentity {
         rlm_depth: 0,
         rlm_max_depth: 2,
-        // Off-catalog on purpose: scripted children do not resolve models.
         model: Some("scripted/faux-1".to_string()),
         cwd: Some(agent_dir.to_string_lossy().to_string()),
         session_id: Some("parent-session-uuid".to_string()),
@@ -272,9 +250,6 @@ fn worker_pid(agent_dir: &Path, socket: &Path, worker_id: &str) -> u32 {
         .expect("worker descriptor pid") as u32
 }
 
-// Multi-thread runtime: the detached task prompts (`tokio::spawn` inside
-// `SupervisorChildSessions`) must progress while the test thread blocks in
-// its synchronous JSONL/file polls.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_spawns_prompt_exactly_once_across_a_worker_replacement() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -332,10 +307,6 @@ async fn concurrent_spawns_prompt_exactly_once_across_a_worker_replacement() {
         );
     }
 
-    // The replacement: kill kid-a's worker after its admission. No parent
-    // turn is running, so the detached task prompt fires at spawn and the
-    // kill can land before the prompt, during the turn, or after the answer;
-    // every order must keep the prompt and the answer.
     let kid_a_worker_id = {
         let row = wait_until(Duration::from_mins(1), "kid-a roster row", || {
             roster_summaries(&mut client, "l1")
@@ -357,8 +328,6 @@ async fn concurrent_spawns_prompt_exactly_once_across_a_worker_replacement() {
 
     children.notify_turn_done();
 
-    // kid-a's prompt must survive the replacement; the budget covers the
-    // replacement window end to end.
     for (child_id, name) in child_ids.iter().zip(names.iter()) {
         let marker = format!("marker-replacement-e2e-{}", name.trim_start_matches("kid-"));
         let session_file = child_session_file(&agent_dir, child_id);

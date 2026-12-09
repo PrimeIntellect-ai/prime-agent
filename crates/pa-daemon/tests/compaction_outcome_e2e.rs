@@ -1,18 +1,11 @@
-//! Durable `compaction_outcome` row e2e (TS `_endCompactionUnsuccessfully`
-//! -> `_persistCompactionOutcome`): a forced FAILED auto-compaction appends
-//! the durable custom row, broadcasts it before the settled `compaction_end`,
-//! and keeps it out of the provider request (the KV-cacheable prefix).
 #![allow(clippy::large_futures)]
-// 64-bit-only targets; the narrowing casts sit at bounded OS boundaries.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-// Fn length is a style gate, not correctness.
 #![allow(clippy::too_many_lines)]
-// API-shape opinions, not defects; the surfaces are deliberate.
 #![allow(
     clippy::unnecessary_wraps,
     clippy::zero_sized_map_values,
@@ -34,7 +27,6 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-/// The compaction summarizer request marker (the fixed summarization prompt).
 const SUMMARIZER_MARKER: &str = "context summarization assistant";
 
 struct Supervisor {
@@ -50,9 +42,6 @@ impl Drop for Supervisor {
     }
 }
 
-/// What the mock answers a summarizer request with: the fixed turn reply,
-/// a 500, or a blank-but-billed HTTP 200 stream (the glm-ht failure shape:
-/// a successful reply whose only content delta is empty, with usage billed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SummarizerMode {
     TurnReply,
@@ -60,10 +49,6 @@ enum SummarizerMode {
     Blank,
 }
 
-/// An OpenAI-compatible SSE mock with a switchable summarizer mode: any
-/// request carrying the summarization prompt is answered per
-/// [`SummarizerMode`]; every other request gets the fixed reply. The usage
-/// list makes the second turn cross (f14-auto shape).
 struct CompactionMock {
     requests: Arc<Mutex<Vec<Value>>>,
     summarizer_mode: Arc<Mutex<SummarizerMode>>,
@@ -159,8 +144,6 @@ fn is_summarizer_request(body: &Value) -> bool {
     })
 }
 
-/// The OpenAI-compatible SSE stream for one assistant reply: a content
-/// delta, the finish chunk, and the terminal usage frame.
 fn sse_stream(content: &str, usage: &Value) -> String {
     let mut payload = String::new();
     for data in [
@@ -217,8 +200,6 @@ fn serve(
     let body: Value = serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
     let index = requests.lock().expect("mock lock").len();
     requests.lock().expect("mock lock").push(body.clone());
-    // Turn 2 reports the over-threshold usage; every other request reports the small
-    // usage so the session does not re-cross.
     let usage = if index == 1 {
         crossing_usage()
     } else {
@@ -238,8 +219,6 @@ fn serve(
                     .as_bytes(),
                 );
             }
-            // The blank-but-billed success: an empty content delta, a "stop"
-            // finish, and usage the provider still bills.
             SummarizerMode::Blank => {
                 return stream.write_all(
                     format!(
@@ -342,8 +321,6 @@ impl Client {
         }
     }
 
-    /// Park broadcast events still in flight after a response (trailing frames can land right after
-    /// the prompt completes).
     fn drain_events(&mut self, quiet_ms: u64) {
         let deadline = Instant::now() + Duration::from_millis(quiet_ms);
         self.reader
@@ -386,9 +363,6 @@ impl Client {
     }
 }
 
-/// The live session right after a failed threshold auto-compaction: the
-/// broadcast events ride the client, and the harness (client, mock,
-/// supervisor, dir) stays alive for follow-up turns.
 struct FailedCompactionRun {
     client: Client,
     mock: CompactionMock,
@@ -400,9 +374,6 @@ struct FailedCompactionRun {
     _dir: tempfile::TempDir,
 }
 
-/// Drive the f14-auto shape once: seed a turn over the mock, flip its
-/// summarizer mode to `mode`, and send the crossing turn that fires the
-/// threshold auto-compaction against that mode.
 fn drive_failed_auto_compaction(mode: SummarizerMode) -> FailedCompactionRun {
     let dir = tempfile::tempdir().expect("temp dir");
     let agent_dir = dir.path().join("agent");
@@ -432,8 +403,6 @@ fn drive_failed_auto_compaction(mode: SummarizerMode) -> FailedCompactionRun {
         .to_string(),
     )
     .expect("write models.json");
-    // The f14-auto shape: a tiny reserve (the 4_096 estimate-error floor governs the headroom)
-    // puts the combined ceiling at 119_808 on the 128k window — the 126_010 crossing fires.
     std::fs::write(
         agent_dir.join("settings.json"),
         json!({ "compaction": {"enabled": true, "reserveTokens": 500, "keepRecentTokens": 10} })
@@ -479,9 +448,6 @@ fn drive_failed_auto_compaction(mode: SummarizerMode) -> FailedCompactionRun {
     let seeded = client.read_response("p1");
     assert_eq!(seeded["success"], true, "seed prompt failed: {seeded}");
 
-    // The crossing turn reports 126010 tokens (over the 500-token headroom): the
-    // threshold check fires a compaction, and the mock answers its summarizer
-    // request per `mode`.
     mock.set_summarizer_mode(mode);
     client.send_command(
         "p2",
@@ -492,7 +458,7 @@ fn drive_failed_auto_compaction(mode: SummarizerMode) -> FailedCompactionRun {
         crossed["success"], true,
         "crossing prompt failed: {crossed}"
     );
-    let summarizer_index = 2; // turn 1, turn 2, then the compaction summarizer
+    let summarizer_index = 2;
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline && mock.request_count() <= summarizer_index {
         std::thread::sleep(Duration::from_millis(50));
@@ -512,15 +478,8 @@ fn drive_failed_auto_compaction(mode: SummarizerMode) -> FailedCompactionRun {
     }
 }
 
-/// The failure-path observables shared by every failure mode: the durable
-/// `compaction_outcome` row broadcasts before the settled unsuccessful
-/// `compaction_end`, and the session file carries exactly one durable row
-/// with the same failure message. Returns the failure message and the
-/// persisted session file content for mode-specific follow-ups.
 fn assert_unsuccessful_compaction_observed(run: &FailedCompactionRun) -> (String, String) {
     let client = &run.client;
-    // The broadcast: the durable row's message pair, then the settled end carrying
-    // the same failure message (TS `_endCompactionUnsuccessfully` order).
     let row_start = client
         .events
         .iter()
@@ -570,14 +529,10 @@ fn assert_unsuccessful_compaction_observed(run: &FailedCompactionRun) -> (String
     );
     let end_event = client.events[compaction_end_index].clone();
     assert_eq!(end_event["errorMessage"], json!(failure_message));
-    // TS `_endCompactionUnsuccessfully` passes no `errorSeverity` for automatic
-    // failures, so the wire carries no key at all.
     assert_eq!(end_event["errorSeverity"], json!(null));
     assert_eq!(end_event["aborted"], false);
     assert_eq!(end_event["willRetry"], false);
 
-    // The session file carries the row (TS `appendCustomMessageEntryWithRollback` shape)
-    // and a session UUID, not the worker's active id.
     let session_file = std::fs::read_dir(&run.session_dir)
         .expect("list session dir")
         .flatten()
@@ -612,8 +567,6 @@ fn forced_failed_auto_compaction_records_the_durable_outcome_row() {
     let mut run = drive_failed_auto_compaction(SummarizerMode::Unavailable);
     let (failure_message, _) = assert_unsuccessful_compaction_observed(&run);
 
-    // The next turn: recovery compaction succeeds and the provider request NEVER contains
-    // the disclosure — the exclusion that keeps the KV-cacheable prefix unaffected.
     run.mock.set_summarizer_mode(SummarizerMode::TurnReply);
     let before_next = run.mock.request_count();
     run.client.send_command(
@@ -636,17 +589,11 @@ fn forced_failed_auto_compaction_records_the_durable_outcome_row() {
     );
 }
 
-/// The live failure shape behind the empty-summary bug: an HTTP-success
-/// summarizer reply that is blank-but-billed lands on the SAME failure path
-/// as a 500 — a durable failed outcome row, no compaction row, and the
-/// transcript intact.
 #[test]
 fn blank_summarizer_reply_fails_the_compaction_and_keeps_the_transcript() {
     let run = drive_failed_auto_compaction(SummarizerMode::Blank);
     let (_, session_file) = assert_unsuccessful_compaction_observed(&run);
 
-    // The blank summary is never committed: no compaction row lands, and the
-    // message rows from both turns stay in the transcript.
     let rows: Vec<Value> = session_file
         .lines()
         .filter_map(|line| serde_json::from_str(line).ok())

@@ -1,7 +1,3 @@
-//! Prime Agent Traces login: the `agent_traces` scope check and the RSA browser challenge
-//! yielding a trace-write key, plus the prime-cli reuse tried first. The interactive surface
-//! lives in the composition root.
-
 use std::path::Path;
 use std::time::Duration;
 
@@ -19,7 +15,6 @@ pub const PRIME_AGENT_TRACES_PROVIDER_ID: &str = "prime-agent-traces";
 pub const PRIME_AGENT_TRACES_PROVIDER_NAME: &str = "Prime Agent Traces";
 pub const DEFAULT_POLL_INTERVAL_MS: u64 = 5_000;
 
-/// The override (or the env key) normalized, else the platform default.
 pub fn resolve_prime_agent_traces_base_url(base_url: Option<&str>) -> String {
     let override_url = base_url
         .map(str::to_string)
@@ -34,8 +29,6 @@ fn resolve_prime_agent_traces_challenge_config() -> (String, String) {
     )
 }
 
-/// The stored or pasted key must carry the `agent_traces` write permission.
-///
 /// # Errors
 ///
 /// Returns [`PrimeAccessError::Failed`] when the `whoami` request fails or its body is invalid.
@@ -56,7 +49,6 @@ pub async fn check_prime_agent_traces_access(
     .await
 }
 
-/// The challenge URL and the code line (the dialog shows both).
 pub struct PrimeAuthInfo {
     pub url: String,
     pub instructions: String,
@@ -105,7 +97,6 @@ struct PrimeChallenge {
     status_auth_token: String,
 }
 
-/// POST the public key, read the challenge and the status token.
 async fn generate_prime_challenge(
     http: &dyn PrimeHttp,
     base_url: &str,
@@ -147,8 +138,6 @@ async fn generate_prime_challenge(
     })
 }
 
-/// Poll the status until the encrypted result lands, then decrypt the
-/// API key (RSA-OAEP-SHA256).
 async fn poll_prime_challenge_result(
     http: &dyn PrimeHttp,
     base_url: &str,
@@ -207,9 +196,6 @@ fn decrypt_prime_challenge_result(
         .map_err(|_| "Prime login challenge result is not UTF-8".to_string())
 }
 
-/// The code, plus the scope when the arm passes one. A plain sync fn: the
-/// serializer's encoding callback is not `Sync`, so naming a local inside the
-/// async login would lose `Send`.
 fn prime_challenge_query(code: &str, scope: Option<&str>) -> String {
     let mut serializer = url::form_urlencoded::Serializer::new(String::new());
     serializer.append_pair("code", code);
@@ -219,8 +205,6 @@ fn prime_challenge_query(code: &str, scope: Option<&str>) -> String {
     serializer.finish()
 }
 
-/// The keypair, the challenge, the auth URL callback, and the status
-/// poll; the scope rides the URL only when the arm passes one.
 pub(super) async fn run_prime_browser_login(
     http: &dyn PrimeHttp,
     base_url: &str,
@@ -237,7 +221,6 @@ pub(super) async fn run_prime_browser_login(
         .to_public_key_pem(rsa::pkcs8::LineEnding::LF)
         .map_err(|error| error.to_string())?;
     let challenge = generate_prime_challenge(http, base_url, &public_key, timeout_ms).await?;
-    // TS builds the URL with `URLSearchParams` (space encodes as `+`).
     let query = prime_challenge_query(&challenge.challenge, scope);
     let auth_url = format!("{frontend_url}/dashboard/tokens/challenge?{query}");
     on_auth(&PrimeAuthInfo {
@@ -255,9 +238,6 @@ pub(super) async fn run_prime_browser_login(
     .await
 }
 
-/// The prime-cli credential reuse, then the browser challenge and the final `agent_traces` access
-/// check.
-///
 /// # Errors
 ///
 /// Returns a human-readable error when any access check fails.
@@ -303,7 +283,6 @@ pub async fn login_prime_agent_traces(
         http,
         &trace_base_url,
         &frontend_url,
-        // TS passes the scope only on the traces arm; the URL keeps it.
         Some("agent_traces"),
         callbacks.on_auth,
         request_timeout_ms,
@@ -334,8 +313,6 @@ mod tests {
 
     type PrimeHttpResponse = super::super::prime_inference::PrimeHttpResponse;
 
-    /// A scripted transport: exact URL -> response, in call order. With `dynamic_generate` the
-    /// generate POST answers a fixed challenge and the status poll answers pending once.
     struct ScriptedHttp {
         queue: Mutex<VecDeque<(String, u16, String)>>,
         dynamic_generate: bool,
@@ -387,16 +364,11 @@ mod tests {
             _api_key: &str,
             _timeout_ms: u64,
         ) -> Pin<Box<dyn Future<Output = Result<PrimeHttpResponse, String>> + Send>> {
-            // The boxed answer is 'static, so the read resolves before
-            // the future arms.
             let url = url.to_string();
             self.served.lock().unwrap().push(url.clone());
-            // The cipher stays until the result response consumes it.
             let dynamic = self.dynamic_status.lock().unwrap().clone();
             let answer = if url.contains("/api/v1/auth_challenge/status") && dynamic.is_some() {
                 if self.status_pending_once.swap(false, Ordering::SeqCst) {
-                    // The first poll answers pending (the flow sleeps its
-                    // interval).
                     Ok(PrimeHttpResponse {
                         status: 200,
                         body: r#"{"pending":true}"#.to_string(),
@@ -468,8 +440,6 @@ mod tests {
         )
     }
 
-    /// The engine reads process env (the base-URL override); the tests
-    /// that touch it serialize on one lock.
     fn env_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock()
@@ -480,8 +450,6 @@ mod tests {
         prime_cli_config_path: Option<&std::path::Path>,
     ) -> PrimeAgentTracesLoginOptions<'_> {
         let mut options = PrimeAgentTracesLoginOptions::new(prime_cli_config_path);
-        // The poll interval stays real but short, so tests yield without
-        // the product's 5s window.
         options.poll_interval_ms = Some(10);
         options
     }
@@ -538,7 +506,6 @@ mod tests {
     }
 
     #[tokio::test]
-    // The env lock is held across awaits by design (env must stay stable).
     #[allow(clippy::await_holding_lock)]
     async fn the_login_reuses_an_eligible_prime_cli_key() {
         let _env = env_lock();
@@ -571,7 +538,6 @@ mod tests {
     }
 
     #[tokio::test]
-    // The env lock is held across awaits by design (env must stay stable).
     #[allow(clippy::await_holding_lock)]
     async fn the_browser_login_completes_the_challenge_round_trip() {
         let _env = env_lock();
@@ -624,7 +590,6 @@ mod tests {
     }
 
     #[tokio::test]
-    // The env lock is held across awaits by design (env must stay stable).
     #[allow(clippy::await_holding_lock)]
     async fn the_browser_key_without_traces_access_reports_the_ts_error() {
         let _env = env_lock();
@@ -648,7 +613,6 @@ mod tests {
     }
 
     #[tokio::test]
-    // The env lock is held across awaits by design (env must stay stable).
     #[allow(clippy::await_holding_lock)]
     async fn an_ineligible_cli_key_falls_through_to_the_browser() {
         let _env = env_lock();
@@ -660,7 +624,6 @@ mod tests {
             r#"{"api_key":"cli-key","base_url":"https://api.primeintellect.ai"}"#,
         )
         .expect("config");
-        // The cli key lacks trace access; the browser key passes.
         let http = ScriptedHttp::new(vec![whoami_ok(false), whoami_ok(true)]);
         let logged = Mutex::new(Vec::<String>::new());
         let callbacks = PrimeAgentTracesCallbacks {
@@ -684,12 +647,10 @@ mod tests {
     }
 
     #[tokio::test]
-    // The env lock is held across awaits by design (env must stay stable).
     #[allow(clippy::await_holding_lock)]
     async fn an_expired_challenge_reports_the_ts_error() {
         let _env = env_lock();
         std::env::remove_var("PRIME_AGENT_TRACES_BASE_URL");
-        // The dynamic generate stays off so the queue owns every answer.
         let http = ScriptedHttp::without_dynamic(vec![
             (
                 "https://api.primeintellect.ai/api/v1/auth_challenge/generate",

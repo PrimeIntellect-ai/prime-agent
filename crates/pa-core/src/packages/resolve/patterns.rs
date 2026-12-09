@@ -1,15 +1,7 @@
-//! Resource-filter patterns: plain and glob includes, `!` excludes, and
-//! `+`/`-` force forms, applied against paths relative to a base directory.
-//! Matching is minimatch-compatible via globset with literal separators
-//! (`*`/`?` never cross `/`, `**` spans segments); invalid patterns match
-//! nothing (TS treats them as non-matches).
-
 use std::path::{Path, PathBuf};
 
 use globset::GlobBuilder;
 
-/// True when the entry is a pattern rather than a plain path: `!`/`+`/`-`
-/// override prefixes or glob metacharacters.
 pub(crate) fn is_pattern(entry: &str) -> bool {
     entry.starts_with('!')
         || entry.starts_with('+')
@@ -18,12 +10,10 @@ pub(crate) fn is_pattern(entry: &str) -> bool {
         || entry.contains('?')
 }
 
-/// True when the entry is one of the `!`/`+`/`-` override forms.
 pub(crate) fn is_override_pattern(entry: &str) -> bool {
     entry.starts_with('!') || entry.starts_with('+') || entry.starts_with('-')
 }
 
-/// True when the entry contains glob metacharacters.
 pub(crate) fn has_glob_pattern(entry: &str) -> bool {
     entry.contains('*') || entry.contains('?')
 }
@@ -41,7 +31,6 @@ pub(crate) fn split_patterns(entries: &[String]) -> (Vec<String>, Vec<String>) {
     (plain, patterns)
 }
 
-/// The `!`/`+`/`-` entries of a pattern list.
 fn override_patterns(patterns: &[String]) -> Vec<String> {
     patterns
         .iter()
@@ -58,7 +47,6 @@ fn path_to_posix(path: &Path) -> String {
     to_posix(&path.to_string_lossy())
 }
 
-/// minimatch-style single-pattern match over a posix path string.
 pub(crate) fn minimatch(value: &str, pattern: &str) -> bool {
     let Ok(glob) = GlobBuilder::new(pattern)
         .literal_separator(true)
@@ -70,9 +58,6 @@ pub(crate) fn minimatch(value: &str, pattern: &str) -> bool {
     glob.compile_matcher().is_match(value)
 }
 
-/// The relative-path, basename, and full-path match candidates for a file,
-/// plus the parent-directory candidates when the file is a `SKILL.md` (the
-/// skill is named by its directory, so patterns may target either).
 struct MatchCandidates {
     rel: String,
     name: String,
@@ -113,9 +98,6 @@ fn match_candidates(file_path: &Path, base_dir: &Path) -> MatchCandidates {
     }
 }
 
-/// True when the file matches any glob pattern, tested against its path
-/// relative to the base dir, its basename, and its full path (plus the
-/// parent-directory forms for `SKILL.md` files).
 pub(crate) fn matches_any_pattern(file_path: &Path, patterns: &[String], base_dir: &Path) -> bool {
     let candidates = match_candidates(file_path, base_dir);
     patterns.iter().any(|pattern| {
@@ -138,7 +120,6 @@ pub(crate) fn matches_any_pattern(file_path: &Path, patterns: &[String], base_di
     })
 }
 
-/// Strip a leading `./` and normalize separators (exact-pattern form).
 fn normalize_exact_pattern(pattern: &str) -> String {
     let stripped = pattern
         .strip_prefix("./")
@@ -147,8 +128,6 @@ fn normalize_exact_pattern(pattern: &str) -> String {
     to_posix(stripped)
 }
 
-/// True when the file equals any exact pattern: its path relative to the
-/// base dir or its full path (plus parent-directory forms for `SKILL.md`).
 pub(crate) fn matches_any_exact_pattern(
     file_path: &Path,
     patterns: &[String],
@@ -167,8 +146,6 @@ pub(crate) fn matches_any_exact_pattern(
     })
 }
 
-/// Override-only enablement: `!` excludes, `+` force-includes (exact),
-/// `-` force-excludes (exact, applied last).
 pub(crate) fn is_enabled_by_overrides(
     file_path: &Path,
     patterns: &[String],
@@ -206,10 +183,6 @@ pub(crate) fn is_enabled_by_overrides(
     enabled
 }
 
-/// Apply include/exclude/force-include/force-exclude patterns to a list of
-/// paths and return the enabled ones (input order preserved).
-///
-/// Order of application: includes, excludes, force-includes, force-excludes.
 pub(crate) fn apply_patterns(
     all_paths: &[PathBuf],
     patterns: &[String],
@@ -257,10 +230,6 @@ pub(crate) fn apply_patterns(
     result
 }
 
-/// `globSync`-equivalent discovery: every filesystem path under `root`
-/// (directories included) matching the glob, as absolute paths in
-/// lexicographic order. Dotfiles are only matched when the pattern itself
-/// references a dot-prefixed segment.
 pub(crate) fn glob_paths(pattern: &str, root: &Path) -> Vec<PathBuf> {
     let pattern = pattern
         .strip_prefix("./")
@@ -287,7 +256,7 @@ pub(crate) fn glob_paths(pattern: &str, root: &Path) -> Vec<PathBuf> {
         children.sort();
         for child in children {
             let Ok(meta) = std::fs::metadata(&child) else {
-                continue; // broken symlink or unreadable entry
+                continue;
             };
             let rel = super::super::source::path_relative(root, &child);
             if !rel.is_empty()

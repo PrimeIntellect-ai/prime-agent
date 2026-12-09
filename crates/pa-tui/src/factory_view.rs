@@ -1,31 +1,3 @@
-//! The run view: ONE run — the SAME block diagram the machine view
-//! draws, with the live overlay painted over it. The run's header and
-//! stats ride the top; every state's box carries its status glyph and
-//! color (running accent, done muted, error red, pending dim), its agent
-//! occupancy (`… · 3 run · 2 queued`), and its spawned child sessions
-//! nested underneath; the last-fired edges light green. The machines
-//! list is the multi-run surface (the stacked feed retired).
-//!
-//! The arrows walk the run's header and EVERY state in declared order
-//! (a state without a child stays selectable — the node view inspects
-//! never-entered and python states too); Enter opens the state's NODE
-//! VIEW (the shared inspection surface: the instance list, the realized
-//! prompt, the inputs, the answer, the template files), `o`/→ open the
-//! state's latest child session through the standard session open, ←/Esc
-//! close the page. Navigation never acts on a run: the stop rides the
-//! agents view's two-press `app.agents.delete` grammar (a header stops
-//! its run, a state stops its running child), and `r` resumes a paused
-//! run.
-//!
-//! The view is pure presentation and selection: the session UI owns the
-//! refresh cadence (the run's collect cycle: a bounded watch on the
-//! selected run, then the graph list), executes the actions (run
-//! stop/resume on the daemon's `factory_activity` lane, the node view's
-//! `node` fetch, a child stop on `cancel_rlm_child`, the open through
-//! the session's roster), and repaints on the snapshot signatures'
-//! hysteresis (a per-transition repaint never spams: only a
-//! notice-worthy run-shape change flips the repaint signal).
-
 use serde_json::Value;
 
 use crate::keybindings::{format_key_text, KeybindingsManager};
@@ -54,14 +26,10 @@ use diagram::{
     FactoryUsage,
 };
 
-/// The refresh cadence's watch bound (ms): the kernel's own collect poll
-/// slice (`POLL_TIMEOUT_MS`), so a change repaints at the run's pace.
 pub const FACTORY_WATCH_TICK_MS: u64 = 2_000;
 
-/// How many trailing milestone labels a panel shows.
 pub const MILESTONE_TAIL: usize = 3;
 
-/// One run's fused snapshot (the kernel `factory.graph` shape).
 #[derive(Debug, Clone, PartialEq)]
 pub struct FactoryRunSnapshot {
     pub run_id: String,
@@ -79,8 +47,6 @@ pub struct FactoryRunSnapshot {
 }
 
 impl FactoryRunSnapshot {
-    /// The panel header's display name: the run's name, else the spec id,
-    /// else the run id's head.
     #[must_use]
     pub fn display_name(&self) -> String {
         self.name
@@ -89,14 +55,6 @@ impl FactoryRunSnapshot {
             .unwrap_or_else(|| self.spec_id.clone())
     }
 
-    /// The hysteresis signature: the run's notice-worthy shape (the run
-    /// state, every node's entry/instance statuses, and the fired-edge
-    /// set). Two snapshots with the same signature paint the same panel.
-    /// The clock never trips the signature: `elapsed_ms` advances on every
-    /// poll, so including it would light the changed marker on every
-    /// refresh and the marker would never decay (the elapsed display
-    /// repaints on the refresh cadence; only a run-shape change is
-    /// notice-worthy).
     #[must_use]
     pub fn signature(&self) -> String {
         let mut parts = vec![self.state.clone().unwrap_or_default()];
@@ -111,8 +69,6 @@ impl FactoryRunSnapshot {
         parts.join("|")
     }
 
-    /// The states with an in-flight entry or live instances (the
-    /// diagram's bright rows).
     #[must_use]
     pub fn active_state_ids(&self) -> Vec<String> {
         self.states
@@ -126,20 +82,11 @@ impl FactoryRunSnapshot {
             .collect()
     }
 
-    /// Whether the run still holds running children (admitted residents,
-    /// or any in-flight instance a terminal state can carry — a `done`
-    /// run whose residents still run stays actionable).
     #[must_use]
     pub fn children_in_flight(&self) -> bool {
         self.usage.as_ref().is_some_and(|usage| usage.running > 0)
     }
 
-    /// Whether the run is LIVE in the dock/page sense: a live state
-    /// (running/stopping/paused), or children still in flight — the
-    /// kernel's own unscoped-list liveness rule (`state in live_states
-    /// or running > 0`): a `done`/`failed` run whose resident children
-    /// still run keeps its panel, its dock count, and its stop control
-    /// while any child runs, and a fully terminal run offers nothing.
     #[must_use]
     pub fn is_live(&self) -> bool {
         matches!(
@@ -148,18 +95,12 @@ impl FactoryRunSnapshot {
         ) || self.children_in_flight()
     }
 
-    /// Whether the run is paused (an escalate, budget, or max-* pause
-    /// waiting for resume): live, but not running. Every count splits the
-    /// live runs on this one predicate.
     #[must_use]
     pub fn is_paused(&self) -> bool {
         self.state.as_deref() == Some("paused")
     }
 }
 
-/// The live runs split on [`FactoryRunSnapshot::is_paused`]: the agents
-/// view's factory line shows the running runs apart from the paused
-/// ones (the bar's machines item shows the running count alone).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FactoryRunCounts {
     pub running: usize,
@@ -167,7 +108,6 @@ pub struct FactoryRunCounts {
 }
 
 impl FactoryRunCounts {
-    /// Count the live runs of one parsed reply.
     #[must_use]
     pub fn of(runs: &[FactoryRunSnapshot]) -> Self {
         let mut counts = Self::default();
@@ -182,9 +122,6 @@ impl FactoryRunCounts {
     }
 }
 
-/// The activity dock's expanded items: the live runs, paused first,
-/// each `<name> <state>` — the count item beside them numbers the
-/// running runs only.
 #[must_use]
 pub fn dock_factory_items(runs: &[FactoryRunSnapshot]) -> Vec<String> {
     let mut live: Vec<&FactoryRunSnapshot> = runs.iter().filter(|run| run.is_live()).collect();
@@ -197,30 +134,12 @@ pub fn dock_factory_items(runs: &[FactoryRunSnapshot]) -> Vec<String> {
         .collect()
 }
 
-/// One run-level action the page offers on a live run: the stop that
-/// tears the run and its children down, and the pause complement's
-/// resume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FactoryAction {
     Stop,
     Resume,
 }
 
-/// Parse the daemon `factory_activity` graph reply: `{"runs": [...]}` in
-/// the kernel's compact snapshot shape. Malformed rows drop (a truncated
-/// panel never renders), and an unknown shape answers an empty view.
-///
-/// The reply carries the registry's start order, oldest run first (the
-/// kernel's documented polling order — `FactoryExecutor.graph` in
-/// `rlm/factory.py`); the view reads NEWEST-FIRST, like a live activity
-/// feed, so this seam reverses the list exactly once and every view path
-/// (the mount and the refresh fold) receives the same reading order. The
-/// wire contract stays stable: the kernel reply and the agent
-/// conversation API keep their oldest-first order — the reading order is
-/// presentation. Reversal, never an `elapsedMs` sort: the elapsed clock
-/// grows live, truncates to whole milliseconds, and each row snapshots
-/// at its own tick, so two close-start runs could flip between
-/// refreshes; the reply's start order is total and stable.
 #[must_use]
 pub fn parse_factory_runs(data: &Value) -> Vec<FactoryRunSnapshot> {
     let Some(runs) = data.get("runs").and_then(Value::as_array) else {
@@ -231,17 +150,11 @@ pub fn parse_factory_runs(data: &Value) -> Vec<FactoryRunSnapshot> {
     parsed
 }
 
-/// Whether a reply is the graph list shape at all: a reply without the
-/// `runs` LIST (absent, or present but not an array) is a malformed
-/// lane, not zero runs — the session UI reports it on the open page's
-/// error line instead of painting a fake empty state (the emptiness the
-/// view shows is real).
 #[must_use]
 pub fn factory_reply_lists_runs(data: &Value) -> bool {
     data.get("runs").is_some_and(Value::is_array)
 }
 
-/// The live runs in a graph reply ([`FactoryRunSnapshot::is_live`]).
 #[must_use]
 pub fn live_run_count(data: &Value) -> usize {
     parse_factory_runs(data)
@@ -250,8 +163,6 @@ pub fn live_run_count(data: &Value) -> usize {
         .count()
 }
 
-/// A session's stored factory specs: the host's `factorySpecs` count, carried by the unscoped
-/// graph reply and by an inactive session's catalog row (absent reads zero).
 #[must_use]
 pub fn stored_spec_count(data: &Value) -> usize {
     data.get("factorySpecs")
@@ -260,7 +171,6 @@ pub fn stored_spec_count(data: &Value) -> usize {
         .unwrap_or_default()
 }
 
-/// A session's stored factory specs (durable) and its live runs, the paused ones apart.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FactoryCounts {
     pub specs: usize,
@@ -268,7 +178,6 @@ pub struct FactoryCounts {
 }
 
 impl FactoryCounts {
-    /// The counts of an unscoped graph reply.
     #[must_use]
     pub fn of(data: &Value) -> Self {
         Self {
@@ -277,10 +186,6 @@ impl FactoryCounts {
         }
     }
 
-    /// `N machines · M running[ · K paused]`, or `None` while the session has neither specs nor
-    /// live runs: the agents view's per-session factory line shows exactly then. The bar's
-    /// machines item composes its own running count directly — never route the bar back
-    /// through this label; its specs and paused segments belong to the agents view alone.
     #[must_use]
     pub fn label(self) -> Option<String> {
         let FactoryRunCounts { running, paused } = self.runs;
@@ -300,9 +205,6 @@ impl FactoryCounts {
     }
 }
 
-/// The malformed-lane error line (one message for the mount and the
-/// fold): a reply without the runs list is a malformed lane, never
-/// zero runs.
 pub const MALFORMED_REPLY_ERROR: &str = "malformed factory reply (no runs list)";
 
 fn opt_string(value: Option<&Value>) -> Option<String> {
@@ -312,38 +214,14 @@ fn opt_string(value: Option<&Value>) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
-/// One daemon-provided DISPLAY string, scrubbed: control bytes never
-/// reach a styled span (`scrub_controls`, the bash activity lane's
-/// rule — a run name or milestone carrying an OSC sequence can never
-/// drive the terminal, e.g. overwrite the operator's clipboard via
-/// OSC 52). The scrub lands at this parse seam, so every paint path
-/// (the panel header, the diagram rows, the milestone tail, the
-/// Mermaid copy) sees terminal-safe text; the run id stays raw — it
-/// never reaches a span and must round-trip the kernel's registry as
-/// the stop/resume/watch identity.
 fn scrubbed_string(value: Option<&Value>) -> Option<String> {
     opt_string(value).map(|text| crate::menu_panel::scrub_controls(&text))
 }
 
-/// One field read that tolerates both spellings: the kernel's
-/// conversation shape (`snake_case`) and the activity lane's wire shape
-/// (`camelCase` — `_wire_payload` re-keys the reply before it travels).
-/// The two spellings never coexist in one reply; either resolves.
 fn get_either<'a>(value: &'a Value, snake: &str, camel: &str) -> Option<&'a Value> {
     value.get(snake).or_else(|| value.get(camel))
 }
 
-/// Parse one run row: the kernel's compact snapshot shape
-/// (`_graph_snapshot` in `rlm/factory.py`) with `run_id`/`spec_id`
-/// carrying the identity, `elapsed_ms`/`budget.limit_ms` the clock and
-/// budget, `usage` the counters, and `machine`/`nodes`/`last_fired`/
-/// `events` the fused structure and live overlay. Every key read
-/// tolerates both spellings: the activity wire carries the `camelCase`
-/// form (`_wire_payload` converts the reply before it travels) and the
-/// kernel's conversation shape stays `snake_case`. Every DISPLAY string
-/// scrubs its control bytes ([`scrubbed_string`]) — daemon-provided
-/// text never drives the terminal — and the run id stays raw (the
-/// stop/resume/watch identity must round-trip the kernel's registry).
 pub(crate) fn parse_run(run: &Value) -> Option<FactoryRunSnapshot> {
     let run_id = opt_string(get_either(run, "run_id", "runId")).unwrap_or_default();
     let spec_id = scrubbed_string(get_either(run, "spec_id", "specId")).unwrap_or_default();
@@ -451,8 +329,6 @@ pub struct FactoryRow {
 }
 
 impl FactoryRow {
-    /// A run's header row (the machines page's run rows open the run page
-    /// on it).
     #[must_use]
     pub fn header(run_id: &str) -> Self {
         Self {
@@ -462,28 +338,17 @@ impl FactoryRow {
     }
 }
 
-/// The `/factory` view's state: the parsed run panels, the selected row,
-/// the armed stop, and the hysteresis bookkeeping.
 #[derive(Debug)]
 pub struct FactoryView {
     runs: Vec<FactoryRunSnapshot>,
     selected: Option<FactoryRow>,
-    /// The row a first stop press armed, with the stop it armed: the next
-    /// stop press on the same row confirms exactly that stop (a child a
-    /// retry replaced in between is a different stop), any other key
-    /// disarms.
     armed: Option<(FactoryRow, FactoryViewAction)>,
     error: Option<String>,
     viewport_rows: usize,
-    /// The open node view (the shared inspection surface): mounted by
-    /// Enter on a state row, closed by Esc back to the diagram.
     pub node: Option<node::NodeView>,
 }
 
 impl FactoryView {
-    /// Build the view from the first snapshot batch. The batch arrives
-    /// newest-first ([`parse_factory_runs`]'s reading order), so the
-    /// default selection — the first row — is the newest run's header.
     #[must_use]
     pub fn new(runs: Vec<FactoryRunSnapshot>, viewport_rows: usize) -> Self {
         let mut view = Self {
@@ -502,11 +367,6 @@ impl FactoryView {
         self.viewport_rows = rows;
     }
 
-    /// The run-level actions the page offers on one run: resume on a
-    /// paused run, then stop exactly while the run is live (a `done` run
-    /// with residents still in flight keeps its stop; a fully terminal
-    /// run offers nothing). Always read from the run's CURRENT snapshot,
-    /// so a fold's state change never leaves a stale action offered.
     #[must_use]
     pub fn available_actions(run: &FactoryRunSnapshot) -> Vec<FactoryAction> {
         let mut actions = Vec::with_capacity(2);
@@ -522,13 +382,6 @@ impl FactoryView {
         actions
     }
 
-    /// Mount the view from the poll cache (the open path's builder): the
-    /// parsed panels, and — when the cached reply is a malformed lane (no
-    /// runs list) — the malformed-reply error set at once. A malformed
-    /// cache can never mount as a silent fake empty state: the fold's
-    /// malformed-reply contract holds at mount too, so the page's first
-    /// frame already says why the list is empty instead of waiting a
-    /// poll cycle for the fold to say it.
     #[must_use]
     pub fn from_reply(data: &Value, viewport_rows: usize) -> Self {
         let mut view = Self::new(parse_factory_runs(data), viewport_rows);
@@ -538,12 +391,6 @@ impl FactoryView {
         view
     }
 
-    /// The selectable rows in display order, flattened across panels:
-    /// each run's header, then its states whose node has a session
-    /// ([`FactoryNodeState::latest_child`]).
-    /// The focused run: the selected row's run, else the first (the run
-    /// view is the single-run detail; the machines list is the multi-run
-    /// surface).
     pub(crate) fn focused_run(&self) -> Option<&FactoryRunSnapshot> {
         let run_id = self
             .selected
@@ -558,9 +405,6 @@ impl FactoryView {
         self.focused_run().map(Self::run_rows).unwrap_or_default()
     }
 
-    /// One run's walk rows: its header, then every state in declared
-    /// order — the node view inspects never-entered and python states
-    /// too, so a state without a child is still selectable.
     fn run_rows(run: &FactoryRunSnapshot) -> Vec<FactoryRow> {
         let mut rows = vec![FactoryRow::header(&run.run_id)];
         rows.extend(run.states.iter().map(|state| FactoryRow {
@@ -570,11 +414,6 @@ impl FactoryView {
         rows
     }
 
-    /// Apply one refreshed snapshot batch: keep the selection on the same
-    /// row, and return whether any run's signature changed this cycle
-    /// (the repaint hysteresis, no per-transition spam — the run page's
-    /// changed marker retired with the stacked feed; the machines list's
-    /// live rows are the signal).
     pub fn apply_runs(&mut self, runs: Vec<FactoryRunSnapshot>) -> bool {
         let mut changed = false;
         for run in &runs {
@@ -588,12 +427,6 @@ impl FactoryView {
             }
         }
         self.runs = runs;
-        // The selection rides the row's identity, never its index (the
-        // feed reads newest-first, so a newer run folding in shifts every
-        // index): a vanished state falls back to its run's header, a
-        // vanished run to the first row. The candidate rows come from
-        // the SELECTION's own run (the walk's focused run can be another
-        // run entirely), falling back to the feed's head.
         let previous = self.selected.take();
         let candidates = previous
             .as_ref()
@@ -609,9 +442,6 @@ impl FactoryView {
             }
             _ => candidates.into_iter().next(),
         };
-        // An armed stop the row no longer offers (the run left the batch
-        // or stopped offering stop, the child settled or a retry replaced
-        // it) disarms.
         if self
             .armed
             .as_ref()
@@ -622,8 +452,6 @@ impl FactoryView {
         changed
     }
 
-    /// The run that owns the selected row (the watch target and the run
-    /// actions' target).
     #[must_use]
     pub fn selected_run(&self) -> Option<&FactoryRunSnapshot> {
         let selected = self.selected.as_ref()?;
@@ -743,8 +571,6 @@ impl FactoryView {
         if kb.matches(key, "tui.select.confirm") {
             return self.open_node_selected();
         }
-        // The horizontal arrows are fallbacks after the configured
-        // bindings, so a rebound Left/Right keeps its configured action.
         match key {
             "left" => FactoryViewAction::Close,
             "right" | "o" => self.open_selected(),
@@ -760,7 +586,6 @@ impl FactoryView {
         }
     }
 
-    /// One arrow step over the flattened rows; both ends clamp.
     fn move_selection(&mut self, delta: isize) {
         let rows = self.rows();
         if rows.is_empty() {
@@ -775,9 +600,6 @@ impl FactoryView {
         self.selected = Some(rows[next].clone());
     }
 
-    /// Enter on a state row: open the node view (the shared inspection
-    /// surface — realized prompt, inputs, answer, the child session); a
-    /// header opens nothing.
     fn open_node_selected(&self) -> FactoryViewAction {
         let Some(row) = self.selected.as_ref() else {
             return FactoryViewAction::None;
@@ -792,8 +614,6 @@ impl FactoryView {
         }
     }
 
-    /// The selected state's latest child, as the open action; a header
-    /// opens nothing.
     fn open_selected(&self) -> FactoryViewAction {
         self.selected
             .as_ref()
@@ -805,14 +625,11 @@ impl FactoryView {
             })
     }
 
-    /// A state row's latest child and its instance row.
     fn row_child(&self, row: &FactoryRow) -> Option<(&str, &diagram::FactoryInstance)> {
         let run = self.runs.iter().find(|run| run.run_id == row.run_id)?;
         run.nodes.get(row.state_id.as_ref()?)?.latest_child()
     }
 
-    /// The row's display label: the run's name, `<run>/<state>` for a
-    /// state.
     fn row_label(&self, row: &FactoryRow) -> String {
         let run = self
             .runs
@@ -825,9 +642,6 @@ impl FactoryView {
         }
     }
 
-    /// What a confirmed stop on the row does, when the row can be stopped
-    /// now: a header stops its run while the run offers stop; a state
-    /// stops its latest child while that child runs.
     fn stop_action(&self, row: &FactoryRow) -> Option<FactoryViewAction> {
         if row.state_id.is_some() {
             let (child_id, instance) = self.row_child(row)?;
@@ -892,9 +706,6 @@ impl FactoryView {
                 ),
             ]);
         }
-        // The run view renders ONE run (the focused run): the machines
-        // list is the multi-run surface; this page is the single-run
-        // detail the merge promises (the stacked feed retired).
         if let Some(run) = self.focused_run() {
             let panel_start = panels.len();
             if let Some(line) = self.render_panel(theme, width, run, &mut panels) {
@@ -912,26 +723,13 @@ impl FactoryView {
                 ),
             ]);
         }
-        // The chrome area: the error line from the last failed refresh
-        // and the trailing key hint (the view's only key legend).
         let mut chrome_rows = 2;
         if self.error.is_some() {
             chrome_rows += 2;
         }
-        // The dock's frame budget owns the final trim; the view never
-        // renders more rows than the viewport asked for. A tall view
-        // windows over the panel area: the leading window keeps the top
-        // of the feed (the newest panels — the oldest panels drop
-        // first), and when the selected row falls below it the window
-        // slides: to the row's panel header when the row fits under it,
-        // else just far enough to show the row (an open or stop target
-        // never hides behind the budget); the chrome stays pinned at the
-        // end.
         let budget = self.viewport_rows.max(1);
         let panel_budget = budget.saturating_sub(chrome_rows);
         if panels.len() > panel_budget {
-            // The selected state slides into sight as its WHOLE box (the
-            // block diagram's four-row box, not just its top border).
             let start = match focus {
                 Some((panel_start, line)) if line >= panel_budget => {
                     let bottom = line + blocks::BOX_ROWS - 1;
@@ -960,8 +758,6 @@ impl FactoryView {
         rows.push(vec![Span::raw("")]);
         let (hint, hint_color) = self.hint(kb);
         rows.push(vec![Span::raw("  "), theme.fg_span(hint_color, hint)]);
-        // A degenerate budget (a sub-chrome viewport on a short terminal)
-        // tail-clips: the hint is the chrome's last row and always survives.
         if rows.len() > budget {
             rows.drain(..rows.len() - budget);
         }
@@ -970,9 +766,6 @@ impl FactoryView {
             .collect()
     }
 
-    /// The bottom hint line: the confirm prompt while a stop is armed,
-    /// else the keys, with stop/resume only when the selected row offers
-    /// them.
     fn hint(&self, kb: &KeybindingsManager) -> (String, ThemeColor) {
         let key = |binding: &str, fallback: &str| {
             kb.first_key(binding)
@@ -1014,9 +807,6 @@ impl FactoryView {
         (parts.join(" \u{b7} "), ThemeColor::Dim)
     }
 
-    /// One run's page: the header (name, state), the stats line (budget
-    /// consumed, parallel, instances), the overlaid machine diagram, and
-    /// the milestone tail. Returns the selected row's line in `rows`.
     fn render_panel(
         &self,
         theme: &Theme,
@@ -1030,7 +820,6 @@ impl FactoryView {
             .filter(|row| row.run_id == run.run_id);
         let header_selected = selected.is_some_and(|row| row.state_id.is_none());
         let selected_state = selected.and_then(|row| row.state_id.as_deref());
-        // The header: the selection marker, the run's name, its state.
         let mut header: Line = vec![Span::raw(if header_selected { "▸ " } else { "  " })];
         header.push(theme.fg_span(ThemeColor::ToolTitle, "run: "));
         header.push(theme.fg_span(ThemeColor::Text, run.display_name()));
@@ -1039,7 +828,6 @@ impl FactoryView {
             None => " — not running".to_string(),
         };
         header.push(theme.fg_span(run_state_color(run.state.as_deref()), state_text));
-        // The stats tail: elapsed, budget, parallel, instances.
         let running = run
             .usage
             .as_ref()
@@ -1102,14 +890,6 @@ impl FactoryView {
         parts.join(" · ")
     }
 
-    /// The machine diagram: every state in the machine's declared order as
-    /// a status-glyphed row (the selected state marked), its outgoing
-    /// transitions as connector rows (joins once, back edges marked, the
-    /// last-fired edges marked and colored). Returns the selected state's
-    /// line in `rows`.
-    /// The run's diagram: the SAME block diagram the machine view
-    /// draws, with the live overlay painted over it (the merged view's
-    /// one canvas — the run page's separate row renderer retired).
     fn render_diagram(
         theme: &Theme,
         run: &FactoryRunSnapshot,
@@ -1137,9 +917,6 @@ impl FactoryView {
         selected_line
     }
 
-    /// The live overlay for one run: every state's status color and
-    /// glyph, its agent occupancy, and the spawned child sessions
-    /// nested under the box; the last-fired edges light the arrows.
     fn overlay_for(run: &FactoryRunSnapshot) -> DiagramOverlay {
         let run_short: String = run.run_id.chars().take(6).collect();
         let mut nodes = std::collections::HashMap::new();
@@ -1151,8 +928,6 @@ impl FactoryView {
             let children: Vec<OverlayChild> = node
                 .instances
                 .iter()
-                // A pending instance with no child yet nests nothing:
-                // the rows list SPAWNED sessions only.
                 .filter(|instance| {
                     instance
                         .child
@@ -1202,7 +977,6 @@ impl FactoryView {
     }
 }
 
-/// A compact duration: seconds under a minute, minutes under an hour.
 pub(crate) fn format_duration(ms: u64) -> String {
     let seconds = ms / 1_000;
     if seconds < 60 {

@@ -124,7 +124,6 @@ fn low_percentages_leave_room_for_retained_history_and_both_summaries() {
         assert_eq!(compaction_threshold(128_000, 16_384, &settings), 52_769);
         assert!(!should_compact(52_769, 128_000, 16_384, &settings));
         assert!(should_compact(52_770, 128_000, 16_384, &settings));
-        // The hard combined model ceiling wins even if retention cannot fit.
         assert_eq!(compaction_threshold(65_536, 32_000, &settings), 17_152);
     }
 }

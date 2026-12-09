@@ -1,5 +1,3 @@
-//! The stream-failure unit battery: the classification tables, the retry
-//! parsing, and the wire shapes.
 use super::*;
 use std::collections::HashMap;
 
@@ -57,8 +55,6 @@ fn classifies_provider_error_types() {
         classify_stream_failure(Some("weird"), None),
         StreamFailureKind::Unknown
     );
-    // A 402 classifies by status, before any body-text pattern: the same wallet drain must not fork
-    // on the response body's `error.type` text.
     assert_eq!(
         classify_stream_failure(Some("insufficient_credits"), Some(402)),
         StreamFailureKind::PaymentRequired
@@ -174,13 +170,9 @@ fn connection_error_texts() {
     }
 }
 
-/// The TS `extractStreamFailureParts` fallback chain: a body without an error type takes the SDK
-/// error's own class name, and an error-resolved retry wait overrides the raw header.
 #[test]
 fn http_error_name_fallback_and_retry_override() {
     let error = ProviderError::Http(ProviderHttpError {
-        // A type-less 429 body, like a google `ApiError` (its error `code` is numeric): the
-        // qualifiers show the class name.
         message: "429 {\"error\":{\"code\":429}}".to_string(),
         status: Some(429),
         body: Some("{\"error\":{\"code\":429}}".to_string()),
@@ -202,8 +194,6 @@ fn http_error_name_fallback_and_retry_override() {
         Some("ApiError")
     );
 
-    // An explicit `err.code` beats both the body type and the class name, and the error-resolved
-    // wait beats the header.
     let mut headers = std::collections::HashMap::new();
     headers.insert("retry-after".to_string(), "1".to_string());
     let error = ProviderError::Http(ProviderHttpError {

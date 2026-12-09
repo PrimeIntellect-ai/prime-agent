@@ -1,16 +1,11 @@
-//! Small shared helpers.
-
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// 12-char hex display id (port of `formatSessionDisplayId`): the last 12
-/// hex characters of a random UUID.
 #[must_use]
 pub fn new_display_id() -> String {
     let normalized: String = uuid::Uuid::new_v4().simple().to_string().to_lowercase();
     normalized[(normalized.len() - 12)..].to_string()
 }
 
-/// Milliseconds since the Unix epoch.
 #[must_use]
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -18,14 +13,11 @@ pub fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// RFC 3339 / ISO 8601 UTC timestamp, matching `new Date().toISOString()`.
 #[must_use]
 pub fn now_iso() -> String {
     iso_from_unix_ms(now_ms())
 }
 
-/// RFC 3339 UTC timestamp from epoch milliseconds (no external time crate;
-/// civil-from-days algorithm from Howard Hinnant, used by chrono).
 #[must_use]
 pub fn iso_from_unix_ms(ms: u64) -> String {
     let secs = (ms / 1000) as i64;
@@ -39,8 +31,6 @@ pub fn iso_from_unix_ms(ms: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
 }
 
-/// Epoch milliseconds from an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SS[.fff]Z`, the shape
-/// `now_iso` writes and the TS product's `new Date().toISOString()`). `None` for anything else.
 pub fn iso_to_unix_ms(iso: &str) -> Option<u64> {
     let bytes = iso.as_bytes();
     if bytes.len() < 19
@@ -75,9 +65,6 @@ pub fn iso_to_unix_ms(iso: &str) -> Option<u64> {
     {
         return None;
     }
-    // Impossible calendar dates (2026-02-31) read as undatable: the day
-    // count would normalize such a day into the next month, fabricating a
-    // timestamp that never existed (TS `Date.parse` rejects them too).
     let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
     let days_in_month = match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
@@ -127,12 +114,10 @@ mod tests {
     #[test]
     fn iso_matches_known_dates() {
         assert_eq!(iso_from_unix_ms(0), "1970-01-01T00:00:00.000Z");
-        // 2026-09-16T00:00:00Z = 1789555200
         assert_eq!(
             iso_from_unix_ms(1_789_516_800_000),
             "2026-09-16T00:00:00.000Z"
         );
-        // Leap-day boundary: 2024-02-29T23:59:59.999Z = 1709251199
         assert_eq!(
             iso_from_unix_ms(1_709_251_199_999),
             "2024-02-29T23:59:59.999Z"
@@ -144,7 +129,6 @@ mod tests {
         assert_eq!(iso_to_unix_ms("2026-02-31T00:00:00Z"), None);
         assert_eq!(iso_to_unix_ms("2023-02-29T00:00:00Z"), None);
         assert_eq!(iso_to_unix_ms("2026-04-31T00:00:00Z"), None);
-        // A real leap day still parses: 2024-02-29T00:00:00Z = 1709164800.
         assert_eq!(
             iso_to_unix_ms("2024-02-29T00:00:00Z"),
             Some(1_709_164_800_000)

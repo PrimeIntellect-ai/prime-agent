@@ -1,4 +1,3 @@
-//! Shared chat framing decisions and count-only geometry.
 use super::{AssistantMessage, Detail, MessageBlock};
 use crate::markdown::{
     markdown_row_count, markdown_row_count_tagged, MarkdownBlockCache, MarkdownStyle,
@@ -30,16 +29,11 @@ pub(super) fn trailing_space(
     message.has_tool_calls && (has_visible_content || message.aborted || !preceded_by_tool_activity)
 }
 
-/// The cache tag the dim thinking block renders and counts under: one
-/// definition for `chat.rs`'s render call and the count below, so the
-/// rows the paint caches are exactly the rows the count replays.
 pub(super) const THINKING_CACHE_TAG: &str = "dim";
 
 pub(super) fn thinking_style(md: &MarkdownStyle, theme: &Theme) -> MarkdownStyle {
     let mut md = md.clone();
     let dim = theme.fg_style(ThemeColor::Dim);
-    // TS `getThinkingMarkdownTheme` replaces `highlightCode` with uniform
-    // dim lines: the thinking code blocks never highlight.
     md.syntax = None;
     md.body = dim;
     md.heading = dim;
@@ -99,8 +93,6 @@ pub(crate) fn assistant_row_count(
         }
     }
     if let Some(error) = &message.error {
-        // Mirrors the render site: eligible login-recovery errors count as
-        // the merged inline line (TS `createErrorComponent`).
         let merged = crate::error_summary::format_inline_login_recovery_message(error);
         count += 1 + crate::error_summary::collapsible_error_row_count(
             merged.as_deref().unwrap_or(error),

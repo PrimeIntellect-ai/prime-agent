@@ -1,7 +1,3 @@
-//! Autonomous mode: run-state accounting, limits, continuation text, gate evaluation, and the
-//! per-turn continuation driver. The [`AutonomousDriver`] trait is the policy seam the session turn
-//! loop consults after every settled turn.
-
 mod driver;
 mod gates;
 
@@ -48,7 +44,6 @@ pub struct AgentAutonomousConfig {
     pub timeout_ms: Option<u64>,
     pub continuation_prompt: Option<String>,
     pub gates: Option<AgentAutonomousGateConfig>,
-    /// `0` disables the subagent keep-alive valve.
     pub subagent_keep_alive_ms: Option<u64>,
 }
 
@@ -69,7 +64,6 @@ pub struct AgentAutonomousGateFailure {
     pub output: String,
 }
 
-/// Hard limits after normalization.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutonomousLimits {
@@ -105,7 +99,6 @@ pub struct NormalizedGateConfig {
     pub timeout_ms: u64,
 }
 
-/// The mutable runtime state for one autonomous run.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AutonomousRuntimeState {
     pub enabled: bool,
@@ -262,7 +255,6 @@ pub fn create_autonomous_runtime_state(
     }
 }
 
-/// Enable/disable the run; enabling resets all counters and failure state.
 pub fn set_autonomous_enabled(state: &mut AutonomousRuntimeState, enabled: bool) {
     state.enabled = enabled;
     state.gate_attempts.clear();
@@ -278,7 +270,6 @@ pub fn set_autonomous_enabled(state: &mut AutonomousRuntimeState, enabled: bool)
     }
 }
 
-/// Apply only the fields present in `config`; the rest keep their values.
 pub fn set_autonomous_limits(state: &mut AutonomousRuntimeState, config: &AgentAutonomousConfig) {
     state.limits.max_continuations =
         normalize_limit(config.max_continuations, state.limits.max_continuations);
@@ -319,7 +310,6 @@ pub fn autonomous_status(state: &AutonomousRuntimeState) -> AgentAutonomousStatu
     }
 }
 
-/// Account one settled assistant message (per-message usage accounting).
 pub fn add_autonomous_usage(
     state: &mut AutonomousRuntimeState,
     usage: Option<&pa_types::ai::Usage>,
@@ -338,8 +328,6 @@ pub fn add_autonomous_continuation(state: &mut AutonomousRuntimeState) {
     state.continuations_used += 1;
 }
 
-/// Cache-read tokens are repeated context served from the provider cache;
-/// count input + output + cache-write only.
 #[must_use]
 pub fn autonomous_token_delta(usage: Option<&pa_types::ai::Usage>) -> u64 {
     match usage {
@@ -348,16 +336,12 @@ pub fn autonomous_token_delta(usage: Option<&pa_types::ai::Usage>) -> u64 {
     }
 }
 
-/// The disabled status snapshot (TS `emptyAutonomousStatus`): what
-/// `wait_for_headless_completion` answers when no run is (or was) enabled.
 #[must_use]
 pub fn disabled_autonomous_status() -> AgentAutonomousStatus {
     let state = create_autonomous_runtime_state(None, None);
     autonomous_status(&state)
 }
 
-/// Limit check against a completed run's status snapshot: the same counters the runtime state
-/// carries.
 #[must_use]
 pub fn autonomous_limit_reason_of_status(
     status: &AgentAutonomousStatus,
@@ -380,7 +364,6 @@ pub fn autonomous_limit_reason_of_status(
     None
 }
 
-/// Limit check against the current counters.
 #[must_use]
 pub fn autonomous_limit_reason(
     state: &AutonomousRuntimeState,
@@ -429,8 +412,6 @@ pub fn autonomous_continuation_text(state: &AutonomousRuntimeState) -> String {
     format!("[autonomous-continuation]\n\n{}", state.continuation_prompt)
 }
 
-/// The continuation row an in-run continuation hook returns to the agent loop; the loop emits and
-/// persists it through its own message events.
 #[must_use]
 pub fn autonomous_continuation_loop_row(
     text: &str,
@@ -449,7 +430,6 @@ pub fn autonomous_continuation_loop_row(
     ))
 }
 
-/// Keep-alive message delivered while subagents are still active.
 #[must_use]
 pub fn create_autonomous_subagent_keep_alive_text(state: &AutonomousRuntimeState) -> String {
     let minutes = (state.subagent_keep_alive_ms / 60_000).max(1);
@@ -459,8 +439,6 @@ pub fn create_autonomous_subagent_keep_alive_text(state: &AutonomousRuntimeState
     )
 }
 
-/// Highest recorded gate attempt (across the failure record and per-command
-/// counts): the terminal-gate headline a headless client prints.
 #[must_use]
 pub fn latest_autonomous_gate_attempt(status: &AgentAutonomousStatus) -> u64 {
     let from_failure = status
@@ -471,7 +449,6 @@ pub fn latest_autonomous_gate_attempt(status: &AgentAutonomousStatus) -> u64 {
     from_failure.max(from_attempts)
 }
 
-/// Human description of an autonomous limit (`<limit> reached (used/cap)`).
 #[must_use]
 pub fn describe_autonomous_limit(
     status: &AgentAutonomousStatus,
@@ -594,7 +571,6 @@ mod tests {
             Some(&usage(9, 9)),
         );
         assert_eq!(state.turns_used, 1);
-        // input 100 + output 40 + cacheWrite 100.
         assert_eq!(state.tokens_used, 240);
     }
 

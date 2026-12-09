@@ -1,12 +1,7 @@
-//! The turn boundary: the boundary run (compaction + overflow arms +
-//! goal continuation), the stale boundary-request drop, and the
-//! auto-compaction abort clear.
 use super::{AbortController, AgentSessionEngine, BoundaryRun, EngineEvent, Value};
 use crate::engine::SessionEngine as _;
 
 impl AgentSessionEngine {
-    /// Clear the automatic-compaction abort slot when `controller`'s run
-    /// settles: only the run that assigned the controller clears it.
     pub(crate) fn clear_auto_compaction_abort(&self, controller: &std::sync::Arc<AbortController>) {
         let mut slot = self
             .auto_compaction_abort
@@ -20,7 +15,6 @@ impl AgentSessionEngine {
         }
     }
 
-    /// Drop pending turn-boundary requests (aborted turns clear both).
     pub(super) fn drop_turn_boundary_requests(&self) {
         let guard = self.session.blocking_lock();
         if let Some(engine) = guard.as_deref() {
@@ -28,15 +22,10 @@ impl AgentSessionEngine {
         }
     }
 
-    /// Consume pending `compact.run`/`refine.run` requests at the settled
-    /// turn boundary, compaction first, then refinement. A consumed
-    /// compaction stops the run on purpose; the model resumes on the next
-    /// prompt.
     pub(super) fn run_turn_boundary(
         &self,
         emit: &mut dyn FnMut(EngineEvent) -> bool,
     ) -> BoundaryRun {
-        // Fast path: nothing scheduled (the common turn).
         let has_pending = {
             let guard = self.session.blocking_lock();
             match guard.as_deref() {
@@ -61,8 +50,6 @@ impl AgentSessionEngine {
             }
         };
         let (model, api_key) = self.resolve_request_target(model);
-        // The start event goes out before the summarizer runs, carrying the
-        // pending instructions.
         let scheduled = {
             let guard = self.session.blocking_lock();
             match guard.as_deref() {
@@ -72,10 +59,6 @@ impl AgentSessionEngine {
                 None => None,
             }
         };
-        // The requested run owns the abort slot for its duration: an
-        // `abort_compaction` lands in the slot and cancels the in-flight
-        // summarizer. The slot is set before the start event, so an abort
-        // sent on that event lands.
         let controller = std::sync::Arc::new(AbortController::new());
         let signal = controller.signal();
         {
@@ -109,10 +92,6 @@ impl AgentSessionEngine {
             self.clear_auto_compaction_abort(&controller);
             consumed
         };
-        // The kernel's scheduled `refine.run` consumes here: the pending
-        // refinement is the refinement child's, so the boundary spawns it
-        // (fire-and-wake) — the session lock and the compaction flight are
-        // never held; the child's proposal applies when it settles.
         {
             let guard = self.session.blocking_lock();
             let pending = match guard.as_deref() {
@@ -146,8 +125,6 @@ impl AgentSessionEngine {
         let mut compacted = false;
         match compaction {
             Some(Ok(pa_core::session_engine::compact_session::CompactOutcome::Ran(run))) => {
-                // The post-compaction kernel notice goes out before the settled end;
-                // its pair precedes `compaction_end`.
                 if let Some(message) = &run.ipython_state {
                     if !emit(EngineEvent::CustomMessage(
                         crate::session_commands::custom_message_value(message),
@@ -164,12 +141,8 @@ impl AgentSessionEngine {
                         telemetry.note_compaction(Some(run.duration_ms));
                     }
                 }
-                // The run stops on purpose; the worker services the armed review off
-                // the settle (never before the `Done`).
                 self.mark_compact_auto_refine_pending();
                 let entry = serde_json::to_value(&run.entry).unwrap_or(Value::Null);
-                // The wire result is the `CompactionResult` shape; the event reason
-                // is `requested`.
                 let result = crate::compaction::compaction_result_value(&run.result, &run.entry);
                 let event =
                     crate::compaction::compaction_end_success("requested", &result, false, None);
@@ -179,8 +152,6 @@ impl AgentSessionEngine {
                 stopped_for_compaction = true;
                 compacted = true;
             }
-            // A skip consumed the request: the disclosure row goes out
-            // with its pair, then the end event carries the TS warning.
             Some(Ok(pa_core::session_engine::compact_session::CompactOutcome::Skipped(
                 message,
             ))) => {
@@ -197,8 +168,6 @@ impl AgentSessionEngine {
                 stopped_for_compaction = true;
             }
             Some(Err(error)) => {
-                // An aborted run is user-initiated, not a failure: the request is
-                // consumed either way, so the run stops.
                 let cancelled = pa_agent::abort::is_abort_error(&error);
                 let message = if cancelled {
                     "Requested compaction cancelled".to_string()
@@ -243,9 +212,6 @@ mod tests {
 
     #[test]
     fn a_requested_refinement_without_children_refuses_visibly() {
-        // The fire-and-wake contract: the boundary's pending refinement is
-        // the refinement child's spawn — a standalone engine (no child
-        // runtime) refuses visibly; the apply never runs inline here.
         let _faux = FAUX_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

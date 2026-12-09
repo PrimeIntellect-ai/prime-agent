@@ -1,30 +1,9 @@
-//! The worker arm behind the `get_mcp_connections` command: the roster,
-//! the resolved service catalog, and the api-key credential catalog the
-//! interactive client's `/mcp` view renders — every configured connection
-//! (built-in catalog plus user-declared servers) with its connected state,
-//! the service-catalog cards and the stored-key credentials over the same
-//! fresh local state (the TS picker builds both from local reads on every
-//! open, never a kernel round-trip; connected rows carry their record-held
-//! tool count).
-
 use serde_json::{json, Value};
 
 use crate::protocol::{response_failure, response_success, DaemonResponse};
 use crate::worker::Worker;
 
 impl Worker {
-    /// `get_mcp_connections`: the roster from the session's MCP manager
-    /// (auth gating over settings plus the built-in catalog), the resolved
-    /// service-catalog views, and the api-key credential rows (the stored
-    /// keys the `/mcp` view manages alongside the connections), from ONE
-    /// fresh local read — the manager reloads the auth store and
-    /// re-resolves its integrations and catalog first (TS
-    /// `buildServiceCatalogViews` re-reads the store and re-resolves the
-    /// catalog on every open), so an externally changed settings file, a
-    /// record another process wrote, or a key the interactive client just
-    /// stored is visible on the next open. The roster and credential reads
-    /// gate through the auth store, whose snapshot takes a blocking lock —
-    /// never on the runtime.
     pub(crate) async fn handle_get_mcp_connections(&self) -> DaemonResponse {
         if let Err(response) = self.require_created("get_mcp_connections") {
             return response;
@@ -41,12 +20,6 @@ impl Worker {
         let (roster, services, credentials, diagnostics) =
             match tokio::task::spawn_blocking(move || {
                 let mut manager = roster_manager.lock().unwrap();
-                // The auth store re-read comes FIRST: the interactive client
-                // stores the api-key credentials through its own storage
-                // instance (the `/mcp` key flow runs client-side), so the
-                // view's reads must reload the store to see them. A failed
-                // reload serves the roster's last-good credentials — the
-                // view reports what the manager has, not the reload's error.
                 let _auth_reload = manager.reload_auth_storage();
                 manager.refresh();
                 (
@@ -86,8 +59,6 @@ impl Worker {
         )
     }
 
-    /// `set_mcp_static_token`: the inline paste flow's install step — store
-    /// the endpoint-pinned credential, verify, persist the record.
     pub(crate) async fn handle_set_mcp_static_token(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("set_mcp_static_token") {
             return response;
@@ -116,8 +87,6 @@ impl Worker {
                 None,
             );
         };
-        // Gather under a short manager lock; the install (credential store +
-        // handshake probe) awaits without holding it.
         let inputs = {
             let manager = manager.lock().unwrap();
             manager.paste_install_inputs(server)
@@ -146,8 +115,6 @@ impl Worker {
         }
     }
 
-    /// `remove_mcp_connection`: remove one connection's credential and
-    /// record (the durable endpoint pin) in one step.
     pub(crate) async fn handle_remove_mcp_connection(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("remove_mcp_connection") {
             return response;

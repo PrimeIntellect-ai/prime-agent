@@ -1,46 +1,27 @@
-//! The custom-tool pre-render step of the HTML export: walks the export entries and
-//! pre-renders every tool call/result whose tool the template does not render
-//! natively, through the caller's renderer seam.
-
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-/// Tools the export template renders natively (its `bash`/`edit` cards);
-/// their calls and results never go through the pre-render.
 pub const TEMPLATE_RENDERED_TOOLS: [&str; 2] = ["bash", "edit"];
 
-/// Pre-rendered HTML for one custom tool call and result: the export
-/// data's `renderedTools` entry (template.js reads these keys).
 #[derive(Debug, Default, Clone, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RenderedToolHtml {
-    /// The tool-call header row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call_html: Option<String>,
-    /// The collapsed tool-output preview (present when it differs from the
-    /// expanded render; TS drops a `collapsed === expanded` duplicate).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_html_collapsed: Option<String>,
-    /// The full tool-output render.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_html_expanded: Option<String>,
 }
 
-/// A renderer's collapsed/expanded result pair; `None` sections are
-/// omitted (the TS `undefined` values `JSON.stringify` drops).
 #[derive(Debug, Clone)]
 pub struct RenderedToolResult {
     pub collapsed: Option<String>,
     pub expanded: Option<String>,
 }
 
-/// The render seam for custom tools in the export: resolves the tool and renders its call/result to
-/// styled HTML. `None` means no custom renderer — fall back to the template's generic tool
-/// rendering.
 pub trait ToolHtmlRenderer {
-    /// Render a tool call to HTML.
     fn render_call(&self, tool_call_id: &str, tool_name: &str, args: &Value) -> Option<String>;
-    /// Render a tool result to collapsed/expanded HTML.
     fn render_result(
         &self,
         tool_call_id: &str,
@@ -51,11 +32,8 @@ pub trait ToolHtmlRenderer {
     ) -> Option<RenderedToolResult>;
 }
 
-/// A message content array guard for entries without one.
 const NO_BLOCKS: &[Value] = &[];
 
-/// Whether a rendered line is blank once SGR sequences strip away (only
-/// SGR escapes count; other control bytes are visible content).
 fn is_blank_rendered_line(line: &str) -> bool {
     let mut plain = String::with_capacity(line.len());
     let mut rest = line;
@@ -70,7 +48,6 @@ fn is_blank_rendered_line(line: &str) -> bool {
         };
         plain.push_str(&rest[..start]);
         if is_sgr {
-            // Consume the whole SGR sequence.
             let params_len = after[1..]
                 .find(|c: char| !c.is_ascii_digit() && c != ';')
                 .unwrap_or(after[1..].len());
@@ -97,11 +74,6 @@ pub fn trim_rendered_result_lines(lines: &[String]) -> &[String] {
     &lines[start..end]
 }
 
-/// Walk the export entries and pre-render custom-tool calls/results through `renderer`, keyed by
-/// tool-call id: assistant `toolCall` blocks outside [`TEMPLATE_RENDERED_TOOLS`] render their call;
-/// `toolResult` messages render their result.
-///
-/// `None` when nothing rendered — the export omits the section.
 pub fn pre_render_custom_tools(
     entries: &[Value],
     renderer: &dyn ToolHtmlRenderer,
@@ -132,8 +104,6 @@ pub fn pre_render_custom_tools(
                 }
                 let no_args = Value::Null;
                 let args = block.get("arguments").unwrap_or(&no_args);
-                // A render failure skips the entry (TS catches and
-                // returns undefined).
                 if let Some(call_html) = renderer.render_call(id, name, args) {
                     let tool_html = RenderedToolHtml {
                         call_html: Some(call_html),
@@ -151,8 +121,6 @@ pub fn pre_render_custom_tools(
                 .get("toolName")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            // TS: `existing || !has(toolName)` — a template-rendered tool
-            // only renders when its call already did.
             let existing = rendered_tools.get(tool_call_id).cloned();
             if existing.is_none() && TEMPLATE_RENDERED_TOOLS.contains(&tool_name) {
                 continue;
@@ -171,8 +139,6 @@ pub fn pre_render_custom_tools(
             if let Some(rendered_result) =
                 renderer.render_result(tool_call_id, tool_name, &result, details, is_error)
             {
-                // Merge onto the existing entry (TS spreads `...existing`),
-                // replacing the result sections.
                 let mut merged = existing
                     .and_then(|value| serde_json::from_value::<RenderedToolHtml>(value).ok())
                     .unwrap_or_default();
@@ -195,8 +161,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// A test renderer: renders ANSI-styled call/result HTML for tools
-    /// whose name starts with `custom`; nothing for anything else.
     struct TestRenderer;
 
     fn call_row(tool_call_id: &str, name: &str) -> String {
@@ -295,8 +259,6 @@ mod tests {
         assert_eq!(pre_render_custom_tools(&plain, &TestRenderer), None);
     }
 
-    /// A tool result without a call still renders its sections (the
-    /// entry has no `callHtml`).
     #[test]
     fn result_without_call() {
         let entries = vec![tool_result("tc9", "custom_tool")];
@@ -313,7 +275,6 @@ mod tests {
             String::new(),
         ];
         assert_eq!(trim_rendered_result_lines(&lines), &["content".to_string()]);
-        // Non-SGR control bytes are visible content, not blankness.
         let cursor = vec!["\x1b[2J".to_string()];
         assert_eq!(trim_rendered_result_lines(&cursor), &cursor[..1]);
     }

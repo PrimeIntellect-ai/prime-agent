@@ -1,30 +1,15 @@
-//! RLM child model resolution and roster text helpers: reference resolution against the
-//! credential-backed catalog, the spawn-time thinking-support check, the requested child cwd,
-//! plus the roster text caps.
-
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Result};
 use pa_ai::models::{get_supported_thinking_levels, thinking_level_from_str};
 use pa_core::kernel::rlm_runtime::{find_rlm_model_matches, RlmModelInfo};
 
-/// Close matches listed in model-resolution errors.
 const MODEL_ERROR_SUGGESTION_LIMIT: usize = 3;
-/// Cap on the answer preview handed to the parent model.
 pub const ANSWER_PREVIEW_MAX_CHARS: usize = 160;
-/// Cap on the one-line task label shown in kernel rosters.
 pub const LABEL_MAX_CHARS: usize = 200;
-/// Cap on the FULL final-answer text the collect envelope carries (the
-/// settle-binding data plane): the roster preview stays
-/// [`ANSWER_PREVIEW_MAX_CHARS`], while a consumer that binds outputs from
-/// the answer (the factory's output ports) needs the whole fenced JSON,
-/// so the lane is bounded instead of unbounded, never ballooning the
-/// collect reply for a runaway answer.
 pub const ANSWER_TEXT_MAX_CHARS: usize = 65_536;
 const ELLIPSIS: &str = "...";
 
-/// The model catalog the RLM surface resolves against: the same
-/// credential-backed list `rlm.find_models` searches (entitled `internal/*` models resolve).
 #[must_use]
 pub fn catalog_models(agent_dir: &Path) -> Vec<RlmModelInfo> {
     let registry = crate::state_getters::worker_model_registry(agent_dir);
@@ -43,12 +28,7 @@ pub fn catalog_models(agent_dir: &Path) -> Vec<RlmModelInfo> {
         .collect()
 }
 
-/// Resolve the child model reference, then enforce the daemon
-/// `allowedModels` allowlist on the resolved selector (inherited parent
-/// model included): outside the allowlist fails loudly, never a fallback.
-///
 /// # Errors
-/// Returns an error when the reference cannot be resolved or the selector is outside the allowlist.
 pub fn resolve_child_model(
     agent_dir: &Path,
     reference: Option<&str>,
@@ -61,13 +41,7 @@ pub fn resolve_child_model(
     Ok(model)
 }
 
-/// The resolution before the allowlist gate: `None` inherits the parent model; a reference resolves
-/// parent equality first, then an exact catalog selector, then a unique short-form match.
-/// Public for the daemonless print host: print sessions do not enforce
-/// `allowedModels`, so its children do not either.
-///
 /// # Errors
-/// Returns an error when the reference cannot be resolved against the catalog.
 pub fn resolve_child_model_unchecked(
     agent_dir: &Path,
     reference: Option<&str>,
@@ -94,7 +68,6 @@ pub fn resolve_child_model_unchecked(
     {
         return Ok(selector_of(exact));
     }
-    // Short form: the full selector ends with "/<reference>".
     let short_matches: Vec<&RlmModelInfo> = candidates
         .iter()
         .filter(|model| {
@@ -117,12 +90,7 @@ pub fn resolve_child_model_unchecked(
     Err(model_unavailable_error(reference, target, &candidates))
 }
 
-/// A requested thinking level must be supported by the resolved model;
-/// an out-of-catalog model (a scripted verification model) passes unchecked.
-///
 /// # Errors
-/// Returns an error when the supported levels exclude the requested one (the message lists them);
-/// the unchecked cases pass.
 pub fn assert_thinking_supported(
     agent_dir: &Path,
     level: Option<&str>,
@@ -159,12 +127,7 @@ pub fn assert_thinking_supported(
     );
 }
 
-/// The directory a child starts in: a requested `cwd` resolves against the
-/// session cwd and is canonicalized (project-context discovery walks its
-/// ancestors), otherwise the child shares the session cwd.
-///
 /// # Errors
-/// Returns an error naming `operation` when the requested directory does not exist.
 pub fn resolve_child_cwd(
     session_cwd: &Path,
     requested: Option<&str>,
@@ -180,8 +143,6 @@ pub fn resolve_child_cwd(
     }
 }
 
-/// Rejection message for an unresolved model reference: the
-/// unavailability, the selector form, and close matches for retry.
 fn model_unavailable_error(
     reference: &str,
     target: &str,
@@ -205,14 +166,12 @@ fn model_unavailable_error(
     }
 }
 
-/// Collapse whitespace and cap at the roster limit.
 #[must_use]
 pub fn compact_rlm_text(text: &str) -> String {
     let compact: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     cap_text(&compact, ANSWER_PREVIEW_MAX_CHARS)
 }
 
-/// One-line task label: collapsed prompt, capped for roster rows.
 #[must_use]
 pub fn rlm_child_label(prompt: &str) -> String {
     let collapsed: String = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -224,7 +183,6 @@ pub fn rlm_child_label(prompt: &str) -> String {
     cap_text(&collapsed, LABEL_MAX_CHARS)
 }
 
-/// Whitespace-collapsed text capped at `max` chars with an ellipsis.
 #[must_use]
 pub fn cap_text(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
@@ -240,7 +198,6 @@ mod tests {
     use crate::model_allowlist::DaemonAllowlist;
     use serde_json::json;
 
-    /// A models.json custom provider, like the pa-core registry tests.
     fn write_catalog(dir: &Path) {
         std::fs::create_dir_all(dir).unwrap();
         std::fs::write(
@@ -276,7 +233,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resolved, "test-provider/glm-5.3");
-        // Parent equality short-circuits even a catalog refresh miss.
         let resolved = resolve_child_model(
             dir.path(),
             Some("Test-Provider/GLM-5.3"),
@@ -324,7 +280,6 @@ mod tests {
         write_catalog(dir.path());
         let allow =
             crate::model_allowlist::DaemonAllowlist::Allowed(vec!["prime-inference/*".to_string()]);
-        // An explicit reference outside the allowlist fails with the typed refusal.
         let error = resolve_child_model(
             dir.path(),
             Some("test-provider/glm-5.3"),
@@ -343,8 +298,6 @@ mod tests {
                 .contains("blocked by the daemon model allowlist"),
             "{error}"
         );
-        // An inherited parent model outside the allowlist refuses too:
-        // inheritance is a resolution, not an exemption.
         let error = resolve_child_model(
             dir.path(),
             None,
@@ -383,9 +336,6 @@ mod tests {
     fn unmatched_references_carry_the_ts_error_with_close_matches() {
         let dir = tempfile::TempDir::new().unwrap();
         write_catalog(dir.path());
-        // TS parity (4649 regression suite): a prefix reference lists
-        // close matches, a matching-nothing reference does not (the
-        // reference prefixes the test provider, never real defaults).
         let error = resolve_child_model(
             dir.path(),
             Some("test-provi"),
@@ -401,7 +351,6 @@ mod tests {
             ),
             "{message}"
         );
-        // Close matches list full selectors, nearest first.
         assert!(
             message.contains("close matches: \"test-provider/glm-5.3\""),
             "{message}"
@@ -421,7 +370,6 @@ mod tests {
     fn thinking_support_follows_the_resolved_model() {
         let dir = tempfile::TempDir::new().unwrap();
         write_catalog(dir.path());
-        // The custom catalog model is non-reasoning: only "off" is supported.
         assert_thinking_supported(dir.path(), Some("off"), "test-provider/glm-5.3").unwrap();
         let error = assert_thinking_supported(dir.path(), Some("high"), "test-provider/glm-5.3")
             .unwrap_err();
@@ -429,17 +377,13 @@ mod tests {
             error.to_string(),
             "Requested thinking level \"high\" is not supported by model \"test-provider/glm-5.3\"; supported levels: off"
         );
-        // A model outside the catalog (scripted verification models) passes.
         assert_thinking_supported(dir.path(), Some("high"), "scripted/faux-1").unwrap();
     }
 
-    /// The child-propagation regression: a spawned child resolves an
-    /// entitled private `internal/*` model through the worker's same disk caches.
     #[test]
     fn a_spawned_child_resolves_an_entitled_private_model() {
         let dir = tempfile::TempDir::new().unwrap();
         std::fs::create_dir_all(dir.path()).unwrap();
-        // The worker-path auth (auth.json): one Prime Inference key+team.
         std::fs::write(
             dir.path().join("auth.json"),
             json!({
@@ -517,7 +461,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resolved, "prime-inference/internal/glm-5.3-fast");
-        // The spawn-time thinking check follows the resolved entitlement.
         assert_thinking_supported(
             dir.path(),
             Some("high"),
@@ -532,8 +475,6 @@ mod tests {
         .unwrap();
     }
 
-    /// The catalog-repo child-resolution regression: a fetched entry the compiled fallback lacks
-    /// resolves through the on-disk provider catalog, once its provider is auth-configured.
     #[test]
     fn a_spawned_child_resolves_a_catalog_repo_entry_the_compiled_fallback_lacks() {
         const PROBE_ID: &str = "gpt-6-probe";
@@ -545,9 +486,6 @@ mod tests {
         );
         let dir = tempfile::TempDir::new().unwrap();
         std::fs::create_dir_all(dir.path().join("models")).unwrap();
-        // The provider auth the resolution filters on: a models.json
-        // provider entry (headers alone satisfy the config validation and
-        // has_configured_auth).
         std::fs::write(
             dir.path().join("models.json"),
             json!({
@@ -561,9 +499,6 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        // The layer-A disk cache the startup refresh writes beside
-        // models.json: one catalog-repo entry riding the compiled
-        // openai-codex transport tuple (the pinning invariant).
         std::fs::write(
             dir.path()
                 .join("models")
@@ -613,8 +548,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resolved, selector);
-        // The spawn-time thinking check follows the fetched entry's map:
-        // xhigh is explicitly mapped, minimal is explicitly nulled out.
         assert_thinking_supported(dir.path(), Some("xhigh"), &selector).unwrap();
         let error = assert_thinking_supported(dir.path(), Some("minimal"), &selector).unwrap_err();
         assert!(
@@ -641,11 +574,6 @@ mod tests {
 
     #[test]
     fn the_binding_lane_keeps_far_more_than_the_preview_cap() {
-        // The collect envelope's full-answer lane: a fenced JSON output
-        // longer than the 160-character roster preview binds whole from
-        // it, so the bound stays far above the preview cap and only a
-        // genuinely oversized payload (over ANSWER_TEXT_MAX_CHARS) sees
-        // the ellipsis.
         let long = "y".repeat(ANSWER_TEXT_MAX_CHARS + 50);
         let capped = cap_text(&long, ANSWER_TEXT_MAX_CHARS);
         assert_eq!(capped.chars().count(), ANSWER_TEXT_MAX_CHARS);

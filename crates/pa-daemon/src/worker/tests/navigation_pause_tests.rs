@@ -1,7 +1,3 @@
-//! The navigation/fork queued-work pause (TS `_navigateTree`'s
-//! `acquireQueuedWorkPause` + `waitForIdle`): a steer parked behind the
-//! interrupted turn stays parked while the navigation settles and swaps,
-//! then delivers on the navigated-to branch.
 use super::*;
 
 const TURN_DELAY_MS: u64 = 1500;
@@ -35,9 +31,6 @@ async fn navigation_worker(dir: &std::path::Path, path: &std::path::Path) -> Arc
         recovery_journal_path: dir.join("recovery.jsonl"),
         telemetry_disabled: None,
         script: Some(json!({
-            // The branch-summary delay holds the navigation open; whichever
-            // response the aborted turn leaves, the steer's reply comes from
-            // this list, so the post-flow assertion stays structural.
             "responses": [
                 { "text": "first scripted reply", "delayMs": TURN_DELAY_MS },
                 { "text": "second scripted reply", "delayMs": 2500 },
@@ -63,8 +56,6 @@ async fn navigation_worker(dir: &std::path::Path, path: &std::path::Path) -> Arc
     worker
 }
 
-/// Poll the connection state until the predicate holds, panicking with the
-/// last state on the deadline.
 async fn wait_for_state(
     worker: &Worker,
     what: &str,
@@ -98,7 +89,6 @@ fn steer_parked(state: &Value) -> bool {
         .is_some_and(|lane| lane.iter().any(|text| text == STEER_TEXT))
 }
 
-/// The transcript's string-content rows.
 async fn transcript_texts(worker: &Worker) -> Vec<String> {
     let response = worker.dispatch("get_messages", &json!({})).await;
     assert!(response.success, "get_messages failed: {response:?}");
@@ -115,9 +105,6 @@ async fn transcript_texts(worker: &Worker) -> Vec<String> {
         .collect()
 }
 
-/// A steer parked behind the interrupted turn stays parked while the
-/// navigation settles and swaps — never admitted on the abandoned branch —
-/// and delivers on the navigated-to branch after the flow.
 #[tokio::test]
 async fn a_parked_steer_delivers_only_after_the_navigation() {
     let dir = std::env::temp_dir().join(format!("pa-nav-pause-{}", uuid::Uuid::new_v4()));
@@ -125,7 +112,6 @@ async fn a_parked_steer_delivers_only_after_the_navigation() {
     let path = seeded_session(&dir);
     let worker = navigation_worker(&dir, &path).await;
 
-    // The slow turn holds the session busy; the steer parks behind it.
     let turn = {
         let worker = Arc::clone(&worker);
         tokio::spawn(async move {
@@ -156,7 +142,6 @@ async fn a_parked_steer_delivers_only_after_the_navigation() {
     )
     .await;
 
-    // The navigation interrupts the turn and summarizes the abandoned branch.
     let navigation = {
         let worker = Arc::clone(&worker);
         tokio::spawn(async move {
@@ -169,9 +154,6 @@ async fn a_parked_steer_delivers_only_after_the_navigation() {
         })
     };
 
-    // Witness the interrupted turn's settle, then hold the window: while the
-    // branch-summary delay keeps the navigation in flight, the parked steer
-    // must stay parked and nothing may run.
     wait_for_state(
         &worker,
         "the turn to settle",
@@ -200,8 +182,6 @@ async fn a_parked_steer_delivers_only_after_the_navigation() {
     let navigated = navigation.await.expect("navigation task");
     assert!(navigated.success, "navigate_tree failed: {navigated:?}");
 
-    // The released pause delivers the steer on the navigated-to branch; the
-    // abandoned branch's rows are gone.
     let deadline = std::time::Instant::now() + Duration::from_secs(8);
     let texts = loop {
         let texts = transcript_texts(&worker).await;

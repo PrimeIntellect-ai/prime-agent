@@ -1,6 +1,3 @@
-// large_futures: stack-resident futures on hot paths by design.
-// too_many_lines: style gate, not correctness. Casts: 64-bit targets;
-// narrowing sits at bounded OS/protocol boundaries.
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -9,13 +6,6 @@
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-
-//! Real-pty e2e for the slow-drain exit-guard contract: the exit flush
-//! streams the whole transcript into scrollback, and on a slow terminal
-//! the drain outlasts the 1500ms force-quit deadline armed at the second
-//! Ctrl+C. A DRAINING terminal is not a stalled shutdown (per-chunk progress
-//! holds the watchdog's fire; TS has no watchdog), and a stalled drain fires.
-//! A Ctrl+C pair the loop handled without exiting never fires it either.
 #![cfg(unix)]
 
 use std::io::{BufRead, Read, Write};
@@ -33,29 +23,17 @@ use pa_tui::interactive::{
     run_interactive, InteractiveOptions, ModelSelection, SessionSelection, UiMode,
 };
 
-/// Answering like a kitty terminal keeps the probe's bounded wait from adding its full budget.
 const KITTY_QUERY: &[u8] = b"\x1b[?u";
 const KITTY_ANSWER: &[u8] = b"\x1b[?7u\x1b[?62;c";
-/// The alt-screen leave the exit flush begins with.
 const ALT_SCREEN_LEAVE: &[u8] = b"\x1b[?1049l";
-/// The release tail's first two writes — the flushed-rows/restore boundary.
 const TAIL_MARK: &[u8] = b"\x1b[?2026l\x1b[0m";
-/// The watchdog's user-visible line (the test binary's libtest harness
-/// captures stderr per test, so the fire is asserted structurally here).
 #[allow(dead_code)]
 const STALL_MSG: &[u8] = b"shutdown stalled; forced exit.";
-/// The startup paint shows the viewport tail, so this row only ever
-/// appears in the exit flush (the completeness assertion).
 const FIRST_ROW: &[u8] = b"row 0";
 const CHILD_SOCKET_ENV: &str = "PA_SLOW_DRAIN_CHILD_SOCKET";
-/// The paced rate: the flush must still drain past the 1500ms deadline,
-/// with chunk completions inside the grace window.
 const READ_RATE_BYTES_PER_S: f64 = 96.0 * 1024.0;
-/// Pairs of user/assistant messages whose wrapped rows flush well past the deadline's drain.
 const SEED_MESSAGES: usize = 1_600;
-/// The LAST seeded row: the mount needle (the viewport paints the tail).
 const LAST_ROW: &[u8] = b"row 1599";
-/// The dock's exit-hint row, rendered after every transcript row.
 const EXIT_HINT_ROW: &[u8] = b"Press Ctrl+C again to exit";
 
 #[test]
@@ -72,8 +50,6 @@ fn slow_drain_child_mode() {
         let outcome = run_interactive(options.clone(), UiMode::Terminal)
             .await
             .expect("the chat surface ran");
-        // The composition root's exit tail (pa-cli `interactive_mode`),
-        // replicated because the child drives the surface directly.
         if let Some(hint) = outcome.resume_hint {
             println!("\x1b[2m{hint}\x1b[22m");
         }
@@ -82,7 +58,6 @@ fn slow_drain_child_mode() {
     });
 }
 
-/// The pty harnesses serialize: concurrent byte-level waits flake on the shared test CPUs.
 static HARNESS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]
@@ -98,15 +73,12 @@ fn a_slow_drain_flushes_the_whole_transcript_without_forcing_the_exit() {
     harness.wait_from_start(LAST_ROW, "the attach snapshot rendered");
     harness.settle();
 
-    // The exit gesture: the Ctrl+C pair arms the deadline at the second press.
     let mark = harness.mark();
     harness.write(b"\x03");
     std::thread::sleep(Duration::from_millis(400));
     let keys_sent = Instant::now();
     harness.write(b"\x03");
 
-    // Pace the drain: the deadline lands mid-flush, and the guard must hold
-    // its fire on the writer's per-chunk progress.
     let drained = harness.pump_until_exit(READ_RATE_BYTES_PER_S, Duration::from_secs(120));
     let exit_wall = keys_sent.elapsed();
     assert_eq!(
@@ -114,12 +86,10 @@ fn a_slow_drain_flushes_the_whole_transcript_without_forcing_the_exit() {
         Some(0),
         "the child exits cleanly through its own exit path"
     );
-    // The kernel still holds every byte it accepted after the process died.
     harness.settle();
     let output = harness.output();
     let _ = mark;
 
-    // The drain really ran past the deadline mid-flush (anti-vacuity).
     assert!(
         exit_wall >= Duration::from_millis(1_800),
         "the paced drain must outlast the 1500ms deadline (wall {exit_wall:?}, {}KiB drained)",
@@ -129,9 +99,6 @@ fn a_slow_drain_flushes_the_whole_transcript_without_forcing_the_exit() {
         find_subsequence(&output, STALL_MSG).is_none(),
         "a draining terminal must never read as a stalled shutdown"
     );
-    // The whole transcript flushed: the LAST occurrence is the flush's
-    // copy (the startup viewport also painted the tail), and the needles
-    // use the user rows (contiguous; assistant rows carry SGR spans).
     let first_row_at = find_subsequence_last(&output, FIRST_ROW)
         .expect("the flush wrote the transcript's first row");
     let last_user_row = format!("row {}", SEED_MESSAGES - 2).into_bytes();
@@ -146,7 +113,6 @@ fn a_slow_drain_flushes_the_whole_transcript_without_forcing_the_exit() {
         "the flushed rows follow the alt-screen leave (output {}B, leave_at {leave_at}, first_row_at {first_row_at}, last_row_at {last_row_at}, dock_at {dock_at})",
         output.len()
     );
-    // The restore tail lands after the flushed rows.
     let tail_at = find_subsequence_last(&output, TAIL_MARK)
         .expect("the release tail wrote its restore sequence");
     assert!(
@@ -168,23 +134,17 @@ fn a_stalled_drain_still_fires_the_force_quit() {
     harness.wait_from_start(LAST_ROW, "the attach snapshot rendered");
     harness.settle();
 
-    // The exit gesture arms the deadline; then the terminal stops consuming
-    // entirely — no progress lands, and the grace window's expiry must fire.
     harness.write(b"\x03");
     std::thread::sleep(Duration::from_millis(400));
     let keys_sent = Instant::now();
     harness.write(b"\x03");
 
-    // The stall: nothing is read while the deadline and grace window pass.
     std::thread::sleep(Duration::from_millis(2_500));
     assert!(
         harness.child_alive(),
         "the force-quit's restore writes block on the full pty until the drain resumes"
     );
 
-    // Resume the drain: the watchdog has fired, and its forced restore is
-    // queued behind the blocked chunk write — the process dies with the
-    // guard's exit code, the flush truncated at the stall point.
     let _ = harness.pump_until_exit(READ_RATE_BYTES_PER_S, Duration::from_secs(60));
     let exit_wall = keys_sent.elapsed();
     assert_eq!(
@@ -194,9 +154,6 @@ fn a_stalled_drain_still_fires_the_force_quit() {
     );
     harness.settle();
     let output2 = harness.output();
-    // The fire is asserted structurally: the forced restore writes its own
-    // alt-screen leave (a clean leg leaves exactly once), and the flush
-    // never reaches the transcript tail.
     let leave_count = output2
         .windows(ALT_SCREEN_LEAVE.len())
         .filter(|w| *w == ALT_SCREEN_LEAVE)
@@ -205,8 +162,6 @@ fn a_stalled_drain_still_fires_the_force_quit() {
         leave_count >= 2,
         "the forced restore ran after the exit path's own leave (leaves {leave_count}, wall {exit_wall:?})"
     );
-    // The last user row appears exactly once (the viewport's copy): a healthy
-    // drain flushes a second; the forced exit cuts it.
     let last_user_row = format!("row {}", SEED_MESSAGES - 2).into_bytes();
     let last_user_copies = output2
         .windows(last_user_row.len())
@@ -222,9 +177,6 @@ fn a_stalled_drain_still_fires_the_force_quit() {
     );
 }
 
-/// A Ctrl+C that a panel consumes is a handled press: closing `/settings` with Ctrl+C and
-/// pressing Ctrl+C at the editor inside the pair window shows the exit hint, and the
-/// watchdog must not force-quit the live process.
 #[test]
 fn a_ctrl_c_that_closes_settings_never_arms_the_force_quit() {
     let _lock = match HARNESS_LOCK.lock() {
@@ -238,7 +190,6 @@ fn a_ctrl_c_that_closes_settings_never_arms_the_force_quit() {
     harness.wait_from_start(LAST_ROW, "the attach snapshot rendered");
     harness.settle();
 
-    // One key at a time: typed as one burst, the doubled letter was lost (`/setings`).
     let mark = harness.mark();
     for key in b"/settings\r" {
         harness.write(&[*key]);
@@ -249,7 +200,6 @@ fn a_ctrl_c_that_closes_settings_never_arms_the_force_quit() {
         .wait_from(mark, b"Type to search", "the settings menu");
     harness.settle();
 
-    // The pair: the first press closes the menu, the second shows the exit hint.
     let mark = harness.mark();
     harness.write(b"\x03");
     std::thread::sleep(Duration::from_millis(400));
@@ -258,7 +208,6 @@ fn a_ctrl_c_that_closes_settings_never_arms_the_force_quit() {
         .master
         .wait_from(mark, EXIT_HINT_ROW, "the exit hint");
 
-    // Past the force-quit deadline and its progress grace: the loop handled both presses.
     let until = Instant::now() + Duration::from_millis(2_500);
     while Instant::now() < until {
         harness.master.drain_until_quiet(1);
@@ -294,7 +243,6 @@ impl SlowDrainHarness {
         .expect("open pty");
 
         let child = spawn_child(&socket, &pty.slave);
-        // The child needs the socket for its lifetime.
         std::mem::forget(dir);
         SlowDrainHarness {
             child,
@@ -315,8 +263,6 @@ impl SlowDrainHarness {
         self.master.wait_from(0, needle, what);
     }
 
-    /// Drain until the pty goes quiet (the transcript never paints outside
-    /// the viewport, so this is fast).
     fn settle(&mut self) {
         self.master.drain_until_quiet(20);
     }
@@ -342,8 +288,6 @@ impl SlowDrainHarness {
         }
     }
 
-    /// Read the master at a fixed byte rate until the child exits (a token
-    /// bucket refilling at `rate`).
     fn pump_until_exit(&mut self, rate: f64, deadline: Duration) -> usize {
         let deadline = Instant::now() + deadline;
         let slice = Duration::from_millis(4);
@@ -379,7 +323,6 @@ impl Drop for SlowDrainHarness {
     }
 }
 
-/// Non-blocking reader over the pty master, collecting the child's bytes.
 struct PtyReader {
     file: std::fs::File,
     output: Vec<u8>,
@@ -460,9 +403,6 @@ fn find_subsequence_last(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .map(|at| haystack.len() - at - needle.len())
 }
 
-/// A child of this very binary, with the pty slave as its terminal AND
-/// controlling terminal (`setsid` + `TIOCSCTTY`): crossterm's raw-mode and
-/// event reads go through `/dev/tty`.
 fn spawn_child(socket: &Path, slave: &OwnedFd) -> Child {
     fn claim_controlling_tty(fd: i32) -> std::io::Result<()> {
         nix::unistd::setsid()?;
@@ -533,7 +473,6 @@ fn child_options(socket: PathBuf) -> InteractiveOptions {
     }
 }
 
-/// One attached session behind a mock supervisor socket.
 struct MockSupervisor {
     listener: std::os::unix::net::UnixListener,
 }
@@ -629,8 +568,6 @@ fn write_json(writer: &mut std::os::unix::net::UnixStream, value: &Value) {
     writer.flush().expect("flush mock frame");
 }
 
-/// The seeded transcript: `SEED_MESSAGES` wrapped rows — a flush the
-/// paced drain cannot finish inside the 1500ms window.
 fn attach_data(id: &str) -> Value {
     let messages: Vec<Value> = (0..SEED_MESSAGES)
         .map(|index| {

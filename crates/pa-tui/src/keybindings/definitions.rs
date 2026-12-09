@@ -1,5 +1,4 @@
 use super::KeybindingDefinition;
-/// TUI-level bindings (`TUI_KEYBINDINGS`).
 pub const TUI_KEYBINDINGS: &[(&str, KeybindingDefinition)] = &[
     (
         "tui.editor.cursorUp",
@@ -91,12 +90,6 @@ pub const TUI_KEYBINDINGS: &[(&str, KeybindingDefinition)] = &[
         "tui.editor.undo",
         def!(&["ctrl+-", "super+z"], "Undo", scope "editor"),
     ),
-    // SANCTIONED DIVERGENCE from TS (operator ask 2026-09-24, documented per the #289 precedent):
-    // the ids below have no TS counterpart — the prompt bar carries the full standard text-editing
-    // set instead: redo, selection (shift+arrow families, select-all), document/paragraph jumps,
-    // word selection, cut/copy of the selection, and character transposition. The `super+` defaults
-    // are the macOS Cmd keys (the kitty protocol delivers them as the SUPER modifier); every
-    // binding stays user-configurable through keybindings.json exactly like the rest.
     (
         "tui.editor.redo",
         def!(
@@ -179,9 +172,6 @@ pub const TUI_KEYBINDINGS: &[(&str, KeybindingDefinition)] = &[
     ),
     (
         "tui.editor.selectParagraphDown",
-        // `shift+ctrl+down` is `tui.viewport.follow` (the fullscreen transcript key the
-        // session dispatch consumes before the editor), so the paragraph-select default
-        // is `shift+alt+down` instead.
         def!(
             &["shift+alt+down"],
             "Select down one paragraph",
@@ -287,7 +277,6 @@ pub const TUI_KEYBINDINGS: &[(&str, KeybindingDefinition)] = &[
     ),
 ];
 
-/// App-level bindings (`KEYBINDINGS` additions in coding-agent).
 pub const APP_KEYBINDINGS: &[(&str, KeybindingDefinition)] = &[
     ("app.interrupt", def!(&[], "Interrupt current operation")),
     (

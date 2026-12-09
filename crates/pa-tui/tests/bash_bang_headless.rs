@@ -1,7 +1,3 @@
-//! Headless e2e for the `!`/`!!` bash-from-chat shortcut (TS
-//! interactive-mode `onSubmit`): a mock supervisor serves one attached
-//! session and answers the `execute_bash` request with the streamed
-//! `bash_start`/`bash_output`/`bash_end` events.
 #![cfg(unix)]
 #![warn(clippy::allow_attributes_without_reason)]
 
@@ -21,37 +17,22 @@ use support::{
     write_session_event,
 };
 
-/// Tall enough that the whole 20-row bash preview plus its status rows fit the window.
 const TALL_PLAN_HEIGHT: u16 = 64;
 
-/// How long the mock holds a bash run open (the already-running guard's window).
 const LONG_RUN_END_DELAY_MS: u64 = 600;
 
 struct MockSupervisor {
     listener: UnixListener,
     bash_requests: Arc<Mutex<Vec<Value>>>,
     side_question_requests: Arc<Mutex<Vec<Value>>>,
-    /// Hold each bash run's `bash_end` for this long (0 settles at once).
     end_delay_ms: u64,
-    /// The chunks one bash run streams (default one `hi` line).
     bash_chunks: Vec<String>,
-    /// The `bash_end` payload (None: the clean exit-0 default).
     bash_end: Option<Value>,
-    /// Hold the streamed model turn open for this long (the pending-bash mount's window).
     turn_end_delay_ms: u64,
-    /// After the chunks stream, close the link with a `daemon_closing` update frame instead of
-    /// `bash_end` (§10): the resync settles the never-ended run.
     update_restart_after_bash: bool,
-    /// After a side run settles, replay another client's main-thread `!` run (broadcast, no runId):
-    /// the pane keeps its row while the transcript mounts the foreign card.
     foreign_main_run_after_side_run: bool,
-    /// §10.1: set when the update restart closes the link — a turn in flight never lands its end on
-    /// the wire.
     link_closed: Arc<std::sync::atomic::AtomicBool>,
-    /// Hold the streaming turn's end until the SECOND dispatched bash run (the ack) arrives, so
-    /// no CI-load reordering can coalesce the stream and the end.
     turn_end_after_bash_ack: bool,
-    /// Signals the delayed turn-end thread that the ack bash run arrived.
     bang_ack: Arc<(Mutex<bool>, std::sync::Condvar)>,
 }
 
@@ -73,8 +54,6 @@ impl MockSupervisor {
         }
     }
 
-    /// Serve connections until the client stops coming back (bounded, so the plan's join always
-    /// finishes); the second connection carries the §10.3 `updateResume` hello.
     #[expect(
         clippy::too_many_lines,
         reason = "mock daemon request loop: one match arm per scripted request method"
@@ -83,12 +62,9 @@ impl MockSupervisor {
         self.listener
             .set_nonblocking(true)
             .expect("nonblocking mock listener");
-        // A reconnecting client dials again about a second after the closing frame (the §10.2
-        // backoff stretches on a loaded box); the short idle window ends the serve.
         let reconnect_window = std::time::Duration::from_secs(20);
         let idle_window = std::time::Duration::from_millis(1500);
         for connection in 0..5 {
-            // connection 1 is the reconnect dial; every other gap is a plan teardown.
             let window = if connection == 1 && self.update_restart_after_bash {
                 reconnect_window
             } else {
@@ -162,7 +138,6 @@ impl MockSupervisor {
                             }),
                         );
                         if self.turn_end_delay_ms > 0 || self.turn_end_after_bash_ack {
-                            // The assistant message stays open until the delayed end settles it.
                             let question = command
                                 .get("message")
                                 .and_then(Value::as_str)
@@ -210,9 +185,6 @@ impl MockSupervisor {
                             let bang_ack = self.bang_ack.clone();
                             std::thread::spawn(move || {
                                 if waits_for_ack {
-                                    // Hold the turn open until the ack bash run arrives; the
-                                    // backstop settles a broken chain so asserts run instead of a
-                                    // hang.
                                     let (lock, cvar) = &*bang_ack;
                                     let _ = cvar
                                         .wait_timeout_while(
@@ -325,9 +297,6 @@ impl MockSupervisor {
                             );
                         }
                         if self.update_restart_after_bash {
-                            // §10.1: the update restart kills the link before the run settles; the
-                            // socket close also stops every in-flight write (the held turn's
-                            // delayed end).
                             self.link_closed
                                 .store(true, std::sync::atomic::Ordering::SeqCst);
                             write_json(
@@ -363,7 +332,6 @@ impl MockSupervisor {
                             None => end,
                         };
                         if self.foreign_main_run_after_side_run && run_id.is_some() {
-                            // The pane's run settled; the foreign main run rides the broadcast.
                             let mut delayed = writer.try_clone().expect("clone delayed writer");
                             std::thread::spawn(move || {
                                 std::thread::sleep(std::time::Duration::from_millis(250));
@@ -401,8 +369,6 @@ impl MockSupervisor {
                                 write_session_event(&mut delayed, &end);
                             });
                         }
-                        // Signal the held end thread once this run's events (including its
-                        // `bash_end`) are on the wire, so the turn's end always lands behind them.
                         if self.turn_end_after_bash_ack && request_ordinal == 2 {
                             let (lock, cvar) = &*self.bang_ack;
                             let mut arrived = lock.lock().expect("ack lock");
@@ -441,7 +407,6 @@ fn side_question_event(id: &str, question: &str, status: &str, answer: &str) -> 
     })
 }
 
-/// The captured frames plus the recorded request payloads.
 #[derive(Debug)]
 struct RunOutcome {
     frames: Vec<String>,
@@ -449,14 +414,12 @@ struct RunOutcome {
     side_question_requests: Vec<Value>,
 }
 
-/// `end_delay_ms` holds each bash run open before its `bash_end` (the guard's window).
 fn run_plan(steps: Vec<HeadlessStep>, end_delay_ms: u64) -> RunOutcome {
     run_plan_with(steps, |supervisor| {
         supervisor.end_delay_ms = end_delay_ms;
     })
 }
 
-/// Run the headless plan against a configured mock supervisor.
 fn run_plan_with(
     steps: Vec<HeadlessStep>,
     configure: impl FnOnce(&mut MockSupervisor),
@@ -519,7 +482,6 @@ fn bang_runs_the_command_and_mounts_the_bash_card() {
         "the ! card's command row rendered:\n{all}"
     );
     assert!(all.contains("hi"), "the streamed output rendered:\n{all}");
-    // No status row for a clean exit-0 run (only cancelled/error runs mark themselves).
     assert!(
         !all.contains("bash \u{b7} done") && !all.contains("bash · done"),
         "the settled card renders no generic tool-card done row:\n{all}"
@@ -636,8 +598,6 @@ fn a_side_conversation_bash_run_mounts_in_the_pane_and_seeds_follow_ups() {
         "the bash run seeded the follow-up's previousTurns:\n{turns:?}"
     );
 }
-/// `bash_output` carries no run identity on the wire, so routing follows the active run (TS
-/// `activeBashComponent`): a settled pane row never receives a later run's output.
 #[test]
 fn a_main_run_after_a_settled_pane_run_owns_its_output() {
     let steps = vec![
@@ -663,8 +623,6 @@ fn a_main_run_after_a_settled_pane_run_owns_its_output() {
         all.contains("main-out"),
         "the foreign run's output rendered:\n{all}"
     );
-    // The output rows sit inside the card (adjacent to the `$ echo main` header), never appended to
-    // the pane's settled row.
     let with_output = run
         .frames
         .iter()
@@ -688,34 +646,23 @@ fn a_main_run_after_a_settled_pane_run_owns_its_output() {
     );
 }
 
-/// TS `pendingMessagesContainer`: the run mounts above the execution indicator and flushes
-/// into the transcript when the turn ends (TS `flushPendingBashComponents`).
 #[test]
 fn a_bang_during_a_streaming_turn_holds_then_flushes() {
     let steps = vec![
         HeadlessStep::Submit("run a turn".to_string()),
-        // The bang must land while the client has APPLIED the turn's admission. The streamed
-        // text is the stable witness: it renders only after `turn_start` on the same FIFO
-        // channel and nothing un-renders it; the "Writing" label is NOT a witness.
         HeadlessStep::WaitRender {
             needle: "Let me run the long check.".to_string(),
             timeout_ms: 30_000,
         },
         HeadlessStep::Submit("!echo mid".to_string()),
-        // The pending regime's capture: the turn end is still unwritten (the mock ends the turn
-        // only after the ack bang below).
         HeadlessStep::WaitRender {
             needle: "$ echo mid".to_string(),
             timeout_ms: 30_000,
         },
-        // The settle proof before the ack: the running marker clears when its `bash_end` applies,
-        // so the pop means the ack cannot hit the guard.
         HeadlessStep::WaitGone {
             needle: "Running... (".to_string(),
             timeout_ms: 30_000,
         },
-        // The ack: the mock's causal trigger for the turn end — dispatched only after the pending
-        // frame was captured above.
         HeadlessStep::Submit("!echo ack".to_string()),
         HeadlessStep::WaitMs(400),
         HeadlessStep::WaitMs(1000),
@@ -741,8 +688,6 @@ fn a_bang_during_a_streaming_turn_holds_then_flushes() {
             .position(|line| line.contains(needle))
             .expect("the needle's row")
     };
-    // The loader row by its activity label, not its spinner glyph: the label can flip between
-    // "Waiting"/"Writing" (delivery-order-dependent), and the card's row shares the glyph.
     let loader_row_of = |frame: &str| -> usize {
         frame
             .lines()
@@ -786,8 +731,6 @@ fn a_long_truncated_run_previews_the_tail_and_names_the_spill_file() {
             "fullOutputPath": "/tmp/bang-spill.log",
         }));
     });
-    // The settled frame carries the preview; streaming frames legitimately show partial output as
-    // it arrives.
     let settled = run
         .frames
         .iter()
@@ -811,7 +754,6 @@ fn a_long_truncated_run_previews_the_tail_and_names_the_spill_file() {
     );
 }
 
-/// TS `setComplete`: cancelled outranks the exit code.
 #[test]
 fn a_cancelled_run_marks_the_card_cancelled() {
     let steps = vec![
@@ -836,8 +778,6 @@ fn a_cancelled_run_marks_the_card_cancelled() {
     );
 }
 
-/// §10: the link dies before `bash_end`; the resync's `bashFinished` edge settles the held card
-/// with an unknown exit (TS `renderResyncedSession` — no fake `(cancelled)` marker).
 #[test]
 fn an_update_restart_settles_the_held_bang_card_on_reattach() {
     let steps = vec![

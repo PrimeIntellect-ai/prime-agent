@@ -1,8 +1,3 @@
-//! The task table: one entry per A2A task, its lifecycle, its reply, and
-//! its stream subscribers. Every mutation runs under the server's state
-//! lock and publishes in the same step, so a subscriber that snapshots
-//! and subscribes under that lock sees every later frame exactly once.
-
 use std::collections::{HashMap, VecDeque};
 
 use tokio::sync::{broadcast, watch};
@@ -12,16 +7,11 @@ use super::types::{
     TaskArtifactUpdateEvent, TaskState, TaskStatus, TaskStatusUpdateEvent,
 };
 
-/// Terminal tasks kept readable through `GetTask`/`ListTasks`; older ones
-/// are dropped at the settle that pushes them out.
 const RETAINED_TERMINAL_TASKS: usize = 256;
-/// Frames one subscriber may fall behind before its stream ends.
 const STREAM_CAPACITY: usize = 1024;
 const DEFAULT_PAGE_SIZE: u32 = 50;
 const MAX_PAGE_SIZE: u32 = 100;
 
-/// A context as the server keys it: each client names its contexts in its
-/// own namespace, so one `contextId` from two clients is two conversations.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ContextKey {
     pub client: String,
@@ -140,8 +130,6 @@ pub enum SubscribeError {
 pub struct Tasks {
     entries: HashMap<String, TaskEntry>,
     terminal_order: VecDeque<String>,
-    /// This server run's id: page tokens carry it, so a token from an
-    /// earlier run is refused instead of paging a different table.
     run: String,
 }
 
@@ -156,8 +144,6 @@ impl Default for Tasks {
 }
 
 impl Tasks {
-    /// Admit a SUBMITTED task for `message` (its ids already set), owned by
-    /// `client`.
     pub fn admit(&mut self, id: &str, client: &str, message: Message) {
         let context = ContextKey {
             client: client.to_string(),
@@ -190,14 +176,11 @@ impl Tasks {
         self.entries.get(id).map(|entry| &entry.context)
     }
 
-    /// Whether the task exists and belongs to `client`.
     pub fn owned(&self, client: &str, id: &str) -> bool {
         self.context(id)
             .is_some_and(|context| context.client == client)
     }
 
-    /// SUBMITTED -> WORKING. `false` when the task already settled (a
-    /// cancel won the race).
     pub fn start(&mut self, id: &str) -> bool {
         match self.entries.get_mut(id) {
             Some(entry) if entry.state == TaskState::Submitted => {
@@ -222,7 +205,6 @@ impl Tasks {
         }
     }
 
-    /// One streamed text delta: an artifact chunk for the live streams.
     pub fn text_delta(&mut self, id: &str, delta: &str) {
         let Some(entry) = self.live(id) else {
             return;
@@ -246,7 +228,6 @@ impl Tasks {
         }));
     }
 
-    /// A finished assistant message: its text joins the final reply.
     pub fn assistant_message_end(&mut self, id: &str, text: &str) {
         if let Some(entry) = self.live(id) {
             entry.open = None;
@@ -300,7 +281,6 @@ impl Tasks {
             .map(|entry| entry.snapshot(id, history_length, true))
     }
 
-    /// The task's current snapshot and a receiver for every later frame.
     pub fn subscribe(
         &self,
         id: &str,
@@ -334,9 +314,6 @@ impl Tasks {
             .filter(|entry| !entry.state.is_terminal())
     }
 
-    /// One `ListTasks` page of `client`'s tasks: newest update first (ties
-    /// by id), resuming strictly after the page token's `updatedAt:id`
-    /// boundary. `Err` names the invalid parameter.
     pub fn list(
         &self,
         client: &str,
@@ -435,7 +412,6 @@ mod tests {
         tasks.assistant_message_start("t");
         tasks.text_delta("t", "Hel");
         tasks.text_delta("t", "lo");
-        // A mid-stream subscriber's snapshot holds what the chunks built.
         let (mid, _) = tasks.subscribe("t", None).unwrap();
         assert_eq!(
             mid.artifacts.unwrap()[0].parts[0].text.as_deref(),
@@ -483,7 +459,6 @@ mod tests {
             settled.artifacts.unwrap()[0].parts[0].text.as_deref(),
             Some("Hello\n\nDone")
         );
-        // The first verdict stands; late frames change nothing.
         assert!(tasks.settle("t", TaskState::Canceled, None).is_none());
         tasks.text_delta("t", "late");
         assert!(drain(&mut rx).is_empty());
@@ -520,7 +495,6 @@ mod tests {
         );
         tasks.assistant_message_start("t");
         tasks.text_delta("t", "half an ans");
-        // A failure emits its own (empty) message instead of finishing it.
         tasks.assistant_message_start("t");
         tasks.assistant_message_end("t", "");
         let failed = tasks
@@ -588,7 +562,6 @@ mod tests {
                 page_token: Some("x".into()),
                 ..Default::default()
             },
-            // A token minted by an earlier server run.
             ListTasksParams {
                 page_token: Some("0badc0de:1:t1".into()),
                 ..Default::default()

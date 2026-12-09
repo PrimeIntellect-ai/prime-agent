@@ -54,11 +54,9 @@ class EditReadGuardUnitTest(unittest.TestCase):
         ):
             asyncio.run(self.edit.run(str(target), "alpha", "ALPHA"))
 
-        # Failed edit must not have recorded a read; a second call still refuses.
         with self.assertRaisesRegex(RuntimeError, r"Read .* before editing it"):
             asyncio.run(self.edit.run(str(target), "alpha", "ALPHA"))
 
-        # File content is untouched.
         self.assertEqual(target.read_text(encoding="utf-8"), "alpha\nbeta\n")
 
     def test_read_modes_and_os_open_flags_allow_edit(self) -> None:
@@ -125,7 +123,6 @@ class EditReadGuardUnitTest(unittest.TestCase):
         _ = target.read_text(encoding="utf-8")
 
         st_before = target.stat()
-        # Same size (5 bytes), bumped mtime_ns.
         target.write_text("world", encoding="utf-8")
         os.utime(target, ns=(st_before.st_atime_ns, st_before.st_mtime_ns + 1_000_000))
 
@@ -135,11 +132,9 @@ class EditReadGuardUnitTest(unittest.TestCase):
         ):
             asyncio.run(self.edit.run(str(target), "world", "WORLD"))
 
-        # Must still refuse on retry until the agent actually re-reads.
         with self.assertRaisesRegex(RuntimeError, r"changed on disk since it was last read"):
             asyncio.run(self.edit.run(str(target), "world", "WORLD"))
 
-        # Re-reading refreshes the snapshot and allows the edit.
         self.assertEqual(target.read_text(encoding="utf-8"), "world")
         asyncio.run(self.edit.run(str(target), "world", "WORLD"))
         self.assertEqual(target.read_text(encoding="utf-8"), "WORLD")
@@ -150,7 +145,6 @@ class EditReadGuardUnitTest(unittest.TestCase):
         _ = target.read_text(encoding="utf-8")
 
         st_before = target.stat()
-        # Different size, exact same mtime_ns preserved.
         target.write_text("hello world!", encoding="utf-8")
         os.utime(target, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
 
@@ -175,14 +169,11 @@ class EditReadGuardUnitTest(unittest.TestCase):
         old_cwd = os.getcwd()
         try:
             os.chdir(self.tmp)
-            # Read via relative path, edit via absolute path.
             _ = Path("nested/real.txt").read_text(encoding="utf-8")
             asyncio.run(self.edit.run(str(real_file), "a = 1", "a = 10"))
 
-            # Edit via relative symlink after reading the real target.
             asyncio.run(self.edit.run("link.txt", "b = 2", "b = 20"))
 
-            # Reset, read via symlink, edit via relative real path.
             file_guard.reset()
             _ = link_file.read_text(encoding="utf-8")
             asyncio.run(self.edit.run("nested/real.txt", "c = 3", "c = 30"))
@@ -326,7 +317,6 @@ class EditReadGuardReplIntegrationTest(unittest.TestCase):
                 ready, _ = repl.ready()
                 self.assertEqual(ready["event"], "ready")
 
-                # A runtime_bootstrap cell reading the file must NOT count as an agent read.
                 repl.send(
                     {
                         "type": "execute",
@@ -338,13 +328,11 @@ class EditReadGuardReplIntegrationTest(unittest.TestCase):
                 boot_events = repl.until_done("boot")
                 self.assertEqual(boot_events[-1]["status"], "ok")
 
-                # 1. Unread edit is refused.
                 c1 = repl.execute("c1", f"await edit.run({str(target)!r}, 'x = 1', 'x = 10')")
                 self.assertEqual(c1[-1]["status"], "error")
                 err1 = next(e for e in c1 if e["event"] == "error")
                 self.assertIn("before editing it", err1["evalue"])
 
-                # 2. Read then sequential edits succeed.
                 c2 = repl.execute(
                     "c2",
                     f"from pathlib import Path\n"
@@ -355,7 +343,6 @@ class EditReadGuardReplIntegrationTest(unittest.TestCase):
                 self.assertEqual(c2[-1]["status"], "ok")
                 self.assertEqual(target.read_text(encoding="utf-8"), "x = 10\ny = 20\n")
 
-                # 3. External modification is detected and refused.
                 st = target.stat()
                 target.write_text("x = 10\ny = 99\n", encoding="utf-8")
                 os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
@@ -364,7 +351,6 @@ class EditReadGuardReplIntegrationTest(unittest.TestCase):
                 err3 = next(e for e in c3 if e["event"] == "error")
                 self.assertIn("changed on disk since it was last read", err3["evalue"])
 
-                # 4. Re-read then edit succeeds.
                 c4 = repl.execute(
                     "c4",
                     f"open({str(target)!r}).read()\n"

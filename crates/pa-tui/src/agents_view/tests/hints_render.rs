@@ -1,6 +1,3 @@
-//! The hint bar: the effective bindings, the stop-or-delete slot riding
-//! the selected row, and the segments that drop.
-
 use super::*;
 
 #[test]
@@ -23,8 +20,6 @@ fn hints_render_the_effective_bindings() {
     assert!(!hints.contains("Ctrl+X"), "{hints}");
 }
 
-/// The stop-or-delete slot rides the selected row: a live row stops, a saved-only row deletes,
-/// and a row with no arming target (a summary row) drops the slot instead of a no-op.
 #[test]
 fn hints_delete_slot_rides_the_selected_row() {
     let mode = mode_with_parent_and_child();
@@ -68,8 +63,6 @@ fn hints_delete_slot_rides_the_selected_row() {
     );
 }
 
-/// Every bar segment drops when its action is unbound; a two-key segment keeps whichever of
-/// the pair is bound.
 #[test]
 fn hints_drop_segments_for_unbound_actions() {
     let mut cfg = crate::keybindings::KeybindingsConfig::new();
@@ -112,8 +105,6 @@ fn hints_drop_segments_for_unbound_actions() {
     assert!(hints.contains("Ctrl+X/Ctrl+D stop"), "{hints}");
 }
 
-/// The delete and parent slots share the handler's empty-search gate: their keys are inert
-/// while a query is active, so the bar drops them until the search clears.
 #[test]
 fn hints_drop_the_query_gated_actions_while_searching() {
     let mut mode = mode_with_parent_and_child();

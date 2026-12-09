@@ -1,7 +1,3 @@
-//! The RPC command surface, part one: the dispatch table plus the
-//! prompting, state, model, thinking, queue-mode, and compaction
-//! handlers. Session-level and scheduling commands live in [`super::session_commands`].
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -20,32 +16,21 @@ use super::session_commands;
 use super::LineWriter;
 use super::COMPACT_FRAME_FLUSH_BUDGET;
 
-/// The shared handler state: the live session plus the fixed identity and
-/// the session-scoped runtime pieces the handlers own.
 pub struct RpcState {
     pub session: Arc<RpcSession>,
     pub writer: LineWriter,
     pub cwd: std::path::PathBuf,
     pub agent_dir: std::path::PathBuf,
-    /// The compact handler's in-flight flag: `get_state` reports it while a compact command runs.
     pub compacting: Arc<AtomicUsize>,
-    /// The host-owned autonomous runtime state (`/autonomous` mutates it; the CLI flags seed it).
     pub autonomous: Arc<tokio::sync::Mutex<AutonomousRuntimeState>>,
-    /// The last `goal_update` event payload published (change-gated emits).
     pub last_goal: Arc<tokio::sync::Mutex<GoalState>>,
-    /// The queued-work pump's serialization lane (one pump at a time).
     pub queue_pump: Arc<tokio::sync::Mutex<()>>,
-    /// An abort suspends queued-input delivery; the next prompt/steer/follow-up resumes it.
     pub pump_suspended: Arc<std::sync::atomic::AtomicBool>,
-    /// The model-selection commands' serialization lane (read-then-apply switches must not race).
     pub model_ops: Arc<tokio::sync::Mutex<()>>,
-    /// The context-rebuilding commands' serialization lane (`compact`,
-    /// `refine`): they must not interleave.
     pub session_ops: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl RpcState {
-    /// Publish the current goal state as a `goal_update` session event when it changed.
     pub async fn publish_goal_update(&self) {
         let handle = self.session.handle().await;
         let goal = handle.engine.goal_state().await;
@@ -53,8 +38,6 @@ impl RpcState {
         self.publish_goal_update_for(&goal).await;
     }
 
-    /// The same publication over an already-held goal state:
-    /// re-acquiring the handle there can starve behind a queued writer.
     pub async fn publish_goal_update_for(&self, goal: &pa_core::goals::GoalState) {
         let goal = goal.clone();
         let changed = {
@@ -78,8 +61,6 @@ impl RpcState {
 }
 
 impl RpcState {
-    /// The live session's project directory: settings writes follow it
-    /// after a `switch_session`/`fork`, not the CLI startup directory.
     pub async fn settings_cwd(&self) -> std::path::PathBuf {
         let handle = self.session.handle().await;
         let persistence = handle.engine.session.shared_persistence();
@@ -88,15 +69,12 @@ impl RpcState {
     }
 }
 
-/// Resume queued-input delivery: the pump restarts with the next queued batch.
 pub fn resume_pump(state: &Arc<RpcState>) {
     state
         .pump_suspended
         .store(false, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// Restart the queued-work pump on the LIVE session after a failed replacement: parked rows must
-/// keep delivering. A signal exit never rearms delivery (a rearmed pump could admit one last turn).
 pub async fn restart_queue_pump(state: &Arc<RpcState>) {
     if state.session.shutdown_fired() {
         return;
@@ -106,16 +84,12 @@ pub async fn restart_queue_pump(state: &Arc<RpcState>) {
     kick_queue_pump(state, &engine);
 }
 
-/// Kick the queued-work pump: deliver queued batches one settled turn
-/// at a time; serialized behind the pump lane so kicks never double-deliver.
 pub fn kick_queue_pump(
     state: &Arc<RpcState>,
     engine: &Arc<pa_core::session_engine::engine::SessionEngine>,
 ) {
     let state = Arc::clone(state);
     let engine = Arc::clone(engine);
-    // The generation this pump serves: a replacement retires it — the
-    // pump never delivers to the disposed session.
     let generation = state.session.pump_generation();
     tokio::spawn(async move {
         let _lane = state.queue_pump.lock().await;
@@ -141,16 +115,10 @@ pub fn kick_queue_pump(
             {
                 break;
             }
-            // A compaction in flight gates the pump; the count (not a
-            // bool) keeps a second compact waiting on session_ops gated
-            // while the first clears its own increment.
             if state.compacting.load(std::sync::atomic::Ordering::SeqCst) > 0 {
                 break;
             }
             agent.wait_for_idle().await;
-            // Re-check after the idle wait: a replacement landing in the
-            // window must retire this pump; the identity check pairs with
-            // the generation check (they can be sampled apart).
             if state.compacting.load(std::sync::atomic::Ordering::SeqCst) > 0 {
                 break;
             }
@@ -169,9 +137,6 @@ pub fn kick_queue_pump(
             {
                 break;
             }
-            // Deliver the next queued batch (`continue_run` drains the
-            // steering lane first); a delivery failure ends the pump run —
-            // the queue stays and the next kick retries.
             if agent.continue_run().await.is_err() {
                 break;
             }
@@ -179,10 +144,6 @@ pub fn kick_queue_pump(
     });
 }
 
-/// Serve the live engine's background-bash wakes: every wake kicks the
-/// queued-work pump, so the `[bash-done]` row a completion steers onto
-/// the agent runs as a turn with no client command driving it. The
-/// handle's wake is re-read each cycle, so a replacement rebinds.
 pub fn serve_background_bash_wakes(state: &Arc<RpcState>) {
     let state = Arc::clone(state);
     tokio::spawn(async move {
@@ -194,8 +155,6 @@ pub fn serve_background_bash_wakes(state: &Arc<RpcState>) {
             let notified = bash_wake.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            // A wake that fired between the handle read and the armed
-            // park already queued its row: kick before parking.
             if engine.session.agent().has_queued_messages() {
                 kick_queue_pump(&state, &engine);
             }
@@ -205,7 +164,6 @@ pub fn serve_background_bash_wakes(state: &Arc<RpcState>) {
     });
 }
 
-/// Dispatch one command to its handler; the unknown-type error answers with no id.
 pub async fn handle_command(state: &Arc<RpcState>, command: protocol::RpcCommand) -> Value {
     let id = command.id.clone();
     let payload = command.payload.clone();
@@ -232,8 +190,6 @@ pub async fn handle_command(state: &Arc<RpcState>, command: protocol::RpcCommand
         "refine" => refine(state, &payload).await,
         "set_auto_compaction" => set_auto_compaction(state, &payload).await,
         "set_auto_retry" => set_auto_retry(state, &payload).await,
-        // `abort_retry` always answers success (the in-process turn path
-        // has no parked retry).
         "abort_retry" => Ok(ResponseData::Absent),
         other => session_commands::handle(state, other, &payload).await,
     };
@@ -243,18 +199,11 @@ pub async fn handle_command(state: &Arc<RpcState>, command: protocol::RpcCommand
     }
 }
 
-/// `new_session`: a fresh session, optionally under a parent session.
 async fn new_session(state: &Arc<RpcState>, payload: &Value) -> Result<ResponseData, String> {
     let parent = payload
         .get("parentSession")
         .and_then(Value::as_str)
         .map(str::to_string);
-    // The fresh session builds over the ACTIVE session's project, not the
-    // CLI startup directory.
-    //
-    // Serialize the cwd sample with the replacement it seeds (the lease
-    // held across both): a `switch_session` between them would build the
-    // child over the retired session's stale cwd.
     let lease = state.session.replacement_lease().await;
     let cwd = {
         let handle = state.session.handle().await;
@@ -326,12 +275,7 @@ async fn get_state(state: &Arc<RpcState>) -> Result<ResponseData, String> {
         "sessionActions".to_string(),
         session_actions_snapshot(agent.as_ref(), &agent_state),
     );
-    // Release the persistence guard before the goal-driver read: goal
-    // mutations take the driver first, so holding the persistence mutex
-    // across the driver wait inverts the lock order.
     drop(manager);
-    // The guard binding keeps the driver mutex alive across the read (a
-    // chained temporary would free before the borrow ends).
     let goal_driver = engine.goal_driver.lock().await;
     object.insert(
         "goal".to_string(),
@@ -340,8 +284,6 @@ async fn get_state(state: &Arc<RpcState>) -> Result<ResponseData, String> {
     Ok(ResponseData::Present(Value::Object(object)))
 }
 
-/// The queued-action snapshot over the agent's queues: previews per
-/// queued batch, the total, and the running turn as the active action.
 fn session_actions_snapshot(
     agent: &pa_agent::agent::Agent,
     state: &pa_agent::agent::AgentStateSnapshot,
@@ -359,7 +301,6 @@ fn session_actions_snapshot(
     snapshot
 }
 
-/// The wire names of the agent queue modes.
 fn queue_mode_wire_name(mode: pa_agent::agent::QueueMode) -> &'static str {
     match mode {
         pa_agent::agent::QueueMode::All => "all",
@@ -367,28 +308,18 @@ fn queue_mode_wire_name(mode: pa_agent::agent::QueueMode) -> &'static str {
     }
 }
 
-/// `compact`: run the compaction, emit its session events, and answer
-/// with the `CompactionResult`; a skip answers the skip message.
 async fn compact(state: &Arc<RpcState>, payload: &Value) -> Result<ResponseData, String> {
     let instructions = payload
         .get("customInstructions")
         .and_then(Value::as_str)
         .map(str::to_string);
-    // The handle guard stays held through the compaction: a replacement
-    // cannot dispose the kernel or land a `set_model` mid-compaction.
     let handle = state.session.handle().await;
     let model = handle.model.clone();
     let api_key = handle.api_key.clone();
     let engine = handle.engine.clone();
-    // The gate arms BEFORE the turn settles, so a pump woken by the
-    // abort's idle settle parks instead of admitting into the snapshot
-    // window. The gate is a COUNT (overlaps arm their own increments).
     state.compacting.fetch_add(1, Ordering::SeqCst);
-    // The compaction aborts the running turn before the snapshot: it
-    // summarizes a SETTLED transcript.
     engine.session.agent().abort();
     engine.session.agent().wait_for_idle().await;
-    // Compact rebuilds the session context (like refine): serialize the rebuilders.
     let _ops = state.session_ops.lock().await;
     state
         .session
@@ -398,24 +329,17 @@ async fn compact(state: &Arc<RpcState>, payload: &Value) -> Result<ResponseData,
             None,
         ))
         .await;
-    // Flush the queued `compaction_start` BEFORE the pre-summarizer CPU
-    // span: it runs without an executor yield, so the client would see
-    // the start only late; the wait is budgeted.
     state.writer.drain_within(COMPACT_FRAME_FLUSH_BUDGET).await;
     let outcome = engine
         .session
         .compact(instructions.as_deref(), &model, api_key, None)
         .await;
     state.compacting.fetch_sub(1, Ordering::SeqCst);
-    // The parked rows deliver after the rebuild settles, never into its
-    // window (the pump's compacting gate holds them out mid-rebuild).
     resume_pump(state);
     kick_queue_pump(state, &engine);
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(error) => {
-            // The failed compaction still publishes its end frame (success,
-            // skip, and failure alike).
             state
                 .session
                 .write_connection_output(compaction_frame(
@@ -441,8 +365,6 @@ async fn compact(state: &Arc<RpcState>, payload: &Value) -> Result<ResponseData,
             ResponseData::Present(result)
         }
         pa_core::session_engine::compact_session::CompactOutcome::Skipped(message) => {
-            // TS `compaction_end` omits an undefined `result` (the skip
-            // is observable, the result is not).
             state
                 .session
                 .write_connection_output(compaction_frame(
@@ -457,10 +379,6 @@ async fn compact(state: &Arc<RpcState>, payload: &Value) -> Result<ResponseData,
     Ok(outcome_value)
 }
 
-/// One compaction frame in the TS key order, omitting the optional
-/// fields that are absent: `compaction_start {type, reason,
-/// customInstructions?}` and `compaction_end {type, reason, result?,
-/// aborted, willRetry, customInstructions?}`.
 #[must_use]
 pub fn compaction_frame(kind: &str, instructions: Option<&str>, result: Option<&Value>) -> Value {
     if kind == "compaction_start" {
@@ -483,7 +401,6 @@ pub fn compaction_frame(kind: &str, instructions: Option<&str>, result: Option<&
     }
 }
 
-/// `refine`: run the refinement and answer with the `RefinementResult`.
 async fn refine(state: &Arc<RpcState>, payload: &Value) -> Result<ResponseData, String> {
     let options = pa_core::session_engine::refine::RefineOptions {
         global: payload
@@ -522,7 +439,6 @@ async fn refine(state: &Arc<RpcState>, payload: &Value) -> Result<ResponseData, 
     ))
 }
 
-/// `set_auto_compaction`: the live settings toggle plus the settings default it persists.
 async fn set_auto_compaction(
     state: &Arc<RpcState>,
     payload: &Value,
@@ -531,8 +447,6 @@ async fn set_auto_compaction(
         .get("enabled")
         .and_then(Value::as_bool)
         .ok_or_else(|| "set_auto_compaction requires enabled".to_string())?;
-    // Persist the settings default first: a settings failure must leave
-    // the live toggle untouched.
     let mut settings =
         pa_core::settings::SettingsManager::create(&state.settings_cwd().await, &state.agent_dir);
     settings
@@ -543,7 +457,6 @@ async fn set_auto_compaction(
     Ok(ResponseData::Absent)
 }
 
-/// `set_auto_retry`: the settings toggle the session retry policy reads.
 async fn set_auto_retry(state: &Arc<RpcState>, payload: &Value) -> Result<ResponseData, String> {
     let enabled = payload
         .get("enabled")

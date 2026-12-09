@@ -1,41 +1,4 @@
-// large_futures: stack futures on hot paths by design. too_many_lines:
-// style gate only.
 #![allow(clippy::large_futures, clippy::too_many_lines)]
-
-//! The Windows runtime triage battery (the operator's 2026-10-08 ask: "we
-//! need to give you an easy way to test things"): three scripted TUI
-//! scenarios that boot the freshly-built binary against a real daemon and
-//! assert the Windows-reported breakages stay fixed. The workflow
-//! `.github/workflows/windows-runtime-triage.yml` runs this battery on
-//! windows-2022 for Windows-touched PRs and nightly on main, and uploads
-//! the captured pane dumps (`WINDOWS_RUNTIME_TRIAGE_DUMP_DIR`) as run
-//! artifacts the fleet can read.
-//!
-//! The scenarios map one-to-one onto the operator's report:
-//!   (1) `tui_reopen_renders_the_old_history` - reopening an old session
-//!       showed none of the old messages: the battery writes real turns,
-//!       stops the daemon (the cold-reopen path - the session is no longer
-//!       live), starts a fresh one, reopens the stored file, and asserts
-//!       the rendered frames contain BOTH old user messages and BOTH old
-//!       replies.
-//!   (2) `subagent_session_stays_a_distinct_store_entry` - all sessions
-//!       and their subagents appeared grouped into one session: the
-//!       battery creates a parent session and a REAL child (the daemon
-//!       create carrying `parentSessionPath`/`rlmDepth` - the same
-//!       durable create a `rlm.spawn` issues) and asserts the two store
-//!       entries are distinct files with distinct header ids, the child's
-//!       header names the parent, and the agents view nests the child
-//!       under the parent as its own row.
-//!   (3) `agent_message_rows_dump_their_glyphs` checks non-ASCII text in
-//!       user and assistant headless frames, dumping them when configured.
-//!       It does not validate console glyphs, fonts or `ConPTY` input/output.
-//!
-//! The harness is PORTABLE by design: the same battery runs in the linux
-//! CI shards (so every lane gates it) and on the windows-2022 runner (the
-//! Windows surface). The daemon endpoint is a Unix socket on unix hosts
-//! and a named pipe on Windows (`--daemon-socket` carries the pipe name);
-//! everything else - the scripted engine, the headless TUI driver, the
-//! store reads - is platform-neutral product code.
 
 #[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
@@ -48,8 +11,6 @@ use pa_tui::interactive::{
 };
 use serde_json::{json, Map, Value};
 
-/// The daemon supervisor spawned as the freshly-built binary
-/// (`CARGO_BIN_EXE_prime-agent --mode daemon`).
 struct Supervisor {
     child: Child,
     socket: PathBuf,
@@ -61,14 +22,8 @@ impl Drop for Supervisor {
     }
 }
 
-/// Stop the daemon by protocol (the product's own graceful path), then
-/// hard-kill the child. The portable form: the daemon client rides the
-/// platform transport (named pipe on Windows, Unix socket elsewhere), so
-/// the shutdown works on every host.
 fn stop_supervisor(supervisor: &mut Supervisor) {
     let socket = supervisor.socket.clone();
-    // The shutdown rides its own thread: `Drop` can run inside the async
-    // test's runtime, where `block_on` would be a nested runtime.
     let shutdown = std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -94,10 +49,6 @@ fn stop_supervisor(supervisor: &mut Supervisor) {
     let _ = supervisor.child.wait();
 }
 
-/// The daemon endpoint for this test run: a Unix socket file under the
-/// test dir on unix hosts, a uniquely named pipe on Windows (pipe names
-/// are host-global, so a unique suffix keeps parallel test binaries from
-/// colliding).
 fn daemon_endpoint(dir: &Path) -> PathBuf {
     #[cfg(unix)]
     {
@@ -105,9 +56,6 @@ fn daemon_endpoint(dir: &Path) -> PathBuf {
     }
     #[cfg(not(unix))]
     {
-        // Pipe names are host-global, so the unique suffix keeps parallel
-        // test binaries from colliding (the temp dir does not appear in
-        // the name).
         let _ = dir;
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -120,7 +68,6 @@ fn daemon_endpoint(dir: &Path) -> PathBuf {
     }
 }
 
-/// Spawn the freshly-built binary as a daemon supervisor.
 // The supervisor child is killed and reaped by `Supervisor`'s Drop; the lint cannot see past the spawn site.
 #[allow(clippy::zombie_processes)]
 fn spawn_supervisor(dir: &Path) -> Supervisor {
@@ -132,15 +79,10 @@ fn spawn_supervisor(dir: &Path) -> Supervisor {
         .args(["--mode", "daemon", "--daemon-socket"])
         .arg(&socket)
         .env("PRIME_AGENT_CODING_AGENT_DIR", &agent_dir)
-        // The daemon's startup catalog refresh must never reach the network
-        // from a test: PI_OFFLINE keeps it on the bundled snapshot.
         .env("PI_OFFLINE", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // The launcher strips inherited worker role env vars before spawning
-    // the supervisor; a CLI running inside a daemon worker must not leak
-    // them.
     for var in [
         pa_daemon::worker::WORKER_ROLE_ENV,
         pa_daemon::worker::WORKER_TOKEN_ENV,
@@ -153,9 +95,6 @@ fn spawn_supervisor(dir: &Path) -> Supervisor {
     ] {
         command.env_remove(var);
     }
-    // Ambient provider credentials must not leak into the daemon's
-    // catalog: every spawned supervisor here serves models.json fixtures
-    // only.
     for provider in pa_ai::models_generated::get_providers() {
         if let Some(vars) = pa_ai::env_api_keys::get_api_key_env_vars(provider) {
             for var in vars {
@@ -182,9 +121,6 @@ fn spawn_supervisor(dir: &Path) -> Supervisor {
     Supervisor { child, socket }
 }
 
-/// Wait until the session's runtime lease is free (no live owner), the
-/// bounded cold-reopen drain: a killed supervisor's workers exit on their
-/// supervisor-lost watchdog, never instantly.
 fn drain_session_lease(agent_dir: &Path, session_path: &Path) {
     let deadline = Instant::now() + Duration::from_secs(45);
     while Instant::now() < deadline {
@@ -196,8 +132,6 @@ fn drain_session_lease(agent_dir: &Path, session_path: &Path) {
     panic!("the killed daemon's worker still held the session lease past the drain bound");
 }
 
-/// Wait until the supervisor answers a client connect (the readiness
-/// probe - a named pipe has no socket file to poll for).
 async fn wait_for_daemon(socket: &Path) {
     let deadline = Instant::now() + Duration::from_secs(90);
     while Instant::now() < deadline {
@@ -211,8 +145,6 @@ async fn wait_for_daemon(socket: &Path) {
     panic!("the supervisor never answered a client connect");
 }
 
-/// The base options every TUI run in this battery uses: the scripted
-/// engine, the isolated session dir, no networked model, no onboarding.
 fn tui_options(socket: &Path, session_dir: &Path, script: &Path) -> InteractiveOptions {
     InteractiveOptions {
         socket_path: socket.to_path_buf(),
@@ -250,8 +182,6 @@ fn tui_options(socket: &Path, session_dir: &Path, script: &Path) -> InteractiveO
     }
 }
 
-/// The headless run's wall (the unix harness's bound): a turn that never
-/// settles parks the run forever; the wall makes that a failing test.
 const HEADLESS_RUN_BOUND: Duration = Duration::from_secs(180);
 
 async fn run_headless_bounded(
@@ -271,9 +201,6 @@ async fn run_headless_bounded(
     }
 }
 
-/// Write one scenario's captured panes to the workflow dump dir when the
-/// workflow set it (the artifact the fleet downloads); a no-op with a
-/// logged reason otherwise (the linux CI shards run without it).
 fn dump_frames(scenario: &str, frames: &[String]) {
     let Ok(dir) = std::env::var("WINDOWS_RUNTIME_TRIAGE_DUMP_DIR") else {
         eprintln!("{scenario}: WINDOWS_RUNTIME_TRIAGE_DUMP_DIR unset - no pane dump written");
@@ -289,11 +216,6 @@ fn dump_frames(scenario: &str, frames: &[String]) {
     std::fs::write(joined, frames.join("\n")).expect("write the joined pane dump");
 }
 
-/// The daemon-protocol session create the battery uses: the scripted
-/// engine's responses ride the script file; a parent path + depth make
-/// the session a real subagent (the same durable create a `rlm.spawn`
-/// issues).
-// The harness mirrors the daemon Create command's own config rows; a builder struct would shadow the protocol.
 #[allow(clippy::too_many_arguments)]
 async fn create_session_via_daemon(
     socket: &Path,
@@ -337,9 +259,6 @@ async fn create_session_via_daemon(
         .await
         .expect("create session");
     client.close();
-    // The DURABLE identity: `sessionId` is the session file's header id
-    // (`activeSessionId` is the live worker's ephemeral id - the worker's
-    // lifecycle rows publish both).
     data.get("sessionId")
         .or_else(|| data.get("id"))
         .and_then(Value::as_str)
@@ -347,7 +266,6 @@ async fn create_session_via_daemon(
         .to_string()
 }
 
-/// Every session file under `session_dir` with a readable header.
 fn session_files(session_dir: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(session_dir)
@@ -363,8 +281,6 @@ fn session_files(session_dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// The single session file under `session_dir` (each scenario starts with
-/// an empty store), with its header id.
 fn the_session_file(session_dir: &Path) -> (PathBuf, String) {
     let files = session_files(session_dir);
     assert_eq!(files.len(), 1, "exactly one session file: {files:?}");
@@ -374,10 +290,6 @@ fn the_session_file(session_dir: &Path) -> (PathBuf, String) {
     (path, header.id)
 }
 
-/// Scenario (1): reopening an old session renders its old messages. The
-/// first run writes real turns; the daemon is stopped (the cold-reopen
-/// path - no live worker holds the history); a fresh daemon boots against
-/// the same store; the reopened session must render the OLD messages.
 #[tokio::test]
 async fn tui_reopen_renders_the_old_history() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -386,7 +298,6 @@ async fn tui_reopen_renders_the_old_history() {
     std::fs::create_dir_all(&session_dir).expect("session dir");
     let script_path = dir.path().join("reopen-script.json");
 
-    // Run 1: a fresh session with two scripted turns.
     std::fs::write(
         &script_path,
         json!({ "responses": [
@@ -419,7 +330,6 @@ async fn tui_reopen_renders_the_old_history() {
     );
     drop(first);
 
-    // The store persisted the turns before the daemon goes away.
     let (session_path, session_id) = the_session_file(&session_dir);
     assert!(
         std::fs::read(&session_path)
@@ -429,22 +339,16 @@ async fn tui_reopen_renders_the_old_history() {
         "the session file holds the turns"
     );
 
-    // The cold reopen: the daemon (and its live worker) are gone; a fresh
-    // supervisor boots against the same store.
     stop_supervisor(&mut supervisor);
     // The killed supervisor's session workers can outlive it (unix's
     // PDEATHSIG kills only the supervisor's own child; Windows has no
     // equivalent - the worker exits on its supervisor-lost watchdog),
     // and a lingering worker holds the session's runtime lease: a
     // reopen before it exits answers the session-hold refusal, not the
-    // stored history. Drain the lease first (the first windows-runner
-    // run of this battery caught exactly this class: the reopen came
-    // back with an empty session id).
     drain_session_lease(&agent_dir, &session_path);
     let second_supervisor = spawn_supervisor(dir.path());
     wait_for_daemon(&second_supervisor.socket).await;
 
-    // Run 2: the stored session reopens and renders the OLD messages.
     let mut options = tui_options(&second_supervisor.socket, &session_dir, &script_path);
     options.cwd = dir.path().to_path_buf();
     options.session = SessionSelection::Resume(session_path.clone());
@@ -457,10 +361,6 @@ async fn tui_reopen_renders_the_old_history() {
         height: 30,
     };
     let reopened = run_headless_bounded(options, plan).await;
-    // The panes dump BEFORE the asserts: a red run uploads its evidence
-    // (the workflow's red-runs-too contract). The durable identity is
-    // asserted below - the triage loop reads the ids from the failure
-    // message itself, never from a log row.
     dump_frames("reopen-history", &reopened.frames);
     assert_eq!(
         reopened.session_id, session_id,
@@ -482,10 +382,6 @@ async fn tui_reopen_renders_the_old_history() {
     dump_frames("reopen-history", &reopened.frames);
 }
 
-/// Scenario (2): a subagent's session stays a DISTINCT store entry - a
-/// separate file with its own header id naming the parent - and the agents
-/// view nests it under the parent instead of merging everything into one
-/// session row.
 #[tokio::test]
 async fn subagent_session_stays_a_distinct_store_entry() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -495,7 +391,6 @@ async fn subagent_session_stays_a_distinct_store_entry() {
     let supervisor = spawn_supervisor(dir.path());
     wait_for_daemon(&supervisor.socket).await;
 
-    // The parent session (a real daemon create, scripted engine).
     let parent_script = dir.path().join("parent-script.json");
     create_session_via_daemon(
         &supervisor.socket,
@@ -510,9 +405,6 @@ async fn subagent_session_stays_a_distinct_store_entry() {
     .await;
     let (parent_path, parent_id) = the_session_file(&session_dir);
 
-    // The child: the REAL subagent create (the daemon create carrying
-    // `parentSessionPath`/`rlmDepth` - the same durable create a
-    // `rlm.spawn` issues).
     let child_script = dir.path().join("child-script.json");
     let child_id = create_session_via_daemon(
         &supervisor.socket,
@@ -527,7 +419,6 @@ async fn subagent_session_stays_a_distinct_store_entry() {
     .await;
     assert_ne!(parent_id, child_id, "the child is its own session");
 
-    // The store keeps TWO distinct entries with distinct header ids.
     let files = session_files(&session_dir);
     assert_eq!(files.len(), 2, "two distinct store entries: {files:?}");
     let child_path = files
@@ -553,7 +444,6 @@ async fn subagent_session_stays_a_distinct_store_entry() {
         "the parent stays a root"
     );
 
-    // The daemon's own session list reports both, with distinct files.
     let (client, _events) = pa_tui::daemon_client::DaemonClient::connect(&supervisor.socket)
         .await
         .expect("connect supervisor");
@@ -589,8 +479,6 @@ async fn subagent_session_stays_a_distinct_store_entry() {
         "the child row's session id: {child_row}"
     );
 
-    // The agents view nests the child under the parent - the operator's
-    // report 2: sessions and subagents must NOT merge into one session.
     let options = pa_tui::agents_view::AgentsViewOptions {
         socket_path: supervisor.socket.clone(),
         cwd: dir.path().to_path_buf(),
@@ -628,7 +516,6 @@ async fn subagent_session_stays_a_distinct_store_entry() {
     .await
     .expect("agents view run")
     .outcome;
-    // The panes dump BEFORE the asserts: a red run uploads its evidence.
     dump_frames("subagent-distinct", &view.frames);
     let rendered = view.frames.join("\n");
     assert!(
@@ -645,8 +532,6 @@ async fn subagent_session_stays_a_distinct_store_entry() {
     );
 }
 
-/// Scenario (3): preserve non-ASCII user/assistant text in headless frames.
-/// This renderer regression does not exercise console, font or `ConPTY` I/O.
 #[tokio::test]
 async fn agent_message_rows_dump_their_glyphs() {
     let dir = tempfile::TempDir::new().expect("temp dir");

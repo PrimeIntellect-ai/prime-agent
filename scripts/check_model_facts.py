@@ -222,8 +222,6 @@ def run_case(binary, root, observation):
                 probe = latest_probe(requests[-1], 'call_facts_%s' % phase)
                 observation['probes'].append(probe)
                 if phase == 3:
-                    # The failover driver restores primary facts at turn settlement;
-                    # the persisted model changes below check that restore.
                     assert probe['kernel_probe_count'] == phase + 1, probe
                     assert probe['compact_status']['scheduled'] is False, probe
                 else:
@@ -261,7 +259,6 @@ def main():
         assert sys.platform == 'linux', 'Requires hosted Linux binaries and kernel'
         binary = Path(os.environ['PA_RUST_BINARY']).resolve()
         result['binary'] = {'path': str(binary), 'sha256': digest(binary)}
-        # Keep Unix socket paths short, independent of RUNNER_TEMP/TMPDIR lengths.
         with tempfile.TemporaryDirectory(prefix='facts-', dir='/tmp') as temp:
             observation = result['run'] = {}
             run_case(binary, Path(temp) / 'rust', observation)

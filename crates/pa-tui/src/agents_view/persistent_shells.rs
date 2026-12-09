@@ -1,6 +1,3 @@
-//! The machine-wide persistent shells: the rows under the list's `Persistent shells` heading. A
-//! shell's open lands on its session's Bash panel; an orphan's (its session deleted) mounts the
-//! bash view over the orphans (output and kill).
 use std::collections::HashMap;
 
 use super::{
@@ -12,13 +9,10 @@ use crate::bash_view::{
     format_duration, parse_bash_activities, BashActivity, BashView, BashViewAction, ShellCounts,
 };
 
-/// The daemon capability that serves the machine-wide shell list, output, and kill.
 pub(super) const CAPABILITY: &str = "persistent_shells";
 
-/// The row identity prefix of a shell row.
 const ROW_PREFIX: &str = "shell:";
 
-/// One `list_persistent_shells` fetch; a failed read lands as `None` and keeps the last list.
 pub(super) fn spawn_list_fetch(client: &DaemonClient, ui_tx: mpsc::UnboundedSender<UiInput>) {
     let client = client.clone();
     tokio::spawn(async move {
@@ -33,8 +27,6 @@ pub(super) fn spawn_list_fetch(client: &DaemonClient, ui_tx: mpsc::UnboundedSend
     });
 }
 
-/// Run one bash-view action against the daemon: an open or load-more fetches the output tail, a
-/// kill kills the shell (the returned handle lets the exit drain wait for it).
 pub(super) fn spawn_action(
     client: &DaemonClient,
     ui_tx: mpsc::UnboundedSender<UiInput>,
@@ -102,8 +94,6 @@ fn spawn_tail(
 }
 
 impl AgentsViewMode {
-    /// One row per live shell (a finished one only while its bash-view detail is open), its title
-    /// the command, carrying its session's summary while the roster or the catalog lists it.
     pub(super) fn persistent_shell_rows(&self, records: &[UnifiedRecord]) -> Vec<AgentsViewRow> {
         let sessions: HashMap<String, Value> = records
             .iter()
@@ -157,9 +147,6 @@ impl AgentsViewMode {
             .collect()
     }
 
-    /// Enter on a shell row: its session opens on the Bash panel with the shell selected; an orphan
-    /// opens the bash view over the orphans with it selected, once the daemon's walk of the whole
-    /// store says the session is gone (a shell's session may sit past the loaded pages).
     pub(super) fn open_persistent_shell(&mut self, row: &AgentsViewRow) {
         let Some(id) = row.summary.get("shellId").and_then(Value::as_str) else {
             return;
@@ -195,7 +182,6 @@ impl AgentsViewMode {
             return;
         }
         if !self.saved_catalog_loaded || self.saved_more.is_some() {
-            // The open is an explicit retry, like a query change, of a walk that failed.
             self.saved_query_rearm = self.saved_fetch_failed;
             self.pending_shell_open = Some(id.to_string());
             self.set_status(ANCHOR_LOADING_HINT);
@@ -210,8 +196,6 @@ impl AgentsViewMode {
         self.shell_view = Some(view);
     }
 
-    /// Retry the pending shell open after the catalog grew or its walk ended, while its row is
-    /// still the selected one (moving the selection away abandons it).
     pub(super) fn settle_pending_shell_open(&mut self) {
         let Some(id) = self.pending_shell_open.take() else {
             return;
@@ -226,7 +210,6 @@ impl AgentsViewMode {
         }
     }
 
-    /// One key while the bash view is open: it owns every key; its close returns to the list.
     pub(super) fn handle_shell_view_key(&mut self, key: &str) {
         let Some(view) = self.shell_view.as_mut() else {
             return;
@@ -237,14 +220,11 @@ impl AgentsViewMode {
             BashViewAction::None => {}
             action => self.pending_shell_action = Some(action),
         }
-        // A finished shell's row lives only while its detail is open.
         if self.shell_view.as_ref().and_then(BashView::detail_id) != open {
             self.rebuild_rows();
         }
     }
 
-    /// A landed list: the rows rebuild and an open bash view follows, only when it changed; a kill
-    /// error clears only when a row moved, never on a running row's duration tick.
     pub(super) fn apply_persistent_shells(&mut self, data: Value) {
         if data == self.persistent_shells {
             return;
@@ -260,7 +240,6 @@ impl AgentsViewMode {
     }
 }
 
-/// The list's shell counts by assigned `sessionId`: every session's persistent shells.
 fn shell_counts_by_session(data: &Value) -> HashMap<String, ShellCounts> {
     let mut rows: HashMap<String, Vec<Value>> = HashMap::new();
     for row in data
@@ -285,7 +264,6 @@ fn shell_counts_by_session(data: &Value) -> HashMap<String, ShellCounts> {
         .collect()
 }
 
-/// The orphan bash view's shells: exactly the shells whose row has no session.
 pub(super) fn activities(shells: &Value, rows: &[AgentsViewRow]) -> Vec<BashActivity> {
     parse_bash_activities(shells)
         .into_iter()

@@ -1,8 +1,3 @@
-//! Resource configuration (TS `config-selector.ts` data layer): the grouped
-//! view of every resolved skill/prompt/theme and the settings mutation that
-//! flips one resource's enablement. The UI lives in pa-tui / pa-cli; this
-//! module owns the grouping rules and the settings writes.
-
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -13,7 +8,6 @@ use super::resolve::{
 use super::SourceScope;
 use crate::settings::SettingsManager;
 
-/// One resource row: path, enablement, provenance, and display naming.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceItem {
     pub path: PathBuf,
@@ -25,7 +19,6 @@ pub struct ResourceItem {
     pub subgroup_key: String,
 }
 
-/// The resources of one kind inside a group (TS `ResourceSubgroup`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceSubgroup {
     pub resource_type: ResourceType,
@@ -33,7 +26,6 @@ pub struct ResourceSubgroup {
     pub items: Vec<ResourceItem>,
 }
 
-/// One origin/scope/source bucket (TS `ResourceGroup`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceGroup {
     pub key: String,
@@ -44,7 +36,6 @@ pub struct ResourceGroup {
     pub subgroups: Vec<ResourceSubgroup>,
 }
 
-/// The subgroup label for one resource kind (TS `RESOURCE_TYPE_LABELS`).
 #[must_use]
 pub fn resource_type_label(resource_type: ResourceType) -> &'static str {
     match resource_type {
@@ -54,7 +45,6 @@ pub fn resource_type_label(resource_type: ResourceType) -> &'static str {
     }
 }
 
-/// The group heading for one provenance (TS `getGroupLabel`).
 fn group_label(metadata: &PathMetadata) -> String {
     if metadata.origin == ResourceOrigin::Package {
         return format!(
@@ -89,8 +79,6 @@ fn scope_word(scope: SourceScope) -> &'static str {
     }
 }
 
-/// The display name of one resource path (TS naming rules): skills named
-/// by their SKILL.md use the folder, everything else shows the file name.
 fn display_name(path: &Path, resource_type: ResourceType) -> String {
     let file_name = path
         .file_name()
@@ -107,9 +95,6 @@ fn display_name(path: &Path, resource_type: ResourceType) -> String {
     file_name
 }
 
-/// The grouped view of a full resolution (TS `buildGroups`): items grouped by
-/// origin/scope/source, subgroups per resource kind in
-/// skills/prompts/themes order, items sorted by display name.
 #[must_use]
 pub fn build_groups(resolved: &ResolvedPaths) -> Vec<ResourceGroup> {
     let mut groups: Vec<ResourceGroup> = Vec::new();
@@ -167,8 +152,6 @@ pub fn build_groups(resolved: &ResolvedPaths) -> Vec<ResourceGroup> {
     for resource in &resolved.themes {
         add(resource, ResourceType::Themes);
     }
-    // Groups: packages first, then user before project, then source label
-    // (enum declaration order gives the TS ordering).
     groups.sort_by(|a, b| {
         a.origin
             .cmp(&b.origin)
@@ -188,10 +171,6 @@ pub fn build_groups(resolved: &ResolvedPaths) -> Vec<ResourceGroup> {
     groups
 }
 
-/// Flip one resource's enablement in the settings store (TS
-/// `toggleResource`): top-level resources get `+pattern`/`-pattern`
-/// entries, package resources get filter entries. Returns the written pattern.
-///
 /// # Errors
 ///
 /// Never fails: both delegated paths write through infallible setters.
@@ -239,9 +218,6 @@ fn toggle_top_level(
     written
 }
 
-/// The settings-array pattern for a top-level resource: relative to the
-/// scope's base directory, with built-ins keyed off their package dir (TS
-/// `getResourcePattern`).
 fn top_level_pattern(cwd: &Path, agent_dir: &Path, item: &ResourceItem) -> String {
     let base = if item.metadata.source == MetadataSource::Builtin {
         item.metadata
@@ -318,7 +294,6 @@ fn toggle_package_resource(
             .iter()
             .any(|key| object.contains_key(*key));
         if !has_filters {
-            // A filter-less package collapses back to its source string.
             entry = serde_json::Value::String(source);
         }
     }
@@ -373,8 +348,6 @@ fn strip_pattern_marker(entry: &str) -> &str {
         .unwrap_or(entry)
 }
 
-/// `path.relative(base, target)` for absolute-or-cwd-relative paths: the
-/// shared prefix is dropped, remaining base components become `..`.
 fn relative_path(base: &Path, target: &Path) -> String {
     let base_components: Vec<std::path::Component> = base.components().collect();
     let target_components: Vec<std::path::Component> = target.components().collect();
@@ -491,9 +464,6 @@ mod tests {
         ]);
         let groups = build_groups(&paths);
         let labels: Vec<&str> = groups.iter().map(|group| group.label.as_str()).collect();
-        // Packages first, then user before project.
-        // Top-level groups of equal scope order by their source string, so
-        // the `auto` group precedes `builtin` (TS localeCompare order).
         assert_eq!(
             labels,
             vec![

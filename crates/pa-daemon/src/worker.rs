@@ -1,14 +1,8 @@
-//! Session worker runtime: one process, one session.
-//! The worker owns the session - the append-only store, the queue lanes, event sequencing, and turn
-//! execution.
-
 mod config;
 mod env;
 mod session_core;
 
 pub(crate) use config::WorkerConfig;
-// KillCloseReason is read only by the commands module (via `use super::*`), so allow the unused
-// import.
 #[allow(unused_imports)]
 use env::KillCloseReason;
 mod input;
@@ -73,7 +67,6 @@ pub use env::{
 use serde_json::Map;
 pub(crate) use session_core::SessionCore;
 use std::collections::VecDeque;
-// PathBuf is read only by this facade's in-file test modules (via `use super::*`).
 #[allow(unused_imports)]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -251,8 +244,6 @@ fn supervisor_link_config(config: &WorkerConfig) -> SupervisorLinkConfig {
     }
 }
 
-/// Whether a delivery's sender is one of THIS session's children, by the
-/// sender's recorded durable parent edge; runtime kind alone never decides.
 fn sender_is_child_of(sender: &Value, core: &SessionCore) -> bool {
     let store = core.store.as_ref();
     sender_parent_edge_is(
@@ -265,8 +256,6 @@ fn sender_is_child_of(sender: &Value, core: &SessionCore) -> bool {
     )
 }
 
-/// The edge test behind [`sender_is_child_of`], pure over the recipient's
-/// durable identity: the sender's parent edge must point back at this session.
 fn sender_parent_edge_is(
     sender: &Value,
     own_session_id: Option<&str>,
@@ -298,11 +287,7 @@ fn sender_parent_edge_is(
 }
 
 impl Worker {
-    /// Build the worker: core, engine, and the sink/hook wiring between them.
-    ///
     /// # Panics
-    ///
-    /// The wired closures panic on a poisoned session-core mutex.
     #[must_use]
     pub fn new(config: WorkerConfig, registration: Option<RegistrationHandle>) -> Self {
         let events = Arc::new(EventPump::new());
@@ -328,8 +313,6 @@ impl Worker {
             last_activity_ms: 0,
             compacting: false,
             auto_compaction_enabled: true,
-            // TS seeds `_lastSessionActionSnapshot` with the empty projection:
-            // the first empty snapshot is not an update.
             last_action_snapshot: Some(SessionActionSnapshot::default()),
             rlm_depth: 0,
             runtime_kind: "top-level".to_string(),
@@ -359,14 +342,6 @@ impl Worker {
         let script = config.script.clone();
         let core = Arc::new(Mutex::new(core));
         let inbox_arrivals = pa_core::session_engine::inbox::InboxArrivals::default();
-        // TS `_steeringStopPending`: a queued steer stops the running turn
-        // at its next boundary — the follow-up lane never stops the run.
-        // A background wake row never stops a running turn; it delivers
-        // at the turn's natural end instead.
-        // The probe's inbox seam: the engine that owns the live inbox is
-        // built after the probe (the probe rides the engine's own
-        // config), so the slot below takes the engine's weak handle
-        // once it exists.
         let inbox_engine_slot: Arc<
             Mutex<Option<std::sync::Weak<crate::agent_engine::AgentSessionEngine>>>,
         > = Arc::new(Mutex::new(None));
@@ -388,8 +363,6 @@ impl Worker {
                 )
             })
         });
-        // Shared worker recovery journal: the turn runner persists queue
-        // snapshots, `serve` opens the file, commands record busy state.
         let recovery = Arc::new(Mutex::new(None));
         // The worker's queue-backed cell wake: the pending predicate
         // reads the live steering lane (wakeable rows only — a cell-done
@@ -410,30 +383,16 @@ impl Worker {
         );
         let work_notify = Arc::new(WorkNotify::new(std::sync::Arc::clone(&worker_cell_wake)));
         let idle_notify = Arc::new(Notify::new());
-        // The supervisor link and worker token for roster pushes: one
-        // construction shared by the turn runner and the command arms
-        // (identical dial path). The config field is the one supervisor-
-        // socket source.
         let roster_link = std::sync::Arc::new(crate::supervisor_link::SupervisorLink::new(
             config.supervisor_socket_path.clone(),
         ));
         let worker_token = std::env::var(WORKER_TOKEN_ENV).unwrap_or_default();
         let roster_delta_sequence = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let input_pauses = crate::session_input_pause::InputPauseTable::new();
-        // The shared pane-reporter slot: the worker binds it at create and
-        // the turn runner reads it at every boundary (a slot, not a
-        // snapshot, so a create-time rebind reaches the runner too).
         let herdr_slot =
             std::sync::Arc::new(std::sync::Mutex::new(crate::herdr::HerdrReporter::default()));
-        // The reporter epoch shared with every reporter the worker
-        // starts: a rebind bumps it so the replaced task drops its
-        // queued boundary events instead of flushing them.
         let herdr_generation = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        // The worker's prompt-admission registry: shared with the turn
-        // runner (the commit happens at turn start).
         let prompt_admissions = crate::prompt_admission::WorkerAdmissions::new();
-        // Created before the session engine: `rlm_heartbeat.*` requests
-        // write the shared cron store.
         let user_bash = std::sync::Arc::new(crate::user_bash::UserBash::new());
         let scheduled = std::sync::Arc::new(crate::scheduled_jobs::ScheduledJobs::new(
             Arc::clone(&core),
@@ -445,21 +404,13 @@ impl Worker {
         // The coalescing arrival batch the queued short notice covers:
         // shared by the kernel-notice sink and the agent-message
         // delivery route, so both classes extend the same batch.
-        // The turn runner's passivation context: shared by both engine
-        // branches below (the roster context after them moves the worker
-        // token into its queue; the decision engine takes a clone).
         let passivation = crate::worker::turn::PassivationContext {
             agent_dir: config.agent_dir.clone(),
             link: Arc::clone(&roster_link),
             worker_token: worker_token.clone(),
         };
-        // The Decision API child flag rides the worker's launch env (the
-        // durable create command's `decisionChild`): the worker runs the
-        // decision engine instead of the agent engine.
         let decision_child =
             std::env::var_os(WORKER_DECISION_CHILD_ENV).is_some_and(|value| value == "1");
-        // The flag reaches the summary (`decisionChild`): the agents view
-        // hides System 1 children from the user; costs still roll up.
         if decision_child {
             core.lock().unwrap().decision_child = true;
         }
@@ -929,8 +880,6 @@ impl Worker {
             Arc::clone(&core),
             config.agent_dir.clone(),
         );
-        // The session-scoped ACP MCP manager: auth storage construction is
-        // blocking, so the builder runs off the async runtime.
         let agent_dir = config.agent_dir.clone();
         let acp_mcp = pa_core::mcp::McpManager::new(pa_core::mcp::McpManagerOptions {
             auth_storage: pa_core::auth::AuthStorage::create(&agent_dir),
@@ -1031,9 +980,6 @@ impl Worker {
         }
     }
 
-    /// The Herdr session reference the reports carry (TS
-    /// `agent_session_path` / `agent_session_id`): the session file when
-    /// the session has one, otherwise the session id.
     pub(crate) fn herdr_session_ref(core: &SessionCore) -> crate::herdr::HerdrSessionRef {
         let store = core.store.as_ref();
         crate::herdr::HerdrSessionRef::new(
@@ -1044,36 +990,6 @@ impl Worker {
         )
     }
 
-    /// Close the bound listener, then clean up the socket path: the TS
-    /// graceful-shutdown sequence (daemon-mode.ts:8011-8018 awaits
-    /// `server.close()` FIRST and runs `cleanupSocketPath()` after). The
-    /// accept loop drops the listener it owns on the close request and
-    /// confirms, so the cleanup below probes the path with the owner's
-    /// listener provably closed - a live listener at the path can only
-    /// be a successor's, and even a poisoned bind-time capture (a
-    /// replacement landing in the bind->capture window) never unlinks
-    /// the successor's live socket. The still-ours direction is
-    /// unchanged: the worker's own closed file passes the probe dead and
-    /// the identity gate unlinks exactly what it captured, so a respawn
-    /// does not wait out the stale-socket path.
-    ///
-    /// The close confirmation is awaited UNCONDITIONALLY: a bound-flag
-    /// check cannot close the check-then-act window between `serve`'s
-    /// bind and the flag store (an exit landing exactly there would
-    /// skip the wait and leave this worker's own dead socket behind -
-    /// the refusal-exit variant of the stale-file bug). `serve` instead
-    /// confirms exactly once on every path: after the accept loop drops
-    /// the listener, or - with no listener - on the prepare/bind error
-    /// returns. An exit that fires before the bind therefore waits out
-    /// the whole setup and then unlinks only what the identity gate
-    /// still owns, and a booting `serve` never strands a waiting exit
-    /// path on a handshake that will not come. The parked confirmation
-    /// also orders the identity read for the exits that fire inside
-    /// `serve`'s setup (the registration-refusal exit racing the
-    /// bind->capture gap): the capture precedes the accept loop's arm,
-    /// which precedes this confirmation, so a bound listener's own
-    /// cleanup always reads a captured identity, never the gap's
-    /// `None`.
     pub(crate) async fn close_listener_then_cleanup_socket(&self) {
         self.listener_close_requested.notify_one();
         self.listener_closed.notified().await;
@@ -1081,20 +997,11 @@ impl Worker {
         crate::socket::cleanup_socket_path_after_close(&self.config.socket_path, expected_identity);
     }
 
-    /// listener close and the worker's own socket cleanup, and the
-    /// process exit. The routed `shutdown` arm and the
-    /// registration-retirement path share it (`std::process::exit` runs
-    /// no destructors, so the caller must have settled the close first).
     async fn exit_after_close(&self) -> ! {
-        // Shutdown keeps the resume entry and exits the process (TS
-        // `closeKeepsResumeEntry("shutdown")`); `handle_shutdown` already
-        // recorded the recovery verdict.
         self.close_listener_then_cleanup_socket().await;
         std::process::exit(0)
     }
 
-    /// The refused-registration self-heal: the supervisor definitively rejected this worker's
-    /// identity. Retire with the graceful close, releasing the session lease.
     pub(crate) async fn exit_refused_registration(&self) {
         eprintln!(
             "pa-daemon worker {}: registration refused (the supervisor no longer owns this identity); retiring",
@@ -1105,12 +1012,6 @@ impl Worker {
     }
 }
 
-/// The turn runner: drains the queue one turn at a time, running the session
-/// engine and emitting the agent-loop event lifecycle.
-/// Sequence and broadcast one `session_event` frame at the worker
-/// level: sequence + meta under the core lock, then one broadcast (the
-/// free-standing form of `Worker::emit_worker_event`, shared with the
-/// goal admission sink).
 pub(crate) fn refine_complete_event(
     result: &pa_core::refinement::RefinementResult,
 ) -> serde_json::Value {
@@ -1120,9 +1021,6 @@ pub(crate) fn refine_complete_event(
     })
 }
 
-/// Send a background refinement result only if the session that started
-/// the review is still current. Hold the core lock through the broadcast so
-/// navigation cannot move the event onto a different session.
 fn emit_refinement_event_for_session(
     core: &Arc<Mutex<SessionCore>>,
     events: &Arc<EventPump>,
@@ -1224,9 +1122,6 @@ struct CoreUsageStore {
 }
 
 impl pa_core::session_engine::usage_store::UsageStore for CoreUsageStore {
-    /// The worker swaps `core.store` on a session replace, so a bill made
-    /// before the swap lands only if its session is still the open one
-    /// (the fence `emit_refinement_event_for_session` applies to events).
     fn append_model_usage(
         &self,
         session_id: String,
@@ -1239,8 +1134,6 @@ impl pa_core::session_engine::usage_store::UsageStore for CoreUsageStore {
             let Some(store) = core.store.as_mut() else {
                 return Err(std::io::Error::other("session store not created"));
             };
-            // A pathless store's id is not the engine's (lifecycle.rs keeps the in-memory
-            // manager's own id), so only path-backed sessions are fenced.
             if !store.path.as_os_str().is_empty() && store.session_id() != session_id {
                 return Err(std::io::Error::other(format!(
                     "bill for session {session_id} dropped: the worker moved to session {}",
@@ -1285,8 +1178,6 @@ impl pa_core::session_engine::usage_store::UsageStore for CoreUsageStore {
     }
 }
 
-/// Whether one queued item is a minted goal-context turn (TS's
-/// `_clearQueuedGoalContexts` predicate on the injected custom row).
 fn is_goal_context_item(item: &QueuedItem) -> bool {
     item.custom_message.as_ref().is_some_and(|row| {
         row.get("customType").and_then(Value::as_str)
@@ -1323,42 +1214,24 @@ pub async fn run_worker() -> Result<()> {
     worker.serve().await
 }
 
-/// Whether one parked queue item is an RLM child status notice: the
-/// injected custom row's kind proves it (clients reject claimed kinds).
 fn is_rlm_child_status_item(item: &QueuedItem) -> bool {
     let Some(row) = item.custom_message.as_ref() else {
         return false;
     };
-    // One reserved-kind predicate, owned by the intake module: every
-    // reader shares the same exact match.
     crate::child_status_notices::is_reserved_child_status_custom_type(row)
 }
 
-/// One parked item's inbox-notice provenance: the daemon-authored arrival
-/// and reminder twins carry the inbox customType (a user-typed row never
-/// does), so the queue strip folds them — typed provenance, never a
-/// preview-prefix match.
 fn is_inbox_notice_item(item: &QueuedItem) -> bool {
     item.custom_message
         .as_ref()
         .is_some_and(is_inbox_notice_custom_type)
 }
 
-/// One custom row's inbox-notice provenance: the customType exact match
-/// (the same wire vocabulary the daemon's own admission writes). A
-/// caller-supplied row claiming it is a spoof of the inbox system's
-/// identity — the intakes refuse it loudly (the queue-fold anti-spoof
-/// rule, like the reserved child-status kinds: unrefused, the spoof
-/// parks, folds itself out of the strip's browsable rows, and delivers
-/// under the inbox system's identity as an "Agent inbox" row the inbox
-/// never sent).
 pub(crate) fn is_inbox_notice_custom_type(custom_message: &Value) -> bool {
     custom_message.get("customType").and_then(Value::as_str)
         == Some(pa_types::inbox_notice::INBOX_NOTICE_CUSTOM_TYPE)
 }
 
-/// The loud intake rejection for a caller-supplied row claiming the
-/// inbox notice kind.
 pub(crate) fn inbox_notice_intake_error() -> String {
     format!(
         "Invalid customMessage: the {} custom type is reserved for daemon-authored agent-inbox notices",
@@ -1366,8 +1239,6 @@ pub(crate) fn inbox_notice_intake_error() -> String {
     )
 }
 
-/// One parked item's engine-minted internal-prompt provenance: the turn
-/// policy marks the admission class and `queue_visible` the invisible shape.
 /// The typed notice rows (child status, inbox notices) carry their OWN
 /// riders instead — one row, one internal class, never both.
 fn is_injected_prompt_item(item: &QueuedItem) -> bool {

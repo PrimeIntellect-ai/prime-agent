@@ -1,23 +1,3 @@
-//! Injected-prompt rows (TS `InjectedPromptMessageComponent`): the kind's
-//! header line, plus the guttered markdown body in the expanded view.
-//! Decode maps each custom type to its kind (TS `isInjectedPromptMessage`);
-//! the render ports each header shape and the expand contract.
-//!
-//! The RLM child status notices left this class (the operator's 2026-10-01
-//! directive: "the factory child status notices should be like subagent
-//! messages not user messages" — a spawned child's exit status is
-//! child-originated mail, so those rows render in the `agent_message`
-//! class now, superseding the 2026-09-23 diamond-row divergence): the
-//! kinds here are the engine-injected turn prompts only — the heartbeat
-//! prompt, the goal context, the kernel-state restore, and the
-//! skills-unavailable report.
-//!
-//! Second divergence (operator directive 2026-09-23): the heartbeat prompt
-//! row renders the `◷` clock glyph — the unified activity dock's
-//! Heartbeats group icon (`chrome.rs::render_activity_dock`) — where the
-//! TS binary still renders the `♥` heart. The TS side is expected to
-//! adopt the same glyph.
-
 use super::render::{spacer, text_rows, truncate_text};
 use super::{
     custom_content_text, GOAL_CONTEXT_CUSTOM_TYPE, HEARTBEAT_PROMPT_CUSTOM_TYPE,
@@ -28,34 +8,29 @@ use crate::theme::{Theme, ThemeColor};
 use crate::{Line, Span};
 use serde_json::Value;
 
-/// One injected prompt row; the kind picks the header shape, `body`
-/// renders as markdown when expanded.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InjectedPromptRow {
     pub kind: InjectedPromptKind,
-    /// Markdown body (`None` renders nothing extra when expanded).
     pub body: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum InjectedPromptKind {
-    /// `◷ Heartbeat prompt · <schedule>` (the clock glyph is the dock's
-    /// Heartbeats icon — the module docs' divergence).
-    Heartbeat { schedule: Option<String> },
-    /// `<goal label>[ · <objective preview>]` (muted; TS `goalLabel`/`metaText`).
+    Heartbeat {
+        schedule: Option<String>,
+    },
     Goal {
         kind: Option<String>,
         objective: Option<String>,
     },
-    /// `◆ Restored Python kernel state` / `◆ Started fresh Python
-    /// kernel`.
-    KernelRestored { restored: bool },
-    /// `Python skills unavailable · <skill names>` (muted label, dim
-    /// names, no marker glyph), expandable to the full report.
-    PythonSkillsUnavailable { skills: Vec<String> },
+    KernelRestored {
+        restored: bool,
+    },
+    PythonSkillsUnavailable {
+        skills: Vec<String>,
+    },
 }
 
-/// One injected-prompt row (TS `isInjectedPromptMessage` kinds).
 pub(crate) fn injected_prompt_row(
     custom_type: &str,
     message: &Value,
@@ -142,12 +117,8 @@ fn prompt_header(row: &InjectedPromptRow, theme: &Theme) -> Line {
     let muted = theme.fg_style(ThemeColor::Muted);
     let dim = theme.fg_style(ThemeColor::Dim);
     let accent = theme.fg_style(ThemeColor::Accent);
-    // The header always renders; the expanded form adds the markdown
-    // body below it.
     let header: Line = match &row.kind {
         InjectedPromptKind::Heartbeat { schedule } => vec![
-            // The ◷ clock (the module docs' divergence from the TS ♥
-            // heart).
             Span::styled("\u{25f7}".to_string(), theme.fg_style(ThemeColor::Error)),
             Span::raw(" "),
             Span::styled("Heartbeat prompt".to_string(), muted),
@@ -177,8 +148,6 @@ fn prompt_header(row: &InjectedPromptRow, theme: &Theme) -> Line {
         InjectedPromptKind::PythonSkillsUnavailable { skills } => {
             let mut spans = vec![Span::styled("Python skills unavailable".to_string(), muted)];
             if !skills.is_empty() {
-                // TS `truncateToWidth(skills.join(", "),
-                // max(20, 90 - "Python skills unavailable · ".length))` = 62.
                 spans.push(Span::styled(
                     format!(" \u{b7} {}", truncate_text(&skills.join(", "), 62, "...")),
                     dim,
@@ -214,8 +183,6 @@ fn expanded_prompt_body(row: &InjectedPromptRow, detail: Detail) -> Option<&str>
         .filter(|_| detail.tool_output_expanded())
 }
 
-/// A blank schedule shows as `scheduled`, every other expression as `every <expression>`
-/// (a leading case-insensitive `every` plus whitespace stripped first).
 fn heartbeat_schedule(schedule: Option<&str>) -> String {
     let trimmed = schedule.map_or("", str::trim);
     let compact = if trimmed.is_empty() {
@@ -245,8 +212,6 @@ fn goal_label(kind: Option<&str>) -> String {
     .to_string()
 }
 
-/// ` \u{b7} <collapsed objective>` truncated to the 70-column budget with
-/// the default `...` ellipsis.
 fn goal_meta(objective: &str) -> String {
     let collapsed: String = objective.split_whitespace().collect::<Vec<_>>().join(" ");
     format!(" \u{b7} {}", truncate_text(&collapsed, 70, "..."))
@@ -273,8 +238,6 @@ mod tests {
     fn heartbeat_header_and_schedule_forms() {
         assert_eq!(heartbeat_schedule(Some("every 10m")), "every 10m");
         assert_eq!(heartbeat_schedule(Some("10m")), "every 10m");
-        // TS `/^every\s+/i`: case-insensitive with any whitespace run;
-        // `every` without whitespace stays part of the expression.
         assert_eq!(heartbeat_schedule(Some("EVERY  10m")), "every 10m");
         assert_eq!(heartbeat_schedule(Some("every10m")), "every every10m");
         assert_eq!(heartbeat_schedule(Some("prompt")), "scheduled");
@@ -313,7 +276,6 @@ mod tests {
             flat(&rows[1]).trim_end(),
             " Goal continuation \u{b7} ship it today"
         );
-        // Budget-limit and objective-update kinds carry their own labels.
         for (kind, label) in [
             ("budget_limit", "Goal budget limit"),
             ("objective_updated", "Goal updated"),
@@ -329,8 +291,6 @@ mod tests {
             let rows = render_injected_prompt(&row, Detail::Overview, &theme(), 60, true);
             assert_eq!(flat(&rows[1]).trim_end(), format!(" {label}"));
         }
-        // A long objective truncates to the 70-column budget after whitespace collapsing;
-        // the rendered row adds the inset plus the 20-column prefix for a 91-wide line.
         let objective = format!("{} tail", "word ".repeat(15));
         let row = InjectedPromptRow {
             kind: InjectedPromptKind::Goal {
@@ -356,7 +316,6 @@ mod tests {
 
     #[test]
     fn python_skills_unavailable_header_shapes() {
-        // Collapsed: muted label + dim names, no body.
         let row = InjectedPromptRow {
             kind: InjectedPromptKind::PythonSkillsUnavailable {
                 skills: vec!["websearch".to_string(), "edit".to_string()],
@@ -371,7 +330,6 @@ mod tests {
         );
         assert_eq!(rows[1][1].style, theme().fg_style(ThemeColor::Muted));
         assert_eq!(rows[1][2].style, theme().fg_style(ThemeColor::Dim));
-        // Expanded: no hint, the full report renders as the body.
         let rows = render_injected_prompt(&row, Detail::All, &theme(), 80, true);
         assert!(rows.len() > 2, "body renders expanded: {rows:?}");
         assert_eq!(
@@ -389,7 +347,6 @@ mod tests {
         let names = meta.trim_start_matches(" Python skills unavailable \u{b7} ");
         assert_eq!(str_width(names), 62, "names width: {names}");
         assert!(names.ends_with("..."), "ellipsized names: {names}");
-        // No skills details: the label alone.
         let row = InjectedPromptRow {
             kind: InjectedPromptKind::PythonSkillsUnavailable { skills: Vec::new() },
             body: None,

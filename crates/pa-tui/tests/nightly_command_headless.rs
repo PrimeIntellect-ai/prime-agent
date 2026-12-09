@@ -1,7 +1,3 @@
-//! Headless e2e for the `/nightly` command: the status arm resolves the
-//! effective channel from the running version when none is preferred, the
-//! usage error keeps the TS wording, and the off arm pins the channel
-//! through a stub settings seam (persisted form covered by the pa-cli test).
 #![cfg(unix)]
 #![warn(clippy::allow_attributes_without_reason)]
 
@@ -39,8 +35,6 @@ impl MockSupervisor {
     }
 }
 
-/// A minimal settings seam for the harness: every getter returns its TS default, writes succeed
-/// without persistence, and the channel pair resolves like the composition root.
 #[derive(Default)]
 struct StubSettings {
     update_channel: std::sync::Mutex<Option<String>>,
@@ -188,8 +182,6 @@ impl pa_tui::client_settings::ClientSettings for StubSettings {
         if let Some(channel) = self.update_channel() {
             return channel;
         }
-        // The inference TS resolveUpdateChannel applies: a -beta* prerelease reads nightly,
-        // anything else stable.
         if version.contains("-beta") {
             "nightly".to_string()
         } else {
@@ -217,8 +209,6 @@ fn run_plan(steps: Vec<HeadlessStep>) -> Vec<String> {
     outcome.frames
 }
 
-/// `/nightly status` reports the inferred channel (the harness has no settings seam, so no
-/// preferred channel is set) and the running version; a bad argument gets the TS usage error.
 #[test]
 fn nightly_status_and_usage_error_render_the_ts_wording() {
     let steps = vec![
@@ -240,8 +230,6 @@ fn nightly_status_and_usage_error_render_the_ts_wording() {
     );
 }
 
-/// `/nightly on` (or bare) saves the nightly channel that `/update` and
-/// `prime-agent update` follow.
 #[test]
 fn nightly_on_saves_the_nightly_channel() {
     let steps = vec![

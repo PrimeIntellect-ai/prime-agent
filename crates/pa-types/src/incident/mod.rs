@@ -1,8 +1,3 @@
-//! The daemon incident classifier, shared by the incident CLI (pa-cli) and the agents-view incident
-//! notices (pa-tui): reconstructs what the daemon did from its diagnostic logs (`agent.jsonl`,
-//! per-daemon logs as fallback); unknown lines fall through to a generic summary. Log discovery and
-//! rendering belong to pa-cli; notice polling to pa-tui.
-
 mod anomaly;
 mod classify;
 mod parse;
@@ -19,7 +14,6 @@ pub use parse::{parse_incident_daemon_log_line, parse_incident_log_line, timesta
 
 use std::collections::HashSet;
 
-/// One severity band of a classified incident event (TS `IncidentSeverity`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IncidentSeverity {
     Critical,
@@ -29,7 +23,6 @@ pub enum IncidentSeverity {
 }
 
 impl IncidentSeverity {
-    /// The lowercase wire word the TS type unions over.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -42,7 +35,6 @@ impl IncidentSeverity {
 }
 
 impl IncidentSeverity {
-    /// The severity ordering (TS `SEVERITY_RANK`).
     #[must_use]
     pub fn rank(self) -> u8 {
         match self {
@@ -62,7 +54,6 @@ impl std::fmt::Display for IncidentSeverity {
     }
 }
 
-/// One section of the incident timeline (TS `IncidentCategory`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IncidentCategory {
     Supervisor,
@@ -71,7 +62,6 @@ pub enum IncidentCategory {
 }
 
 impl IncidentCategory {
-    /// The lowercase wire word the TS type unions over.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -82,7 +72,6 @@ impl IncidentCategory {
     }
 }
 
-/// One parsed `agent.jsonl` record (TS `IncidentLogEntry`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct IncidentLogEntry {
     pub time_ms: i64,
@@ -91,11 +80,9 @@ pub struct IncidentLogEntry {
     pub msg: String,
     pub socket_path: Option<String>,
     pub pid: Option<i64>,
-    /// The raw log record, used for provider failure details (kind/status).
     pub fields: crate::JsonMap,
 }
 
-/// One classified incident event (TS `IncidentEvent`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct IncidentEvent {
     pub time_ms: i64,
@@ -107,35 +94,24 @@ pub struct IncidentEvent {
     pub tokens: Vec<String>,
 }
 
-/// Timeouts further apart than this never merge into one stall, whatever the report window is (TS
-/// `TIMEOUT_STALL_WINDOW_MS`); the agents-view dismissal horizon derives from the same bound via
-/// [`latest_incident_stall_timeout_by_subject`].
 pub const TIMEOUT_STALL_WINDOW_MS: i64 = 30 * 60 * 1000;
 
-/// A stall is also flagged as an event gap once this much time passes between one subject's
-/// events.
 pub(crate) const STALL_GAP_MS: i64 = 10 * 60 * 1000;
 
-/// A burst is several warnings/errors close together (TS `ERROR_BURST_THRESHOLD`).
 pub(crate) const ERROR_BURST_THRESHOLD: usize = 3;
 
-/// Only events within this window of each other form a burst (TS `ERROR_BURST_WINDOW_MS`).
 pub(crate) const ERROR_BURST_WINDOW_MS: i64 = 10 * 60 * 1000;
 
-/// Per-line summary truncation bound (TS `SUMMARY_TRUNCATION`).
 pub(crate) const SUMMARY_TRUNCATION: usize = 120;
 
-/// Operation kinds shown in a recovery breakdown (TS `RECOVERY_BREAKDOWN_LIMIT`).
 pub(crate) const RECOVERY_BREAKDOWN_LIMIT: usize = 4;
 
-/// Event classes whose repeats form an error burst (TS `BURST_CLASSES`).
 pub(crate) fn burst_classes() -> &'static HashSet<&'static str> {
     static CLASSES: std::sync::LazyLock<HashSet<&'static str>> =
         std::sync::LazyLock::new(|| HashSet::from(["command-failure", "auth", "diagnostic"]));
     &CLASSES
 }
 
-/// Event classes deduped across the structured log and the worker stderr forward.
 pub(crate) fn lifecycle_classes() -> &'static HashSet<&'static str> {
     static CLASSES: std::sync::LazyLock<HashSet<&'static str>> = std::sync::LazyLock::new(|| {
         HashSet::from([
@@ -148,12 +124,10 @@ pub(crate) fn lifecycle_classes() -> &'static HashSet<&'static str> {
     &CLASSES
 }
 
-/// The first line of a message, trimmed (TS `firstLine`).
 pub(crate) fn first_line(text: &str) -> &str {
     text.split('\n').next().unwrap_or("").trim()
 }
 
-/// Truncate to `max` visible characters with an ellipsis (TS `truncateText`).
 pub(crate) fn truncate_text(text: &str, max: usize) -> String {
     let trimmed = text.trim();
     if trimmed.chars().count() <= max {
@@ -163,7 +137,6 @@ pub(crate) fn truncate_text(text: &str, max: usize) -> String {
     format!("{cut}...")
 }
 
-/// Strip a leading `Error:` prefix and its whitespace (TS `errorMessage`).
 pub(crate) fn error_message(message: &str) -> &str {
     if let Some(rest) = message.strip_prefix("Error:") {
         rest.trim_start()

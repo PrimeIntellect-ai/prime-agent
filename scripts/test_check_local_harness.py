@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Guard the binary verifier against historical tool-result false positives."""
 import json
 import unittest
 

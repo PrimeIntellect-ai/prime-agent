@@ -1,7 +1,3 @@
-//! Streaming one assistant response: context transform, LLM-bound message
-//! conversion, the model stream event loop, and the aborted-message
-//! finalize path.
-
 use std::sync::Arc;
 
 use crate::abort::{is_abort_error, AbortSignal};
@@ -21,8 +17,6 @@ pub(crate) async fn stream_assistant_response(
     let mut partial_event: Option<Arc<crate::stream::AssistantMessageEvent>> = None;
     let mut added_partial = false;
 
-    // The TS closure captures `partialMessage`/`addedPartial` by reference;
-    // here the finish helper runs inline in the abort path below.
     macro_rules! finish_aborted_message {
         () => {{
             let final_message = create_aborted_assistant_message(
@@ -70,7 +64,6 @@ pub(crate) async fn stream_assistant_response(
     }
 }
 
-/// Inner body of `streamAssistantResponse`.
 // Direct port of the TS `try` block.
 #[allow(clippy::too_many_lines)]
 async fn stream_assistant_response_inner(
@@ -139,9 +132,6 @@ async fn stream_assistant_response_inner(
         service_tier: config.service_tier,
         api_key: resolved_api_key,
         signal: signal.cloned().unwrap_or_default(),
-        // The TS loop config's `onPayload`/`onResponse` ride every stream
-        // call; the Rust request-timing seam composes them per request at
-        // the `StreamFn` boundary instead.
         on_payload: None,
         on_response: None,
         headers: None,
@@ -156,8 +146,6 @@ async fn stream_assistant_response_inner(
     loop {
         let next = match signal {
             Some(signal) => {
-                // TS races the iterator with `closeIterator` as the abort
-                // callback: cancel the stream when the user aborts mid-read.
                 let result = crate::abort::race_with_abort(response.next_event(), signal).await;
                 if result.is_err() {
                     response.close();
@@ -226,8 +214,6 @@ async fn stream_assistant_response_inner(
         }
     }
 
-    // Stream ended without a terminal event: resolve the final message (TS
-    // awaits `response.result()` here too).
     let final_message = race_with_abort(response.result(), signal).await?;
     if *added_partial {
         *context.messages.last_mut().unwrap() = AgentMessage::from(final_message.clone());

@@ -1,15 +1,9 @@
-//! Orphan-process journal e2e: a kernel (or its worker) dying without a
-//! shutdown hook must not leak the `bash()` process groups it journaled
-//! — the worker-side kernel-teardown reap and the supervisor-side worker
-//! death reap each answer one half of that contract.
-// 64-bit-only targets; the narrowing casts sit at bounded OS boundaries.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-// Fn length is a style gate, not correctness.
 #![allow(clippy::too_many_lines)]
 #![cfg(unix)]
 
@@ -41,7 +35,6 @@ impl Drop for Daemon {
     }
 }
 
-/// The kernel Python with prime-agent-runtime installed; `PA_E2E_KERNEL_PYTHON` overrides.
 fn kernel_python() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("PA_E2E_KERNEL_PYTHON") {
         let explicit = PathBuf::from(explicit);
@@ -66,7 +59,6 @@ fn kernel_python() -> Option<PathBuf> {
     None
 }
 
-// Ownership transfers to Daemon, whose Drop kills and waits for the child.
 #[allow(clippy::zombie_processes)]
 fn spawn_daemon(socket: &Path, agent_dir: &Path, kernel_python: Option<&Path>) -> Daemon {
     std::fs::create_dir_all(agent_dir).expect("agent dir");
@@ -99,16 +91,11 @@ fn spawn_daemon(socket: &Path, agent_dir: &Path, kernel_python: Option<&Path>) -
     }
 }
 
-/// The orphaning cell: a released `bash("sleep 600")` handle whose process
-/// group outlives the turn, plus the ids the test needs to kill and probe.
 fn orphaning_cell() -> String {
-    // The e2e kernel namespace does not preload `os`, so the cell imports
-    // it before printing the ids the test kills and probes by.
     let code = "h = bash(\"sleep 600\")\nimport os\nprint(f'ORPHAN_PGID={h.pid} KERNEL_PID={os.getpid()}')";
     serde_json::to_string(&json!({ "code": code })).expect("serialize cell")
 }
 
-/// The sequential mock: one SSE answer per request in order.
 fn spawn_mock(next: &'static AtomicUsize) -> PathBuf {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
     let url = format!(
@@ -157,8 +144,6 @@ fn serve(mut stream: TcpStream, next: &AtomicUsize) -> std::io::Result<()> {
     if content_length > 0 {
         reader.read_exact(&mut body)?;
     }
-    // The scripted sequence: request 1 answers the python_repl tool call that
-    // starts the orphaning sleep, request 2 settles the turn.
     let request = next.fetch_add(1, Ordering::SeqCst);
     let mut payload = String::new();
     let data = match request {
@@ -315,12 +300,6 @@ fn create_session(client: &mut Client, id: &str, dir: &Path, agent_dir: &Path) -
         .to_string()
 }
 
-/// The session's own ids for the killing and probing: the bash process
-/// group and the kernel pid the orphaning cell printed, parsed from the
-/// tool result the turn settled with. The cell's code echoes through the
-/// tool-call arguments too (`ORPHAN_PGID={h.pid}` there), so the parse
-/// scans every marker occurrence for the first one followed by digits —
-/// only the executed result prints them.
 fn orphan_ids(client: &mut Client, active_session_id: &str) -> (i32, i32) {
     wait_until(Duration::from_secs(30), || {
         let messages = client.messages(active_session_id);
@@ -337,8 +316,6 @@ fn number_after(text: &str, marker: &str) -> Option<i32> {
     })
 }
 
-/// The persisted worker descriptor's pid for this session: the pid the
-/// supervisor reaps by when the worker itself dies.
 fn worker_pid(agent_dir: &Path, active_session_id: &str) -> i32 {
     wait_until(Duration::from_secs(30), || {
         let workers_dir = agent_dir.join("daemon-workers");
@@ -374,14 +351,9 @@ fn worker_pid(agent_dir: &Path, active_session_id: &str) -> i32 {
 }
 
 fn group_alive(pgid: i32) -> bool {
-    // The whole process group: signaling the negative pgid answers ESRCH
-    // only when every process the group named is gone.
     signal_pid(Pid::from_raw(-pgid), None).is_ok()
 }
 
-/// Wait out the one liveness signal the feature produces: the group's
-/// death. The message names the kill that failed to reap it, so a red
-/// run says exactly which half of the contract leaked.
 fn expect_group_dead(pgid: i32, cause: &str) {
     let deadline = Instant::now() + Duration::from_secs(30);
     while group_alive(pgid) {
@@ -393,8 +365,6 @@ fn expect_group_dead(pgid: i32, cause: &str) {
     }
 }
 
-/// A red run must not leak `sleep 600` past the test: the group dies with
-/// the guard whether or not the assertions passed.
 struct GroupGuard(i32);
 
 impl Drop for GroupGuard {
@@ -403,8 +373,6 @@ impl Drop for GroupGuard {
     }
 }
 
-/// The shared opening: a live session whose kernel runs a released
-/// `bash("sleep 600")` group, with the daemon, client, and ids in hand.
 struct OrphanedSession {
     daemon: Daemon,
     active_session_id: String,
@@ -475,8 +443,6 @@ fn session_with_orphan(
     }
 }
 
-/// T1: a kernel killed without its shutdown hook must not leak the
-/// `bash()` groups it journaled — the worker's teardown reaps them.
 #[test]
 fn a_killed_kernel_reaps_its_journaled_bash_groups() {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -488,12 +454,8 @@ fn a_killed_kernel_reaps_its_journaled_bash_groups() {
     let _guard = GroupGuard(session.pgid);
 
     signal_pid(Pid::from_raw(session.kernel_pid), Signal::SIGKILL).expect("kill the kernel pid");
-    // Event-driven: the reap lands when the worker notices the dead
-    // kernel and tears it down — never a sleep-based wait.
     expect_group_dead(session.pgid, "the kernel kill");
 
-    // Teardown: stop the session through the live supervisor so the
-    // worker (and its kernel) do not leak past the test.
     let mut client = Client::connect(&session.daemon.socket);
     client.request(
         "k1",
@@ -501,9 +463,6 @@ fn a_killed_kernel_reaps_its_journaled_bash_groups() {
     );
 }
 
-/// T2: the stopped worker cannot run its own teardown reap when the
-/// kernel and worker die — only the supervisor can, from the journal the
-/// dead worker's kernel wrote.
 #[test]
 fn a_dead_worker_reaps_its_journaled_bash_groups_from_the_supervisor() {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -514,14 +473,9 @@ fn a_dead_worker_reaps_its_journaled_bash_groups_from_the_supervisor() {
     let session = session_with_orphan(&NEXT, root.path(), "t2.sock");
     let _guard = GroupGuard(session.pgid);
 
-    // SIGSTOP first: the worker must not run its kernel-teardown reap when
-    // the kernel dies. SIGKILL cannot be caught, so the worker dies without
-    // ever observing either death.
     signal_pid(Pid::from_raw(session.worker_pid), Signal::SIGSTOP).expect("stop the worker pid");
     signal_pid(Pid::from_raw(session.kernel_pid), Signal::SIGKILL).expect("kill the kernel pid");
     signal_pid(Pid::from_raw(session.worker_pid), Signal::SIGKILL)
         .expect("kill the stopped worker");
-    // The supervisor's crash monitor owns the only reap: the group dies
-    // when it fires, not on any timeout of ours.
     expect_group_dead(session.pgid, "the worker kill");
 }

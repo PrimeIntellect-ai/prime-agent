@@ -1,6 +1,3 @@
-//! The saved-session surfaces: the `list`/`list_saved_sessions`/`create`
-//! handlers, the stale-id binding and rebind seam, and the saved-row
-//! builders.
 use super::{
     anyhow, bail, join_all, json, mpsc, name_unavailable_error, paths, reservation_key,
     response_failure, response_line, response_success, subscribers, Arc, DaemonCommand,
@@ -10,8 +7,6 @@ use super::{
 };
 use crate::session_scan::list_sessions_with;
 
-/// One spawn-name reservation held across a fresh-launch create (TS #2396): the only
-/// cross-create serializer for a same-name admission.
 struct CreateNameReservation {
     supervisor: Arc<Supervisor>,
     key: String,
@@ -28,8 +23,6 @@ impl Drop for CreateNameReservation {
 }
 
 impl Supervisor {
-    /// Record one session binding (the stale-id rebind table). A supersede notifies the
-    /// attached clients through the `session_binding` event, so they re-attach.
     pub(super) fn record_session_binding(
         &self,
         active_session_id: &str,
@@ -57,9 +50,6 @@ impl Supervisor {
         }
     }
 
-    /// Retarget one connection at a session's current resident after its selector was
-    /// superseded: the connection keeps its prior attached-ness, and a previously-attached
-    /// client is told where it now points. A Detach never reaches the rebind.
     pub(crate) async fn rebind_connection(
         &self,
         selector: &str,
@@ -94,41 +84,24 @@ impl Supervisor {
         current
     }
 
-    /// The current resident a superseded selector rebinds to: the binding table maps the
-    /// selector to its durable identity, the registry holds its resident. `None` keeps the
-    /// unknown-selector failure.
     pub(crate) async fn binding_target(&self, selector: &str) -> Option<Arc<ResidentWorker>> {
         let binding = self.session_bindings.binding_for(selector)?;
-        // A binding without a session id identifies no durable session: its create
-        // never completed, and whatever later owns the file path is a different
-        // session — rebinding into it is the foreign-session hazard.
         let binding_session_id = binding.session_id.as_deref()?.to_string();
         let session_file = binding.session_file.as_deref()?.to_string();
         let resident = self.registry.find_by_session_file(&session_file).await?;
-        // The resident must BE the binding's session, not merely hold its file: a
-        // reused path must not let one session's stale ids rebind into the
-        // different session that now owns the path.
         let resident_session = resident.descriptor.lock().await.root_session_id.clone();
         if resident_session.as_deref() != Some(binding_session_id.as_str()) {
             return None;
         }
-        // Only a connected resident rebinds: one mid-teardown would answer the
-        // not-connected error instead of the unknown-session failure the client can act on.
         if !resident.route_state().connected {
             return None;
         }
-        // Only a session-ready resident rebinds: a replacement's command channel exists
-        // before its create replay finishes, so a mid-replay route would bounce off the
-        // created gate.
         if !resident.route_state().session_ready {
             return None;
         }
         Some(resident)
     }
 
-    /// `list_saved_sessions`: stream `session_list_item`/`session_list_progress` events,
-    /// then a final response with the walked rows, the files left after them
-    /// (`remaining`), and the `nextCursor` that resumes the walk.
     pub(super) async fn handle_saved_session_list(
         self: &Arc<Self>,
         command: &DaemonCommand,
@@ -147,7 +120,6 @@ impl Supervisor {
         else {
             return Vec::new();
         };
-        // Session-addressed form: use the live worker's cwd and session dir.
         let (cwd, session_dir) = if let Some(active_session_id) = active_session_id {
             let resident = self.registry.get(active_session_id).await;
             match resident {
@@ -179,8 +151,6 @@ impl Supervisor {
             }
         } else {
             let Some(cwd) = cwd else {
-                // The TS supervisor runs Node's path.resolve on the
-                // missing cwd; reproduce the observable error string.
                 return vec![response_line(&response_failure(
                     Some(command_id),
                     "list_saved_sessions",
@@ -206,9 +176,6 @@ impl Supervisor {
             }
         };
         let scope_current = scope.as_str() == Some("current");
-        // The catalog streams WHILE the scan runs: the frames ride the SAME channel the final
-        // response travels, so the stream stays ordered; the fold runs on the blocking pool,
-        // so a grown store never head-of-lines a runtime worker.
         let stream_rows = stream.clone();
         let scan_command_id = command_id.to_string();
         let scan_active_session_id = active_session_id.clone();
@@ -220,7 +187,6 @@ impl Supervisor {
         let scan = tokio::task::spawn_blocking(move || {
             let persistent_shells =
                 crate::persistent_shells::live_shell_rows_by_session(&agent_dir);
-            // The factory is opt-in: while it stays off, no row counts stored specs.
             let factory_lane = crate::factory_activity::factory_lane_enabled(&agent_dir);
             let mut factory_specs = std::collections::HashMap::new();
             let mut file_total = 0usize;
@@ -228,7 +194,6 @@ impl Supervisor {
             let page = list_sessions_with(&dir, cursor.as_deref(), limit, |index, total, info| {
                 file_total = total;
                 if scope_current && info.cwd != scan_cwd {
-                    // The row is out of scope, but the scan itself goes on.
                     return true;
                 }
                 if factory_lane {
@@ -260,9 +225,6 @@ impl Supervisor {
                 if let Some(active_session_id) = scan_active_session_id.as_deref() {
                     progress["activeSessionId"] = json!(active_session_id);
                 }
-                // A failed send is the connection loop's death notice: the callback stops the
-                // scan. The blocking-pool scan never waits on client I/O: a FULL queue skips
-                // the PROGRESS frame first, a still-full queue skips the row too.
                 let mut bundle = (vec![Outbound::Line(item), Outbound::Line(progress)], false);
                 loop {
                     match stream_rows.try_send(bundle) {
@@ -302,22 +264,15 @@ impl Supervisor {
             };
         // The reconciled families' roster rows follow the ledger.
         self.push_spend(&moved);
-        // The scan's parse trees folded and freed inside the blocking task; return their
-        // arena high-water to the OS at the phase boundary (live cache untouched).
         pa_types::memory_release::trim_freed_heap();
         let crate::session_scan::SessionPage {
             mut infos,
             remaining,
             next_cursor,
         } = page;
-        // The current-cwd scope keeps only the session's own rows in the terminal
-        // array: the response is the authoritative catalog.
         if scope_current {
             infos.retain(|info| info.cwd == cwd);
         }
-        // The saved catalog scan never visits session-artifacts, where RLM children
-        // persist: merge the passive ledger walk so a passivated descendant stays
-        // catalog-visible.
         let mut roots: Vec<crate::rlm_roster::RosterWalkRoot> = infos
             .iter()
             .map(|info| crate::rlm_roster::RosterWalkRoot {
@@ -354,8 +309,6 @@ impl Supervisor {
                 Vec::new()
             }
         };
-        // The passive ledger children stream too (items only, no progress - the
-        // saved phase above owns the progress counts).
         let mut merged: Vec<_> = passive
             .iter()
             .map(crate::rlm_roster::passive_child_info)
@@ -389,9 +342,6 @@ impl Supervisor {
             let _ = stream.send((vec![Outbound::Line(item)], false)).await;
         }
         infos.append(&mut merged);
-        // The scan's completion marker: the progress counts DIRECTORY entries while rows
-        // only stream for valid files, so the last progress can land short of the total; a
-        // consumer waiting for `loaded == total` observes completion on the final frame.
         if file_total > 0 {
             let mut completion = json!({
                 "id": command_id,
@@ -405,8 +355,6 @@ impl Supervisor {
             }
             let _ = stream.send((vec![Outbound::Line(completion)], false)).await;
         }
-        // The streamed rows already reached the client; the terminal response is
-        // the authoritative array (the scan never re-orders after streaming).
         let mut lines = Vec::new();
         let sessions: Vec<Value> = infos
             .iter()
@@ -423,8 +371,6 @@ impl Supervisor {
             "list_saved_sessions",
             Some(data),
         )));
-        // Telemetry: how many served rows carry a usage summary (a count only,
-        // never session payload).
         let rows_with_usage = infos.iter().filter(|info| info.usage.is_some()).count();
         self.note_saved_sessions_listed(rows_with_usage);
         lines
@@ -560,7 +506,6 @@ impl Supervisor {
             );
             summaries
         } else {
-            // Live residents of this supervisor.
             let residents = self.registry.list().await;
             self.worker_summaries(&residents).await
         };
@@ -571,8 +516,6 @@ impl Supervisor {
         )
     }
 
-    /// One resident's live summary (`get_state`), with the recovering-row
-    /// fallback for an unreachable worker.
     async fn worker_summary(self: &Arc<Self>, resident: &Arc<ResidentWorker>) -> Value {
         let response = self
             .route_command_typed(
@@ -623,8 +566,6 @@ impl Supervisor {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut summary = offline_summary(&resident.worker_id);
-        // A failed live pull loses activity, not the supervisor's trusted family
-        // binding. Never borrow identity from a row now owned by another worker.
         if let Some(entry) = roster
             .by_active_session_id(&root_active_session_id)
             .filter(|entry| entry.worker_id.as_deref() == Some(resident.worker_id.as_str()))
@@ -657,20 +598,13 @@ impl Supervisor {
         command: &DaemonCommand,
         client_id: String,
     ) -> Result<Value> {
-        // The per-file open single-flight: a concurrent open waits behind this one and then
-        // reuses the worker it launched (both launches would race the session lease).
         let opening_guard = self.opening_guard(command).await?;
-        // The reuse seam: an open of a file a live worker already serves answers the LIVE
-        // binding instead of launching a second worker; it runs BEFORE the name check.
         if let Some(summary) = self
             .reuse_live_worker_for_create(command, &client_id)
             .await?
         {
             return Ok(summary);
         }
-        // TS `createRlmSubagentRuntime` (#2396): the sibling name is held under a daemon-wide
-        // reservation for the whole admission, so a same-name sibling landing mid-admission
-        // fails closed. Only a `kind: "subagent"` create reserves; the binding owns the guard.
         let _name_reservation = self.reserve_subagent_create_name(command)?;
         if let DaemonCommand::Create {
             name: Some(name), ..
@@ -678,9 +612,6 @@ impl Supervisor {
         {
             self.assert_session_name_available(name).await?;
         }
-        // Only a `client_owned`-lifecycle create is client-owned; unspecified and `Resident`
-        // are unowned. RLM child spawns declare `Resident`, so a spawned child never
-        // inherits the client's ownership (an owned child's rows would die with a stop).
         let create_lifecycle = match command {
             DaemonCommand::Create { lifecycle, .. } => *lifecycle,
             _ => None,
@@ -692,21 +623,13 @@ impl Supervisor {
         let (resident, create_summary) = self
             .launch_worker(command, owner_client_id, RosterFamilySeedOwner::Create)
             .await?;
-        // The single-flight stays held through the spawn admission below: an admission
-        // failure tears the resident down, and a concurrent open that had just reused it
-        // would hold a summary for a gone worker. The ledger is the only topology store.
         if let Err(error) = self
             .record_rlm_child_admission(command, &create_summary)
             .await
         {
-            // Never leave an admitted-but-unrecorded child running: the
-            // ledger is the only topology store.
             let _ = self.stop_worker(&resident).await;
             return Err(error);
         }
-        // Keep concurrent opens behind the first family's edge-only seed.
-        // Prefer a fresh get_state, but a degraded one falls back to the authoritative
-        // create summary instead of failing the spawn.
         let summary = match self
             .route_command_typed(
                 &resident,
@@ -722,8 +645,6 @@ impl Supervisor {
             }
             _ => create_summary.clone(),
         };
-        // The new session joins the agent roster immediately, as an authoritative pull
-        // write (its counter raises the resident's stale-delta watermark).
         self.write_roster_summary_for_resident(&resident, &summary)
             .await;
         if let Some(root) = summary
@@ -758,8 +679,6 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Reserve a subagent spawn's name for the whole fresh-launch admission (TS #2396):
-    /// non-reserving creates answer `None`; a racing same-name admission fails closed.
     fn reserve_subagent_create_name(
         self: &Arc<Self>,
         command: &DaemonCommand,
@@ -778,8 +697,6 @@ impl Supervisor {
         if metadata.get("kind").and_then(Value::as_str) != Some("subagent") {
             return Ok(None);
         }
-        // The child's scope keys the reservation exactly like a rename's: `[depth, parent,
-        // name]`, the parent keyed by its session file when it has one.
         let scope = NameScope {
             id: String::new(),
             name: name.clone(),
@@ -818,8 +735,6 @@ pub(super) fn saved_session_summary(
 ) -> Value {
     let mut row = json!({
         "id": info.id,
-        // TS `inactiveLifecycleForSession`: archived/crash markers stay archived;
-        // everything else is live once a message exists, draft otherwise.
         "lifecycle": match info.state.as_deref() {
             Some("archived" | "crash") => "archived",
             _ if info.message_count > 0 => "live",
@@ -879,8 +794,6 @@ fn offline_summary(worker_id: &str) -> Value {
     })
 }
 
-/// Read one session's stored factory specs (its local harness store's factory entries) into a
-/// listing's map: a listing reads each store once, and only sessions holding specs get an entry.
 fn count_factory_specs(
     info: &crate::session_store::SessionInfo,
     factory_specs: &mut std::collections::HashMap<String, usize>,
@@ -894,7 +807,6 @@ fn count_factory_specs(
     }
 }
 
-/// The sessions' stored factory specs, read off the async executor.
 pub(super) async fn stored_factory_specs(
     infos: Vec<crate::session_store::SessionInfo>,
 ) -> Result<std::collections::HashMap<String, usize>> {

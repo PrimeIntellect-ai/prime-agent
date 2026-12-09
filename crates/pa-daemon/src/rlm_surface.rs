@@ -1,16 +1,9 @@
-//! The RLM child-management surface: the worker arms for
-//! `cancel_rlm_child`, `delete_rlm_subagent`, and `set_rlm_max_depth`.
-//! Each handler answers the exact TS wire shape; the behavior lives in
-//! the engine seams and the supervisor-backed children registry.
-
 use serde_json::{json, Value};
 
 use crate::protocol::{response_failure, response_success, DaemonResponse};
 use crate::worker::Worker;
 
 impl Worker {
-    /// `cancel_rlm_child`: cancel one live child run by id. The TS wire contract is `{ cancelled:
-    /// boolean }` - an unknown or already-settled child id answers `false`, never an error.
     pub(crate) async fn handle_cancel_rlm_child(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("cancel_rlm_child") {
             return response;
@@ -31,9 +24,6 @@ impl Worker {
         )
     }
 
-    /// `delete_rlm_subagent`: delete one inactive child by id. The TS
-    /// wire contract is `{ deleted: boolean }`, plus `reason: "running"`
-    /// when a live child refused the delete; a teardown failure surfaces as the command failure.
     pub(crate) async fn handle_delete_rlm_subagent(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("delete_rlm_subagent") {
             return response;
@@ -66,8 +56,6 @@ impl Worker {
         }
     }
 
-    /// `set_rlm_max_depth`: set the session's recursion bound, optionally persisting it as the
-    /// global settings default. The response is the TS `SetRlmMaxDepthResult` wire object.
     pub(crate) async fn handle_set_rlm_max_depth(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("set_rlm_max_depth") {
             return response;
@@ -81,10 +69,6 @@ impl Worker {
             );
         };
         let global = payload.get("global").and_then(Value::as_bool) == Some(true);
-        // The engine call blocks on the engine runtime (the durable
-        // `rlm_max_depth_state` write takes the engine session lock), so it
-        // runs on a blocking thread — a direct call would `block_on` from
-        // inside the worker's runtime and die.
         let engine = std::sync::Arc::clone(&self.engine);
         let result =
             tokio::task::spawn_blocking(move || engine.set_rlm_max_depth(max_depth, global))
@@ -177,9 +161,6 @@ mod tests {
             .await;
         assert!(status.success);
 
-        // The scripted harness engine owns no settings surface, so a
-        // `global: true` request answers `globalSaved: false` (the real
-        // agent engine writes the settings default and answers `true`).
         let response = worker
             .dispatch(
                 "set_rlm_max_depth",

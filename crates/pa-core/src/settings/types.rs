@@ -1,6 +1,3 @@
-//! Settings types. All fields optional; JSON values of the wrong type load
-//! as `None` (the TS access-time typechecks), never a load error.
-
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,7 +15,6 @@ pub enum UpdateChannel {
     Nightly,
 }
 
-/// Thinking levels in wire form ("off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ThinkingLevelSetting {
@@ -32,8 +28,6 @@ pub enum ThinkingLevelSetting {
 }
 
 impl ThinkingLevelSetting {
-    /// The reverse of [`ThinkingLevelSetting::model_level`]: a live switch (daemon
-    /// `set_thinking_level`) persists a model-vocabulary level as the settings default.
     #[must_use]
     pub fn from_model_level(level: pa_types::ai::ModelThinkingLevel) -> ThinkingLevelSetting {
         match level {
@@ -47,8 +41,6 @@ impl ThinkingLevelSetting {
         }
     }
 
-    /// The same level in the shared model vocabulary: the settings default
-    /// feeds session thinking-level resolution.
     #[must_use]
     pub fn model_level(self) -> pa_types::ai::ModelThinkingLevel {
         match self {
@@ -82,7 +74,6 @@ pub enum TransportSetting {
 }
 
 impl TransportSetting {
-    /// The provider transport this setting asks for.
     #[must_use]
     pub fn provider_transport(self) -> pa_agent::types::Transport {
         match self {
@@ -103,7 +94,6 @@ fn deserialize_threshold_percent<'de, D: serde::Deserializer<'de>>(
         .filter(|percent| pa_types::compaction::is_valid_threshold_percent(*percent)))
 }
 
-/// `number | "unlimited"` autonomous limit.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum AutonomousLimitSetting {
@@ -115,7 +105,6 @@ pub enum AutonomousLimitSetting {
 #[serde(rename_all = "camelCase")]
 pub struct CompactionSettings {
     pub enabled: Option<bool>,
-    /// Percentage ceiling for automatic compaction; invalid values behave as unset.
     #[serde(default, deserialize_with = "deserialize_threshold_percent")]
     pub threshold_percent: Option<f64>,
     pub reserve_tokens: Option<u64>,
@@ -147,11 +136,8 @@ pub struct ProviderWaitSettings {
     pub max_delay_ms: Option<u64>,
     pub max_attempts: Option<u64>,
     pub max_wait_ms: Option<u64>,
-    /// Park sessions for provider-reported resets beyond the bounded wait (default true).
     pub pause_until_reset: Option<bool>,
-    /// Maximum single park duration (default 24h, clamped to 7d).
     pub max_pause_ms: Option<u64>,
-    /// Maximum parks per quota episode (default 8).
     pub max_parks: Option<u64>,
 }
 
@@ -163,18 +149,12 @@ pub struct ProviderRetrySettings {
     pub wait_for_usage: Option<ProviderWaitSettings>,
 }
 
-/// Provider-failover settings (`retry.failover`): when another configured
-/// provider serves the same model, a provider that exhausts its quick
-/// retries hands the turn to the next one instead of failing it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RetryFailoverSettings {
     pub enabled: Option<bool>,
-    /// Retries per provider before switching (default 5).
     pub max_retries: Option<u64>,
-    /// First backoff delay, doubling each retry (default 1000ms).
     pub base_delay_ms: Option<u64>,
-    /// Backoff ceiling per retry (default 30000ms).
     pub max_delay_ms: Option<u64>,
 }
 
@@ -373,7 +353,6 @@ pub struct Settings {
     pub default_thinking_level: Option<ThinkingLevelSetting>,
     pub default_service_tier: Option<String>,
     pub rlm_max_depth: Option<u64>,
-    /// `number | "off" | "none"`; raw JSON because the TS getter validates at access time.
     pub idle_eviction_minutes: Option<serde_json::Value>,
     pub transport: Option<TransportSetting>,
     pub steering_mode: Option<QueueModeSetting>,
@@ -381,7 +360,6 @@ pub struct Settings {
     pub theme: Option<String>,
     pub compaction: Option<CompactionSettings>,
     pub auto_refine: Option<AutoRefineSettings>,
-    /// Master switch for harness creation and context loading; unset preserves enabled behavior.
     pub harness_refinements: Option<bool>,
     pub agent_traces: Option<AgentTracesSettings>,
     pub factory: Option<FactorySettings>,
@@ -390,39 +368,16 @@ pub struct Settings {
     pub branch_summary: Option<BranchSummarySettings>,
     pub retry: Option<RetrySettings>,
     pub provider_backup_model: Option<String>,
-    /// Model ("provider/model-id" or a bare model id) that serves turns attaching images when the
-    /// session model does not accept image input. Default: none - image turns on a text-only model
-    /// fail with a configuration hint instead of silently dropping the images.
     pub image_model: Option<String>,
-    /// The Decision API's model reference ("provider/model-id" or a bare
-    /// id), resolved through the model registry exactly like `imageModel`.
-    /// Unset (or unresolvable): the Decision API stays off.
     pub decision_model: Option<String>,
-    /// Default wait budget for user `python_repl` cells, in milliseconds
-    /// (default [`DEFAULT_PYTHON_CELL_TIMEOUT_MS`]; `0` disables). A cell
-    /// outliving it auto-backgrounds: the call returns early, the cell
-    /// keeps running, and its completion lands in the inbox (a full
-    /// session row when it carries rich output). The model can pass a
-    /// per-call `timeout` instead. Daemonless sessions never arm it.
     pub python_cell_timeout_ms: Option<u64>,
-    /// Explicit override for `await bash(cmd)` inline wait window in
-    /// milliseconds. When unset, the runtime scales dynamically from 30s
-    /// (quiet) down to 1-10s under concurrent background jobs or subagents.
     pub bash_await_timeout_ms: Option<u64>,
     pub autonomous: Option<AutonomousSettings>,
-    /// Custom shell that runs every kernel `bash()` and user-bash command as
-    /// `<shell> -c <command>`: an absolute path to an existing executable,
-    /// validated once at session start (a bad value fails session creation
-    /// naming this setting). Only global settings can select this executable.
     pub shell_path: Option<String>,
     pub quiet_startup: Option<bool>,
     pub shell_command_prefix: Option<String>,
     pub npm_command: Option<Vec<String>>,
-    /// Execution reads this from global settings only; project overrides are ignored.
     pub mcp_servers: Option<serde_json::Map<String, serde_json::Value>>,
-    /// Extra local MCP service-catalog files (~-relative allowed), merged after the
-    /// compiled built-ins; first source wins per id, and no bundled id can be shadowed.
-    /// Read from global settings only, like executable MCP server configuration.
     pub mcp_catalog_sources: Option<Vec<String>>,
     pub packages: Option<Vec<serde_json::Value>>,
     pub skills: Option<Vec<String>>,
@@ -435,12 +390,8 @@ pub struct Settings {
     pub enable_builtin_skills: Option<bool>,
     pub terminal: Option<TerminalSettings>,
     pub images: Option<ImageSettings>,
-    /// Rust-only daemon-level model allowlist: a model outside fails loudly instead
-    /// of resolving, with no fallback. `None` is unrestricted.
     pub allowed_models: Option<Vec<String>>,
     pub tree_filter_mode: Option<String>,
-    /// `chatDetail`: the conversation-detail level Ctrl+O cycles and persists
-    /// ("overview"/"details"/"all"); `None` reads as the `overview` startup level.
     pub chat_detail: Option<String>,
     pub thinking_budgets: Option<ThinkingBudgetsSettings>,
     pub editor_padding_x: Option<u64>,
@@ -450,13 +401,8 @@ pub struct Settings {
     pub emoji_shortcodes: Option<bool>,
     pub markdown: Option<MarkdownSettings>,
     pub warnings: Option<WarningSettings>,
-    /// Session storage can restore executable kernel state, so only global
-    /// settings (or an explicit CLI/environment override) may select it.
     pub session_dir: Option<String>,
-    /// Log per-request provider timing phases to the diagnostic log
-    /// (unset means OFF, exactly the TS default).
     pub request_timing: Option<bool>,
-    /// Unknown keys survive load/save round-trips (forward compatibility).
     #[serde(flatten, skip_serializing_if = "serde_json::Map::is_empty")]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }

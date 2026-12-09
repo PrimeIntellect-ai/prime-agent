@@ -1,6 +1,3 @@
-//! `/heartbeat` job management: create/pause/resume/clear lifecycle plus
-//! the heartbeat management actions (pause/resume/stop).
-
 use uuid::Uuid;
 
 use super::state::normalize_optional_label;
@@ -28,8 +25,6 @@ impl AgentCronJobStore {
             .cloned()
     }
 
-    /// Return the session's active or paused heartbeat, failing closed on I/O or JSON errors.
-    ///
     /// # Errors
     ///
     /// Returns an error when the cron jobs state cannot be read or parsed.
@@ -59,9 +54,6 @@ impl AgentCronJobStore {
             .max_by_key(|job| parse_iso_millis(&job.updated_at).unwrap_or(0))
     }
 
-    /// Create the heartbeat job for a session, cancelling its existing active/paused
-    /// heartbeat first.
-    ///
     /// # Errors
     ///
     /// Returns an error when the schedule is invalid or not recurring, or when
@@ -165,9 +157,6 @@ impl AgentCronJobStore {
         Ok(paused)
     }
 
-    /// Resume the heartbeat for a session, recomputing its next run time. `Ok(None)`
-    /// when the session has no heartbeat.
-    ///
     /// # Errors
     ///
     /// Returns an error when the stored schedule is invalid or not recurring,
@@ -244,9 +233,6 @@ impl AgentCronJobStore {
         Ok(cleared)
     }
 
-    /// Apply a pause, stop, or resume management action to a heartbeat job. `Ok(None)`
-    /// when no matching job was found (cancelled and completed jobs are left untouched).
-    ///
     /// # Errors
     ///
     /// Returns an error when resuming a job whose stored schedule is invalid,

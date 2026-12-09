@@ -1,8 +1,3 @@
-//! The resource-configuration modal: a filterable, grouped checkbox list
-//! over session resources with Space to toggle and Esc to close. The
-//! caller supplies flat rows; this module owns filtering, selection, and
-//! the terminal loop, rendered through the shared menu-panel grammar.
-
 use anyhow::Result;
 use crossterm::event::{Event, KeyEvent};
 use crossterm::terminal::{self};
@@ -15,8 +10,6 @@ use crate::search_input::SearchInput;
 use crate::theme::{Theme, ThemeColor};
 use crate::{Line, Span};
 
-/// One flat selector row. `Item` rows carry the caller's identity key and
-/// the texts the filter matches against.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelectorRow {
     Group(String),
@@ -32,31 +25,20 @@ pub enum SelectorRow {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelectorAction {
-    /// Esc: close the view.
     Close,
-    /// `app.clear`: exit the process (#2493 — the exit key is remappable).
     Exit,
-    /// Space/Enter on an item: persist `enabled` for `key`; the selector
-    /// has already flipped its row.
     Toggle { key: String, enabled: bool },
 }
 
-/// The maximum rows the list shows at once.
 const MAX_VISIBLE: usize = 15;
 
-/// The selector's frame chrome: which surface is being picked (the list,
-/// filter, and selection behavior are shared).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectorKind {
-    /// The resource-configuration modal (`prime-agent config`): checkbox
-    /// semantics, Space toggles.
     ResourceConfig,
-    /// The `/effort` picker: single-select semantics, Enter applies.
     Effort,
 }
 
 impl SelectorKind {
-    /// The frame title and its `(key, action)` hint vocabulary.
     fn header(self) -> (&'static str, &'static [(&'static str, &'static str)]) {
         match self {
             SelectorKind::ResourceConfig => (
@@ -71,8 +53,6 @@ impl SelectorKind {
     }
 }
 
-/// The selector state: rows, the active filter, and the cursor position
-/// within the filtered view.
 #[derive(Debug, Clone)]
 pub struct ConfigSelector {
     kind: SelectorKind,
@@ -83,14 +63,11 @@ pub struct ConfigSelector {
 }
 
 impl ConfigSelector {
-    /// Build the resource-configuration selector from flat rows.
     #[must_use]
     pub fn new(rows: Vec<SelectorRow>) -> Self {
         Self::with_kind(rows, SelectorKind::ResourceConfig)
     }
 
-    /// Build the selector for a specific surface (`/effort` uses
-    /// [`SelectorKind::Effort`]).
     #[must_use]
     pub fn with_kind(rows: Vec<SelectorRow>, kind: SelectorKind) -> Self {
         let filtered = (0..rows.len()).collect();
@@ -105,34 +82,26 @@ impl ConfigSelector {
         selector
     }
 
-    /// The selector's frame kind.
     #[must_use]
     pub fn kind(&self) -> SelectorKind {
         self.kind
     }
 
-    /// The current filter query.
     #[must_use]
     pub fn query(&self) -> &str {
         self.search.value()
     }
 
-    /// Replace the filter query in one step (the `/model <search>` prefill;
-    /// typing the same characters one key at a time cannot express a
-    /// space, which the key loop treats as toggle). The caret lands at
-    /// the prefill's end, so the next keystroke extends it.
     pub fn set_query(&mut self, query: &str) {
         self.search.prefill(query);
         self.apply_filter();
     }
 
-    /// A bracketed paste into the filter (TS the search `Input`'s paste).
     pub fn paste(&mut self, text: &str) {
         self.search.paste(text);
         self.apply_filter();
     }
 
-    /// The checked state of one item row.
     #[must_use]
     pub fn checked(&self, key: &str) -> Option<bool> {
         self.rows.iter().find_map(|row| match row {
@@ -145,8 +114,6 @@ impl ConfigSelector {
         })
     }
 
-    /// Apply a new checked state to one item row (after the settings write
-    /// settled).
     pub fn set_checked(&mut self, key: &str, checked: bool) {
         for row in &mut self.rows {
             if let SelectorRow::Item {
@@ -163,16 +130,12 @@ impl ConfigSelector {
         }
     }
 
-    /// Move the selection to one filtered position when it holds an item
-    /// row; group and subgroup rows keep the selection where it was.
     pub fn select_position(&mut self, position: usize) {
         if self.is_item(position) {
             self.selected = position;
         }
     }
 
-    /// The filtered positions the list window renders (the click
-    /// surface's item-row span).
     #[must_use]
     pub fn visible_window(&self) -> (usize, usize) {
         if self.filtered.is_empty() {
@@ -185,7 +148,6 @@ impl ConfigSelector {
         (start, (start + MAX_VISIBLE).min(self.filtered.len()))
     }
 
-    /// One key id.
     pub fn handle_key(&mut self, key: &str, kb: &KeybindingsManager) -> Option<SelectorAction> {
         if kb.matches(key, "tui.select.up") {
             self.selected = self.find_next_item(self.selected, -1);
@@ -214,8 +176,6 @@ impl ConfigSelector {
         if key == "space" || kb.matches(key, "tui.select.confirm") {
             return self.toggle_selected();
         }
-        // TS `ConfigSelectorComponent.handleInput`'s final arm: every
-        // other key id goes whole to the search `Input`.
         let previous = self.search.value().to_string();
         self.search.handle_key(key, kb);
         if self.search.value() != previous {
@@ -224,7 +184,6 @@ impl ConfigSelector {
         None
     }
 
-    /// Flip the selected item and report the caller-visible toggle.
     fn toggle_selected(&mut self) -> Option<SelectorAction> {
         let index = self.filtered.get(self.selected).copied()?;
         let row = self.rows.get_mut(index)?;
@@ -246,7 +205,6 @@ impl ConfigSelector {
         None
     }
 
-    /// The nearest item row at or after `from`.
     fn nearest_item_forward(&self, from: usize) -> usize {
         let mut index = from;
         while index < self.filtered.len() {
@@ -258,7 +216,6 @@ impl ConfigSelector {
         self.selected
     }
 
-    /// The nearest item row at or before `from`.
     fn nearest_item_backward(&self, from: usize) -> usize {
         let mut index = from as isize;
         while index >= 0 {
@@ -276,8 +233,6 @@ impl ConfigSelector {
             .is_some_and(|row_index| matches!(self.rows[*row_index], SelectorRow::Item { .. }))
     }
 
-    /// Walk to the next/previous item row, skipping group headers (stays
-    /// put when no item lies that way).
     fn find_next_item(&self, from: usize, direction: isize) -> usize {
         let mut index = from as isize + direction;
         while index >= 0 && (index as usize) < self.filtered.len() {
@@ -289,7 +244,6 @@ impl ConfigSelector {
         from
     }
 
-    /// Select the first item row of the filtered view (TS `selectFirstItem`).
     fn select_first_item(&mut self) {
         self.selected = self
             .filtered
@@ -298,8 +252,6 @@ impl ConfigSelector {
             .unwrap_or(0);
     }
 
-    /// Rebuild the filtered view: items matching the query, plus the group
-    /// and subgroup rows that contain them (TS `filterItems`).
     fn apply_filter(&mut self) {
         if self.search.value().trim().is_empty() {
             self.filtered = (0..self.rows.len()).collect();
@@ -320,8 +272,6 @@ impl ConfigSelector {
             }
             _ => false,
         };
-        // Mark matching items, then the group and subgroup headers whose
-        // item region contains one.
         let mut item_kept = vec![false; self.rows.len()];
         for (index, row) in self.rows.iter().enumerate() {
             item_kept[index] = item_matches(row);
@@ -344,7 +294,6 @@ impl ConfigSelector {
                             header_kept[group] = true;
                         }
                         if subgroup_open {
-                            // Mark the nearest preceding subgroup row.
                             for back in (0..index).rev() {
                                 if matches!(self.rows[back], SelectorRow::Subgroup(_)) {
                                     header_kept[back] = true;
@@ -362,9 +311,6 @@ impl ConfigSelector {
         self.select_first_item();
     }
 
-    /// The selector's rendered rows through the shared menu-panel grammar:
-    /// the `›` marker rows with the selection band, the group headers,
-    /// the scroll indicator, the no-match row.
     fn list_rows(&self, theme: &Theme, width: usize) -> Vec<Line> {
         let mut lines: Vec<Line> = Vec::new();
         if self.filtered.is_empty() {
@@ -440,8 +386,6 @@ impl ConfigSelector {
         lines
     }
 
-    /// The full modal frame: the title, the shared bordered search field,
-    /// the grouped list, and the key hint (the shared menu-panel grammar).
     #[must_use]
     pub fn render(&self, theme: &Theme, width: usize, kb: &KeybindingsManager) -> Vec<Line> {
         let mut lines: Vec<Line> = vec![Vec::new(), self.header_line(theme), Vec::new()];
@@ -463,13 +407,11 @@ impl ConfigSelector {
         lines
     }
 
-    /// The frame title: the surface's name, accent like every menu title.
     fn header_line(&self, theme: &Theme) -> Line {
         let (title, _) = self.kind.header();
         vec![theme.fg_span(ThemeColor::Accent, title.to_string())]
     }
 
-    /// The search field's placeholder (the frame's filter hint).
     fn search_placeholder(&self) -> &'static str {
         match self.kind {
             SelectorKind::ResourceConfig => "Type to filter resources",
@@ -477,7 +419,6 @@ impl ConfigSelector {
         }
     }
 
-    /// The no-match row's message when the filter empties the list.
     fn no_match_text(&self) -> &'static str {
         match self.kind {
             SelectorKind::ResourceConfig => "No resources found",
@@ -485,8 +426,6 @@ impl ConfigSelector {
         }
     }
 
-    /// The key hint: an unbound action is omitted, never advertised
-    /// with a default key.
     fn hint_text(&self, kb: &KeybindingsManager) -> String {
         let (_, hints) = self.kind.header();
         hints
@@ -497,8 +436,6 @@ impl ConfigSelector {
     }
 }
 
-/// One hint segment: the key's label when the action is available, None
-/// when the action's binding is unconfigured.
 fn raw_key_hint(kb: &KeybindingsManager, key: &str, action: &str) -> Option<String> {
     let label = match key {
         "space" => "Space".to_string(),
@@ -513,11 +450,9 @@ fn raw_key_hint(kb: &KeybindingsManager, key: &str, action: &str) -> Option<Stri
     Some(format!("{label} {action}"))
 }
 
-/// Options for the selector's terminal loop.
 pub struct ConfigSelectorOptions {
     pub theme: Theme,
     pub keybindings: KeybindingsManager,
-    /// Headless verification seam: leave the loop after this many ms.
     pub auto_exit_ms: Option<u64>,
 }
 
@@ -532,10 +467,6 @@ impl ConfigSelectorOptions {
     }
 }
 
-/// Run the selector until Esc (close) or Ctrl+C (exit); every error return funnels
-/// through the one exit restore — an early `?` must not hand the shell a
-/// terminal still in TUI state.
-///
 /// # Errors
 ///
 /// Returns `Err` when the selector surface fails to mount or run.
@@ -559,19 +490,13 @@ fn run_selector_surface(
     on_toggle: &mut dyn FnMut(&str, bool) -> Result<()>,
 ) -> Result<()> {
     crossterm::style::force_color_output(true);
-    // A panic anywhere between the mount and the deliberate teardown
-    // must still hand the terminal back whole.
     let _surface_restore = crate::exit_restore::SurfaceRestore::armed();
     // Enable Windows VT processing before raw ANSI mode writes.
     pa_types::platform::console_init();
     // The raw-mode bracket's `cfmakeraw` write clears IXON, the kernel's
     // one trigger for lifting a pending Ctrl+S stop.
     terminal::enable_raw_mode()?;
-    // The alternate screen mounts through the ownership module, so the
-    // surface's alt-screen state is tracked for every exit path.
     crate::altscreen::enter()?;
-    // The same enhanced-key modes as the session: a pasted filter query
-    // arrives as one chunk instead of per-line keystrokes.
     crate::enhanced_keys::enable(&mut std::io::stdout())?;
     let mut terminal = Terminal::new(crate::hyperlinks::stdout_backend())?;
     let theme = options.theme;
@@ -628,8 +553,6 @@ fn handle_key_event(
     key: KeyEvent,
     kb: &KeybindingsManager,
 ) -> Option<SelectorAction> {
-    // TS #2493: ctrl+c is a keybinding, not a literal — the exit rides `app.clear` and
-    // the close rides `tui.select.cancel`, so remapping either re-routes the key here too.
     let id = key_event_to_id(&key)?;
     selector.handle_key(&id, kb)
 }
@@ -684,9 +607,6 @@ mod tests {
         assert_eq!(selector.checked("kernel"), Some(false));
     }
 
-    /// TS `ConfigSelectorComponent.handleInput`'s final arm hands every
-    /// non-intercepted key to the search `Input`, so the word and line
-    /// kills (ctrl+w, ctrl+u) edit the filter.
     #[test]
     fn word_and_line_edits_reach_the_filter() {
         let mut selector = ConfigSelector::new(rows());
@@ -704,9 +624,6 @@ mod tests {
         assert_eq!(selector.query(), "", "ctrl+u clears the line");
     }
 
-    /// The filter's full grammar: home+delete edits the head, undo takes
-    /// an edit back (TS the search `Input`'s bindings on the whole key
-    /// ids).
     #[test]
     fn cursor_and_undo_bindings_reach_the_filter() {
         let mut selector = ConfigSelector::new(rows());
@@ -721,9 +638,6 @@ mod tests {
         assert_eq!(selector.query(), "abc", "undo takes the delete back");
     }
 
-    /// The no-match edge state recovers through the same grammar: a
-    /// garbage query that empties the list backspaces away, and the rows
-    /// return.
     #[test]
     fn the_no_match_state_recovers_through_backspace() {
         let mut selector = ConfigSelector::new(rows());
@@ -737,9 +651,6 @@ mod tests {
         assert_eq!(selector.filtered.len(), rows().len(), "every row returns");
     }
 
-    /// The frame renders through the shared menu grammar: the title, the
-    /// bordered search field, the `›` marker row, and the hint status row
-    /// (the hints ride the bottom row, not a header line).
     #[test]
     fn the_frame_renders_through_the_shared_menu_grammar() {
         let selector = ConfigSelector::new(rows());
@@ -786,7 +697,6 @@ mod keybind_tests {
         KeybindingsManager::with_user_bindings(bindings)
     }
 
-    /// The exit branch sits behind the cancel check.
     #[test]
     fn default_bindings_close_on_ctrl_c() {
         let mut selector = selector();
@@ -802,7 +712,6 @@ mod keybind_tests {
         );
     }
 
-    /// The exit is a real keybinding.
     #[test]
     fn a_remapped_cancel_routes_ctrl_c_to_the_exit_binding() {
         let mut selector = selector();
@@ -834,9 +743,6 @@ mod keybind_tests {
         );
     }
 
-    /// A rebound `tui.editor.deleteCharBackward` moves with the table
-    /// (TS the search `Input`'s binding): the remapped key edits the
-    /// filter and the freed key no longer deletes.
     #[test]
     fn a_remapped_backspace_binding_edits_the_filter() {
         let mut selector = selector();
@@ -854,9 +760,6 @@ mod keybind_tests {
         );
     }
 
-    /// With both bindings remapped away from ctrl+c the key is a plain
-    /// no-op (a control character never edits the filter): nothing
-    /// hard-codes it anymore.
     #[test]
     fn ctrl_c_is_a_noop_once_both_bindings_move_off_it() {
         let mut selector = selector();

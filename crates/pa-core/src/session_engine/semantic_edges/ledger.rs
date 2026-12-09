@@ -1,27 +1,8 @@
-//! The on-disk ledger tail rule (TS `event-log.ts`, this ledger only):
-//! append-only JSONL, one `O_APPEND` write per event, no fsync (TS
-//! `appendSync` without `durable`).
-//!
-//! Tail rule: an unterminated final line is an uncommitted append —
-//! skipped on replay even when it parses, truncated at its byte offset
-//! before the next append, never newline-completed (completion would
-//! turn a line a strict parser rejects into permanent interior poison).
-//! Interior malformed lines fail closed. Repair runs only on append,
-//! never on read: a viewer may replay a live writer's log.
-
 use std::io::Write;
 use std::path::Path;
 
 use super::SemanticEdgeLedgerEvent;
 
-/// Read every terminated line (the missing-file decision at the open: no
-/// check-then-read window). A torn final line is skipped; an interior
-/// line that fails the parse fails the whole read.
-///
-/// # Errors
-///
-/// Returns the underlying I/O error, or an `InvalidData` error naming the
-/// corrupt line for a parse failure.
 pub(super) fn read_events(path: &Path) -> std::io::Result<Option<Vec<SemanticEdgeLedgerEvent>>> {
     let contents = match std::fs::read(path) {
         Ok(contents) => contents,
@@ -37,8 +18,6 @@ pub(super) fn read_events(path: &Path) -> std::io::Result<Option<Vec<SemanticEdg
         if line.is_empty() {
             continue;
         }
-        // The unterminated final line (the last split element when the
-        // contents do not end in a newline): an uncommitted append.
         if index == lines.len() - 1 && !ends_with_newline {
             continue;
         }
@@ -53,14 +32,6 @@ pub(super) fn read_events(path: &Path) -> std::io::Result<Option<Vec<SemanticEdg
     Ok(Some(events))
 }
 
-/// Append one event as a single `O_APPEND` write, repairing a torn tail
-/// first (TS `appendSync`). The ledger dir is created private (`0o700`)
-/// and the file private (`0o600`) where mode bits exist.
-///
-/// # Errors
-///
-/// Returns the underlying I/O error when the dir, the repair, or the
-/// append fails.
 pub(super) fn append_event(path: &Path, event: &SemanticEdgeLedgerEvent) -> std::io::Result<()> {
     let mut line = serde_json::to_string(event).map_err(|error| {
         std::io::Error::other(format!("semantic-edge event not serializable: {error}"))
@@ -77,9 +48,6 @@ pub(super) fn append_event(path: &Path, event: &SemanticEdgeLedgerEvent) -> std:
     write_line_once(&mut file, line.as_bytes(), path)
 }
 
-/// Issue exactly one write: a short append cannot be completed safely after
-/// another writer's append, and must disable the recorder instead (TS
-/// `EventLog.appendSync`'s short-write check).
 fn write_line_once(writer: &mut impl Write, line: &[u8], path: &Path) -> std::io::Result<()> {
     let written = writer.write(line)?;
     if written != line.len() {
@@ -92,14 +60,6 @@ fn write_line_once(writer: &mut impl Write, line: &[u8], path: &Path) -> std::io
     Ok(())
 }
 
-/// Truncate an unterminated tail at its byte offset (all offsets are BYTE
-/// offsets: string indices diverge from them as soon as any record carries
-/// multi-byte UTF-8). The healthy path reads one byte (TS `appendSync`
-/// stats and checks the final byte); only a torn tail reads the file.
-///
-/// # Errors
-///
-/// Returns the underlying I/O error when the read or the truncate fails.
 fn repair_torn_tail(path: &Path) -> std::io::Result<()> {
     use std::io::{Read as _, Seek as _};
     let mut file = match std::fs::OpenOptions::new()
@@ -136,8 +96,6 @@ mod tests {
 
     use super::write_line_once;
 
-    /// A partial append must not be retried: a rival's complete line could
-    /// land between writes and turn two valid records into interior poison.
     struct ShortWriter {
         writes: usize,
     }

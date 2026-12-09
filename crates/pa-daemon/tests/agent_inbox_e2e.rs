@@ -52,7 +52,6 @@ impl Drop for Daemon {
     }
 }
 
-/// The sequential mock: one scripted answer per provider request, in order.
 fn spawn_mock(next: &'static AtomicUsize) -> (PathBuf, RequestBodies) {
     let bodies = RequestBodies::default();
     let url = spawn_mock_with(next, inbox_script, Arc::clone(&bodies));
@@ -102,15 +101,8 @@ fn python_cell(code: &str) -> Value {
     })
 }
 
-/// One mock's captured provider request bodies, keyed by its scripted
-/// index: the wake request's last user message is the delivered notice
-/// row's own model-visible text (the byte-identical delivery pin). The
-/// capture is per-mock state — the binary's tests run in parallel over
-/// their own mocks, so a shared capture would cross-wire one test's
-/// pin against another test's provider request.
 type RequestBodies = Arc<Mutex<Vec<(usize, Value)>>>;
 
-/// The captured provider request body for `request` (its scripted index).
 fn captured_request_body(bodies: &RequestBodies, request: usize) -> Value {
     let bodies = bodies.lock().expect("request bodies lock");
     let (_, body) = bodies
@@ -120,9 +112,6 @@ fn captured_request_body(bodies: &RequestBodies, request: usize) -> Value {
     body.clone()
 }
 
-/// The body's last user-role message text: the provider request carries
-/// the delivered row's user-role view, so this is exactly the
-/// model-visible prompt the notice's wake request sends.
 fn last_user_text(body: &Value) -> String {
     let last = body
         .get("messages")
@@ -199,17 +188,10 @@ fn serve(
     let data = script(request);
     let mut payload = String::new();
     for data in data {
-        // `@sleep:<ms>`: hold the model call open first. A busy window with
-        // no cell running is where the inbox coalesces its wake rows (a
-        // running cell is woken by each arrival instead).
         if let Some(ms) = data.strip_prefix("@sleep:") {
             std::thread::sleep(Duration::from_millis(ms.parse().unwrap_or_default()));
             continue;
         }
-        // `@hold:<name>`: hold the model call open until the test opens
-        // the gate — the readiness barrier's mock half. The test opens it
-        // only once the worker reported the arrival row queued, so the
-        // cell that follows always starts with the batch already parked.
         if let Some(name) = data.strip_prefix("@hold:") {
             let deadline = std::time::Instant::now() + Duration::from_secs(120);
             while !gate_open(name) {
@@ -284,10 +266,6 @@ fn inbox_script(request: usize) -> Vec<String> {
             ),
             chunk(&json!({}), Some("tool_calls")),
         ].to_vec(),
-        // The turn's own final answer: the queued arrival row is a
-        // background wake (bash-done only, no agent message), so it never
-        // cuts the run at the count's tool boundary — the model finishes
-        // its turn on its own and the row delivers at its natural end.
         2 => [
             chunk(
                 &json!({"role": "assistant", "content": "counted the arrivals, my turn ends on its own"}),
@@ -295,9 +273,6 @@ fn inbox_script(request: usize) -> Vec<String> {
             ),
             chunk(&json!({}), Some("stop")),
         ].to_vec(),
-        // The coalesced arrival delivered at the turn's natural end, so
-        // this request IS the wake: its prompt is the short notice row.
-        // The woken turn reads the inbox: the read cell runs with an empty
         // lane (the level is false) and completes its own tool result.
         3 => [
             chunk(
@@ -603,8 +578,6 @@ fn row_text(row: &Value) -> String {
         .unwrap_or_default()
 }
 
-/// The transcript's delivered rows (steering rows and custom rows), with
-/// tool results excluded.
 fn delivered_rows(messages: &Value) -> Vec<(String, Value)> {
     messages
         .get("messages")
@@ -661,10 +634,7 @@ fn spawn_daemon(socket: &Path, agent_dir: &Path, kernel_venv: &Path) -> Daemon {
         .arg(agent_dir)
         .env_remove("PRIME_API_KEY")
         .env("PRIME_AGENT_CODING_AGENT_DIR", agent_dir)
-        // The session kernel boots through the real runtime bootstrap out
-        // of this checkout, into a private venv (never the shared one).
         .env("PRIME_AGENT_KERNEL_VENV", kernel_venv)
-        // A supervisor killed at teardown must not leak its session workers.
         .env(
             pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
             "20000",
@@ -780,19 +750,12 @@ fn machine_notices_inbox_coalesce_and_the_kill_switch_restores_steering() {
     let (turn, client) = turn.join().expect("the turn thread lives");
     let mut client = client;
     assert_eq!(turn["success"], true, "inbox turn failed: {turn}");
-    // The turn ran to the model's own final answer (the parked arrivals
-    // never cut it), and the coalesced notice row delivered at the turn's
-    // natural end, steering the wake request that follows.
     let _settled_cut = wait_until(Duration::from_secs(120), || {
         let messages = client.transcript(&active_id);
         messages
             .contains("3 new bash-done messages")
             .then_some(messages)
     });
-    // The count cell answered its own tool result mid-turn: the parked
-    // arrivals were already queued, and the settle window let the quick
-    // count win (the level wake never backgrounds a cell that is about
-    // to answer).
     let after_count_turn = client.transcript(&active_id);
     assert!(
         after_count_turn.contains("(3, True, {'bash-done': 3})"),
@@ -803,8 +766,6 @@ fn machine_notices_inbox_coalesce_and_the_kill_switch_restores_steering() {
         "the count answered inline; no cell ever detached behind the parked arrivals: {after_count_turn}"
     );
 
-    // The woken turn's reply: the read completed behind the delivered
-    // notice — no full async_bash_completion custom row ever steers.
     let _settled = wait_until(Duration::from_secs(120), || {
         let messages = client.transcript(&active_id);
         (messages.contains("woken by the inbox notice")).then_some(messages)
@@ -843,9 +804,6 @@ fn machine_notices_inbox_coalesce_and_the_kill_switch_restores_steering() {
         notice_text.contains("rlm.inbox.read()"),
         "the notice teaches the read API: {notice_text}"
     );
-    // THE ROW-SHAPE PIN (the real admission -> delivery -> transcript
-    // path): the delivered notice row is the inbox system's attributed
-    // custom row, never typed user input.
     let notice_row = &delivered[notice_at].1;
     assert_eq!(
         notice_row["role"], "custom",
@@ -867,10 +825,6 @@ fn machine_notices_inbox_coalesce_and_the_kill_switch_restores_steering() {
         notice_row["details"]["class"], "arrival",
         "the arrival notice row's class word: {notice_row}"
     );
-    // THE MODEL-VISIBLE PIN (byte-identical): the wake request's last
-    // user message — the provider view of the injected row — equals the
-    // delivered notice text exactly, so the row's typing change never
-    // touched what the model reads.
     let wake_body = captured_request_body(&bodies, 3);
     assert_eq!(
         last_user_text(&wake_body),
@@ -895,9 +849,6 @@ fn machine_notices_inbox_coalesce_and_the_kill_switch_restores_steering() {
         full_rows, 0,
         "no full notice row steers while the inbox is enabled: {delivered:?}"
     );
-    // The durable journal under the session's artifact dir: the message
-    // record plus the read's drain marker (persistence across a restart
-    // replays the unread set).
     let session_file = sessions
         .read_dir()
         .expect("sessions dir readable")
@@ -910,8 +861,6 @@ fn machine_notices_inbox_coalesce_and_the_kill_switch_restores_steering() {
         .expect("session file stem")
         .to_string_lossy()
         .to_string();
-    // The daemon resolves the per-session artifact dir off the session
-    // file's grandparent (`session_artifact_dir_for_log`).
     let inbox_journal = session_file
         .parent()
         .and_then(Path::parent)
@@ -932,8 +881,6 @@ fn machine_notices_inbox_coalesce_and_the_kill_switch_restores_steering() {
         "the read appended its drain marker: {journal}"
     );
 
-    // THE KILL SWITCH: `agentInbox.enabled: false` restores the direct
-    // full-row steering for the next arrival.
     std::fs::write(
         agent_dir.join("settings.json"),
         json!({ "agentInbox": { "enabled": false } }).to_string(),
@@ -983,8 +930,6 @@ fn machine_notices_inbox_coalesce_and_the_kill_switch_restores_steering() {
         "the disabled inbox never journals the legacy arrival: {journal}"
     );
 
-    // Teardown: stop the session through the live supervisor so the
-    // worker (and its kernel + sleepers) do not leak past the test.
     client.request(
         "k1",
         &json!({ "type": "kill", "activeSessionId": active_id }),
@@ -993,13 +938,6 @@ fn machine_notices_inbox_coalesce_and_the_kill_switch_restores_steering() {
     drop(supervisor);
 }
 
-/// THE DRAIN-SEAM PIN (level-wake contract): a cell that waits past a
-/// bash completion backgrounds at once on the parked arrival (pending
-/// wakeable input), so the read runs in the BACKGROUND — and the drain
-/// seam still withdraws the queued bash-done row inside the read's own
-/// host handler: the withdrawn row never delivers, and the read's own
-/// [cell-done] notice is the only wake that follows. No stale notice
-/// ever delivers.
 #[test]
 fn a_read_that_drains_the_inbox_continues_the_run_and_never_wakes_a_stale_notice() {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -1118,8 +1056,6 @@ fn a_read_that_drains_the_inbox_continues_the_run_and_never_wakes_a_stale_notice
         3,
         "exactly the three scripted requests: start, wait-and-read, continue — no stale wake"
     );
-    // NO STALE NOTICE DELIVERS: the queued arrival row withdrew at the
-    // drain; neither its custom shape nor its user-role ghost appears.
     let rows = client.messages(&active_id);
     let delivered = delivered_rows(&rows);
     let stale = delivered
@@ -1134,8 +1070,6 @@ fn a_read_that_drains_the_inbox_continues_the_run_and_never_wakes_a_stale_notice
         "no inbox notice row (custom or user-typed) ever delivered: {delivered:?}"
     );
 
-    // Teardown: stop the session through the live supervisor so the
-    // worker (and its kernel + sleeper) do not leak past the test.
     client.request(
         "k1",
         &json!({ "type": "kill", "activeSessionId": active_id }),
@@ -1309,9 +1243,6 @@ fn agent_messages_route_into_the_inbox_and_targeted_reads_pull_them_back() {
         1,
         "one coalesced notice steers: {notice_candidates:?}"
     );
-    // If the auto-backgrounded busy-wait cell (`call-am-1b`) settled after
-    // `call-am-2`'s `inbox.read()`, its own non-waking `cell-done` notice may
-    // land as one extra inbox row — never a second waking bash/agent notice.
     assert!(
         all_notices.len() <= 2
             && all_notices
@@ -1349,8 +1280,6 @@ fn agent_messages_route_into_the_inbox_and_targeted_reads_pull_them_back() {
         "no full agent-message row steers while the inbox is on: {notice_candidates:?}"
     );
 
-    // The durable journal under the session's artifact dir: the
-    // agent-message record plus the read's drain marker.
     let session_file = sessions
         .read_dir()
         .expect("sessions dir readable")
@@ -1427,8 +1356,6 @@ fn agent_messages_route_into_the_inbox_and_targeted_reads_pull_them_back() {
         "the disabled inbox never journals the legacy delivery: {journal}"
     );
 
-    // Teardown: stop the session through the live supervisor so the
-    // worker (and its kernel + sleepers) do not leak past the test.
     client.request(
         "k1",
         &json!({ "type": "kill", "activeSessionId": active_id }),
@@ -1635,8 +1562,6 @@ fn a_settled_child_lands_its_child_notice_in_the_parent_inbox() {
         "no full terminal row steers while the inbox is enabled: {delivered:?}"
     );
 
-    // The durable journal under the session's artifact dir keeps the
-    // lifecycle record.
     let session_file = sessions
         .read_dir()
         .expect("sessions dir readable")

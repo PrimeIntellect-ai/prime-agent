@@ -1,5 +1,3 @@
-//! Emacs-style kill ring (port of `packages/tui/src/kill-ring.ts`).
-
 #[derive(Debug, Clone, Default)]
 pub struct KillRing {
     ring: Vec<String>,

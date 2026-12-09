@@ -1,13 +1,7 @@
-//! The attach snapshot's context-usage fill (TS `createAgentConnectionState`
-//! parity): the state block carries `contextUsage` off the same store walk
-//! `get_session_stats` serves, so the client's first frame reads the tray's
-//! usage off the snapshot instead of blocking on a stats round-trip.
 use super::*;
 use crate::engine::{PromptRequest, SessionEngine};
 use crate::worker::WorkerConfig;
 
-/// The scripted harness engine with a resolved model context window: the
-/// tray-usage fill's one input beyond the store.
 struct WindowedEngine;
 impl SessionEngine for WindowedEngine {
     fn run_prompt(
@@ -52,9 +46,6 @@ impl SessionEngine for WindowedEngine {
     }
 }
 
-/// The model resolver may finish with an old selection while a command
-/// waits for core. The lock-side selection check retries the resolve instead
-/// of pairing that old model with the post-switch core state.
 struct SwitchingEngine {
     selection: std::sync::Mutex<String>,
     pause: std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
@@ -182,11 +173,6 @@ async fn summary_retry_resolves_the_selection_that_owns_the_locked_core() {
     assert_eq!(state.context_usage, None);
 }
 
-/// The attach snapshot's state carries the tray's context usage exactly as
-/// `get_session_stats` serves it (TS `createAgentConnectionState`'s
-/// `contextUsage: session.getContextUsage()`): the same walk, the same
-/// store, so the snapshot-fed tray row is byte-identical to the row a
-/// blocking stats fetch would have painted.
 #[tokio::test]
 async fn the_attach_state_carries_the_stats_context_usage() {
     let dir = tempfile::tempdir().unwrap();
@@ -226,8 +212,6 @@ async fn the_attach_state_carries_the_stats_context_usage() {
         "the attach state carries the tray usage: {snapshot_state}"
     );
 
-    // The equivalence the byte-identity oracle rests on: the stats
-    // response serves the very same usage object.
     let stats = worker.dispatch("get_session_stats", &json!({})).await;
     assert!(stats.success, "{stats:?}");
     assert_eq!(
@@ -236,8 +220,6 @@ async fn the_attach_state_carries_the_stats_context_usage() {
         "the snapshot fill equals the stats response"
     );
 
-    // A model-less engine keeps the field off the wire exactly like a TS
-    // session without a model (the scripted default).
     let worker = Worker::new(
         WorkerConfig {
             socket_path: dir.path().join("worker2.sock"),

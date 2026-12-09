@@ -43,8 +43,6 @@ fn consecutive_repeats_coalesce_into_one_toast() {
     assert_eq!(labels.len(), 1, "three copies are one toast, not rows");
     assert_eq!(labels[0], "Copied to clipboard (x3)");
     assert_eq!(toasts.entries.len(), 1);
-    // Half the TTL twice stays inside a refreshed window (unrefreshed
-    // expires before the second half).
     toasts.age_by(TOAST_TTL / 2);
     toasts.push("Copied to clipboard");
     toasts.age_by(TOAST_TTL / 2);
@@ -142,8 +140,6 @@ fn the_pill_lands_right_aligned_and_leaves_other_rows_alone() {
         })
         .collect();
     let col = width - crate::width::str_width(&pill);
-    // The unconditional close rides ahead of the pill (a zero-width
-    // sequence: the visible columns stay the pill at the right edge).
     assert_eq!(
         rendered[2],
         format!(
@@ -265,13 +261,9 @@ fn a_short_covered_row_keeps_the_pill_at_the_right_edge() {
     );
 }
 
-/// A wide cluster clipping at the pill's column pads to the column
-/// (the Bugbot straddle finding).
 #[test]
 fn a_wide_cluster_at_the_pill_column_still_places_the_pill_at_the_edge() {
     let width = 20;
-    // Four double-width clusters cover columns 0..8; the pill column is
-    // 18 minus the pill width, so the prefix clips mid-cluster and pads.
     let pill = " ok ".to_string();
     let col = width - crate::width::str_width(&pill);
     let clusters = "\u{65e5}".repeat(col / 2 + 1);
@@ -296,8 +288,6 @@ fn a_wide_cluster_at_the_pill_column_still_places_the_pill_at_the_edge() {
     );
 }
 
-/// A covered hyperlink keeps its OSC 8 pair while the toast is up (the
-/// Macroscope escape-stripping finding).
 #[test]
 fn a_covered_hyperlink_keeps_its_osc8_pair() {
     let url = "https://example.invalid/docs";
@@ -330,8 +320,6 @@ fn a_covered_hyperlink_keeps_its_osc8_pair() {
 
 #[test]
 fn a_link_cut_open_by_the_pill_closes_before_the_pill() {
-    // The close is unconditional, so an unclosed in-row link and a
-    // carried wrapped-link region behave the same.
     let url = "https://example.invalid/long";
     let row_text = format!(
         "{}the linked words{}",
@@ -368,15 +356,11 @@ fn a_link_cut_open_by_the_pill_closes_before_the_pill() {
     );
 }
 
-/// A link region CARRIED in from the row above (the writer's regions
-/// resume at the next row's column 0) never leaks into the pill.
 #[test]
 fn a_carried_link_region_closes_before_the_pill() {
     let width = 80;
     let pill = " Copied to clipboard ".to_string();
     let col = width - crate::width::str_width(&pill);
-    // Continuation text of a link opened on the row above: no OSC 8
-    // escapes in this row.
     let mut frame = vec![line_of("continuation of the wrapped link's label text")];
     overlay_toasts(
         &mut frame,

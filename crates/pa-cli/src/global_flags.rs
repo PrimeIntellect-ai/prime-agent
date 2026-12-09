@@ -1,9 +1,5 @@
-//! Leading global-flag scanning. Both the public command router and the arg
-//! parser must agree on which token is the subcommand.
-
 use std::collections::HashSet;
 
-/// Global flags that consume the next argument as their value.
 pub const GLOBAL_VALUE_FLAGS: [&str; 21] = [
     "--mode",
     "--daemon-socket",
@@ -31,11 +27,9 @@ pub const GLOBAL_VALUE_FLAGS: [&str; 21] = [
 const FREEFORM_VALUE_FLAGS: [&str; 2] = ["--goal", "--autonomous-gate"];
 const PROMPT_VALUE_FLAGS: [&str; 2] = ["--system-prompt", "--append-system-prompt"];
 
-/// Flags that mark a one-shot prompt run; their positional is a message.
 pub const PROMPT_RUN_FLAGS: [&str; 4] =
     ["--print", "-p", "--system-prompt", "--append-system-prompt"];
 
-/// parseArgs-known long flags that take no separate value.
 const GLOBAL_BOOLEAN_FLAGS: [&str; 11] = [
     "--help",
     "--version",
@@ -85,7 +79,6 @@ fn consumes_following_token(args: &[String], index: usize) -> bool {
 pub struct FirstPositionalArgument {
     pub index: usize,
     pub value: String,
-    /// True when the token only became positional because of a `--` terminator.
     pub after_separator: bool,
 }
 
@@ -116,7 +109,6 @@ pub fn find_first_positional_argument(args: &[String]) -> Option<FirstPositional
     None
 }
 
-/// True when the first positional names a command instead of a message.
 pub fn is_command_positional(
     positional: Option<&FirstPositionalArgument>,
     public_commands: &HashSet<&str>,
@@ -132,10 +124,6 @@ pub fn is_command_positional(
     }
 }
 
-/// Move leading global flags behind the subcommand they were written in
-/// front of. Arguments are returned unchanged when no known command is
-/// present, when `--` already escaped the token, and for one-shot prompt
-/// runs.
 pub fn rotate_global_flags_before_command(
     args: &[String],
     public_commands: &HashSet<&str>,
@@ -174,8 +162,6 @@ pub fn rotate_global_flags_before_command(
     rotated
 }
 
-/// The command path a `help` request names, with global run flags (and their
-/// values) excluded. Returns `None` on `--` or a bare `--help`/`-h`.
 pub fn extract_help_command_path(args: &[String], from: usize) -> Option<Vec<String>> {
     let mut path: Vec<String> = Vec::new();
     let mut index = from;
@@ -255,7 +241,6 @@ mod tests {
     fn extracts_help_path_skipping_flag_values() {
         let path = extract_help_command_path(&args(&["--offline", "status"]), 1);
         assert_eq!(path, Some(args(&["status"])));
-        // `help --resume status` asks about nothing: status is the resume selector.
         let path = extract_help_command_path(&args(&["help", "--resume", "status"]), 1);
         assert_eq!(path, Some(Vec::<String>::new()));
         let path = extract_help_command_path(&args(&["help", "--offline", "status"]), 1);

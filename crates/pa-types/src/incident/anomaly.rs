@@ -1,13 +1,9 @@
-//! Anomaly computation from classified events (TS
-//! `computeIncidentAnomalies` / `latestIncidentStallTimeoutBySubject`).
-
 use super::{
     burst_classes, IncidentCategory, IncidentEvent, IncidentSeverity, ERROR_BURST_THRESHOLD,
     ERROR_BURST_WINDOW_MS, STALL_GAP_MS, TIMEOUT_STALL_WINDOW_MS,
 };
 use std::collections::HashMap;
 
-/// Compact duration for spans and gaps: seconds, then minutes+seconds, then hours+minutes.
 #[must_use]
 pub fn format_incident_duration(ms: i64) -> String {
     // `Math.round(ms / 1000)` with at least one second (a zero-span gap
@@ -35,7 +31,6 @@ pub fn format_incident_duration(ms: i64) -> String {
     }
 }
 
-/// The highest severity among the events (TS `maxSeverity`).
 fn max_severity(events: &[IncidentEvent]) -> IncidentSeverity {
     events
         .iter()
@@ -44,8 +39,6 @@ fn max_severity(events: &[IncidentEvent]) -> IncidentSeverity {
         .unwrap_or(IncidentSeverity::Info)
 }
 
-/// The densest run of time-sorted events within `window_ms` of each other (start index, length) (TS
-/// `densestWindowRun`); shared by the stall and burst scans.
 fn densest_window_run(items: &[IncidentEvent], window_ms: i64) -> (usize, usize) {
     let mut best_start = 0;
     let mut best_count = 0;
@@ -63,10 +56,8 @@ fn densest_window_run(items: &[IncidentEvent], window_ms: i64) -> (usize, usize)
     (best_start, best_count)
 }
 
-/// Compute stall, error-burst, and event-gap anomaly lines (TS `computeIncidentAnomalies`).
 #[must_use]
 pub fn compute_incident_anomalies(events: &[IncidentEvent]) -> Vec<IncidentEvent> {
-    // Grouped in insertion order, like the TS `Map` iteration.
     let mut by_subject: Vec<(String, Vec<IncidentEvent>)> = Vec::new();
     for incident in events
         .iter()
@@ -91,7 +82,6 @@ pub fn compute_incident_anomalies(events: &[IncidentEvent]) -> Vec<IncidentEvent
             .cloned()
             .collect();
         if timeouts.len() >= 2 {
-            // Only timeouts within `TIMEOUT_STALL_WINDOW_MS` of each other form a stall.
             let (start, count) = densest_window_run(&timeouts, TIMEOUT_STALL_WINDOW_MS);
             if count >= 2 {
                 let cluster = &timeouts[start..start + count];
@@ -114,7 +104,6 @@ pub fn compute_incident_anomalies(events: &[IncidentEvent]) -> Vec<IncidentEvent
             .cloned()
             .collect();
         if burst.len() >= ERROR_BURST_THRESHOLD {
-            // Only events within `ERROR_BURST_WINDOW_MS` of each other form a burst.
             let (start, count) = densest_window_run(&burst, ERROR_BURST_WINDOW_MS);
             if count >= ERROR_BURST_THRESHOLD {
                 let cluster = &burst[start..start + count];
@@ -152,7 +141,6 @@ pub fn compute_incident_anomalies(events: &[IncidentEvent]) -> Vec<IncidentEvent
     anomalies
 }
 
-/// One synthesized anomaly line (TS `computeIncidentAnomalies`' local `push`).
 fn anomaly(
     time_ms: i64,
     severity: IncidentSeverity,
@@ -170,12 +158,8 @@ fn anomaly(
     }
 }
 
-/// Per subject, the latest timeout of the densest stall cluster; the agents-view notice anchors
-/// its dismissal horizon there, so the notice and the reported cluster always describe the same
-/// incident.
 #[must_use]
 pub fn latest_incident_stall_timeout_by_subject(events: &[IncidentEvent]) -> HashMap<String, i64> {
-    // Grouped in insertion order, like the TS `Map` iteration.
     let mut timeouts_by_subject: Vec<(String, Vec<IncidentEvent>)> = Vec::new();
     for incident in events
         .iter()
@@ -191,7 +175,6 @@ pub fn latest_incident_stall_timeout_by_subject(events: &[IncidentEvent]) -> Has
     }
     let mut latest_by_subject = HashMap::new();
     for (subject, timeouts) in &timeouts_by_subject {
-        // Callers pass time-sorted events; sort defensively (the run scan assumes ascending times).
         let mut timeouts = timeouts.clone();
         timeouts.sort_by_key(|incident| incident.time_ms);
         let (start, count) = densest_window_run(&timeouts, TIMEOUT_STALL_WINDOW_MS);
@@ -235,7 +218,7 @@ mod tests {
         let daemon_a = "/tmp/prime-agent-501/daemon.sock";
         let daemon_b = "/tmp/other/daemon.sock";
         let minute = 60_000;
-        let base = 1_789_070_400_000; // 2026-09-10T20:00:00Z
+        let base = 1_789_070_400_000;
         let events = vec![
             timeout_event(daemon_a, base + 2 * minute),
             timeout_event(daemon_a, base + 8 * minute),
@@ -251,7 +234,6 @@ mod tests {
             summaries.contains(&"/tmp/prime-agent-501/daemon.sock: 4 command timeouts over 19m")
         );
         assert!(summaries.contains(&"/tmp/other/daemon.sock: 3 command timeouts over 27m"));
-        // The stall anchors at the cluster's first timeout.
         let daemon_a_stall = anomalies
             .iter()
             .find(|a| a.summary.starts_with(daemon_a))
@@ -261,7 +243,7 @@ mod tests {
 
     #[test]
     fn isolated_failures_days_apart_never_merge() {
-        let base = 1_789_070_400_000; // 2026-09-10T20:00:00Z
+        let base = 1_789_070_400_000;
         let day = 86_400_000;
         let subject = "/tmp/prime-agent-501/daemon.sock";
         let events = vec![
@@ -282,7 +264,7 @@ mod tests {
 
     #[test]
     fn bursts_of_command_failures_surface_as_warnings() {
-        let base = 1_789_070_400_000; // 2026-09-10T20:00:00Z
+        let base = 1_789_070_400_000;
         let events: Vec<IncidentEvent> = (1..=3)
             .map(|index| burst_event("/tmp/prime-agent-501/daemon.sock", base + index * 60_000))
             .collect();
@@ -294,7 +276,7 @@ mod tests {
 
     #[test]
     fn long_gaps_between_session_events_are_flagged() {
-        let base = 1_789_070_400_000; // 2026-09-10T20:00:00Z
+        let base = 1_789_070_400_000;
         let minute = 60_000;
         let subject = "session aabbccddeeff";
         let events = vec![
@@ -317,8 +299,7 @@ mod tests {
 
     #[test]
     fn latest_stall_timeout_follows_the_densest_cluster() {
-        // The TS notice fixture: the first dense cluster wins and anchors at its LATEST timeout.
-        let base = 1_789_070_400_000; // 2026-09-10T20:00:00Z
+        let base = 1_789_070_400_000;
         let minute = 60_000;
         let spaced = "spaced";
         let events = vec![

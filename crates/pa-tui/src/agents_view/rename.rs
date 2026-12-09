@@ -1,5 +1,3 @@
-//! The rename flow: the ctrl+r composer over the prompt, the wire dispatch the confirm
-//! executes, and the landed outcome's status.
 use serde_json::Value;
 
 use super::{AgentsViewMode, Composer, DaemonClient, UiInput};
@@ -14,16 +12,11 @@ pub(super) struct Rename {
     pub(super) name: String,
 }
 
-/// The rename composer's state: the editor owns the draft (the full cursor/word/
-/// kill/undo grammar, no autocomplete — the provider answers only while a reply is
-/// armed), and the confirm dispatches the trimmed text.
 pub(super) struct RenameComposer {
     pub(super) target: RenameTarget,
     pub(super) editor: Editor,
 }
 
-/// Which session a rename targets: the live session through `rename`, the saved file through
-/// `rename_saved_session`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum RenameTarget {
     Live { active_session_id: String },
@@ -31,10 +24,6 @@ pub(super) enum RenameTarget {
 }
 
 impl AgentsViewMode {
-    /// The selected row's rename target and name prefill (TS
-    /// `enterRenameMode`'s gate, :1868-1888): an agent or subagent row
-    /// with a live session or a saved file. One definition of
-    /// "renameable" — the enter arm and the hint slot both read it.
     pub(super) fn rename_target(&self) -> Option<(RenameTarget, String)> {
         let row = self
             .rows
@@ -69,12 +58,8 @@ impl AgentsViewMode {
         ))
     }
 
-    /// Enter the rename composer over the prompt: the search query stays untouched; the armed
-    /// confirm is already cleared by the key router's preamble.
     pub(super) fn enter_rename_mode(&mut self) {
         let Some((target, name)) = self.rename_target() else {
-            // An agent or subagent row with neither target reports (TS
-            // :1876-1878); any other selection stays silent (:1871).
             if self
                 .rows
                 .get(self.selected)
@@ -91,15 +76,10 @@ impl AgentsViewMode {
         self.composer = Composer::Rename(Box::new(RenameComposer { target, editor }));
     }
 
-    /// Rename-mode key routing: cancel exits to search, Enter dispatches the trimmed
-    /// draft, other keys go to the editor's grammar (not the search field's subset).
-    /// The composer comes in owned and goes back only where the mode continues.
     pub(super) fn handle_rename_key(&mut self, mut rename: Box<RenameComposer>, key: &str) {
         if self.keybindings.matches(key, "tui.select.cancel") {
             return;
         }
-        // The editor owns Enter: its submit hands over the trimmed draft, and an
-        // empty name exits. Its other events have no host here.
         rename.editor.handle_input(key);
         let submitted = rename
             .editor
@@ -122,12 +102,7 @@ impl AgentsViewMode {
         }
     }
 
-    /// One landed rename outcome: the status names it; a saved target's catalog row patches
-    /// its name in place (saved rows get no push).
     pub(super) fn rename_result(&mut self, rename: Rename, outcome: Result<(), String>) {
-        // The in-flight draft marks the composer that dispatched the rename (a
-        // re-armed composer carries no in-flight draft). Success disarms it; failure
-        // restores the draft under the empty-editor guard.
         if let Composer::Reply(reply) = &mut self.composer {
             if reply.in_flight.is_some() {
                 match &outcome {
@@ -164,9 +139,6 @@ impl AgentsViewMode {
     }
 }
 
-/// One rename wire dispatch: the call runs off the key loop with a client clone and its
-/// outcome re-enters the loop as a `RenameResult` status line. TS's unknown-command "older
-/// build" arm is not ported — the daemon has always had `rename`.
 pub(super) fn spawn_rename_dispatch(
     client: &DaemonClient,
     ui_tx: mpsc::UnboundedSender<UiInput>,
@@ -182,7 +154,6 @@ pub(super) fn spawn_rename_dispatch(
                 renamed_by: None,
                 rest: serde_json::Map::default(),
             },
-            // No activeSessionId: the supervisor runs the offline catalog rename.
             RenameTarget::Saved { session_path } => DaemonCommand::RenameSavedSession {
                 id: None,
                 active_session_id: None,

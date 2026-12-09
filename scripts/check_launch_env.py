@@ -106,7 +106,7 @@ def worker_descriptor(agent, active, socket_path, deadline=None, previous=None):
                         and isinstance(pid, int) and pid > 0 and pid != previous):
                     return path, row
             except (OSError, ValueError):
-                pass  # Atomic/transitional descriptor writes are not readiness.
+                pass
         threading.Event().wait(0.025)
     raise AssertionError('fixture worker descriptor never reached readiness')
 
@@ -157,7 +157,6 @@ def restart(client, active, agent, binary, config, owned, observation, tracked, 
     os.kill(pid, signal.SIGKILL)
     wait_gone({(pid, identity)})
     if owned:
-        # Observe the supervisor's death bookkeeping before the recovery action.
         deadline = time.monotonic() + LIMIT
         while time.monotonic() < deadline:
             try:
@@ -169,7 +168,6 @@ def restart(client, active, agent, binary, config, owned, observation, tracked, 
             threading.Event().wait(0.025)
         else:
             raise AssertionError('owner recovery never observed worker death')
-        # Same owner context; refreshed attach launchEnv is deliberately out of scope.
         client.call('attach', activeSessionId=active, recoveryConfig=config)
     if owned:
         observation['recovery_policy'] = 'Owned recovery retained the original client launchEnv'
@@ -189,8 +187,8 @@ def restart(client, active, agent, binary, config, owned, observation, tracked, 
 
 
 def finish_daemon(client, process, kind, **payload):
-    client.call(kind, **payload)  # Successful acknowledgement is mandatory.
-    client.close()  # The daemon's close waits for every fixture client to end.
+    client.call(kind, **payload)
+    client.close()
     process.wait(timeout=15)
     assert process.returncode == 0, 'supervisor did not shut down successfully'
 

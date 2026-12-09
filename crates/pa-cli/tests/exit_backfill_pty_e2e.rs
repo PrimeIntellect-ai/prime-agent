@@ -1,6 +1,3 @@
-// large_futures: stack-resident futures on hot paths by design.
-// too_many_lines: style gate, not correctness. Casts: 64-bit targets;
-// narrowing sits at bounded OS/protocol boundaries.
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -9,12 +6,6 @@
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-
-//! Real-pty e2e for the exit/backfill contract: leaving the run must
-//! flush the history already loaded and never wait for an unfinished
-//! older-history page — the run's own 30s request timeout must not hold
-//! the exit open behind a held `get_messages`.
-
 #![cfg(unix)]
 
 use std::io::{BufRead, Read, Write};
@@ -34,27 +25,17 @@ use pa_tui::interactive::{
     run_interactive, InteractiveOptions, ModelSelection, SessionSelection, UiMode,
 };
 
-/// Answering like a kitty terminal keeps the probe's bounded wait from adding its full budget.
 const KITTY_QUERY: &[u8] = b"\x1b[?u";
 const KITTY_ANSWER: &[u8] = b"\x1b[?7u\x1b[?62;c";
-/// The alt-screen leave the exit flush begins with.
 const ALT_SCREEN_LEAVE: &[u8] = b"\x1b[?1049l";
-/// The watchdog's user-visible line; the exit must go through its own path.
 const STALL_MSG: &[u8] = b"shutdown stalled; forced exit.";
 const CHILD_SOCKET_ENV: &str = "PA_EXIT_BACKFILL_CHILD_SOCKET";
-/// The exit bound: far below the held page's 30s client timeout, generous
-/// above a clean detach-and-flush exit.
 const EXIT_BOUND: Duration = Duration::from_secs(5);
-/// The windowed attach's cursor sits this many messages into the history.
 const HISTORY_BEFORE: usize = 3_000;
-/// The tail the snapshot carries: rows 0 and 8 are user rows (contiguous
-/// needles; assistant rows carry SGR spans).
 const TAIL_MESSAGES: usize = 9;
 const FIRST_ROW: &[u8] = b"tail row 0";
 const LAST_ROW: &[u8] = b"tail row 8";
 
-/// The child half: runs the real interactive loop against the parent's
-/// mock supervisor; a plain `cargo test` run passes trivially.
 #[test]
 fn exit_backfill_child_mode() {
     let Ok(socket) = std::env::var(CHILD_SOCKET_ENV) else {
@@ -69,8 +50,6 @@ fn exit_backfill_child_mode() {
         let outcome = run_interactive(options, UiMode::Terminal)
             .await
             .expect("the chat surface ran");
-        // The composition root's exit tail (pa-cli `interactive_mode`),
-        // replicated because the child drives the surface directly.
         if let Some(SessionSelection::Attach(id)) = outcome.selection_request {
             println!("backfill handoff selected {id}");
         }
@@ -82,7 +61,6 @@ fn exit_backfill_child_mode() {
     });
 }
 
-/// The pty harnesses serialize: concurrent byte-level waits flake on the shared test CPUs.
 static HARNESS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]
@@ -95,11 +73,8 @@ fn resume_does_not_wait_for_a_pending_backfill_page() {
     leave_with_pending_backfill(b"/resume s2\r");
 }
 
-/// The top key (shift+alt+up) as an escape sequence.
 const TOP_KEY: &[u8] = b"\x1b[1;4A";
 
-/// The top key as the last input: the terminal paints the key inline, so nothing but
-/// the loop's own wake starts the head page, and the session start must render.
 #[test]
 fn the_top_key_loads_the_session_start_as_the_last_input() {
     let _lock = match HARNESS_LOCK.lock() {
@@ -122,14 +97,9 @@ fn the_top_key_loads_the_session_start_as_the_last_input() {
     );
 }
 
-/// Older pages the window keeps resident above the tail; one more evicts the
-/// chunk next to the tail.
 const RESIDENT_CHUNKS: usize = 8;
 const PAGE_UP: &[u8] = b"\x1b[5~";
 
-/// Scrolled far up, the resident rows are cut off from the tail: the exit flush
-/// writes the contiguous tail alone, without the far rows or the gap row, and
-/// requests no page on the way out.
 #[test]
 fn exit_flushes_the_tail_without_a_disjoint_resident_run() {
     let _lock = match HARNESS_LOCK.lock() {
@@ -203,16 +173,12 @@ fn leave_with_pending_backfill(gesture: &[u8]) {
     harness.wait_from_start(LAST_ROW, "the attach tail rendered");
     harness.settle();
 
-    // The windowed attach really armed an older-history page request, and it
-    // is still held: the request is pending exactly where the bug waits.
     let held_at_exit = held.load(Ordering::SeqCst);
     assert!(
         held_at_exit >= 1,
         "the windowed attach must have started an older-history page request before the exit"
     );
 
-    // Both gestures leave through the session-request route: no Ctrl+C
-    // pair, so no force-quit watchdog can mask a hang.
     let keys_sent = Instant::now();
     harness.write(gesture);
 
@@ -237,8 +203,6 @@ fn leave_with_pending_backfill(gesture: &[u8]) {
         find_subsequence(&output, STALL_MSG).is_none(),
         "the exit went through its own path, never the watchdog's"
     );
-    // The flush carried the loaded tail rows: their LAST copies follow the
-    // alt-screen leave (the startup viewport painted the first copies).
     let leave_at =
         find_subsequence(&output, ALT_SCREEN_LEAVE).expect("the exit left the alternate screen");
     let first_row_at =
@@ -253,9 +217,6 @@ fn leave_with_pending_backfill(gesture: &[u8]) {
     );
 }
 
-/// One attached session behind a mock supervisor socket: the attach is
-/// windowed (it carries a page cursor), and the older-history page request
-/// is held forever; everything else answers promptly.
 struct ExitBackfillHarness {
     child: Child,
     _server: std::thread::JoinHandle<()>,
@@ -281,7 +242,6 @@ impl ExitBackfillHarness {
         .expect("open pty");
 
         let child = spawn_child(&socket, &pty.slave);
-        // The child needs the socket for its lifetime.
         std::mem::forget(dir);
         ExitBackfillHarness {
             child,
@@ -298,8 +258,6 @@ impl ExitBackfillHarness {
         self.master.wait_from(0, needle, what);
     }
 
-    /// Drain until the pty goes quiet (the transcript never paints outside
-    /// the viewport, so this is fast).
     fn settle(&mut self) {
         self.master.drain_until_quiet(20);
     }
@@ -308,8 +266,6 @@ impl ExitBackfillHarness {
         self.master.output.clone()
     }
 
-    /// Poll for the child's exit while draining the master, bounded by
-    /// `timeout`; `None` when the child is still alive at the bound.
     fn wait_child_exit(&mut self, timeout: Duration) -> Option<i32> {
         let deadline = Instant::now() + timeout;
         loop {
@@ -343,7 +299,6 @@ impl Drop for ExitBackfillHarness {
     }
 }
 
-/// Non-blocking reader over the pty master, collecting the child's bytes.
 struct PtyReader {
     file: std::fs::File,
     output: Vec<u8>,
@@ -420,9 +375,6 @@ fn find_subsequence_last(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .map(|at| haystack.len() - at - needle.len())
 }
 
-/// A child of this very binary, with the pty slave as its terminal AND
-/// controlling terminal (`setsid` + `TIOCSCTTY`): crossterm's raw-mode and
-/// event reads go through `/dev/tty`.
 fn spawn_child(socket: &Path, slave: &OwnedFd) -> Child {
     fn claim_controlling_tty(fd: i32) -> std::io::Result<()> {
         nix::unistd::setsid()?;
@@ -439,7 +391,6 @@ fn spawn_child(socket: &Path, slave: &OwnedFd) -> Child {
     command
         .arg("--exact")
         .arg("exit_backfill_child_mode")
-        // The parent observes the child's handoff result through the PTY.
         .arg("--nocapture")
         .env(CHILD_SOCKET_ENV, socket)
         .env_remove("TMUX")
@@ -470,8 +421,6 @@ fn child_options(socket: PathBuf) -> InteractiveOptions {
         model_recent_models: Vec::new(),
         default_thinking_level: None,
         no_session: false,
-        // A direct open into an existing session: the attach drives the
-        // windowed snapshot.
         session: SessionSelection::Attach("s1".to_string()),
         initial_message: None,
         show_images: true,
@@ -497,10 +446,6 @@ fn child_options(socket: PathBuf) -> InteractiveOptions {
     }
 }
 
-/// One attached session behind a mock supervisor socket: the attach carries
-/// a windowed snapshot. Without `history`, every page request is held forever;
-/// with it, older pages are served and only newer pages are held. Every other
-/// request answers promptly.
 struct MockSupervisor {
     listener: std::os::unix::net::UnixListener,
     held: Arc<AtomicUsize>,
@@ -563,7 +508,6 @@ impl MockSupervisor {
                 "attach" => {
                     write_json(&mut writer, &attach_data(id));
                 }
-                // With history served: an older page or the head page of `old row`s.
                 "get_messages"
                     if history.is_some()
                         && (command["page"]["from"] == "end"
@@ -574,9 +518,6 @@ impl MockSupervisor {
                         .fetch_add(1, Ordering::SeqCst);
                     write_json(&mut writer, &history_page(id, &command["page"]));
                 }
-                // A page request: counted and held — the run loop starts it
-                // from the windowed attach's cursor, and the exit must not
-                // wait for it.
                 "get_messages" if command.get("page").is_some() => {
                     held.fetch_add(1, Ordering::SeqCst);
                 }
@@ -604,8 +545,6 @@ fn write_json(writer: &mut std::os::unix::net::UnixStream, value: &Value) {
     writer.flush().expect("flush mock frame");
 }
 
-/// One page over `HISTORY_BEFORE` messages `old row 0..`, ids `e<index>`: an
-/// older page, or the head page.
 fn history_page(id: &str, page: &Value) -> Value {
     let cursor = |key: &str| {
         page[key]
@@ -621,8 +560,6 @@ fn history_page(id: &str, page: &Value) -> Value {
     };
     let messages: Vec<Value> = (start..end)
         .map(|index| match index {
-            // A row the terminal's cell diff must write whole: it shares no cell with an
-            // `old row` line.
             0 => json!({ "role": "user", "content": "SESSION-START-ROW" }),
             _ => json!({ "role": "user", "content": format!("old row {index}") }),
         })
@@ -639,8 +576,6 @@ fn history_page(id: &str, page: &Value) -> Value {
     })
 }
 
-/// The attach snapshot: a small windowed tail over an unfinished older
-/// history (its page cursor).
 fn attach_data(id: &str) -> Value {
     let messages: Vec<Value> = (0..TAIL_MESSAGES)
         .map(|index| {

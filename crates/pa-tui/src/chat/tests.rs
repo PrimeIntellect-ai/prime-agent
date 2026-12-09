@@ -1,5 +1,3 @@
-//! The chat unit battery: the detail cycle, the user/assistant row
-//! geometry, the thinking blocks, the loader/retry rows, and the width math.
 use super::*;
 use crate::osc133::RowMarkers;
 use crate::theme::{ColorMode, Theme, ThemeColor};
@@ -11,8 +9,6 @@ fn theme() -> Theme {
 
 #[test]
 fn backup_switch_loader_renders_the_failover_message() {
-    // TS reason "backup": no countdown — the switch re-issues
-    // immediately on the backup provider.
     let retry = RetryState {
         attempt: 3,
         max_attempts: 5,
@@ -49,15 +45,12 @@ fn retry_loader_renders_countdown() {
         .iter()
         .map(|s| s.content.as_str())
         .collect::<String>();
-    // The quick-retry line names the error too (the one line the
-    // chat shows while the episode runs, updated in place).
     assert!(
         text.contains("provider down — retrying (1/2) in 1s..."),
         "got: {text}"
     );
 }
 
-/// The muted pen colors the spinner, and the gap to the label resets to default fg.
 #[test]
 fn retry_loader_spans_carry_the_ts_sgr_boundaries() {
     let retry = RetryState {
@@ -83,7 +76,6 @@ fn retry_loader_spans_carry_the_ts_sgr_boundaries() {
 
 #[test]
 fn detail_cycle_visits_all_three_levels() {
-    // TS `toggleToolOutputExpansion`: overview -> details -> all -> overview.
     let mut detail = Detail::Overview;
     assert!(!detail.show_thinking());
     assert!(!detail.tool_output_expanded());
@@ -104,9 +96,6 @@ fn detail_cycle_visits_all_three_levels() {
 
 #[test]
 fn detail_wire_names_round_trip_with_the_startup_fallback() {
-    // The Ctrl+O level persists as the `chatDetail` wire string and
-    // reads back; anything unknown is the startup level (operator
-    // directive 2026-09-28).
     for detail in [Detail::Overview, Detail::Details, Detail::All] {
         assert_eq!(Detail::from_wire_name(detail.wire_name()), detail);
     }
@@ -126,8 +115,6 @@ fn user_block_renders_box_rows() {
     assert_eq!(text.len(), 60);
 }
 
-/// The user block's styling tiers: the row background, the
-/// `userMessageText` body, and the prompt-highlight token colors.
 fn user_block_styles() -> (Style, Style, Style, Style, Style) {
     let theme = theme();
     let bg = theme.bg_style(ThemeBg::UserMessageBg);
@@ -142,9 +129,6 @@ fn user_block_styles() -> (Style, Style, Style, Style, Style) {
     )
 }
 
-/// One row's runs with adjacent same-style spans merged: the
-/// markdown renderer splits words and the restore keeps token runs,
-/// so the styled runs — not the span segmentation — are the contract.
 fn row_runs(row: &Line) -> Vec<(String, Style)> {
     let mut runs: Vec<(String, Style)> = Vec::new();
     for span in row {
@@ -211,8 +195,6 @@ fn user_block_preserves_markdown_styles_on_its_background() {
 
 #[test]
 fn user_block_highlights_argument_tokens() {
-    // The argument tokens render in their own colors inside the
-    // `userMessageText` body.
     let (bg, body, _, success, md_link) = user_block_styles();
     let rows = render_user_block("fix @Cargo.toml --quiet now", &theme(), "  ", 60);
     assert_eq!(rows.len(), 3);
@@ -232,9 +214,6 @@ fn user_block_highlights_argument_tokens() {
 
 #[test]
 fn user_block_accents_a_recognized_leading_command() {
-    // A leading `/name` naming a recognized command masks in accent
-    // over the whole command segment; an unrecognized one renders like
-    // any other text.
     let (bg, body, accent, _, _) = user_block_styles();
     let rows = render_user_block("/hotkeys", &theme(), "  ", 40);
     assert_eq!(
@@ -266,9 +245,6 @@ fn user_block_accents_a_recognized_leading_command() {
 
 #[test]
 fn user_block_mask_shields_tokens_from_markdown() {
-    // The mask exists so markdown cannot eat or emphasize the token
-    // text: an `@path` full of asterisks renders verbatim in the token
-    // color, and a long token wraps like plain text.
     let (_, _, _, success, _) = user_block_styles();
     let rows = render_user_block("use @a*b_c and more", &theme(), "  ", 60);
     let text: String = rows[1].iter().map(|s| s.content.as_str()).collect();
@@ -286,8 +262,6 @@ fn user_block_mask_shields_tokens_from_markdown() {
 
 #[test]
 fn user_block_plain_sources_stay_plain() {
-    // A source holding literal mask-range characters masks nothing:
-    // the token colors would alias the literals.
     let (bg, body, _, _, _) = user_block_styles();
     let rows = render_user_block("look \u{E000} at @file", &theme(), "  ", 60);
     let styled: Vec<(String, Style)> = rows[1]
@@ -301,8 +275,6 @@ fn user_block_plain_sources_stay_plain() {
             .all(|(_, s)| s == &body),
         "a literal-mask source renders whole: {styled:?}"
     );
-    // More masked graphemes than the placeholder alphabet holds (6400)
-    // mask nothing.
     let long = format!("fix {} now", "@x".repeat(3300));
     let rows = render_user_block(&long, &theme(), "  ", 60);
     let offending: Vec<(String, Style)> = rows
@@ -321,15 +293,12 @@ fn user_block_plain_sources_stay_plain() {
 #[test]
 fn user_block_carries_zone_markers() {
     let rows = render_user_block("Run a quick check.", &theme(), "  ", 60);
-    // The zone-start sequence leads the first block row; the end and
-    // final sequences lead the last block row.
     assert!(crate::osc133::row_markers(&rows[0]).start);
     assert!(crate::osc133::row_markers(&rows[2]).end);
     let first: String = rows[0].iter().map(|s| s.content.as_str()).collect();
     assert!(first.starts_with(crate::osc133::ZONE_START));
     let last: String = rows[2].iter().map(|s| s.content.as_str()).collect();
     assert!(last.starts_with(crate::osc133::ZONE_END_PREFIX));
-    // Markers are zero-width: marked rows still measure full width.
     assert_eq!(crate::width::line_width(&rows[0]), 60);
 }
 
@@ -375,8 +344,6 @@ fn assistant_markers_skip_tool_call_messages() {
 
 #[test]
 fn code_block_indent_rides_the_render_calls() {
-    // `markdown.codeBlockIndent`: the settings string flows through
-    // render_assistant / render_user_block into every fenced block.
     let message = AssistantMessage {
         blocks: vec![MessageBlock::Text(
             "intro\n\n```\nfn main() {}\n```".to_string(),
@@ -410,7 +377,6 @@ fn code_block_indent_rides_the_render_calls() {
         flat.iter().any(|row| row == "     fn main() {}"),
         "non-default indent applied: {flat:?}"
     );
-    // The default (no setting) stays two spaces.
     let rows = render_assistant(
         &message,
         Detail::Overview,
@@ -532,8 +498,6 @@ fn assistant_error_row_and_spacers() {
     assert!(rows.is_empty(), "got: {rows:?}");
 }
 
-/// An error whose text ends with the login-recovery suffix renders as ONE merged inline
-/// line, error-colored and identical across detail modes (never the collapsible component).
 #[test]
 fn login_recovery_error_renders_one_merged_inline_line() {
     let theme = theme();
@@ -573,8 +537,6 @@ fn login_recovery_error_renders_one_merged_inline_line() {
     }
 }
 
-/// The exact daemon authentication-failure wording merges: one inline logical line, and
-/// the same single line flows across wrapped rows when narrow.
 #[test]
 fn login_recovery_merges_the_exact_daemon_error_wording() {
     let theme = theme();
@@ -645,7 +607,6 @@ fn login_recovery_merges_the_exact_daemon_error_wording() {
     );
 }
 
-/// Only an end-of-text suffix with a non-empty, single-line base merges.
 #[test]
 fn login_recovery_fallthroughs_keep_the_normal_error_rows() {
     let theme = theme();
@@ -676,7 +637,6 @@ fn login_recovery_fallthroughs_keep_the_normal_error_rows() {
             Span::raw(" ".repeat(47)),
         ]
     );
-    // Multi-line base: the collapsible path applies to the full error.
     let multi = "Auth failed\nfor provider.\n\nRun /login to update credentials.";
     assert_eq!(
         render(multi, Detail::Overview)[1],
@@ -703,8 +663,6 @@ fn login_recovery_fallthroughs_keep_the_normal_error_rows() {
             String::new(),
             format!(" Auth failed{}", " ".repeat(48)),
             format!(" for provider.{}", " ".repeat(46)),
-            // The error's empty line pads to a full-width spaces row —
-            // never a truly blank row inside the error body.
             " ".repeat(60),
             format!(" Run /login to update credentials.{}", " ".repeat(26)),
         ]
@@ -721,8 +679,6 @@ fn login_recovery_fallthroughs_keep_the_normal_error_rows() {
     );
 }
 
-/// The aborted message renders its "Operation aborted" row inside the component, in the
-/// error color with no "Error: " prefix, behind a spacer.
 #[test]
 fn aborted_assistant_message_renders_the_red_abort_row() {
     let theme = theme();
@@ -749,8 +705,6 @@ fn aborted_assistant_message_renders_the_red_abort_row() {
                 .any(|span| span.content.contains("Operation aborted"))
         })
         .expect("the aborted row never rendered");
-    // The row before is the spacer, and the trailing tool spacer
-    // follows even after tool activity.
     assert_eq!(
         rows[abort_row_index - 1].len(),
         0,
@@ -772,8 +726,6 @@ fn aborted_assistant_message_renders_the_red_abort_row() {
         "unexpected error prefix"
     );
     assert_eq!(rows.last().unwrap().len(), 0, "trailing spacer");
-    // A provider-supplied abort reason renders instead of the generic
-    // text.
     let message = AssistantMessage {
         blocks: Vec::new(),
         has_tool_calls: false,
@@ -817,7 +769,6 @@ fn loader_line_shape() {
     assert!(text.contains("\u{283c} Writing \u{00b7} 1s \u{00b7} \u{2193} 72 tokens"));
 }
 
-/// The gap resets to default fg instead of carrying the label color over the gap.
 #[test]
 fn loader_gap_between_spinner_and_label_is_unstyled() {
     let working = WorkingState {
@@ -842,7 +793,6 @@ fn loader_gap_between_spinner_and_label_is_unstyled() {
     );
 }
 
-/// The loader shows "<message> <elapsed>" and drops the activity label and token count.
 #[test]
 fn loader_working_message_replaces_the_activity_label() {
     let working = WorkingState {
@@ -865,7 +815,6 @@ fn loader_working_message_replaces_the_activity_label() {
     assert!(!text.contains("72 tokens"));
 }
 
-/// "3s" below a minute, then "1m 05s", "1h 02m 03s", "1d 02h 03m 04s".
 #[test]
 fn elapsed_label_formats_like_ts() {
     assert_eq!(format_working_elapsed(3), "3s");
@@ -874,8 +823,6 @@ fn elapsed_label_formats_like_ts() {
     assert_eq!(format_working_elapsed(93784), "1d 02h 03m 04s");
 }
 
-/// The live abort row carries the client's retry count and elapsed suffix (the wire row
-/// never does).
 #[test]
 fn live_abort_text_matches_ts() {
     assert_eq!(live_abort_text(0, None), "Operation aborted");

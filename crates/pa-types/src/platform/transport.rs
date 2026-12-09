@@ -1,27 +1,18 @@
-//! Transport contract for daemon sockets and streams: `AF_UNIX` sockets today, named pipes on
-//! Windows later. Callers bind/connect through these traits and never name a concrete socket type.
-
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 
-use anyhow::Result;
-// `Context` is used only by the linux `O_PATH` re-anchoring and the
-// Windows pipe-name error; a bare import is unused elsewhere.
 #[cfg(any(target_os = "linux", windows))]
 use anyhow::Context;
+use anyhow::Result;
 
-/// A full-duplex stream between a client and a daemon endpoint; `split`
-/// consumes it into owned halves, and callers hold only the erased halves.
 pub trait TransportStream: Send + Sync {
     fn split(self: Box<Self>) -> (Box<dyn AsyncReadHalf>, Box<dyn AsyncWriteHalf>);
 }
 
-/// Owned read half of a [`TransportStream`]; blanket-implemented.
 pub trait AsyncReadHalf: tokio::io::AsyncRead + Unpin + Send {}
 impl<T> AsyncReadHalf for T where T: tokio::io::AsyncRead + Unpin + Send {}
 
-/// Owned write half of a [`TransportStream`]; blanket-implemented.
 pub trait AsyncWriteHalf: tokio::io::AsyncWrite + Unpin + Send {}
 impl<T> AsyncWriteHalf for T where T: tokio::io::AsyncWrite + Unpin + Send {}
 
@@ -33,13 +24,10 @@ impl TransportStream for tokio::net::UnixStream {
     }
 }
 
-/// Future returned by [`TransportListener::accept`].
 pub type AcceptFuture<'a> =
     Pin<Box<dyn Future<Output = std::io::Result<Box<dyn TransportStream>>> + Send + 'a>>;
 
-/// A bound transport endpoint that hands out connected streams.
 pub trait TransportListener: Send + Sync {
-    /// Future-boxed so the trait stays dyn-compatible (RPITIT methods are not).
     fn accept(&self) -> AcceptFuture<'_>;
 }
 
@@ -53,7 +41,6 @@ impl TransportListener for tokio::net::UnixListener {
     }
 }
 
-/// Native `AF_UNIX` path capacity, excluding the terminating NUL.
 #[cfg(unix)]
 const MAX_SUN_PATH: usize = {
     // SAFETY: sockaddr_un contains only integer fields and arrays of integers.
@@ -61,27 +48,18 @@ const MAX_SUN_PATH: usize = {
     address.sun_path.len() - 1
 };
 
-/// A kernel-valid `AF_UNIX` address for `bind`/`connect`. Paths within the limit pass through; a
-/// longer path is re-anchored through an `O_PATH` descriptor on its parent
-/// (`/proc/self/fd/<fd>/<name>`) so the socket file still lands at the original deep location (like
-/// TS, surviving deep `TMPDIR` paths). Linux only.
 #[cfg(unix)]
 pub struct UnixSocketAddress {
     address: std::path::PathBuf,
-    /// Holds the directory descriptor open; the re-anchored
-    /// `/proc/self/fd` path is valid only while this lives.
     _dir: Option<std::fs::File>,
 }
 
 #[cfg(unix)]
 impl UnixSocketAddress {
-    /// The effective address to hand to `bind`/`connect`.
     fn effective(&self) -> &Path {
         &self.address
     }
 
-    /// Resolve `path` into a kernel-valid `AF_UNIX` address, or fail with the
-    /// original path in the message.
     fn new(path: &Path) -> Result<Self> {
         if path.as_os_str().len() <= MAX_SUN_PATH {
             return Ok(Self {
@@ -106,7 +84,6 @@ impl UnixSocketAddress {
         }
     }
 
-    /// Re-anchor a too-long path through `/proc/self/fd/<dir fd>/<file name>`.
     #[cfg(target_os = "linux")]
     fn through_dir_fd(path: &Path) -> Result<(std::path::PathBuf, std::fs::File)> {
         use std::os::fd::AsRawFd;
@@ -166,8 +143,6 @@ pub async fn connect_transport(path: &Path) -> Result<Box<dyn TransportStream>> 
     Ok(Box::new(stream))
 }
 
-/// Refuse a socket served by another user's process: whoever controls the
-/// socket's directory could otherwise answer as the daemon.
 #[cfg(unix)]
 fn ensure_same_user_peer(fd: std::os::fd::BorrowedFd<'_>, path: &Path) -> std::io::Result<()> {
     let peer_uid = peer_uid(fd)?;
@@ -223,17 +198,6 @@ fn peer_uid(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<libc::uid_t> {
     Ok(uid)
 }
 
-/// Definitive nonblocking Unix listener refusal, used by the exit cleanup.
-/// A saturated backlog can yield `EAGAIN` on Linux rather than a completed
-/// connect. Only `ConnectionRefused` permits unlink; all unknown outcomes fail
-/// closed. Reuse the transport's long-path re-anchor so deep socket paths
-/// retain their stale-cleanup behavior.
-///
-/// The refused verdict is definitive on Linux only: on macOS and the BSDs a
-/// saturated listen queue ALSO refuses the connect, so a live successor that
-/// filled its backlog is indistinguishable from a dead path by this probe.
-/// There the function never claims closure (the exit cleanup preserves the
-/// path; the next bind's stale-socket prepare cleans a file nothing serves).
 #[cfg(unix)]
 #[must_use]
 pub fn unix_listener_definitely_closed(path: &Path) -> bool {
@@ -290,12 +254,6 @@ impl TransportStream for tokio::net::windows::named_pipe::NamedPipeClient {
     }
 }
 
-/// The pipe name handed to `CreateNamedPipe`/`CreateFile` (must be UTF-8): an existing pipe path
-/// passes through - the local `\\.\pipe\`/ `\\?\pipe\` and remote `\\server\pipe\` forms,
-/// case-insensitively like the pipe namespace. Any other explicit path (a unix-style socket path)
-/// is
-/// derived deterministically: resolved absolute spelling, lowercased, so bind and connect name the
-/// same endpoint.
 #[cfg(windows)]
 fn pipe_name(path: &Path) -> Result<String> {
     let raw = path
@@ -321,8 +279,6 @@ fn pipe_name(path: &Path) -> Result<String> {
     ))
 }
 
-/// Whether `raw` (already lowercased) is a pipe path the Windows APIs
-/// accept as-is: the local forms or the remote `\\server\pipe\` form.
 #[cfg(windows)]
 fn is_pipe_path(raw: &str) -> bool {
     if raw.starts_with(r"\\.\pipe\") || raw.starts_with(r"\\?\pipe\") {
@@ -335,8 +291,6 @@ fn is_pipe_path(raw: &str) -> bool {
         })
 }
 
-/// FNV-1a over the raw path bytes: the derivation key for [`pipe_name`]
-/// (dependency-free and stable).
 #[cfg(windows)]
 fn fnv1a64(bytes: &str) -> u64 {
     bytes.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
@@ -344,8 +298,6 @@ fn fnv1a64(bytes: &str) -> u64 {
     })
 }
 
-/// Bind a listening endpoint at `path` (a named pipe on Windows).
-///
 /// # Errors
 ///
 /// Returns an error when `path` is not valid UTF-8 or the named-pipe listener cannot be created.
@@ -356,8 +308,6 @@ pub async fn bind_transport(path: &Path) -> Result<Box<dyn TransportListener>> {
     Ok(Box::new(listener))
 }
 
-/// Connect to the endpoint at `path` asynchronously.
-///
 /// # Errors
 ///
 /// Returns an error when `path` is not valid UTF-8 or the connection attempt fails, including the
@@ -369,7 +319,6 @@ pub async fn connect_transport(path: &Path) -> Result<Box<dyn TransportStream>> 
     Ok(Box::new(client))
 }
 
-/// A blocking full-duplex stream, for the CLI's one-shot command client.
 pub trait BlockingTransportStream:
     std::fmt::Debug + std::io::Read + std::io::Write + Send + Sync
 {
@@ -412,8 +361,6 @@ pub fn connect_blocking(path: &Path) -> std::io::Result<Box<dyn BlockingTranspor
     Ok(Box::new(stream))
 }
 
-/// Connect to the endpoint at `path`, blocking until connected.
-///
 /// # Errors
 ///
 /// Returns an error when `path` is not valid UTF-8 or the blocking connection fails.
@@ -430,8 +377,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     use std::os::unix::fs::FileTypeExt;
 
-    /// A directory whose full path length is exactly `target` bytes; falls
-    /// back to `/tmp` when the ambient `TMPDIR` is already too deep.
     fn dir_of_exact_len(tag: &str, target: usize) -> std::path::PathBuf {
         let tag = format!("pa-transport-sun-path-{tag}");
         let base = std::env::temp_dir().join(&tag);
@@ -441,11 +386,9 @@ mod tests {
             std::path::Path::new("/tmp").join(&tag)
         };
         let mut dir = base;
-        // Keep at least one byte of room for a file name after the separator.
         while dir.as_os_str().len() + 22 <= target {
             dir = dir.join("d".repeat(20));
         }
-        // Pad one final component: appending adds a separator plus the name.
         let pad = target
             .checked_sub(dir.as_os_str().len() + 1)
             .expect("base must leave room for a file name");
@@ -471,8 +414,6 @@ mod tests {
             .expect("socket file at the original deep path")
             .file_type()
             .is_socket());
-        // A second bind on the live socket must fail (address in use), not
-        // silently re-anchor somewhere else.
         assert!(bind_transport(&socket).await.is_err());
         std::fs::remove_file(&socket).expect("cleanup for rebind");
 
@@ -487,7 +428,6 @@ mod tests {
         });
         let (server, _) = listener.accept().await.expect("accept");
         let client = connect.await.expect("client task");
-        // Round-trip one write to prove the pair is the same socket.
         let (mut reader, _writer) = client.split();
         server.writable().await.expect("server writable");
         server.try_write(b"ping").expect("server write");
@@ -592,7 +532,6 @@ mod pipe_name_tests {
         );
     }
 
-    /// Restores the process working directory on scope exit (including panics).
     struct CwdGuard(std::path::PathBuf);
 
     impl CwdGuard {
@@ -607,14 +546,12 @@ mod pipe_name_tests {
         }
     }
 
-    /// A fresh directory to chdir into for the relative-path pin.
     fn tempfile_dir() -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("pa-pipe-name-cwd-{}", uuid_like()));
         std::fs::create_dir_all(&dir).expect("create the cwd pin dir");
         dir
     }
 
-    /// Per-call unique suffix without a uuid dependency: the process id plus a monotonic counter.
     fn uuid_like() -> u64 {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);

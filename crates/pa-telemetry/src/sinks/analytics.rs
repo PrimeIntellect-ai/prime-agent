@@ -1,12 +1,3 @@
-//! The Prime Intellect analytics sink (the default product sink).
-//!
-//! Wire format is the TS product's (`core/telemetry.ts` `TelemetryClient`):
-//! `POST <endpoint>` with `{"installation_id", "events": [{"id", "name",
-//! "timestamp", "properties"}]}`, `content-type: application/json`,
-//! `user-agent: prime-agent/<version>`, no credentials. The platform backend
-//! forwards each event to `PostHog` with `distinct_id = installation_id`
-//! and `uuid = id`, so Rust and TS installs count as the same users.
-
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
@@ -16,17 +7,10 @@ use serde_json::{json, Value};
 use crate::event::TelemetryEvent;
 use crate::sink::{SinkOutcome, TelemetrySink};
 
-/// The TS product's endpoint: the one destination for product telemetry.
 pub const ANALYTICS_ENDPOINT: &str = "https://api.primeintellect.ai/api/v1/agent-analytics/events";
 
-/// TS parity: requests time out after 1.5s so telemetry never holds the agent.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_millis(1500);
 
-/// Batches to the analytics endpoint. Best-effort: a transport error,
-/// timeout, non-2xx status, or a 2xx that accepted nothing (the backend
-/// answers `{"accepted": 0}` when its `PostHog` delivery failed) reports
-/// [`SinkOutcome::Dropped`], and the client's bounded retry re-sends the
-/// same event ids.
 #[derive(Clone)]
 pub struct AnalyticsSink {
     http: reqwest::Client,
@@ -54,7 +38,6 @@ impl AnalyticsSink {
         }
     }
 
-    /// The request body as it goes on the wire.
     #[must_use]
     pub fn batch_body(install_id: &str, events: &[TelemetryEvent]) -> Value {
         json!({

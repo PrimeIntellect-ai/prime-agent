@@ -1,29 +1,18 @@
-//! The working loader's activity and token accounting over provider stream
-//! events, plus the `/speed` readout and the streaming/running/resume hint
-//! helpers.
 use super::{AgentView, SessionUi, Value, WorkingState};
 
-/// The loader's token accounting: the live count is completed-message output tokens plus
-/// max(reported usage, the chars/4 estimate), derived from the streamed message itself — never from
-/// per-delta sums — because the worker coalesces deltas into latest-snapshot frames.
 #[derive(Debug, Default)]
 pub(super) struct LoaderTokenTracker {
-    /// Settled-message output tokens, banked at `message_end`.
     completed_tokens: u64,
-    /// The streaming message's reported `usage.output`.
     streaming_usage: u64,
-    /// The streaming message's content size in chars.
     streaming_chars: u64,
 }
 
 impl LoaderTokenTracker {
-    /// A fresh run counts from zero.
     fn reset(&mut self) {
         self.completed_tokens = 0;
         self.start_message();
     }
 
-    /// The new message's live state starts empty.
     pub(super) fn start_message(&mut self) {
         self.streaming_usage = 0;
         self.streaming_chars = 0;
@@ -35,8 +24,6 @@ impl LoaderTokenTracker {
         self.current()
     }
 
-    /// Bank the message's tokens into the completed count (authoritative usage
-    /// when reported, else the live estimate).
     pub(super) fn settle(&mut self, usage_output: u64) {
         let estimate = (self.streaming_chars as f64 / 4.0).round() as u64;
         self.completed_tokens += if usage_output > 0 {
@@ -53,8 +40,6 @@ impl LoaderTokenTracker {
     }
 }
 
-/// Per-session output tok/sec accumulation for `/speed`: tokens and spans
-/// summed over the session's completed responses.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub(super) struct SpeedStats {
     tokens: u64,
@@ -63,14 +48,11 @@ pub(super) struct SpeedStats {
 }
 
 impl SpeedStats {
-    /// The session-average rate in tok/s over the accumulated span.
     fn average_rate(&self) -> f64 {
         self.tokens as f64 / (self.duration_ms as f64 / 1000.0)
     }
 }
 
-/// TS `formatRate`: whole numbers at 100 tok/s and above, one decimal
-/// below.
 fn format_rate(tokens_per_second: f64) -> String {
     if tokens_per_second >= 100.0 {
         format!("{tokens_per_second:.0}")
@@ -84,9 +66,6 @@ impl SessionUi {
         self.start_loader_at(view, std::time::Instant::now());
     }
 
-    /// [`Self::start_loader`] with an explicit anchor: the live paths pass
-    /// now; the rebuild path passes the LAST HUMAN PROMPT's instant (the
-    /// operator's 2026-09-28 rule: the timer never resets on a view transition).
     pub(crate) fn start_loader_at(&mut self, view: &mut AgentView, since: std::time::Instant) {
         view.working = Some(WorkingState {
             activity: "Waiting",
@@ -99,8 +78,6 @@ impl SessionUi {
         self.working_tokens.reset();
     }
 
-    /// Update the loader's activity label from one provider stream event (thinking/text/toolcall
-    /// events switch the label and direction): the message, not the delta, carries the token truth.
     pub(crate) fn track_stream_activity(event: &Value, view: &mut AgentView) {
         let (activity, download) = match event.get("type").and_then(Value::as_str) {
             Some("thinking_start" | "thinking_delta") => ("Thinking", true),
@@ -114,8 +91,6 @@ impl SessionUi {
         }
     }
 
-    /// `/speed on/off`: toggles the footer tok/sec readout; disabling clears the
-    /// stats and the row.
     pub(crate) fn set_speed_display(&mut self, enabled: bool, view: &mut AgentView) {
         self.speed_display_enabled = enabled;
         if !enabled {
@@ -130,10 +105,6 @@ impl SessionUi {
         self.note(status, view);
     }
 
-    /// Update the footer tok/sec readout from a completed assistant message: output tokens over the
-    /// span from the message timestamp to this `message_end` (timestamps keep the span true when
-    /// buffered events replay back-to-back on attach). Samples without a finite positive span or
-    /// token count are skipped.
     pub(crate) fn record_speed_sample(&mut self, message: &Value, view: &mut AgentView) {
         if !self.speed_display_enabled {
             return;
@@ -145,8 +116,6 @@ impl SessionUi {
         if stop_reason == "aborted" || stop_reason == "error" {
             return;
         }
-        // A frame without a timestamp is skipped too — a zero-default would span
-        // the epoch and poison the average.
         let Some(timestamp) = message.get("timestamp").and_then(Value::as_i64) else {
             return;
         };
@@ -173,9 +142,6 @@ impl SessionUi {
     }
 }
 
-/// The streaming follow-up hint: `<followUp> to queue message` — the tray override while the agent
-/// streams and a draft sits in the editor (an empty draft or an idle session shows nothing; the
-/// exit hint outranks it at the call site).
 pub(super) fn streaming_tray_hint(
     keybindings: &crate::keybindings::KeybindingsManager,
     turn_active: bool,
@@ -191,8 +157,6 @@ pub(super) fn streaming_tray_hint(
     Some(format!("{follow_up} to queue message"))
 }
 
-/// The running-command guard's warning: the clear key cancels it, spelled
-/// through the effective keybindings.
 pub(super) fn already_running_warning(
     keybindings: &crate::keybindings::KeybindingsManager,
 ) -> String {
@@ -200,13 +164,9 @@ pub(super) fn already_running_warning(
         || "Ctrl+C".to_string(),
         |key| crate::keybindings::format_key_text(&key),
     );
-    // The ⚠ prefix travels with the row text (the StatusKind tier is color
-    // only).
     format!("\u{26a0} A bash command is already running. Press {key} to cancel it first.")
 }
 
-/// The post-exit hint names how to resume the session just left; ephemeral and unflushed-empty
-/// sessions are omitted, and a missing file cannot be resumed either.
 pub(crate) fn resume_hint_from_stats(stats: &Value) -> Option<String> {
     let session_id = stats.get("sessionId").and_then(Value::as_str)?;
     let session_file = stats.get("sessionFile").and_then(Value::as_str)?;
@@ -275,12 +235,8 @@ mod loader_token_tests {
     fn coalesced_frames_count_from_the_message_not_deltas() {
         let mut tracker = LoaderTokenTracker::default();
         tracker.reset();
-        // A message streams to 400 chars; the coalesced wire frame carries
-        // the full snapshot but only the final provider delta.
         assert_eq!(tracker.apply_streaming(0, 400), 100);
-        // A provider that reports usage upfront wins over the estimate.
         assert_eq!(tracker.apply_streaming(600, 400), 600);
-        // Settle banks the reported usage, then the live state is empty.
         tracker.settle(600);
         assert_eq!(tracker.current(), 600);
     }
@@ -301,8 +257,6 @@ mod loader_token_tests {
         assert_eq!(tracker.apply_streaming(0, 800), 200);
         tracker.settle(0);
         tracker.start_message();
-        // The live count rides on the run's completed count: 200 banked
-        // plus the new message's reported 50.
         assert_eq!(tracker.apply_streaming(50, 8), 250);
         tracker.settle(50);
         assert_eq!(tracker.current(), 250);

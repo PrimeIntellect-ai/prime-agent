@@ -1,6 +1,3 @@
-//! Chat chrome: the pinned top bar, brand splash header, prompt context
-//! line, and the tray line under the editor.
-
 use crate::width::str_width;
 use crate::{Line, Span};
 use ratatui::style::Style;
@@ -8,7 +5,6 @@ use serde_json::Value;
 
 use crate::theme::{Theme, ThemeBg, ThemeColor};
 
-/// The compact 7-row brand butterfly.
 pub const PRIME_COMPACT_BUTTERFLY_LOGO: &str = concat!(
     "                 \u{2597}\u{2584}\u{2584}\u{2588}\u{2580}\n",
     "   \u{2588}\u{2588}\u{2588}\u{2584}       \u{2597}\u{2584}\u{2588}\u{2588}\u{2588}\u{2580}\n",
@@ -19,8 +15,6 @@ pub const PRIME_COMPACT_BUTTERFLY_LOGO: &str = concat!(
     "\u{259c}\u{2588}\u{259b}\u{2580}\u{2598}  \u{259c}\u{2588}\u{259b}\u{2580}\u{2598}",
 );
 
-/// Truncate a plain string to a visible width (cut on grapheme
-/// boundaries, appending the ellipsis).
 fn truncate_to_width(value: &str, max_width: usize, ellipsis: &str) -> String {
     if str_width(value) <= max_width {
         return value.to_string();
@@ -197,8 +191,6 @@ impl ActivityDock {
         groups
     }
 
-    /// One step: the neighbor in `direction`, wrapping at the ends; a
-    /// `current` that no longer renders steps from the first group.
     #[must_use]
     pub fn step(&self, current: ActivityGroup, direction: ActivityDirection) -> ActivityGroup {
         let groups = self.groups();
@@ -215,7 +207,6 @@ impl ActivityDock {
     }
 }
 
-/// Context usage for the tray label (`N (P%)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContextUsage {
     pub tokens: u64,
@@ -223,11 +214,6 @@ pub struct ContextUsage {
 }
 
 impl ContextUsage {
-    /// The wire shape (TS `SessionStats["contextUsage"]`, served by
-    /// `get_session_stats` and carried by the attach snapshot's state):
-    /// unknown tokens — a session right after a compaction — yield
-    /// `None`, which clears the tray display instead of keeping the
-    /// stale one (TS `patchConnectionState` replaces the snapshot).
     #[must_use]
     pub fn from_wire(usage: &Value) -> Option<Self> {
         let tokens = usage.get("tokens").and_then(Value::as_u64)?;
@@ -265,7 +251,6 @@ pub fn format_token_count(count: u64) -> String {
     format!("{}M", (count as f64 / 1_000_000.0).round() as u64)
 }
 
-/// The top-bar chat name for an unnamed session: the cwd basename.
 #[must_use]
 pub fn display_name(cwd: &str) -> String {
     std::path::Path::new(cwd).file_name().map_or_else(
@@ -274,7 +259,6 @@ pub fn display_name(cwd: &str) -> String {
     )
 }
 
-/// The `~`-compressed cwd for the splash line.
 #[must_use]
 pub fn format_splash_cwd(cwd: &str, home: Option<&str>) -> String {
     let Some(home) = home else {
@@ -324,7 +308,6 @@ pub fn truncate_path_middle(value: &str, width: usize) -> String {
     truncate_to_width(&candidate, width, "…")
 }
 
-/// The pinned top bar: chat name centered, spend beside it.
 pub fn render_top_bar(state: &ChromeState, theme: &Theme, width: usize) -> Line {
     let name = state
         .chat_name
@@ -351,8 +334,6 @@ pub fn render_top_bar(state: &ChromeState, theme: &Theme, width: usize) -> Line 
     line
 }
 
-/// The brand splash: butterfly logo beside the version/model/cwd metadata
-/// (TS `BrandSplashHeader`, `topPadding` always on).
 #[must_use]
 pub fn render_splash(state: &ChromeState, theme: &Theme, width: usize) -> Vec<Line> {
     let safe_width = width.max(1);
@@ -458,8 +439,6 @@ pub fn render_splash(state: &ChromeState, theme: &Theme, width: usize) -> Vec<Li
     lines
 }
 
-/// The plain row above the prompt: the detail status right (TS
-/// `PromptContextLine`, always `["", row]`).
 #[must_use]
 pub fn render_prompt_context(detail_label: &str, theme: &Theme, width: usize) -> Vec<Line> {
     if width < 1 {
@@ -484,8 +463,6 @@ pub fn render_prompt_context(detail_label: &str, theme: &Theme, width: usize) ->
     vec![Vec::new(), row]
 }
 
-/// The conversation-detail status label: "Expanded" (all output), "Details"
-/// (thinking + diffs), or "Collapsed"; only Expanded flips the key hint to "collapse".
 #[must_use]
 pub fn conversation_detail_status(all_output: bool, details: bool, key_display: &str) -> String {
     let label = if all_output {
@@ -499,16 +476,11 @@ pub fn conversation_detail_status(all_output: bool, details: bool, key_display: 
     format!("{label} mode ({key_display} to {action})")
 }
 
-/// The tray row under the editor: location label left, context label
-/// right, over the full width.
 #[must_use]
 pub fn render_tray(state: &ChromeState, theme: &Theme, width: usize) -> Line {
     render_tray_with_hint(state, theme, width).0
 }
 
-/// The tray row plus the `← manage` hint's column span: a plain click on
-/// the hint's cells performs the hinted action. `None` when the left
-/// label is the override or the hint is hidden.
 #[must_use]
 pub fn render_tray_with_hint(
     state: &ChromeState,
@@ -520,17 +492,11 @@ pub fn render_tray_with_hint(
     let mut hint: Option<std::ops::Range<usize>> = None;
     let mut left: Line = Vec::new();
     if let Some(override_label) = &state.tray_override {
-        // The override label replaces the location label on the left
-        // while it is set.
         left.push(Span::styled(override_label.clone(), muted));
     } else if state.show_manage {
         left.push(Span::styled("\u{2190}".to_string(), dim));
         left.push(Span::styled(" manage".to_string(), muted));
-        // The hint's own cells are the clickable region; the depth label
-        // that may follow is metadata, not part of the hinted action.
         hint = Some(0..left.iter().map(|s| str_width(&s.content)).sum());
-        // A subagent session joins its `depth N` label onto the manage
-        // hint; a root session renders none.
         if let Some(depth) = state.tray_depth.filter(|depth| *depth > 0) {
             left.push(Span::styled("  ".to_string(), muted));
             left.push(Span::styled(format!("depth {depth}"), muted));
@@ -582,9 +548,6 @@ pub fn render_tray_with_hint(
     (line, hint)
 }
 
-/// The tray model label's thinking-effort suffix: a model without
-/// reasoning or a level outside the wire vocabulary renders the bare id;
-/// the tray shows `model:off`, the agents-view Model column hides "off".
 pub(crate) fn tray_thinking_suffix(state: &Value) -> Option<String> {
     let reasoning = state
         .get("model")
@@ -601,15 +564,11 @@ pub(crate) fn tray_thinking_suffix(state: &Value) -> Option<String> {
         .map(|level| level.wire_name().to_string())
 }
 
-/// Truncate a styled span row to a visible width, replacing the tail with
-/// the ellipsis when it does not fit.
 fn truncate_spans_to_width(spans: &[crate::Span], width: usize) -> Vec<crate::Span> {
     let mut out: Vec<crate::Span> = Vec::new();
     let mut remaining = width;
     for (index, span) in spans.iter().enumerate() {
         if remaining == 0 {
-            // The frame filled on a span boundary: the later spans still
-            // exist, so the ellipsis must land.
             if content_follows(spans, index) {
                 land_marker(&mut out, width);
             }
@@ -626,16 +585,12 @@ fn truncate_spans_to_width(spans: &[crate::Span], width: usize) -> Vec<crate::Sp
             consumed += char_width;
         }
         if text.is_empty() {
-            // This span's first character cannot fit: nothing of it
-            // renders, and the ellipsis must still mark the cut.
             if content_follows(spans, index) {
                 land_marker(&mut out, width);
             }
             break;
         }
         if consumed < str_width(&span.content) {
-            // The span could not fit whole: the ellipsis borrows its column from
-            // the span's last kept character, so the row always ends INSIDE the width.
             let ellipsis = crate::width::char_width('\u{2026}');
             while consumed + ellipsis > remaining {
                 match text.pop() {
@@ -657,14 +612,10 @@ fn truncate_spans_to_width(spans: &[crate::Span], width: usize) -> Vec<crate::Sp
     out
 }
 
-/// Whether any span from `index` (inclusive) still carries content — a
-/// cut there must leave a marker.
 fn content_follows(spans: &[crate::Span], index: usize) -> bool {
     spans[index..].iter().any(|span| !span.content.is_empty())
 }
 
-/// Land the truncation marker on a row that filled the frame on a span
-/// boundary: the ellipsis borrows a column from the last kept character.
 fn land_marker(out: &mut Vec<crate::Span>, width: usize) {
     let ellipsis = crate::width::char_width('\u{2026}');
     let row_width = |out: &Vec<crate::Span>| {
@@ -692,41 +643,18 @@ fn land_marker(out: &mut Vec<crate::Span>, width: usize) {
     }
 }
 
-/// The framed activity dock: a muted separator rule above the
-/// actionable groups — one line of counts while unfocused, one row per
-/// group while focused. The dock renders in every session, all-zero
-/// included. The TS summary line wraps its content in an
-/// accent-colored box (`╭─ subagents ─╮`); the inline design language
-/// keeps the separation with the same muted `─` rule that frames the
-/// pickers' search fields, not an accent box.
-///
-/// The collapsed line color-codes live activity (the operator's 2026-09-24
-/// directive): every count-holding segment goes green while its count
-/// is above zero (subagents, heartbeats, shells, factory, the active
-/// goal) and stays neutral at zero. The subagents segment is one
-/// consolidated item — `◆ x subagents` (the operator's 2026-09-25
-/// consolidation: the separate running cluster was redundant).
 #[must_use]
 pub fn render_activity_dock(dock: &ActivityDock, theme: &Theme, width: usize) -> Vec<Line> {
     render_activity_dock_segments(dock, theme, width).0
 }
 
-/// One rendered group's click surface: a plain click on the group's own
-/// cells opens that group's view (the dock's Enter route).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivityDockSegment {
     pub group: ActivityGroup,
-    /// The index of the group's line in the rendered frame (the rule is
-    /// line 0).
     pub row: usize,
-    /// The row columns the group's spans occupy.
     pub cols: std::ops::Range<usize>,
 }
 
-/// The framed activity dock plus its groups' click segments (see
-/// [`render_activity_dock`]): collapsed, the segments cover exactly the
-/// cells each group renders, clamped to the row the truncation kept;
-/// expanded, each group's whole row.
 #[must_use]
 pub fn render_activity_dock_segments(
     dock: &ActivityDock,
@@ -747,16 +675,12 @@ pub fn render_activity_dock_segments(
         }
         return (lines, segments);
     }
-    // The status-dot vocabulary (`● running / ◐ idle / ○ inactive`): the half
-    // circle marks waiting work; the heartbeat pauses keep the dot.
     let cluster = |text: &str, color: ThemeColor| {
         vec![
             theme.fg_span(ThemeColor::Dim, " · ".to_string()),
             theme.fg_span(color, text.to_string()),
         ]
     };
-    // The live-only number: actively-running subagents right now, direct
-    // children and nested descendants together — ONE number.
     let running = dock.subagents_running_direct + dock.subagents_running_nested;
     let shells = dock.shells.len();
     let factory_running = dock.factory_running;
@@ -766,8 +690,6 @@ pub fn render_activity_dock_segments(
         if index > 0 {
             line.push(theme.fg_span(ThemeColor::Dim, "  ·  "));
         }
-        // The segment's column span is what the terminal paints (the
-        // truncation below clamps its end).
         let start = line.iter().map(|s| str_width(&s.content)).sum();
         match group {
             ActivityGroup::Subagents => {
@@ -795,7 +717,6 @@ pub fn render_activity_dock_segments(
                     ));
                 }
             }
-            // The label reads "shell(s)": the tool name stays bash() everywhere else.
             ActivityGroup::Bash => {
                 line.push(theme.fg_span(
                     activity_color(shells),
@@ -808,11 +729,6 @@ pub fn render_activity_dock_segments(
                     ));
                 }
             }
-            // The machines indicator shows ONE number — the running
-            // count, pluralized (the operator's dock-count directive):
-            // the bar never carries a paused count, and the paused,
-            // done, and failed runs stay as state-colored rows and
-            // panels inside the run page.
             ActivityGroup::Factory => {
                 line.push(theme.fg_span(
                     activity_color(factory_running),
@@ -837,8 +753,6 @@ pub fn render_activity_dock_segments(
         .map(|s| str_width(&s.content))
         .sum::<usize>()
         .min(width);
-    // A segment that no longer renders stays out of the click surface,
-    // and a partially kept one ends at the last painted column.
     let segments = segments
         .into_iter()
         .filter(|segment| segment.cols.start < rendered)
@@ -850,8 +764,6 @@ pub fn render_activity_dock_segments(
     (vec![rule, row], segments)
 }
 
-/// A count-holding segment's color: green while its count is above
-/// zero, neutral at zero.
 fn activity_color(count: usize) -> ThemeColor {
     if count > 0 {
         ThemeColor::Success
@@ -860,10 +772,6 @@ fn activity_color(count: usize) -> ThemeColor {
     }
 }
 
-/// The goal group's label: an actively pursued goal reads green, and the
-/// paused and budget-limited states read amber (the paused heartbeat
-/// cluster's own warning color) — the dock is the goal's one chrome
-/// surface, so every live state stays visible.
 fn goal_span(dock: &ActivityDock, theme: &Theme) -> Span {
     let goal = dock.goal_label.as_deref().unwrap_or_default();
     let color = if goal.starts_with("Pursuing goal") {
@@ -874,15 +782,10 @@ fn goal_span(dock: &ActivityDock, theme: &Theme) -> Span {
     theme.fg_span(color, goal.to_string())
 }
 
-/// The widest group name in the expanded dock (`heartbeats`): every
-/// row's details start in the same column.
 const EXPANDED_NAME_CELLS: usize = 10;
 
-/// The separator between two items of one expanded row.
 const EXPANDED_ITEM_SEPARATOR: &str = "  ·  ";
 
-/// One expanded dock row; the selected row carries the shared selection
-/// band across the full width.
 fn render_expanded_dock_row(
     dock: &ActivityDock,
     group: ActivityGroup,
@@ -914,7 +817,6 @@ fn render_expanded_dock_row(
             dock.heartbeats_active.len(),
             &dock.heartbeats_active,
         ),
-        // The breakdown leads, then each running command.
         ActivityGroup::Bash => {
             let breakdown = (!dock.shells.is_empty()).then(|| {
                 format!(
@@ -926,13 +828,6 @@ fn render_expanded_dock_row(
             let items: Vec<String> = breakdown.into_iter().chain(dock.shells.clone()).collect();
             expanded_group_row(theme, width, ("▸", "shells"), dock.shells.len(), &items)
         }
-        // The breakdown item shows ONE number — the running count,
-        // pluralized — and only while runs run (a fully quiet group
-        // stays the dim name alone). The bar never numbers specs, so the
-        // item composes directly instead of reusing
-        // `FactoryCounts::label()` (whose specs and paused segments
-        // belong to the agents view's activity line, not the bar), and
-        // each live run stays a state-labeled item after the count.
         ActivityGroup::Factory => {
             let running = dock.factory_running;
             let count_item = (running > 0)
@@ -957,9 +852,6 @@ fn render_expanded_dock_row(
     row
 }
 
-/// A group row: the glyph and name, then the details (as many items as
-/// fit, `+N` for the rest). An empty group renders its glyph and name
-/// dimmed with no details.
 fn expanded_group_row(
     theme: &Theme,
     width: usize,
@@ -985,7 +877,6 @@ fn expanded_group_row(
         if index > 0 {
             row.push(theme.fg_span(ThemeColor::Dim, EXPANDED_ITEM_SEPARATOR));
         }
-        // Only an oversized first item gets clipped here, to leave the `+N` marker its room.
         let item = if index == 0 {
             crate::width::truncate_to_width(item, available.saturating_sub(marker), "\u{2026}")
         } else {
@@ -999,9 +890,6 @@ fn expanded_group_row(
     row
 }
 
-/// How many leading items fit `available` columns together with the
-/// `+N` overflow marker for the rest; the first item always shows (the
-/// caller clips an oversized one beside the marker).
 fn fitting_items(items: &[String], available: usize) -> usize {
     let separator = str_width(EXPANDED_ITEM_SEPARATOR);
     let mut listed = 0;
@@ -1027,8 +915,6 @@ fn fitting_items(items: &[String], available: usize) -> usize {
     fitting
 }
 
-/// The footer's tok/sec row: one dim line — the dock's last row —
-/// truncated with no ellipsis when it overflows the width.
 #[must_use]
 pub fn render_speed_footer(text: &str, theme: &Theme, width: usize) -> Line {
     let dim = theme.fg_style(ThemeColor::Dim);
@@ -1036,7 +922,6 @@ pub fn render_speed_footer(text: &str, theme: &Theme, width: usize) -> Line {
     vec![Span::styled(text, dim)]
 }
 
-/// The editor surface background: `userMessageBg` (TS `getEditorTheme`).
 #[must_use]
 pub fn editor_background(theme: &Theme) -> ratatui::style::Style {
     theme.bg_style(ThemeBg::UserMessageBg)

@@ -1,12 +1,8 @@
-//! The engine unit battery: the scripted tool loop, the child-depth
-//! stamp, the MCP-gating unlock, and the goal/heartbeat handler
-//! registration.
 use super::*;
 use crate::session_engine::tool_bridge::{bridge_tool, ToolDefinitionBridge};
 use crate::tools::tool_definition::{ExecutionMode, ToolDefinition, ToolExecutionResult};
 use pa_agent::scripted::ScriptedProvider;
 
-/// Exercise the startup gate without starting a session or a configured process.
 #[tokio::test]
 async fn mcp_startup_gating_ignores_project_settings() {
     let dir = tempfile::tempdir().unwrap();
@@ -29,7 +25,6 @@ async fn mcp_startup_gating_ignores_project_settings() {
     )
     .unwrap();
     let mut settings = crate::settings::SettingsManager::create(&cwd, &agent_dir);
-    // Reload and reopen must preserve the same execution scope as the first read.
     for _ in 0..2 {
         let (_, servers, manager) = mcp_gating(&settings, agent_dir.clone()).await.unwrap();
         assert_eq!(servers, vec!["user-server"]);
@@ -93,8 +88,6 @@ async fn engine_runs_tool_loop_and_persists() {
     let tmp = tempfile::tempdir().unwrap();
     let cwd = tmp.path().join("project");
     std::fs::create_dir_all(&cwd).unwrap();
-    // Every request of the session carries the session's identity (#3618: the
-    // Codex prompt cache key, session headers, and WebSocket reuse key on it).
     let observed_ids: Arc<std::sync::Mutex<Vec<Option<String>>>> = Arc::default();
     let capture_ids = Arc::clone(&observed_ids);
     let inner_stream = provider.stream_fn();
@@ -149,8 +142,6 @@ async fn engine_runs_tool_loop_and_persists() {
     .await
     .unwrap();
 
-    // The system prompt is the layered assembly: static core layer
-    // first, dynamic tail after.
     let system_prompt = engine.system_prompt().await;
     assert!(system_prompt.starts_with("# prime-agent harness"));
     assert!(system_prompt.contains("Recursive agent depth: 0 (root)"));
@@ -196,8 +187,6 @@ async fn engine_runs_tool_loop_and_persists() {
     let _ = ToolDefinitionBridge::new;
 }
 
-/// A spawned child's prompt stamps its recursion depth: `create_session`
-/// at depth N reads "depth: N (not root)", never the root identity.
 #[tokio::test]
 async fn spawned_child_prompt_stamps_its_depth() {
     let model = pa_agent::types::Model {
@@ -268,9 +257,6 @@ async fn spawned_child_prompt_stamps_its_depth() {
     assert!(!system_prompt.contains("depth: 0 (root)"));
 }
 
-/// The login chain's prompt-gating end to end: a settings-declared OAuth
-/// server stays gated, an endpoint-bound credential unlocks it in the NEXT
-/// session, and one bound to another endpoint does not.
 #[tokio::test]
 async fn oauth_creds_unlock_generic_mcp_gating_in_new_sessions() {
     fn model() -> pa_agent::types::Model {
@@ -344,8 +330,6 @@ async fn oauth_creds_unlock_generic_mcp_gating_in_new_sessions() {
     let agent_dir = tmp.path().join("agent");
     std::fs::create_dir_all(&cwd).unwrap();
     std::fs::create_dir_all(&agent_dir).unwrap();
-    // The settings declaration the daemon worker's MCP manager also
-    // resolves (an OAuth HTTP server, like `mcp add ... --oauth`).
     std::fs::write(
         agent_dir.join("settings.json"),
         serde_json::json!({
@@ -370,8 +354,6 @@ async fn oauth_creds_unlock_generic_mcp_gating_in_new_sessions() {
         .await
         .contains("# Generic MCP Connections"));
 
-    // The persisted credential begin_login leaves behind (the TS
-    // McpCredentials shape, endpoint-bound).
     let write_credential = |endpoint: &str| {
         std::fs::write(
             agent_dir.join("auth.json"),
@@ -391,8 +373,6 @@ async fn oauth_creds_unlock_generic_mcp_gating_in_new_sessions() {
         .unwrap();
     };
 
-    // A credential bound to another endpoint stays gated: the token
-    // must prove where it belongs.
     write_credential("https://other.example/mcp");
     let engine = create_session(config(&cwd, &agent_dir, provider.stream_fn()))
         .await
@@ -464,10 +444,6 @@ async fn create_session_registers_the_kernel_backed_tools_without_cron_wiring() 
     );
 }
 
-/// A daemon-shaped resume: an in-memory session manager (the daemon's
-/// non-persisted engine session) already holding a message, plus a
-/// `conversation_log_path`, still auto-appends the missing
-/// thinking-level and service-tier rows (#3350's gate regression).
 #[tokio::test]
 async fn create_session_appends_missing_resume_settings_rows() {
     let model = pa_agent::types::Model {
@@ -561,15 +537,8 @@ async fn create_session_appends_missing_resume_settings_rows() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// The model-visible surface follows the wired host handlers (#8) and the
-// late agent-message receipts restore onto rebuilt tool results (#10).
-// ---------------------------------------------------------------------------
-
 use crate::session_engine::runtime_wiring::KernelCronWiring;
 
-/// Host handlers for the wire names the skill packages send: named
-/// no-ops are all the registry filter keys on.
 fn handlers(names: &[&str]) -> crate::kernel::shared::HostRequestHandlers {
     let mut handlers = crate::kernel::shared::HostRequestHandlers::default();
     for name in names {
@@ -647,11 +616,6 @@ fn kernel_skill_imports(engine: &SessionEngine) -> Vec<String> {
         .collect()
 }
 
-/// One model-visible surface per embedding, keyed on the wired host
-/// handlers (#8): the prompt and the kernel pre-import list only the
-/// skills whose host requests registered. Print wires the messaging
-/// handlers, RPC none, the daemon shape all three (its cron wiring also
-/// serves the heartbeat requests).
 #[tokio::test]
 async fn model_visible_skills_follow_the_embedding_wiring() {
     let all = ["agent-message", "agent-observe", "rlm-heartbeat"];
@@ -685,7 +649,6 @@ async fn model_visible_skills_follow_the_embedding_wiring() {
     ];
     for (label, wired, cron, daemonless, visible) in cases {
         let (engine, _tmp) = engine_over(Some(handlers(wired)), cron, daemonless).await;
-        // The bundled fixtures loaded at all.
         assert!(prompt_lists_skill(&engine, "compact").await, "{label}");
         for skill in all {
             assert_eq!(
@@ -705,8 +668,6 @@ async fn model_visible_skills_follow_the_embedding_wiring() {
     }
 }
 
-/// A receipt that landed after its cell's tool result persists as a
-/// custom entry; a rebuilt engine patches it onto the tool result (#10).
 #[tokio::test]
 async fn engine_build_restores_late_sent_agent_message_receipts() {
     let tmp = tempfile::tempdir().unwrap();
@@ -714,8 +675,6 @@ async fn engine_build_restores_late_sent_agent_message_receipts() {
     std::fs::create_dir_all(&cwd).unwrap();
     let sessions = tmp.path().join("sessions");
     let mut manager = SessionManager::persisted(&cwd, &sessions);
-    // The durable-append rule delays non-assistant rows until the first
-    // assistant entry, so the history needs one to reach the file.
     manager
         .append_message(pa_types::session::AgentMessage::Assistant(
             serde_json::from_value(serde_json::json!({
@@ -821,10 +780,6 @@ async fn engine_build_restores_late_sent_agent_message_receipts() {
     assert_eq!(sent[0]["target"]["sessionName"], "Worker");
 }
 
-/// The late-receipt race (#10): a receipt recorded while its cell's
-/// tool-result row has not landed yet (the kernel callback fires before
-/// `execute_ipython` returns) applies to the row as it lands, so the
-/// live state row and the persisted one both carry it.
 #[tokio::test]
 async fn late_receipts_recorded_before_the_row_lands_apply_on_landing() {
     let model = pa_agent::types::Model {
@@ -848,9 +803,6 @@ async fn late_receipts_recorded_before_the_row_lands_apply_on_landing() {
     let tmp = tempfile::tempdir().unwrap();
     let cwd = tmp.path().join("project");
     std::fs::create_dir_all(&cwd).unwrap();
-    // The fake python tool records the receipt through the engine's own
-    // seam (like the print sink does); the engine slot binds once the
-    // build returns, strictly before the first run executes the tool.
     let engine_slot: Arc<std::sync::Mutex<Option<std::sync::Weak<SessionEngine>>>> = Arc::default();
     let slot = Arc::clone(&engine_slot);
     let receipt = crate::kernel::shared::KernelSentAgentMessage {
@@ -946,7 +898,6 @@ async fn late_receipts_recorded_before_the_row_lands_apply_on_landing() {
     assert_eq!(outcome, PromptOutcome::Prompt);
     engine.session.agent().wait_for_idle().await;
 
-    // The live state row carries the receipt.
     let state = engine.session.agent().state().await;
     let result = state
         .messages
@@ -964,8 +915,6 @@ async fn late_receipts_recorded_before_the_row_lands_apply_on_landing() {
         "the live state row carries the receipt"
     );
 
-    // So does the persisted message row, and the receipt itself persists
-    // as a custom entry.
     let entries = engine.session.entries().await;
     let persisted = entries
         .iter()
@@ -996,9 +945,6 @@ async fn late_receipts_recorded_before_the_row_lands_apply_on_landing() {
     );
 }
 
-/// A fresh root session whose skill resolution found a problem (here a user
-/// skill that loses its name to the bundled `goal`) shows it as a
-/// display-only warning row on its first turn.
 #[tokio::test]
 async fn a_fresh_session_reports_skill_problems_on_its_first_turn() {
     let model = pa_agent::types::Model {
@@ -1059,9 +1005,6 @@ async fn a_fresh_session_reports_skill_problems_on_its_first_turn() {
     assert_eq!(rows, vec![(expected.content, true)]);
 }
 
-/// A kernel probe whose liveness read requests the caller's abort. The
-/// read runs after the compaction row commits; the prune that follows
-/// yields, so the compaction is still awaiting when the abort is visible.
 struct AbortAfterCommit {
     controller: pa_agent::abort::AbortController,
 }
@@ -1104,10 +1047,6 @@ fn compaction_reply(text: &str) -> pa_types::session::AgentMessage {
     ))
 }
 
-/// A model-requested compaction that commits, then sees the abort while it
-/// still awaits its kernel notice, finishes. The result, the compaction row,
-/// and the notice must all stand; reporting cancelled here skips the success
-/// event and the retry for work that is already durable.
 #[tokio::test]
 async fn a_committed_compaction_finishes_when_the_abort_lands_after_the_commit() {
     let dir = tempfile::TempDir::new().unwrap();

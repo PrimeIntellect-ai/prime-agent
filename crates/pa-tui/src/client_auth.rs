@@ -87,14 +87,11 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    /// A panel handle over a dead channel: the dispatch tests script the
-    /// hook, so no request ever crosses the channel.
     fn panel() -> crate::auth_panel::AuthPanelHandle {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         crate::auth_panel::AuthPanelHandle::new(tx)
     }
 
-    /// A scripted hook recording the calls it served.
     struct ScriptedAuth {
         log: Arc<Mutex<Vec<(String, String)>>>,
     }
@@ -136,7 +133,6 @@ mod tests {
         }
     }
 
-    /// A hook that fails, to cover the error surfacing.
     struct FailingAuth;
 
     impl ClientAuthCommands for FailingAuth {
@@ -178,7 +174,6 @@ mod tests {
             log.lock().unwrap().clone(),
             vec![("login".to_string(), "linear".to_string())]
         );
-        // The api-key credential dispatch (the `/mcp` view's key rows).
         assert_eq!(
             run_mcp_auth_command(&auth, "key serper", panel()).await,
             "Saved API key for serper."
@@ -191,7 +186,6 @@ mod tests {
             run_mcp_auth_command(&auth, "key a b", panel()).await,
             "Usage: /mcp key <name> (an api-key credential)"
         );
-        // TS usage wording: missing server, extra args, unknown subcommand.
         assert_eq!(
             run_mcp_auth_command(&auth, "login", panel()).await,
             "Usage: /mcp login <name> (e.g. /mcp login linear)"
@@ -208,7 +202,6 @@ mod tests {
             run_mcp_auth_command(&auth, "add http://x", panel()).await,
             "Usage: /mcp login <name> | /mcp paste <name> | /mcp key <name>"
         );
-        // Errors surface with their chain.
         assert_eq!(
             run_mcp_auth_command(&FailingAuth, "login nope", panel()).await,
             "Unknown MCP integration: nope"

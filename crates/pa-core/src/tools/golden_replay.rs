@@ -1,9 +1,3 @@
-//! Golden differential tests: replay the corpus recorded from the REAL
-//! TypeScript tools (frozen in `tests/golden/corpus/`) against the Rust port
-//! and assert identical model-facing output.
-//!
-//! Corpus cases cover ipython result composition and the exact tool schema.
-
 #![cfg(test)]
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -63,7 +57,6 @@ impl KernelExecutor for MockKernel {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<ExecuteResult>> + Send>>
     {
         self.exec_calls.fetch_add(1, Ordering::SeqCst);
-        // TS harness: executions[min(i++, len-1)] — the last item repeats.
         let item = {
             let executions = self.executions.lock().unwrap();
             if executions.is_empty() {
@@ -106,7 +99,6 @@ impl IpythonKernelProvisioner for MockProvisioner {
         &self,
         _cell_id: &str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ipython::CellStop> + Send>> {
-        // The mock kernel never backgrounds a cell.
         Box::pin(std::future::ready(ipython::CellStop::NotRunning))
     }
 }
@@ -240,7 +232,6 @@ async fn golden_ipython_group_matches_ts() {
     assert_eq!(checked, corpus["caseCount"].as_u64().expect("caseCount"));
 }
 
-/// Cell edits reach the result details as the edit tool's numbered diff text.
 #[tokio::test]
 async fn ipython_details_carry_the_cell_edit_diffs() {
     let diff = |start_line| crate::kernel::shared::KernelDiffDisplay {

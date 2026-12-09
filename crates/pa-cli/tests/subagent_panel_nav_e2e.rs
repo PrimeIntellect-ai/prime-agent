@@ -1,6 +1,3 @@
-// large_futures: stack-resident futures on hot paths by design.
-// too_many_lines: style gate, not correctness. Casts: 64-bit targets;
-// narrowing sits at bounded OS/protocol boundaries.
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -9,11 +6,6 @@
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-
-//! End-to-end verifier for the subagent panel's keyboard path from the
-//! main chat (Kevin's live-dogfood ruling, TS parity): Down focuses the
-//! panel, Enter opens the scoped agents view, Enter drills into the
-//! child, and the agents-back key returns.
 #![cfg(unix)]
 
 #[path = "../../pa-daemon/tests/support/daemon_socket.rs"]
@@ -44,7 +36,6 @@ impl Drop for Supervisor {
     }
 }
 
-/// Stop the daemon on `socket` by protocol; kill the child when it fails.
 fn graceful_shutdown(socket: &Path) {
     let Ok(stream) = UnixStream::connect(socket) else {
         return;
@@ -55,7 +46,7 @@ fn graceful_shutdown(socket: &Path) {
     let mut reader = BufReader::new(stream);
     let mut writer = write_half;
     let mut hello = String::new();
-    let _ = reader.read_line(&mut hello); // daemon_hello
+    let _ = reader.read_line(&mut hello);
     let command = serde_json::json!({
         "type": "command",
         "id": "test-shutdown",
@@ -102,9 +93,6 @@ fn spawn_supervisor(dir: &Path) -> Supervisor {
     ] {
         command.env_remove(var);
     }
-    // The daemon's default sessions dir must stay the agent dir under the
-    // tempdir: an ambient `PRIME_AGENT_SESSION_DIR` would resolve the family
-    // ledger against the foreign dir, so the seeded family never registers.
     command.env_remove("PRIME_AGENT_SESSION_DIR");
     command.env_remove("PRIME_AGENT_CODING_AGENT_SESSION_DIR");
     command.env(
@@ -116,8 +104,6 @@ fn spawn_supervisor(dir: &Path) -> Supervisor {
     Supervisor { child, socket }
 }
 
-/// One saved-session fixture: a header with the subagent linkage
-/// (`parentSession`, `rlmDepth`), a display name, and an exchange.
 fn write_fixture(
     dir: &Path,
     id: &str,
@@ -152,8 +138,6 @@ fn write_fixture(
     path
 }
 
-/// One billed assistant turn appended to a fixture transcript: the
-/// usage-bearing row the own-usage fold reads.
 fn append_billed_turn(path: &Path, id: &str, input: u64, output: u64, cost: f64) {
     let mut file = std::fs::OpenOptions::new()
         .append(true)
@@ -166,8 +150,6 @@ fn append_billed_turn(path: &Path, id: &str, input: u64, output: u64, cost: f64)
     );
 }
 
-/// The first frame showing `marker` (the state before the later keystrokes
-/// mutate it).
 fn first_frame_of(frames: &[String], marker: &str) -> String {
     frames
         .iter()
@@ -181,7 +163,6 @@ fn first_frame_of(frames: &[String], marker: &str) -> String {
         .clone()
 }
 
-/// The last frame showing `marker`.
 fn frame_of(frames: &[String], marker: &str) -> String {
     frames
         .iter()
@@ -196,7 +177,6 @@ fn frame_of(frames: &[String], marker: &str) -> String {
         .clone()
 }
 
-/// The interactive options for one fixture session.
 fn session_options(
     socket: &Path,
     session_dir: &Path,
@@ -251,8 +231,6 @@ async fn down_arrow_focuses_the_dock_and_enter_opens_the_scoped_agents_view() {
     std::fs::create_dir_all(&session_dir).expect("session dir");
     let supervisor = spawn_supervisor(dir.path());
 
-    // The family fixture: a parent with a transcript, and a child under
-    // it (the linkage the ledger edge carries).
     let parent_path = write_fixture(
         &session_dir,
         "panel-nav-parent",
@@ -269,8 +247,6 @@ async fn down_arrow_focuses_the_dock_and_enter_opens_the_scoped_agents_view() {
         1,
         &[("do the work", "work complete alpha")],
     );
-    // The durable spawn edge: the roster surfaces the child as the
-    // parent's passive descendant, so the parent renders the summary box.
     let ledger = pa_daemon::rlm_ledger::RlmSpawnLedger::new(&agent_dir, &session_dir, |_m| {});
     ledger
         .append_spawn(&pa_daemon::rlm_ledger::RlmSpawnInput {
@@ -285,8 +261,6 @@ async fn down_arrow_focuses_the_dock_and_enter_opens_the_scoped_agents_view() {
         })
         .expect("append spawn edge");
 
-    // Run 1 — the attached parent: Down focuses the dock, and Enter
-    // opens the scoped agents view directly (no grouped panel).
     let parent_options = session_options(
         &supervisor.socket,
         &session_dir,
@@ -315,10 +289,6 @@ async fn down_arrow_focuses_the_dock_and_enter_opens_the_scoped_agents_view() {
             .await
             .expect("parent session run");
 
-    // The dock renders at attach as the one-line activity row (unfocused;
-    // Enter is the direct launcher). The consolidated subagents segment
-    // reads zero (the passivated child is finished) and stays mounted —
-    // the child remains browsable history.
     let attached = first_frame_of(&parent_run.frames, "subagent");
     assert!(
         attached.contains("\u{25c6} 0 subagents"),
@@ -340,7 +310,6 @@ async fn down_arrow_focuses_the_dock_and_enter_opens_the_scoped_agents_view() {
         .clone()
         .expect("the open came from the dock's direct navigation (scoped)");
 
-    // Run 2 — the scoped agents view: Enter drills into the child.
     let view_options = AgentsViewOptions {
         socket_path: supervisor.socket.clone(),
         cwd: PathBuf::from("/tmp"),
@@ -387,8 +356,6 @@ async fn down_arrow_focuses_the_dock_and_enter_opens_the_scoped_agents_view() {
         Some(SessionSelection::Resume(child_path.clone())),
         "Enter on the child row opened the child's transcript"
     );
-    // The scope root is excluded from its own subtree, so a direct
-    // scoped child carries no expansion ancestors (TS `openSelected`).
     assert!(
         view.expanded_ancestors.is_empty(),
         "a direct scoped child carries no expansion ancestors: {:?}",
@@ -396,7 +363,6 @@ async fn down_arrow_focuses_the_dock_and_enter_opens_the_scoped_agents_view() {
     );
     assert_eq!(view.opened_rlm_depth, Some(1), "the child's rlmDepth");
 
-    // Run 3 — the child's transcript: the agents-back key returns to the agents view.
     let child_options = session_options(
         &supervisor.socket,
         &session_dir,
@@ -431,8 +397,6 @@ async fn down_arrow_focuses_the_dock_and_enter_opens_the_scoped_agents_view() {
     );
 }
 
-/// The attached parent's top bar bills the ledger-seeded passive child's
-/// spend: the parent's own $1.00 plus the child's $0.30.
 #[tokio::test]
 async fn the_title_bills_a_passive_subagents_spend() {
     // The daemon reports canonical session paths; macOS temp dirs sit behind
@@ -444,8 +408,6 @@ async fn the_title_bills_a_passive_subagents_spend() {
     std::fs::create_dir_all(&session_dir).expect("session dir");
     let supervisor = spawn_supervisor(dir.path());
 
-    // The family fixture: the parent and its ledger-linked child, each
-    // with one billed turn ($1.00 / $0.30).
     let parent_path = write_fixture(
         &session_dir,
         "title-bill-parent",
@@ -506,7 +468,6 @@ async fn the_title_bills_a_passive_subagents_spend() {
     let run = pa_tui::interactive::run_interactive(options, UiMode::Headless(plan))
         .await
         .expect("parent session run");
-    // The top bar row: the chat name plus the family rollup, with no split.
     let top_bar = frame_of(&run.frames, "$1.30")
         .lines()
         .next()
@@ -533,9 +494,6 @@ async fn the_title_bills_a_deleted_subagents_spend() {
     std::fs::create_dir_all(&session_dir).expect("session dir");
     let supervisor = spawn_supervisor(dir.path());
 
-    // The parent ($1.00 own) and its child, whose transcript lives under
-    // the parent's session-artifacts tree (the real RLM child location:
-    // the flat catalog never lists it, so the child has no row anywhere).
     let parent_path = write_fixture(
         &session_dir,
         "title-del-parent",

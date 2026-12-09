@@ -127,7 +127,7 @@ def worker_descriptor(agent, active, socket_path, deadline=None, previous=None):
                         and isinstance(pid, int) and pid > 0 and pid != previous):
                     return path, row
             except (OSError, ValueError):
-                pass  # Atomic/transitional descriptor writes are not readiness.
+                pass
         threading.Event().wait(0.025)
     raise AssertionError('fixture worker descriptor never reached readiness')
 
@@ -178,7 +178,6 @@ def finish_daemon(client, process):
 
 
 class KernelClient(BounceClient):
-    """Same daemon frames, with an explicit cold-kernel request budget."""
     def call(self, kind, timeout_seconds=LIMIT, **payload):
         self.counter += 1
         ident = str(self.counter)
@@ -205,7 +204,6 @@ class KernelClient(BounceClient):
 
 
 def signal_owned(pid, identity, validator, signum):
-    """Pin the PID with a pidfd, then recheck exact ownership before signaling."""
     try:
         fd = os.pidfd_open(pid)
     except ProcessLookupError:
@@ -235,7 +233,6 @@ def live_identities(identities):
 
 
 def reap_leftovers(agent, binary, socket_path, descriptor, kernels, worker_pid, fixture, observation):
-    """Best-effort exact-owned fallback; never clears the graceful-cleanup failure."""
     rows = [descriptor] if descriptor is not None else []
     for path in (agent / 'daemon-workers').rglob('*.json'):
         try:
@@ -259,8 +256,6 @@ def reap_leftovers(agent, binary, socket_path, descriptor, kernels, worker_pid, 
             targets[(pid, identity)] = valid_worker
         except (OSError, AssertionError, KeyError) as error:
             errors.append('worker ownership unavailable: ' + str(error))
-    # Discover kernels even if the turn failed before the regular tracker saw
-    # them, requiring the unique fixture tag and a verified fixture worker owner.
     for entry in Path('/proc').iterdir():
         if entry.name.isdigit():
             pid = int(entry.name)
@@ -307,9 +302,6 @@ def run_case(binary, name, case, root, observation):
     env['PA_KERNEL_ENV_FIXTURE_ID'] = str(root.resolve())
     if case['ambient'] is not None:
         env['SERPER_API_KEY'] = case['ambient']
-    # Explicit identical custom skill avoids differences in bundled inventory.
-    # Bundled websearch is disabled in every case; only this custom skill gates
-    # injection, exercising the documented bundled-or-custom skill condition.
     if case['skill']:
         skill = agent / 'skills' / 'websearch' / 'SKILL.md'
         skill.parent.mkdir(parents=True)
@@ -388,7 +380,7 @@ def run_case(binary, name, case, root, observation):
         try:
             assert client is not None, 'fixture did not establish cleanup control'
             observation['wire'] = client.wire
-            finish_daemon(client, process)  # Close after ack, before waiting for exit.
+            finish_daemon(client, process)
             wait_gone(tracked)
             assert tracker is None or not tracker.is_alive(), 'kernel tracker did not stop'
             observation['cleanup_verified'] = True

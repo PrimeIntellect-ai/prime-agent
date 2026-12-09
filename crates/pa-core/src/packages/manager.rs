@@ -1,8 +1,3 @@
-//! `PackageManager`: install/remove/list/update of package sources against
-//! the settings store. `user` installs into the agent directory and global
-//! npm root; `project` into `.prime/agent` and the project npm prefix;
-//! local sources bind by path, persisted relative to their settings base.
-
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
@@ -13,7 +8,6 @@ pub use super::source::UserOrProject;
 use super::source::{parse_source, GitSource, NpmSource, ParsedSource, SourceScope};
 use crate::settings::SettingsManager;
 
-/// Progress actions reported to the callback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProgressAction {
     Install,
@@ -23,7 +17,6 @@ pub enum ProgressAction {
     Pull,
 }
 
-/// Progress event kinds (`start`/`complete`/`error` in the TS surface).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProgressEventKind {
     Start,
@@ -31,7 +24,6 @@ pub enum ProgressEventKind {
     Error,
 }
 
-/// One progress event from an install/remove/update operation.
 #[derive(Debug, Clone)]
 pub struct ProgressEvent {
     pub kind: ProgressEventKind,
@@ -40,36 +32,28 @@ pub struct ProgressEvent {
     pub message: Option<String>,
 }
 
-/// A configured package from user or project settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfiguredPackage {
     pub source: String,
     pub scope: UserOrProject,
-    /// True when the settings entry is the object (filter) form.
     pub filtered: bool,
     pub installed_path: Option<PathBuf>,
 }
 
-/// A package with an available update (startup notices).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackageUpdate {
     pub source: String,
     pub display_name: String,
-    /// "npm" | "git"
     pub kind: &'static str,
     pub scope: UserOrProject,
 }
 
-/// Progress sink for install/remove/update operations.
 type ProgressCallback = Box<dyn Fn(&ProgressEvent) + Send>;
 
-/// Built-in skills directory selection: packaged, disabled, or explicit.
 #[derive(Debug, Clone, Default)]
 pub enum BundledSkillsDir {
-    /// Exe-adjacent `skills/` (the packaged layout).
     #[default]
     Packaged,
-    /// Built-in skills disabled (tests, embedded hosts).
     Disabled,
     Directory(PathBuf),
 }
@@ -78,22 +62,16 @@ pub struct PackageManagerOptions {
     pub cwd: PathBuf,
     pub agent_dir: PathBuf,
     pub settings: SettingsManager,
-    /// Built-in skills directory (default: the packaged layout).
     pub bundled_skills_dir: BundledSkillsDir,
-    /// Extra force-exclude patterns for built-in skills (e.g. `-<server>/SKILL.md`
-    /// overrides from integrations the user is not logged into).
     pub extra_builtin_skill_overrides: Vec<String>,
 }
 
-/// The package manager. Owns a settings manager; mutates the `packages`
-/// arrays in the user or project scope, and resolves session resources.
 pub struct PackageManager {
     cwd: PathBuf,
     agent_dir: PathBuf,
     settings: SettingsManager,
     progress: Option<ProgressCallback>,
     global_npm_root: Option<PathBuf>,
-    /// `None` disables built-in skills entirely.
     bundled_skills_dir: Option<PathBuf>,
     extra_builtin_skill_overrides: Vec<String>,
 }
@@ -136,8 +114,6 @@ impl PackageManager {
         &self.settings
     }
 
-    /// Reload both settings scopes from storage (resolve reads live settings).
-    ///
     /// # Errors
     ///
     /// Returns an error when the settings storage cannot be reloaded.
@@ -157,12 +133,10 @@ impl PackageManager {
         self.settings.settings().npm_command.clone()
     }
 
-    /// Built-in skills directory; `None` when disabled.
     pub(super) fn bundled_skills_dir(&self) -> Option<&PathBuf> {
         self.bundled_skills_dir.as_ref()
     }
 
-    /// Settings flag: load built-in skills (default true).
     pub(super) fn enable_builtin_skills(&self) -> bool {
         self.settings
             .settings()
@@ -213,7 +187,6 @@ impl PackageManager {
         stored.is_some()
     }
 
-    /// Extra force-exclude patterns for built-in skills.
     pub(super) fn extra_builtin_skill_overrides(&self) -> &[String] {
         &self.extra_builtin_skill_overrides
     }
@@ -263,8 +236,6 @@ impl PackageManager {
         }
     }
 
-    /// Install a source and add it to settings.
-    ///
     /// # Errors
     ///
     /// Error when the installation fails; settings are only updated when it succeeds.
@@ -274,8 +245,6 @@ impl PackageManager {
         Ok(())
     }
 
-    /// Install a source into its scope-appropriate location.
-    ///
     /// # Errors
     ///
     /// Error when the npm or git install fails, or a local source path does not exist.
@@ -303,8 +272,6 @@ impl PackageManager {
         )
     }
 
-    /// Remove a source's installed files.
-    ///
     /// # Errors
     ///
     /// Error when the npm uninstall or git removal fails; local sources always succeed.
@@ -329,9 +296,6 @@ impl PackageManager {
         )
     }
 
-    /// Remove a source and drop it from settings; false when the source was
-    /// not configured (the CLI reports "No matching package found").
-    ///
     /// # Errors
     ///
     /// Error when the removal fails; settings are only updated when it succeeds.
@@ -340,7 +304,6 @@ impl PackageManager {
         Ok(self.remove_source_from_settings(source, scope))
     }
 
-    /// Add a source to settings; false when an equivalent one is configured.
     pub fn add_source_to_settings(&mut self, source: &str, scope: UserOrProject) -> bool {
         let current: Vec<serde_json::Value> = self.packages_for_scope(scope).unwrap_or_default();
         let normalized = self.normalize_package_source_for_settings(source, scope);
@@ -356,7 +319,6 @@ impl PackageManager {
         true
     }
 
-    /// Drop a source from settings; true when a matching entry was removed.
     pub fn remove_source_from_settings(&mut self, source: &str, scope: UserOrProject) -> bool {
         let current: Vec<serde_json::Value> = match scope {
             UserOrProject::User => self.packages_for_scope(scope).unwrap_or_default(),
@@ -374,7 +336,6 @@ impl PackageManager {
         true
     }
 
-    /// Configured packages across both scopes (user first).
     #[must_use]
     pub fn list_configured_packages(&self) -> Vec<ConfiguredPackage> {
         let mut packages = Vec::new();
@@ -392,7 +353,6 @@ impl PackageManager {
         packages
     }
 
-    /// Absolute install location for a configured source, when present.
     #[must_use]
     pub fn get_installed_path(&self, source: &str, scope: UserOrProject) -> Option<PathBuf> {
         match parse_source(source) {
@@ -440,7 +400,6 @@ impl PackageManager {
         }
     }
 
-    /// Local sources persist relative to their settings base; git/npm verbatim.
     fn normalize_package_source_for_settings(&self, source: &str, scope: UserOrProject) -> String {
         if !matches!(parse_source(source), ParsedSource::Local(_)) {
             return source.to_string();
@@ -455,9 +414,6 @@ impl PackageManager {
         }
     }
 
-    /// Identity-based source comparison: an input matches a configured entry
-    /// when they resolve to the same package (npm name, git host/path, or
-    /// absolute local path).
     fn package_sources_match(
         &self,
         existing: &serde_json::Value,
@@ -563,19 +519,16 @@ impl PackageManager {
         Ok(())
     }
 
-    /// Install location for an npm package in a scope (no existence check).
     pub(super) fn npm_install_path(&self, source: &NpmSource, scope: UserOrProject) -> PathBuf {
         let global_root = self.global_npm_root().unwrap_or_default();
         npm::npm_install_path(source, scope.into(), &self.cwd, &global_root)
     }
 
-    /// `npm view <name> version --json`.
     pub(super) fn latest_npm_version(&self, name: &str) -> Result<String> {
         let (program, args) = npm::npm_command(self.settings_npm_command().as_ref());
         npm::latest_npm_version(&program, &args, name)
     }
 
-    /// Batched npm install (`install -g specs` / project `--prefix` install).
     pub(super) fn install_npm_batch(
         &mut self,
         specs: &[String],
@@ -634,7 +587,6 @@ impl PackageManager {
     }
 }
 
-/// A settings `packages` entry: a plain source string or the filter object form.
 pub(super) fn split_entry(entry: &serde_json::Value) -> (String, bool) {
     match entry {
         serde_json::Value::String(source) => (source.clone(), false),
@@ -650,7 +602,6 @@ pub(super) fn split_entry(entry: &serde_json::Value) -> (String, bool) {
     }
 }
 
-/// Expand `~`/`~/` against the home directory (a tilde path is absolute).
 fn expand_tilde(input: &str) -> Option<PathBuf> {
     let home = pa_types::platform::home_dir()?;
     if input == "~" {
@@ -703,10 +654,8 @@ mod tests {
             PackageManager::websearch_enabled_by_credential(&agent_dir, provider, ambient_api_key)
         };
 
-        // Keyless install: no stored credential, no ambient key.
         assert!(!enabled(WebSearchProvider::Serper, None));
 
-        // A nonblank ambient key is enough; a blank one is not a key.
         assert!(enabled(WebSearchProvider::Serper, Some("the-key")));
         assert!(!enabled(WebSearchProvider::Serper, Some("   ")));
 
@@ -726,7 +675,6 @@ mod tests {
         assert!(enabled(WebSearchProvider::Eco, None));
         assert!(!enabled(WebSearchProvider::Serper, None));
 
-        // An unparseable store is no credential, not an error.
         std::fs::write(agent_dir.join("auth.json"), "{ not json").unwrap();
         assert!(!enabled(WebSearchProvider::Serper, None));
     }
@@ -740,7 +688,6 @@ mod tests {
             .install_and_persist("./local-pkg", UserOrProject::User)
             .unwrap();
 
-        // Settings store the path relative to the agent dir.
         let settings = read_settings(&dir);
         assert_eq!(
             settings["packages"],
@@ -826,7 +773,6 @@ mod tests {
             project["packages"],
             serde_json::json!(["../../project-pkg"])
         );
-        // Global settings are never created by a project-scoped install.
         assert!(!dir.path().join("agent").join("settings.json").exists());
 
         assert!(manager.list_configured_packages().is_empty());
@@ -871,9 +817,6 @@ mod tests {
         assert!(configured[0].filtered);
         assert_eq!(configured[0].source, "./filtered-pkg");
 
-        // Settings-local paths match by their settings-base resolution, not
-        // the cwd resolution: the cwd form does not match (TS parity), the
-        // absolute equivalent does.
         assert!(!manager.remove_source_from_settings("./filtered-pkg", UserOrProject::User));
         let agent_local = dir.path().join("agent").join("filtered-pkg");
         assert!(manager

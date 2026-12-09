@@ -1,54 +1,34 @@
-//! Namespaced `_meta` payloads for prime-agent capabilities that ACP has
-//! no native concept for (cwd reporting, quiescence observation,
-//! correlation). Vanilla ACP clients ignore `_meta` keys; a prime-agent-aware
-//! client reads them; non-standard fields never appear at an ACP root.
-
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-/// Reverse-domain namespace for every prime-agent `_meta` payload.
 pub const PRIME_AGENT_META_NAMESPACE: &str = "ai.primeintellect.prime-agent";
 
-/// Verifiers semantic-edges `_meta` key (`verifiers.v1.semantic.ACP_SEMANTIC_EDGES_METADATA_KEY`).
 pub use pa_core::session_engine::semantic_edges::ACP_SEMANTIC_EDGES_METADATA_KEY;
 
-/// A client-requested cwd that differs from the agent's actual startup cwd.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PrimeAgentCwdMeta {
     pub requested: String,
     pub actual: String,
 }
 
-/// Observed subagent, autonomous-continuation, and background-bash-job
-/// counts at a completion point.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrimeAgentQuiescenceMeta {
     pub outstanding_subagents: u64,
     pub remaining_autonomous_continuations: u64,
-    /// Live background `bash()` handles plus completed jobs whose
-    /// `[bash-done]` wake is still pending delivery: the work the bash
-    /// lane will still wake the session for.
     pub outstanding_background_jobs: u64,
 }
 
-/// Producer-side ordering of an update inside its prompt turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PrimeAgentEventPhase {
-    /// Ordinary streamed work.
     #[serde(rename = "event")]
     Event,
-    /// The correlated boundary in front of a prompt response.
     #[serde(rename = "responseBoundary")]
     ResponseBoundary,
-    /// The final settled state after the response boundary.
     #[serde(rename = "terminalQuiescence")]
     TerminalQuiescence,
 }
 
-/// The outcome carried by a response boundary and terminal envelope. ACP
-/// transport stop reasons (including `end_turn`) are never a causal
-/// completion signal, so this is deliberately only `result` and `error`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PrimeAgentOutcome {
     #[serde(rename = "result")]
@@ -57,11 +37,6 @@ pub enum PrimeAgentOutcome {
     Error,
 }
 
-/// The prime-agent payload under the `_meta` namespace key.
-///
-/// `prompt_turn_id` is allocated when ACP accepts a prompt, never inferred
-/// from the running prompt; `0` means a session-scoped event with no prompt
-/// origin. `event_sequence` is connection-wide, strictly increasing.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrimeAgentSessionMeta {
@@ -79,11 +54,8 @@ pub struct PrimeAgentSessionMeta {
     pub cwd: Option<PrimeAgentCwdMeta>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quiescence: Option<PrimeAgentQuiescenceMeta>,
-    /// Rich kernel output reported by the ipython tool (attachments the cell
-    /// loaded into context, plus the number of diffs it displayed).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ipython: Option<Value>,
-    /// Set when the session's heartbeat or cron schedule changed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub heartbeats_changed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -113,7 +85,6 @@ pub struct PrimeAgentGoalMeta {
     pub tokens_used: Option<u64>,
 }
 
-/// The outcome of one continual-harness refinement run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrimeAgentRefinementMeta {
@@ -126,7 +97,6 @@ pub struct PrimeAgentRefinementMeta {
     pub error: Option<String>,
 }
 
-/// An agent-to-agent message sent from inside a kernel cell.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrimeAgentAgentMessageMeta {
@@ -137,7 +107,6 @@ pub struct PrimeAgentAgentMessageMeta {
     pub delivery_status: Option<String>,
 }
 
-/// One compaction that ran during the session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrimeAgentCompactionMeta {
@@ -147,7 +116,6 @@ pub struct PrimeAgentCompactionMeta {
     pub summary: Option<String>,
 }
 
-/// One RLM subagent roster row.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrimeAgentSubagentMeta {
@@ -165,7 +133,6 @@ pub struct PrimeAgentSubagentMeta {
     pub error: Option<String>,
 }
 
-/// Autonomous-mode accounting surfaced with a turn's completion.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrimeAgentAutonomousMeta {
@@ -181,9 +148,6 @@ pub struct PrimeAgentAutonomousMeta {
     pub limit_reason: Option<String>,
 }
 
-/// The `_meta.autonomous` accounting for a completion update: per-run usage
-/// plus the latest gate attempt and failure (TS `autonomousMeta` in
-/// acp-mode.ts). The daemon-attached settlement's accounting.
 pub fn autonomous_meta(
     status: &pa_core::autonomous::AgentAutonomousStatus,
 ) -> PrimeAgentAutonomousMeta {
@@ -210,12 +174,6 @@ pub fn autonomous_meta(
     }
 }
 
-/// Map a finished turn onto an ACP stop reason. Precedence: an explicit
-/// cancel, then the TS `acpStopReason` mapping for an enabled autonomous
-/// run, then the turn's final assistant stop reason (#3363): a per-call
-/// output-token truncation (`StopReason::Length`) is an honest
-/// `max_tokens`, so `end_turn` stays reserved for a finished answer;
-/// every other final reason (and none) keeps TS's `end_turn`.
 pub fn acp_stop_reason_for_status(
     cancelled: bool,
     status: Option<&pa_core::autonomous::AgentAutonomousStatus>,
@@ -290,10 +248,6 @@ mod tests {
 
     #[test]
     fn acp_stop_reason_keeps_cancel_and_run_limits_first() {
-        // The precedence the e2e cannot build against a truncated final
-        // message: the explicit cancel and the enabled run's own limits
-        // stay ahead of the final assistant stop reason (the e2e covers
-        // the disabled-status and below-mapping cases).
         use super::super::types::AcpStopReason;
         use pa_core::autonomous::{AgentAutonomousStatus, AutonomousLimits, NormalizedGateConfig};
         use pa_types::ai::StopReason;
@@ -318,32 +272,16 @@ mod tests {
             last_gate_failure: None,
             subagent_keep_alive_ms: None,
         };
-        // An explicit cancel wins over the turn's own truncated stop reason.
         assert_eq!(
-            acp_stop_reason_for_status(
-                /*cancelled*/ true,
-                Some(&status(false, 1)),
-                Some(StopReason::Length)
-            ),
+            acp_stop_reason_for_status(true, Some(&status(false, 1)), Some(StopReason::Length)),
             AcpStopReason::Cancelled
         );
-        // An enabled run below its limits maps the final length (#3363).
         assert_eq!(
-            acp_stop_reason_for_status(
-                /*cancelled*/ false,
-                Some(&status(true, 1)),
-                Some(StopReason::Length)
-            ),
+            acp_stop_reason_for_status(false, Some(&status(true, 1)), Some(StopReason::Length)),
             AcpStopReason::MaxTokens
         );
-        // The turn-request limit stays the run's stop reason even when the
-        // final message also truncated.
         assert_eq!(
-            acp_stop_reason_for_status(
-                /*cancelled*/ false,
-                Some(&status(true, 12)),
-                Some(StopReason::Length)
-            ),
+            acp_stop_reason_for_status(false, Some(&status(true, 12)), Some(StopReason::Length)),
             AcpStopReason::MaxTurnRequests
         );
     }
@@ -358,8 +296,6 @@ mod tests {
             }),
             ..Default::default()
         });
-        // Additive: the two TS fields keep their camelCase shape and the
-        // background-job count rides alongside.
         assert_eq!(
             wrapped[PRIME_AGENT_META_NAMESPACE]["quiescence"],
             json!({

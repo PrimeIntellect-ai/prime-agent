@@ -1,6 +1,3 @@
-//! The rows that bill a model call outside the agent loop, end to end
-//! through `create_session`'s wiring: the session store reports each one to
-//! the running goal and the telemetry run.
 use super::*;
 use pa_agent::scripted::ScriptedProvider;
 
@@ -90,8 +87,6 @@ fn usage(input: u64, output: u64, cost: f64) -> pa_types::ai::Usage {
     }
 }
 
-/// A refinement review billed while the goal runs: the next accounted turn
-/// charges its tokens with the turn's own.
 #[tokio::test]
 async fn a_billed_row_charges_the_running_goal() {
     let provider = Arc::new(ScriptedProvider::new(scripted_model()));
@@ -123,8 +118,6 @@ async fn a_billed_row_charges_the_running_goal() {
     );
 }
 
-/// A side question asked after the run's last turn still bills that run:
-/// the run finalizes at session end with the call in its estimated cost.
 #[tokio::test]
 async fn a_billed_row_counts_into_the_run_cost() {
     let model = scripted_model();

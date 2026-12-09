@@ -1,15 +1,7 @@
-//! The compaction tests (threshold/requested/manual compaction, telemetry, the
-//! durable outcome rows, the /compact command).
 use super::*;
 
-/// The faux model's per-request output budget (maxTokens `16_384` under the
-/// `32_000` request cap): threshold fixtures subtract it from the window
-/// alongside the headroom (the combined input+output ceiling).
 const FAUX_REQUEST_BUDGET: u64 = 16_384;
 
-/// The automatic threshold compaction at the turn boundary. The faux
-/// provider estimates usage from the serialized context, so the headroom
-/// sits halfway between a baseline turn and the baseline plus the big prompt.
 #[test]
 fn threshold_crossing_auto_compacts_with_the_event_pair() {
     let (probe, _probe_dir) = faux_engine_with_settings(
@@ -31,11 +23,8 @@ fn threshold_crossing_auto_compacts_with_the_event_pair() {
     );
     drop(probe);
 
-    // ~12k tokens of deterministic extra context on the crossing turn.
     let big_prompt = format!("seed turn {} crossing", "x".repeat(48_000));
     let big_tokens = (48_000 + "seed turn  crossing".len() as u64).div_ceil(4);
-    // The headroom sits between the two turns' usage (the f14 battery
-    // shape: reserveTokens so exactly the seeded crossing fires).
     let headroom = baseline + big_tokens / 2;
     let (engine, _engine_dir) = faux_engine_with_settings(
         &serde_json::json!({
@@ -101,8 +90,6 @@ fn threshold_crossing_auto_compacts_with_the_event_pair() {
         serde_json::json!({ "readFiles": [], "modifiedFiles": [] })
     );
     assert!(entry["firstKeptEntryId"].is_string());
-    // Exactly one pair: the pre-turn check sees no built session, the
-    // post-turn check fires once.
     let start_count = events
         .iter()
         .filter(|event| matches!(event, EngineEvent::CompactionStart { .. }))
@@ -114,10 +101,6 @@ fn threshold_crossing_auto_compacts_with_the_event_pair() {
     assert_eq!((start_count, end_count), (1, 1));
 }
 
-/// The compaction summarizer stays on the session's provider when a
-/// fresh resolution drifts mid-session (R8). The settings default changes
-/// under the built session, so `resolve_model` lands on a dead provider —
-/// but the threshold arm follows `session_model`.
 #[test]
 fn threshold_compaction_stays_on_the_session_provider_after_a_resolution_drift() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -132,8 +115,6 @@ fn threshold_compaction_stays_on_the_session_provider_after_a_resolution_drift()
     });
     let parsed = pa_ai::faux::script::parse_faux_script(&script).expect("faux script parses");
     let registration = pa_ai::faux::script::register_faux_provider_from_script(&parsed);
-    // The registry catalog: the faux model, and the drift model — an
-    // openai-completions endpoint nothing serves, so a request fails.
     std::fs::write(
         agent_dir.join("models.json"),
         json!({
@@ -219,8 +200,6 @@ fn threshold_compaction_stays_on_the_session_provider_after_a_resolution_drift()
     assert!(baseline < 100_000, "implausible baseline: {baseline}");
     drop(probe);
 
-    // The combined input+output ceiling sits between the two turns'
-    // usage (the 16_384 output budget is part of it).
     let big_prompt = format!("seed turn {} crossing", "x".repeat(48_000));
     let big_tokens = (48_000 + "seed turn  crossing".len() as u64).div_ceil(4);
     let headroom = baseline + big_tokens / 2;
@@ -241,8 +220,6 @@ fn threshold_compaction_stays_on_the_session_provider_after_a_resolution_drift()
         "no compaction below the threshold"
     );
 
-    // The mid-session resolution drift: the settings default changes
-    // under the built session; the live model stays.
     write_settings("drift", "drift-1", reserve);
     let drifted = engine.resolve_model().expect("the drift model resolves");
     assert_eq!(
@@ -255,8 +232,6 @@ fn threshold_compaction_stays_on_the_session_provider_after_a_resolution_drift()
         ("faux", "faux-1")
     );
 
-    // The threshold arm compacts on the session's provider: the
-    // summarizer runs through the faux provider, never the drift model.
     let calls_before_crossing = registration.call_count();
     let mut crossing_events: Vec<EngineEvent> = Vec::new();
     admit(&engine, big_prompt, &mut crossing_events);
@@ -290,8 +265,6 @@ fn threshold_compaction_stays_on_the_session_provider_after_a_resolution_drift()
         assistant_texts(&crossing_events),
         vec!["crossing reply".to_string()]
     );
-    // The summarizer followed the live target's key too (the R8
-    // seam's key arm): every request carried the faux key.
     let keys = registration.received_api_keys();
     assert_eq!(keys.len() as u64, registration.call_count());
     assert!(
@@ -398,8 +371,6 @@ fn retire_clears_the_provider_target_for_the_replacement_build() {
     );
 }
 
-/// End the session telemetry (flushing every queued event) and read
-/// one named event's properties from the transparency mirror.
 fn mirror_telemetry_properties(
     engine: &AgentSessionEngine,
     dir: &std::path::Path,
@@ -492,8 +463,6 @@ fn threshold_compaction_counts_into_the_run_telemetry() {
 )]
 fn requested_compaction_counts_into_the_run_telemetry() {
     let _telemetry = super::telemetry_opt_in();
-    // A tiny reserve keeps the threshold arm silent (TS reserve 1 means
-    // the context must nearly fill the window).
     let (engine, dir) = faux_engine_with_settings(
         &serde_json::json!({
             "responses": [
@@ -517,9 +486,6 @@ fn requested_compaction_counts_into_the_run_telemetry() {
             .runtime
             .block_on(async { core.turn_boundary.schedule_compaction(None).await });
     }
-    // The second turn carries enough tokens that the keep-recent cut
-    // leaves the first turn summarizable (a tiny prompt cuts past it
-    // and the compaction skips as too short).
     admit(
         &engine,
         format!("turn two {}", "x".repeat(2_000)),
@@ -596,9 +562,6 @@ fn manual_wire_compaction_counts_into_the_run_telemetry() {
     assert_eq!(ended[0]["compaction_count"], serde_json::json!(1));
 }
 
-/// The `compaction_outcome` rows an unsuccessful auto-compaction
-/// records, with the indices of the disclosure pair and the end event
-/// (TS `_endCompactionUnsuccessfully`).
 fn outcome_row_and_end_event(
     events: &[EngineEvent],
     expected_reason: &str,
@@ -667,8 +630,6 @@ fn threshold_skip_records_the_durable_outcome_row() {
         .expect("probe turn produced usage");
     drop(probe);
 
-    // One big crossing turn whose only summarizable history is itself:
-    // the threshold fires, and the compaction skips (too short).
     let big_prompt = format!("seed turn {} crossing", "x".repeat(48_000));
     let big_tokens = (48_000 + "seed turn  crossing".len() as u64).div_ceil(4);
     let headroom = baseline + big_tokens / 2;
@@ -746,8 +707,6 @@ fn requested_compaction_skip_records_the_durable_outcome_row() {
     engine.register_arc();
     let mut events: Vec<EngineEvent> = Vec::new();
     admit(&engine, "turn one".to_string(), &mut events);
-    // Schedule a requested compaction (the `compact.run` write path):
-    // the boundary consumes it after the next turn settles.
     {
         let guard = engine.session.blocking_lock();
         let core = guard.as_deref().expect("session built");
@@ -797,8 +756,6 @@ fn threshold_compaction_aborted_mid_run_records_the_cancelled_outcome() {
             "responses": [
                 {"text": "seed reply"},
                 {"text": "crossing reply"},
-                // The summarizer held in flight: the abort lands while
-                // the request is open.
                 {"text": "the summary", "delayMs": 30_000},
             ],
         }),
@@ -834,8 +791,6 @@ fn threshold_compaction_aborted_mid_run_records_the_cancelled_outcome() {
 
 #[test]
 fn requested_compaction_aborted_mid_run_records_the_cancelled_outcome() {
-    // A tiny reserve keeps the threshold check silent while the
-    // 10-token keep-recent budget leaves the turns summarizable.
     let (engine, _engine_dir) = faux_engine_with_settings(
         &serde_json::json!({
             "responses": [
@@ -857,8 +812,6 @@ fn requested_compaction_aborted_mid_run_records_the_cancelled_outcome() {
             .block_on(async { core.turn_boundary.schedule_compaction(None).await });
     }
 
-    // A padded second turn keeps the cut's kept tail over the
-    // 10-token keep-recent budget, leaving the first turn summarizable.
     let padded_turn_two = format!("turn two {}", "y".repeat(400));
     let events = admit_aborting_at_compaction_start(&engine, padded_turn_two);
     let start_reason = events
@@ -943,7 +896,6 @@ fn threshold_below_the_headroom_stays_silent() {
     );
 }
 
-/// The wire events one `/compact` produced, in order.
 #[cfg(test)]
 fn compaction_events(events: &[EngineEvent]) -> Vec<serde_json::Value> {
     events
@@ -963,9 +915,6 @@ fn compact_session_command_emits_the_ts_event_pair_on_a_skip() {
         &serde_json::json!({ "responses": ["unused"] }),
         &["/compact"],
     );
-    // The echo row precedes the events (TS `_executeSelectedSessionCommand`
-    // records it before the queue runs the command); a skip records no
-    // result row.
     let rows = custom_rows(&events);
     assert_eq!(rows.len(), 1, "echo only, no result row: {rows:?}");
     assert_eq!(rows[0]["customType"], "session_slash_command");
@@ -992,12 +941,8 @@ fn compact_session_command_emits_the_ts_event_pair_on_a_skip() {
 
 #[test]
 fn compact_session_command_emits_the_result_on_success() {
-    // Two big turns (~12k tokens each) push the history past the
-    // keep-recent budget. The crossing rides the second turn's USER
-    // message — a cut inside a turn would make TWO summarizer wire
-    // calls (TS parity), which this single-summary script does not serve.
-    let filler = "history ".repeat(6_000); // ~48k chars = ~12k tokens each
-    let big_second = format!("second {}", "padded ".repeat(6_000)); // ~10.5k tokens
+    let filler = "history ".repeat(6_000);
+    let big_second = format!("second {}", "padded ".repeat(6_000));
     let (_engine, events) = run_prompts(
         &serde_json::json!({
             "responses": [
@@ -1026,10 +971,6 @@ fn compact_session_command_emits_the_result_on_success() {
     let result = end["result"].as_object().expect("the result payload");
     assert_eq!(result["summary"], "## Summary\nthe session story");
     assert!(result["tokensBefore"].as_u64().unwrap_or_default() > 0);
-    // The TS dataKeys on the wire result (the live golden,
-    // `tests/goldens/compaction-live-ts.json`): summary, firstKeptEntryId,
-    // tokensBefore, details — the file-op lists verbatim from the durable
-    // entry, and the summarizer usage never rides the wire.
     let mut result_keys: Vec<&str> = result.keys().map(String::as_str).collect();
     result_keys.sort_unstable();
     assert_eq!(
@@ -1042,10 +983,6 @@ fn compact_session_command_emits_the_result_on_success() {
         serde_json::json!({ "readFiles": [], "modifiedFiles": [] })
     );
     assert!(result.get("usage").is_none());
-    // The durable rows stay minimal (TS's queued `/compact` catch arm
-    // records no result row): the echo row is the only custom row —
-    // except the kernel-dependent `ipython_state` notice, scoped out of
-    // this assertion.
     let rows: Vec<_> = custom_rows(&events)
         .into_iter()
         .filter(|row| row["customType"] != "ipython_state")
@@ -1137,13 +1074,6 @@ fn threshold_crossing_inside_one_run_compacts_before_the_next_model_turn() {
 fn failed_mid_run_compaction_resumes_without_retrying_each_tool_round() {
     let headroom = probe_seed_baseline("seed") + 5_000;
     let tool_turn = json!({"content":[{"type":"text","text":"x".repeat(80_000)}, {"type":"toolCall","id":"synthetic-call","name":"synthetic_missing_tool","arguments":{}}]});
-    // Split-turn compaction runs history + turn-prefix summaries concurrently
-    // via `tokio::try_join!(history_call, turn_prefix_call)`. Put the `Ok`
-    // response first and the synthetic error second: `try_join!` always polls
-    // `history_call` first, so an `Ok` first call guarantees `turn_prefix_call`
-    // is always polled too and consumes its queued response deterministically
-    // under any scheduler order (an error-first script can short-circuit before
-    // `turn_prefix_call` pops its response, leaving it for the resumed turn).
     let (engine, _dir) = faux_engine_with_settings(
         &json!({
             "responses": [
@@ -1193,10 +1123,6 @@ fn failed_mid_run_compaction_resumes_without_retrying_each_tool_round() {
     assert_eq!(user_prompts, ["seed", "continue task"]);
 }
 
-/// A not-due recheck after a threshold yield keeps the in-run threshold
-/// machinery armed: the suppression is reserved for a summary attempt
-/// that failed to commit (cursor: "Recheck mismatch disables further
-/// compaction").
 #[test]
 fn a_not_due_recheck_keeps_threshold_checks_armed() {
     use crate::auto_compaction::AutoCompactionRun;
@@ -1344,7 +1270,6 @@ fn too_short_skip_does_not_retry_when_history_is_unchanged() {
         .count();
     assert_eq!(starts_after_turn, 1, "first settle attempt skips TooShort");
 
-    // Re-running run_auto_compaction without any transcript growth must be a silent no-op.
     let mut recheck_events = Vec::new();
     let recheck = engine.run_auto_compaction(&mut |event| {
         recheck_events.push(event);
@@ -1438,7 +1363,6 @@ fn low_custom_percentage_compacts_real_history_once_and_then_makes_progress() {
         Some("short response")
     );
 
-    // The autonomous mirror shares the same live getter rather than a copied refresh.
     let mut settings =
         pa_core::settings::SettingsManager::create(dir.path(), dir.path().join("agent"));
     settings.set_compaction_threshold_percent(75.0).unwrap();

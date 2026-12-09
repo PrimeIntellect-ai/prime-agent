@@ -192,8 +192,6 @@ fn kitty_action(
     KittyAction::Probe
 }
 
-/// Direct-terminal hints are useful only without a transport that can
-/// forward environment variables while changing or filtering escape replies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KeyboardCapability {
     Supported,
@@ -272,16 +270,11 @@ fn record_kitty_supported() {
     KITTY_SUPPORTED.store(true, Ordering::SeqCst);
 }
 
-/// Enable the enhanced-key modes for a surface start: bracketed paste,
-/// the kitty protocol behind a query, a defensive modifyOtherKeys reset.
-/// A non-terminal stdout records no state.
 pub(crate) fn enable(out: &mut Stdout) -> Result<()> {
     if !out.is_terminal() {
         return Ok(());
     }
     let _modes = lock_modes();
-    // A new surface mount re-arms probing: the exit standdown covers only the
-    // dying surface's window, not every later surface of the same process.
     EXIT_RELEASE.store(false, Ordering::SeqCst);
     if !BRACKETED_PASTE_ACTIVE.swap(true, Ordering::SeqCst) {
         write_all(out, ENABLE_BRACKETED_PASTE)?;
@@ -342,7 +335,6 @@ pub(crate) fn enable(out: &mut Stdout) -> Result<()> {
     Ok(())
 }
 
-/// Disable the enhanced-key modes for a surface teardown or suspend.
 pub(crate) fn disable(out: &mut Stdout) -> Result<()> {
     if !out.is_terminal() {
         return Ok(());
@@ -358,23 +350,14 @@ pub(crate) fn disable(out: &mut Stdout) -> Result<()> {
     Ok(())
 }
 
-/// Drain in-flight input before the teardown restores the terminal: a
-/// kitty key release that lands after raw mode is off would leak its
-/// escape sequence into the parent shell over slow SSH.
 pub(crate) fn drain(out: &mut Stdout) {
     drain_bounded(out, DRAIN_MAX);
 }
 
-/// The force-quit variant: the exit is observed inside the 2s contract window, so the drain cap
-/// shrinks to that budget.
 pub(crate) fn drain_for_exit(out: &mut Stdout) {
     drain_bounded(out, EXIT_DRAIN_MAX);
 }
 
-/// The in-process handoff variant: raw mode stays on and the adopting
-/// surface's dispatch drops key-release events, so the idle window buys
-/// nothing — consume with zero-timeout polls, falling through to the
-/// bounded drain only when input is flowing.
 pub(crate) fn drain_for_handoff(out: &mut Stdout) {
     disable_keyboard_modes(out);
     if !enhanced_keys_active() {
@@ -392,9 +375,6 @@ pub(crate) fn drain_for_handoff(out: &mut Stdout) {
         }
     }
     if observed_input {
-        // The hard cap spans the whole handoff drain: the zero-timeout loop
-        // may have consumed most of DRAIN_MAX under continuous input, so
-        // the bounded phase runs on what remains, never a fresh budget.
         drain_until_idle(DRAIN_MAX.saturating_sub(start.elapsed()));
     }
 }
@@ -407,8 +387,6 @@ fn drain_bounded(out: &mut Stdout, max: Duration) {
     drain_until_idle(max);
 }
 
-/// The consume loop both bounded drains share: eat input until the idle
-/// window closes or the hard cap lapses.
 fn drain_until_idle(max: Duration) {
     let start = std::time::Instant::now();
     let mut last_input = start;
@@ -464,8 +442,6 @@ fn enhanced_keys_active() -> bool {
     BRACKETED_PASTE_ACTIVE.load(Ordering::SeqCst) || KITTY_ACTIVE.load(Ordering::SeqCst)
 }
 
-/// Disable the keyboard-protocol modes (both `drain` variants disable them
-/// first); bracketed paste stays on — TS `drainInput` leaves it to `stop`.
 fn disable_keyboard_modes(out: &mut Stdout) {
     let _modes = lock_modes();
     if KITTY_ACTIVE.swap(false, Ordering::SeqCst) {
@@ -505,16 +481,6 @@ fn enable_kitty(out: &mut Stdout) {
     }
 }
 
-/// The exit tail's stale-level drain: [`STALE_LEVEL_DRAIN`] bare pops,
-/// written after the alternate screen is left. A mode-counting relay
-/// that tracks the keyboard protocol from the pane output discards the
-/// pair's writes made while the pane's alt screen is up (herdr), so
-/// the teardown's own pop — written inside the alt screen, where TS
-/// writes it — never lands on the relay's stack, and the pane's shell
-/// inherits the leftover level as dead Ctrl+C/Ctrl+D keys. The tail's
-/// position is after the alt-screen leave on every exit route, where
-/// the relay's accounting keeps the writes; the bare pops are clamped
-/// no-ops at spec depth zero, so a clean terminal sees nothing change.
 pub(crate) fn pop_stale_levels(out: &mut Stdout) {
     if !out.is_terminal() {
         return;
@@ -565,8 +531,6 @@ fn spawn_terminal_probe(keyboard: bool) {
                     }
                     let _ =
                         answer_tx.send(crossterm::terminal::probe_terminal_checked_raw(keyboard));
-                    // The guard releases at this scope's end; the answer
-                    // path's `enable_kitty` takes the lock after it.
                     drop(modes);
                 });
             match answer_rx.recv_timeout(KITTY_QUERY_FALLBACK) {
@@ -595,9 +559,6 @@ fn spawn_terminal_probe(keyboard: bool) {
                                     .as_ref()
                                     .is_some_and(|probe| probe.keyboard_enhancement)
                             {
-                                // The capability outlives the surface the answer arrived on:
-                                // record it even when the push stands down (a suspended
-                                // surface's resume re-applies the flags).
                                 record_kitty_supported();
                                 if BRACKETED_PASTE_ACTIVE.load(Ordering::SeqCst) {
                                     enable_kitty(&mut std::io::stdout());
@@ -639,7 +600,6 @@ fn spawn_terminal_probe(_keyboard: bool) {
 mod tests {
     use super::*;
 
-    /// The state flags are process-global, so every test serializes through one lock.
     fn lock_state() -> std::sync::MutexGuard<'static, ()> {
         TEST_STATE_LOCK
             .lock()
@@ -757,7 +717,6 @@ mod tests {
         reset_state();
         KITTY_PROBED.store(true, Ordering::SeqCst);
         assert_eq!(kitty_action(false, true, false, false), KittyAction::None);
-        // In flight before the first settle — the only other state a resume can observe.
         assert_eq!(kitty_action(false, true, false, true), KittyAction::None);
     }
 
@@ -765,8 +724,6 @@ mod tests {
     fn enable_disable_roundtrip_on_pipes_touches_no_state() {
         let _lock = lock_state();
         reset_state();
-        // stdout under `cargo test` is not a terminal, so enable/disable record no state and probe
-        // nothing.
         let mut out = std::io::stdout();
         let plain = out.is_terminal();
         enable(&mut out).expect("enable");
@@ -778,8 +735,6 @@ mod tests {
         assert!(!enhanced_keys_active());
     }
 
-    // The late-answer standdown is the unix probe's answer path (kitty
-    // protocol + raw modes do not exist on the non-unix targets).
     #[cfg(unix)]
     #[test]
     fn release_for_exit_stands_a_late_probe_answer_down() {

@@ -1,9 +1,5 @@
-//! The model-resolution tests (catalog, allowlist, restore/switch/configure, the thinking clamp).
 use super::*;
 
-/// A models.json custom provider (name has no env-key mapping), with an
-/// apiKey the registry must resolve for request auth (the env-key map
-/// alone cannot find it).
 fn write_custom_provider_models_json(agent_dir: &std::path::Path, base_url: &str) {
     std::fs::create_dir_all(agent_dir).unwrap();
     std::fs::write(
@@ -31,8 +27,6 @@ fn write_custom_provider_models_json(agent_dir: &std::path::Path, base_url: &str
     .unwrap();
 }
 
-/// A models.json custom-provider pair for the thinking clamp: a
-/// reasoning model (up to `high`) and a non-reasoning one (`off`).
 fn write_thinking_pair_models_json(agent_dir: &std::path::Path, base_url: &str) {
     std::fs::create_dir_all(agent_dir).unwrap();
     std::fs::write(
@@ -77,7 +71,6 @@ fn create_config_flags_reach_the_engine_model_resolution() {
     let engine = AgentSessionEngine::new(AgentEngineConfig {
         cwd: dir.path().to_path_buf(),
         agent_dir,
-        // No process-level fallback: the wire flags must be the source.
         provider: None,
         model: None,
         api_key: None,
@@ -100,8 +93,6 @@ fn create_config_flags_reach_the_engine_model_resolution() {
     let model = engine.resolve_registry_model().expect("resolved model");
     assert_eq!(model.provider, "battery");
     assert_eq!(model.id, "mock-1");
-    // The registry resolves the models.json apiKey (the provider name has
-    // no env-key mapping), so the engine can authenticate without env.
     assert_eq!(
         engine.resolve_request_auth(&model).api_key.as_deref(),
         Some("sk-battery")
@@ -138,9 +129,6 @@ fn settings_default_drives_unflagged_resolution() {
     assert_eq!(model.id, "mock-1");
 }
 
-/// A scripted loopback HTTP server (the pa-core tests/common pattern,
-/// in-crate): answers from a queue of raw responses and records every
-/// request head. Nothing leaves loopback.
 struct MockCatalogServer {
     port: u16,
     requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
@@ -214,8 +202,6 @@ fn catalog_ok_json(body: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-/// One auth.json with a Prime Inference key + team: the file auth the
-/// engine's registry reads (the private-model lane's scope).
 fn write_prime_auth(agent_dir: &std::path::Path) {
     std::fs::create_dir_all(agent_dir).unwrap();
     std::fs::write(
@@ -232,9 +218,6 @@ fn write_prime_auth(agent_dir: &std::path::Path) {
     .unwrap();
 }
 
-/// The Prime Inference `/models` payload: every compiled offline
-/// entry (the coverage gate keeps thin fetches out) plus the private
-/// `internal/glm-5.3-fast` the compiled fallback lacks.
 fn pi_payload() -> String {
     let mut data: Vec<Value> = pa_models::transports::prime_inference_offline_entries()
         .iter()
@@ -267,9 +250,6 @@ fn pi_payload() -> String {
     serde_json::json!({ "data": data }).to_string()
 }
 
-/// Install a loopback catalog for `agent_dir` (both fetch layers point
-/// at `server`; no bundled snapshot, so the compiled fallback is the
-/// base and only the fetches add the private team model).
 fn install_loopback_catalog(agent_dir: &std::path::Path, server: &MockCatalogServer) {
     let catalog = pa_models::ModelCatalog::with_urls(
         Some(agent_dir.join("models")),
@@ -280,14 +260,10 @@ fn install_loopback_catalog(agent_dir: &std::path::Path, server: &MockCatalogSer
     pa_core::models::install_catalog(&agent_dir.join("models.json"), std::sync::Arc::new(catalog));
 }
 
-/// A session file whose last `model_change` row pins the private team
-/// model — what a revived worker reads at create.
 fn session_file_pinning_private_model(dir: &std::path::Path) -> std::path::PathBuf {
     session_file_pinning_model(dir, "prime-inference", "internal/glm-5.3-fast")
 }
 
-/// A session file whose last `model_change` row pins the given model —
-/// what a revived worker reads at create.
 fn session_file_pinning_model(
     dir: &std::path::Path,
     provider: &str,
@@ -418,10 +394,6 @@ async fn an_api_key_override_keeps_the_merged_headers_but_not_the_stored_team() 
     );
 }
 
-/// TS #2497: the auth storage is the single team-header owner. The
-/// stored Prime team resolves as `X-Prime-Team-ID` on the request
-/// auth — with the provider-side fallback deleted, these merged
-/// headers keep the team on the wire.
 #[tokio::test]
 async fn request_auth_carries_the_stored_team_header() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -440,10 +412,6 @@ async fn request_auth_carries_the_stored_team_header() {
     );
 }
 
-/// The revival race this lane fixes (the 2026-09-23 05:57 fleet kill):
-/// a revived create without model flags lands on the featured default
-/// while the daemon boot's catalog fetch is still in flight; the
-/// create-time restore pins the saved model after the window instead.
 #[tokio::test]
 async fn revived_session_restores_its_pinned_model_not_the_startup_default() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -488,8 +456,6 @@ async fn revived_session_fallback_is_on_the_record() {
     let dir = tempfile::TempDir::new().unwrap();
     let agent_dir = dir.path().join("agent");
     write_prime_auth(&agent_dir);
-    // Every fetch fails instantly (the drained queue answers 500): the
-    // restore misses fast, the startup chain owns the session.
     let server = MockCatalogServer::start(Vec::new()).await;
     install_loopback_catalog(&agent_dir, &server);
     let path = session_file_pinning_private_model(dir.path());
@@ -608,9 +574,6 @@ async fn a_model_switch_never_leaks_into_the_replacement_session() {
     let restored = engine.resolve_registry_model().expect("restored");
     assert_eq!(restored.id, "internal/glm-5.3-fast");
 
-    // A mid-session /model switch on session A (the worker runs the
-    // engine's synchronous switch on the blocking pool, like the turn
-    // path — a tokio context must not block on its locks).
     let switched_engine = std::sync::Arc::clone(&engine);
     let switched = tokio::task::spawn_blocking(move || {
         switched_engine.switch_model(EngineModelSelection {
@@ -970,10 +933,6 @@ fn configure_model_merges_only_present_fields() {
 #[test]
 fn agent_engine_reports_model_resolution_failures() {
     let dir = tempfile::TempDir::new().unwrap();
-    // One auth-configured model keeps the available list non-empty in
-    // every environment (a clean env with no credentials resolves to
-    // "No models available" before the flagged-provider error, while a
-    // machine with ambient env credentials reaches this test's branch).
     std::fs::create_dir_all(dir.path().join("agent")).unwrap();
     std::fs::write(
         dir.path().join("agent").join("models.json"),
@@ -1075,9 +1034,7 @@ fn configure_model_thinking_clamps_to_the_models_supported_levels() {
         queued_steering_probe: None,
     })
     .unwrap();
-    // Without an explicit flag the TS default applies (medium, clamped).
     assert_eq!(engine.effective_thinking_level().as_deref(), Some("medium"));
-    // The create-config flag is authoritative, clamped to model support.
     engine.configure_model(EngineModelSelection {
         provider: None,
         model: None,
@@ -1110,13 +1067,10 @@ async fn a_pre_read_saved_context_restores_like_the_file_read() {
     session.append_thinking_level_change("low");
     session.rewrite().unwrap();
 
-    // Engine A: the file-read path (no pre-read context).
     let engine_a = restore_test_engine(dir.path(), None, None);
     engine_a.set_session_file(path.clone());
     engine_a.restore_session_model(&path, None).await;
 
-    // Engine B: the pre-read context off the create's own windowed open
-    // (the exact shape the resume create passes).
     let store = crate::session_store::SessionFile::open_windowed(&path).unwrap();
     let saved = super::super::model::saved_session_context_from_parts(
         &store.restored_settings(),
@@ -1192,9 +1146,6 @@ fn a_model_switch_keeps_the_agent_slot_in_sync_with_the_reported_level() {
     assert_eq!(engine.effective_thinking_level().as_deref(), Some("high"));
     assert_eq!(agent_wire_level(&engine), "high");
 
-    // The switch onto the plain model clamps the effective level to off:
-    // the agent slot must follow (the request stops carrying a level the
-    // switched-to model cannot serve).
     assert!(engine.switch_model(EngineModelSelection {
         provider: Some("battery".to_string()),
         model: Some("mock-plain".to_string()),

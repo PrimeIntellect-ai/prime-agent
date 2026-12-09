@@ -1,7 +1,3 @@
-//! Compact-session tests, the execution family: the persist + rebuild
-//! run, the auto-compaction gate, the summary-delta sinks, the
-//! harness-digest snapshot, the error response, and the durable row's
-//! record.
 use super::*;
 use serde_json::Map;
 
@@ -36,16 +32,12 @@ async fn execute_compaction_persists_and_rebuilds() {
     assert!(run.result.summary.contains("summarized goal"));
     assert!(run.result.usage.is_some());
     assert_eq!(run.entry.summary, run.result.summary);
-    // A user-message cut is not a split turn: one summarizer wire
-    // call, no split marker.
     assert_eq!(registration.call_count(), 1);
     assert!(!run.result.summary.contains("Turn Context (split turn)"));
     assert!(session
         .get_entries()
         .iter()
         .any(|entry| matches!(entry, FileEntry::Compaction { .. })));
-    // The live context keeps the summary role; provider conversion
-    // still formats it as a user turn.
     let rebuilt = rebuilt_context_after_compaction(&session);
     assert!(!rebuilt.is_empty());
     assert!(matches!(&rebuilt[0], AgentMessage::CompactionSummary(_)));
@@ -129,8 +121,6 @@ async fn rebuilt_live_context_prevents_repeat_auto_compaction_until_new_usage() 
         message,
         AgentMessage::Assistant(assistant) if assistant.usage.total_tokens == 126_010
     )));
-    // Cross the same session/agent wire boundary as `set_messages` and
-    // `auto_compaction_due`: the live role must survive both round trips.
     let loop_messages: Vec<pa_agent::types::AgentMessage> = live
         .iter()
         .map(|message| {
@@ -172,8 +162,6 @@ async fn rebuilt_live_context_prevents_repeat_auto_compaction_until_new_usage() 
     registration.unregister();
 }
 
-/// The sink receives every summarizer text delta in order; the final result
-/// still comes from the terminal assistant message.
 #[tokio::test]
 async fn execute_compaction_streams_summary_deltas_to_the_sink() {
     let registration = faux_registration();
@@ -208,19 +196,12 @@ async fn execute_compaction_streams_summary_deltas_to_the_sink() {
         panic!("expected the compaction to run");
     };
     let deltas = deltas.lock().unwrap().join("");
-    // The streamed deltas concatenate to exactly the generated
-    // summary.
     assert!(!deltas.is_empty(), "the sink saw at least one delta");
     assert_eq!(deltas, "## Goal\nsummarized goal");
-    // The convergence invariant: a client accumulating every delta
-    // holds exactly the committed summary the settled end carries.
     assert_eq!(deltas, run.result.summary);
     registration.unregister();
 }
 
-/// A split-turn compaction keeps the live stream in final order: the history
-/// streams live, the turn-prefix call never streams raw chunks, and the
-/// accumulated stream converges to the committed summary.
 #[tokio::test]
 async fn split_turn_compaction_streams_in_final_order_and_converges() {
     let registration = faux_registration();
@@ -267,13 +248,9 @@ async fn split_turn_compaction_streams_in_final_order_and_converges() {
         .unwrap();
     session.append_message(user("turn three")).unwrap();
     session.append_message(reply("reply three")).unwrap();
-    // The tiny keep-recent budget lands the cut on the big turn's
-    // assistant reply — a mid-turn (split) cut.
     let (cut, _) = compute_cut(&session, 10);
     assert!(cut.is_split_turn);
 
-    // Two scripted summaries (the factories answer in issue order,
-    // whichever call reaches the faux provider first).
     registration.set_responses(vec![
         pa_ai::faux::FauxResponseStep::Message(pa_ai::faux::faux_assistant_text_message(
             "the history summary",
@@ -338,15 +315,10 @@ async fn split_turn_compaction_streams_in_final_order_and_converges() {
     );
     let live_history = deltas[..deltas.len() - 1].concat();
     assert_eq!(live_history, history_text, "deltas: {deltas:?}");
-    // The convergence invariant: the accumulated stream IS the
-    // committed summary.
     assert_eq!(deltas.concat(), *summary);
     registration.unregister();
 }
 
-/// The harness digest snapshot rides the durable compaction row: the disk
-/// read at the commit stays fresh, the digest never flows through the
-/// summarizer, and the rebuilt context leads with the digest block.
 #[tokio::test]
 async fn execute_compaction_attaches_harness_digest_snapshot() {
     let registration = faux_registration();
@@ -359,8 +331,6 @@ async fn execute_compaction_attaches_harness_digest_snapshot() {
         .join("session-artifacts")
         .join("s1")
         .join("harness");
-    // Inputs captured before the run (the live-session half); no
-    // harness state exists yet.
     let inputs = super::super::harness_digest::HarnessDigestInputs {
         context: super::super::harness_digest::HarnessDigestContext {
             global_dir: global_dir.clone(),
@@ -371,8 +341,6 @@ async fn execute_compaction_attaches_harness_digest_snapshot() {
         },
         terms: super::super::harness_digest::digest_query_terms(None, &[]),
     };
-    // Harness state written after the inputs were captured — the
-    // digest must still see it (fresh disk read at the commit).
     let mut state = crate::refinement::empty_harness_state();
     state
         .entries
@@ -426,8 +394,6 @@ async fn execute_compaction_attaches_harness_digest_snapshot() {
         .expect("digest snapshot");
     assert!(digest.contains("Compaction test memory"));
     assert!(!run.entry.summary.contains("# Continual Harness State"));
-    // The durable row carries the wire shape
-    // (`harnessDigest`/`harnessStateFingerprint`): one read feeds both.
     let serialized = serde_json::to_value(&run.entry).unwrap();
     assert_eq!(
         serialized
@@ -446,8 +412,6 @@ async fn execute_compaction_attaches_harness_digest_snapshot() {
             .and_then(|value| value.as_str()),
         Some(fingerprint)
     );
-    // Rewriting the state (same content, new timestamps) must not
-    // move the fingerprint; a real content change must.
     let inputs = super::super::harness_digest::HarnessDigestInputs {
         context: super::super::harness_digest::HarnessDigestContext {
             global_dir,
@@ -489,8 +453,6 @@ async fn execute_compaction_attaches_harness_digest_snapshot() {
     registration.unregister();
 }
 
-/// An error-stop summarizer response fails the compaction, never an
-/// empty-summary success.
 #[tokio::test]
 async fn execute_compaction_fails_on_an_error_summarizer_response() {
     let registration = faux_registration();
@@ -537,9 +499,6 @@ async fn execute_compaction_fails_on_an_error_summarizer_response() {
     registration.unregister();
 }
 
-/// A whitespace-only summarizer reply (a blank-but-billed HTTP success)
-/// fails the compaction instead of committing an empty summary that would
-/// replace the transcript.
 #[tokio::test]
 async fn execute_compaction_fails_on_an_empty_summarizer_response() {
     let registration = faux_registration();
@@ -580,8 +539,6 @@ async fn execute_compaction_fails_on_an_empty_summarizer_response() {
     registration.unregister();
 }
 
-/// A length-capped summarizer reply retries once with the shorter-summary
-/// instruction: the committed row is the retry's text, with no marker.
 #[tokio::test]
 async fn execute_compaction_retries_a_length_capped_summarizer_response() {
     let registration = faux_registration();
@@ -624,14 +581,10 @@ async fn execute_compaction_retries_a_length_capped_summarizer_response() {
         panic!("expected the compaction to run");
     };
     assert_eq!(run.entry.summary, "shorter summary");
-    // Exactly one retry: the capped reply plus its shorter-summary retry.
     assert_eq!(registration.call_count(), 2);
     registration.unregister();
 }
 
-/// A twice-capped summarizer pair still commits: the retry's text rides
-/// behind the truncation marker, and the queue's two responses prove the
-/// retry never loops (a third call would hit the empty queue and fail).
 #[tokio::test]
 async fn execute_compaction_accepts_a_twice_capped_summary_behind_the_marker() {
     let registration = faux_registration();
@@ -678,7 +631,6 @@ async fn execute_compaction_accepts_a_twice_capped_summary_behind_the_marker() {
         )
     );
     assert_eq!(registration.call_count(), 2);
-    // The session continues: the twice-capped retry still commits the row.
     assert!(session
         .get_entries()
         .iter()
@@ -686,8 +638,6 @@ async fn execute_compaction_accepts_a_twice_capped_summary_behind_the_marker() {
     registration.unregister();
 }
 
-/// The durable row carries the full record — `fromHook: false`, the usage,
-/// and the file-operation details — not just the summary boundary.
 #[tokio::test]
 async fn durable_compaction_row_carries_the_ts_record() {
     let registration = faux_registration();
@@ -720,7 +670,6 @@ async fn durable_compaction_row_carries_the_ts_record() {
     assert_eq!(run.entry.from_hook, Some(false));
     assert_eq!(run.entry.usage, run.result.usage);
     assert_eq!(run.entry.tokens_before, before);
-    // The persisted session record is the full entry, byte-for-byte.
     let persisted = session
         .get_entries()
         .iter()

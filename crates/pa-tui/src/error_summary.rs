@@ -1,13 +1,7 @@
-//! Error-detail normalization and collapsing: multi-line provider/tool
-//! errors render as a one-line summary (the last non-stack-context line)
-//! while conversation detail is below `all`, and expand to the full text
-//! in `all` mode.
-
 use crate::theme::{Theme, ThemeColor};
 use crate::width::{str_width, wrap_line};
 use crate::{Line, Span};
 
-/// `normalizeErrorDetails`: strip ANSI, normalize newlines, trim the end.
 #[must_use]
 pub fn normalize_error_details(text: &str) -> String {
     let stripped = strip_ansi(text);
@@ -15,26 +9,18 @@ pub fn normalize_error_details(text: &str) -> String {
     unified.trim_end().to_string()
 }
 
-/// `stripAnsi`: remove every escape sequence (see [`crate::ansi::strip_ansi`]).
 #[must_use]
 pub fn strip_ansi(text: &str) -> String {
     crate::ansi::strip_ansi(text)
 }
 
-/// `shouldCollapseErrorDetails`: multi-line errors collapse.
 #[must_use]
 pub fn should_collapse_error_details(text: &str) -> bool {
     normalize_error_details(text).contains('\n')
 }
 
-/// `LOGIN_RECOVERY_MESSAGE`: the login hint the daemon appends to
-/// authentication-failure errors.
 const LOGIN_RECOVERY_MESSAGE: &str = "Run /login to update credentials.";
 
-/// An error whose normalized text ends with `\n\n` + the login-recovery
-/// hint renders as one inline line — `{base} · {hint}` with `base` the
-/// suffix-stripped, end-trimmed remainder. `None` keeps the normal error
-/// paths: no suffix, an empty base, or a base that would itself collapse.
 #[must_use]
 pub fn format_inline_login_recovery_message(text: &str) -> Option<String> {
     let normalized = normalize_error_details(text);
@@ -47,7 +33,6 @@ pub fn format_inline_login_recovery_message(text: &str) -> Option<String> {
     Some(format!("{base} · {LOGIN_RECOVERY_MESSAGE}"))
 }
 
-/// `startsStackContext` (trimmed line): the leading rows of a traceback.
 fn starts_stack_context(line: &str) -> bool {
     line.starts_with("Traceback ")
         || (line.starts_with("File ") && line.contains(", line "))
@@ -55,13 +40,10 @@ fn starts_stack_context(line: &str) -> bool {
         || line.starts_with("---->")
 }
 
-/// `isStackContextLine` (raw line, keeps leading whitespace).
 fn is_stack_context_line(raw: &str) -> bool {
     starts_stack_context(raw.trim_start()) || raw.starts_with(' ') || raw.starts_with('\t')
 }
 
-/// `summarizeErrorDetails`: the first line, or the last non-stack-context
-/// line when the error opens with a traceback.
 #[must_use]
 pub fn summarize_error_details(text: &str) -> String {
     let normalized = normalize_error_details(text);
@@ -101,7 +83,6 @@ fn display_content(text: &str, summary: Option<&str>, expanded: bool) -> Option<
     Some(content)
 }
 
-/// Count the same normalized and collapsed content without painting rows.
 pub(crate) fn collapsible_error_row_count(
     text: &str,
     summary: Option<&str>,
@@ -124,9 +105,6 @@ pub(crate) fn collapsible_error_row_count(
         .sum()
 }
 
-/// The collapsible error rows (`CollapsibleErrorComponent.render`): the
-/// summary line while collapsed, the full text expanded; every row
-/// one-space indented, wrapped at `width - 1`, padded with plain spaces.
 #[must_use]
 pub fn render_collapsible_error(
     text: &str,

@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Owned real shutdown fixtures: exact-socket and pinned-root shutdown stay scoped to their own tree."""
 import argparse
 import json
 import os
@@ -113,8 +112,6 @@ def finish_tree(tree, observed):
     remaining = owned_processes(root)
     observed['remaining_owned_processes'] = remaining
     if remaining:
-        # Fallback touches only this fixture's exact environment and captured
-        # start identity; PID reuse or unrelated processes are never targets.
         for sig in (signal.SIGTERM, signal.SIGKILL):
             for pid, identity in remaining.items():
                 if owned_identity(pid, root) == identity:
@@ -209,8 +206,6 @@ def run_case(binary, root, mode, observed):
             paths = [service['socketPath'] for service in services]
             assert paths == [str(own['socket'])], paths
             provider.release.set()
-            # Root CLI creates its own shutdown client. Close the fixture observer
-            # beforehand so the daemon's close can retire the acknowledged tree.
             close_client(own)
             shutdown = observed['shutdown_cli'] = invoke(binary, ['shutdown', '--force', '--json'], own)
             assert shutdown['returncode'] == 0, shutdown
@@ -221,8 +216,6 @@ def run_case(binary, root, mode, observed):
             for tree in trees:
                 if str(tree['socket']) in stopped_paths:
                     tree['shutdown_acknowledged'] = True
-            # A successful root report must settle before cleanup; a new
-            # connection must never re-pin a supervisor already in server.close.
             wait_stopped(own['process'])
             kept = survivors(foreign['original_processes'], foreign['root'])
             observed['foreign_original_processes_after'] = kept

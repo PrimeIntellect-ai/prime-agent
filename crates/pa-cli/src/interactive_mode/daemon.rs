@@ -1,33 +1,17 @@
-//! The daemon-ensure concern: the socket probe, the stale-daemon shutdown, the
-//! detached supervisor spawn, and the startup poll window.
-
 use anyhow::Context as _;
 
 use super::{anyhow, Command, Duration, Instant, Path, Result, Stdio};
 
 const DAEMON_STARTUP_TIMEOUT_MS: u64 = 30_000;
 const DAEMON_SHUTDOWN_WAIT_MS: u64 = 5_000;
-/// Pause between daemon-startup probes (TS `ensureDaemonRunning` polls at
-/// 25ms). A cold supervisor binds its socket ~39ms after the spawn, so the
-/// poll interval quantizes every cold launch: the bind lands 0-interval
-/// before the next probe, a pure wait on a floor of microseconds. The 1ms
-/// interval caps that overshoot at <=1ms for the cost of ~40 failed
-/// connects per cold launch (each ~us; bounded by the same 30s startup
-/// budget, so a hung boot adds at most ~1k connects/s of syscall work,
-/// not a spin). Overshoot tables: probe-grid record 20261001-034500 on the
-/// bench repo. Timing-only: the probe itself, the 30s startup budget, and
-/// the timeout error are unchanged.
 const DAEMON_PROBE_INTERVAL_MS: u64 = 1;
 
 enum DaemonProbe {
     Absent,
     Current,
-    /// A supervisor answered with a different protocol/schema. The client rides
-    /// boxed: its size is platform-dependent, so the box keeps the other arms small.
     Stale(Box<pa_tui::daemon_client::DaemonClient>),
 }
 
-/// Probe the socket once: connect, read the hello, and classify it.
 async fn probe_daemon(socket_path: &Path) -> DaemonProbe {
     let Ok((client, _events)) = pa_tui::daemon_client::DaemonClient::connect(socket_path).await
     else {
@@ -41,8 +25,6 @@ async fn probe_daemon(socket_path: &Path) -> DaemonProbe {
     }
 }
 
-/// Whether a `daemon_hello` comes from a supervisor speaking this build's
-/// protocol and schema.
 pub(crate) fn is_current_daemon(hello: &serde_json::Value) -> bool {
     hello.get("protocol").and_then(|p| p.get("version"))
         == Some(&serde_json::json!(
@@ -51,10 +33,6 @@ pub(crate) fn is_current_daemon(hello: &serde_json::Value) -> bool {
         && hello.get("schemaId") == Some(&serde_json::json!(pa_types::daemon::DAEMON_SCHEMA_ID))
 }
 
-/// Ensure a current daemon is listening on `socket_path`, spawning this
-/// executable in `--mode daemon` when it is not (a stale idle daemon is
-/// shut down, a busy one refuses replacement).
-///
 /// # Errors
 /// Returns an error when the executable path cannot be resolved, a stale
 /// daemon refuses replacement, the supervisor cannot be spawned, or no
@@ -69,9 +47,6 @@ pub async fn ensure_daemon_running(socket_path: &Path, spawn_cwd: &Path) -> Resu
     ensure_daemon_running_with(&exe, socket_path, spawn_cwd).await
 }
 
-/// [`ensure_daemon_running`] with an explicit supervisor executable (the
-/// product path uses this process's own binary).
-///
 /// # Errors
 /// Returns an error when the supervisor cannot be spawned or no current
 /// daemon starts before the startup timeout.
@@ -83,8 +58,6 @@ pub async fn ensure_daemon_running_with(
     match probe_daemon(socket_path).await {
         DaemonProbe::Current => return Ok(()),
         DaemonProbe::Stale(client) => {
-            // A stale daemon appeared between the caller's check and here:
-            // fall through to the spawn path after refusing busy ones.
             client.close();
         }
         DaemonProbe::Absent => {}
@@ -95,8 +68,6 @@ pub async fn ensure_daemon_running_with(
         match probe_daemon(socket_path).await {
             DaemonProbe::Current => return Ok(()),
             DaemonProbe::Stale(client) => {
-                // A concurrent launcher won the socket with a build whose protocol matches at
-                // connect time but failed the schema check: re-probe before deciding.
                 client.close();
             }
             DaemonProbe::Absent => {}
@@ -111,8 +82,6 @@ pub async fn ensure_daemon_running_with(
     }
 }
 
-/// Shut a stale daemon down when no session is busy; a busy one refuses
-/// replacement.
 async fn shutdown_stale_daemon(
     client: pa_tui::daemon_client::DaemonClient,
     socket_path: &Path,
@@ -156,7 +125,6 @@ async fn shutdown_stale_daemon(
     Ok(())
 }
 
-/// Wait until nothing accepts connections on the socket (bounded).
 async fn wait_for_socket_gone(socket_path: &Path) -> bool {
     let deadline = Instant::now() + Duration::from_millis(DAEMON_SHUTDOWN_WAIT_MS);
     while Instant::now() < deadline {
@@ -168,8 +136,6 @@ async fn wait_for_socket_gone(socket_path: &Path) -> bool {
     false
 }
 
-/// Spawn a detached supervisor on `socket_path` (the child outlives this
-/// CLI).
 fn spawn_supervisor_detached(socket_path: &Path, spawn_cwd: &Path, exe: &Path) -> Result<()> {
     let mut command = Command::new(exe);
     command
@@ -179,11 +145,6 @@ fn spawn_supervisor_detached(socket_path: &Path, spawn_cwd: &Path, exe: &Path) -
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // The binary entry strips any inherited worker handshake env, so the
-    // spawned supervisor never starts in worker mode. A daemon must also not
-    // share the launching TUI's terminal session: a session-wide terminal
-    // cleanup could hang it up after the TUI exits; on Unix, setsid also
-    // creates its own process group.
     #[cfg(unix)]
     pa_core::platform::process::set_new_session(&mut command);
     #[cfg(not(unix))]

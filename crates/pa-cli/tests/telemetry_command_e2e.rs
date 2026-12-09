@@ -1,7 +1,3 @@
-//! `prime-agent telemetry [status|on|off]` end to end: the binary reports
-//! the switch and why, persists the TS settings key, and names an
-//! environment opt-out that still wins over a saved `on`.
-
 use std::path::Path;
 use std::process::Command;
 

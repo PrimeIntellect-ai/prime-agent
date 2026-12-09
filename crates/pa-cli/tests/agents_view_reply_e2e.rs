@@ -1,5 +1,3 @@
-// Tier-C/D ruling (fleet-uniform, 2026-09-28): large_futures stack by design on hot
-// paths; too_many_lines is a style gate; casts narrow bounded OS/protocol values.
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -8,10 +6,6 @@
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-
-//! E2E verifier for the agents-view reply composer: the space-armed composer sends a
-//! live session's reply through the UNATTACHED roster client (the view never attaches),
-//! and a saved row resumes into a fresh session whose file carries the reply.
 #![cfg(unix)]
 
 #[path = "../../pa-daemon/tests/support/daemon_socket.rs"]
@@ -51,7 +45,7 @@ fn graceful_shutdown(socket: &Path) {
     let mut reader = BufReader::new(stream);
     let mut writer = write_half;
     let mut hello = String::new();
-    let _ = reader.read_line(&mut hello); // daemon_hello
+    let _ = reader.read_line(&mut hello);
     let command = serde_json::json!({
         "type": "command",
         "id": "test-shutdown",
@@ -153,8 +147,6 @@ fn ask(socket: &Path, command: &serde_json::Value) -> Option<serde_json::Value> 
     serde_json::from_str(&response).ok()
 }
 
-/// The create config pointing at the faux engine's script: the send path runs
-/// through the REAL agent engine with real session persistence.
 fn faux_engine_config(dir: &Path, responses: &[&str]) -> serde_json::Value {
     let script = dir.join("faux-engine.json");
     std::fs::write(
@@ -202,10 +194,8 @@ async fn reply_to_live_session_delivers_the_prompt() {
     let session_dir = agent_dir.join("sessions");
     std::fs::create_dir_all(&session_dir).expect("session dir");
     let supervisor = spawn_supervisor(dir.path());
-    // Two scripted responses: the warm-up turn consumes the first, the view's reply the second.
     let config = faux_engine_config(dir.path(), &["warm reply", "the reply landed"]);
 
-    // Create through the daemon: the roster row the view lists must exist.
     let created = ask(
         &supervisor.socket,
         &serde_json::json!({ "type": "create", "config": config }),
@@ -219,7 +209,6 @@ async fn reply_to_live_session_delivers_the_prompt() {
         .and_then(serde_json::Value::as_str)
         .expect("the created session is live")
         .to_string();
-    // The raw roster must carry the fresh worker before the view runs.
     let roster_carries = |tries: usize| {
         (0..tries).any(|attempt| {
             if attempt > 0 {
@@ -250,9 +239,6 @@ async fn reply_to_live_session_delivers_the_prompt() {
         roster_carries(50),
         "the raw roster never carried the created session"
     );
-    // A message-less draft never surfaces as a roster row (TS
-    // `shouldShowAgentsViewSession`), so the reply target needs a live session with
-    // a first exchange; the warm-up must complete before the view runs.
     let warmed = ask(
         &supervisor.socket,
         &serde_json::json!({
@@ -303,7 +289,6 @@ async fn reply_to_live_session_delivers_the_prompt() {
     let plan = AgentsHeadlessPlan {
         steps: vec![
             AgentsStep::WaitSettle { timeout_ms: 1000 },
-            // The live row sits at the top of the Idle section.
             AgentsStep::Key("space".to_string()),
             AgentsStep::Type("ping".to_string()),
             AgentsStep::Key("enter".to_string()),
@@ -326,7 +311,6 @@ async fn reply_to_live_session_delivers_the_prompt() {
         "the send's status rendered ({} frames):\n{rendered}",
         outcome.frames.len()
     );
-    // The reply's turn runs behind the send's ack: poll until its scripted answer lands.
     let mut last = String::new();
     let reply_landed = (0..50).any(|attempt| {
         if attempt > 0 {
@@ -372,7 +356,6 @@ async fn reply_to_saved_session_resumes_and_sends() {
     let plan = AgentsHeadlessPlan {
         steps: vec![
             AgentsStep::WaitSettle { timeout_ms: 1000 },
-            // The saved row is the Inactive section's only row.
             AgentsStep::Key("space".to_string()),
             AgentsStep::WaitRender {
                 needle: "Write a prompt to resume this session".to_string(),
@@ -398,8 +381,6 @@ async fn reply_to_saved_session_resumes_and_sends() {
         rendered.contains("Reply sent"),
         "the resume's status rendered:\n{rendered}"
     );
-    // The resumed session appends to the SAME durable file, persisting behind the
-    // send's ack — poll until it lands.
     let mut content = String::new();
     let reply_persisted = (0..50).any(|attempt| {
         if attempt > 0 {

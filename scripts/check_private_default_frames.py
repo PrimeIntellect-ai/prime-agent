@@ -142,8 +142,6 @@ def write_frame(directory, name, terminal):
     width, height = terminal.screen.width, terminal.screen.height
     lines = ''.join('<tspan x="12" y="' + str(22 + row * 18) + '">' + html.escape(line)
                     + '</tspan>' for row, line in enumerate(text.splitlines()))
-    # A readable rendering of actual captured cells; raw ANSI retains original
-    # colors/attributes. This SVG is not an OS-terminal pixel screenshot.
     (directory / (name + '.svg')).write_text(
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width * 10 + 24}" height="{height * 18 + 24}">'
         '<rect width="100%" height="100%" fill="#111"/><text fill="#eee" '
@@ -181,15 +179,10 @@ def wait_for_created_session(terminal, client, active):
             state = client.call('get_connection_state', activeSessionId=active)
             return True
         except AssertionError as error:
-            # A descriptor identifies the spawned worker, not a completed create.
-            # Only this explicit transitional response is pending readiness;
-            # transport errors and every other daemon refusal still fail.
             response = error.args[0] if error.args else None
             if isinstance(response, dict) and response.get('success') is False:
                 info = response.get('errorInfo') or {}
                 if (response.get('error') == 'Unknown active session: ' + active
-                        # The daemon reports worker lifecycle before accepting
-                        # forwarded state requests.
                         or response.get('error') in ('Session worker is starting',
                             'Session worker is recovering', 'Session worker is not connected')
                         or (info.get('code') == 'session_recovering'
@@ -274,8 +267,6 @@ def capture(binary, scenario, root, directory, observed):
             frame['selected_model_name_visible'] = bool(model.get('name')) and model['name'] in frame['text']
             frame['selected_model_id_visible'] = selected in frame['text']
             observed['frames'][f'{columns}x{rows}'] = frame
-        # Observe availability only after capturing natural startup. Refreshing
-        # metadata beforehand could itself trigger a redraw or clear a notice.
         models = client.call('get_available_models', activeSessionId=active)
         observed['available_ids'] = [row['id'] for row in models['models']
                                      if row.get('provider') == 'prime-inference']

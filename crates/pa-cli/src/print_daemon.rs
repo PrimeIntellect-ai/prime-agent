@@ -1,10 +1,3 @@
-//! Print mode over a running daemon (TS main.ts `useDaemonClient` +
-//! `runPrintModeWithConnection`): the daemon hosts the session and holds
-//! its lease, so family peers list and message it while the run is in
-//! flight. The run creates a client-owned daemon session for the selected
-//! session, prompts it, waits for headless completion (RLM quiescence
-//! included), and prints the same output the daemonless runtime prints.
-
 use pa_tui::daemon_client::{DaemonClient, DaemonClientEvent, RequestRejected};
 use pa_types::daemon::{DaemonCommand, PromptInput};
 use serde_json::{json, Map, Value};
@@ -12,13 +5,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::mode::{AppMode, RunOptions};
 
-/// Turn-long requests carry no timer: the response or the closed daemon
-/// connection ends the wait.
 const NO_TIMEOUT_MS: u64 = u64::MAX;
 
-/// Run print mode through the daemon on the resolved socket. `None` when
-/// no current daemon answers: the caller runs daemonless.
-///
 /// # Errors
 ///
 /// Returns the failure text when the daemon refuses the session or a
@@ -83,8 +71,6 @@ pub(crate) fn run_print_mode_via_daemon(options: &RunOptions) -> Result<Option<i
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        // Attach, prompt, and settle the session, then print the result (TS
-        // `runPrintModeWithConnectionInternal`).
         let run = async {
             let json_mode = options.app_mode == AppMode::Json;
             let failed = |error: anyhow::Error| format!("{error:#}");
@@ -171,8 +157,6 @@ pub(crate) fn run_print_mode_via_daemon(options: &RunOptions) -> Result<Option<i
                     return Ok(1);
                 }
             }
-            // The daemonless print's #2270 contract: every admitted descendant
-            // settles before the terminal result is read.
             let status = relay_events_until(
                 client.request_ok_with_timeout(
                     DaemonCommand::WaitForHeadlessCompletion {
@@ -311,9 +295,6 @@ async fn describe_live_session_refusal(
     live_session_refusal(Some(&list), std::path::Path::new(&session_path?))
 }
 
-/// The refusal for a session file a live daemon worker already hosts, from a
-/// daemon `list` answer: the descriptive message (operator-directed) points
-/// at attaching to the live session instead of reopening its file.
 pub(crate) fn live_session_refusal(
     list: Option<&serde_json::Value>,
     session_path: &std::path::Path,

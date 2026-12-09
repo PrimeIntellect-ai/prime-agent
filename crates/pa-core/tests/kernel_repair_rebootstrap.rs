@@ -1,10 +1,5 @@
 #![cfg(unix)]
 
-//! Verifier integration test: a protocol repair whose replacement fails the
-//! runtime bootstrap discards the kernel, and the next request reprovisions a
-//! fresh one. Every discard must get its own reprovision: a failed run must
-//! not stick, and a later discard must not reuse an earlier run's success.
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -49,7 +44,6 @@ async fn every_discarded_repair_reprovisions_the_next_kernel() {
         .expect("fake kernel must start");
     let check_boot = || manager.execute("check-boot", ExecuteOptions::default());
 
-    // The repair's bootstrap and the first reprovision both fail.
     std::fs::write(&fail_boots, "2").expect("write counter");
     assert!(manager
         .execute("corrupt", ExecuteOptions::default())
@@ -61,7 +55,6 @@ async fn every_discarded_repair_reprovisions_the_next_kernel() {
         .expect("a later request must reprovision again");
     assert_eq!(recovered.status, ExecuteStatus::Ok);
 
-    // A second discard after a successful reprovision.
     std::fs::write(&fail_boots, "1").expect("write counter");
     assert!(manager
         .execute("corrupt", ExecuteOptions::default())

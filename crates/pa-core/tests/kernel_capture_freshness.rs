@@ -1,6 +1,3 @@
-//! Verifier integration tests for the capture-freshness memo: while nothing settled since the last
-//! committed capture and nothing replaced the committed manifest, the kernel's full-namespace
-//! re-dump is skipped. The kernel Python is ambient product state; skipped when absent.
 #![cfg(unix)]
 
 use std::collections::HashMap;
@@ -39,7 +36,6 @@ fn kernel_python() -> Option<PathBuf> {
     None
 }
 
-/// Options with a snapshot dir; `None` (skip) when no kernel interpreter is available.
 fn test_options(snapshot_dir: Option<&Path>) -> Option<KernelManagerOptions> {
     let python = kernel_python()?;
     Some(KernelManagerOptions {
@@ -100,8 +96,6 @@ async fn fresh_capture_skips_until_a_settled_cell_changes_the_namespace() {
     let first_manifest = file_bytes(&manifest_path);
     let first_payload = file_bytes(&payload_path);
 
-    // The fresh window: no execution settled since the commit, so the next
-    // capture replays the committed result.
     tokio::time::sleep(Duration::from_millis(5)).await;
     let skipped = manager.snapshot_state().await.expect("fresh capture");
     assert_eq!(skipped, first, "the fresh capture replays the commit");
@@ -116,8 +110,6 @@ async fn fresh_capture_skips_until_a_settled_cell_changes_the_namespace() {
         "a fresh capture must not rewrite the payload"
     );
 
-    // The served path in the other direction: a settled cell changes the
-    // namespace, so the next capture MUST re-dump it.
     let changed = execute(&manager, "alpha = 2").await;
     assert_eq!(changed.status, ExecuteStatus::Ok);
     let redumped = manager
@@ -131,8 +123,6 @@ async fn fresh_capture_skips_until_a_settled_cell_changes_the_namespace() {
         "a changed namespace must be re-dumped"
     );
 
-    // The re-dumped payload restores the changed value, not the memo's
-    // stale one (the crash-resume freshness contract).
     manager.kill();
     let Some(reader_options) = test_options(Some(dir.path())) else {
         return;
@@ -168,8 +158,6 @@ async fn prune_capture_runs_while_over_cap_survivors_live_then_skips_back_to_bac
         .start(KernelStartOptions::default())
         .await
         .expect("kernel must start");
-    // `big` exceeds the 16MiB per-variable cap: the non-pruning capture
-    // skips it (a live over-cap survivor).
     let defined = execute(&manager, "big = \"x\" * (16 * 1024 * 1024 + 1)\nsmall = 1").await;
     assert_eq!(
         defined.status,
@@ -190,8 +178,6 @@ async fn prune_capture_runs_while_over_cap_survivors_live_then_skips_back_to_bac
     );
     assert!(committed.saved.iter().any(|name| name == "small"));
 
-    // The pruning capture must NOT skip: `big` is a live over-cap survivor,
-    // so the prune removes it and reports it — the #227 notice semantics.
     let pruned = manager
         .prune_oversized_variables()
         .await
@@ -202,8 +188,6 @@ async fn prune_capture_runs_while_over_cap_survivors_live_then_skips_back_to_bac
         "the pruning capture must remove the live over-cap survivor"
     );
 
-    // Back-to-back: nothing settled since the pruning commit and no live
-    // over-cap survivor remains, so the second pruning capture is fresh.
     tokio::time::sleep(Duration::from_millis(5)).await;
     let after_prune = file_bytes(&manifest_path);
     let fresh_prune = manager
@@ -224,8 +208,6 @@ async fn prune_capture_runs_while_over_cap_survivors_live_then_skips_back_to_bac
         "the fresh pruning capture must not rewrite the manifest"
     );
 
-    // The first prune really removed `big` from the live namespace (this
-    // check settles a cell, so it must come after the fresh-skip oracle).
     let gone = execute(&manager, "big").await;
     assert_ne!(
         gone.status,
@@ -268,8 +250,6 @@ async fn dispose_flush_skips_when_fresh_and_still_restores() {
         "the fresh dispose flush must not rewrite the manifest"
     );
 
-    // The crash-resume contract: the committed payload still revives the
-    // exact namespace a fresh flush would have written.
     let Some(reader_options) = test_options(Some(dir.path())) else {
         return;
     };
@@ -393,8 +373,6 @@ async fn an_internal_state_request_does_not_defeat_the_fresh_skip() {
     assert!(committed.saved.iter().any(|name| name == "alpha"));
     let committed_manifest = file_bytes(&manifest_path);
 
-    // The compact-time namespace listing settles like any request but never
-    // changes the namespace: a fresh window capture after it is still fresh.
     let names = manager.list_namespace_names(None).await.expect("listing");
     assert!(names.iter().any(|name| name == "alpha"));
 
@@ -431,8 +409,6 @@ async fn an_internal_execute_that_writes_a_user_variable_defeats_the_memo() {
     assert!(committed.saved.iter().any(|name| name == "alpha"));
     let committed_manifest = file_bytes(&manifest_path);
 
-    // An INTERNAL execute that writes a user name (the bootstrap class is the product's
-    // internal-execute shape): the settle must end the memo's description.
     let internal = manager
         .execute(
             "late_from_internal = 42",
@@ -508,8 +484,6 @@ async fn a_restore_settle_clears_the_memo() {
     assert!(committed.saved.iter().any(|name| name == "value"));
     let committed_manifest = file_bytes(&manifest_path);
 
-    // A restore replaces the namespace wholesale: its settle ends the memo's description. The next
-    // capture must re-dump even when the restored namespace happens to equal the committed one.
     let restore = manager.restore_state().await.expect("restore");
     assert!(restore.restored.iter().any(|name| name == "value"));
 
@@ -548,8 +522,6 @@ async fn an_externally_replaced_payload_defeats_the_fresh_skip() {
     let committed = manager.snapshot_state().await.expect("capture");
     assert!(committed.saved.iter().any(|name| name == "alpha"));
 
-    // An external actor replaces the committed PAYLOAD while the manifest (the bookkeeping file)
-    // stands: the witness covers the payload itself — the file a later restore actually reads.
     std::fs::write(&payload_path, b"externally replaced").expect("write");
     let redumped = manager.snapshot_state().await.expect("capture");
     assert!(
@@ -581,10 +553,6 @@ async fn concurrent_settles_keep_the_boundary_invariant() {
     let committed = manager.snapshot_state().await.expect("capture");
     assert!(committed.saved.iter().any(|name| name == "v"));
 
-    // Cells and captures race for a bounded window (the settle-race class: a cell settling between
-    // a consult's count sample and its decision). The final on-disk payload must revive the LAST
-    // SETTLED namespace — a capture may legitimately skip when a concurrent capture already
-    // committed that exact namespace, so the assertion is on the restored value.
     let writer = {
         let manager = manager.clone();
         tokio::spawn(async move {

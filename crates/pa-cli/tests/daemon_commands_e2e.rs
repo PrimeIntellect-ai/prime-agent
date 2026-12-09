@@ -1,5 +1,3 @@
-// large_futures: stack futures on hot paths by design. too_many_lines: style gate
-// only. Casts: 64-bit targets; narrowing sits at bounded OS/protocol boundaries.
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -51,8 +49,6 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-/// Env keys this box's own worker sets; they must not leak into spawned
-/// daemons. `PI_PACKAGE_DIR` too: it redirects the package dir both binaries resolve.
 const SCRUB_ENV: [&str; 10] = [
     "PRIME_AGENT_INTERNAL_DAEMON_WORKER",
     "PRIME_AGENT_INTERNAL_DAEMON_WORKER_TOKEN",
@@ -66,8 +62,6 @@ const SCRUB_ENV: [&str; 10] = [
     "PI_PACKAGE_DIR",
 ];
 
-/// Locate the built `pa-daemon` binary next to this crate's `prime-agent`
-/// binary (cargo builds the tested crate's bins only).
 fn daemon_binary() -> PathBuf {
     let profile_dir = Path::new(env!("CARGO_BIN_EXE_prime-agent"))
         .parent()
@@ -118,8 +112,6 @@ fn spawn_daemon(binary: &Path, socket: &Path, agent_dir: &Path) -> Daemon {
     for key in SCRUB_ENV {
         command.env_remove(key);
     }
-    // A supervisor killed at teardown must not leak its session workers: the
-    // supervisor-lost exit runs on this short window, not the 5-minute default.
     command.env(
         pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
         "15000",
@@ -132,7 +124,6 @@ fn spawn_daemon(binary: &Path, socket: &Path, agent_dir: &Path) -> Daemon {
     }
 }
 
-/// A raw JSONL protocol client, mirroring the `supervisor_e2e` harness.
 struct Wire {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
@@ -201,7 +192,6 @@ impl Wire {
     }
 }
 
-/// Create one session on the scripted engine.
 fn create_session(
     wire: &mut Wire,
     id: &str,
@@ -227,7 +217,6 @@ fn create_session(
         .to_string()
 }
 
-/// Run a CLI in an isolated env (agent dir + TMPDIR point into the temp dir).
 fn run_cli(binary: &Path, dir: &Path, agent_dir: &Path, args: &[&str]) -> Output {
     let mut command = Command::new(binary);
     command
@@ -249,7 +238,6 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
-/// Replace volatile tokens (ages, hex ids, uuids, timestamps) so outputs compare equal.
 fn normalize(text: &str) -> String {
     text.split('\n')
         .map(|line| {
@@ -269,10 +257,6 @@ fn normalize_token(token: &str) -> String {
     if let Some(stripped) = token.strip_suffix(',') {
         return format!("{},", normalize_token(stripped));
     }
-    // The strict, fixed-length id shapes are matched first: a 12-char hex
-    // display id can read as an age (eleven digits plus a `d` suffix), and
-    // the age matcher would otherwise fold it into `<time>` and break the
-    // golden on a legal id draw.
     if is_hex_id(token) || is_uuid(token) || is_iso_timestamp(token) || is_local_date(token) {
         return "<timestamp>".to_string();
     }
@@ -324,10 +308,6 @@ fn is_clock(token: &str) -> bool {
 
 #[test]
 fn hex_display_id_normalizes_as_a_timestamp_even_when_it_reads_as_an_age() {
-    // The display id is the last 12 hex chars of a random uuid, so one
-    // draw in ~2800 is eleven digits plus `d` — the exact shape of the
-    // age matcher. It is an id, and must fold into `<timestamp>` (the
-    // CI flake this regression test pins; the real ages keep `<time>`).
     assert_eq!(normalize_token("12345678901d"), "<timestamp>");
     assert_eq!(normalize_token("b72ad7009b11"), "<timestamp>");
     assert_eq!(normalize_token("3s"), "<time>");
@@ -336,14 +316,11 @@ fn hex_display_id_normalizes_as_a_timestamp_even_when_it_reads_as_an_age() {
     assert_eq!(normalize_token("PM"), "<time>");
 }
 
-/// CLI args with the daemon socket flag prepended.
 fn list_args<'a>(socket: &'a str, rest: &[&'a str]) -> Vec<&'a str> {
     let mut args: Vec<&'a str> = vec!["--daemon-socket", socket];
     args.extend(rest.iter().copied());
     args
 }
-
-// Rust end-to-end: pa-daemon + prime-agent
 
 #[test]
 fn rust_daemon_cli_commands_end_to_end() {
@@ -435,7 +412,6 @@ fn rust_daemon_cli_commands_end_to_end() {
         "table shape must match the TS golden"
     );
 
-    // The --json output carries the daemon's summary rows unmodified.
     let list_json = run_cli(
         &cli,
         dir.path(),
@@ -460,9 +436,6 @@ fn rust_daemon_cli_commands_end_to_end() {
         assert!(row.get(key).is_some(), "summary row must carry {key}");
     }
 
-    // Golden: the sessions operator table over the live session (TS binary
-    // shape): the last-heard, activity, error, and usage cells stay empty for
-    // a healthy idle session.
     let sessions_table = run_cli(
         &cli,
         dir.path(),
@@ -481,8 +454,6 @@ fn rust_daemon_cli_commands_end_to_end() {
         "sessions table shape must match the TS golden"
     );
 
-    // The sessions --json dump is the same list RPC data (the sessions
-    // command reuses it).
     let sessions_json = run_cli(
         &cli,
         dir.path(),
@@ -530,7 +501,6 @@ fn rust_daemon_cli_commands_end_to_end() {
         "Error: Unknown active session: missing-selector\n"
     );
 
-    // Saved sessions still appear in list --all after the stop.
     let list_all = run_cli(
         &cli,
         dir.path(),
@@ -541,8 +511,6 @@ fn rust_daemon_cli_commands_end_to_end() {
     assert_eq!(normalized.lines().count(), 2, "saved row after kill");
     assert!(normalized.contains("<timestamp>"), "{normalized}");
 
-    // send_message by the stopped worker's active id answers the unknown-session
-    // error: active ids are not durable; the catalog keys saved sessions by id and name.
     let send = run_cli(
         &cli,
         dir.path(),
@@ -555,8 +523,6 @@ fn rust_daemon_cli_commands_end_to_end() {
         format!("Error: Unknown active session: {session}\n")
     );
 
-    // The saved-session wake (messaging-7): sending by the NAME wakes it — the
-    // catalog-resolves the selector, spawns a worker, and delivers.
     let send_wake = run_cli(
         &cli,
         dir.path(),
@@ -617,11 +583,6 @@ fn cli_connect_error_matches_ts_golden() {
     );
 }
 
-// Schedule CLI usage surface: no daemon, validation fires first
-
-/// The schedule commands' usage errors fire in the router's validation, before
-/// any daemon request (`--daemon-socket` before the command rotates into the
-/// operands; the TS CLI rejects the same shape).
 #[test]
 fn schedule_usage_errors_and_valid_invocations() {
     let dir = fixture_dir();
@@ -666,7 +627,6 @@ fn schedule_usage_errors_and_valid_invocations() {
         assert_eq!(stderr(&out), golden, "{args:?}");
     }
 
-    // Valid shapes pass validation and fail only at the connection attempt.
     let valid_shapes = [
         vec!["schedule", "list"],
         vec!["schedule", "list", "--all"],

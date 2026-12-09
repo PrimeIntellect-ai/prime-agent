@@ -22,7 +22,6 @@ fn cell_card(code: &str, details: Value, is_error: bool, partial: bool) -> ToolC
     }
 }
 
-/// Render a card whose own detail matches the conversation level, with images shown.
 fn render_card(card: &ToolCallCard, detail: Detail) -> Vec<Line> {
     render(
         card,
@@ -130,8 +129,6 @@ fn expanded_error_cell_shows_traceback() {
 
 #[test]
 fn sent_agent_messages_render_no_receipt_rows() {
-    // Messaging stays out of the terminal: the card keeps its summary and
-    // code, but neither a receipt row nor the receipt dict renders.
     let details = json!({
         "status": "ok",
         "durationMs": 3,
@@ -352,9 +349,6 @@ fn bash_cell_renders_bash_mode_line() {
 
 #[test]
 fn running_cell_summary_ticks_live_elapsed() {
-    // The live timer (operator feature 2026-10-03): while the cell runs,
-    // the duration slot ticks the elapsed since the execution start; the
-    // kernel's `durationMs` lands in the same slot when the cell settles.
     let mut card = cell_card("time.sleep(2)", json!({ "status": "ok" }), false, true);
     card.started_at = Some(
         std::time::Instant::now()
@@ -373,9 +367,6 @@ fn running_cell_summary_ticks_live_elapsed() {
     );
     let text = text_of(&lines[0]);
     assert!(text.contains("↑ 1 lines"), "got: {text}");
-    // The duration slot ticks right after the line counts: the summary's
-    // last segment is a live `<seconds>s` value, without pinning the
-    // leading second (a descheduled render must not flake the shape).
     let duration_part = text.rsplit(" \u{00b7} ").next().unwrap_or_default();
     assert!(
         duration_part.ends_with('s') && duration_part.trim_end_matches('s').parse::<f64>().is_ok(),
@@ -386,12 +377,6 @@ fn running_cell_summary_ticks_live_elapsed() {
 
 #[test]
 fn running_cell_long_preview_keeps_live_duration_visible() {
-    // The summary clips from the right, so a preview that fills the width
-    // would clip the ticking duration first: while the cell runs, the
-    // preview shortens itself to keep the live duration on screen (the
-    // settled card keeps its established layout, clipping the same way
-    // it always has). The preview words stay under the noise-redaction
-    // run length so the descriptor caps at its full 64 units.
     let code = format!("print('{}')", "lorem ipsum ".repeat(8));
     let mut card = cell_card(&code, json!({ "status": "ok" }), false, true);
     card.started_at = Some(
@@ -410,9 +395,6 @@ fn running_cell_long_preview_keeps_live_duration_visible() {
         true,
     );
     let text = text_of(&lines[0]);
-    // Pre-fix this line is red: the row overflows to 95 columns and the
-    // right clip eats the duration slot entirely, so the summary's last
-    // segment is a fragment of the line counts, never a duration.
     let duration_part = text.rsplit(" \u{00b7} ").next().unwrap_or_default();
     assert!(
         duration_part.ends_with('s') && duration_part.trim_end_matches('s').parse::<f64>().is_ok(),
@@ -451,10 +433,6 @@ fn background_shell_duration_label_and_exit() {
 
 #[test]
 fn aborted_cell_never_renders_done_from_a_stale_exit_code() {
-    // The settle shape: a straggler's kept partial carries a background
-    // shell that already exited 0, but the aborted stamp is the truth —
-    // the turn cut the call off, so the summary renders the aborted
-    // marker, never the success checkmark.
     let code = "h = bash('sleep 0.1')";
     let details = json!({
         "status": "ok",
@@ -729,7 +707,6 @@ fn edit_diffs_collapse_to_a_file_summary_line_in_overview() {
         true,
     );
     assert_eq!(trimmed_rows(&lines), summary);
-    // A click-expanded card keeps the conversation level's collapsed diff.
     let toggled = render(
         &card,
         0,
@@ -768,7 +745,6 @@ fn edit_diffs_expand_to_numbered_rows_in_details() {
             "       ...".to_string(),
         ]
     );
-    // Full-width rows on the diff backgrounds.
     assert_eq!(text_of(&lines[2]).chars().count(), 40);
     assert_eq!(
         lines[3][1].style,

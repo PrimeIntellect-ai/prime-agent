@@ -1,6 +1,3 @@
-//! The drill-down navigation: summary-row expansion, ancestor re-entry,
-//! the scoped back key, and the unattachable child.
-
 use super::*;
 
 #[test]
@@ -72,7 +69,6 @@ fn scoped_left_returns_the_root_and_pops_the_scope() {
             roster_entry("c", "running", &child_summary("c", "p", "worker one")),
         ],
     );
-    // The scoped view lists the direct child as a top-level row.
     assert!(mode.scope_active);
     assert_eq!(mode.rows.len(), 1);
     assert_eq!(mode.rows[0].kind, RowKind::Agent);
@@ -89,7 +85,6 @@ fn scoped_left_returns_the_root_and_pops_the_scope() {
 #[test]
 fn unattachable_child_opens_its_root_with_a_status() {
     let mut mode = mode_with_parent_and_child();
-    // A finished child with no runtime and no file resolves to its top-level ancestor.
     let unattachable = serde_json::json!({
         "sessionId": "gc",
         "lifecycle": "live",
@@ -103,9 +98,6 @@ fn unattachable_child_opens_its_root_with_a_status() {
     });
     mode.roster
         .push(roster_entry("gc", "inactive", &unattachable));
-    // The grandchild is roster-inactive under the running child: the ONE merged group nests it
-    // under the child's own line — expand the parent's line first, then the child's (whose
-    // identity is its parent-qualified `agent:` alias), so the row renders.
     mode.expanded_parents.insert("file:/x/p.jsonl".to_string());
     mode.rebuild_rows();
     let child_identity = mode

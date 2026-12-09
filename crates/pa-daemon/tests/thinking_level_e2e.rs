@@ -1,20 +1,11 @@
-//! E2e for thinking-level propagation on the interactive daemon path: the
-//! `create` config's `thinking` flag must clamp to the model's supported
-//! levels (`max` -> `high` for a reasoning model without xhigh/max maps),
-//! persist the effective level, and apply it to every provider request.
-// Stack-resident futures by design on the daemon's hot paths.
 #![allow(clippy::large_futures)]
-// Narrowing casts sit at OS boundaries (pid/fd/time/size) where the kernel
-// bounds the values.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-// Style gate only, not correctness.
 #![allow(clippy::too_many_lines)]
-// API-shape opinions, not defects; the surfaces are deliberate.
 #![allow(
     clippy::unnecessary_wraps,
     clippy::zero_sized_map_values,
@@ -149,9 +140,6 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path) -> Supervisor {
         .stderr(Stdio::null())
         .env_remove("PRIME_API_KEY")
         .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
-        // A supervisor killed at teardown must not leak its session workers
-        // into later test binaries: the worker's supervisor-lost exit runs
-        // on this short window instead of the 5-minute default.
         .env(
             pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
             "15000",
@@ -265,8 +253,6 @@ impl Client {
     }
 }
 
-/// Shared harness: supervisor + a reasoning model behind the recording
-/// mock; no `thinkingLevelMap`, so `max` must clamp to `high`.
 struct Harness {
     #[allow(dead_code)]
     dir: tempfile::TempDir,
@@ -396,7 +382,6 @@ impl Harness {
         )
     }
 
-    /// The durable create's thinking flag (what a respawned worker replays).
     fn durable_create_thinking(&self) -> Value {
         let daemon_workers = self.agent_dir.join("daemon-workers");
         let descriptors: Vec<PathBuf> = std::fs::read_dir(&daemon_workers)
@@ -466,8 +451,6 @@ fn interactive_sessions_without_a_flag_default_to_medium() {
     let mut harness = setup("thinking-default", None);
     let done = harness.prompt("p1", "hi");
     assert_eq!(done["success"], true, "turn failed: {done}");
-    // The TS sdk default (settings default ?? DEFAULT_THINKING_LEVEL) is
-    // medium, clamped by the model.
     assert_eq!(harness.persisted_thinking_level(), "medium");
     let bodies = harness.mock.request_bodies();
     assert!(!bodies.is_empty(), "the provider was called");
@@ -532,9 +515,6 @@ fn invalid_thinking_level_fails_the_create() {
     drop(supervisor);
 }
 
-/// After their workers stop, the durable-row-backed surfaces (`list --all`
-/// saved rows and the ledger-seeded roster rows) keep rendering
-/// "model:level".
 #[test]
 fn session_summaries_carry_the_thinking_level_for_both_session_kinds() {
     let mut harness = setup("summary-levels", None);

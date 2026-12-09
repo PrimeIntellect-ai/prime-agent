@@ -1,9 +1,5 @@
-//! Message-less sessions: a name makes an empty session an intentional object that lists by
-//! recency and opens like any other; an unnamed empty one stays hidden once inactive.
-
 use super::*;
 
-/// One saved-catalog row with no messages, modified after the [`saved_catalog_row`] fixtures.
 fn empty_catalog_row(path: &str, id: &str, name: Option<&str>) -> serde_json::Value {
     let mut row = serde_json::json!({
         "path": path,

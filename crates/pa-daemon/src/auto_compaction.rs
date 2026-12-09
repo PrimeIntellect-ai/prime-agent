@@ -347,23 +347,13 @@ impl AgentSessionEngine {
         }))
     }
 
-    /// The TS `_checkCompaction` threshold arm at a turn boundary: check the context against
-    /// the reserve headroom; when crossed, run one compaction with the `threshold` event
-    /// pair, persisting and broadcasting exactly like the `/compact` flow.
     pub(crate) fn run_auto_compaction(
         &self,
         emit: &mut dyn FnMut(EngineEvent) -> bool,
     ) -> AutoCompactionRun {
-        // TS runs the summarizer on the session's live model; a fresh
-        // startup-chain resolution can land it on a provider the session
-        // never used (R8: "No AWS credentials available for Bedrock" in a
-        // prime-inference session), so the arm follows the target.
         let Ok(model) = self.session_model() else {
             return AutoCompactionRun::NotDue;
         };
-        // TS `_thresholdCompactionNeeded` reads `_runModel()` — the routed image model
-        // while a routed turn is armed — so the threshold decision compares against the
-        // model that actually serves; the summarizer below stays on the session model.
         let run_model = self
             .armed_image_route()
             .map_or_else(|| model.clone(), |route| route.target.model);
@@ -373,19 +363,12 @@ impl AgentSessionEngine {
                 Some(engine) => self
                     .runtime
                     .block_on(async { engine.session.auto_compaction_due(&run_model).await }),
-                // No built session: the live context is empty, matching the
-                // TS pre-turn check on a fresh session.
                 None => false,
             }
         };
         if !due {
             return AutoCompactionRun::NotDue;
         }
-        // If a prior check skipped as `TooShort` at this exact transcript
-        // state, suppress redundant retries until history grows. Read only
-        // `get_leaf_id()` (safe on windowed/unhydrated sessions) plus the live
-        // loop message count — never `get_all_entries()`, which requires full
-        // history hydration.
         let current_snapshot = self.compaction_transcript_snapshot();
         if let Some(snapshot) = &current_snapshot {
             let mut recorded = self
@@ -421,15 +404,12 @@ impl AgentSessionEngine {
             &serde_json::Value::Null,
         );
         let (model, api_key) = self.resolve_request_target(model);
-        // The lock covers the clone only; the summarizer call below must not ride it.
         let engine = self.session.blocking_lock().clone();
         let Some(engine) = engine else {
             self.clear_auto_compaction_abort(&controller);
             return AutoCompactionRun::NotDue;
         };
         let outcome = {
-            // The signal drops the summarizer request in flight and lands the
-            // pre-commit check; a committed compaction finishes.
             let outcome =
                 self.runtime
                     .block_on(engine.session.compact(None, &model, api_key, Some(&signal)));
@@ -445,8 +425,6 @@ impl AgentSessionEngine {
                 Ok(CompactOutcome::Skipped(_)) => {
                     serde_json::json!({ "outcome": "skipped" })
                 }
-                // The abort marker is checked before the generic failure, so a
-                // cancelled run traces "cancelled".
                 Err(error) if pa_agent::abort::is_abort_error(error) => {
                     serde_json::json!({ "outcome": "cancelled" })
                 }
@@ -457,9 +435,6 @@ impl AgentSessionEngine {
         );
         match &outcome {
             Ok(CompactOutcome::Ran(run)) => {
-                // The post-compaction kernel notice goes out before the settled end (TS
-                // `_syncKernelStateAfterCompaction`): its `message_start`/`message_end` pair
-                // precedes `compaction_end`.
                 if let Some(message) = &run.ipython_state {
                     if !emit(EngineEvent::CustomMessage(
                         crate::session_commands::custom_message_value(message),
@@ -498,8 +473,6 @@ impl AgentSessionEngine {
                     &serde_json::Value::Null,
                 );
             }
-            // A skip consumed the check (TS `CompactionSkippedError`): the disclosure row
-            // goes out with its message pair, then the end event carries the warning.
             Ok(CompactOutcome::Skipped(message)) => {
                 if !self.emit_unsuccessful_compaction(
                     CompactionOutcomeReason::Threshold,
@@ -511,9 +484,6 @@ impl AgentSessionEngine {
                     return AutoCompactionRun::Cancelled;
                 }
             }
-            // An abort before the commit — the dropped summarizer request or the pre-commit
-            // signal check (TS `_runAutoCompaction`'s aborted arm, checked before the skip
-            // and failure arms).
             Err(error) if pa_agent::abort::is_abort_error(error) => {
                 if !self.emit_unsuccessful_compaction(
                     CompactionOutcomeReason::Threshold,
@@ -525,8 +495,6 @@ impl AgentSessionEngine {
                     return AutoCompactionRun::Cancelled;
                 }
             }
-            // A failed run persists the disclosure row and emits the `compaction_end` failure
-            // (TS `_endCompactionUnsuccessfully`: automatic failures carry no `errorSeverity`).
             Err(error) => {
                 if !self.emit_unsuccessful_compaction(
                     CompactionOutcomeReason::Threshold,

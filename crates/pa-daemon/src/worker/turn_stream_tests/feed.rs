@@ -1,8 +1,5 @@
-//! The live supervisor-feed family: the waiting-prompt settle order
-//! and the roster's live tool-activity wire indicator (unix).
 use super::*;
 
-/// The `done` waiter fires after the idle flip and queue projection, never pre-idle.
 #[tokio::test]
 async fn the_waiting_prompt_resolves_only_after_the_turn_settles() {
     let engine: Arc<dyn SessionEngine> = Arc::new(
@@ -42,8 +39,6 @@ async fn the_waiting_prompt_resolves_only_after_the_turn_settles() {
         TurnSettle::Completed,
         "the settled turn's outcome: {outcome:?}"
     );
-    // The idle flip (and the queue projection after it) already
-    // happened when the waiter resolved.
     {
         let core = core.lock().unwrap();
         assert!(!core.busy, "the waiter resolved before the idle flip");
@@ -51,8 +46,6 @@ async fn the_waiting_prompt_resolves_only_after_the_turn_settles() {
     turn.await.expect("the turn task panicked");
 }
 
-/// A turn runner whose roster pushes ship to a live supervisor link
-/// (the burst runner keeps them disabled). Unix only.
 #[cfg(unix)]
 fn live_feed_runner(engine: Arc<dyn SessionEngine>, socket: std::path::PathBuf) -> TurnRunner {
     let core = Arc::new(Mutex::new(SessionCore::test_core(None, "/tmp".to_string())));
@@ -94,9 +87,6 @@ fn live_feed_runner(engine: Arc<dyn SessionEngine>, socket: std::path::PathBuf) 
     }
 }
 
-/// The waiting/executing indicator over the wire: a working session's
-/// roster deltas carry live `isRunningTools` transitions while the
-/// tool executes and end idle once the turn settles.
 #[cfg(unix)]
 #[tokio::test]
 async fn roster_feed_publishes_live_tool_activity() {
@@ -119,7 +109,6 @@ async fn roster_feed_publishes_live_tool_activity() {
         .unwrap_or_default(),
     );
     let runner = live_feed_runner(Arc::clone(&engine), socket);
-    // The pickup's busy flip (the run loop's arm before `run_turn`).
     runner.core.lock().unwrap().busy = true;
     runner
         .run_turn(
@@ -141,8 +130,6 @@ async fn roster_feed_publishes_live_tool_activity() {
             }],
         )
         .await;
-    // The settle push is in flight once the turn returns; the last
-    // delta composes the idle state.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         let settled = recorded
@@ -192,7 +179,6 @@ async fn roster_feed_publishes_live_tool_activity() {
         json!("idle"),
         "the settled worker's activity is idle: {summaries:?}"
     );
-    // The working turns' deltas carry the mid-turn flags.
     let working: Vec<&Value> = summaries
         .iter()
         .filter(|summary| summary["isStreaming"] == json!(true))
@@ -203,8 +189,5 @@ async fn roster_feed_publishes_live_tool_activity() {
             .any(|summary| summary["isRunningTools"] == json!(true)),
         "the tool execution never showed in the feed: {summaries:?}"
     );
-    // The post-tool intermediate state is not asserted: the coalescer may
-    // collapse it — the feed's contract is the mid-tool live state and the
-    // settled idle row.
     server.abort();
 }

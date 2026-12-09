@@ -1,5 +1,3 @@
-//! Skill directory discovery.
-
 use std::path::{Path, PathBuf};
 
 use super::diagnostics::ResourceDiagnostic;
@@ -10,7 +8,6 @@ use super::{
     SkillKind, SkillPythonMetadata, SourceScope,
 };
 
-/// Sources that pick up a synthetic scope.
 fn scope_for_source(source: &str) -> SourceScope {
     match source {
         "user" => SourceScope::User,
@@ -64,7 +61,6 @@ fn detect_python_skill(
     })
 }
 
-/// Load a single skill file (SKILL.md or root .md).
 pub(crate) fn load_skill_from_file(
     file_path: &Path,
     source: &str,
@@ -108,8 +104,6 @@ pub(crate) fn load_skill_from_file(
         });
     }
 
-    // TS `frontmatter.name || parentDirName`: a falsy name (missing or the
-    // empty string) falls back to the parent directory name.
     let name = frontmatter
         .get("name")
         .and_then(|value| value.as_str())
@@ -157,8 +151,6 @@ pub(crate) fn load_skill_from_file(
     (Some(skill), diagnostics)
 }
 
-/// Where the discovery recursion keeps shared ignore rules. Lines accumulate
-/// (source file, prefixed pattern) pairs; the matcher rebuilds on demand.
 struct DiscoveryState {
     root: PathBuf,
     lines: Vec<(PathBuf, String)>,
@@ -231,10 +223,6 @@ pub struct LoadSkillsFromDirResult {
     pub diagnostics: Vec<ResourceDiagnostic>,
 }
 
-/// Discovery rules:
-/// - a directory containing SKILL.md is a skill root; no further recursion
-/// - otherwise direct .md children of the root count as skills
-/// - recurse into subdirectories looking for SKILL.md
 #[must_use]
 pub fn load_skills_from_dir(dir: &Path, source: &str) -> LoadSkillsFromDirResult {
     let state = DiscoveryState {
@@ -283,7 +271,6 @@ fn load_skills_from_dir_internal(
         let is_file = meta.as_ref().is_some_and(std::fs::Metadata::is_file);
         names.push((path, is_file, false));
     }
-    // SKILL.md in this directory: stop after loading it.
     if let Some((path, is_file, _)) = names.first() {
         let rel = path
             .strip_prefix(&state.root)
@@ -336,8 +323,6 @@ fn load_skills_from_dir_internal(
             continue;
         }
         if is_dir {
-            // Recurse: children inherit this dir's ignore rules; sibling
-            // directories see rules children discovered too (TS shares one ig).
             let sub_state = DiscoveryState {
                 root: state.root.clone(),
                 lines: state.lines.clone(),

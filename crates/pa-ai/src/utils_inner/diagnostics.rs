@@ -1,6 +1,3 @@
-//! Structured diagnostics attached to assistant messages on failures and recoveries; the types are
-//! the shared [`AssistantMessageDiagnostic`] / [`DiagnosticErrorInfo`] from `pa-types`.
-
 pub use crate::types::{AssistantMessage, AssistantMessageDiagnostic, DiagnosticErrorInfo};
 
 #[must_use]
@@ -26,7 +23,6 @@ pub fn create_assistant_message_diagnostic(
     }
 }
 
-/// Append a diagnostic to a message, preserving existing entries.
 pub fn append_assistant_message_diagnostic(
     message: &mut AssistantMessage,
     diagnostic: AssistantMessageDiagnostic,

@@ -1,7 +1,3 @@
-//! The entry anchor: the wait for the opened-from session, its
-//! cancellations (keys, clicks, jumps), and the fetch failures that
-//! settle it.
-
 use super::*;
 
 #[test]
@@ -17,7 +13,6 @@ fn entry_anchor_selects_the_left_session() {
     assert!(!mode.anchor_selection_pending);
 }
 
-/// The anchor row can arrive after the first rebuild (the roster streams, the catalog lands later).
 #[test]
 fn anchor_wait_survives_until_the_row_arrives() {
     let mut mode = mode_with_anchor(
@@ -67,7 +62,6 @@ fn open_waits_out_the_entry_anchor() {
     );
 }
 
-/// The first user move cancels the wait: the anchor never overrides an explicit selection.
 #[test]
 fn anchor_wait_cancels_on_the_first_user_move() {
     let mut mode = mode_with_anchor(
@@ -82,7 +76,6 @@ fn anchor_wait_cancels_on_the_first_user_move() {
     assert_eq!(mode.rows[mode.selected].summary["sessionId"], "s1");
 }
 
-/// A click during the wait is an explicit pick: the click grammar must not inherit Enter's wait.
 #[test]
 fn a_click_cancels_the_anchor_wait_and_opens_the_clicked_row() {
     let _guard = match crate::mouse_tracking::STATE_TEST_LOCK.lock() {
@@ -131,7 +124,6 @@ fn a_click_cancels_the_anchor_wait_and_opens_the_clicked_row() {
     crate::mouse_tracking::disable(&mut std::io::stdout()).expect("disable");
 }
 
-/// A terminal fetch failure settles the wait: the anchor's row can only arrive through THIS fetch.
 #[test]
 fn a_saved_catalog_failure_settles_the_anchor_wait() {
     let mut mode = mode_with_anchor(
@@ -161,9 +153,6 @@ fn a_saved_catalog_failure_settles_the_anchor_wait() {
     );
 }
 
-/// A terminal failure re-arms on the next query change - ONE retry, single-flight: the
-/// consumption clears the failure intent, so out-of-order scans never race a stale
-/// failure over a newer success.
 #[test]
 fn a_failed_fetch_rearms_once_per_query_change() {
     let mut mode = mode_with_anchor(None, Vec::new());
@@ -182,8 +171,6 @@ fn a_failed_fetch_rearms_once_per_query_change() {
         !mode.take_saved_fetch_rearm(),
         "the intent is consumed once per query change"
     );
-    // The arm consumed the failure flag: no second concurrent retry
-    // until the in-flight one fails again.
     mode.query_changed(true);
     assert!(
         !mode.take_saved_fetch_rearm(),
@@ -252,8 +239,6 @@ fn the_saved_catalog_fetch_uses_the_long_running_budget() {
     );
 }
 
-/// A nested anchor (a subagent session the user was attached to) arrives with its ancestors'
-/// lists expanded so its row is reachable — the same expansion the drilled-in return path uses.
 #[test]
 fn nested_anchor_expands_its_ancestors() {
     let mode = mode_with_anchor(
@@ -305,7 +290,6 @@ fn a_scoped_reopen_expands_a_nested_anchor_outside_the_carried_branch() {
     assert!(!mode.anchor_selection_pending);
 }
 
-/// A reopened view: anchored on the session just left, carrying the row the previous run opened.
 fn returning_mode(
     anchor: &str,
     selected_row_identity: String,

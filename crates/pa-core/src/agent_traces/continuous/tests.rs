@@ -109,8 +109,6 @@ async fn external_consent_change_fails_closed_until_background_reload() {
     )
     .unwrap();
     c.persisted(&path);
-    // The durable intent survives the external change; only the worker's
-    // consent re-read decides whether it is ever delivered.
     assert!(c.pending.lock().unwrap().as_ref().unwrap().1.due.is_some());
     assert!(agent_trace_outbox_entry_path(&fixture.agent_dir, &path).exists());
     let (requests, mut observed) = tokio::sync::mpsc::unbounded_channel();
@@ -184,7 +182,6 @@ async fn controller_drop_cancels_timer_without_waiting_for_delivery() {
     assert!(agent_trace_outbox_entry_path(&fixture.agent_dir, &path).is_file());
 }
 
-// Informational default CI measurement; calibrated host benchmarks own latency gates.
 #[test]
 fn measure_synchronous_pending_marker_cost() {
     let fixture = Fixture::new();
@@ -206,8 +203,6 @@ fn measure_synchronous_pending_marker_cost() {
         "{}\n",
         json!({"samples":1000,"cold_marker_ns":{"p50":cold[500],"p95":cold[950],"p99":cold[990]},"warm_marker_ns":{"p50":warm[500],"p95":warm[950],"p99":warm[990]},"fsync":false,"consent_metadata_checks_included":false,"cached_consent_check_included":true})
     );
-    // Explicit stdout retains this informational measurement in hosted CI logs
-    // even when the test harness captures println output for passing tests.
     std::io::stdout().write_all(report.as_bytes()).unwrap();
 }
 
@@ -353,7 +348,6 @@ async fn recovery_reschedules_rate_limits_without_holding_an_upload_permit() {
     let mut limited = response(429, "{}");
     limited.retry_after = Some("120".into());
     first.send(limited).unwrap();
-    // Acquire readiness demonstrates the retry timer does not consume delivery capacity.
     let permit = permits.acquire().await.unwrap();
     drop(permit);
     let (_body, second) = observed.recv().await.unwrap();
@@ -845,7 +839,6 @@ fn oversized_cursor_records_fail_closed_with_bounded_reads() {
 }
 
 #[tokio::test(start_paused = true)]
-// Credential lookup must stay stable while synthetic background workers run.
 #[allow(clippy::await_holding_lock)]
 async fn replacement_at_capacity_reuses_a_slot_and_preserves_late_retirement() {
     let _env = env_lock();
@@ -921,7 +914,7 @@ async fn replacement_at_capacity_reuses_a_slot_and_preserves_late_retirement() {
         Some(vec![Arc::downgrade(&latest)]),
     )
     .await;
-    assert!(!complete); // Replacement owns its marker; the predecessor was recovered.
+    assert!(!complete);
     assert_eq!(sink.request_count(), 1);
     assert_eq!(
         read_agent_trace_outbox_entry(&fixture.agent_dir, &original_path),
@@ -990,7 +983,6 @@ async fn exhausted_recovery_retries_leave_the_sweep_incomplete() {
     enable_synthetic_fixture(&fixture);
     let path = fixture.write_session("exhausted-recovery.jsonl", "exhausted-recovery");
     mark_pending(&fixture.agent_dir, &path).unwrap();
-    // Three bounded sweep attempts each exhaust the transport retries.
     let sink = Arc::new(ScriptedTraceHttp::new(
         std::iter::repeat_n(Ok(response(503, "{}")), 12).collect(),
     ));
@@ -1014,7 +1006,6 @@ async fn exhausted_recovery_retries_leave_the_sweep_incomplete() {
 }
 
 #[tokio::test(start_paused = true)]
-// The env lock is held across awaits by design (env must stay stable).
 #[allow(clippy::await_holding_lock)]
 async fn a_credentialless_controller_retries_after_credentials_arrive() {
     let _env = env_lock();
@@ -1022,8 +1013,6 @@ async fn a_credentialless_controller_retries_after_credentials_arrive() {
     let fixture = Fixture::new();
     let mut settings = crate::settings::SettingsManager::create(&fixture.cwd, &fixture.agent_dir);
     settings.set_agent_traces_enabled(true).unwrap();
-    // Deliberately no auth.json yet: the delivery fails closed, and the live
-    // controller must schedule its own retry rather than park forever.
     let path = fixture.write_session("late-login.jsonl", "late-login");
     let c = controller(&fixture, &path, true);
     c.persisted(&path);
@@ -1038,8 +1027,6 @@ async fn a_credentialless_controller_retries_after_credentials_arrive() {
         sink,
         Some("http://synthetic.invalid".into()),
     ));
-    // Park so the controller really attempts at +1s against the missing
-    // credentials before any write makes one deliverable.
     tokio::time::sleep(MIN_INTERVAL + DEBOUNCE * 2).await;
     std::fs::write(
         fixture.agent_dir.join("auth.json"),
@@ -1061,15 +1048,12 @@ async fn a_settings_change_after_load_still_records_the_write_intent() {
     enable_synthetic_fixture(&fixture);
     let path = fixture.write_session("settings-race.jsonl", "settings-race");
     let c = controller(&fixture, &path, true);
-    // A concurrent project edit changes the settings metadata after the
-    // host captured its consent snapshot: removal is unambiguous.
     std::fs::remove_file(fixture.agent_dir.join("settings.json")).unwrap();
     c.persisted(&path);
     assert!(
         agent_trace_outbox_entry_path(&fixture.agent_dir, &path).exists(),
         "the write intent must stay durable across a concurrent settings edit"
     );
-    // The worker re-reads consent before delivery; restore the opted-in edit.
     let mut settings = crate::settings::SettingsManager::create(&fixture.cwd, &fixture.agent_dir);
     settings.set_agent_traces_enabled(true).unwrap();
     let (requests, mut observed) = tokio::sync::mpsc::unbounded_channel();
@@ -1093,7 +1077,6 @@ async fn a_settings_change_after_load_still_records_the_write_intent() {
 }
 
 #[tokio::test(start_paused = true)]
-// The env lock is held across awaits by design (env must stay stable).
 #[allow(clippy::await_holding_lock)]
 async fn missing_credentials_leave_the_sweep_incomplete_until_provided() {
     let _env = env_lock();
@@ -1101,7 +1084,6 @@ async fn missing_credentials_leave_the_sweep_incomplete_until_provided() {
     let fixture = Fixture::new();
     let mut settings = crate::settings::SettingsManager::create(&fixture.cwd, &fixture.agent_dir);
     settings.set_agent_traces_enabled(true).unwrap();
-    // Deliberately no auth.json yet: the upload must fail closed.
     let path = fixture.write_session("no-credentials.jsonl", "no-credentials");
     mark_pending(&fixture.agent_dir, &path).unwrap();
     let sink = Arc::new(ScriptedTraceHttp::new(vec![Ok(response(200, "{}"))]));
@@ -1140,7 +1122,6 @@ async fn missing_credentials_leave_the_sweep_incomplete_until_provided() {
 }
 
 #[tokio::test(start_paused = true)]
-// Keep credential lookup stable across injected background I/O failures.
 #[allow(clippy::await_holding_lock)]
 async fn transient_recovery_reads_rearm_and_deliver_after_restoration() {
     let _env = env_lock();
@@ -1243,7 +1224,6 @@ async fn terminal_invalid_records_and_headers_complete_without_network_or_rescan
 }
 
 #[tokio::test(start_paused = true)]
-// The env lock is held across awaits to keep credential lookup deterministic.
 #[allow(clippy::await_holding_lock)]
 async fn bounded_admission_preserves_retirement_and_delivers_on_readmission() {
     let _env = env_lock();
@@ -1274,7 +1254,6 @@ async fn bounded_admission_preserves_retirement_and_delivers_on_readmission() {
     run.state.store(2, Ordering::Release);
     recovered.insert(fixture.agent_dir.clone(), run);
     drop(hosts.pop().unwrap());
-    // Retirement cannot be discarded by foreground admission before replay sees it.
     assert!(!service.register(&candidate));
     let snapshot = service.controllers.lock().unwrap().clone();
     let retired = retain_live_recoveries(&mut recovered, &snapshot);
@@ -1296,7 +1275,6 @@ async fn bounded_admission_preserves_retirement_and_delivers_on_readmission() {
         sink,
         Some("http://synthetic.invalid".into()),
     ));
-    // Admission resumes the durable marker with no restart or fresh persist.
     let (_body, reply) = tokio::time::timeout(MIN_INTERVAL, observed.recv())
         .await
         .expect("readmitted controller must deliver existing intent")
@@ -1327,9 +1305,6 @@ async fn a_busy_delivery_lease_does_not_hold_upload_capacity() {
         sink.clone(),
         Some("http://synthetic.invalid".into()),
     ));
-    // The busy host's due (+1s) must strictly precede the free host's (+1.5s):
-    // startup re-persists each deadline from its own spawn instant, so the
-    // ordering is built from distinct spawn instants, never wake order.
     tokio::time::sleep(Duration::from_millis(500)).await;
     let free_host = controller(&fixture, &free, true);
     free_host.persisted(&free);
@@ -1339,8 +1314,6 @@ async fn a_busy_delivery_lease_does_not_hold_upload_capacity() {
         sink,
         Some("http://synthetic.invalid".into()),
     ));
-    // The busy host attempts the held lease at +1s and must release the shared
-    // permit while it waits, or the free host only delivers at its +2s retry.
     let (body, reply) =
         tokio::time::timeout(DEBOUNCE + Duration::from_millis(250), observed.recv())
             .await

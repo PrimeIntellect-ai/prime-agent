@@ -1,19 +1,10 @@
-//! Log-line parsing for the incident classifier (TS `parseIncidentLogLine` /
-//! `parseIncidentDaemonLogLine` and the `timestampToMs` helper).
-
 use super::IncidentLogEntry;
 use regex::Regex;
 use std::sync::LazyLock;
 
-/// `[<ISO>] supervisor: <msg>` or `[<ISO>] <msg>` (TS `parseIncidentDaemonLogLine`).
 static DAEMON_LINE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\[([^\]]+)\]\s*(.*)$").expect("valid daemon line pattern"));
 
-/// Parses the `Date.parse` subset the daemon emits: `YYYY-MM-DD` (UTC midnight), optionally
-/// followed
-/// by `[T ]HH:MM[:SS[.fff...]]` and a zone (`Z` or `±HH:MM` / `±HHMM`). A date-time without a zone
-/// parses as UTC - TS `Date.parse` would read the local zone there, but no daemon log line is
-/// emitted without one, and the incident window is UTC-end-to-end.
 pub fn timestamp_to_ms(ts: &str) -> Option<i64> {
     let ts = ts.trim();
     let mut rest = ts;
@@ -49,7 +40,6 @@ pub fn timestamp_to_ms(ts: &str) -> Option<i64> {
                 if digits.is_empty() {
                     return None;
                 }
-                // The digits are ASCII, so the char count is the byte length.
                 rest = &rest[fraction_digits..];
                 while digits.len() < 3 {
                     digits.push('0');
@@ -58,7 +48,7 @@ pub fn timestamp_to_ms(ts: &str) -> Option<i64> {
             }
         }
         if rest.is_empty() {
-            // No zone reads as UTC; every daemon timestamp carries `Z`.
+            // No zone reads as UTC.
         } else if rest == "Z" {
         } else {
             let sign = match rest.chars().next()? {
@@ -100,7 +90,6 @@ pub fn timestamp_to_ms(ts: &str) -> Option<i64> {
     )
 }
 
-/// Take exactly `len` ASCII digits off the front of `rest`.
 fn take_digits(rest: &mut &str, len: usize) -> Option<u32> {
     let bytes = rest.as_bytes();
     if bytes.len() < len || !bytes[..len].iter().all(u8::is_ascii_digit) {
@@ -111,8 +100,6 @@ fn take_digits(rest: &mut &str, len: usize) -> Option<u32> {
     Some(value)
 }
 
-/// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's
-/// `days_from_civil`); `None` for a date outside the i64 epoch-day range.
 fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
     let month = i64::from(month);
     let day = i64::from(day);
@@ -128,7 +115,6 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
     Some(era * 146_097 + doe - 719_468)
 }
 
-/// `(year, month, day)` for days since 1970-01-01 (Howard Hinnant's `civil_from_days`).
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -145,7 +131,6 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (year, month, day)
 }
 
-/// Parse one `agent.jsonl` line; malformed lines return `None` (TS `parseIncidentLogLine`).
 pub fn parse_incident_log_line(line: &str) -> Option<IncidentLogEntry> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -178,10 +163,6 @@ pub fn parse_incident_log_line(line: &str) -> Option<IncidentLogEntry> {
     })
 }
 
-/// The pid field accepts any integral JSON number; a non-integral one is not a pid sighting. Only
-/// whole JSON numbers reach the cast (fract filter); the saturating `as` is lenient for
-/// out-of-range
-/// pids.
 #[allow(clippy::cast_possible_truncation)]
 fn pid_number(value: &serde_json::Value) -> Option<i64> {
     value.as_i64().or_else(|| {
@@ -192,7 +173,6 @@ fn pid_number(value: &serde_json::Value) -> Option<i64> {
     })
 }
 
-/// Parse one per-daemon log line: `[<ISO>] supervisor: <msg>` or `[<ISO>] <msg>`.
 pub fn parse_incident_daemon_log_line(line: &str) -> Option<IncidentLogEntry> {
     let captures = DAEMON_LINE.captures(line.trim())?;
     let ts = captures.get(1)?.as_str();
@@ -235,14 +215,11 @@ mod tests {
             timestamp_to_ms("2026-09-10T20:00:00.000Z"),
             Some(1_789_070_400_000)
         );
-        // The motivating incident's window (the TS test's `Date.parse` ground truth).
         assert_eq!(
             timestamp_to_ms("2026-09-10T20:00:00Z"),
             Some(1_789_070_400_000)
         );
-        // Date-only is UTC midnight.
         assert_eq!(timestamp_to_ms("2026-09-10"), Some(1_788_998_400_000));
-        // Fractional seconds scale.
         assert_eq!(
             timestamp_to_ms("2026-09-10T20:00:00.7Z"),
             Some(1_789_070_400_700)
@@ -251,7 +228,6 @@ mod tests {
             timestamp_to_ms("2026-09-10T20:00:00.764Z"),
             Some(1_789_070_400_764)
         );
-        // A zone offset shifts.
         assert_eq!(
             timestamp_to_ms("2026-09-10T22:02+02:00"),
             Some(1_789_070_520_000)
@@ -260,7 +236,6 @@ mod tests {
             timestamp_to_ms("2026-09-10T22:02+0200"),
             Some(1_789_070_520_000)
         );
-        // Pre-epoch timestamps stay exact.
         assert_eq!(timestamp_to_ms("1969-12-31T23:59:59.999Z"), Some(-1));
 
         assert_eq!(timestamp_to_ms("not-a-timestamp"), None);

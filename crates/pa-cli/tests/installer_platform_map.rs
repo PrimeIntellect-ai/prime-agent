@@ -1,22 +1,8 @@
-//! The installer's platform map, pinned against the script's own text:
-//! the uname rows install-rust.sh resolves (the MSYS/Cygwin/MINGW Windows
-//! arm included) and the Windows contract install.ps1 serves. The map is
-//! the load-bearing seam the mission names — a user on an unsupported
-//! machine must see the honest refusal, and a Windows user (Git Bash,
-//! MSYS2, Cygwin) must land on the MSVC build's win32-x64 channel row.
-//!
-//! The detection block is EXTRACTED from install-rust.sh and driven through
-//! `sh` with a stubbed uname (the release-workflow test pattern: the real
-//! step code, fixture inputs), so the pin holds the shipped text, not a
-//! copy of it.
-
 #![cfg(unix)]
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-/// The repo root (crates/pa-cli -> crates -> root): install-rust.sh and
-/// install.ps1 live there.
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
@@ -25,8 +11,6 @@ fn repo_root() -> PathBuf {
         .expect("worktree root")
 }
 
-/// The script's platform-detection block, verbatim: from the uname reads
-/// through the `BINARY_NAME` if/else.
 fn platform_block(script: &str) -> String {
     let text =
         std::fs::read_to_string(repo_root().join(script)).expect("read the installer script");
@@ -39,9 +23,6 @@ fn platform_block(script: &str) -> String {
     text[start..fi_at + "\nfi".len()].to_string()
 }
 
-/// Drive the extracted block under `sh` with one fake uname pair; the
-/// harness stubs `die` (the full script's function) and prints the
-/// resolved map row.
 fn detect(os: &str, arch: &str) -> Output {
     let block = platform_block("install-rust.sh");
     let harness = format!(
@@ -72,9 +53,6 @@ fn map_row(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
-/// The five published platforms resolve to their channel rows; the Windows
-/// uname family (Git Bash, MSYS2, Cygwin) lands on the MSVC build with the
-/// `.exe` binary name.
 #[test]
 fn the_uname_map_resolves_the_published_platforms() {
     let cases = [
@@ -109,9 +87,6 @@ fn the_uname_map_resolves_the_published_platforms() {
     }
 }
 
-/// An unsupported machine gets the honest refusal: the full matrix — the
-/// MSVC build named — plus the Windows entry points, so the die tells the
-/// user exactly what ships.
 #[test]
 fn the_uname_map_refuses_unsupported_machines_with_the_matrix() {
     for (os, arch) in [
@@ -137,14 +112,9 @@ fn the_uname_map_refuses_unsupported_machines_with_the_matrix() {
     }
 }
 
-/// install.ps1's Windows contract: the win32-x64 channel row (the TS
-/// `NATIVE_PLATFORMS` spelling the manifest reader keeps), the ARM64
-/// refusal, and the two render lines the release pipeline's publish step
-/// stamps (the sed + grep contract in release.yml's promote job).
 #[test]
 fn install_ps1_carries_the_windows_contract() {
     let text = std::fs::read_to_string(repo_root().join("install.ps1")).expect("read install.ps1");
-    // The channel row.
     assert!(
         text.contains("$platform = 'win32-x64'"),
         "the ps1 serves win32-x64"
@@ -153,13 +123,10 @@ fn install_ps1_carries_the_windows_contract() {
         text.contains("prime-agent-$version-$platform.tar.gz"),
         "the ps1 validates the channel-named artifact row"
     );
-    // The arch refusal: an ARM64 Windows machine fails loudly.
     assert!(
         text.contains("PROCESSOR_ARCHITECTURE") && text.contains("build only"),
         "the ps1 refuses non-x86_64 machines loudly"
     );
-    // The publish render's stamp lines (release.yml's render_installer_ps1
-    // sed + grep targets): both must exist verbatim at line starts.
     assert!(
         text.contains("$DownloadBaseUrlDefault = '"),
         "the base-URL default line the publish stamps must exist"
@@ -168,35 +135,19 @@ fn install_ps1_carries_the_windows_contract() {
         text.contains("$ReleaseChannelDefault = '"),
         "the channel-default line the publish stamps must exist"
     );
-    // The same layout as install-rust.sh (share\prime-agent + bin):
-    // the two routes must interoperate on one install.
     assert!(
         text.contains("share\\prime-agent") && text.contains("prime-agent.exe"),
         "the ps1 publishes the same payload layout with the .exe name"
     );
-    // The marker write: the same ownership proof the sh installer writes
-    // (the update funnel's channel-stickiness read keys on its shape).
     assert!(
         text.contains("install-rust.sh channel"),
         "the ps1 writes the funnel-readable install marker"
     );
 }
 
-/// install.ps1's download discipline: Invoke-WebRequest under the default
-/// Progress/Verbose preferences leaks the raw .NET transfer records onto
-/// the caller's console (the progress bar and the "Writing web request /
-/// Writing request stream..." verbose chatter), and under `irm | iex` the
-/// script shares the caller's session - the operator's real-machine report
-/// (2026-10-06). The installer pins both preferences to `SilentlyContinue`
-/// around its download calls, prints its own one-line progress instead
-/// (the file name plus the size, install-rust.sh's discipline), and
-/// restores the caller's values after: the quiet zone is the download,
-/// never the session.
 #[test]
 fn install_ps1_pins_the_download_preferences_around_the_downloads() {
     let text = std::fs::read_to_string(repo_root().join("install.ps1")).expect("read install.ps1");
-    // The download block: the two staged file names through the checksum
-    // verify that follows it.
     let block_start = text
         .find("$tarball = Join-Path $download $expectedFile")
         .expect("the download block stages the tarball");
@@ -243,9 +194,6 @@ fn install_ps1_pins_the_download_preferences_around_the_downloads() {
             "the download block's discipline is ordered save -> pin -> download -> restore"
         );
     }
-    // The installer's own progress: the download's name before it starts,
-    // the name plus the size after it lands (install-rust.sh's
-    // step_start/step_ok "Downloaded <MB>" discipline).
     let download_at = positions[4];
     let announcing = block
         .find("Write-Host \"downloading $expectedFile\"")
@@ -260,12 +208,6 @@ fn install_ps1_pins_the_download_preferences_around_the_downloads() {
     );
 }
 
-/// The installer's console output is ASCII-only: the Windows console's
-/// default codepage renders non-ASCII bytes as mojibake (the operator's
-/// 2026-10-06 report: an em-dash printed as an a-circumflex), so every
-/// string the installer EMITS - Write-Host, Write-Warning, and Fail's
-/// thrown message - must be plain ASCII. The script's comments and the
-/// launcher files it writes are out of scope: neither lands on the console.
 #[test]
 fn install_ps1_emits_only_ascii_output() {
     let text = std::fs::read_to_string(repo_root().join("install.ps1")).expect("read install.ps1");
@@ -291,14 +233,6 @@ fn install_ps1_emits_only_ascii_output() {
     );
 }
 
-/// The post-install smoke test's DLL-not-found class must not lie: a
-/// launcher that fails --version with 0xC0000135 (`STATUS_DLL_NOT_FOUND`,
-/// exit -1073741515) never started its process - a runtime DLL the binary
-/// links is missing - so the venv-bootstrap claim ("the first run
-/// bootstraps the kernel venv, re-run it") would send the user chasing a
-/// bootstrap that cannot fix a missing DLL. With the static-runtime build
-/// the class should not occur at all; if it does, the message must say
-/// what actually happened.
 #[test]
 fn install_ps1_names_the_dll_not_found_failure_honestly() {
     let text = std::fs::read_to_string(repo_root().join("install.ps1")).expect("read install.ps1");
@@ -333,18 +267,6 @@ fn install_ps1_names_the_dll_not_found_failure_honestly() {
     );
 }
 
-/// install.ps1's PATH parity (the operator's smoothness ask, 2026-10-06):
-/// a Linux box almost always carries ~/.local/bin on PATH already, so the
-/// sh installer only prints a profile note - but a Windows box has no
-/// %USERPROFILE%\\.local\\bin, and a printed-only note leaves the fresh
-/// install unusable until the user edits their environment by hand.
-/// Windows HAS a canonical user-PATH setting (the registry's User scope,
-/// no admin needed), so the installer ADDS the launcher's bin dir there
-/// itself: idempotent (appended only when the entry is absent, never
-/// duplicated), mirrored into the CURRENT session so `prime-agent` works
-/// in the same console immediately, and the printed hint says a NEW
-/// terminal gets it automatically instead of telling the user to go edit
-/// the registry by hand.
 #[test]
 fn install_ps1_adds_bin_to_the_user_path_and_the_session_path() {
     let text = std::fs::read_to_string(repo_root().join("install.ps1")).expect("read install.ps1");
@@ -414,32 +336,19 @@ fn install_ps1_adds_bin_to_the_user_path_and_the_session_path() {
             "the PATH add's discipline is session first, then the durable user write: {markers:?}"
         );
     }
-    // The printed note never tells the user to edit their own PATH by hand
-    // anymore: the installer did it.
     assert!(
         !section.contains("add it for the prime-agent command"),
         "the PATH note must not tell the user to edit their own PATH by hand"
     );
-    // The flattened write route is gone: SetEnvironmentVariable turns a
-    // REG_EXPAND_SZ Path into plain REG_SZ with this run's expansion frozen
-    // in (the macroscope finding: %JAVA_HOME%-style entries stop following
-    // their variables).
     assert!(
         !section.contains("[Environment]::SetEnvironmentVariable('Path'"),
         "the user PATH write must preserve the registry value's kind (never the flattening SetEnvironmentVariable route)"
     );
-    // The durable add is best-effort (the macroscope finding): the session
-    // PATH already works and the payload is published, so a registry
-    // failure must degrade to the honest manual note - never abort the
-    // finished install.
     assert!(
         section.contains("could not persist the PATH entry to the user environment")
             && section.contains("put this entry on the user PATH"),
         "a registry failure in the PATH add must degrade to the honest manual note instead of failing the install"
     );
-    // The broadcast reflects ANY append (the reviewer's finding): the flag
-    // initializes before the loop and never resets - a later no-op
-    // iteration must not suppress the WM_SETTINGCHANGE of an earlier one.
     let flag_at = section
         .find("$pathAdded = $false")
         .expect("the any-append flag exists");
@@ -456,12 +365,6 @@ fn install_ps1_adds_bin_to_the_user_path_and_the_session_path() {
     );
 }
 
-/// install-rust.sh's uv target honors the same knob install.ps1 does (the
-/// reviewer's finding: BOTH e2e routes must be isolatable - the sh route's
-/// Git Bash run would otherwise still write the shared ~/.local/bin): the
-/// operator-set dir wins, the Windows C:\ spelling normalizes through
-/// cygpath exactly like `PRIME_AGENT_RUST_PREFIX`, and the knob is
-/// documented in the header's Configuration block.
 #[test]
 fn install_rust_sh_honors_the_uv_bin_dir_knob() {
     let text =
@@ -567,20 +470,9 @@ fn install_rust_sh_honors_the_uv_bin_dir_knob() {
     );
 }
 
-/// The install ledger + the streaming download (the operator's
-/// flow-parity ask, 2026-10-06): install-rust.sh runs a real progress UI -
-/// `step_ok` / `step_fail` lines plus a download bar fed by the fetched
-/// bytes - while the ps1's download was one silent web-cmdlet call. The
-/// ps1's mirror, as far as PowerShell sensibly allows: an ASCII step
-/// ledger around the phases, and the payload streams through a
-/// `HttpClient` copy loop that repaints one short line in place (the
-/// file's name, the landed bytes, the percent) with three attempts - the
-/// .NET transfer records stay silent the whole time (the download-block
-/// pins test covers the silencing).
 #[test]
 fn install_ps1_runs_a_step_ledger_and_its_own_download_progress() {
     let text = std::fs::read_to_string(repo_root().join("install.ps1")).expect("read install.ps1");
-    // The ledger functions exist.
     assert!(
         text.contains("function Step-Ok"),
         "the installer must define Step-Ok (install-rust.sh's step_ok)"
@@ -589,9 +481,6 @@ fn install_ps1_runs_a_step_ledger_and_its_own_download_progress() {
         text.contains("function Step-Fail"),
         "the installer must define Step-Fail (install-rust.sh's step_fail)"
     );
-    // The streaming helper: a `HttpClient` copy loop with the installer's
-    // own in-place progress line and the sh installer's three-attempt
-    // retry.
     let helper_start = text
         .find("function Save-Release")
         .expect("the streaming download helper must exist");
@@ -617,8 +506,6 @@ fn install_ps1_runs_a_step_ledger_and_its_own_download_progress() {
         helper.contains("attempt"),
         "the helper retries like the sh installer's fetch (three attempts)"
     );
-    // The payload download goes through the helper; the raw web cmdlet for
-    // the payload is gone.
     let block_start = text
         .find("$tarball = Join-Path $download $expectedFile")
         .expect("the download block stages the tarball");
@@ -636,7 +523,6 @@ fn install_ps1_runs_a_step_ledger_and_its_own_download_progress() {
         !block.contains("Invoke-WebRequest -Uri \"$baseUrl/$releasePrefix/$expectedFile\""),
         "the payload download must not be the noisy web cmdlet anymore"
     );
-    // The ledger marks the phases (install-rust.sh's step_ok lines).
     for (phase, marker) in [
         ("checksum", "Step-Ok 'checksum verified'"),
         ("extract", "Step-Ok 'extracted'"),
@@ -651,18 +537,6 @@ fn install_ps1_runs_a_step_ledger_and_its_own_download_progress() {
     }
 }
 
-/// The uv parity (the operator's ask, 2026-10-06): install-rust.sh INSTALLS
-/// uv when it is missing (the astral one-liner with the destination
-/// passed explicitly via `UV_INSTALL_DIR`, the fetch and the script run
-/// checked SEPARATELY so a dead network cannot masquerade as success) and
-/// then pre-warms the kernel (`prime-agent --prime-agent-bootstrap`); the
-/// ps1 only printed a note. The ps1 mirrors the whole flow: the astral
-/// installer is FETCHED (into a file, checked non-empty), RUN with
-/// `UV_INSTALL_DIR` set explicitly, and its verdict is never trusted - the
-/// `uv.exe` FILE decides; the uv bin dir rides the session PATH
-/// (install-rust.sh's pre-warm PATH fix), and a failure degrades to the
-/// honest note plus the exact manual command (the sh installer's
-/// note/todo shape).
 #[test]
 fn install_ps1_installs_uv_like_the_linux_installer() {
     let text = std::fs::read_to_string(repo_root().join("install.ps1")).expect("read install.ps1");
@@ -733,7 +607,6 @@ fn install_ps1_installs_uv_like_the_linux_installer() {
             "the uv flow's discipline is fetch, then run, then verify by the file: {markers:?}"
         );
     }
-    // The pre-warm itself and the honest fallbacks.
     assert!(
         section.contains("--prime-agent-bootstrap"),
         "the pre-warm still runs the kernel bootstrap"
@@ -748,13 +621,6 @@ fn install_ps1_installs_uv_like_the_linux_installer() {
     );
 }
 
-/// The uv target knob validates EARLY and FULLY QUALIFIED (the reviewer's
-/// findings): the check runs with the other knobs, BEFORE the daemon stop,
-/// the payload publish, and the launcher swap (a late refusal would leave
-/// a half-applied install the catch cannot roll back), and it demands a
-/// drive-based or UNC path - a rooted-only check accepts drive-relative
-/// spellings like C:uv-bin that resolve against the CURRENT directory in
-/// later shells.
 #[test]
 fn install_ps1_validates_the_uv_knob_before_any_side_effect() {
     let text = std::fs::read_to_string(repo_root().join("install.ps1")).expect("read install.ps1");
@@ -786,15 +652,6 @@ fn install_ps1_validates_the_uv_knob_before_any_side_effect() {
     );
 }
 
-/// The Windows install e2e must exercise the SHIPPED link mode (the
-/// reviewer's pre-bar finding): the harness builds its own artifact, so a
-/// plain `cargo build --release` there produces the DYNAMIC binary the
-/// workflow stopped shipping - and the runner image carries the VC
-/// runtime, so that smoke passes even on a machine that would never run
-/// the shipped one. The e2e builds with the workflow's step-scoped
-/// `crt-static` flag, rejects any vcruntime import in the built PE (the
-/// stock-box 0xC0000135 regression guard), gates on the uv install the
-/// ps1 route promises, and restores the User PATH it dirtied.
 #[test]
 fn windows_install_e2e_builds_the_shipped_link_mode() {
     let harness = std::fs::read_to_string(
@@ -822,14 +679,6 @@ fn windows_install_e2e_builds_the_shipped_link_mode() {
     );
 }
 
-/// The harnesses' User PATH cleanup strips ONLY the entries the test itself
-/// added (the macroscope finding): restoring a whole stale snapshot would
-/// clobber any PATH change made outside the test while it ran, and the
-/// flatten-on-write [Environment] route would destroy the registry value's
-/// `REG_EXPAND_SZ` kind. Each harness reads the RAW value with its kind,
-/// drops only the entries under its own scratch dir, and writes back with
-/// the kind preserved - a Path the test created from nothing is deleted
-/// again; a Path untouched by the test is not rewritten at all.
 #[test]
 fn windows_e2e_harnesses_strip_only_their_own_path_entries() {
     for harness_name in [
@@ -874,15 +723,6 @@ fn windows_e2e_harnesses_strip_only_their_own_path_entries() {
     }
 }
 
-/// Save-Release's body copy must survive a stalled body (the macroscope
-/// finding): `HttpClient.Timeout` under `ResponseHeadersRead` bounds only the
-/// wait for the headers, so a server that answers the headers and then
-/// parks the tarball body would hang the synchronous `$stream.Read` loop
-/// forever - the three-attempt retry the helper promises never gets its
-/// chance. Each chunk read is a bounded task: a body that delivers nothing
-/// within the stall window throws and takes the retry path, while a
-/// slow-but-flowing body never trips it (a read returns as soon as data
-/// arrives, the window restarts per chunk).
 #[test]
 fn install_ps1_download_survives_a_stalled_body() {
     let text = std::fs::read_to_string(repo_root().join("install.ps1")).expect("read install.ps1");
@@ -922,15 +762,6 @@ fn install_ps1_download_survives_a_stalled_body() {
     }
 }
 
-/// The pre-warm's PATH fix must not shadow a working uv (the macroscope
-/// finding) and must make the uv the installer ACTUALLY knows about
-/// findable (the reviewer's finding): the product's `ensure_uv` searches
-/// PATH and `~/.local/bin/uv(.exe)` - it does NOT know the
-/// `PRIME_AGENT_UV_BIN_DIR` target - so the prepend serves the uv THIS
-/// RUN installed or found at the target when nothing usable is on PATH,
-/// while a working PATH uv is never shadowed (a stale target file cannot
-/// displace it) and a uv at the canonical `~/.local/bin` needs no prepend
-/// (`ensure_uv` finds it by itself).
 #[test]
 fn install_ps1_does_not_shadow_a_working_uv() {
     let text = std::fs::read_to_string(repo_root().join("install.ps1")).expect("read install.ps1");
@@ -955,18 +786,6 @@ fn install_ps1_does_not_shadow_a_working_uv() {
     );
 }
 
-/// The fetched uv installer's path rides the child invocation as DATA (the
-/// macroscope finding): `$download` lives under the caller's TEMP, and a
-/// user profile whose path carries an apostrophe (an O'Brien-style Windows
-/// account) breaks the single-quoted literal the child script embedded -
-/// the child exits with a parse error, the install is skipped, and the
-/// kernel pre-warm is left undone on a machine that has everything but
-/// the apostrophe. The path never rides the command line (host parsing of
-/// extra arguments after `-EncodedCommand` is version-dependent) nor the
-/// script text: the parent hands it over through the environment (the
-/// same handoff the block runs `UV_INSTALL_DIR` through, with the caller's
-/// value saved and restored) and the child reads the variable - no
-/// PowerShell parsing of the path happens at any version.
 #[test]
 fn install_ps1_passes_the_uv_installer_path_as_process_data() {
     let text = std::fs::read_to_string(repo_root().join("install.ps1")).expect("read install.ps1");
@@ -1010,16 +829,6 @@ fn install_ps1_passes_the_uv_installer_path_as_process_data() {
     );
 }
 
-/// The Windows e2e harnesses ISOLATE the uv install (the macroscope and
-/// reviewer findings): ownership of a file in the SHARED ~/.local/bin can
-/// never be proven airtightly (a transcript's uv-branch line proves an
-/// attempt, not the landing; a concurrent external install races the
-/// attribution) - so the harnesses never touch the shared dir at all:
-/// both installers honor the `PRIME_AGENT_UV_BIN_DIR` knob and the
-/// harnesses point it at their own scratch dir, with the caller's value
-/// saved and restored. The cleanup has no uv work left to do, and the
-/// user's ~/.local/bin is referenced only by the read-only pre-state
-/// check.
 #[test]
 fn windows_e2e_harnesses_isolate_the_uv_install() {
     for harness_name in [
@@ -1042,8 +851,6 @@ fn windows_e2e_harnesses_isolate_the_uv_install() {
                 && harness.contains("$env:PRIME_AGENT_UV_BIN_DIR = $callerUvBinDir"),
             "{harness_name} must save and restore the caller's PRIME_AGENT_UV_BIN_DIR like the other override knobs"
         );
-        // The cleanup finally must never touch the user's uv binaries at
-        // all: no snapshot, no restore, no delete, no ownership guess.
         let finally_at = harness
             .rfind("} finally {")
             .expect("the cleanup finally exists");
@@ -1058,13 +865,6 @@ fn windows_e2e_harnesses_isolate_the_uv_install() {
     }
 }
 
-/// The uv parity gate runs against the fresh-runner contract it asserts
-/// (the cursor finding): install.ps1 skips its uv branch when the machine
-/// already answers `uv` - by design - so demanding the install on a box
-/// that had uv before the test ran fails the gate without the installer
-/// being wrong. The harness records the pre-state first, and the gate
-/// throws only for a box that had no uv in either place install.ps1
-/// looks.
 #[test]
 fn windows_install_e2e_gates_the_uv_install_on_a_fresh_runner() {
     let harness = std::fs::read_to_string(
@@ -1084,18 +884,12 @@ fn windows_install_e2e_gates_the_uv_install_on_a_fresh_runner() {
         harness.contains("$uvExePath = Join-Path (Join-Path $scratch 'uv-bin') 'uv.exe'"),
         "the gate must check the ISOLATED uv target (the harness steers both installers at its scratch dir)"
     );
-    // The transcript capture: the evidence for both the contract gate and
-    // the cleanup's ownership tracking.
     assert!(
         harness.contains(
             "$ps1Lines = @(& pwsh -File (Join-Path $repo 'install.ps1') 2>&1 | ForEach-Object { \"$_\" })"
         ),
         "the harness must capture the ps1 route's transcript (the uv gate's evidence)"
     );
-    // The gate asserts the CONTRACT, never astral.sh availability: either
-    // uv.exe landed (the online path), or the transcript carries the honest
-    // degradation note (offline is a supported state of the best-effort
-    // branch - the install.ps1 flow treats it as non-fatal by design).
     assert!(
         harness.contains("if (-not $uvWasOnPath -and -not $uvLanded -and -not $degradedHonestly) {"),
         "the uv gate must demand the online install OR the honest degradation, never astral.sh luck"
@@ -1110,14 +904,6 @@ fn windows_install_e2e_gates_the_uv_install_on_a_fresh_runner() {
     );
 }
 
-/// The harnesses keep the kernel pre-warm's writes out of the real user
-/// profile (the cursor finding): the bootstrap venv, uv's cache, and uv's
-/// downloaded pythons all default into the profile, and the pre-warm runs
-/// as part of the install the harness drives. Each harness steers all
-/// three into its scratch dir through the product's own override knobs
-/// and clears them again in cleanup, so the e2e touches the real profile
-/// only through the User PATH registry value and the uv binaries (both
-/// snapshotted and restored).
 #[test]
 fn windows_e2e_harnesses_keep_the_kernel_prewarm_writes_in_scratch() {
     for harness_name in [

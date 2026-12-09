@@ -1,8 +1,3 @@
-//! The Codex login's localhost callback server on the app
-//! registration's redirect port. Only a matching redirect settles the
-//! login. A bind failure is not an error: the dead server's wait
-//! settles empty and the login continues on the manual paste.
-
 use std::sync::Arc;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -12,8 +7,6 @@ use super::query_param;
 
 pub(crate) const CALLBACK_HOST_ENV: &str = "PI_OAUTH_CALLBACK_HOST";
 
-/// The registered redirect port (the registration's, not a scan
-/// range).
 const CALLBACK_PORT: u16 = 1455;
 const CALLBACK_PATH: &str = "/auth/callback";
 
@@ -22,8 +15,6 @@ pub struct CallbackCode {
     pub code: String,
 }
 
-/// Settled once per login; the first settle wins.
-// Two states: outer None = unsettled, inner None = settled-empty (cancelled).
 #[allow(clippy::option_option)]
 #[derive(Default)]
 struct CallbackShared {
@@ -45,11 +36,6 @@ impl CallbackShared {
     }
 }
 
-/// A running callback server; the `None` slot is the never-bound
-/// server, whose wait settles empty immediately.
-///
-/// Dropping aborts the accept loop, releasing the port — a settled
-/// or cancelled login never wedges the registered port.
 pub struct CodexCallbackServer {
     shared: Option<Arc<CallbackShared>>,
     port: Option<u16>,
@@ -65,8 +51,6 @@ impl Drop for CodexCallbackServer {
 }
 
 impl CodexCallbackServer {
-    /// Bind the registered redirect port; a bind failure leaves the
-    /// dead server.
     pub async fn start(state: &str) -> Self {
         let host = std::env::var(CALLBACK_HOST_ENV).unwrap_or_else(|_| "127.0.0.1".to_string());
         Self::bind(&host, CALLBACK_PORT, state)
@@ -106,8 +90,6 @@ impl CodexCallbackServer {
         })
     }
 
-    /// The never-bound server: its wait settles empty (the manual
-    /// paste is the remaining path).
     #[must_use]
     pub fn dead() -> Self {
         CodexCallbackServer {
@@ -117,24 +99,18 @@ impl CodexCallbackServer {
         }
     }
 
-    /// Stop the accept loop and return once its listener is closed: the registered port is free
-    /// when this returns, so an immediate retry binds it. Dropping only schedules that release.
     pub(crate) async fn shutdown(mut self) {
         if let Some(task) = self.task.take() {
             task.abort();
-            // An aborted task's join resolves after its future, and so the listener, is dropped;
-            // the cancellation error is the abort itself.
             let _ = task.await;
         }
     }
 
-    /// The bound port (`None` on the dead server).
     #[must_use]
     pub fn port(&self) -> Option<u16> {
         self.port
     }
 
-    /// The code, or `None` when the wait was cancelled.
     pub async fn wait_for_code(&self) -> Option<CallbackCode> {
         let shared = self.shared.as_ref()?;
         loop {
@@ -145,7 +121,6 @@ impl CodexCallbackServer {
         }
     }
 
-    /// Settle the waiter with `None`.
     pub async fn cancel(&self) {
         if let Some(shared) = &self.shared {
             shared.settle(None).await;
@@ -153,8 +128,6 @@ impl CodexCallbackServer {
     }
 }
 
-/// One browser request: read it, answer it, settle the login only on
-/// a matching redirect.
 async fn serve_callback(mut stream: tokio::net::TcpStream, shared: &CallbackShared, state: &str) {
     let Some(request) = read_request_head(&mut stream).await else {
         let _ = write_response(
@@ -214,8 +187,6 @@ async fn serve_callback(mut stream: tokio::net::TcpStream, shared: &CallbackShar
     }
 }
 
-/// Read one request head, accumulating until the closing blank line
-/// (a request split across reads stays complete).
 async fn read_request_head(stream: &mut tokio::net::TcpStream) -> Option<String> {
     let mut head = Vec::with_capacity(1024);
     let mut buffer = [0u8; 8192];
@@ -224,8 +195,6 @@ async fn read_request_head(stream: &mut tokio::net::TcpStream) -> Option<String>
             return Some(String::from_utf8_lossy(&head).to_string());
         }
         if head.len() >= buffer.len() {
-            // An oversized head: parse what arrived; the route checks
-            // reject it.
             return Some(String::from_utf8_lossy(&head).to_string());
         }
         let read = stream.read(&mut buffer).await.ok()?;
@@ -265,8 +234,6 @@ fn escape_html(value: &str) -> String {
     out
 }
 
-/// The callback pages: a dark minimal page carrying the login's
-/// outcome; the TS flow's wording rides the messages.
 fn render_page(title: &str, message: &str) -> String {
     format!(
         r#"<!doctype html>
@@ -341,9 +308,6 @@ mod tests {
         response
     }
 
-    /// The missed-notification regression: a settle landing between the wait's empty-slot check and
-    /// its `notified` registration still wakes (the `notify_one` permit). A `notify_waiters` settle
-    /// would hang here.
     #[tokio::test]
     async fn a_settle_in_the_registration_window_still_wakes() {
         let server = CodexCallbackServer::bind("127.0.0.1", 0, "the-state")
@@ -353,8 +317,6 @@ mod tests {
             .shared
             .as_ref()
             .expect("a bound server carries its shared slot");
-        // The race window staged exactly: the slot check ran (empty), the `notified` future exists
-        // but has not registered, and the settle lands in that window.
         let notified = shared.notify.notified();
         assert!(
             shared.result.lock().await.is_none(),
@@ -368,8 +330,6 @@ mod tests {
         assert_eq!(settled, Some(None));
     }
 
-    /// The fragmentation regression: a request split across reads
-    /// stays complete.
     #[tokio::test]
     async fn a_request_split_across_reads_parses() {
         let (server, port) = live("the-state").await;
@@ -412,8 +372,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_non_matching_request_answers_and_keeps_waiting() {
-        // (path, status line, page text): a state mismatch, a missing
-        // code and an unknown route never settle the login.
         let cases = [
             (
                 "/auth/callback?code=c&state=other",
@@ -437,7 +395,6 @@ mod tests {
             assert!(response.starts_with(status), "{response}");
             assert!(response.contains(text), "{response}");
         }
-        // No request settled the login; cancellation does.
         server.cancel().await;
         assert_eq!(server.wait_for_code().await, None);
     }
@@ -461,8 +418,6 @@ mod tests {
     #[test]
     fn the_pages_escape_their_text() {
         let page = error_page("<script>&\"'</script>");
-        // The payload renders fully entity-encoded, never as raw
-        // markup.
         assert!(
             page.contains("&lt;script&gt;&amp;&quot;&#39;&lt;/script&gt;"),
             "{page}"

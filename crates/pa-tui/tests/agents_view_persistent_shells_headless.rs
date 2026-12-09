@@ -1,6 +1,3 @@
-//! Headless e2e for the agents view's machine-wide persistent shells against a mock daemon: the
-//! kill commands a stop sends from the orphans' Bash list and from Ctrl+X on a `Persistent shells`
-//! row, and a late kill failure staying on its own shell.
 #![cfg(unix)]
 
 mod support;
@@ -16,7 +13,6 @@ use serde_json::{json, Value};
 
 use support::{read_line, respond, respond_failure, view_options, write_json};
 
-// Headless mouse tracking is process-global; all plans in this binary serialize.
 static RUN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn shell(id: &str, command: &str, session_id: &str, status: &str) -> Value {
@@ -24,10 +20,6 @@ fn shell(id: &str, command: &str, session_id: &str, status: &str) -> Value {
             "durationMs": 12_400, "status": status, "persistent": true, "sessionId": session_id })
 }
 
-/// Serves the roster (one live session, `release prep`), an empty saved catalog, and three shells:
-/// `build-watch` assigned to the live session, the orphans `long-job` and `orphan-watch` to deleted
-/// ones. A kill finishes the shell in later lists (`long-job`'s kill fails late, delivered with
-/// `orphan-watch`'s next output read); returns the killed shell ids.
 fn serve(listener: &UnixListener) -> Vec<String> {
     let (stream, _) = listener.accept().expect("accept view connection");
     stream
@@ -86,8 +78,6 @@ fn serve(listener: &UnixListener) -> Vec<String> {
                 ] })
             }
             "tail_persistent_shell" => {
-                // Deliver the old shell's error only once another shell's
-                // pane has opened and requested its output.
                 if command["shellId"] == "o" {
                     if let Some(kill_id) = pending_kill_failure.take() {
                         respond_failure(
@@ -118,7 +108,6 @@ fn serve(listener: &UnixListener) -> Vec<String> {
     }
 }
 
-/// Run one headless plan against the mock; returns the outcome and the killed shell ids.
 async fn run_plan(steps: Vec<AgentsStep>) -> (AgentsViewOutcome, Vec<String>) {
     let _guard = RUN_LOCK.lock().await;
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -230,8 +219,6 @@ async fn ctrl_x_on_a_shell_row_stops_it_and_its_finished_row_leaves_the_list() {
     );
 }
 
-/// A session opened from its shell row returns onto that row: the handoff carries the shells list,
-/// so the returning view's first frame already lists the shell the selection restores onto.
 #[tokio::test]
 async fn a_return_from_a_shells_session_restores_the_shell_row() {
     let _guard = RUN_LOCK.lock().await;

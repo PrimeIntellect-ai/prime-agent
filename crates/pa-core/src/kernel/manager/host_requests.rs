@@ -1,15 +1,9 @@
-//! Host request handling: execute-side requests answered by the host
-//! (harness/goal/etc.) and their settle/exit waits.
-
 use super::{
     anyhow, json, lock, Arc, Duration, HostRequestPayload, Inner, Value, END_TURN_REQUEST_TYPE,
     MAX_HANDLED_HOST_REQUEST_IDS,
 };
 
 impl Inner {
-    /// Dispatch one typed request from kernel code and reply over the
-    /// protocol: the manager answers `rlm.end_turn` itself, registered
-    /// handlers answer the rest, and unhandled requests answer with an error.
     pub(crate) fn start_host_request(self: &Arc<Self>, request_id: &str, data: Value) {
         {
             let mut g = lock(&self.guarded);
@@ -48,7 +42,6 @@ impl Inner {
             }
         });
         let mut g = lock(&self.guarded);
-        // Completed task handles are dropped so the inflight set stays bounded.
         g.host_inflight.retain(|handle| !handle.is_finished());
         g.host_inflight.push(task);
     }
@@ -98,7 +91,6 @@ impl Inner {
         handler(HostRequestPayload { data: data.clone() }).await
     }
 
-    /// Wait (bounded) for the in-flight host request tasks to settle.
     pub(crate) async fn wait_for_host_requests_to_settle(
         &self,
         tasks: Vec<tokio::task::JoinHandle<()>>,

@@ -1,7 +1,3 @@
-//! The stale-lease-release e2e: a worker the supervisor revives at boot must
-//! stay supervised through the process it spawned - never through the dead
-//! pre-restart pid its descriptor carried - and the exhausted-failure
-//! give-up must release the session hold.
 #![cfg(target_os = "linux")]
 
 use std::io::{BufRead, BufReader, Write};
@@ -25,10 +21,6 @@ impl Drop for Daemon {
     }
 }
 
-/// A supervisor with a LONG supervisor-lost window: the harness default 15s
-/// would let an orphaned worker self-exit against a dead socket on its own.
-// The timeout panic path cannot wait on the child; the test process exits
-// immediately afterwards, reaping it.
 #[allow(clippy::zombie_processes)]
 fn spawn_supervisor(socket: &Path, agent_dir: &Path) -> Daemon {
     let mut command = Command::new(env!("CARGO_BIN_EXE_pa-daemon"));
@@ -58,8 +50,6 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path) -> Daemon {
     }
 }
 
-/// Liveness that ignores zombies (a re-parented child nobody reaps keeps its
-/// /proc entry until the status is collected).
 fn process_alive(pid: u32) -> bool {
     let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
         return false;
@@ -71,8 +61,6 @@ fn process_alive(pid: u32) -> bool {
     !state.starts_with('Z') && !state.starts_with('X')
 }
 
-/// SIGKILL by pid (the target is a worker process the test does not own
-/// as a `std` child).
 fn kill_hard(pid: u32) {
     let status = std::process::Command::new("kill")
         .arg("-9")
@@ -127,8 +115,6 @@ fn await_log_line(socket: &Path, agent_dir: &Path, needle: &str, budget: Duratio
     }
 }
 
-/// The give-up storm window: a fixed sleep makes the test observe the
-/// failure cascade without depending on its exact pacing.
 fn log_settles_without(socket: &Path, agent_dir: &Path, needle: &str, budget: Duration) {
     std::thread::sleep(budget);
     assert!(
@@ -269,8 +255,6 @@ fn descriptor_path(agent_dir: &Path, socket: &Path, session_id: &str) -> PathBuf
     pa_daemon::descriptor::descriptor_dir(agent_dir, socket).join(format!("{session_id}.json"))
 }
 
-/// The create response's `id` is the ACTIVE session id; the file on disk
-/// is named by the durable session UUID.
 fn session_file_of(agent_dir: &Path, socket: &Path, session_id: &str) -> PathBuf {
     let descriptor = std::fs::read_to_string(descriptor_path(agent_dir, socket, session_id))
         .expect("descriptor");
@@ -283,7 +267,6 @@ fn session_file_of(agent_dir: &Path, socket: &Path, session_id: &str) -> PathBuf
     )
 }
 
-/// Every relaunched epoch of one id binds the same path.
 fn worker_socket_of(agent_dir: &Path, socket: &Path, session_id: &str) -> PathBuf {
     let descriptor = std::fs::read_to_string(descriptor_path(agent_dir, socket, session_id))
         .expect("descriptor");
@@ -296,9 +279,6 @@ fn worker_socket_of(agent_dir: &Path, socket: &Path, session_id: &str) -> PathBu
     )
 }
 
-/// A relaunched worker counts as up only once its endpoint accepts
-/// connections. A kill fired mid-boot would burn the daemon's whole 30s
-/// connect budget per cycle, so the crash loop paces its kills on this probe.
 fn worker_serving(socket_path: &Path) -> bool {
     UnixStream::connect(socket_path).is_ok()
 }
@@ -324,8 +304,6 @@ fn open_session_command(
     )
 }
 
-/// Kill -9 the supervisor and the worker: only a hard kill skips the
-/// settle, leaving the fresh `busy` journal record the boot revival keys on.
 fn crash_daemon_and_worker(daemon: &mut Daemon, worker_pid: u32) {
     daemon.child.kill().expect("kill -9 supervisor");
     let _ = daemon.child.wait();
@@ -354,7 +332,6 @@ fn the_revived_worker_stays_supervised_and_the_session_reopens() {
 
     crash_daemon_and_worker(&mut daemon, worker_pid);
 
-    // The new daemon on the SAME socket: its adoption revives the dead worker.
     let _daemon2 = spawn_supervisor(&socket, &agent_dir);
     await_log_line(
         &socket,
@@ -363,8 +340,6 @@ fn the_revived_worker_stays_supervised_and_the_session_reopens() {
         Duration::from_secs(20),
     );
 
-    // The buggy monitor's whole backoff ladder plus restarts ran inside
-    // this budget; a supervised revival logs nothing of the kind.
     log_settles_without(
         &socket,
         &agent_dir,
@@ -410,10 +385,6 @@ fn a_worker_that_fails_to_death_releases_the_session_hold() {
         create_session(&mut client, dir.path(), &sessions_dir, supervisor_pid);
     let session_file = session_file_of(&agent_dir, &socket, &session_id);
 
-    // Kill the worker each time it comes back up until the cap gives up.
-    // A kill must land AFTER the relaunch's create replay settles (~1s
-    // after the socket binds): a worker dying mid-replay parks the
-    // relaunch on the create route's 600s budget instead of the backoff ladder.
     let worker_socket = worker_socket_of(&agent_dir, &socket, &session_id);
     let give_up = format!("session worker {session_id} failed after 6 consecutive failures");
     let replay_grace = Duration::from_secs(4);
@@ -439,11 +410,8 @@ fn a_worker_that_fails_to_death_releases_the_session_hold() {
         std::thread::sleep(Duration::from_millis(200));
     }
 
-    // Let the give-up settle (nothing live left of the id) before the reopen.
     std::thread::sleep(Duration::from_secs(2));
 
-    // No resident serves the file (the id was abandoned): the dead holder's
-    // lease self-heals through the stale-owner reclaim.
     let reopen_script = write_script(dir.path(), "script-reopen.json", &["turn-reopen"]);
     let mut client2 = Client::connect(&socket);
     let (reopen_id, reopen_command) = open_session_command(
@@ -475,9 +443,6 @@ fn the_give_up_sweep_reaps_a_live_leftover_of_the_abandoned_id() {
     let (session_id, worker_pid) =
         create_session(&mut client, dir.path(), &sessions_dir, supervisor_pid);
 
-    // A real product worker process whose active-session env names the
-    // session's worker id; it fails registration (an unknown token) and
-    // parks in the registration backoff - a process the supervisor lost track of.
     let mut fake = Command::new(env!("CARGO_BIN_EXE_pa-daemon"))
         .arg("worker")
         .env(pa_daemon::worker::WORKER_ROLE_ENV, "1")
@@ -528,8 +493,6 @@ fn the_give_up_sweep_reaps_a_live_leftover_of_the_abandoned_id() {
         "the leftover must not be a child the supervisor watches"
     );
 
-    // The crash loop to the give-up cap: kills pace on a serving grace
-    // past the replay window (see the fails-to-death test).
     let worker_socket = worker_socket_of(&agent_dir, &socket, &session_id);
     kill_hard(worker_pid);
     let give_up = format!("session worker {session_id} failed after 6 consecutive failures");

@@ -1,5 +1,3 @@
-//! `OpenAI` Completions request params assembly.
-
 use std::collections::HashMap;
 
 use serde_json::{json, Map, Value};
@@ -240,7 +238,6 @@ fn apply_anthropic_cache_control(
     params: &mut Map<String, Value>,
     cache_control: &OpenAICompatCacheControl,
 ) {
-    // Last tool.
     if let Some(tools) = params
         .get_mut("tools")
         .and_then(|value| value.as_array_mut())
@@ -258,7 +255,6 @@ fn apply_anthropic_cache_control(
     else {
         return;
     };
-    // System prompt.
     for message in messages.iter_mut() {
         let role = message.get("role").and_then(|value| value.as_str());
         if role == Some("system") || role == Some("developer") {
@@ -266,7 +262,6 @@ fn apply_anthropic_cache_control(
             break;
         }
     }
-    // Last conversation message (user/assistant/tool), from the end.
     for message in messages.iter_mut().rev() {
         let role = message
             .get("role")
@@ -362,9 +357,6 @@ mod tests {
     use crate::models_generated;
     use crate::types::{Message, StreamOptions, UserMessage, UserMessageContent};
 
-    /// TS #2497 pin: the provider layer owns no Prime Inference team lookup — a prime-inference
-    /// request with `PRIME_TEAM_ID` set and no caller header carries no `X-Prime-Team-ID` (the auth
-    /// storage is the single owner of the team header).
     #[test]
     fn prime_inference_adds_no_team_header_the_caller_did_not_pass() {
         std::env::set_var("PRIME_TEAM_ID", "cli-profile-team");
@@ -394,8 +386,6 @@ mod tests {
         );
     }
 
-    /// Discussion #3562: an explicit Authorization from the model or the caller replaces the
-    /// default bearer header instead of shipping beside it, whatever the header name's case.
     #[test]
     fn explicit_authorization_replaces_the_default_without_case_duplicates() {
         let mut model = models_generated::get_model("prime-inference", "z-ai/glm-5.3")
@@ -451,9 +441,6 @@ mod tests {
         );
     }
 
-    /// Assemble params for a compiled catalog model with a reasoning level requested, mirroring
-    /// `streamSimpleOpenAICompletions`: the level clamps through the model's thinking-level map;
-    /// the effort and the on/off toggle ride along unless clamped to off.
     fn reasoning_params_for(model: &Model, level: ModelThinkingLevel) -> Map<String, Value> {
         let context = Context {
             system_prompt: None,
@@ -485,8 +472,6 @@ mod tests {
         }
     }
 
-    /// Assemble params with a service tier requested over the base stream options (the shape the
-    /// daemon's provider adapter and `stream_simple` both hand the completions path).
     fn tiered_params(
         provider: &str,
         model_id: &str,
@@ -522,7 +507,6 @@ mod tests {
         }
     }
 
-    /// TS #2144: `service_tier` forwards for `OpenAI` and `OpenRouter` only.
     #[test]
     fn forwards_service_tier_for_openai_and_openrouter_only() {
         use crate::types::ServiceTier;
@@ -553,8 +537,6 @@ mod tests {
         );
     }
 
-    /// A compiled fallback catalog entry, straight from `models_generated` (the conservative
-    /// offline floor).
     fn compiled_params(
         provider: &str,
         model_id: &str,
@@ -565,13 +547,8 @@ mod tests {
         reasoning_params_for(model, level)
     }
 
-    /// A Prime Inference route sends only the reasoning parameters its live catalog declaration
-    /// selects (effort-declared → `reasoning_effort`, toggle-declared → the `reasoning` object);
-    /// `enable_thinking` never reaches a Prime Inference route (TS regression #2519).
     #[test]
     fn sends_only_the_declared_reasoning_parameters_for_live_rebuilt_routes() {
-        // Effort-declared route (the glm-5.3 shape): reasoning_effort with the declared levels, no
-        // reasoning object, no enable_thinking.
         let mut effort_model = models_generated::get_model("prime-inference", "z-ai/glm-5.3")
             .expect("compiled template")
             .clone();
@@ -591,12 +568,9 @@ mod tests {
                     "effort route: request must not carry {key}"
                 );
             }
-            // medium is not declared by the route; the clamp sends the nearest level
             assert_eq!(params.get("reasoning_effort"), Some(&json!("high")));
         }
 
-        // Toggle-declared route (the glm-4.7 shape): the reasoning object only, with the declared
-        // on and off arms.
         let mut toggle_model = effort_model;
         toggle_model.compat = Some(crate::types::ModelCompat::from_kind(
             crate::types::CompatKind::OpenAiCompletions(Box::new(
@@ -629,17 +603,12 @@ mod tests {
         assert_eq!(params.get("reasoning"), Some(&json!({ "enabled": false })));
     }
 
-    /// The direct z.ai routes keep the toggle: their compat still selects the zai thinking format,
-    /// so reasoning requests send `enable_thinking`.
     #[test]
     fn keeps_the_zai_thinking_toggle_on_direct_zai_routes() {
         let params = compiled_params("zai", "glm-4.7", ModelThinkingLevel::High);
         assert_eq!(params.get("enable_thinking"), Some(&json!(true)));
     }
 
-    /// The `deepseek/deepseek-v4-flash-0731` route takes low, high, and max and does not make
-    /// reasoning mandatory: offline, the entry offers exactly off, low, high, and max, and each
-    /// level sends what the route accepts.
     #[test]
     fn compiled_deepseek_v4_flash_0731_offers_the_route_ladder() {
         let model =
@@ -672,10 +641,6 @@ mod tests {
         );
     }
 
-    /// A `reasoning: false` model whose map addresses levels (the live catalog's
-    /// `gpt-5.3-chat-latest` / `openai/gpt-5.2-chat` shape) is thinking-capable: the requested
-    /// level clamps through the map and the request carries the mapped reasoning parameter. The
-    /// flag alone must not veto a route that declares addressable levels.
     #[test]
     fn a_map_addressable_model_sends_reasoning_without_the_flag() {
         let model = serde_json::from_value::<Model>(json!({
@@ -690,7 +655,6 @@ mod tests {
         // An unlisted level sends its wire name (the implicit default).
         let params = reasoning_params_for(&model, ModelThinkingLevel::High);
         assert_eq!(params.get("reasoning"), Some(&json!({ "effort": "high" })));
-        // The clamped ladder stops at the map's addressable top.
         let params = reasoning_params_for(&model, ModelThinkingLevel::Max);
         assert_eq!(params.get("reasoning"), Some(&json!({ "effort": "xhigh" })));
     }

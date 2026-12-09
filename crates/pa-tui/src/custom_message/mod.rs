@@ -172,20 +172,12 @@ pub struct EditField {
     pub change: Option<(Vec<String>, Vec<String>)>,
 }
 
-/// One generic custom row: the bold `[<customType>]` label header with
-/// the guttered markdown body in `customMessageText` — every display-true
-/// custom type without a dedicated component renders this way.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CustomPanelRow {
     pub custom_type: String,
     pub content: String,
 }
 
-/// The transcript entries for one `custom`-role message, mirroring the TS
-/// dispatch order: slash rows, compaction and refinement outcomes, the RLM
-/// child status notices (agent-message class), shell completions, injected
-/// prompts, then the generic panel. Non-display rows, received agent
-/// messages, and inbox notices render nothing.
 pub fn custom_message_entries(message: &Value) -> Vec<ChatEntry> {
     use pa_types::slash_commands::{
         SESSION_SLASH_COMMAND_CUSTOM_TYPE, SESSION_SLASH_COMMAND_RESULT_CUSTOM_TYPE,
@@ -209,8 +201,6 @@ pub fn custom_message_entries(message: &Value) -> Vec<ChatEntry> {
         }
         COMPACTION_OUTCOME_CUSTOM_TYPE => vec![compaction_outcome_entry(message, details)],
         PROVIDER_RETRY_OUTCOME_CUSTOM_TYPE => {
-            // The ONE line a retry episode leaves in the chat: the row
-            // text the daemon carried, the tone from the verdict.
             vec![ChatEntry::Status {
                 text: content,
                 kind: if details.get("success").and_then(Value::as_bool) == Some(true) {
@@ -227,9 +217,6 @@ pub fn custom_message_entries(message: &Value) -> Vec<ChatEntry> {
             kind: crate::chat::StatusKind::Warning,
         }],
         REFINEMENT_OUTCOME_CUSTOM_TYPE => refinement::refinement_outcome_entries(message, details),
-        // Received mail and inbox notices stay out of the terminal transcript: they still
-        // reach the model, the session log, and the session wake, but a row per message is
-        // too much noise (operator ruling 2026-11-29).
         AGENT_MESSAGE_CUSTOM_TYPE | INBOX_NOTICE_CUSTOM_TYPE => Vec::new(),
         ASYNC_BASH_COMPLETION_CUSTOM_TYPE => vec![ChatEntry::ShellCompletion(Box::new(
             shell_completion_row(message, details),
@@ -250,29 +237,15 @@ pub fn custom_message_entries(message: &Value) -> Vec<ChatEntry> {
                 details,
             )))]
         }
-        // The RLM child status notices are child-originated mail — the
-        // spawned subagent's exit status (a factory's children included) —
-        // so they render in the same quiet, counterpart-attributed
-        // `Agent message` class the children's own `agent_message` rows
-        // use (the operator's 2026-10-01 directive: "the factory child
-        // status notices should be like subagent messages not user
-        // messages"), not as turn-prompt rows. The notice text rides as
-        // the row body, so nothing is lost.
         RLM_CHILD_FAILURE_CUSTOM_TYPE | RLM_CHILD_TERMINAL_NOTICE_CUSTOM_TYPE => {
             vec![ChatEntry::AgentMessage(Box::new(rlm_child_status_row(
                 message, details,
             )))]
         }
-        // Everything else - engine bookkeeping (`harness_digest`,
-        // `refinement_notice`, worker recovery) and unknown types - renders
-        // the generic panel, exactly like the TS live dispatch fallthrough
-        // (those types persist with `display: false` and render nothing).
         _ => vec![generic_panel_entry(custom_type, message)],
     }
 }
 
-/// TS `CustomMessageComponent` fallthrough: the `[<customType>]` guttered
-/// panel row.
 fn generic_panel_entry(custom_type: &str, message: &Value) -> ChatEntry {
     ChatEntry::CustomPanel(Box::new(CustomPanelRow {
         custom_type: custom_type.to_string(),
@@ -280,8 +253,6 @@ fn generic_panel_entry(custom_type: &str, message: &Value) -> ChatEntry {
     }))
 }
 
-/// The session-command echo/result rows: the echo decodes to the user-block slash
-/// row (the typed command IS user input); the result row to the status-row class.
 fn slash_row_entries(
     message: &Value,
     custom_type: &str,
@@ -316,8 +287,6 @@ fn slash_row_entries(
             text: content.to_string(),
         }]
     } else {
-        // The outcome row is system output, never user text (operator ruling
-        // 2026-09-25): it renders in the status-row class, the severity driving the tone.
         let kind = match details.get("severity").and_then(Value::as_str) {
             Some("error") => StatusKind::Error,
             Some("warning") => StatusKind::Warning,
@@ -432,10 +401,6 @@ fn rlm_child_session_name(details: &Value, content: &str) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-/// TS `readShellCompletion` + `ShellCompletionComponent.render`: a valid
-/// completion needs an object details block with a positive-integer `pid`,
-/// a string `command`, and an integer `exitCode`; anything else renders the
-/// default finished row (the expanded raw text follows the same validity).
 fn shell_completion_row(message: &Value, details: &Value) -> ShellCompletionRow {
     let pid = details.get("pid").and_then(Value::as_i64);
     let command = details.get("command").and_then(Value::as_str);
@@ -585,8 +550,6 @@ mod tests {
 
     #[test]
     fn non_display_rows_render_nothing() {
-        // TS skips display=false rows everywhere (harness digests,
-        // refinement notices, worker recovery are bookkeeping).
         for custom_type in [
             "harness_digest",
             "refinement_notice",
@@ -606,8 +569,6 @@ mod tests {
 
     #[test]
     fn bookkeeping_types_render_the_generic_box_when_displayed() {
-        // A stray display=true bookkeeping row falls through to the
-        // generic box (in practice these persist with display=false).
         for custom_type in [
             "harness_digest",
             "refinement_notice",
@@ -675,7 +636,6 @@ mod tests {
             [ChatEntry::InjectedPrompt(boxed)]
                 if matches!(boxed.kind, InjectedPromptKind::KernelRestored { restored: false })
         ));
-        // The kernel-state row carries no expandable body.
         let restored = decoded(&json!({
             "role": "custom",
             "customType": IPYTHON_STATE_RESTORED_CUSTOM_TYPE,
@@ -729,8 +689,6 @@ mod tests {
             };
             assert_eq!(row.direction, AgentMessageDirection::Received);
             assert_eq!(row.counterpart, details["sessionName"]);
-            // The content rides intact as the body (outcome wording and
-            // the child's last text included).
             assert_eq!(row.message, content);
             assert!(
                 !matches!(
@@ -740,8 +698,6 @@ mod tests {
                 "{custom_type} must not render as a turn-prompt/user row"
             );
         }
-        // The pre-details wire rows keep their identity: the name comes
-        // from the `child:<name>]` content token.
         let entries = decoded(&json!({
             "role": "custom",
             "customType": RLM_CHILD_FAILURE_CUSTOM_TYPE,
@@ -816,7 +772,6 @@ mod tests {
                 if row.label == "Background shell command stopped \u{b7} exit -15"
                     && row.outcome == ShellCompletionOutcome::Stopped
         ));
-        // External kill or natural exit 1 without explicit stop provenance still renders as failure.
         assert!(matches!(
             completion(json!({ "pid": 4371, "command": "sleep 30", "exitCode": 1 })).as_slice(),
             [ChatEntry::ShellCompletion(row)]
@@ -829,15 +784,12 @@ mod tests {
                 if row.label == "Background shell command failed \u{b7} exit -15"
                     && row.outcome == ShellCompletionOutcome::Failed
         ));
-        // Exit 0 remains unchanged even if stopped is present in details.
         assert!(matches!(
             completion(json!({ "pid": 4371, "command": "sleep 30", "exitCode": 0, "stopped": true })).as_slice(),
             [ChatEntry::ShellCompletion(row)]
                 if row.label == "Background shell command finished"
                     && row.outcome == ShellCompletionOutcome::Finished
         ));
-        // An invalid details block keeps the default finished row and the JSON
-        // content fallback.
         let entries = decoded(&json!({
             "role": "custom",
             "customType": ASYNC_BASH_COMPLETION_CUSTOM_TYPE,
@@ -1051,8 +1003,6 @@ mod tests {
             .collect()
     }
 
-    /// One gutter for every expandable chat body: the dim gutter row sits right
-    /// below the header, the rest on the four-column indent, and the collapsed rows stay bare.
     #[test]
     fn expandable_bodies_hang_on_one_gutter() {
         use crate::chat::Detail;
@@ -1062,8 +1012,6 @@ mod tests {
             crate::branch::BRANCH_GUTTER.to_string(),
             theme.fg_style(ThemeColor::Dim),
         );
-        // 57 columns wrap at the branch content width 56: one full row
-        // plus one.
         let body = "w".repeat(57);
         let head = format!(" {}{}", crate::branch::BRANCH_GUTTER, "w".repeat(56));
         let tail = format!("{}w", crate::branch::BRANCH_INDENT);

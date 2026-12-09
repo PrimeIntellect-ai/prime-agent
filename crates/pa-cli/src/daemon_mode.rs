@@ -1,6 +1,3 @@
-//! `--mode daemon`: the supervisor process. The interactive client spawns this
-//! mode (detached) when no daemon is listening.
-
 use anyhow::Result;
 
 use crate::config;

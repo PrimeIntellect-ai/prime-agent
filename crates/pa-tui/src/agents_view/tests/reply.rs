@@ -1,12 +1,8 @@
-//! The reply composer family: the arm and its headline, the guards, the submit
-//! paths, the view commands, and the hint rows.
-
 use super::*;
 use crate::agents_view::rename::{Rename, RenameTarget};
 use crate::agents_view::reply::{KillRequest, ReplyRequest, ReplySent};
 use pa_types::daemon::StreamingBehavior;
 
-/// One armed composer over the fixture's live parent row.
 fn armed_live() -> AgentsViewMode {
     let mut mode = mode_with_parent_and_child();
     mode.handle_key("space");
@@ -17,7 +13,6 @@ fn armed_live() -> AgentsViewMode {
     mode
 }
 
-/// One armed composer over a saved fixture row (the resume target).
 fn armed_saved() -> AgentsViewMode {
     let mut mode = mode_with_anchor(None, Vec::new());
     mode.saved = vec![saved_catalog_row(
@@ -39,14 +34,11 @@ fn armed_saved() -> AgentsViewMode {
     mode
 }
 
-/// The flat text of one rendered frame.
 fn frame_text(mode: &mut AgentsViewMode) -> String {
     let (frame, _) = mode.render_frame(120, 24);
     frame.iter().map(flat).collect::<Vec<_>>().join("\n")
 }
 
-/// The arm on the live parent fires the headline fetch; the landed headline
-/// renders its first line only.
 #[test]
 fn space_arms_the_live_reply_and_fetches_the_headline() {
     let mut mode = armed_live();
@@ -59,7 +51,6 @@ fn space_arms_the_live_reply_and_fetches_the_headline() {
         frame_text(&mut mode).contains("Loading last response..."),
         "the live header shows the loading line"
     );
-    // A re-targeted or disarmed composer drops a late result.
     mode.headline_result("p-live", Ok(Some("line one\nline two".to_string())));
     let frame = frame_text(&mut mode);
     assert!(
@@ -95,12 +86,8 @@ fn armed_keys_route_to_the_editor_and_the_cancels_disarm() {
     mode.handle_key("ctrl+n");
     assert!(matches!(&mode.composer, Composer::Reply(_)));
     assert!(mode.opened.is_none());
-    // Esc disarms; the query stays untouched (the composer never owned
-    // it).
     mode.handle_key("escape");
     assert!(matches!(mode.composer, Composer::Search));
-    // Re-arm; left disarms (onAgentsBack runs before the editor's cursor motions,
-    // so Left never moves the cursor while armed).
     mode.handle_key("space");
     mode.handle_key("left");
     assert!(matches!(mode.composer, Composer::Search));
@@ -113,9 +100,6 @@ fn armed_keys_route_to_the_editor_and_the_cancels_disarm() {
     );
 }
 
-/// A selection move off the targeted row disarms. The guard rides the move itself,
-/// not the key: while armed the composer owns the navigation keys, so the test
-/// drives the production move directly.
 #[test]
 fn a_selection_move_off_the_target_disarms() {
     let mut mode = armed_live();
@@ -124,8 +108,6 @@ fn a_selection_move_off_the_target_disarms() {
         matches!(mode.composer, Composer::Search),
         "the move disarms the reply"
     );
-    // The move back does not re-arm (the arm is the space key's act, never a
-    // selection side effect).
     mode.move_selection(-1);
     assert!(matches!(mode.composer, Composer::Search));
 }
@@ -133,7 +115,6 @@ fn a_selection_move_off_the_target_disarms() {
 #[test]
 fn enter_submits_the_reply_and_the_outcomes_land() {
     let mut mode = armed_live();
-    // A trailing backslash + Enter is the editor's newline workaround, not a send.
     for key in ["f", "o", "o", "\\", "enter", "b", "a", "r", "enter"] {
         mode.handle_key(key);
     }
@@ -150,8 +131,6 @@ fn enter_submits_the_reply_and_the_outcomes_land() {
         },
         "the live send dispatches against the current summary"
     );
-    // The failure restores the draft; a re-armed composer keeps its fresh compose
-    // (the in-flight guard).
     mode.reply_result("p-live", Err("daemon down".to_string()));
     assert_eq!(
         mode.status_text(),
@@ -161,8 +140,6 @@ fn enter_submits_the_reply_and_the_outcomes_land() {
         matches!(&mode.composer, Composer::Reply(reply) if reply.editor.get_text() == "foo\nbar"),
         "the failure restores the draft"
     );
-    // The success disarms (the empty-editor guard); the adoption action rides the
-    // outcome.
     mode.handle_key("enter");
     assert!(
         mode.pending_reply.take().is_some(),
@@ -186,8 +163,6 @@ fn enter_submits_the_reply_and_the_outcomes_land() {
 #[test]
 fn the_follow_up_queues_and_streaming_steers() {
     let mut mode = armed_live();
-    // The blank draft is a no-op — nothing dispatches and the composer stays
-    // armed.
     mode.handle_key("alt+enter");
     assert!(mode.pending_reply.is_none());
     assert!(matches!(&mode.composer, Composer::Reply(_)));
@@ -202,7 +177,6 @@ fn the_follow_up_queues_and_streaming_steers() {
             .behavior,
         Some(StreamingBehavior::FollowUp)
     );
-    // The live target streams: the plain Enter steers.
     let mut streaming = mode_with_parent_and_child();
     streaming.roster[0]["summary"]["isStreaming"] = serde_json::json!(true);
     streaming.rebuild_rows();
@@ -215,9 +189,6 @@ fn the_follow_up_queues_and_streaming_steers() {
         streaming.pending_reply.take().expect("the send").behavior,
         Some(StreamingBehavior::Steer)
     );
-    // The saved target resumes: the config drops the cwd, or overrides it with
-    // the notice when the saved directory is gone (the fixture row's cwd
-    // deliberately points at a missing path).
     let mut saved = mode_with_anchor(None, Vec::new());
     let mut row = saved_catalog_row("/x/saved.jsonl", "saved-1", "a saved session");
     row["cwd"] = serde_json::json!("/nonexistent-reply-e2e");
@@ -260,8 +231,6 @@ fn view_commands_route_and_reject() {
         matches!(&mode.composer, Composer::Reply(reply) if reply.editor.get_text() == "/tree"),
         "the rejected command keeps its draft"
     );
-    // /name with no args: the usage warning, the draft stays (the restored old
-    // draft clears first — the editor kept the rejected command).
     mode.handle_key("ctrl+u");
     for ch in "/name".chars() {
         mode.handle_key(ch.to_string().as_str());
@@ -296,7 +265,6 @@ fn view_commands_route_and_reject() {
         saved.status_text(),
         Some("/kill needs a running agent; this session is inactive")
     );
-    // Enter on the typed-exact `/kill` falls through the open popup and submits.
     let mut live = armed_live();
     for ch in "/kill".chars() {
         live.handle_key(ch.to_string().as_str());
@@ -385,8 +353,6 @@ fn the_reply_completion_lists_session_and_view_commands() {
     );
 }
 
-/// An open completion owns Enter (the typed-exact fall-through is what submits):
-/// typing `/` completes into the buffer instead of submitting the partial.
 #[test]
 fn an_open_completion_owns_enter() {
     let mut mode = armed_live();
@@ -412,9 +378,6 @@ fn an_open_completion_owns_enter() {
     );
 }
 
-/// A persisted target that left the live catalog resumes as saved: the stale
-/// runtime id leaves the summary, so the steer gate and the resuming status read
-/// it as saved.
 #[test]
 fn a_target_gone_from_the_catalog_submits_as_a_resume() {
     let mut mode = mode_with_parent_and_child();
@@ -451,7 +414,6 @@ fn a_pasted_slash_never_opens_the_completion() {
     );
 }
 
-/// The open completion renders its panel above the box (the chat's stacking).
 #[test]
 fn the_open_completion_renders_the_overlay_panel() {
     let mut mode = armed_live();

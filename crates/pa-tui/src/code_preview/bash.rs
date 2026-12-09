@@ -1,35 +1,23 @@
-//! Bash/Python command preview extraction for tool-call rendering.
-//! Regexes keep JavaScript semantics (whitespace/word classes, UTF-16
-//! string indexing).
-
 use super::python::preview_python_code;
 #[cfg(test)]
 use super::python::{preview_ipython_code, python_statement_lines};
 
 const DESCRIPTOR_MAX_WIDTH: usize = 64;
 
-/// JavaScript backslash-s character class.
 pub(crate) const S: &str = r"[\t\n\x0B\f\r \u{00A0}\u{1680}\u{2000}-\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}]";
-/// JavaScript backslash-w character class.
 pub(crate) const W: &str = r"[A-Za-z0-9_]";
 
-/// One preview regex, on either engine: plain patterns run as a linear-time `regex` program,
-/// the handful that need lookarounds or backreferences fall back to `fancy_regex` (preview
-/// regexes run per rendered row, so the engine choice is a rendering cost).
 #[derive(Clone)]
 pub(crate) enum Rx {
     Fast(regex::Regex),
     Fancy(fancy_regex::Regex),
 }
 
-/// One capture set from either engine, exposing the group spans the
-/// preview code reads.
 pub(crate) struct Cap<'t> {
     fast: Option<regex::Captures<'t>>,
     fancy: Option<fancy_regex::Captures<'t, str>>,
 }
 
-/// One captured group: the matched text plus its span, from either engine.
 #[derive(Clone, Copy)]
 pub(crate) struct Group<'t> {
     text: &'t str,
@@ -64,8 +52,6 @@ impl<'t> Cap<'t> {
     }
 }
 
-/// The interned-regex pool: one global cache keeps the compiled program alive across calls
-/// (compiling per call costs milliseconds — a transcript-scale render pays it per row).
 fn regex_pool() -> &'static std::sync::Mutex<std::collections::HashMap<String, Rx>> {
     static POOL: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Rx>>> =
         std::sync::OnceLock::new();
@@ -73,8 +59,6 @@ fn regex_pool() -> &'static std::sync::Mutex<std::collections::HashMap<String, R
 }
 
 impl Rx {
-    /// Look up (or compile) a preview regex; errors abort (patterns are
-    /// constants).
     pub(crate) fn new(pattern: &str) -> Self {
         let mut pool = regex_pool()
             .lock()
@@ -82,8 +66,6 @@ impl Rx {
         if let Some(rx) = pool.get(pattern) {
             return rx.clone();
         }
-        // Fancy-only syntax (lookarounds, backreferences) falls back to
-        // the backtracking engine.
         let rx = match regex::Regex::new(pattern) {
             Ok(inner) => Rx::Fast(inner),
             Err(_) => Rx::Fancy(
@@ -161,8 +143,6 @@ impl Rx {
         }
     }
 
-    /// Split on every separator match (the fast engine slices around its
-    /// separator matches; the fancy engine splits its own way).
     pub(crate) fn split<'t>(&self, text: &'t str) -> Vec<&'t str> {
         match self {
             Rx::Fast(inner) => {
@@ -180,8 +160,6 @@ impl Rx {
     }
 }
 
-/// One interned preview regex at a call site: the pattern runs once per site and later calls
-/// clone the pooled program (the code-preview equivalent of a JS regex literal).
 macro_rules! re_once {
     ($pattern:expr $(,)?) => {{
         static INTERNED: std::sync::OnceLock<$crate::code_preview::bash::Rx> =
@@ -225,7 +203,6 @@ impl CodePreview {
     }
 }
 
-/// JS String.prototype.trim whitespace set.
 fn is_js_whitespace(ch: char) -> bool {
     matches!(
         ch,
@@ -251,12 +228,10 @@ pub(crate) fn js_trim_end(s: &str) -> &str {
     s.trim_end_matches(is_js_whitespace)
 }
 
-/// Number of UTF-16 code units (JS String.length).
 fn utf16_len(s: &str) -> usize {
     s.chars().map(char::len_utf16).sum()
 }
 
-/// JS s.slice(0, n): first n UTF-16 code units.
 fn utf16_slice_prefix(s: &str, n: usize) -> String {
     let mut units = 0usize;
     for (idx, ch) in s.char_indices() {
@@ -280,7 +255,6 @@ fn truncate_descriptor(text: &str) -> String {
     format!("{}\u{2026}", js_trim_end(&cut))
 }
 
-/// Mask secrets, blobs, and oversized strings before display.
 pub(crate) fn redact_noise(text: &str) -> String {
     let step1 = re_once!(r"[A-Za-z0-9+/]{80,}={0,2}").replace_all(text, "<blob>");
     let step2 = re_once!(format!(
@@ -301,7 +275,6 @@ pub(crate) fn descriptor(text: &str) -> String {
     truncate_descriptor(js_trim(&collapse_whitespace(&redact_noise(text))))
 }
 
-/// Strip a leading ! magic and a leading cd-prefix chain segment.
 pub(crate) fn strip_bash_prefix(line: &str) -> String {
     let no_magic = re_once!(format!(r"^{S}*!")).replace(line, "");
     let trimmed = js_trim(&no_magic);
@@ -324,7 +297,6 @@ pub(crate) fn is_skippable_bash_line(line: &str) -> bool {
         || re_once!(format!(r"^(?:export{S}+{W}+=|source{S}+\S+|\.{S}+\S+)")).is_match(trimmed)
 }
 
-/// Split a command line into shell-quoted words.
 fn shell_words(line: &str) -> Vec<String> {
     let re_words = re_once!(r#""([^"]*)"|'([^']*)'|(\S+)"#);
     re_words
@@ -339,12 +311,10 @@ fn shell_words(line: &str) -> Vec<String> {
         .collect()
 }
 
-/// Drop a leading ./ from a path.
 pub(crate) fn path_tail(path: &str) -> String {
     re_once!(r"^\./").replace(path, "")
 }
 
-/// Shorten well-known runner invocations for display.
 fn simplify_runner_command(line: &str) -> Option<String> {
     let words = shell_words(line);
     let joined = words.join(" ");
@@ -419,7 +389,6 @@ fn simplify_runner_command(line: &str) -> Option<String> {
     None
 }
 
-/// Shorten file-mutation commands (cat >, tee, `apply_patch`) for display.
 fn simplify_mutation_command(line: &str) -> Option<String> {
     let words = shell_words(line);
     if words.is_empty() {
@@ -459,7 +428,6 @@ pub(crate) fn simplify_bash_command_line(line: &str) -> String {
         .unwrap_or_else(|| line.to_string())
 }
 
-/// Split a && b; c into its command segments.
 pub(crate) fn split_command_chain(line: &str) -> Vec<String> {
     re_once!(r"\s*(?:&&|;)\s*")
         .split(line)
@@ -470,8 +438,6 @@ pub(crate) fn split_command_chain(line: &str) -> Vec<String> {
 }
 
 fn heredoc_body(lines: &[String], start_index: usize, delimiter: &str) -> Option<String> {
-    // While args stream, preview the partial heredoc body rather than the
-    // opener.
     let mut body: Vec<&str> = Vec::new();
     for line in lines.iter().skip(start_index + 1) {
         if js_trim(line) == delimiter {
@@ -487,8 +453,6 @@ fn heredoc_body(lines: &[String], start_index: usize, delimiter: &str) -> Option
 }
 
 pub(crate) fn preview_heredoc(lines: &[String]) -> Option<CodePreview> {
-    // A generic heredoc body is low-signal; keep it as a fallback and prefer a
-    // later, more specific heredoc (python/bash/node/write) if one follows.
     let mut fallback: Option<CodePreview> = None;
     for (i, raw) in lines.iter().enumerate() {
         let line = strip_bash_prefix(raw);
@@ -511,8 +475,6 @@ pub(crate) fn preview_heredoc(lines: &[String]) -> Option<CodePreview> {
             }
             continue;
         }
-        // Match bash/sh as an interpreter word (incl. /bin/sh), not a path
-        // suffix like script.sh.
         if re_once!(r"(?<![\w.])(?:bash|sh)\b").is_match(&line) {
             let preview = preview_bash_command(&body);
             if !preview.text.is_empty() {
@@ -569,7 +531,6 @@ pub(crate) fn bash_line_score(line: &str, index: usize) -> usize {
     score + index
 }
 
-/// Pick the highest-signal line of a bash command as its preview.
 pub fn preview_bash_command(command: &str) -> CodePreview {
     let lines: Vec<String> = command.split('\n').map(String::from).collect();
     let heredoc = preview_heredoc(&lines);

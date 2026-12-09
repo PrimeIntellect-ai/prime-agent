@@ -1,8 +1,3 @@
-//! In-app mouse text selection, anchored to transcript lines: press starts it, drag extends it,
-//! release copies the spanned text through OSC 52; presses outside the window start a frame
-//! selection over the dock's selectable spans. Markdown table cell selection is not ported; table
-//! rows select as plain text.
-
 use std::time::{Duration, Instant};
 
 use crate::view::AgentView;
@@ -44,7 +39,6 @@ struct SelectionPoint {
     col: usize,
 }
 
-/// What a selection spans; the TS table-cell mode is not ported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SelectionMode {
     Transcript,
@@ -58,15 +52,12 @@ struct FrameRegion {
     width: usize,
 }
 
-/// The frame a frame selection started on: extraction reads the text the
-/// press saw even if later frames changed.
 #[derive(Debug, Clone)]
 struct FrameSnapshot {
     rows: Vec<String>,
     regions: Vec<FrameRegion>,
 }
 
-/// Ordered selection endpoints: the anchor and head normalized, `None` when they coincide.
 fn ordered_selection(
     anchor: Option<SelectionPoint>,
     head: Option<SelectionPoint>,
@@ -207,7 +198,6 @@ pub(crate) fn highlight_line(line: &Line, from: usize, to: usize) -> Line {
     out
 }
 
-/// Plain text of a rendered row: styling, OSC zone markers, and hyperlinks stripped, spans joined.
 fn row_text(line: &[Span]) -> String {
     let mut stripped = line.to_vec();
     crate::osc133::strip(&mut stripped);
@@ -215,8 +205,6 @@ fn row_text(line: &[Span]) -> String {
     stripped.iter().map(|s| s.content.as_str()).collect()
 }
 
-/// Slice plain text by visible column (the text counterpart of
-/// [`crate::width::slice_line_by_column`]).
 fn slice_text_by_column(text: &str, start: usize, length: usize) -> String {
     use unicode_segmentation::UnicodeSegmentation;
     let mut out = String::new();
@@ -235,8 +223,6 @@ fn slice_text_by_column(text: &str, start: usize, length: usize) -> String {
     out
 }
 
-/// The visible non-whitespace span of a row: the selectable run a dock row offers a frame
-/// selection.
 fn visible_content_span(text: &str, max_width: usize) -> Option<(usize, usize)> {
     use unicode_segmentation::UnicodeSegmentation;
     if max_width == 0 {
@@ -260,8 +246,6 @@ fn visible_content_span(text: &str, max_width: usize) -> Option<(usize, usize)> 
     from.map(|from| (from, to))
 }
 
-/// Regions a frame selection may cover: every dock row's visible content
-/// span; the dock-mounted panes (`/model`, `/effort`, `/tree`, `/fork`) select here too.
 fn dock_regions(rows: &[String], first_dock_row: usize, width: usize) -> Vec<FrameRegion> {
     rows.iter()
         .enumerate()
@@ -469,7 +453,6 @@ impl SelectionState {
         hits
     }
 
-    /// Inside keeps the column, outside snaps to the nearest edge.
     fn clamp_frame_point(point: SelectionPoint, regions: &[FrameRegion]) -> Option<SelectionPoint> {
         let hits = Self::frame_regions_for_line(regions, point.line);
         let first = *hits.first()?;
@@ -506,7 +489,6 @@ impl SelectionState {
         })
     }
 
-    /// The spans a frame selection covers on one line: the selection span clipped to each region.
     fn selected_frame_spans(
         line: usize,
         start: SelectionPoint,
@@ -614,7 +596,6 @@ impl SelectionState {
         (!text.trim().is_empty()).then_some(text)
     }
 
-    /// The text of a finished frame selection: the snapshot's rows sliced to the covered regions.
     fn extract_frame_text(&self, start: SelectionPoint, end: SelectionPoint) -> Option<String> {
         let snapshot = self.frame.as_ref()?;
         let lines = (start.line..=end.line)
@@ -637,8 +618,6 @@ impl SelectionState {
 }
 
 impl AgentView {
-    /// Shift tail-relative transcript endpoints by `delta` (content growing below keeps its
-    /// selection only when they move with it); top-anchored endpoints never shift.
     pub(crate) fn shift_tail_selection_points(&mut self, delta: isize) {
         if self.selection.mode != Some(SelectionMode::Transcript) {
             return;
@@ -651,8 +630,6 @@ impl AgentView {
         .into_iter()
         .flatten()
         {
-            // The tail-relative points sit in the TAIL_SELECTION_ORIGIN band, within an `isize` of
-            // the integer's ceiling, so the shift works in usize: neither conversion can overflow.
             point.line = if delta >= 0 {
                 point.line.saturating_sub(delta as usize)
             } else {
@@ -661,9 +638,6 @@ impl AgentView {
         }
     }
 
-    /// Rebase transcript endpoints from Top-anchor (absolute) coordinates onto
-    /// the tail frame, the inverse of [`Self::resolve_tail_selection`]: the window
-    /// re-anchors to the tail here and the selection keeps its content highlighted.
     pub(crate) fn rebase_top_selection_to_tail(&mut self, total: usize) {
         if self.selection.mode != Some(SelectionMode::Transcript) {
             return;
@@ -681,7 +655,6 @@ impl AgentView {
         }
     }
 
-    /// Map private end-relative selection coordinates to exact transcript rows.
     pub(crate) fn resolve_tail_selection(&mut self, total: usize) {
         if self.selection.mode != Some(SelectionMode::Transcript) {
             return;
@@ -700,8 +673,6 @@ impl AgentView {
         }
     }
 
-    /// The transcript line under a screen row: `None` outside the window
-    /// unless clamping, which folds the position onto the nearest window row.
     fn transcript_line_for_screen_row(
         &self,
         screen_row: usize,
@@ -751,8 +722,6 @@ impl AgentView {
         granularity
     }
 
-    /// Begin a transcript selection at a screen position: `false` —
-    /// selection cleared — when the position is outside the transcript window.
     pub fn begin_selection(&mut self, screen_row: usize, screen_col: usize) -> bool {
         self.begin_selection_with_granularity(screen_row, screen_col, SelectionGranularity::Cell)
     }
@@ -840,8 +809,6 @@ impl AgentView {
         true
     }
 
-    /// Extend the active selection to a screen position, clamping into the window like the drag
-    /// path.
     fn extend_selection(&mut self, screen_row: usize, screen_col: usize) {
         if !self.selection.dragging
             || self.selection.anchor.is_none()
@@ -874,8 +841,6 @@ impl AgentView {
         }
     }
 
-    /// Begin a frame selection at a screen position: `false` — selection
-    /// cleared — when the position is not inside a selectable region.
     pub fn begin_frame_selection(&mut self, screen_row: usize, screen_col: usize) -> bool {
         self.begin_frame_selection_with_granularity(
             screen_row,
@@ -928,7 +893,6 @@ impl AgentView {
         true
     }
 
-    /// Extend a frame selection, clamping into the snapshot's regions.
     fn extend_frame_selection(&mut self, screen_row: usize, screen_col: usize) {
         if !self.selection.dragging
             || self.selection.anchor.is_none()
@@ -1010,8 +974,6 @@ impl AgentView {
         self.selection.is_dragging()
     }
 
-    /// The auto-scroll direction a drag at `screen_row` arms: dragging past
-    /// the window edge the head moved towards scrolls that way.
     pub fn selection_auto_scroll_direction(&self, screen_row: usize) -> Option<isize> {
         if !self.selection.dragging || self.selection.mode != Some(SelectionMode::Transcript) {
             return None;
@@ -1031,8 +993,6 @@ impl AgentView {
         None
     }
 
-    /// Scroll one step for an auto-scrolling selection, extending the head
-    /// onto the edge row; `false` when the window did not move.
     pub fn scroll_selection(&mut self, direction: isize, screen_col: usize) -> bool {
         if !self.selection.dragging || self.selection.mode != Some(SelectionMode::Transcript) {
             return false;
@@ -1051,8 +1011,6 @@ impl AgentView {
         true
     }
 
-    /// The highlighted column span of one transcript line, if any (the selection-diff restyle pairs
-    /// this with the cached rows).
     pub(crate) fn transcript_highlight_span(
         &self,
         transcript_line: usize,
@@ -1060,15 +1018,10 @@ impl AgentView {
         self.selection.transcript_highlight_span(transcript_line)
     }
 
-    /// The URL of the link covering one screen cell of the last composed frame,
-    /// or `None` when the position is not over a link.
     pub(crate) fn hyperlink_at(&self, row: usize, col: usize) -> Option<String> {
         crate::hyperlinks::url_at(&self.frame_links, row, col)
     }
 
-    /// Apply frame-selection highlights to a freshly composed frame and record its plain rows.
-    /// `first_dock_row` bounds where the selectable regions start: the transcript window's bottom
-    /// on the session surface, row 0 when a pane (the onboarding splash) owns the frame.
     pub(crate) fn apply_frame_selection(
         &mut self,
         frame: &mut [Line],
@@ -1120,8 +1073,6 @@ mod tests {
         row_text(frame.get(row).map_or(&[], Vec::as_slice))
     }
 
-    /// A transcript window row: the top bar sits at row 0, so the first
-    /// transcript line lands at row 1.
     #[test]
     fn drag_across_one_transcript_row_copies_it() {
         let mut v = view();
@@ -1204,8 +1155,6 @@ mod tests {
             .unwrap();
         assert!(v.begin_selection(row, 0));
         v.extend_active_selection(row, 80);
-        // The copy keeps the text the drag saw, even though the mutation grew
-        // an unseen entry above the window.
         let expected = rendered_row(&frame, row).trim().to_string();
         v.prepare_entry_mutation(0);
         if let ChatEntry::Assistant(message) = &mut v.chat[0] {
@@ -1221,8 +1170,6 @@ mod tests {
     #[test]
     fn top_window_reaching_tail_keeps_the_selection_highlighted() {
         let mut v = view();
-        // A transcript shorter than the window: a Top-anchored walk runs off the end and re-anchors
-        // to the tail with the selection active — the release still copies the dragged text.
         v.push_entry(ChatEntry::Status {
             text: "short transcript row".into(),
             kind: crate::chat::StatusKind::Info,
@@ -1234,7 +1181,6 @@ mod tests {
         v.scroll_to_top();
         assert!(v.begin_selection(row, 2));
         v.extend_active_selection(row, 10);
-        // The re-anchor frame: the highlight must still cover the row.
         let frame = v.render_frame(80, 30);
         let highlighted = rendered_row(&frame, row);
         assert!(
@@ -1398,7 +1344,6 @@ mod tests {
         assert_eq!(v.end_active_selection(), expected);
     }
 
-    /// A press outside the transcript window (the dock) starts no transcript selection.
     #[test]
     fn press_outside_the_window_fails_to_begin() {
         let mut v = view();
@@ -1412,7 +1357,6 @@ mod tests {
     fn dock_press_starts_a_frame_selection() {
         let mut v = view();
         let frame = v.render_frame(80, 12);
-        // The editor's prompt row sits in the dock; find its content.
         let (row, col) = (1..frame.len())
             .filter_map(|row| {
                 let text = rendered_row(&frame, row);
@@ -1433,12 +1377,10 @@ mod tests {
         assert!(!text.trim().is_empty(), "the region text copied: {text}");
     }
 
-    /// A frame selection outside every region never begins.
     #[test]
     fn dock_press_on_blank_columns_never_begins() {
         let mut v = view();
         let frame = v.render_frame(80, 40);
-        // The blank padding between the window and the dock has no regions.
         let blank = (1..frame.len())
             .find(|row| rendered_row(&frame, *row).trim().is_empty())
             .expect("a blank row");
@@ -1446,8 +1388,6 @@ mod tests {
         assert!(!v.has_selection());
     }
 
-    /// The auto-scroll direction: a head above the anchor held at the top
-    /// edge arms upward, below the anchor at the bottom edge arms downward.
     #[test]
     fn auto_scroll_direction_follows_the_dragged_head() {
         let mut v = view();
@@ -1458,7 +1398,6 @@ mod tests {
             });
         }
         v.render_frame(80, 12);
-        // Pause the tail so both edges have scroll room.
         v.scroll_by(-4);
         v.render_frame(80, 12);
         let (first, last) = (HEADER_ROWS, HEADER_ROWS + v.window_rows - 1);
@@ -1474,8 +1413,6 @@ mod tests {
         assert_eq!(v.selection_auto_scroll_direction(last), None);
     }
 
-    /// `scroll_selection` scrolls the window and re-aims the head onto the
-    /// edge row; a clamped scroll reports no move.
     #[test]
     fn scroll_selection_scrolls_and_reaims_the_head() {
         let mut v = view();
@@ -1486,13 +1423,11 @@ mod tests {
             });
         }
         v.render_frame(80, 12);
-        // Pause the tail so scrolling down has room.
         v.scroll_by(-4);
         v.render_frame(80, 12);
         let last = HEADER_ROWS + v.window_rows - 1;
         assert!(v.begin_selection(HEADER_ROWS + 1, 0));
         v.extend_active_selection(last, 0);
-        // The press's draw records the transcript text the release copies.
         v.render_frame(80, 12);
         let before = v.selection_window_start();
         assert!(v.scroll_selection(1, 0));
@@ -1504,7 +1439,6 @@ mod tests {
         let text = v.end_active_selection().expect("selection text");
         let lines = text.lines().count();
         assert!(lines >= 2, "the head moved onto the new edge row");
-        // At the scroll clamp the next step reports no move.
         assert!(v.begin_selection(HEADER_ROWS + 1, 0));
         v.scroll_to_top();
         assert!(!v.scroll_selection(-1, 0), "scroll_top is already zero");
@@ -1520,7 +1454,6 @@ mod tests {
         assert_eq!(visible_content_span(&long, 4), Some((0, 4)));
     }
 
-    /// Column slicing over plain text keeps the dragged columns only.
     #[test]
     fn slice_text_by_column_cuts_visible_columns() {
         assert_eq!(slice_text_by_column("abcdef", 2, 3), "cde");
@@ -1542,8 +1475,6 @@ mod tests {
         assert_eq!(reversed, "lo wor");
     }
 
-    /// The onboarding pane owns the whole frame: a press-drag over the mounted login URL copies it,
-    /// and a click on the same URL opens it.
     #[test]
     fn onboarding_pane_rows_select_and_its_url_link_resolves() {
         crate::hyperlinks::set_hyperlinks_override(Some(true));
@@ -1565,12 +1496,10 @@ mod tests {
         let col = rendered_row(&frame, row)
             .find(url)
             .expect("the URL text present");
-        // The pane's rows are frame regions, so a drag over the URL copies its text.
         assert!(v.begin_frame_selection(row, col));
         v.extend_active_selection(row, col + url.len());
         let text = v.end_active_selection().expect("the dragged text");
         assert_eq!(text, url.to_string());
-        // The URL's cells carry its OSC 8 target: a click there opens it.
         assert_eq!(v.hyperlink_at(row, col + 4), Some(url.to_string()));
         assert_eq!(
             v.hyperlink_at(row, col.saturating_sub(1)),

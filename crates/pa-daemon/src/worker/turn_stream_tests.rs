@@ -1,12 +1,9 @@
-//! The turn runner's stream tests.
 use super::*;
 use crate::engine::{
     CompactionOutcome, CompactionRequest, PromptRequest, SessionEngine, SideQuestionOutcome,
     SideQuestionRequest,
 };
 
-// The shared fixtures stay here; the child modules reach them
-// through `use super::*`.
 mod abort_idle_race;
 mod broadcast;
 mod burst;
@@ -15,7 +12,6 @@ mod interleave;
 mod park;
 mod queue;
 
-/// A minimal turn runner over a fresh session core: exactly what `run_turn` touches.
 fn burst_runner(engine: Arc<dyn SessionEngine>) -> TurnRunner {
     let core = Arc::new(Mutex::new(SessionCore {
         active_session_id: "burst-session".to_string(),
@@ -131,9 +127,6 @@ fn positions_of(events: &[Value], frame_type: &str) -> Vec<usize> {
         .collect()
 }
 
-// The abort gate's arm semantics, pinned on the wire: `run_turn` driven
-// directly (the pickup's delivery-scoped clear never ran), so the final-emit
-// race is deterministic.
 #[derive(Default)]
 struct GateProbeEngine {
     frames: Vec<EngineEvent>,
@@ -717,9 +710,6 @@ async fn a_shutdown_before_admission_requeues_a_prompt_behind_a_notice() {
     }
 }
 
-/// A turn aborted under row suppression (a manual compaction or tree move)
-/// still reaches the engine's turn boundary at its swallowed `Done`, so
-/// child prompts held for that turn are released.
 #[tokio::test]
 async fn a_suppressed_abort_still_ends_the_engine_turn() {
     for done in [EngineEvent::Done(Ok(())), EngineEvent::DoneAborted] {
@@ -761,9 +751,6 @@ async fn a_suppressed_abort_still_ends_the_engine_turn() {
     }
 }
 
-/// #4: the turn's tool executions count onto the session's `toolUseCount`
-/// (TS bumps the child's counter per `tool_execution_start`), the value the
-/// worker's roster deltas carry.
 #[tokio::test]
 async fn a_turns_tool_executions_count_onto_the_summary() {
     let engine: Arc<dyn SessionEngine> = Arc::new(GateProbeEngine {
@@ -861,8 +848,6 @@ async fn the_suppressed_row_sighting_drops_the_settle_frame() {
     );
 }
 
-/// Engine-only stores cannot persist these transitions: the worker must
-/// commit both rows in the same stream order as the assistant/tool rows.
 #[tokio::test]
 async fn model_transitions_reach_the_worker_owned_session_file() {
     for abort_suppressed in [None, Some(false), Some(true)] {
@@ -958,9 +943,6 @@ async fn model_transitions_reach_the_worker_owned_session_file() {
     }
 }
 
-/// noSession keeps its prefix IDs in the worker's in-memory store; they
-/// cannot fence the engine's durable restore. File-backed prompts capture the
-/// leaf after next-turn prefix rows have persisted.
 #[tokio::test]
 async fn prompt_restore_boundary_is_supplied_only_for_file_backed_stores() {
     let dir = tempfile::tempdir().unwrap();

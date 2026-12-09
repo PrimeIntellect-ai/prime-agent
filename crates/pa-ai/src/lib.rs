@@ -1,10 +1,3 @@
-//! Provider APIs and model registry for Prime Agent.
-//!
-//! The wire/domain types live in `pa-types` (the only dependency, one-way) and are re-exported
-//! from [`types`]; per-provider internals are `pub(crate)`.
-//!
-//! Wire-shape enums mirror the TS tagged unions 1:1, so `large_enum_variant` and
-//! `result_large_err` are allowed crate-wide rather than boxing payloads.
 #![allow(clippy::large_enum_variant, clippy::result_large_err)]
 
 pub mod env_api_keys;
@@ -21,8 +14,6 @@ mod stream;
 pub use event_stream::{AssistantMessageEventExt, AssistantMessageEventStream};
 pub use providers::faux;
 
-/// Codex WebSocket session debugging and cleanup surface (TS
-/// `getOpenAICodexWebSocketDebugStats` and its reset/close siblings).
 pub mod codex_debug {
     pub use crate::providers::openai_codex_responses::session::{
         close_websocket_sessions, get_debug_stats as get_websocket_debug_stats,

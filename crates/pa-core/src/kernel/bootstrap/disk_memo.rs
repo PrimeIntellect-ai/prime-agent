@@ -1,20 +1,10 @@
-//! The cross-process runtime-ready memo: a tiny on-disk map of probe verdicts
-//! keyed by the same identity composite as the in-process memo
-//! ([`super::venv::runtime_probe_key`]). Only the two interpreter probes are skipped
-//! on a hit; every I/O error is fail-open. A caller-owned `PRIME_AGENT_KERNEL_PYTHON`
-//! override never reads or writes this memo (the d14 ruling).
-
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// The on-disk schema. Bumped when the memo key format changes; every entry
-/// written under an older schema then reads as a miss and re-probes.
 pub(crate) const DISK_MEMO_SCHEMA: u64 = 1;
 pub(crate) const DISK_MEMO_FILE: &str = ".runtime-probe-memo.json";
 
-/// Same bound and same clear-at-cap rule as the in-process memo: one rule, two layers. A map (not a
-/// single entry) because keys churn with the runtime identity.
 const DISK_MEMO_CAP: usize = 16;
 
 #[derive(Serialize, Deserialize)]
@@ -27,8 +17,6 @@ pub(crate) fn disk_memo_path(venv: &Path) -> PathBuf {
     venv.join(DISK_MEMO_FILE)
 }
 
-/// A hit requires a regular file at the memo path: a symlink or a directory reads as a miss
-/// (fail-open).
 pub(crate) fn disk_memo_hit(path: &Path, key: &str) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
@@ -45,10 +33,6 @@ pub(crate) fn disk_memo_hit(path: &Path, key: &str) -> bool {
     memo.schema == DISK_MEMO_SCHEMA && memo.keys.iter().any(|k| k == key)
 }
 
-/// Publish a successful probe verdict. The temp file is written inside the venv dir
-/// and renamed over the memo path (replacing a symlink at the destination instead of
-/// following it), so the map is never observed half-written. Fail-open: an unwritable
-/// venv skips persistence.
 pub(crate) fn disk_memo_write(path: &Path, key: &str) {
     let mut keys = read_keys(path);
     keys.retain(|k| k != key);
@@ -59,10 +43,6 @@ pub(crate) fn disk_memo_write(path: &Path, key: &str) {
     write_map(path, &keys);
 }
 
-/// Ensure the memo at `path` serves no hits: delete first, then fall back to an
-/// atomic empty-map overwrite, so a delete failure after a failed kernel start
-/// cannot resurrect the stale verdict on the retry. `false` means both failed: a
-/// read-only venv admits no rebuild-based heal.
 pub(crate) fn disk_memo_invalidate(path: &Path) -> bool {
     match std::fs::remove_file(path) {
         Ok(()) => true,
@@ -215,7 +195,6 @@ mod tests {
         assert!(disk_memo_invalidate(&path));
         assert!(!disk_memo_hit(&path, "k1"), "delete removes the verdict");
         assert!(!path.exists(), "plain delete removed the file");
-        // Missing file: still true (nothing to serve).
         assert!(disk_memo_invalidate(&path));
         disk_memo_write(&path, "k1");
         write_map(&path, &[]);

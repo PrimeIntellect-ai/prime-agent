@@ -1,7 +1,3 @@
-//! The persist concern: the entry index, the rewrite/flush/notify plumbing,
-//! the durable append arm, and the atomic session-file write
-//! (TS `writeFileAtomicSync`).
-
 use super::{
     serialize_entry, AgentMessage, FileEntry, Path, PathBuf, SessionManager,
     SessionPersistListener, Write,
@@ -92,8 +88,6 @@ impl SessionManager {
         self.persist_listeners.push(listener);
     }
 
-    /// Report each appended row that bills a model call (see
-    /// [`billed_file_entry`](crate::session::billed_row::billed_file_entry)).
     pub fn on_billed_row(&mut self, sink: crate::session::billed_row::BilledRowSink) {
         self.billed_row_sink = Some(sink);
     }
@@ -102,8 +96,6 @@ impl SessionManager {
     pub fn is_persisted(&self) -> bool {
         self.persist
     }
-    /// Force-write all in-memory entries immediately (pre-model durability).
-    ///
     /// # Errors
     ///
     /// I/O error when the session file rewrite fails; unpersisted or
@@ -133,8 +125,6 @@ impl SessionManager {
         }
         let file_exists = self.session_file.as_ref().is_some_and(|path| path.exists());
         if self.window.is_none() && (!self.flushed || !file_exists) {
-            // Recover from the session file disappearing under a live session:
-            // append would recreate a headerless stub.
             self.try_rewrite_file()?;
             self.flushed = true;
         } else {
@@ -150,11 +140,6 @@ impl SessionManager {
     }
 }
 
-/// Atomic session-file write: private temp + fsync + rename (the
-/// `writeFileAtomicSync` shape; the win32 destination-busy retry rides
-/// along in `rename_onto`). The fsync is deliberate (TS passes none; a
-/// non-synced rename can zero the file on a hard crash); other sites are
-/// TS-default.
 pub(super) fn atomic_write(path: &Path, content: &str) -> std::io::Result<()> {
     let temp = PathBuf::from(format!("{}.tmp{}", path.display(), std::process::id()));
     {

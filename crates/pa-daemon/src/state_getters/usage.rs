@@ -9,7 +9,6 @@ pub(crate) fn worker_model_registry(agent_dir: &std::path::Path) -> ModelRegistr
     ModelRegistry::create(auth, agent_dir.join("models.json"))
 }
 
-/// The TS `Usage` wire shape (the TS `emptyUsage`).
 pub(crate) fn empty_usage() -> Value {
     json!({
         "input": 0,
@@ -27,12 +26,10 @@ pub(crate) fn empty_usage() -> Value {
     })
 }
 
-/// A typed usage block in the wire shape the folds below add.
 fn usage_value(usage: &pa_types::ai::Usage) -> Value {
     serde_json::to_value(usage).unwrap_or_else(|_| empty_usage())
 }
 
-/// TS `addAssistantUsage`: fold one usage block into a running total.
 fn add_usage(total: &mut Value, usage: &Value) {
     let add_field = |total: &mut Value, field: &str, usage: &Value| {
         let current = total.get(field).and_then(Value::as_u64).unwrap_or(0);
@@ -47,8 +44,6 @@ fn add_usage(total: &mut Value, usage: &Value) {
             .get_mut("cost")
             .and_then(Value::as_object_mut)
             .expect("usage totals always carry the cost block");
-        // The running total is a float after the first add (TS costs are
-        // floats); reading it as u64 dropped everything already banked.
         let current = cost.get(field).and_then(Value::as_f64).unwrap_or(0.0);
         let add = usage
             .get("cost")
@@ -59,7 +54,6 @@ fn add_usage(total: &mut Value, usage: &Value) {
     }
 }
 
-/// TS `subtractAssistantUsage`: remove one usage block, clamping at zero.
 fn subtract_usage(total: &mut Value, usage: &Value) {
     let sub_field = |total: &mut Value, field: &str, usage: &Value| {
         let current = total.get(field).and_then(Value::as_u64).unwrap_or(0);
@@ -136,27 +130,16 @@ pub(crate) fn compute_own_and_total_usage(
     (own, total)
 }
 
-/// The branch's own usage broken down by serving model. Assistant rows fold on
-/// the model on their envelope; summary rows fold on the model their entry
-/// records (TS #2411's auxiliary routing), else the `model_change` timeline
-/// (seeded on a windowed load with the boundary model). `None` when any
-/// usage-carrying row resolves to no model or the buckets cannot reconcile
-/// with `own_usage` (a partial breakdown would not add up).
 pub(crate) fn compute_own_usage_by_model(
     branch: &[&crate::session_store::SessionEntry],
     all_entries: &[crate::session_store::SessionEntry],
     own_usage: &Value,
     initial_model: Option<&(String, String)>,
 ) -> Option<Vec<Value>> {
-    // The buckets in first-seen order: JSON arrays keep the fold order,
-    // so the display renders the model the session started on first.
     let mut order: Vec<(String, String)> = Vec::new();
     let mut position: std::collections::HashMap<(String, String), usize> =
         std::collections::HashMap::new();
     let mut buckets: Vec<Value> = Vec::new();
-    // The branch's model timeline seeded with the retained-window boundary's
-    // model on a windowed load (a full history keeps `None` so a foreign file
-    // omits the breakdown), plus the assistant id -> bucket map.
     let mut current: Option<(String, String)> = initial_model.cloned();
     let mut assistant_buckets: std::collections::HashMap<&str, usize> =
         std::collections::HashMap::new();
@@ -225,8 +208,6 @@ pub(crate) fn compute_own_usage_by_model(
                 let Some(row) = crate::session_usage::billed_store_row(entry) else {
                     continue;
                 };
-                // A billed row's recorded serving model (TS #2411's auxiliary routing)
-                // outranks the timeline: the timeline names the current model, not the one billed.
                 match bucket_for(row.model.or_else(|| current.clone()), &mut buckets) {
                     Some(at) => add_usage(&mut buckets[at], &usage_value(&row.usage)),
                     None => unresolved = true,
@@ -328,7 +309,6 @@ mod usage_tests {
         assert_eq!(total["input"], json!(100));
         assert_eq!(total["totalTokens"], json!(110));
         assert_eq!(own["input"], json!(20), "two attributions subtract twice");
-        // Subtraction clamps at zero instead of going negative (TS attribution-drift guard).
         let entries_more = vec![
             assistant_entry,
             entry(&attribution, "a1"),
@@ -344,9 +324,6 @@ mod usage_tests {
         assert_eq!(own["cost"]["total"].as_f64(), Some(0.0));
     }
 
-    /// A duplicated attribution id — a retried durable append whose bytes
-    /// landed but whose fsync errored — is subtracted once: own usage keeps
-    /// one batch, the total keeps its last-wins aggregate.
     #[test]
     fn a_duplicated_attribution_id_is_subtracted_once() {
         let assistant = json!({
@@ -394,9 +371,6 @@ mod usage_tests {
         assert_eq!(own["cost"]["total"].as_f64(), Some(1.5));
     }
 
-    /// A `branch_summary` row served by an auxiliary model (TS #2411) and a
-    /// `model_usage` row bill on the model their entry records, not the
-    /// timeline's current model.
     #[test]
     fn billed_rows_bill_on_the_row_recorded_model() {
         let entry = |value: &Value, id: &str| crate::session_store::SessionEntry {
@@ -458,7 +432,6 @@ mod usage_tests {
         assert_eq!(breakdown[0]["provider"], json!("openai"));
         assert_eq!(breakdown[0]["id"], json!("gpt-a"));
         assert_eq!(breakdown[0]["ownUsage"]["totalTokens"], json!(110));
-        // The auxiliary summary lands on the routed model's bucket, not the timeline's model.
         assert_eq!(breakdown[1]["provider"], json!("anthropic"));
         assert_eq!(breakdown[1]["id"], json!("aux-opus-4"));
         assert_eq!(breakdown[1]["ownUsage"]["totalTokens"], json!(55));
@@ -466,8 +439,6 @@ mod usage_tests {
         assert_eq!(breakdown[2]["ownUsage"]["totalTokens"], json!(22));
     }
 
-    /// A windowed load seeds the timeline with the retained-window boundary's
-    /// model; without a seed (a full-history foreign file) the breakdown stays omitted.
     #[test]
     fn window_seed_resolves_rows_before_the_first_model_change() {
         let entry = |value: &Value, id: &str| crate::session_store::SessionEntry {
@@ -517,8 +488,6 @@ mod usage_tests {
         assert_eq!(seeded[0]["provider"], json!("openai"));
         assert_eq!(seeded[0]["id"], json!("gpt-a"));
         assert_eq!(seeded[0]["ownUsage"]["totalTokens"], json!(143));
-        // The unseeded walk keeps the foreign-file contract: rows resolving to no model omit
-        // the breakdown.
         assert_eq!(
             compute_own_usage_by_model(&branch, &entries, &own, None),
             None

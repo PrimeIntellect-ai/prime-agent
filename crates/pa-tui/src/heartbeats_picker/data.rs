@@ -1,25 +1,15 @@
-//! The data concern: the cron-job wire shape, the catalog rows, the
-//! scope/sort vocabulary, and the label/countdown helpers the view and
-//! the columns render from.
-
 use super::Value;
 
-/// One cron job as the view needs it (TS `AgentCronJob`), parsed from the
-/// daemon's `heartbeats_list` wire shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeartbeatJob {
     pub id: String,
-    /// `active` / `paused` (the catalog only carries these two).
     pub status: String,
-    /// `heartbeat` (user) or `rlm_heartbeat` (agent).
     pub source: Option<String>,
-    /// `steer` / `follow_up` (defaults to steer).
     pub delivery_mode: Option<String>,
     pub active_session_id: String,
     pub session_id: String,
     pub label: Option<String>,
     pub prompt: String,
-    /// The schedule expression (TS `job.schedule.expression`).
     pub schedule_expression: String,
     pub created_at: String,
     pub next_run_at: Option<String>,
@@ -28,29 +18,21 @@ pub struct HeartbeatJob {
 }
 
 impl HeartbeatJob {
-    /// The job's status word, `active` or `paused`.
     pub(crate) fn is_active(&self) -> bool {
         self.status == "active"
     }
 
-    /// Whether this job belongs to the session: its durable session
-    /// matches, or its live session does (TS `scopeHeartbeatsToSession`'s
-    /// own-session arms). An empty id is no session identity: neither
-    /// arm matches on one.
     pub(crate) fn in_session(&self, active_session_id: Option<&str>, session_id: &str) -> bool {
         (!session_id.is_empty() && self.session_id == session_id)
             || active_session_id
                 .is_some_and(|active| !active.is_empty() && self.active_session_id == active)
     }
 
-    /// Whether an agent created this job (TS source label test).
     fn is_user_created(&self) -> bool {
         self.source.as_deref() == Some("heartbeat")
     }
 }
 
-/// One catalog row (TS `AgentConnectionHeartbeat`): a job plus the saved
-/// session's display name and first message, when the daemon knows them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeartbeatEntry {
     pub job: HeartbeatJob,
@@ -58,14 +40,7 @@ pub struct HeartbeatEntry {
     pub first_message: Option<String>,
 }
 
-/// Parse one cron-job wire object (TS `AgentCronJob`). `None` when the id
-/// is missing: rows without a parseable id drop, matching the
-/// supervisor's own id-keyed merge.
 pub fn parse_heartbeat_job(job: &Value) -> Option<HeartbeatJob> {
-    // Every daemon-supplied string renders somewhere in the view (the table
-    // cells, the subtitle, the detail pairs): control characters scrub at
-    // the parse boundary — an ANSI/OSC sequence in catalog data can never
-    // execute terminal control operations when rendered.
     let text = |field: &str| {
         job.get(field)
             .and_then(Value::as_str)
@@ -97,8 +72,6 @@ pub fn parse_heartbeat_job(job: &Value) -> Option<HeartbeatJob> {
     })
 }
 
-/// Parse the daemon `heartbeats_list` response data (the `heartbeats`
-/// array) into catalog rows.
 pub fn parse_heartbeats(data: &Value) -> Vec<HeartbeatEntry> {
     let Some(rows) = data.get("heartbeats").and_then(Value::as_array) else {
         return Vec::new();
@@ -121,9 +94,6 @@ pub fn parse_heartbeats(data: &Value) -> Vec<HeartbeatEntry> {
         .collect()
 }
 
-/// TS `scopeHeartbeatsToSession`: a heartbeat is in scope when its durable
-/// session matches `session_id`, or its live session is the current one or
-/// one of the session's RLM children. No session identity shows nothing.
 #[must_use]
 pub fn scope_heartbeats(
     entries: Vec<HeartbeatEntry>,
@@ -143,16 +113,12 @@ pub fn scope_heartbeats(
         .collect()
 }
 
-/// TS `HeartbeatManagerComponent.heartbeats` sort: session label, then
-/// user-created before agent-created, then creation time.
 pub fn sort_heartbeats(entries: &mut [HeartbeatEntry]) {
     entries.sort_by(|left, right| {
         let session_order = session_label(left).cmp(&session_label(right));
         if session_order != std::cmp::Ordering::Equal {
             return session_order;
         }
-        // User-created (`heartbeat`) rows first: `false` sorts before
-        // `true`, so `!user_created` orders user rows ahead of agent rows.
         let source_order = (!left.job.is_user_created()).cmp(&!right.job.is_user_created());
         if source_order != std::cmp::Ordering::Equal {
             return source_order;
@@ -161,8 +127,6 @@ pub fn sort_heartbeats(entries: &mut [HeartbeatEntry]) {
     });
 }
 
-/// TS `sessionLabel`: the saved session's name, else its first message,
-/// else the durable session id (all single-line).
 pub fn session_label(entry: &HeartbeatEntry) -> String {
     entry
         .session_name
@@ -198,8 +162,6 @@ pub fn default_heartbeat_name(entry: &HeartbeatEntry) -> &'static str {
     }
 }
 
-/// A heartbeat's primary text (TS `primary`): the label, else the prompt, else
-/// the default name.
 #[must_use]
 pub fn row_primary(entry: &HeartbeatEntry) -> String {
     entry
@@ -216,8 +178,6 @@ pub fn row_primary(entry: &HeartbeatEntry) -> String {
         .unwrap_or_else(|| default_heartbeat_name(entry).to_string())
 }
 
-/// The activity dock's heartbeats row: the active heartbeats only (paused
-/// ones never list), soonest next fire first, each `<countdown> <label>`.
 #[must_use]
 pub fn dock_heartbeat_items(entries: &[HeartbeatEntry], now_ms: u64) -> Vec<String> {
     let mut active: Vec<&HeartbeatEntry> = entries
@@ -244,13 +204,11 @@ pub fn dock_heartbeat_items(entries: &[HeartbeatEntry], now_ms: u64) -> Vec<Stri
         .collect()
 }
 
-/// Collapse all whitespace runs to single spaces.
 #[must_use]
 pub fn single_line(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// ISO timestamps cut to `YYYY-MM-DD HH:MM`.
 #[must_use]
 pub fn format_timestamp(value: &str) -> String {
     let Some(cut) = value.get(..16) else {
@@ -264,12 +222,6 @@ pub fn format_timestamp(value: &str) -> String {
     }
 }
 
-/// The next-run label as a bare countdown ("45s", "5m", "10h"):
-/// rounded seconds under a minute, then rounded minutes, hours, and days,
-/// with a one-second floor. Bare countdown, no `in ` prefix (operator
-/// directive 2026-10-17, reversing the 2026-09-26 wording; matches TS).
-/// A missing next run keeps the `—` placeholder; an unparseable
-/// value renders raw.
 #[must_use]
 pub fn next_run_label(next_run_at: Option<&str>, now_ms: u64) -> String {
     let Some(value) = next_run_at else {

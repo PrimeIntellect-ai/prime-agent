@@ -1,15 +1,9 @@
-//! Queue-lane mutation command: `mutate_queued_message`.
-//! Wire contract: `get_queue` and the
-//! `session_action_update` events expose each lane's message previews,
-//! and a mutation addresses one preview by `lane` + `index` + `expectedText`.
-
 use serde_json::Value;
 
 use crate::protocol::{response_failure, response_success, DaemonResponse};
 use crate::worker::Lane;
 use crate::worker::{parse_prompt_images, TurnSettle, Worker};
 
-/// The wire lane names: `"steering"` and `"followUp"`.
 fn wire_lane(value: Option<&Value>) -> Option<Lane> {
     match value.and_then(Value::as_str) {
         Some("steering") => Some(Lane::Steering),
@@ -19,12 +13,7 @@ fn wire_lane(value: Option<&Value>) -> Option<Lane> {
 }
 
 impl Worker {
-    /// `mutate_queued_message { lane, index, expectedText, mutation }`:
-    /// apply one delete/move/replace against the queue preview.
-    /// Rejections are statuses, not errors; only a malformed request fails the command.
     pub(crate) fn handle_mutate_queued_message(&self, payload: &Value) -> DaemonResponse {
-        // The delete error the rejected waiter sees; a prompt_and_wait
-        // caller surfaces it as the command failure.
         const DELETED: &str = crate::worker::QUEUED_PROMPT_DELETED;
         if let Err(response) = self.require_created("mutate_queued_message") {
             return response;
@@ -91,9 +80,6 @@ impl Worker {
                 ),
             };
             if status == "applied" {
-                // A replace onto another lane is an arrival there: the item
-                // keeps its priority and enqueues by it. The non-overlapping
-                // direction pairs only - `target != lane` holds for every reached arm.
                 if mutation_type == "replace" {
                     if let Some(target) =
                         wire_lane(mutation.get("lane")).filter(|target| *target != lane)
@@ -118,8 +104,6 @@ impl Worker {
                 (status, false)
             }
         };
-        // Every applied mutation resumes the suspension (TS's delete and
-        // replace arms call resumeQueuedWork).
         if status == "applied" {
             self.resume_queued_input();
         }
@@ -131,13 +115,9 @@ impl Worker {
         if !queue_changed {
             return response;
         }
-        // Same post-mutation flow as the admission paths: persist the lanes,
-        // push the projection, and wake the turn runner.
         let core = self.core.lock().unwrap();
         let snapshot = Self::snapshot_locked(&core);
         drop(core);
-        // The edit refreshed the lanes: the verdict follows them (a delete
-        // of the last queued item settles the session back to idle).
         self.checkpoint_queue(crate::worker::QueueCheckpoint::Settle {
             operation: "queue_mutated",
         });
@@ -149,8 +129,6 @@ impl Worker {
     }
 }
 
-/// Apply one mutation to a lane; the caller owns the cross-lane move a
-/// replace-with-lane-change implies.
 fn mutate_lane(
     lane: &mut std::collections::VecDeque<crate::worker::QueuedItem>,
     index: usize,
@@ -162,9 +140,6 @@ fn mutate_lane(
     let Some(item) = lane.get_mut(index) else {
         return "rejected";
     };
-    // The visible preview is the row the client saw in
-    // `get_queue`/`session_action_update`: the labeled preview when
-    // present, else the message text.
     if item.preview.as_deref().unwrap_or(item.message.as_str()) != expected {
         return "rejected";
     }
@@ -188,9 +163,6 @@ fn mutate_lane(
             lane.swap(index, target as usize);
         }
         "replace" => {
-            // A replace is rejected when the turn's primary delivery record
-            // is not a plain user message: editing only `message` would
-            // leave the turn delivering the old injected row.
             if item.custom_message.is_some() || item.agent_message.is_some() {
                 return "rejected";
             }
@@ -198,14 +170,11 @@ fn mutate_lane(
                 return "rejected";
             };
             item.message = text.to_string();
-            // The edited row loses its labeled preview: the client's
-            // own text becomes the preview.
             item.preview = None;
             // The user's edit removes the row from coalescing: a later
             // arrival or reminder tick may replace the rows it queued,
             // never an instruction the user wrote.
             item.queue_key = None;
-            // `images` present clears or replaces the attachments; absent keeps them.
             if mutation.get("images").is_some() {
                 item.images = parse_prompt_images(mutation);
             }
@@ -287,8 +256,6 @@ mod tests {
             data["steering"][0],
             "Heartbeat prompt: [heartbeat: every 10m run#0]\n\nnudge the mission"
         );
-        // The preview text addresses the row; the edited text becomes
-        // the message and the label drops.
         let mutate = worker
             .dispatch(
                 "mutate_queued_message",
@@ -308,9 +275,6 @@ mod tests {
         assert_eq!(data["steering"][0], "edited while parked");
     }
 
-    /// A parked heartbeat (injected custom row) answers `rejected` on
-    /// replace so an edit can never report `applied` while the turn
-    /// still delivers the old injected content; delete still applies.
     #[tokio::test]
     async fn an_injected_heartbeat_row_rejects_replace_but_deletes() {
         let worker = created_worker().await;
@@ -354,8 +318,6 @@ mod tests {
             .await;
         assert!(replace.success, "mutate failed: {replace:?}");
         assert_eq!(replace.data.expect("replace data")["status"], "rejected");
-        // The row is untouched: the parked heartbeat keeps its injected
-        // delivery and its labeled preview.
         {
             let core = worker.core.lock().unwrap();
             let item = core.steering.front().expect("the parked row");
@@ -567,8 +529,6 @@ mod tests {
         );
     }
 
-    /// A `replace` on an accepted agent-message delivery is rejected: its content must stay
-    /// byte-identical to the prompt the turn runs on. Move and delete stay applicable.
     #[tokio::test]
     async fn replace_rejects_a_queued_agent_message_delivery() {
         let worker = created_worker().await;
@@ -587,10 +547,7 @@ mod tests {
             )
             .await;
         assert!(delivered.success, "deliver failed: {delivered:?}");
-        // The queue strip addresses the delivery by its labeled preview,
-        // not the rendered prompt.
         let expected = "Agent message received: the research is done";
-        // A second queued prompt gives the delivery a move neighbor.
         worker
             .core
             .lock()
@@ -662,8 +619,6 @@ mod tests {
         assert_eq!(remaining.as_deref(), Some("plain prompt"));
     }
 
-    /// A cross-lane replace is an arrival in the target lane: the edited user
-    /// item lands after earlier user items and before parked agent messages.
     #[tokio::test]
     async fn cross_lane_replace_lands_before_parked_agent_messages() {
         for (source, target, source_command, target_command, delivery_mode) in [

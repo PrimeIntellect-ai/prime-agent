@@ -42,9 +42,6 @@ impl AgentSessionEngine {
         }
     }
 
-    /// The global settings write behind `set_rlm_max_depth { global: true }`:
-    /// `Some(message)` when the write failed, mirroring the TS `globalError`
-    /// field.
     pub(super) fn write_global_rlm_max_depth(&self, max_depth: u64) -> Option<String> {
         let mut settings =
             pa_core::settings::SettingsManager::create(self.cwd(), &self.config.agent_dir);
@@ -54,7 +51,6 @@ impl AgentSessionEngine {
         }
     }
 
-    /// Flush a parked `rlm_max_depth_state` entry once the session built.
     pub(super) fn flush_pending_max_depth(
         &self,
         manager: &mut pa_core::session::manager::SessionManager,
@@ -243,10 +239,6 @@ impl AgentSessionEngine {
         }
     }
 
-    /// The current goal state for a wire emission, when the driver is free
-    /// to read (the next emitted event re-checks). The served state reads the
-    /// creation-based age fresh from `created_at` (no anchor, no
-    /// compounding).
     pub(super) fn current_goal_state(&self) -> Option<pa_core::goals::GoalState> {
         let handles = self.live_handles()?;
         let driver = handles.goal.driver.try_lock().ok()?;
@@ -265,10 +257,6 @@ impl AgentSessionEngine {
         }
     }
 
-    /// Release the pending guard of one admitted (or dropped) goal work
-    /// item: the item carries its OWN mint's handle, so a stale task from
-    /// before a rebuild never clears a replacement session's guard; an item
-    /// that armed no guard falls back to the mirror clear.
     pub(crate) fn release_goal_work_continuation(work: &crate::engine::GoalTurnEndWork) {
         let handle = match work {
             crate::engine::GoalTurnEndWork::Continuation(item)
@@ -279,10 +267,6 @@ impl AgentSessionEngine {
         Self::release_goal_continuation_handle(handle);
     }
 
-    /// The handle form of [`release_goal_work_continuation`] for sinks
-    /// that hand the work item away before releasing (clone the item's
-    /// handle first). An item that armed no guard releases NOTHING — no
-    /// fallback mirror clear.
     pub(crate) fn release_goal_continuation_handle(
         handle: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
     ) {
@@ -291,10 +275,6 @@ impl AgentSessionEngine {
         }
     }
 
-    /// The mirror's current handle, READ without clearing: the
-    /// post-compaction mint task's spawn-time capture, which the join-failure
-    /// path releases (the mirror at clear time may have been re-swapped onto
-    /// a replacement session's guard).
     pub(crate) fn goal_pending_handle(
         &self,
     ) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
@@ -302,10 +282,6 @@ impl AgentSessionEngine {
             .map(|handles| std::sync::Arc::clone(&handles.pending_goal_continuation))
     }
 
-    /// Emit the `goal_update` event when the session's goal state changed
-    /// since the last emission (per-session dedupe). A session without a
-    /// goal seeds the baseline silently. `wait_for_driver` waits out a
-    /// driver-lock holder instead of skipping the check.
     pub(crate) fn goal_update_if_changed(
         &self,
         emit: &mut dyn FnMut(EngineEvent) -> bool,
@@ -343,9 +319,6 @@ impl AgentSessionEngine {
             if baseline_only {
                 return true;
             }
-            // A goal that left the active state retires its pending wake; a
-            // REPLACEMENT goal retires it too — the old goal's wake would
-            // fire its marker into the new goal.
             if goal.status != pa_core::goals::GoalStatus::Active || replaced {
                 self.cancel_goal_wake();
             }
@@ -355,19 +328,11 @@ impl AgentSessionEngine {
         })
     }
 
-    /// Wrap one prompt's emit callback so every forwarded event is followed
-    /// by a goal-change check: host requests and session-command mutations
-    /// surface as `goal_update` the moment they happen, so the announcement
-    /// row lands between the surrounding rows.
     pub(crate) fn goal_tracking_emit<'a>(
         &'a self,
         emit: &'a mut dyn FnMut(EngineEvent) -> bool,
     ) -> impl FnMut(EngineEvent) -> bool + 'a {
         move |event: EngineEvent| {
-            // The run's last event: no later event re-checks, so the check
-            // waits out a driver-lock holder. Safe here: the terminal events
-            // emit from the turn's synchronous frame, which holds no goal or
-            // session guard; mid-turn events can emit inside async contexts.
             let terminal = matches!(event, EngineEvent::Done(_) | EngineEvent::DoneAborted);
             if !emit(event) {
                 return false;

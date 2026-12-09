@@ -1,5 +1,3 @@
-// large_futures: stack futures on hot paths by design. too_many_lines: style gate
-// only. Casts: 64-bit targets; narrowing sits at bounded OS/protocol boundaries.
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -8,11 +6,6 @@
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-
-//! End-to-end containment tests for the daemon-discovery commands. Every
-//! daemon lives in a test-created fixture directory. A discovery scan or
-//! `shutdown --force` run from a *different* fixture root must never see or
-//! stop it — nor any other live daemon on the machine.
 #![cfg(unix)]
 
 #[path = "../../pa-daemon/tests/support/daemon_socket.rs"]
@@ -26,8 +19,6 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-/// Environment keys this box's own prime-agent worker sets; they must not
-/// leak into spawned supervisors.
 const SCRUB_ENV: [&str; 9] = [
     "PRIME_AGENT_INTERNAL_DAEMON_WORKER",
     "PRIME_AGENT_INTERNAL_DAEMON_WORKER_TOKEN",
@@ -40,8 +31,6 @@ const SCRUB_ENV: [&str; 9] = [
     "PRIME_AGENT_INTERNAL_SESSION_LEASE_OWNER_ID",
 ];
 
-/// Child-mode env var for the launcher test's re-exec'd client (below):
-/// the socket the client must launch a supervisor on.
 const LAUNCHER_CLIENT_SOCKET_ENV: &str = "PRIME_AGENT_TEST_LAUNCHER_CLIENT_SOCKET";
 
 fn cli_binary() -> PathBuf {
@@ -57,8 +46,6 @@ fn fixture_dir() -> tempfile::TempDir {
         .expect("fixture dir")
 }
 
-/// A spawned supervisor, killed on drop so a failed test never leaks a
-/// daemon into the machine.
 struct Daemon {
     child: Child,
 }
@@ -70,9 +57,6 @@ impl Drop for Daemon {
     }
 }
 
-/// Spawn the real supervisor on a fixture socket the way production does
-/// (`prime-agent --mode daemon --daemon-socket`), with agent dir and TMPDIR
-/// pinned inside the fixture root so every socket it ever makes stays there.
 #[allow(clippy::zombie_processes)]
 fn spawn_daemon(socket: &Path, agent_dir: &Path, tmp_dir: &Path) -> Daemon {
     std::fs::create_dir_all(agent_dir).expect("agent dir");
@@ -89,9 +73,6 @@ fn spawn_daemon(socket: &Path, agent_dir: &Path, tmp_dir: &Path) -> Daemon {
     for key in SCRUB_ENV {
         command.env_remove(key);
     }
-    // A supervisor killed at teardown must not leak its session workers into
-    // later test binaries: the worker's supervisor-lost exit runs on this
-    // short window instead of the 5-minute default.
     command.env(
         pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
         "15000",
@@ -101,9 +82,6 @@ fn spawn_daemon(socket: &Path, agent_dir: &Path, tmp_dir: &Path) -> Daemon {
     Daemon { child }
 }
 
-/// Run the CLI with its state root pinned inside `root`: agent dir and TMPDIR
-/// resolve there, so the invocation's `DaemonStateRoot` can never be the
-/// ambient environment's real paths.
 fn run_cli(root: &Path, args: &[&str]) -> Output {
     let agent_dir = root.join("agent");
     std::fs::create_dir_all(&agent_dir).expect("agent dir");
@@ -116,23 +94,10 @@ fn run_cli(root: &Path, args: &[&str]) -> Output {
     for key in SCRUB_ENV {
         command.env_remove(key);
     }
-    // The state root follows this var (the env-pinned root contract), so a
-    // root-less invocation must not inherit an ambient pin.
     command.env_remove("PRIME_AGENT_DAEMON_SOCKET");
     command.output().expect("spawn CLI binary")
 }
 
-/// The same launcher used before the TUI attaches must create a supervisor
-/// outside the TUI's terminal session. Otherwise closing that terminal can
-/// hang up a daemon that still serves other clients.
-///
-/// The launching client is a separate process: this test binary re-exec'd
-/// in the child mode below, with the fixture's state environment pinned on
-/// its spawn the same way `spawn_daemon` pins its children. The supervisor
-/// the client launches inherits that pinned environment — never this
-/// process's ambient one, which on a dev box points at the real agent dir —
-/// and afterwards the whole client process is gone, not just its runtime:
-/// the terminal-close scenario. Only the supervisor it spawned may remain.
 #[test]
 fn interactive_launcher_detaches_supervisor_from_client_session() {
     use std::io::{BufRead as _, BufReader};
@@ -161,9 +126,6 @@ fn interactive_launcher_detaches_supervisor_from_client_session() {
     for key in SCRUB_ENV {
         client.env_remove(key);
     }
-    // A supervisor killed at teardown must not leak its session workers
-    // into later test binaries: the worker's supervisor-lost exit runs on
-    // this short window instead of the 5-minute default.
     client.env(
         pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
         "15000",
@@ -175,7 +137,6 @@ fn interactive_launcher_detaches_supervisor_from_client_session() {
         String::from_utf8_lossy(&client.stdout),
         String::from_utf8_lossy(&client.stderr),
     );
-    // The spawning client's process, runtime, and probe connection are gone.
 
     let stream = UnixStream::connect(&socket).expect("daemon socket");
     let mut hello = String::new();
@@ -196,11 +157,6 @@ fn interactive_launcher_detaches_supervisor_from_client_session() {
     );
 }
 
-/// Child mode for the test above (a plain `cargo test` run without the env
-/// var passes trivially): this binary re-exec'd as the launching client —
-/// run the real launcher (`ensure_daemon_running_with`, the interactive
-/// mode's pre-TUI path) against the fixture socket and exit, leaving only
-/// the detached supervisor behind.
 #[test]
 fn launcher_client_child_mode() {
     let Some(socket) = std::env::var_os(LAUNCHER_CLIENT_SOCKET_ENV) else {
@@ -221,20 +177,12 @@ fn launcher_client_child_mode() {
         .expect("launch supervisor");
 }
 
-/// Cleanup for a daemon spawned by the interactive launcher rather than by
-/// this test process's `Command`, including a failed assertion's unwind:
-/// write the force-shutdown command over the wire, wait for the supervisor
-/// to stop listening (its listener is torn down as it exits), and SIGKILL
-/// it when the bound passes — a hung daemon must not leak into later test
-/// binaries, nor outlive the fixture tempdir's removal below.
 struct DetachedDaemon {
     socket: PathBuf,
 }
 
 impl Drop for DetachedDaemon {
     fn drop(&mut self) {
-        // `None`: the daemon is already gone, or wedged before its hello
-        // with no pid to kill — nothing left to clean up.
         let Some(pid) = run_shutdown_on_socket(&self.socket) else {
             return;
         };
@@ -254,14 +202,9 @@ impl Drop for DetachedDaemon {
     }
 }
 
-/// Connect to the daemon on `socket`, read its hello for the supervisor
-/// pid, and write the force-shutdown command. `None`: the daemon is
-/// already gone, or wedged before its hello.
 fn run_shutdown_on_socket(socket: &Path) -> Option<i32> {
     use std::io::{BufRead as _, BufReader, Write as _};
     let mut stream = UnixStream::connect(socket).ok()?;
-    // A wedged daemon must not hang the cleanup handshake: the hello is
-    // read under a short bound.
     stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
     let mut hello = String::new();
     BufReader::new(stream.try_clone().ok()?)
@@ -276,14 +219,10 @@ fn run_shutdown_on_socket(socket: &Path) -> Option<i32> {
         "protocol": { "name": "prime-agent.daemon", "version": pa_types::daemon::DAEMON_PROTOCOL_VERSION },
         "command": { "type": "shutdown", "force": true }
     });
-    // The write is best-effort: a failed write leaves the kill path above
-    // as the safety net.
     let _ = writeln!(stream, "{command}");
     Some(pid)
 }
 
-/// Wait until nothing accepts connections on `socket`, bounded; `false`
-/// means the bound passed with the socket still live.
 fn socket_stops_accepting(socket: &Path, bound: Duration) -> bool {
     let deadline = Instant::now() + bound;
     while UnixStream::connect(socket).is_ok() {
@@ -303,7 +242,6 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
-/// Every socketPath in a JSON report, from both the stopped and failed rows.
 fn reported_socket_paths(report: &Value) -> Vec<String> {
     ["stopped", "failed", "reaped", "skipped"]
         .iter()
@@ -326,10 +264,9 @@ fn reported_socket_paths(report: &Value) -> Vec<String> {
 fn doctor_lists_and_then_reaps_an_idle_root_owned_daemon() {
     let fixture = fixture_dir();
     let agent_dir = fixture.path().join("agent");
-    let socket = agent_dir.join("daemon.sock"); // non-default: not <socket-dir>/daemon.sock
+    let socket = agent_dir.join("daemon.sock");
     let mut daemon = spawn_daemon(&socket, &agent_dir, &fixture.path().join("tmp"));
 
-    // Inspect-only doctor: the daemon shows up in the table and survives.
     let inspect = run_cli(fixture.path(), &["doctor"]);
     assert_eq!(inspect.status.code(), Some(0), "{}", stderr(&inspect));
     let table = stdout(&inspect);
@@ -353,7 +290,6 @@ fn doctor_lists_and_then_reaps_an_idle_root_owned_daemon() {
     );
     assert!(daemon.child.try_wait().expect("wait").is_none());
 
-    // `doctor --fix` reaps the idle non-default daemon.
     let fix = run_cli(fixture.path(), &["doctor", "--fix", "--json"]);
     assert_eq!(fix.status.code(), Some(0), "{}", stderr(&fix));
     let report: Value = serde_json::from_str(&stdout(&fix)).expect("reap json report");
@@ -392,7 +328,6 @@ fn shutdown_without_force_requires_confirmation_and_harms_nothing() {
     let socket = agent_dir.join("daemon.sock");
     let mut daemon = spawn_daemon(&socket, &agent_dir, &fixture.path().join("tmp"));
 
-    // Non-interactive stdin: the router refuses before any discovery.
     let tty_error = run_cli(fixture.path(), &["shutdown"]);
     assert_eq!(tty_error.status.code(), Some(1));
     assert!(
@@ -405,7 +340,6 @@ fn shutdown_without_force_requires_confirmation_and_harms_nothing() {
     );
     assert!(UnixStream::connect(&socket).is_ok());
 
-    // JSON without force: the daemon is counted, the report demands --force.
     let json_error = run_cli(fixture.path(), &["shutdown", "--json"]);
     assert_eq!(json_error.status.code(), Some(1));
     let report: Value = serde_json::from_str(&stdout(&json_error)).expect("json report");
@@ -431,25 +365,18 @@ fn shutdown_without_force_requires_confirmation_and_harms_nothing() {
         stdout(&json_error)
     );
 
-    // The daemon is untouched by both refusals.
     assert!(UnixStream::connect(&socket).is_ok());
     assert!(daemon.child.try_wait().expect("wait").is_none());
 }
 
 #[test]
 fn discovery_and_shutdown_from_another_root_leave_a_foreign_daemon_alive() {
-    // Fixture A holds a live supervisor; fixture B is a completely different
-    // state root. Everything run from B must leave A untouched.
     let fixture_a = fixture_dir();
     let fixture_b = fixture_dir();
     let agent_a = fixture_a.path().join("agent");
-    // The socket must sit inside A's state root (the agent dir) so root-A
-    // discovery is expected to own it; anything at the fixture root itself
-    // is outside the root by the TS state-root rules.
     let socket_a = agent_a.join("daemon.sock");
     let mut daemon = spawn_daemon(&socket_a, &agent_a, &fixture_a.path().join("tmp"));
 
-    // `status` from root B: A is not in B's root, so nothing is reported.
     let status = run_cli(fixture_b.path(), &["status", "--json"]);
     assert_eq!(
         status.status.code(),
@@ -459,9 +386,6 @@ fn discovery_and_shutdown_from_another_root_leave_a_foreign_daemon_alive() {
     );
     assert_eq!(stdout(&status).trim(), "[]");
 
-    // `shutdown --force --json` from root B: succeeds, reports nothing, and
-    // reports no socket outside fixture B (a containment regression would
-    // surface this sandbox's live ambient daemons here — or kill them).
     let shutdown = run_cli(fixture_b.path(), &["shutdown", "--force", "--json"]);
     assert_eq!(
         shutdown.status.code(),
@@ -477,7 +401,6 @@ fn discovery_and_shutdown_from_another_root_leave_a_foreign_daemon_alive() {
         stdout(&shutdown)
     );
 
-    // The daemon in A survived untouched: still listening, still running.
     assert!(
         UnixStream::connect(&socket_a).is_ok(),
         "foreign daemon socket must still accept connections"
@@ -487,8 +410,6 @@ fn discovery_and_shutdown_from_another_root_leave_a_foreign_daemon_alive() {
         "foreign daemon process must still be running"
     );
 
-    // Positive control: the same shutdown rooted at A does stop A's daemon —
-    // containment only excludes what is outside the invocation's root.
     let shutdown = run_cli(fixture_a.path(), &["shutdown", "--force", "--json"]);
     assert_eq!(
         shutdown.status.code(),
@@ -509,13 +430,9 @@ fn discovery_and_shutdown_from_another_root_leave_a_foreign_daemon_alive() {
         stdout(&shutdown)
     );
 
-    // The supervisor exits and stops listening.
     wait_until_stopped(&socket_a, &mut daemon);
 }
 
-/// Wait for the daemon's socket to stop accepting connections and its
-/// process to exit, bounded at 10s (a supervisor shutdown handshake is fast;
-/// the bound only guards a stuck test).
 fn wait_until_stopped(socket: &Path, daemon: &mut Daemon) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while UnixStream::connect(socket).is_ok() && Instant::now() < deadline {
@@ -537,10 +454,6 @@ fn wait_until_stopped(socket: &Path, daemon: &mut Daemon) {
     );
 }
 
-/// The env-pinned invocation shape: the CLI runs with daemon B's state
-/// environment — B's agent dir, the shared TMPDIR, and B's socket through
-/// `PRIME_AGENT_DAEMON_SOCKET` (a root-less invocation scrubs an ambient
-/// pin so it resolves the default root).
 fn run_cli_state_env(
     tmp: &Path,
     agent_dir: &Path,
@@ -564,9 +477,6 @@ fn run_cli_state_env(
     command.output().expect("spawn CLI binary")
 }
 
-/// A raw JSONL protocol client: connect, then wait for the response
-/// carrying the request id (the hello line on a fresh connection is
-/// skipped on the way).
 struct Wire {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
@@ -618,9 +528,6 @@ impl Wire {
     }
 }
 
-/// One live scripted (faux) session: the supervisor spawns a real worker
-/// whose engine answers from the script file, so a worker process exists
-/// without any model traffic.
 fn create_scripted_session(socket: &Path, agent_dir: &Path) -> String {
     let sessions = agent_dir.join("sessions");
     std::fs::create_dir_all(&sessions).expect("sessions dir");
@@ -652,8 +559,6 @@ fn create_scripted_session(socket: &Path, agent_dir: &Path) -> String {
 }
 
 fn pid_alive(pid: u32) -> bool {
-    // Signal 0 is a pure liveness probe (the test binary runs as the same
-    // user as the daemons it spawned).
     unsafe { libc::kill(pid as i32, 0) == 0 }
 }
 
@@ -665,9 +570,6 @@ fn wait_for_pid_exit(pid: u32, bound: Duration) -> bool {
     !pid_alive(pid)
 }
 
-/// The worker descriptors a supervisor persists under
-/// `<agent-dir>/daemon-workers/<key>/` (`supervisor-config` has no .json and
-/// is skipped); unreadable or unparsable files are not safe targets either.
 fn worker_descriptors(agent_dir: &Path) -> Vec<Value> {
     let mut descriptors = Vec::new();
     let Ok(directories) = std::fs::read_dir(agent_dir.join("daemon-workers")) else {
@@ -691,7 +593,6 @@ fn worker_descriptors(agent_dir: &Path) -> Vec<Value> {
     descriptors
 }
 
-/// The pid of the live worker a supervisor tracks for its own socket.
 fn tracked_worker_pid(agent_dir: &Path, supervisor_socket: &Path) -> u32 {
     let supervisor = supervisor_socket.to_string_lossy().to_string();
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -718,17 +619,6 @@ fn tracked_worker_pid(agent_dir: &Path, supervisor_socket: &Path) -> u32 {
     }
 }
 
-/// The 2026-10-14 incident, end to end: an isolated test daemon's
-/// `shutdown --force` stopped the shared default daemon and killed every
-/// live worker on the machine — the state root ignored
-/// `PRIME_AGENT_DAEMON_SOCKET`, and the residual sweep treated worker
-/// sockets as daemons. One shared TMPDIR, so every worker socket any daemon
-/// spawns listens in the shared product socket dir, exactly like a real
-/// machine: A owns the product-default socket, B and C are pinned to
-/// sockets inside one shared directory outside the product socket dir, with
-/// live workers of their own. A shutdown must stop only the daemons its
-/// root owns — the pinned socket, never the pinned directory — and never
-/// another daemon's workers.
 #[test]
 fn force_shutdown_from_an_env_pinned_root_stops_only_that_daemon_tree() {
     let shared_tmp = fixture_dir();
@@ -740,27 +630,21 @@ fn force_shutdown_from_an_env_pinned_root_stops_only_that_daemon_tree() {
         .path()
         .join(format!("prime-agent-{}", unsafe { libc::getuid() }));
 
-    let socket_a = socket_dir.join("daemon.sock"); // the product default
+    let socket_a = socket_dir.join("daemon.sock");
     let agent_a = fixture_a.path().join("agent");
     let mut daemon_a = spawn_daemon(&socket_a, &agent_a, shared_tmp.path());
     let _session_a = create_scripted_session(&socket_a, &agent_a);
     let worker_a = tracked_worker_pid(&agent_a, &socket_a);
 
-    // B and C are pinned inside one shared pins directory OUTSIDE the
-    // product socket dir: a pinned root must own its pinned socket, never
-    // the whole directory (B's shutdown must not see C in there).
     let pins_dir = shared_tmp.path().join("pins");
     std::fs::create_dir_all(&pins_dir).expect("pins dir");
 
     let agent_b = fixture_b.path().join("agent");
-    let socket_b = pins_dir.join("b.sock"); // env-pinned, isolated
+    let socket_b = pins_dir.join("b.sock");
     let mut daemon_b = spawn_daemon(&socket_b, &agent_b, shared_tmp.path());
     let _session_b = create_scripted_session(&socket_b, &agent_b);
     let worker_b = tracked_worker_pid(&agent_b, &socket_b);
 
-    // Like the launcher-pinned daemon of the incident: C's supervisor socket
-    // sits outside the product socket dir, but its worker still listens
-    // there. C shares B's pins directory.
     let agent_c = fixture_c.path().join("agent");
     let socket_c = pins_dir.join("c.sock");
     let mut daemon_c = spawn_daemon(&socket_c, &agent_c, shared_tmp.path());
@@ -772,8 +656,6 @@ fn force_shutdown_from_an_env_pinned_root_stops_only_that_daemon_tree() {
         "all three workers must be live before any shutdown"
     );
 
-    // (a) B's env-pinned shutdown stops only B: A and C — supervisors and
-    // workers alike — are outside B's root.
     let shutdown = run_cli_state_env(
         shared_tmp.path(),
         &agent_b,
@@ -832,9 +714,6 @@ fn force_shutdown_from_an_env_pinned_root_stops_only_that_daemon_tree() {
         "C's worker must survive B's env-pinned shutdown"
     );
 
-    // (b) The default-rooted shutdown from A stops A and its worker, and
-    // must leave C's worker alone even though it listens in A's socket dir:
-    // the sweep only ever sees supervisors.
     let shutdown = run_cli_state_env(
         shared_tmp.path(),
         &agent_a,
@@ -877,7 +756,6 @@ fn force_shutdown_from_an_env_pinned_root_stops_only_that_daemon_tree() {
         "C must still accept connections"
     );
 
-    // (c) Cleanup: C's own env-pinned shutdown stops C and its worker.
     let shutdown = run_cli_state_env(
         shared_tmp.path(),
         &agent_c,
@@ -905,9 +783,6 @@ fn force_shutdown_from_an_env_pinned_root_stops_only_that_daemon_tree() {
     );
 }
 
-/// An agent-dir override can contain the shared worker directory while its
-/// own supervisor is pinned elsewhere. Such a root must still exclude other
-/// supervisors' workers from both discovery and the force residual sweep.
 #[test]
 fn a_pinned_root_with_an_overlapping_agent_dir_never_stops_foreign_workers() {
     let shared_tmp = fixture_dir();
@@ -915,8 +790,6 @@ fn a_pinned_root_with_an_overlapping_agent_dir_never_stops_foreign_workers() {
     let foreign_fixture = fixture_dir();
     let own_socket = pins.path().join("own.sock");
     let foreign_socket = pins.path().join("foreign.sock");
-    // Every worker socket is below shared_tmp, which is also this root's
-    // agent dir. Neither supervisor socket is below it.
     let own_agent = shared_tmp.path();
     let foreign_agent = foreign_fixture.path().join("agent");
     let mut own_daemon = spawn_daemon(&own_socket, own_agent, shared_tmp.path());
@@ -965,17 +838,11 @@ fn a_pinned_root_with_an_overlapping_agent_dir_never_stops_foreign_workers() {
     );
     assert!(UnixStream::connect(&foreign_socket).is_ok());
 
-    // Teardown names the exact fixture socket; no machine-wide discovery.
     run_shutdown_on_socket(&foreign_socket).expect("foreign shutdown handshake");
     wait_until_stopped(&foreign_socket, &mut foreign_daemon);
     assert!(wait_for_pid_exit(foreign_worker, Duration::from_secs(10)));
 }
 
-/// A fresh top-level invocation must not inherit an ancestor worker's
-/// identity: a kernel bash hands a worker's full environment to every
-/// child, so `prime-agent --mode daemon --daemon-socket B` launched from
-/// inside a worker must come up as B's supervisor — never as a second
-/// worker of the live supervisor the inherited env points at.
 #[test]
 fn a_daemon_launched_with_an_inherited_worker_env_comes_up_as_a_supervisor() {
     let fixture = fixture_dir();
@@ -992,7 +859,6 @@ fn a_daemon_launched_with_an_inherited_worker_env_comes_up_as_a_supervisor() {
         .arg(&socket)
         .env("PRIME_AGENT_CODING_AGENT_DIR", &agent_dir)
         .env("TMPDIR", &tmp_dir)
-        // The inherited worker handshake set (what a kernel bash sees).
         .env(pa_daemon::worker::WORKER_ROLE_ENV, "1")
         .env(
             pa_daemon::worker::WORKER_TOKEN_ENV,

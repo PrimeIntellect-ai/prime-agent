@@ -1,6 +1,3 @@
-//! Trace uploads (TS `agent-traces.ts`): the `/traces` command family — credential
-//! precedence, the session preview, the single-session upload with its durable outbox
-//! cursor, and the upload-all sweep with the rate-limit gate.
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,18 +33,14 @@ pub const MAX_TRACE_BYTES: u64 = 20 * 1024 * 1024;
 pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 15_000;
 const TRACE_UPLOAD_RETRY_BASE_DELAY_MS: u64 = 500;
 const TRACE_UPLOAD_RETRY_MAX_DELAY_MS: u64 = 10_000;
-/// 3 retries means up to 4 requests.
 const TRACE_UPLOAD_MAX_RETRIES: u32 = 3;
-/// The uniform half-window fraction.
 const TRACE_UPLOAD_RETRY_JITTER: f64 = 0.2;
 const TRACE_PREVIEW_MAX_CHARS: usize = 8_000;
 const TRACE_UPLOAD_ALL_CONCURRENCY: usize = 4;
 const TRACE_UPLOAD_RATE_LIMIT_REQUESTS: u64 = 5;
 const TRACE_UPLOAD_RATE_LIMIT_WINDOW_MS: u64 = 60_000;
 const TRACE_UPLOAD_RATE_LIMIT_SAFETY_MS: u64 = 100;
-/// The cap a `Retry-After` date is clamped to.
 const MAX_TIMER_DELAY_MS: u64 = (1_u64 << 31) - 1;
-/// The ceil of the rate window over the request count, plus the safety margin.
 const TRACE_UPLOAD_ALL_MIN_REQUEST_INTERVAL_MS: u64 = TRACE_UPLOAD_RATE_LIMIT_WINDOW_MS
     / TRACE_UPLOAD_RATE_LIMIT_REQUESTS
     + TRACE_UPLOAD_RATE_LIMIT_SAFETY_MS;
@@ -56,8 +49,6 @@ const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 pub const PRIME_AGENT_TRACES_PROVIDER_ID: &str = "prime-agent-traces";
 pub const PRIME_INFERENCE_PROVIDER_ID: &str = "prime-inference";
 
-// Credential
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TraceCredentialSource {
     Environment,
@@ -65,7 +56,6 @@ pub enum TraceCredentialSource {
     PrimeInference,
 }
 
-/// The resolved key with the label the status block shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraceCredential {
     pub api_key: String,
@@ -122,8 +112,6 @@ pub fn resolve_traces_base_url(base_url: Option<&str>) -> String {
     crate::auth::resolve_prime_agent_traces_base_url(base_url)
 }
 
-// Results
-
 #[derive(Debug, Clone, PartialEq)]
 pub enum TraceUploadResult {
     Uploaded {
@@ -151,7 +139,6 @@ pub enum TraceUploadResult {
     },
 }
 
-/// The ready payload, boxed because the ready arm dwarfs the fallback states.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TracePreviewData {
     pub session_file: PathBuf,
@@ -202,12 +189,8 @@ pub enum TraceUploadDelay {
     RateLimit(u64),
 }
 
-/// One call per reported wait, before the arm's next request.
 pub type TraceUploadDelaySink = Arc<dyn Fn(TraceUploadDelay) + Send + Sync>;
 
-// Cancellation
-
-/// Checked between files and waited on inside sleeps and requests.
 #[derive(Clone, Default)]
 pub struct TraceUploadCancel {
     flag: Arc<AtomicBool>,
@@ -230,7 +213,6 @@ impl TraceUploadCancel {
         self.flag.load(Ordering::Acquire)
     }
 
-    /// Resolves once cancelled.
     pub async fn wait(&self) {
         loop {
             let notified = self.notify.notified();
@@ -242,7 +224,6 @@ impl TraceUploadCancel {
     }
 }
 
-/// The sleep resolves early when the signal aborts.
 async fn delay(ms: u64, cancel: Option<&TraceUploadCancel>) {
     match cancel {
         None => tokio::time::sleep(std::time::Duration::from_millis(ms)).await,
@@ -287,8 +268,6 @@ impl TraceUploadSignature {
     }
 }
 
-// Session header + context
-
 fn read_trace_session_header(path: &Path) -> Option<pa_types::session::SessionHeader> {
     read_trace_session_header_checked(path).ok().flatten()
 }
@@ -299,7 +278,6 @@ fn read_trace_session_header_checked(
     use std::io::BufRead;
     let file = std::fs::File::open(path)?;
     let mut first_line = String::new();
-    // Corrupt headers must not allocate an entire unbounded transcript line.
     if let Err(error) = std::io::Read::take(std::io::BufReader::new(file), 256 * 1024 + 1)
         .read_line(&mut first_line)
     {
@@ -332,8 +310,6 @@ fn is_trace_session_header(value: &Value) -> bool {
             .is_none_or(serde_json::Value::is_string)
 }
 
-/// Node `resolve`'s lexical normalization (`.` and `..` folded; relative
-/// paths anchor at the current directory).
 fn resolve_path(path: &Path) -> PathBuf {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
@@ -353,7 +329,6 @@ fn resolve_path(path: &Path) -> PathBuf {
     resolved
 }
 
-/// An absolute parent as-is, else relative to the session file's directory.
 fn resolve_parent_session_path(session_file: &Path, parent_session: &str) -> PathBuf {
     if Path::new(parent_session).is_absolute() {
         PathBuf::from(parent_session)
@@ -365,7 +340,6 @@ fn resolve_parent_session_path(session_file: &Path, parent_session: &str) -> Pat
     }
 }
 
-/// Leaf-to-root walk: the first `git_state` on the active branch's chain wins.
 fn active_git_context(
     body: &str,
     header: &pa_types::session::SessionHeader,
@@ -442,8 +416,6 @@ fn active_git_context(
     )
 }
 
-/// The trace id is the root of the parent chain (subagent sessions upload
-/// under their parent's id); the immediate parent feeds `X-Parent-Session`.
 fn resolve_trace_context(
     session_file: &Path,
     header: &pa_types::session::SessionHeader,
@@ -488,8 +460,6 @@ fn trace_content_preview(body: &str, max_chars: usize) -> (String, bool) {
         true,
     )
 }
-
-// Outbox
 
 fn agent_trace_outbox_dir(agent_dir: &Path) -> PathBuf {
     agent_dir.join("agent-traces-outbox")
@@ -550,8 +520,6 @@ fn signature_equals(recorded: Option<TraceUploadSignature>, current: TraceUpload
     recorded.is_some_and(|recorded| recorded == current)
 }
 
-// Separate short mutation leases from delivery leases (which cover network
-// waits). Persist callers only try-lock; cursor/prune work stays in background.
 fn outbox_mutation_lock(entry: &Path) -> std::io::Result<std::fs::File> {
     let lock = entry.with_extension("mutation-lock");
     let mut options = std::fs::OpenOptions::new();
@@ -597,8 +565,6 @@ fn record_agent_trace_outbox_upload(
     std::fs::rename(temp, entry_path)?;
     Ok(())
 }
-
-// Preview
 
 pub async fn preview_trace_file(
     session_file: Option<&Path>,
@@ -674,14 +640,11 @@ pub async fn preview_trace_file(
     }))
 }
 
-// Trace log
-
 #[must_use]
 pub fn agent_traces_log_path(agent_dir: &Path) -> PathBuf {
     agent_dir.join("logs").join("agent-traces.log")
 }
 
-/// Every failure stays silent: a broken log dir must not break the upload.
 fn append_rotating_log(log_path: &Path, message: &str) {
     let write = || -> std::io::Result<()> {
         use std::io::Write;

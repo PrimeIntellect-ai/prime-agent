@@ -1,10 +1,3 @@
-//! The composition root's `/update` runner: the installer funnel with the
-//! output captured — the TUI stays mounted while the install runs, so the
-//! installer's own progress never writes to the live frame, and the
-//! failure tail becomes the error row's message. It follows the same
-//! update channel as `prime-agent update`. Both surfaces consult the
-//! same pa-core Homebrew detector before entering the installer funnel.
-
 use pa_core::update::homebrew;
 use pa_core::update::installer::{self, InstallerOutput};
 
@@ -29,8 +22,6 @@ impl pa_tui::update_command::UpdateCommands for ClientUpdate {
                             kind: kind.as_str(),
                         }
                         .track(&client);
-                        // The TUI already owns a runtime; draining in the
-                        // background cannot delay the refusal row.
                         tokio::spawn(async move {
                             let _ = client.shutdown().await;
                         });
@@ -40,8 +31,6 @@ impl pa_tui::update_command::UpdateCommands for ClientUpdate {
             }
             let executable = std::env::current_exe().map_err(|error| error.to_string())?;
             if let Some(root) = pa_core::update::install::install_root_of(&executable) {
-                // Reuse the CLI's managed activation/restart transaction.
-                // Capturing the child keeps its progress off the live frame.
                 let output = tokio::process::Command::new(executable)
                     .arg("update")
                     .env(

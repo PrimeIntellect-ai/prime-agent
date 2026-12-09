@@ -1,15 +1,11 @@
-//! The unauthenticated catalog fetch layer.
-
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use thiserror::Error;
 
-/// The provider model catalog aggregate (models side of the catalog repo).
 pub const MODEL_CATALOG_URL: &str =
     "https://raw.githubusercontent.com/PrimeIntellect-ai/prime-agent-catalog/main/models/catalog.v1.json";
 
-/// The MCP service catalog aggregate (plugins side of the catalog repo).
 pub const MCP_SERVICE_CATALOG_URL: &str =
     "https://raw.githubusercontent.com/PrimeIntellect-ai/prime-agent-catalog/main/plugins/catalog.v2.json";
 
@@ -17,20 +13,15 @@ pub const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
-/// Failure of a catalog HTTP request.
 #[derive(Debug, Error)]
 pub enum FetchError {
-    /// Non-success status (the response was not read).
     #[error("Catalog request failed with status {status}")]
     Status { status: u16 },
-    /// Redirect refused, timeout, connection failure, or oversize body.
     #[error("{message}")]
     Transport { message: String },
 }
 
 impl FetchError {
-    /// HTTP status for the 401/403 scope-clearing rule; None for transport
-    /// failures and redirects.
     #[must_use]
     pub fn status(&self) -> Option<u16> {
         match self {
@@ -40,19 +31,12 @@ impl FetchError {
     }
 }
 
-/// The outcome of one catalog fetch.
 #[derive(Debug)]
 pub enum FetchOutcome {
-    /// HTTP 200 with the full body and the response `ETag` (when present).
     Fresh { body: Vec<u8>, etag: Option<String> },
-    /// HTTP 304: the snapshot is still current; reuse the cached payload.
     NotModified,
 }
 
-/// The shared catalog HTTP client. One instance serves both catalog URLs;
-/// each request is bounded by the timeout and the byte cap. The `reqwest`
-/// client is built on the first request, so a process that never fetches
-/// never loads the native trust store.
 #[derive(Debug)]
 pub struct CatalogFetcher {
     client: OnceLock<reqwest::Client>,
@@ -72,7 +56,6 @@ impl CatalogFetcher {
         Self::with_limits(FETCH_TIMEOUT, MAX_RESPONSE_BYTES)
     }
 
-    /// A fetcher with explicit bounds (tests; the Prime Inference 2 MiB cap).
     #[must_use]
     pub fn with_limits(timeout: Duration, max_bytes: usize) -> Self {
         Self {
@@ -85,7 +68,6 @@ impl CatalogFetcher {
     fn client(&self) -> &reqwest::Client {
         self.client.get_or_init(|| {
             pa_ai::utils::tls::http_client_builder()
-                // A moved catalog must be a client change, never a silent hop.
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .expect("catalog reqwest client")
@@ -149,7 +131,6 @@ impl CatalogFetcher {
         }
         if (300..400).contains(&status) {
             // Redirects are refused: a moved catalog must be a client
-            // change (`redirect: "error"` in the TS reference).
             return Err(FetchError::Transport {
                 message: "Catalog request refused a redirect".into(),
             });

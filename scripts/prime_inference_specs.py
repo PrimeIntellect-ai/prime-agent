@@ -1,19 +1,4 @@
 #!/usr/bin/env python3
-"""Report Prime Inference models whose public /models entry lacks specs.
-
-prime-agent drops every Prime Inference model whose `specs` object is null
-(crates/pa-models/src/prime_inference.rs), so such a model never appears in
-the model selector. This check lists those models, and models whose specs
-miss or null a field the client reads, so the list can go to the inference team.
-
-Prints a markdown table (also appended to $GITHUB_STEP_SUMMARY when set) and
-one `::error::` annotation per flagged model, and exits 1 if any model is
-flagged. Run by .github/workflows/prime-inference-specs.yml; the name avoids
-the check_*.py prefix, which ci.yml runs as lifecycle checks on every PR.
-
-Usage:
-    python3 scripts/prime_inference_specs.py
-"""
 
 import json
 import os

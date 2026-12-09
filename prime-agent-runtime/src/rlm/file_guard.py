@@ -1,10 +1,3 @@
-"""Read-before-edit and external-change guard for the Python REPL kernel.
-
-Installs a lightweight ``sys.addaudithook`` observer on ``open`` events so that
-``edit.run`` can refuse to modify an existing file that has never been read in
-the current REPL session or whose ``(st_mtime_ns, st_size)`` changed on disk
-since the last recorded read or edit.
-"""
 
 from __future__ import annotations
 

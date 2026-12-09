@@ -1,5 +1,3 @@
-//! Codex API error types and event mapping.
-
 use std::collections::HashMap;
 
 use serde_json::{json, Map, Value};
@@ -10,9 +8,8 @@ use crate::utils_inner::diagnostics::now_ms;
 use crate::utils_inner::http::HttpResponse;
 use crate::utils_inner::stream_failure::ProviderError;
 
-/// Codex API error.
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // full TS error surface; fields are read by future retry plumbing
+#[allow(dead_code)]
 pub struct CodexApiError {
     pub message: String,
     pub code: Option<String>,
@@ -22,7 +19,7 @@ pub struct CodexApiError {
 }
 
 impl CodexApiError {
-    #[allow(dead_code)] // parity helper; the transport loops build the struct literally
+    #[allow(dead_code)]
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
@@ -33,8 +30,6 @@ impl CodexApiError {
         }
     }
 
-    /// The TS provider surfaces `CodexApiError.message` verbatim (the usage-limit friendly text
-    /// included) instead of the classified rewrite.
     pub fn into_provider_error(self) -> ProviderError {
         ProviderError::Http(crate::utils_inner::stream_failure::ProviderHttpError {
             message: self.message,
@@ -57,19 +52,15 @@ impl std::fmt::Display for CodexApiError {
     }
 }
 
-/// Codex protocol (framing/JSON) error.
 #[derive(Debug, Clone)]
 pub struct CodexProtocolError {
     pub message: String,
-    /// The invalid frame the TS error keeps for debugging; user-facing text never embeds it.
-    #[allow(dead_code)] // full TS error surface; parity helper for debugging
+    #[allow(dead_code)]
     pub payload: Option<Value>,
 }
 
 impl CodexProtocolError {
     pub fn into_provider_error(self) -> ProviderError {
-        // TS surfaces `CodexProtocolError.message` verbatim; the payload stays non-user-facing and
-        // the class name is recorded for the diagnostic.
         ProviderError::Http(crate::utils_inner::stream_failure::ProviderHttpError {
             message: self.message,
             status: None,
@@ -83,33 +74,19 @@ impl CodexProtocolError {
     }
 }
 
-/// The TS WebSocket transport-error surface, probe-verified against the TS binary (bun runtime):
-/// close-event failures compose `WebSocket closed {code} {reason}` and record the
-/// `WebSocketCloseError` class name; every other runtime failure is a plain `Error` with no close
-/// code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WebSocketTransportError {
-    /// A close-event failure: the composed close message plus the numeric close code.
     Close { message: String, code: u16 },
-    /// A connect- or send-phase runtime failure.
     Runtime { message: String },
 }
 
-/// Close code the TS runtime reports for a close frame that carries none (WHATWG `Status`;
-/// probe-pinned as "WebSocket closed 1005").
 pub const WEBSOCKET_CLOSE_CODE_STATUS: u16 = 1005;
-/// Close code the runtime reports for a socket death without a close frame.
 pub const WEBSOCKET_CLOSE_CODE_ABNORMAL: u16 = 1006;
-/// Close code the runtime reports for frames it cannot parse.
 pub const WEBSOCKET_CLOSE_CODE_PROTOCOL: u16 = 1002;
-/// Close code for a message the runtime refuses as too big.
 pub const WEBSOCKET_CLOSE_CODE_TOO_BIG: u16 = 1009;
-/// The runtime's close-event reason for an abrupt socket death.
 pub const WEBSOCKET_CONNECTION_ENDED_REASON: &str = "Connection ended";
 
 impl WebSocketTransportError {
-    /// `extractWebSocketCloseError`'s composition: `WebSocket closed {code} {reason}` (trimmed),
-    /// with the 1009 no-reason special case (`"message too big"`).
     pub fn close(code: u16, reason: &str) -> Self {
         let mut reason_text = if reason.is_empty() {
             String::new()
@@ -125,14 +102,12 @@ impl WebSocketTransportError {
         Self::Close { message, code }
     }
 
-    /// A plain runtime failure (`Error` in the TS) with the given text.
     pub fn runtime(message: impl Into<String>) -> Self {
         Self::Runtime {
             message: message.into(),
         }
     }
 
-    /// The TS error class name the diagnostics record (`error.name`).
     pub fn error_name(&self) -> &'static str {
         match self {
             Self::Close { .. } => "WebSocketCloseError",
@@ -140,8 +115,6 @@ impl WebSocketTransportError {
         }
     }
 
-    /// The numeric close code the TS diagnostic records (`error.code`);
-    /// plain runtime failures carry none.
     pub fn close_code(&self) -> Option<u16> {
         match self {
             Self::Close { code, .. } => Some(*code),
@@ -149,7 +122,6 @@ impl WebSocketTransportError {
         }
     }
 
-    /// The user-facing text (TS `error.message`).
     pub fn message(&self) -> &str {
         match self {
             Self::Close { message, .. } | Self::Runtime { message } => message,
@@ -163,14 +135,11 @@ impl std::fmt::Display for WebSocketTransportError {
     }
 }
 
-/// Unified in-band stream error used by the transport loops.
 #[derive(Debug, Clone)]
 pub enum CodexStreamError {
     Api(CodexApiError),
     Protocol(CodexProtocolError),
-    /// Transport-level failure with the TS runtime's error surface.
     Transport(WebSocketTransportError),
-    /// Abort requested by the cancellation token.
     Aborted,
 }
 
@@ -223,8 +192,6 @@ impl std::fmt::Display for CodexStreamError {
     }
 }
 
-/// A `previous_response_not_found` API error means the request must be resent in full instead of
-/// chained.
 pub fn is_stale_codex_continuation_error(error: &CodexStreamError) -> bool {
     match error {
         CodexStreamError::Api(api) => api
@@ -279,7 +246,6 @@ fn codex_usage_limit_message(
                 .saturating_sub(now_ms() as i64)
         })
         .map(|ms| ms.max(0) as u64);
-    // The minutes wait is f64 rounding math; u64 ms is the message's integral form.
     #[allow(
         clippy::cast_precision_loss,
         clippy::cast_possible_truncation,
@@ -305,8 +271,6 @@ fn code_regex_match(code: &str) -> bool {
         || code.contains("rate_limit_exceeded")
 }
 
-/// Map an HTTP error response to a [`CodexApiError`], honoring usage-limit friendly messages and
-/// the max(Retry-After header, `resets_at`) rule.
 pub async fn parse_error_response(response: &mut HttpResponse) -> CodexApiError {
     let status = response.status;
     let mut message;
@@ -353,15 +317,12 @@ pub async fn parse_error_response(response: &mut HttpResponse) -> CodexApiError 
     }
 }
 
-/// One mapped Codex stream event: either a Responses event to process or an
-/// error. `done` marks the terminal event after which the transport closes.
 #[derive(Debug)]
 pub struct MappedCodexEvent {
     pub event: Value,
     pub done: bool,
 }
 
-/// Errors arrive flat (`{ code, message }`) or nested under `event.error`.
 pub fn map_codex_event(event: Value) -> Result<MappedCodexEvent, CodexStreamError> {
     let Some(event_type) = event.get("type").and_then(Value::as_str) else {
         return Ok(MappedCodexEvent { event, done: false });
@@ -478,7 +439,6 @@ fn normalize_codex_status(status: &Value) -> Option<&'static str> {
     }
 }
 
-/// Multipliers per <https://developers.openai.com/api/docs/pricing> (retrieved 2026-08-21).
 pub fn get_codex_service_tier_cost_multiplier(model_id: &str, service_tier: Option<&str>) -> f64 {
     match service_tier {
         Some("flex") => 0.5,
@@ -527,9 +487,6 @@ pub fn resolve_codex_service_tier(
     response_service_tier.or(request_service_tier)
 }
 
-/// The transport-failure diagnostic payload (TS-binary probe-verified): the thrown error's runtime
-/// class name (`WebSocketCloseError` for close events, plain `Error` otherwise) and, for close
-/// events, the numeric close code as `error.code`.
 pub fn append_transport_failure_diagnostic(
     output: &mut AssistantMessage,
     error: &WebSocketTransportError,
@@ -557,8 +514,6 @@ pub fn append_transport_failure_diagnostic(
     crate::utils_inner::diagnostics::append_assistant_message_diagnostic(output, diagnostic);
 }
 
-/// The diagnostic's `details`: after start the TS leaves `fallbackTransport` undefined, and
-/// `JSON.stringify` omits the key entirely.
 fn transport_failure_details(
     configured_transport: &str,
     events_emitted: bool,
@@ -608,8 +563,6 @@ mod tests {
             panic!("expected API error");
         };
         assert_eq!(api.status, Some(429));
-        // Flat errors surface the raw message with the codex prefix; friendly usage-limit text is
-        // built only from nested payloads.
         assert_eq!(api.message, "Codex error: limit hit");
     }
 
@@ -667,8 +620,6 @@ mod tests {
         assert_eq!(resolve_codex_service_tier(None, None), None);
     }
 
-    /// The TS provider surfaces `CodexApiError.message` verbatim instead of the classified rewrite,
-    /// while the diagnostic keeps the structured classification.
     #[test]
     fn api_error_message_stays_verbatim_with_structured_info() {
         let api_error = CodexApiError {

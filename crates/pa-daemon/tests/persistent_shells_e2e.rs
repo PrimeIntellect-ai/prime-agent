@@ -1,16 +1,5 @@
-//! Persistent `bash()` shells across the daemon: a shell started with
-//! `bash(..., persistent=True)` survives the daemon's shutdown (it is neither
-//! journaled for the orphan reaper nor killed by the kernel's exit hook), shows
-//! on the INACTIVE session's saved-catalog row, is re-attached by the kernel of
-//! the reopened session, and keeps running after the session's delete, its
-//! record still assigned to the deleted session. The machine-wide
-//! `list_persistent_shells` lists every shell with its assignment, and
-//! `kill_persistent_shell` ends an orphan. The live-kernel test skips (with a
-//! note) without a kernel install.
 #![cfg(target_os = "linux")]
-// Narrowing casts sit at OS boundaries (pid) where the kernel bounds the values.
 #![allow(clippy::cast_possible_wrap, clippy::cast_possible_truncation)]
-// Style gate only, not correctness: the live test is one long scenario.
 #![allow(clippy::too_many_lines)]
 
 use std::io::{BufRead, BufReader, Write};
@@ -51,7 +40,6 @@ impl Drop for Daemon {
     }
 }
 
-/// Persistent shells outlive their session: never leak one.
 struct GroupGuard(i32);
 
 impl Drop for GroupGuard {
@@ -60,8 +48,6 @@ impl Drop for GroupGuard {
     }
 }
 
-/// Whether any non-zombie process is in group `pgid` (an unreaped zombie still
-/// answers `kill(-pgid, 0)`).
 fn group_alive(pgid: i32) -> bool {
     std::fs::read_dir("/proc")
         .expect("read /proc")
@@ -75,7 +61,6 @@ fn group_alive(pgid: i32) -> bool {
         })
 }
 
-// The returned Daemon's Drop kills and reaps the child.
 #[allow(clippy::zombie_processes)]
 fn spawn_supervisor(socket: &Path, agent_dir: &Path, kernel_python: Option<&Path>) -> Daemon {
     std::fs::create_dir_all(agent_dir).expect("agent dir");
@@ -329,7 +314,6 @@ fn persistent_shell_survives_daemon_shutdown_is_reattached_and_outlives_session_
         .expect("pid");
     let _guard = GroupGuard(pid);
 
-    // Daemon stop: the workers dispose their kernels (exit hook + orphan reaper).
     client.request("sd", &json!({ "type": "shutdown" }));
     let deadline = Instant::now() + Duration::from_secs(90);
     while daemon.child.try_wait().expect("poll supervisor").is_none() {
@@ -349,14 +333,12 @@ fn persistent_shell_survives_daemon_shutdown_is_reattached_and_outlives_session_
         "the persistent shell died with the daemon"
     );
 
-    // A fresh daemon lists the inactive session's shell.
     let socket = dir.path().join("supervisor-2.sock");
     let _daemon = spawn_supervisor(&socket, &agent_dir, Some(&kernel_python));
     let mut client = Client::connect(&socket);
     let row = saved_row(&mut client, "l1", &sessions_dir, &session_id);
     assert_eq!(row["persistentShells"][0]["pid"], pid);
 
-    // Reopening the session boots a new kernel, which re-attaches the shell.
     let reattached = dir.path().join("reattached.json");
     let script = write_faux_script(
         &dir.path().join("faux-reopen.json"),
@@ -393,7 +375,6 @@ fn persistent_shell_survives_daemon_shutdown_is_reattached_and_outlives_session_
     .expect("parse handles");
     assert_eq!(handles, json!([[pid, true, "hi\n"]]));
 
-    // Close the session, then delete it: the shell runs on as an orphan.
     client.request(
         "k1",
         &json!({ "type": "kill", "activeSessionId": active_id }),
@@ -420,7 +401,6 @@ fn persistent_shell_survives_daemon_shutdown_is_reattached_and_outlives_session_
     assert_eq!(records[0]["pid"], pid);
     assert_eq!(records[0]["sessionId"], session_id.as_str());
 
-    // The machine-wide list still names the deleted session; its kill ends the orphan.
     let listed = client.request("s1", &json!({ "type": "list_persistent_shells" }));
     let shell = &listed["data"]["activities"][0];
     assert_eq!(
@@ -460,7 +440,6 @@ fn write_faux_script(path: &Path, cell: &str) -> PathBuf {
     path.to_path_buf()
 }
 
-/// Every live `python -m rlm.repl` kernel pid on the box.
 fn kernel_pids() -> Vec<u32> {
     std::fs::read_dir("/proc")
         .expect("read /proc")

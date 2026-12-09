@@ -1,4 +1,3 @@
-// Pedantic-gate dispositions as src/lib.rs (large_futures/too_many_lines/casts).
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -7,10 +6,6 @@
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-
-//! Verifier: an abort during a running kernel cell must settle the turn at once: Ctrl+C interrupts
-//! the cell, force-aborts the execution after the grace window, and returns the loop to ready. The
-//! cell writes `started` and `finished` markers around its sleep, so the abort lands mid-cell.
 #![cfg(unix)]
 
 use std::path::{Path, PathBuf};
@@ -20,9 +15,6 @@ use pa_core::session::manager::SessionManager;
 use pa_core::session_engine::engine::{create_session, SessionEngineConfig};
 use serde_json::json;
 
-/// The kernel Python with prime-agent-runtime installed (the interpreter the
-/// TS product's kernel venv bootstraps). Skipped (with a note) on machines
-/// without a live install; `PA_CORE_KERNEL_PYTHON` points at an explicit one.
 fn kernel_python() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("PA_CORE_KERNEL_PYTHON") {
         let explicit = PathBuf::from(explicit);
@@ -47,7 +39,6 @@ fn kernel_python() -> Option<PathBuf> {
     None
 }
 
-/// Scoped process-env overrides: applied on construction, restored on drop.
 struct EnvOverride {
     saved: Vec<(String, Option<String>)>,
 }
@@ -79,8 +70,6 @@ impl Drop for EnvOverride {
     }
 }
 
-/// The wedge cell: writes the `started` marker (the test aborts strictly after it), sleeps far
-/// beyond the abort budget, then writes `finished` (must never exist after the abort settled).
 fn wedge_cell(started: &Path, finished: &Path) -> String {
     format!(
         "open({started:?}, \"w\").write(\"started\")\nimport time\ntime.sleep(120)\nopen({finished:?}, \"w\").write(\"finished\")\nprint(\"cell completed\")",
@@ -99,8 +88,6 @@ fn scripted_model() -> pa_agent::types::Model {
     .expect("faux loop model")
 }
 
-/// The abort budget is generous for CI but far below the cell's 120s
-/// sleep: a wedge waits the sleep out (or forever).
 #[tokio::test]
 async fn abort_during_a_kernel_cell_settles_the_turn_immediately() {
     let Some(kernel_python) = kernel_python() else {
@@ -188,9 +175,6 @@ async fn abort_during_a_kernel_cell_settles_the_turn_immediately() {
     .await
     .expect("create_session");
 
-    // Run the prompt on a task so the test can abort mid-cell. The
-    // SessionEngine (the engine handle) is Send + 'static, so it moves
-    // into the task and the abort goes through the agent handle kept here.
     let agent = engine.session.agent().clone();
     let prompt_engine = engine;
     let prompt = tokio::spawn(async move {
@@ -203,7 +187,6 @@ async fn abort_during_a_kernel_cell_settles_the_turn_immediately() {
             .await
     });
 
-    // The cell started (bounded by the kernel boot).
     let boot_budget = std::time::Duration::from_secs(
         std::env::var("PA_ABORT_TEST_BOOT_BUDGET_S")
             .ok()
@@ -218,7 +201,6 @@ async fn abort_during_a_kernel_cell_settles_the_turn_immediately() {
         })
         .await;
         if watch.is_err() {
-            // Dump the persisted session rows so the failure is readable.
             if let Ok(entries) = std::fs::read_dir(dir.path()) {
                 for entry in entries.flatten() {
                     eprintln!("tempdir entry: {:?}", entry.path());
@@ -243,25 +225,19 @@ async fn abort_during_a_kernel_cell_settles_the_turn_immediately() {
             panic!("marker {} never appeared", started.display());
         }
     }
-    // Abort strictly mid-cell.
     agent.abort();
 
-    // The turn settles at once: an abort wedge hangs here for the rest of the cell (or forever).
     let settled = tokio::time::timeout(std::time::Duration::from_secs(30), prompt)
         .await
         .expect("the aborted turn must settle within 30s")
         .expect("prompt task join");
-    // Either the abort surfaces as an error or the turn outcome settles;
-    // both mean the loop returned.
     let _ = settled;
-    // The cell itself died: no `finished` marker, even after a grace wait past the abort settle.
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
     assert!(
         !finished.exists(),
         "the interrupted cell must not run to completion"
     );
 
-    // The agent is ready for the next prompt (the loop unwound).
     let state = agent.state().await;
     assert!(
         !state.is_streaming,

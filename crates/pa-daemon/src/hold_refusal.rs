@@ -1,15 +1,7 @@
-//! The session-hold refusal: what a create or open answers when a live
-//! process this daemon does not host holds the session file's runtime lease.
-//!
-//! The holder is usually the other product (named best-effort from its
-//! pid); the refusal stays actionable and every refused create is logged.
-
 use crate::lease::SessionAlreadyActiveError;
 use crate::protocol::{response_failure, DaemonResponse};
 use std::path::Path;
 
-/// The live holder of a refused session file, as the lease record names it:
-/// the pid and, when recorded, the active session id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HoldIdentity {
     pub pid: Option<u32>,
@@ -17,7 +9,6 @@ pub struct HoldIdentity {
 }
 
 impl HoldIdentity {
-    /// From the typed lease rejection.
     fn from_error(error: &SessionAlreadyActiveError) -> Self {
         Self {
             pid: error.holder_pid,
@@ -25,8 +16,6 @@ impl HoldIdentity {
         }
     }
 
-    /// The holder identity the refusal names: the holder's active session
-    /// id when it recorded one, else the pid, else the anonymous fallback.
     fn holder_id(&self) -> String {
         if let Some(id) = self
             .active_session_id
@@ -42,23 +31,13 @@ impl HoldIdentity {
     }
 }
 
-/// Which product a live holder's process image belongs to. A claim about
-/// *what to tell the user*, not a security boundary: it errs toward the
-/// generic wording whenever the executable cannot be resolved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HolderFlavor {
-    /// This Rust build (another window/daemon of this binary, the takeover
-    /// or pre-takeover install dirs, or a cargo dev build).
     ThisBuild,
-    /// The TypeScript product: its release binary is named `prime-agent`,
-    /// and source/dev installs run under node, bun, or deno.
     TypeScriptProduct,
-    /// A process the classifier cannot name.
     AnotherProcess,
 }
 
-/// Resolve a live holder's process image, classified (best-effort);
-/// `None` resolves no executable.
 fn holder_process(pid: Option<u32>) -> (HolderFlavor, Option<std::path::PathBuf>) {
     let exe = pid
         .and_then(pa_types::platform::process::process_executable_path)
@@ -70,9 +49,6 @@ fn holder_process(pid: Option<u32>) -> (HolderFlavor, Option<std::path::PathBuf>
     (flavor, exe)
 }
 
-/// The classification core: `exe` is the holder's resolved process image,
-/// `own_exe` this process's own. Order matters (the rust checks run
-/// first), and the path checks match whole path COMPONENTS.
 fn classify_from(exe: Option<&Path>, own_exe: Option<&Path>) -> HolderFlavor {
     let Some(exe) = exe else {
         return HolderFlavor::AnotherProcess;
@@ -86,9 +62,6 @@ fn classify_from(exe: Option<&Path>, own_exe: Option<&Path>) -> HolderFlavor {
         .components()
         .map(|component| component.as_os_str().to_string_lossy().to_lowercase())
         .collect();
-    // Linux `/proc/<pid>/exe` appends " (deleted)" for an unlinked image
-    // (a daemon still running from a swept rollback tree); a procfs
-    // artifact, not part of the file name.
     if components
         .last()
         .is_some_and(|last| last.ends_with(" (deleted)"))
@@ -106,31 +79,18 @@ fn classify_from(exe: Option<&Path>, own_exe: Option<&Path>) -> HolderFlavor {
     {
         return HolderFlavor::ThisBuild;
     }
-    // The keyword-takeover install layout: the payload sits DIRECTLY
-    // inside the share dir (`.../share/prime-agent/prime-agent`), while a
-    // TS release binary sits one level deeper
-    // (`.../releases/<name>/prime-agent`), so the parent component claims
-    // this product.
     if components.len() >= 2 && components.last().map(String::as_str) == Some("prime-agent") {
         let parent = components[components.len() - 2].as_str();
-        // The parent alone is the layout signal (a TS release binary's
-        // parent is the release name, never `prime-agent`).
         let is_publish_byproduct =
             parent.starts_with("prime-agent.old.") || parent.starts_with("prime-agent.stage.");
         if parent == "prime-agent" || is_publish_byproduct {
             return HolderFlavor::ThisBuild;
         }
     }
-    // The exe filename gate keeps a node/bun/deno runtime that merely runs
-    // FROM a `prime-agent`-named directory from claiming this build: only
-    // the payload binary named `prime-agent` is claimed.
     if let Some(index) = components
         .iter()
         .position(|component| component == "target")
     {
-        // A cargo build tree answers its profile directory
-        // (`<repo>/target/<profile>/...`); anything else named `target`
-        // is not evidence about this product.
         let profile = components
             .get(index + 1)
             .map(String::as_str)
@@ -152,17 +112,12 @@ fn classify_from(exe: Option<&Path>, own_exe: Option<&Path>) -> HolderFlavor {
     HolderFlavor::AnotherProcess
 }
 
-/// The user-facing refusal for a session file a live foreign process
-/// holds: the holder's pid is resolved and classified live, then rendered
-/// with the session's identity.
 #[must_use]
 pub fn refusal_message(hold: &HoldIdentity, session_path: Option<&Path>) -> String {
     let (flavor, holder_exe) = holder_process(hold.pid);
     refusal_for_flavor(flavor, hold, session_path, holder_exe.as_deref())
 }
 
-/// The holder's recorded identity for the footer: its active session id,
-/// else the file path the picker names.
 fn session_label(hold: &HoldIdentity, session_path: Option<&Path>) -> String {
     if let Some(id) = hold
         .active_session_id
@@ -177,9 +132,6 @@ fn session_label(hold: &HoldIdentity, session_path: Option<&Path>) -> String {
     )
 }
 
-/// The session's name from its durable file, for the footer (best-effort).
-/// A bounded-cost scan, not a full load: reads line by line (constant
-/// memory); the latest `session_info` candidate wins.
 fn session_name_of(session_path: Option<&Path>) -> Option<String> {
     use std::io::BufRead;
     let path = session_path?;
@@ -208,9 +160,6 @@ fn session_name_of(session_path: Option<&Path>) -> Option<String> {
     name
 }
 
-/// One paste-safe line: control characters (a session id from a hostile
-/// lease could carry newlines) collapse to spaces, so no interpolated
-/// value can ever re-flow the refusal's structure.
 fn single_line(value: &str) -> String {
     value
         .chars()
@@ -218,16 +167,10 @@ fn single_line(value: &str) -> String {
         .collect()
 }
 
-/// A single-quoted shell word: the recorded id cannot break out of the
-/// argument, so pasting the command always runs `--resume` with exactly
-/// the id the lease recorded.
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-/// The take-over option: kill the holder and retry. With a resolved pid
-/// the `kill` is the surgical command; without one the state-root sweep
-/// (`shutdown --force`) is the honest fallback.
 fn take_over_lines(
     hold: &HoldIdentity,
     sweep_binary: &str,
@@ -235,14 +178,9 @@ fn take_over_lines(
 ) -> Vec<String> {
     let mut lines = vec!["• Take over on this daemon:".to_string()];
     if let Some(pid) = hold.pid {
-        // The kill line names what would be killed, behind a `#` so
-        // pasting the WHOLE line still runs exactly `kill <pid>`.
         let kill = match holder_exe
             .and_then(|exe| exe.file_name())
             .map(|name| name.to_string_lossy().to_string())
-            // An image with control characters cannot ride in the
-            // comment at all (a newline would make the next line a
-            // new pasted command): those names stay anonymous.
             .filter(|image| image.chars().all(|c| !c.is_control()))
         {
             Some(image) => format!("  kill {pid} # the holder is {image}"),
@@ -257,8 +195,6 @@ fn take_over_lines(
     lines
 }
 
-/// The footer: the session's id (or file path) with its name, the same
-/// identity the session picker shows.
 fn session_footer(hold: &HoldIdentity, session_path: Option<&Path>) -> String {
     let label = session_label(hold, session_path);
     match session_name_of(session_path) {
@@ -267,10 +203,6 @@ fn session_footer(hold: &HoldIdentity, session_path: Option<&Path>) -> String {
     }
 }
 
-/// The refusal text for a classified holder: the classified headline,
-/// then the paths out (continue in the holder's product, or take the
-/// session over on this daemon). Split from [`refusal_message`] so the
-/// exact wording stays testable against a synthetic classification.
 pub fn refusal_for_flavor(
     flavor: HolderFlavor,
     hold: &HoldIdentity,
@@ -292,15 +224,7 @@ the same daemon, so this build cannot open the file while that process holds it.
             ));
             lines.push(String::new());
             lines.push("• Continue where you left off:".to_string());
-            // The Rust port owns the `prime-agent` keyword, so naming
-            // `prime-agent --resume` here would launch THIS build. The
-            // continue path names the TypeScript binary that holds the
-            // lease, derived from the holder's live process image.
             match (holder_exe, id) {
-                // The holder binary rides quoted, and only when the image
-                // IS the TypeScript payload binary (control-free, named
-                // `prime-agent`): a runtime holder would be a broken
-                // command, so those fall back to the takeover wording below.
                 (Some(exe), Some(id))
                     if !exe.to_string_lossy().chars().any(char::is_control)
                         && exe.file_name().is_some_and(|name| name == "prime-agent") =>
@@ -369,8 +293,6 @@ runtime lease."
     lines.join("\n")
 }
 
-/// The create response for a refused create: the typed rejection answers
-/// with the refusal and its wire info; other failures keep their raw text.
 pub(crate) fn create_failure_response(error: &anyhow::Error) -> DaemonResponse {
     match error.downcast_ref::<SessionAlreadyActiveError>() {
         Some(active) => response_failure(
@@ -391,8 +313,6 @@ mod tests {
     use super::*;
     use pa_types::daemon::DaemonErrorInfo;
 
-    /// No third "open a different session" option: the user is already
-    /// in the picker (operator-directed, 2026-09-24).
     #[test]
     fn the_typescript_refusal_is_exact() {
         let hold = HoldIdentity {
@@ -539,8 +459,6 @@ Session: ts01ab";
     fn the_footer_reads_the_session_name_and_the_path_fallback() {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let file = dir.path().join("session.jsonl");
-        // One JSON object per line (JSONL): a line that continues onto
-        // the next is an invalid entry the loader silently skips.
         std::fs::write(
             &file,
             concat!(
@@ -588,8 +506,6 @@ Session: ts01ab";
         );
     }
 
-    /// The classification matrix. The rust shapes contain the
-    /// `prime-agent` substring family, so their checks must win first.
     #[test]
     fn the_holder_classification_matrix() {
         let own = Path::new("/Users/k/.local/share/prime-agent/prime-agent");
@@ -601,7 +517,6 @@ Session: ts01ab";
             ),
             HolderFlavor::ThisBuild
         );
-        // A daemon still running from the renamed rollback tree.
         assert_eq!(
             classify_from(
                 Some(Path::new(
@@ -611,7 +526,6 @@ Session: ts01ab";
             ),
             HolderFlavor::ThisBuild
         );
-        // The pre-takeover install dir: still this product.
         assert_eq!(
             classify_from(
                 Some(Path::new("/opt/pa/prime-agent-rust")),
@@ -619,7 +533,6 @@ Session: ts01ab";
             ),
             HolderFlavor::ThisBuild
         );
-        // A cargo dev build: the /target/ shape names this product.
         assert_eq!(
             classify_from(
                 Some(Path::new("/w/repo/target/release/prime-agent")),
@@ -627,8 +540,6 @@ Session: ts01ab";
             ),
             HolderFlavor::ThisBuild
         );
-        // The deployed TS release binary, and the preserved legacy tree
-        // after the takeover reads the same.
         assert_eq!(
             classify_from(
                 Some(Path::new(
@@ -647,14 +558,10 @@ Session: ts01ab";
             ),
             HolderFlavor::TypeScriptProduct
         );
-        // A node runtime running FROM a prime-agent-named directory: the
-        // TypeScript product.
         assert_eq!(
             classify_from(Some(Path::new("/work/prime-agent/node")), Some(own)),
             HolderFlavor::TypeScriptProduct
         );
-        // A prefix that happens to CONTAIN a `releases` component does not
-        // mis-reject the flat takeover layout.
         assert_eq!(
             classify_from(
                 Some(Path::new(
@@ -673,8 +580,6 @@ Session: ts01ab";
             ),
             HolderFlavor::ThisBuild
         );
-        // The TS public-bin symlink shape inside a dir NAMED prime-agent:
-        // still the TS product.
         assert_eq!(
             classify_from(
                 Some(Path::new(
@@ -684,13 +589,10 @@ Session: ts01ab";
             ),
             HolderFlavor::TypeScriptProduct
         );
-        // An npm-style TS bin.
         assert_eq!(
             classify_from(Some(Path::new("/usr/local/bin/prime-agent")), Some(own)),
             HolderFlavor::TypeScriptProduct
         );
-        // A TS binary one level deeper than the takeover layout never
-        // claims this product.
         assert_eq!(
             classify_from(
                 Some(Path::new(
@@ -700,7 +602,6 @@ Session: ts01ab";
             ),
             HolderFlavor::TypeScriptProduct
         );
-        // A source-run TS install: node (and bun/deno) runtimes.
         assert_eq!(
             classify_from(Some(Path::new("/usr/local/bin/node")), Some(own)),
             HolderFlavor::TypeScriptProduct
@@ -709,13 +610,11 @@ Session: ts01ab";
             classify_from(Some(Path::new("/opt/bun/bin/bun")), Some(own)),
             HolderFlavor::TypeScriptProduct
         );
-        // Unresolvable or foreign: anonymous, never a wrong claim.
         assert_eq!(classify_from(None, Some(own)), HolderFlavor::AnotherProcess);
         assert_eq!(
             classify_from(Some(Path::new("/usr/bin/less")), Some(own)),
             HolderFlavor::AnotherProcess
         );
-        // The own-exe equality wins even under the prime-agent substring.
         let dev = Path::new("/w/repo/target/debug/prime-agent");
         assert_eq!(classify_from(Some(dev), Some(dev)), HolderFlavor::ThisBuild);
     }

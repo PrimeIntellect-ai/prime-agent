@@ -1,6 +1,3 @@
-//! The shells and factory lines: Enter on a line opens its node's session with the matching
-//! panel requested, the line's identity carried for the return.
-
 use super::*;
 use crate::agents_view_forest::SessionActivity;
 use crate::bash_view::ShellCounts;
@@ -83,8 +80,6 @@ fn enter_on_a_nested_factory_line_opens_the_child_with_the_factory_panel() {
     assert_eq!(opened.expanded_ancestors, vec!["p".to_string()]);
 }
 
-/// Each node's child lines sit one indent step past its row: the session's at column 4, an
-/// expanded subagent's at column 8.
 #[test]
 fn child_lines_sit_one_indent_step_past_their_row() {
     let mut mode = mode_with_parent_and_child();
@@ -111,9 +106,6 @@ fn child_lines_sit_one_indent_step_past_their_row() {
     );
 }
 
-/// The `app.agents.factory` key (default ctrl+f): the factory page opens through the selected
-/// row's top-level session (a nested child resolves to its root agent), closing back here; while
-/// the daemon advertises no factory lane it reports that instead.
 #[test]
 fn the_factory_key_opens_the_factory_page_through_the_root_session() {
     let mut mode = mode_with_parent_and_child();

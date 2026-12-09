@@ -1,20 +1,11 @@
-//! Stop/delete lifecycle e2e: stopping a session must cancel its goals'
-//! continuation paths and its scheduled jobs, and no wake pass may revive
-//! the stopped session (TS `closeSessionOnce("killed")`); a CRASHED
-//! session's jobs survive and it revives.
-// Stack-resident futures by design on the daemon's hot paths.
 #![allow(clippy::large_futures)]
-// Narrowing casts sit at OS boundaries (pid/fd/time/size) where the kernel
-// bounds the values.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-// Style gate only, not correctness.
 #![allow(clippy::too_many_lines)]
-// API-shape opinions, not defects; the surfaces are deliberate.
 #![allow(
     clippy::unnecessary_wraps,
     clippy::zero_sized_map_values,
@@ -159,8 +150,6 @@ impl Client {
     }
 }
 
-/// The active id (the worker's addressable id) and the durable session id
-/// (the session-file stem, the uuid the create answers as `sessionId`).
 struct Session {
     agent_dir: PathBuf,
     #[allow(dead_code)]
@@ -239,8 +228,6 @@ impl Session {
         state
     }
 
-    /// The session file's `thread_goal_state` rows (the durable goal record
-    /// the continuation loop writes).
     fn goal_state_rows(&self) -> usize {
         std::fs::read_to_string(self.session_file())
             .expect("session file readable")
@@ -300,9 +287,6 @@ fn kill_cancels_goal_and_heartbeat_and_no_wake_revives_the_session() {
     let a = create_session(&mut client, "c-a", &dir, &agent_dir, &script, "stop-lane-a");
     let b = create_session(&mut client, "c-b", &dir, &agent_dir, &script, "stop-lane-b");
 
-    // A's pre-kill worker descriptor: the recovery journal also names the
-    // session, so the match filters the descriptor file itself. The stop
-    // deletes it at the kill; the crash-window probe replants it tombstoned.
     let (planted_path, planted_content) = {
         let descriptor_dir = pa_daemon::descriptor::descriptor_dir(&agent_dir, &socket);
         let found = std::fs::read_dir(&descriptor_dir)
@@ -363,8 +347,6 @@ fn kill_cancels_goal_and_heartbeat_and_no_wake_revives_the_session() {
     );
     assert_eq!(b.job_status().as_deref(), Some("active"));
 
-    // THE STOP: A dies through the wire kill (TS `cancelScheduledJobsForSession`
-    // cancels durably).
     let killed = client.request(
         "a-kill",
         &json!({ "type": "kill", "activeSessionId": a.active_id }),
@@ -387,9 +369,6 @@ fn kill_cancels_goal_and_heartbeat_and_no_wake_revives_the_session() {
     let goal_rows_at_kill = a.goal_state_rows();
     let file_rows_at_kill = a.file_rows();
 
-    // The crash window: a supervisor that died between the kill reply and
-    // the cleanup leaves exactly this descriptor (the pre-kill capture,
-    // with the tombstone fields the interrupted stop would have persisted).
     let mut tombstoned: Value =
         serde_json::from_str(&planted_content).expect("A's descriptor json");
     tombstoned["stopRequestedAt"] = json!("2026-09-23T00:00:00.000Z");
@@ -397,8 +376,6 @@ fn kill_cancels_goal_and_heartbeat_and_no_wake_revives_the_session() {
     let planted_content = tombstoned.to_string();
     drop(client);
     drop(supervisor);
-    // Kill every leftover worker: A's pid only survives in the captured
-    // pre-kill descriptor (the stop already deleted the live one).
     let mut worker_pids: Vec<u64> = Vec::new();
     if let Some(pid) = tombstoned["pid"].as_u64() {
         worker_pids.push(pid);
@@ -420,8 +397,6 @@ fn kill_cancels_goal_and_heartbeat_and_no_wake_revives_the_session() {
         let Ok(value) = serde_json::from_str::<Value>(&content) else {
             continue;
         };
-        // A mid-write artifact (the atomic persist's temp file or a
-        // half-flushed descriptor) carries no pid: nothing to signal.
         if let Some(pid) = value["pid"].as_u64() {
             worker_pids.push(pid);
         }
@@ -430,9 +405,6 @@ fn kill_cancels_goal_and_heartbeat_and_no_wake_revives_the_session() {
         let _ = Command::new("kill").arg("-9").arg(pid.to_string()).status();
     }
     std::fs::write(&planted_path, planted_content).expect("replant the tombstoned descriptor");
-    // An unrelated process can claim the stopped worker's stale socket
-    // pathname. Its connectable listener must not make the DEAD descriptor
-    // a live worker: the recorded pid/start identity is the authority.
     let stopped_socket = PathBuf::from(tombstoned["socketPath"].as_str().expect("socket path"));
     std::fs::remove_file(&stopped_socket).ok();
     let _silent_impostor = UnixListener::bind(&stopped_socket).expect("bind silent impostor");
@@ -466,8 +438,6 @@ fn kill_cancels_goal_and_heartbeat_and_no_wake_revives_the_session() {
         std::thread::sleep(Duration::from_millis(200));
     }
 
-    // THE ACCEPTANCE: an active `every 10s` heartbeat would have woken the
-    // killed session within this window.
     let window = Instant::now() + Duration::from_secs(12);
     while Instant::now() < window {
         let sessions = client.listed_sessions();

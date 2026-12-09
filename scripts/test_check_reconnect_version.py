@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Check the restart fixture's durable identity and observable resync gate."""
 import json
 from pathlib import Path
 import socket

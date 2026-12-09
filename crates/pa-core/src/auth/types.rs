@@ -28,27 +28,17 @@ pub struct PrimeTeamCredential {
     pub created_at: Option<String>,
 }
 
-/// The team half of a Prime Inference key write: an absent argument preserves the stored team,
-/// `null` is the personal account.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PrimeTeamAssignment {
-    /// TS `undefined`: keep the stored team, but only on the same key.
     PreserveWhenKeyMatches,
-    /// TS `null`: the personal account.
     PersonalAccount,
-    /// TS `PrimeTeam`: this team.
     Team(PrimeTeamCredential),
 }
 
-/// The stored Prime team selection: `undefined` means no stored selection applies. Fleet divergence
-/// (P5): a runtime or environment API-key override does not hide the stored team.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StoredPrimeTeam {
-    /// TS `undefined`.
     NotSelected,
-    /// TS `null`: the personal account.
     PersonalAccount,
-    /// TS `PrimeTeamCredential`.
     Team(PrimeTeamCredential),
 }
 
@@ -61,8 +51,6 @@ pub enum AuthCredential {
         #[serde(rename = "primeTeam", default, skip_serializing_if = "Option::is_none")]
         prime_team: Option<PrimeTeamCredential>,
     },
-    /// A pasted MCP static token (the inline paste flow for `requires-setup` token
-    /// services): the literal bearer value plus the endpoint it is bound to. No expiry.
     #[serde(rename = "mcp_static_token")]
     McpStaticToken {
         bearer: String,
@@ -74,43 +62,28 @@ pub enum AuthCredential {
         access: String,
         refresh: Option<String>,
         expires: i64,
-        /// The `ChatGPT` account the Codex token carries; the request
-        /// path re-extracts it from the token, like TS.
         #[serde(rename = "accountId", default, skip_serializing_if = "Option::is_none")]
         account_id: Option<String>,
-        /// The GitHub Enterprise domain the Copilot login ran against;
-        /// the refresh and the model base URL resolve through it.
         #[serde(
             rename = "enterpriseUrl",
             default,
             skip_serializing_if = "Option::is_none"
         )]
         enterprise_url: Option<String>,
-        /// Endpoint binding for MCP logins (`mcp:<server>` credentials): the MCP endpoint
-        /// the token was issued for; consumers refuse to send it elsewhere.
         #[serde(rename = "endpoint", default, skip_serializing_if = "Option::is_none")]
         endpoint: Option<String>,
-        /// The token endpoint the token was exchanged at (refreshes reuse it).
         #[serde(
             rename = "tokenEndpoint",
             default,
             skip_serializing_if = "Option::is_none"
         )]
         token_endpoint: Option<String>,
-        /// The OAuth client the login registered/pre-configured.
         #[serde(rename = "clientId", default, skip_serializing_if = "Option::is_none")]
         client_id: Option<String>,
-        /// RFC 9728 resource indicator; its presence marks a
-        /// protected-resource-metadata login.
         #[serde(rename = "resource", default, skip_serializing_if = "Option::is_none")]
         resource: Option<String>,
-        /// RFC 8414/OIDC issuer selected by the protected-resource metadata.
         #[serde(rename = "issuer", default, skip_serializing_if = "Option::is_none")]
         issuer: Option<String>,
-        /// How `resource` associates with the configured endpoint: "exact"
-        /// (component-equal to the endpoint) or "origin" (the endpoint's bare
-        /// origin). `None` on legacy credentials that predate audience
-        /// modes (they were only ever issued under exact matching).
         #[serde(
             rename = "audienceMode",
             default,
@@ -131,8 +104,6 @@ impl AuthCredential {
     }
 }
 
-/// auth.json document: provider id -> credential. Unknown providers
-/// (custom OAuth shapes) survive round-trips.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AuthStorageData(pub serde_json::Map<String, serde_json::Value>);
 
@@ -165,7 +136,6 @@ impl AuthStorageData {
     }
 }
 
-/// Where a usable credential came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AuthSource {
@@ -176,11 +146,9 @@ pub enum AuthSource {
     Fallback,
     ModelsJsonKey,
     ModelsJsonCommand,
-    /// Marked stale; kept for a later explicit re-login.
     Stale,
 }
 
-/// Auth status without credential values.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthStatus {
@@ -189,7 +157,6 @@ pub struct AuthStatus {
     pub label: Option<String>,
 }
 
-/// A stale-marking token for one credential source value.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AuthSourceToken {
     pub provider: String,
@@ -212,8 +179,6 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(oauth, AuthCredential::Oauth { .. }));
-        // The codex subscription login stores its `accountId` (the TS
-        // auth.json shape) and the field round-trips.
         let codex: AuthCredential = serde_json::from_value(serde_json::json!({
             "type": "oauth", "access": "a", "refresh": "r", "expires": 123,
             "accountId": "acct-1"

@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Guard scope separation between initial headless availability and restored state."""
 import copy
 import unittest
 

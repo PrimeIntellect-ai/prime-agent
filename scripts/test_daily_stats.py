@@ -1,4 +1,3 @@
-"""Synthetic fixtures only; never contact PostHog or Slack."""
 
 import contextlib
 import io
@@ -26,7 +25,6 @@ class DeliveryLookupTests(unittest.TestCase):
         step = workflow.split("      - name: Check previous delivery attempt\n", 1)[1]
         script = textwrap.dedent(step.split("        run: |\n", 1)[1]
                                  .split("      - name:", 1)[0])
-        # Stub only the API boundary; execute the workflow's actual Bash script.
         gh = r'''
 gh() {
   [[ "$1" == api && "$2" == --paginate ]] || return 99
@@ -69,7 +67,6 @@ gh() {
 
 
 def fixture():
-    """Synthetic fixture matching the live PostHog TrendsQuery top-level item shape."""
     days = [(DAY - timedelta(days=offset)).isoformat() for offset in (30, 7, 1, 0)]
     labels = [f"{d.day}-{d:%b}-{d.year}" for d in (DAY - timedelta(days=offset) for offset in (30, 7, 1, 0))]
     values = ([20, 50, 80, 100], [120, 200, 220, 300], [500, 600, 650, 700],
@@ -83,7 +80,6 @@ def fixture():
 
 
 def action_metadata_fixture():
-    """Synthetic fixture for PostHog responses carrying metadata under `action`."""
     days = [(DAY - timedelta(days=offset)).isoformat() for offset in (30, 7, 1, 0)]
     values = ([20, 50, 80, 100], [120, 200, 220, 300], [500, 600, 650, 700],
               [1000, 2000, 3000, 4000], [100, 100, 100, 100], [70, 80, 90, 95])

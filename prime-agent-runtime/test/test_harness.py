@@ -22,9 +22,6 @@ rlm_package = importlib.import_module("rlm")
 
 
 class FactoryValidatorStub:
-    """The host's ``factory.validate`` on the synchronous write path. The
-    rules themselves are tested in Rust (pa-factory); this accepts every
-    spec unless a test rejects with ``rejecting``."""
 
     def __init__(self) -> None:
         self.errors: list[str] = []
@@ -40,7 +37,6 @@ _VALIDATOR_PATCH = patch.object(rlm_package, "host_request_sync", FACTORY_VALIDA
 
 
 def package_harness_host_unavailable(request_type: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
-    """The real ``host_request_sync`` outside a kernel."""
     raise RuntimeError("repl runtime is not serving")
 
 
@@ -52,18 +48,11 @@ def rejecting(*errors: str):
     finally:
         FACTORY_VALIDATOR.errors = []
 
-# The agent-dir override setUpModule installs: an isolated dir whose
-# settings.json carries the factory opt-in setting.
 _factory_gate_dir: tempfile.TemporaryDirectory | None = None
 _previous_agent_dir: str | None = None
 
 
 def setUpModule() -> None:
-    # The factory opt-in gate refuses every factory write while the
-    # `factory.enabled` setting is off (the default); the harness CRUD tests
-    # exercise the write paths with the setting on, written in the real
-    # settings.json shape the daemon writes. The gate's own refusal pins
-    # live in test_factory.py.
     global _factory_gate_dir, _previous_agent_dir
     _factory_gate_dir = tempfile.TemporaryDirectory(prefix="harness_test_agent_dir_")
     settings = Path(_factory_gate_dir.name) / "settings.json"
@@ -272,7 +261,6 @@ class HarnessStateTest(unittest.TestCase):
             for index in range(len(invalid_dags)):
                 self.assertIsNone(state.get("factory", f"broken_{index}"))
 
-            # An invalid dag leaves nothing on disk either.
             reloaded = HarnessState(state.file_path)
             self.assertEqual(reloaded.list("factory"), [])
 
@@ -329,12 +317,10 @@ class HarnessStateTest(unittest.TestCase):
             self.assertEqual(entry.arguments, {"machine": machine})
             self.assertEqual(state.get("factory", "loop").arguments["machine"], machine)
 
-            # An invalid machine is rejected exactly like an invalid dag.
             with self.assertRaises(ValueError), rejecting("states[0] requires a non-empty id"):
                 state.create_factory("Broken", "Never stores.", id="broken", machine={"states": [{}]})
             self.assertIsNone(state.get("factory", "broken"))
 
-            # Supplying both forms at once is a usage error, not a validation one.
             with self.assertRaisesRegex(ValueError, "not both"):
                 state.create_factory("Both", "Never stores.", id="both", dag=FACTORY_DAG, machine=machine)
             self.assertIsNone(state.get("factory", "both"))
@@ -349,7 +335,6 @@ class HarnessStateTest(unittest.TestCase):
             self.assertEqual(updated.version, 2)
             self.assertEqual(state.get("factory", "pr_sweep").arguments, {"machine": machine})
 
-            # Omitting both forms still preserves the stored spec.
             state.update_factory("pr_sweep", "PR review sweep", "Sweep v3.")
             self.assertEqual(state.get("factory", "pr_sweep").arguments, {"machine": machine})
 
@@ -379,7 +364,6 @@ class HarnessStateTest(unittest.TestCase):
             with self.assertRaises(ValueError), rejecting("factory dag must declare at least one node"):
                 state.update_factory("pr_sweep", "PR review sweep", "Bad dag.", dag={"nodes": []})
             self.assertEqual(state.get("factory", "pr_sweep").arguments["dag"], replacement)
-            # The pre-update snapshot was taken before any replacement landed.
             self.assertEqual(stored_at_create, FACTORY_DAG)
 
     def test_delete_factory_removes_the_entry(self) -> None:
@@ -392,10 +376,6 @@ class HarnessStateTest(unittest.TestCase):
             self.assertFalse(state.delete_factory("pr_sweep"))
 
     def test_generic_create_and_update_validate_factory_arguments(self) -> None:
-        # The shared write path must enforce the write-time dry run for every
-        # factory writer, not only create_factory: a generic create/update (a
-        # refinement edit) carrying an invalid spec must raise and never
-        # persist an unusable factory entry.
         with tempfile.TemporaryDirectory() as temp_dir:
             state = HarnessState(Path(temp_dir) / "harness_state.json")
 
@@ -403,12 +383,10 @@ class HarnessStateTest(unittest.TestCase):
                 state.create("factory", "Broken", "content", id="broken", arguments={"dag": {"nodes": []}})
             self.assertEqual(state.list("factory"), [])
 
-            # Neither form at all is rejected with the structural wording.
             with self.assertRaisesRegex(ValueError, "require a dag or machine object in arguments"):
                 state.create("factory", "Empty", "content", id="empty", arguments={})
             self.assertEqual(state.list("factory"), [])
 
-            # Both forms at once is rejected with the usage wording.
             with self.assertRaisesRegex(ValueError, "not both"):
                 state.create(
                     "factory",
@@ -419,26 +397,19 @@ class HarnessStateTest(unittest.TestCase):
                 )
             self.assertEqual(state.list("factory"), [])
 
-            # A valid spec stores through the generic path, and a generic
-            # update that writes arguments validates the replacement.
             state.create("factory", "Sweep", "content", id="sweep", arguments={"dag": FACTORY_DAG})
             with self.assertRaisesRegex(ValueError, "rejected"), rejecting("factory dag must declare at least one node"):
                 state.update("factory", "sweep", "Sweep", "content", arguments={"dag": {"nodes": []}})
             self.assertEqual(state.get("factory", "sweep").arguments["dag"], FACTORY_DAG)
 
-            # An update that omits arguments preserves the stored spec.
             state.update("factory", "sweep", "Sweep", "content updated")
             self.assertEqual(state.get("factory", "sweep").arguments["dag"], FACTORY_DAG)
 
-            # An invalid spec leaves nothing on disk either.
             reloaded = HarnessState(state.file_path)
             self.assertEqual(len(reloaded.list("factory")), 1)
             self.assertIsNone(reloaded.get("factory", "broken"))
 
     def test_generic_create_factory_without_arguments_is_rejected(self) -> None:
-        # Regression (bot review): a generic create with NO arguments stored
-        # an unusable factory (no dag, no machine) that run() later rejects;
-        # a NEW factory requires its spec (updates may omit it and preserve).
         with tempfile.TemporaryDirectory() as temp_dir:
             state = HarnessState(Path(temp_dir) / "harness_state.json")
 
@@ -450,22 +421,16 @@ class HarnessStateTest(unittest.TestCase):
             self.assertEqual(reloaded.list("factory"), [])
 
     def test_create_factory_deep_copies_the_caller_spec(self) -> None:
-        # Regression (bot review): storing the caller-owned spec by reference
-        # let a later mutation change the live entry without validation (and
-        # an update that omits both forms would then preserve the mutated,
-        # unvalidated spec).
         with tempfile.TemporaryDirectory() as temp_dir:
             state = HarnessState(Path(temp_dir) / "harness_state.json")
             dag = {"nodes": [{"id": "collect", "subagent": "worker"}]}
             state.create_factory("Sweep", "Sweep review.", id="sweep", dag=dag)
 
-            dag["nodes"] = []  # corrupt the caller-owned dict after creation
+            dag["nodes"] = []
             self.assertEqual(
                 state.get("factory", "sweep").arguments["dag"],
                 {"nodes": [{"id": "collect", "subagent": "worker"}]},
             )
-            # An update that omits both forms preserves the VALID stored spec,
-            # not the corrupted caller dict.
             state.update_factory("sweep", "Sweep", "Sweep review across PRs.")
             self.assertEqual(
                 state.get("factory", "sweep").arguments["dag"],
@@ -496,7 +461,6 @@ class HarnessStateTest(unittest.TestCase):
             finally:
                 json.dump = original_dump
 
-            # The interrupted save must not have truncated the durable state.
             reloaded = HarnessState(state.file_path)
             titles = [entry.title for entry in reloaded.entries["memory"].values()]
             self.assertEqual(titles, ["Durable fact"])
@@ -582,9 +546,6 @@ class HarnessStateTest(unittest.TestCase):
             env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
             workers = []
             for worker in range(8):
-                # Unbounded lock retries: on a loaded runner eight contending writers can outlast the
-                # production ~1s acquire budget; this test proves no update is lost, not that budget.
-                # The package rebinds `rlm.harness` to the facade, so patch the module itself.
                 code = (
                     "import time\n"
                     "from importlib import import_module\n"
@@ -900,7 +861,6 @@ class HarnessStateTest(unittest.TestCase):
 
                 self.assertEqual(state.list(), [])
                 self.assertEqual(state.refinements, [])
-                # The store must remain usable and self-heal on the next write.
                 created = state.create_memory("Recovered", "Works after corruption.", id="recovered")
                 self.assertEqual(HarnessState(state_path).get("memory", "recovered").content, created.content)
 
@@ -915,11 +875,9 @@ class HarnessStateTest(unittest.TestCase):
                 arguments={"path": {"type": "string", "required": True}},
             )
 
-            # Updating only title/content (arguments omitted) must keep the contract.
             state.update_skill("edit_file", "Edit file", "Apply an edit carefully.", reference=PYTHON_REFERENCE)
             self.assertEqual(state.get("skill", "edit_file").arguments, {"path": {"type": "string", "required": True}})
 
-            # An explicit empty dict still clears it.
             state.update_skill("edit_file", "Edit file", "Now argument-free.", reference=PYTHON_REFERENCE, arguments={})
             self.assertEqual(state.get("skill", "edit_file").arguments, {})
 
@@ -934,8 +892,6 @@ class HarnessStateTest(unittest.TestCase):
                 arguments={"path": {"type": "string", "required": True}},
             )
 
-            # A title/content-only update must not require re-sending the reference,
-            # and must preserve the existing reference and arguments.
             updated = state.update_skill("edit_file", "Edit file", "Apply an edit carefully.")
 
             self.assertEqual(updated.version, 2)
@@ -948,11 +904,9 @@ class HarnessStateTest(unittest.TestCase):
             state = HarnessState(Path(temp_dir) / "harness_state.json")
             state.create_memory("Grouped", "content", id="grouped", path="repo/testing")
 
-            # Updating without a path keeps the custom grouping path.
             state.update_memory("grouped", "Grouped", "new content")
             self.assertEqual(state.get("memory", "grouped").path, "repo/testing")
 
-            # An explicit path still moves it.
             state.update_memory("grouped", "Grouped", "newer", path="repo/other")
             self.assertEqual(state.get("memory", "grouped").path, "repo/other")
 
@@ -970,7 +924,6 @@ class HarnessStateTest(unittest.TestCase):
                 self.assertIsNone(state.file_path)
                 self.assertEqual(created.content, "in memory only")
                 self.assertEqual(state.get("memory", "volatile").content, "in memory only")
-                # Local in-memory operations do not resolve or persist a path.
                 self.assertEqual(list(Path(temp_dir).iterdir()), [])
             finally:
                 if previous is None:
@@ -1041,18 +994,13 @@ class HarnessStateTest(unittest.TestCase):
             kernel_state = HarnessState(state_path)
             kernel_state.create_memory("Kernel note", "Written from the kernel.", id="kernel")
 
-            # Simulate the host /refine command rewriting the same file from another
-            # process. A second instance loads the current file, adds an entry, saves.
             host_state = HarnessState(state_path)
             host_state.create_memory("Host note", "Written by /refine.", id="host")
-            # Guarantee the mtime advances even on coarse-resolution filesystems.
             future = state_path.stat().st_mtime + 5
             os.utime(state_path, (future, future))
 
-            # A read on the long-lived kernel state must observe the host write.
             self.assertEqual(kernel_state.get("memory", "host").content, "Written by /refine.")
 
-            # A mutation must merge onto the host write instead of clobbering it.
             kernel_state.create_memory("Second kernel note", "Written later.", id="kernel_2")
 
             reloaded = HarnessState(state_path)
@@ -1065,13 +1013,11 @@ class HarnessStateTest(unittest.TestCase):
             state_path = Path(temp_dir) / "harness_state.json"
             state = HarnessState(state_path)
 
-            # Another process creates the same entry on disk after our last load.
             other = HarnessState(state_path)
             other.create_memory("External", "Written elsewhere.", id="dup")
             future = state_path.stat().st_mtime + 5
             os.utime(state_path, (future, future))
 
-            # create() must observe the external entry and honor create-or-fail.
             with self.assertRaisesRegex(ValueError, "already exists"):
                 state.create_memory("Local", "Should not overwrite.", id="dup")
             self.assertEqual(state.get("memory", "dup").content, "Written elsewhere.")
@@ -1101,8 +1047,6 @@ class HarnessStateTest(unittest.TestCase):
             self.assertEqual(state.file_path, Path(temp_dir).resolve() / "harness_state.json")
 
     def test_get_harness_state_refreshes_a_cached_store_after_same_file_write(self) -> None:
-        # A second HarnessState on the same file and scope stands in for the host
-        # /refine process: it rewrites the entry and appends a refinement event.
         previous_global = os.environ.get("RLM_GLOBAL_HARNESS_STATE_DIR")
         with tempfile.TemporaryDirectory() as temp_dir:
             global_dir = Path(temp_dir) / "global"
@@ -1163,8 +1107,6 @@ class HarnessStateTest(unittest.TestCase):
             os.environ["RLM_GLOBAL_HARNESS_STATE_DIR"] = str(env_global_dir)
             try:
                 cached_from_env = get_harness_state()
-                # An explicit state_dir that aliases the env local dir must not
-                # redirect the env-default singleton's global target.
                 cached_from_explicit = get_harness_state(local_dir)
                 global_entry = cached_from_env.create_memory(
                     "Env global",
@@ -1339,8 +1281,6 @@ class HarnessStateTest(unittest.TestCase):
                 state = get_harness_state()
                 state.create_memory("Global note", "v1", id="routed", global_=True)
 
-                # The overview displays [global:routed]; that id must be usable as-is
-                # and imply the global scope without passing global_.
                 updated = state.update_memory("global:routed", "Global note", "v2")
                 self.assertEqual(updated.scope, "global")
                 self.assertEqual(state.get("memory", "global:routed").content, "v2")
@@ -1394,16 +1334,12 @@ class HarnessStateTest(unittest.TestCase):
             self.assertFalse((local_dir / "harness_state.json").exists())
 
     def test_module_harness_binds_lazily_to_env_set_after_import(self) -> None:
-        # Forkserver scenario: rlm is imported in the template process without the
-        # per-session env; the child applies env after fork. rlm.harness must then
-        # resolve against the new env instead of a store frozen at import time.
         previous_local = os.environ.get("RLM_HARNESS_STATE_DIR")
         previous_session = os.environ.get("RLM_SESSION_DIR")
         with tempfile.TemporaryDirectory() as temp_dir:
             try:
                 os.environ.pop("RLM_HARNESS_STATE_DIR", None)
                 os.environ.pop("RLM_SESSION_DIR", None)
-                # Without local env, local writes fail loudly instead of vanishing.
                 with self.assertRaisesRegex(RuntimeError, "global_=True"):
                     package_harness.create_memory("Volatile", "pre-env", id="pre_env")
 
@@ -1444,7 +1380,6 @@ class HarnessStateTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "Local harness state requires.*global_=True"):
                     mutate()
 
-            # Reads keep working against an empty view.
             self.assertIsNone(package_harness.get("memory", "lost"))
             self.assertEqual(package_harness.list(), [])
             self.assertIn("memory: 0", package_harness.overview())
@@ -1508,18 +1443,15 @@ class HarnessStateTest(unittest.TestCase):
         previous_session = os.environ.get("RLM_SESSION_DIR")
         with tempfile.TemporaryDirectory() as temp_dir:
             try:
-                # Empty local dir must not fall through to the global agent-dir default.
                 os.environ["RLM_HARNESS_STATE_DIR"] = ""
                 os.environ.pop("RLM_SESSION_DIR", None)
                 with self.assertRaisesRegex(RuntimeError, "Local harness state requires"):
                     HarnessState()
 
-                # With a session dir it takes the session fallback instead.
                 os.environ["RLM_SESSION_DIR"] = temp_dir
                 state = HarnessState()
                 self.assertEqual(state.file_path, Path(temp_dir).resolve() / "harness" / "harness_state.json")
 
-                # A whitespace-only session dir is also unset.
                 os.environ["RLM_SESSION_DIR"] = "   "
                 with self.assertRaisesRegex(RuntimeError, "Local harness state requires"):
                     HarnessState()
@@ -1542,8 +1474,6 @@ class HarnessStateTest(unittest.TestCase):
             os.environ["RLM_HARNESS_STATE_DIR"] = str(local_dir)
             os.environ["RLM_GLOBAL_HARNESS_STATE_DIR"] = str(env_global_dir)
             try:
-                # First construction happens via an explicit dir that merely aliases
-                # the env local dir; global writes must still hit the env global dir.
                 state = get_harness_state(local_dir)
                 global_entry = state.create_memory("Aliased", "still global", id="alias_global", global_=True)
             finally:
@@ -1700,20 +1630,16 @@ class HarnessSearchTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             state = HarnessState(Path(temp_dir) / "harness_state.json")
 
-            # An empty corpus scores nothing, and a lone entry (N=1, df=1 -> log(2)) still scores.
             self.assertEqual(state.search("session"), [])
             state.create_memory("Session notes", "Session signal.", id="solo")
             self.assertEqual([entry.id for entry in state.search("session")], ["solo"])
             state.entries["memory"]["solo"].updated_at = "2026-07-01T00:00:00+00:00"
 
-            # Equal frequency discounts every match alike, so recency still orders them: id order
-            # alone would put aa_older first.
             for entry_id, day in (("aa_older", "08-01"), ("zz_newer", "09-01")):
                 state.create_memory("Session notes", "Same session signal.", id=entry_id)
                 state.entries["memory"][entry_id].updated_at = f"2026-{day}T00:00:00+00:00"
             self.assertEqual([entry.id for entry in state.search("session")], ["zz_newer", "aa_older", "solo"])
 
-            # "session" matches 3 of 4 (log(1 + 4/3)), "quantum" 1 of 4 (log(1 + 4)): rare ranks first.
             state.create_memory("Quantum note", "Only quantum annealing matters once.", id="rare")
             state.entries["memory"]["rare"].updated_at = "2026-07-01T00:00:00+00:00"
             self.assertEqual([entry.id for entry in state.search("session quantum")], ["rare", "zz_newer", "aa_older", "solo"])
@@ -1752,7 +1678,6 @@ class HarnessRefinementsSettingTests(unittest.TestCase):
     def test_disabled_harness_keeps_kernel_api_introspection_available(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"PRIME_AGENT_CODING_AGENT_DIR": tmp}):
             (Path(tmp) / "settings.json").write_text('{"harnessRefinements":false}')
-            # The real kernel bootstrap probes these methods before any cell runs.
             for method in ("create_memory", "update_memory", "delete_memory", "create_skill", "record_refinement"):
                 self.assertTrue(callable(getattr(package_harness, method)))
                 self.assertTrue(callable(getattr(callable_rlm.harness, method)))

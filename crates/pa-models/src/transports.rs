@@ -1,14 +1,8 @@
-//! The compiled transport table.
-//! `pa_ai::models_generated` is the hand-maintained table of transports
-//! the client implements; it only changes with a client release — the
-//! catalog can select among these but never introduce one.
-
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use crate::Model;
 
-/// The compiled catalog, shared as one immutable list (TS `installedModels`).
 #[must_use]
 pub fn compiled_models() -> &'static [Model] {
     static COMPILED: LazyLock<Vec<Model>> = LazyLock::new(|| {
@@ -23,8 +17,6 @@ pub fn compiled_models() -> &'static [Model] {
     &COMPILED
 }
 
-/// Distinct compiled `(provider, api, baseUrl)` tuples (Prime Inference
-/// excluded — its transport is served by the live-fetch domain).
 #[must_use]
 pub fn compiled_transport_tuples() -> Vec<(&'static str, &'static str, &'static str)> {
     let mut tuples: Vec<(&'static str, &'static str, &'static str)> = Vec::new();
@@ -48,9 +40,6 @@ pub fn compiled_transport_tuples() -> Vec<(&'static str, &'static str, &'static 
     tuples
 }
 
-/// The compiled offline Prime Inference entries (the onboarding fallback
-/// before the first credentialed fetch). Private ids (internal/, dev/, ids
-/// containing `:`) never ship compiled.
 #[must_use]
 pub fn prime_inference_offline_entries() -> Vec<Model> {
     compiled_models()

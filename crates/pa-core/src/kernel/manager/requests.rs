@@ -1,6 +1,3 @@
-//! Request plumbing: enqueue/execute state machine, signal enum, and failure
-//! description helpers.
-
 use std::sync::atomic::Ordering;
 
 use super::{
@@ -12,7 +9,6 @@ use super::{
 
 pub(crate) use crate::platform::process::Signal;
 
-/// Append stream text up to `max_chars` Unicode scalars, keeping the buffered count in sync.
 pub(crate) fn append_truncated(
     buffer: &mut String,
     truncated: &mut bool,
@@ -22,8 +18,6 @@ pub(crate) fn append_truncated(
 ) {
     if *chars >= max_chars {
         if !text.is_empty() {
-            // The buffer filled exactly on an earlier frame; the dropped
-            // remainder still counts as truncation.
             *truncated = true;
         }
         return;
@@ -44,39 +38,25 @@ pub(crate) fn append_truncated(
     }
 }
 
-/// A bounded cell-stream buffer that keeps the head AND the tail of its text.
-/// Python prints its verdicts last — tracebacks, summaries, exit status — so a
-/// failing run loses exactly its outcome to a head-only cap.
-///
-/// The first three quarters of the stream's cap fill the head; later text
-/// rolls through a tail window of the last quarter, and the dropped middle is
-/// counted for the marker. Every cut goes through `char_indices`/char counts,
-/// so both cut points sit on char boundaries by construction.
 #[derive(Default)]
 pub(crate) struct HeadTailBuffer {
     head: String,
     head_chars: usize,
     tail: String,
     tail_chars: usize,
-    /// Chars dropped from the middle, named by [`Self::finish`].
     omitted: usize,
 }
 
 impl HeadTailBuffer {
-    /// The stream's head and tail budgets within `max_chars`: the tail gets a
-    /// quarter, the head the rest. The one owner of the split.
     fn split_cap(max_chars: usize) -> (usize, usize) {
         let tail_cap = max_chars / 4;
         (max_chars - tail_cap, tail_cap)
     }
 
-    /// Whether any text was kept.
     pub(crate) fn is_empty(&self) -> bool {
         self.head.is_empty() && self.tail.is_empty()
     }
 
-    /// Buffer stream text within `max_chars`: fill the head, then roll the
-    /// tail window at its cap, counting the chars that fall out of it.
     pub(crate) fn push(&mut self, text: &str, max_chars: usize) {
         let (head_cap, tail_cap) = Self::split_cap(max_chars);
         if self.head_chars < head_cap {
@@ -99,11 +79,6 @@ impl HeadTailBuffer {
         }
     }
 
-    /// Roll text into the tail window. A frame at or over the window's size
-    /// displaces the old tail in place — buffering such a frame whole (then
-    /// draining it) would keep its allocation resident until settle. Smaller
-    /// frames accumulate, compacting the front once the window grows past
-    /// twice its cap (amortized linear, bounded memory).
     fn push_tail(&mut self, text: &str, tail_cap: usize) {
         let text_chars = text.chars().count();
         if text_chars == 0 {
@@ -111,8 +86,6 @@ impl HeadTailBuffer {
         }
         if text_chars >= tail_cap {
             self.omitted += self.tail_chars + text_chars - tail_cap;
-            // Keep the window's worth of the frame's END. The None case is
-            // tail_cap == 0: keep nothing.
             let keep_from = text
                 .char_indices()
                 .nth(text_chars - tail_cap)
@@ -129,7 +102,6 @@ impl HeadTailBuffer {
         }
     }
 
-    /// Drop the first `chars` chars off the tail, counting them omitted.
     fn drop_tail_front(&mut self, chars: usize) {
         let end = self
             .tail
@@ -141,9 +113,6 @@ impl HeadTailBuffer {
         self.omitted += chars;
     }
 
-    /// A non-consuming copy of [`Self::finish`]: the head, marker, and tail a
-    /// finish would produce right now, leaving the buffer untouched (the
-    /// detach path reads the partial output while the cell keeps writing).
     pub(crate) fn snapshot(&self, max_chars: usize) -> String {
         let (_, tail_cap) = Self::split_cap(max_chars);
         let mut omitted = self.omitted;
@@ -170,8 +139,6 @@ impl HeadTailBuffer {
         )
     }
 
-    /// Resolve the buffered text: trim the tail to its cap, then return head,
-    /// marker, and tail. Text that fit the cap passes through unchanged.
     pub(crate) fn finish(mut self, max_chars: usize) -> String {
         let (_, tail_cap) = Self::split_cap(max_chars);
         if self.tail_chars > tail_cap {
@@ -200,7 +167,6 @@ pub(crate) fn describe_failure(result: &ExecuteResult) -> String {
 }
 
 impl ReplKernelManager {
-    /// Queue one protocol request (execute or state op) behind every other request.
     #[allow(clippy::too_many_lines)]
     pub(crate) async fn enqueue_request(
         &self,
@@ -229,24 +195,17 @@ impl ReplKernelManager {
             self.ensure_kernel_rebootstrapped(opts.signal.as_ref())
                 .await?;
         }
-        // Aborted while waiting on the re-bootstrap: settle now instead of
-        // parking on the queue slot behind the still-running bootstrap.
         if let Some(signal) = &opts.signal {
             if signal.is_aborted() {
                 return Ok(InternalExecuteResult::aborted(started));
             }
         }
-        // Re-check: a final flush may have started while this request awaited the lazy
-        // re-bootstrap; admitting it now would splice it between the flush\'s captured queue
-        // and the final snapshot, unbounding the teardown.
         if lock(&self.inner.guarded).flushing_snapshot_for_dispose && !opts.internal {
             return Err(anyhow!("Kernel is shutting down"));
         }
 
         let queue_guard = self.inner.execution_queue.lock().await;
 
-        // A repair started while this request was queued or busy-waiting: release the slot
-        // so the repair\'s own restore can run, then requeue behind it.
         if lock(&self.inner.guarded).protocol_repair.is_some() && !opts.protocol_repair {
             drop(queue_guard);
             self.wait_for_protocol_repair(opts.signal.as_ref()).await?;
@@ -262,8 +221,6 @@ impl ReplKernelManager {
             return Err(anyhow!("the kernel is running a backgrounded cell"));
         }
 
-        // A user cell runs beside backgrounded cells; everything else (the
-        // runtime bootstrap, state requests) waits out every running request.
         let admission = match &request {
             Request::Execute { .. } if !opts.internal => Admission::BesideDetached,
             _ => Admission::Exclusive,
@@ -279,10 +236,6 @@ impl ReplKernelManager {
             return Err(anyhow!("Kernel has been shut down"));
         }
 
-        // The hard bound (internal ops: bootstrap/state captures) merges into
-        // the abort signal: an unfinished op must fail, not detach. The
-        // model-facing wait budget in `opts.cell_timeout_ms` is separate: its
-        // clock arms in `execute_inner` and it detaches instead.
         let timeout_signal = execution_timeout_ms.map(|ms| {
             let signal = AbortSignal::new();
             let timer_signal = signal.clone();
@@ -295,9 +248,6 @@ impl ReplKernelManager {
         let merged = merge_signals(opts.signal.as_ref(), timeout_signal.clone());
         let mut opts = opts;
         opts.signal = merged;
-        // The hard bound fails the op (the base `execute_bounded` contract):
-        // it never arms the kill-on-ignored-interrupt — a bound write or
-        // state capture keeps its kernel alive for the next op.
         let result = self
             .execute_inner(request, opts, started, execution_timeout_ms.is_some())
             .await;
@@ -350,13 +300,6 @@ impl ReplKernelManager {
             Request::Restore { .. } => (false, true),
             _ => (false, false),
         };
-        // The execution-local stop signal: a child of the caller's token, so
-        // a run abort cancels this execution without cancelling the provider
-        // run's later cells, and a manager-targeted cancel or the hard cap
-        // can reach it after the caller's run is gone. Internal ops keep the
-        // merged signal directly (their bound must fail the op, not stop a
-        // user cell), and so does a hard-bounded user op
-        // (`execute_bounded`): its bound aborts the op, never the kernel.
         let stop_signal = if opts.internal || hard_bounded {
             opts.signal.clone().unwrap_or_default()
         } else {
@@ -388,22 +331,12 @@ impl ReplKernelManager {
             .active_executions
             .push(execution.clone());
 
-        // The stop watcher and the wait clocks. The wait budget's deadline
-        // and the session wake's subscription arm BEFORE the request goes on
-        // the wire: a wake or a budget that lands while the frame is still
-        // being written is retained, not lost (queue wait and kernel boot
-        // stay excluded — both clocks start at the write).
         let cell_timeout_ms = execution.opts.cell_timeout_ms.filter(|ms| *ms > 0);
         let budget_deadline =
             cell_timeout_ms.map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
         let mut wake_rx = execution.opts.wake.as_ref().map(|wake| wake.subscribe());
         let wake_pending = execution.opts.wake.as_ref().and_then(|wake| wake.pending());
         if execution.opts.internal || hard_bounded {
-            // A bounded op's watcher: interrupt, grace, force-abort. Its
-            // hard bound must fail the op, never retire a kernel behind a
-            // user cell (the base `execute_bounded` contract; the bound is
-            // not a user cancel). The settle watch ends the watcher when
-            // the op settles, so no successful op leaves a task behind.
             if let Some(signal) = execution.opts.signal.clone() {
                 let inner = Arc::downgrade(&self.inner);
                 let weak_exec = Arc::downgrade(&execution);
@@ -423,11 +356,6 @@ impl ReplKernelManager {
                     let Some(inner) = inner.upgrade() else {
                         return;
                     };
-                    // A blocked request write holds the stdin mutex. Do not let an
-                    // interrupt queued behind it postpone the force-abort forever.
-                    // Dropping the interrupt at this deadline cannot tear its
-                    // frame: the ~60-byte frame is one write on a non-blocking
-                    // pipe, all-or-nothing below PIPE_BUF.
                     let deadline =
                         tokio::time::Instant::now() + Duration::from_millis(KERNEL_ABORT_GRACE_MS);
                     tokio::select! {
@@ -439,20 +367,12 @@ impl ReplKernelManager {
                 });
             }
         } else {
-            // A user cell's stop is execution-owned: the run's abort (the
-            // parent token) or a manager-targeted user cancel fires the
-            // execution-local signal. Weak on both sides: a never-fired
-            // signal leaves the watcher pending forever, and a strong
-            // manager would pin the kernel past the last manager's drop.
             let stop_signal = execution.stop_signal.clone();
             let inner = Arc::downgrade(&self.inner);
             let weak_exec = Arc::downgrade(&execution);
             let settled_rx = execution.settled_tx.subscribe();
             tokio::spawn(async move {
                 let mut settled_rx = settled_rx;
-                // A settled, rejected, or retired execution ends its
-                // watcher: the task exits instead of awaiting a stop
-                // signal that will never fire.
                 if *settled_rx.borrow() {
                     return;
                 }
@@ -509,9 +429,6 @@ impl ReplKernelManager {
             };
             let mut line = frame.to_string();
             line.push('\n');
-            // The retire handle below must name this exact kernel's stream;
-            // re-deriving it from `child` later could reach a restarted
-            // kernel's stdin.
             let stdin_retire = stdin.clone();
             let send_task = tokio::spawn(async move {
                 let mut guard = stdin.lock().await;
@@ -576,18 +493,6 @@ impl ReplKernelManager {
             self.inner.remove_active_execution(&execution);
             Err(error)
         } else {
-            // The wait: the cell's settlement, or a detach (the session
-            // wake or the budget deadline firing while the cell runs). A
-            // settled cell wins a tie: the work is done, so there is
-            // nothing to background. A wake with a pending predicate is a
-            // LEVEL signal: an arrival that predates the subscription ends
-            // the wait only after a short settle window — a cell that is
-            // about to answer keeps its own tool result instead of paying
-            // a completion-notice model turn, while a long cell still
-            // detaches promptly — and a notification whose input was
-            // consumed or cleared rechecks the level instead of detaching
-            // a later cell. Without a predicate the wake keeps its
-            // standalone edge-triggered contract.
             let wait = loop {
                 let budget = || async {
                     match budget_deadline {
@@ -597,10 +502,6 @@ impl ReplKernelManager {
                 };
                 if let Some(pending) = &wake_pending {
                     if pending() {
-                        // The settle window: the arrival predates the
-                        // subscription, so let a quick result win inline;
-                        // a cell still running at the window's end
-                        // detaches (the wait budget keeps its own reason).
                         let settle = tokio::time::sleep(Duration::from_millis(
                             crate::kernel::shared::KERNEL_LEVEL_WAKE_SETTLE_MS,
                         ));
@@ -624,8 +525,6 @@ impl ReplKernelManager {
                                         crate::kernel::shared::DetachReason::Interrupted,
                                     );
                                 }
-                                // The level cleared inside the window: the
-                                // wait keeps going under the normal arms.
                             }
                         }
                     }
@@ -643,8 +542,6 @@ impl ReplKernelManager {
                                 crate::kernel::shared::DetachReason::Interrupted,
                             );
                         }
-                        // With a level predicate, the loop top rechecks it
-                        // (through the settle window).
                     }
                     () = budget() => {
                         break Wait::Detach(
@@ -658,16 +555,8 @@ impl ReplKernelManager {
             match wait {
                 Wait::Settled(settled) => *settled,
                 Wait::Detach(reason) => {
-                    // The call stops waiting; the cell does not. Its
-                    // completion resolves through the same channel and
-                    // goes to the background sink. Drop the foreground stream
-                    // callback immediately so the caller's live-update channel
-                    // closes instead of blocking on background settlement.
                     execution.detached.store(true, Ordering::SeqCst);
                     lock(&execution.on_stream).take();
-                    // The residency hold: from the caller's return until
-                    // the terminal outcome is admitted, the cell is live
-                    // background work the passivation gates must see.
                     let hold = self.inner.pending_detached_completions.acquire();
                     let (stdout, stderr) = {
                         let buffers = lock(&execution.buffers);
@@ -681,10 +570,6 @@ impl ReplKernelManager {
                     let detached_execution = Arc::clone(&execution);
                     let inner = Arc::downgrade(&self.inner);
                     tokio::spawn(async move {
-                        // Every host-observed exit delivers exactly one
-                        // terminal outcome: a normal settle, a forced stop,
-                        // a teardown's reject, or a dropped channel (the
-                        // manager died with its kernel) — never silence.
                         let settled: anyhow::Result<InternalExecuteResult> = match result_rx.await {
                             Ok(settled) => settled,
                             Err(_) => Err(anyhow!("Kernel has been shut down")),
@@ -692,10 +577,6 @@ impl ReplKernelManager {
                         let mut result = match settled {
                             Ok(settled) => settled.result,
                             Err(error) => {
-                                // The kernel ended without settling the cell
-                                // (teardown, crash, restart): the terminal
-                                // outcome is an error naming the cause, with
-                                // the cell's partial output retained.
                                 let max_chars = detached_execution.max_chars;
                                 let (stdout, stderr) = {
                                     let buffers = lock(&detached_execution.buffers);
@@ -724,8 +605,6 @@ impl ReplKernelManager {
                                     }),
                                     duration_ms: detached_execution.started.elapsed().as_millis()
                                         as u64,
-                                    // The marker below stamps the detach on
-                                    // every arm.
                                     detached: None,
                                 }
                             }
@@ -755,10 +634,6 @@ impl ReplKernelManager {
                                 result,
                             });
                         }
-                        // The terminal outcome is admitted: drop the
-                        // residency hold (exactly once), then fire the
-                        // settled callback so owed continuations resume
-                        // behind the queued notice.
                         drop(hold);
                         if let Some(inner) = inner.upgrade() {
                             inner.notify_background_work_settled();
@@ -773,14 +648,11 @@ impl ReplKernelManager {
     }
 }
 
-/// What one cell wait resolved to: the cell's settlement, or a detach (the
-/// call stops waiting; the cell keeps running).
 enum Wait {
     Settled(Box<anyhow::Result<InternalExecuteResult>>),
     Detach(crate::kernel::shared::DetachReason),
 }
 
-/// Resolve when the optional wake receiver fires; never when absent.
 async fn awakened(receiver: Option<&mut crate::kernel::cell_wake::CellWakeReceiver>) {
     match receiver {
         Some(receiver) => receiver.awakened().await,
@@ -818,8 +690,6 @@ mod tests {
             .start(KernelStartOptions::default())
             .await
             .expect("ready handshake");
-        // Larger than the stdin pipe: the request writer holds its mutex while
-        // waiting for this non-reader, so the interrupt write cannot acquire it.
         let code = "x".repeat(1024 * 1024);
         let result = tokio::time::timeout(
             Duration::from_secs(4),
@@ -852,10 +722,6 @@ mod tests {
         use super::*;
         use std::os::unix::fs::PermissionsExt;
 
-        // Protocol v3: ready, then idles without reading stdin until the
-        // sibling "go" file appears, then answers execute frames, ignores
-        // glued garbage (a torn prefix makes any next line invalid), and
-        // never answers interrupts (that would settle the aborted execution).
         const TORN_FRAME_RUNTIME: &str = r#"#!/usr/bin/env python3
 import json
 import os
@@ -888,8 +754,6 @@ for line in sys.stdin:
             .start(KernelStartOptions::default())
             .await
             .expect("ready handshake");
-        // Larger than the stdin pipe, so the 100ms bound force-aborts while
-        // the request write is still mid-flight and tears the frame.
         let code = "x".repeat(1024 * 1024);
         let first = tokio::time::timeout(
             Duration::from_secs(4),
@@ -899,11 +763,7 @@ for line in sys.stdin:
         .expect("the bounded execute must settle")
         .expect("bounded execute returns a result");
         assert_eq!(first.status, ExecuteStatus::Aborted);
-        // Let the fake kernel read: EOF (retired stream) exits it, while
-        // glued garbage keeps the unfixed kernel Running. The request below
-        // observes the outcome: shutdown error or busy after the 5s window.
         std::fs::write(dir.path().join("go"), b"").expect("write go file");
-        // Only the wait matters here; is_defunct() below discriminates.
         let _ = tokio::time::timeout(
             Duration::from_secs(10),
             manager.execute_bounded("1+1", ExecuteOptions::default(), None),
@@ -917,18 +777,12 @@ for line in sys.stdin:
         manager.kill();
     }
 
-    /// A cell's streamed output past the cap keeps the head and the tail: a
-    /// long run's printed verdict (tracebacks, summaries, exit status arrive
-    /// last) must survive the buffer, not just the first `max_chars` chars.
     #[cfg(unix)]
     #[tokio::test]
     async fn long_cell_output_keeps_head_and_tail() {
         use super::*;
         use std::os::unix::fs::PermissionsExt;
 
-        // Protocol v3: ready, then one execute answered by stdout frames of
-        // filler past the cap (multi-byte text, so cut points can land inside
-        // a char run) with a printed traceback LAST, then done.
         const TRACEBACK_RUNTIME: &str = r#"#!/usr/bin/env python3
 import json
 import sys
@@ -1014,8 +868,6 @@ for line in sys.stdin:
                         expected_truncated = true;
                     }
                 } else if !text.is_empty() {
-                    // The buffer filled exactly on an earlier frame; the dropped
-                    // remainder still counts as truncation (TS #2423).
                     expected_truncated = true;
                 }
                 assert_eq!(
@@ -1032,8 +884,6 @@ for line in sys.stdin:
 
     #[test]
     fn exact_fill_remainder_counts_as_truncation() {
-        // The buffer filled exactly on an earlier frame; a later non-empty
-        // frame is dropped but still marks the stream truncated (TS #2423).
         let mut buffer = String::from("abcd");
         let mut truncated = false;
         let mut count = 4;
@@ -1042,7 +892,6 @@ for line in sys.stdin:
         assert_eq!(buffer, "abcd");
         assert_eq!(count, 4);
 
-        // Empty frames never flip the flag.
         let mut empty = String::new();
         let mut never = false;
         let mut zero = 0;
@@ -1054,7 +903,6 @@ for line in sys.stdin:
     fn head_tail_buffer_matches_oracle() {
         let long_z = "z".repeat(40);
         let long_multi = "é🍁".repeat(30);
-        // Multi-byte frames long enough to roll the tail window several times.
         let frames = [
             "",
             "a",
@@ -1079,9 +927,6 @@ for line in sys.stdin:
         }
     }
 
-    /// The oracle: verbatim when everything fits, else the first
-    /// `head_cap` chars, the named elision, and the last `tail_cap` chars.
-    /// The ratio itself comes from `split_cap`, its one owner.
     fn oracle(all: &str, cap: usize) -> String {
         let (head_cap, tail_cap) = HeadTailBuffer::split_cap(cap);
         let chars: Vec<char> = all.chars().collect();
@@ -1096,8 +941,6 @@ for line in sys.stdin:
 
     #[test]
     fn one_oversized_frame_keeps_the_tail_window_small() {
-        // `print(big_string)` arrives as ONE stdout frame; buffering it whole
-        // would keep the frame's allocation resident until settle.
         let frame = "é".repeat(1_000_000);
         let mut buffer = HeadTailBuffer::default();
         buffer.push(&frame, 16);

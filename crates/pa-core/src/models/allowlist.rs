@@ -1,14 +1,5 @@
-//! The daemon-level model allowlist (settings `allowedModels`): the model
-//! patterns a daemon may resolve to — a daemon policy, not a session
-//! preference; an outside model fails loudly with [`ModelAllowlistRefusal`].
-//! Rust-only guardrail (no TS equivalent; unset means unrestricted).
-
-/// A model the daemon refused to resolve: the resolved selector is outside
-/// the configured allowlist, typed so enforcement seams can downcast the
-/// refusal (adoption telemetry) out of the TS-parity resolution errors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelAllowlistRefusal {
-    /// The refused model, full selector form `provider/model-id`.
     pub selector: String,
 }
 
@@ -38,8 +29,6 @@ pub fn model_allowed(selector: &str, allowlist: &[String]) -> bool {
         .any(|pattern| pattern_matches_selector(pattern, selector))
 }
 
-/// One pattern against one selector: case-insensitive exact or glob match
-/// on the full selector or the bare id.
 fn pattern_matches_selector(pattern: &str, selector: &str) -> bool {
     let pattern = pattern.trim().to_lowercase();
     if pattern.is_empty() {
@@ -75,8 +64,6 @@ mod tests {
             SELECTOR,
             &["Prime-Inference/Internal/GLM-5.3-Fast".to_string()]
         ));
-        // The bare id (prime-inference ids carry slashes) matches without
-        // the provider.
         assert!(model_allowed(
             SELECTOR,
             &["internal/glm-5.3-fast".to_string()]
@@ -98,12 +85,8 @@ mod tests {
         ));
         assert!(model_allowed(SELECTOR, &allow("internal/*")));
         assert!(model_allowed(SELECTOR, &allow("PRIME-INFERENCE/*")));
-        // The provider wildcard does not swallow other providers.
         assert!(!model_allowed("zai/glm-5.3", &allow("prime-inference/*")));
-        // A question mark is a wildcard, not a plain character.
         assert!(model_allowed("zai/glm-5.3", &allow("zai/glm-5.?")));
-        // An empty pattern list allows nothing (the settings getter never
-        // produces one, but the matching must stay total).
         assert!(!model_allowed(SELECTOR, &[]));
         assert!(!model_allowed(SELECTOR, &["  ".to_string()]));
         assert!(!model_allowed(SELECTOR, &allow("[")));

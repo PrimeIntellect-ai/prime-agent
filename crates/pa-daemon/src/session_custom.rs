@@ -1,19 +1,11 @@
-//! The custom-message & session-command surface: the worker arms for
-//! `append_custom_message`, `restore_next_turn`, `restore_actions`, `refine`,
-//! and `reload`. Wire contracts are TS-verbatim; the durable rows and
-//! broadcasts go through the same paths the turn runner uses.
-
 use serde_json::{json, Value};
 
 use crate::protocol::{response_failure, response_success, DaemonResponse};
 use crate::worker::Worker;
 
-/// The session-action recovery snapshot format.
 const SESSION_ACTION_RECOVERY_FORMAT_VERSION: u64 = 1;
 
 impl Worker {
-    /// `append_custom_message { message }`: append the custom row durably, then
-    /// broadcast its `message_start`/`message_end` pair.
     pub(crate) fn handle_append_custom_message(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("append_custom_message") {
             return response;
@@ -37,8 +29,6 @@ impl Worker {
         response_success(None, "append_custom_message", None)
     }
 
-    /// `restore_next_turn { messages }`: park the custom rows; the next delivered
-    /// turn replays them as prefix rows, in order, before the accepted prompt.
     pub(crate) fn handle_restore_next_turn(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("restore_next_turn") {
             return response;
@@ -72,8 +62,6 @@ impl Worker {
         response_success(None, "restore_next_turn", None)
     }
 
-    /// `restore_actions { snapshot }`: the crash-recovery snapshot of queued session
-    /// actions; the TS-verbatim validation errors fail the command.
     pub(crate) fn handle_restore_actions(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("restore_actions") {
             return response;
@@ -106,8 +94,6 @@ impl Worker {
                 None,
             );
         };
-        // Validation pass first: ids must be unique within the snapshot, and a
-        // turn payload's delivery records must correlate to their action.
         let mut seen_ids = std::collections::HashSet::new();
         for action in actions {
             let Some(id) = action.get("id").and_then(Value::as_str) else {
@@ -145,11 +131,6 @@ impl Worker {
                     );
                 }
             }
-            // The reserved child-status kinds are daemon provenance (the queue-fold
-            // anti-spoof): a restored row claiming one refuses the whole snapshot
-            // before any action admits; only the recovery journal may park one.
-            // The inbox notice kind refuses identically (the daemon's inbox
-            // paths admit it, never a client-supplied snapshot).
             if let Some(row) = payload.get("customMessage") {
                 if crate::child_status_notices::is_reserved_child_status_custom_type(row) {
                     return response_failure(
@@ -174,14 +155,6 @@ impl Worker {
                     );
                 }
             }
-            // The reserved inbox coalescing keys are daemon provenance
-            // too (the anti-spoof rule's key half): a plain-user
-            // restore_actions action claiming one parks a row the inbox
-            // sweeps would silently delete — the emptied read's key
-            // sweep, the next arrival's coalescing replace — so the
-            // snapshot refuses before any action admits; only the
-            // recovery journal may park one (it replays the daemon's
-            // own typed rows).
             if action
                 .get("queueKey")
                 .and_then(Value::as_str)
@@ -206,8 +179,6 @@ impl Worker {
                 );
             }
         }
-        // Restore pass: each action lands in its delivery lane —
-        // `next_turn_boundary` is the steering schedule, `when_run_idle` the follow-up one.
         let restored = {
             let mut core = self.core.lock().unwrap();
             for action in actions {
@@ -234,9 +205,6 @@ impl Worker {
                         }
                         _ => crate::worker::QueuePriority::Human,
                     },
-                    // The labeled `payload.preview` restores, so a heartbeat keeps
-                    // its `Heartbeat prompt:` queue row; TS truthiness: an
-                    // empty-string preview restores as `None`, falling back to the text.
                     preview: payload
                         .get("preview")
                         .and_then(Value::as_str)
@@ -252,8 +220,6 @@ impl Worker {
                         .filter(|message| !message.is_null())
                         .cloned(),
                     agent_message: None,
-                    // The action's queue key restores, so a heartbeat keeps its
-                    // `heartbeat:<id>` replace-instead-of-stack addressing.
                     queue_key: action
                         .get("queueKey")
                         .and_then(Value::as_str)
@@ -261,13 +227,10 @@ impl Worker {
                     admission_id: None,
                     images: crate::worker::parse_prompt_images(payload),
                     done: None,
-                    // TS restores the action's own visibility flag; the stored default is visible.
                     queue_visible: payload
                         .get("queueVisible")
                         .and_then(Value::as_bool)
                         .unwrap_or(true),
-                    // `nextTurnContextTiming` "commit" is the client-queued class,
-                    // "preparation" the direct hand-off; absent restores as queued.
                     policy: crate::worker::restored_turn_policy(payload),
                     forced_batch: false,
                 };
@@ -279,9 +242,6 @@ impl Worker {
             }
             actions.len()
         };
-        // The recovery state records once per successful restore with busy=true:
-        // the lane snapshot rides the same locked read as the verdict, so a revived
-        // worker replays them and a concurrent queue clear cannot leave a stale snapshot.
         if restored > 0 {
             self.checkpoint_queue(crate::worker::QueueCheckpoint::Admitted {
                 operation: "actions_restored",
@@ -295,12 +255,6 @@ impl Worker {
         )
     }
 
-    /// `refine { instructions?, rollbackId?, global? }` (TS `session.refine`): the
-    /// mechanical rollback applies inline (answering its `RefinementResult`); every
-    /// planning refinement is the refinement child's — the command spawns it and
-    /// returns immediately (fire-and-wake), and the child's proposal applies when
-    /// it settles (the apply emits the durable outcome and notice rows and the
-    /// `refine_complete` event).
     pub(crate) async fn handle_refine(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("refine") {
             return response;
@@ -363,13 +317,9 @@ impl Worker {
                 return response_failure(None, "refine", &format!("{error:#}"), None);
             }
         };
-        // The spawned child answers immediately; its proposal's outcome rows
-        // and completion event arrive when it settles.
         if result.get("refinementChildSpawned") == Some(&serde_json::json!(true)) {
             return response_success(None, "refine", Some(result));
         }
-        // The rollback's durable rows: the TUI outcome, plus the model-facing
-        // notice when edits applied.
         if let (Some((session_id, generation)), Ok(typed)) = (
             &origin,
             serde_json::from_value::<pa_core::refinement::RefinementResult>(result.clone()),
@@ -515,8 +465,6 @@ fn refuse_reserved_custom_row(command: &str, row: &Value) -> Result<(), DaemonRe
     Ok(())
 }
 
-/// The wire `CustomMessage` form plus the row's timestamp: the durable row
-/// the session appends and broadcasts.
 fn custom_message_value(message: Option<&Value>) -> Option<Value> {
     let message = message?.as_object()?;
     let custom_type = message.get("customType")?;
@@ -552,8 +500,6 @@ mod tests {
         created_worker_named(Some("custom")).await
     }
 
-    /// The worker fixture over an optional create name: a `None` create
-    /// leaves the session without a `session_info` name row.
     async fn created_worker_named(name: Option<&str>) -> Arc<Worker> {
         let dir = std::env::temp_dir().join(format!("pa-worker-sc-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -678,14 +624,9 @@ mod tests {
         );
     }
 
-    /// TS #2529 `applyStateSessionName`: a rename that changed an existing
-    /// name leaves the displayed `session_renamed` notice (with the
-    /// ` by parent` suffix when the rename is parent-directed); a first
-    /// name, or a rename that keeps the name, leaves none.
     #[tokio::test]
     async fn rename_leaves_a_displayed_notice_only_when_a_name_changed() {
         let worker = created_worker_named(None).await;
-        // A first name leaves no notice (there was no previous name).
         let response = worker.handle_rename("rename", &json!({ "name": "first" }));
         assert!(response.success, "rename failed: {response:?}");
         assert!(
@@ -693,8 +634,6 @@ mod tests {
             "a first name leaves no notice"
         );
 
-        // A parent-directed rename of the existing name leaves the
-        // displayed notice with the parent suffix.
         let response = worker.handle_rename(
             "rename",
             &json!({ "name": "bench-runner", "renamedBy": "parent" }),
@@ -719,7 +658,6 @@ mod tests {
         };
         assert_eq!(display, Some(json!(true)), "the notice is displayed");
 
-        // A rename that does not change the name leaves nothing new.
         let response = worker.handle_rename("rename", &json!({ "name": "bench-runner" }));
         assert!(response.success, "rename failed: {response:?}");
         assert_eq!(
@@ -729,8 +667,6 @@ mod tests {
         );
     }
 
-    /// `restore_next_turn` parks the rows and the next delivered turn
-    /// replays them first (TS `prefixMessages` order).
     #[tokio::test]
     async fn restore_next_turn_replays_before_the_next_prompt() {
         let worker = created_worker().await;
@@ -868,7 +804,6 @@ mod tests {
         assert!(response.success, "failed: {response:?}");
         assert_eq!(response.data, Some(json!({ "restored": 2 })));
 
-        // Validation failures leave the lanes alone.
         let lanes_before = {
             let core = worker.core.lock().unwrap();
             (
@@ -899,7 +834,6 @@ mod tests {
                 snapshot(json!([turn("b1", "when_run_idle", "z")])),
             ),
         ] {
-            // The correlation failure needs a record with a foreign owner.
             let bad = match label {
                 "correlation" => {
                     let mut value = snapshot(json!([turn("b1", "when_run_idle", "z")]));
@@ -1145,16 +1079,6 @@ mod tests {
         assert_eq!(lanes, (0, 0), "nothing parked from the refused snapshot");
     }
 
-    /// A plain-user action claiming one of the daemon's reserved inbox
-    /// coalescing keys (`queueKey` without a custom row — the anti-spoof
-    /// reservation's key half) refuses the whole snapshot before any
-    /// action admits: a parked row holding one would silently delete at
-    /// the next emptied read (the key sweep) or at the next arrival's
-    /// coalescing replace, a loss after a success receipt. One dispatch
-    /// per key, a valid plain action first: the validation loop returns
-    /// at the first reserved action, so a shared snapshot could never
-    /// reach the second key's arm, and the plain rider pins the
-    /// whole-snapshot refusal — nothing parks, it included.
     #[tokio::test]
     async fn restore_actions_refuses_the_reserved_inbox_queue_keys() {
         for (reserved_key, spoof_id) in [
@@ -1210,8 +1134,6 @@ mod tests {
         }
     }
 
-    /// A restored queued heartbeat still reads `Heartbeat prompt: <text>` and delivers as the
-    /// `heartbeat_prompt` component.
     #[tokio::test]
     async fn restore_actions_restores_the_labeled_preview() {
         let worker = created_worker().await;
@@ -1269,7 +1191,6 @@ mod tests {
             .await;
         assert!(response.success, "failed: {response:?}");
         assert_eq!(response.data, Some(json!({ "restored": 1 })));
-        // The queue strip serves the labeled preview, not the lane-labeled raw text.
         let queue = worker.dispatch("get_queue", &json!({})).await;
         let data = queue.data.expect("queue data");
         assert_eq!(
@@ -1279,7 +1200,6 @@ mod tests {
                 pa_core::session_engine::messages::HEARTBEAT_PROMPT_PREVIEW_LABEL
             )
         );
-        // The injected custom row rides the restored item.
         {
             let core = worker.core.lock().unwrap();
             let item = core.steering.front().expect("the restored row");
@@ -1289,13 +1209,9 @@ mod tests {
                     .and_then(|row| row.get("customType")),
                 Some(&json!("heartbeat_prompt"))
             );
-            // The queue key rides the restored row, so a later fire replaces it instead of
-            // stacking.
             assert_eq!(item.queue_key.as_deref(), Some("heartbeat:hb-1"));
         }
 
-        // TS truthiness: an empty-string preview restores as `None`, so the queue row falls back
-        // to the action's text.
         let plain_text = "recover me";
         let response = worker
             .dispatch(
@@ -1342,12 +1258,7 @@ mod tests {
         }
     }
 
-    /// A queued row restored WITHOUT a timestamp (the crash-recovery
-    /// snapshot shape the restore fixtures carry) delivers as one
-    /// normalized row: the type default fills the clock at the
-    /// injected-row parse, so the frames clients get carry the same row
-    /// the model context holds.
-    #[allow(clippy::await_holding_lock)] // the faux registry is process-global: the guard must span the async flow
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn a_restored_row_without_a_timestamp_delivers_one_normalized_row() {
         let _faux = crate::agent_engine::tests::FAUX_TEST_LOCK
@@ -1397,7 +1308,6 @@ mod tests {
                                     "kind": "turn",
                                     "text": content,
                                     "records": [],
-                                    // The snapshot row carries NO timestamp.
                                     "customMessage": {
                                         "role": "custom",
                                         "customType": "heartbeat_prompt",
@@ -1417,8 +1327,6 @@ mod tests {
             .await;
         assert!(response.success, "restore failed: {response:?}");
         assert_eq!(response.data, Some(json!({ "restored": 1 })));
-        // The runner delivers the restored row; the idle wait holds while
-        // the lanes carry it and returns only after the turn settled.
         let idle = worker.dispatch("wait_for_idle", &json!({})).await;
         assert!(idle.success, "the restored turn never settled: {idle:?}");
         let mut events = Vec::new();
@@ -1428,7 +1336,6 @@ mod tests {
                 events.push(outbound["event"].clone());
             }
         }
-        // The turn admitted: no parse-failure settle frame.
         let parse_failed = events.iter().any(|event| {
             event["type"] == "turn_end"
                 && event["error"]
@@ -1439,14 +1346,12 @@ mod tests {
             !parse_failed,
             "the missing clock killed the restored turn: {events:?}"
         );
-        // The turn ran to its model response.
         assert!(
             events.iter().any(|event| {
                 event["type"] == "message_end" && event["message"]["role"] == "assistant"
             }),
             "the restored turn never reached its model response: {events:?}"
         );
-        // The frames carry the row WITH the default-filled clock...
         let frame_row = events
             .iter()
             .find_map(|event| {
@@ -1459,7 +1364,6 @@ mod tests {
             .as_u64()
             .expect("the frame row carries the filled clock");
         assert!(frame_timestamp > 0);
-        // ...and the model context holds the SAME row (frame/context match).
         let built = {
             let engine = worker.agent_engine.as_ref().expect("the real agent engine");
             let session = engine.session.lock().await;
@@ -1487,8 +1391,6 @@ mod tests {
         assert_eq!(frame_row["content"], json!(content));
     }
 
-    /// The scripted harness has no refiner: `refine` answers the failure the engine seam
-    /// carries.
     #[tokio::test]
     async fn refine_surfaces_the_engine_failure() {
         let worker = created_worker().await;
@@ -1522,8 +1424,6 @@ mod tests {
         );
     }
 
-    /// Install a tiny loopback HTTP catalog server for `agent_dir` so reload
-    /// unit tests stay hermetic and never reach the public internet.
     async fn install_hermetic_catalog(agent_dir: &std::path::Path) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let anthropic = pa_models::transports::compiled_models()

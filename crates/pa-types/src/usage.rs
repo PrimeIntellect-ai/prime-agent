@@ -1,10 +1,5 @@
-//! Context-usage estimation over raw message JSON, shared by crates that read session files in
-//! different representations.
-
 use serde_json::Value;
 
-/// `totalTokens` when present, else the four-field sum (TS
-/// `calculateContextTokens` over the raw usage object).
 pub fn calculate_context_tokens(usage: &Value) -> u64 {
     usage
         .get("totalTokens")
@@ -30,7 +25,6 @@ pub fn calculate_context_tokens(usage: &Value) -> u64 {
         })
 }
 
-/// Assistant usage safe to read (TS `getAssistantUsage` skips aborted and error stops).
 pub fn valid_assistant_usage(message: &Value) -> Option<Value> {
     if message.get("role").and_then(Value::as_str) != Some("assistant") {
         return None;
@@ -44,8 +38,6 @@ pub fn valid_assistant_usage(message: &Value) -> Option<Value> {
         .filter(|usage| !usage.is_null())
 }
 
-/// Chars/4 heuristic token estimate: text and thinking count, tool calls count their serialized
-/// arguments, images count as 4800 chars.
 pub fn estimate_tokens(message: &Value) -> u64 {
     let role = message
         .get("role")
@@ -108,7 +100,6 @@ mod tests {
             calculate_context_tokens(&json!({ "totalTokens": 42, "input": 100 })),
             42
         );
-        // A zero totalTokens falls back to the four-field sum.
         assert_eq!(
             calculate_context_tokens(
                 &json!({ "totalTokens": 0, "input": 10, "output": 20, "cacheRead": 5, "cacheWrite": 7 })
@@ -141,12 +132,10 @@ mod tests {
 
     #[test]
     fn estimate_counts_text_thinking_and_tool_calls_by_chars() {
-        // 8 chars -> 2 tokens.
         assert_eq!(
             estimate_tokens(&json!({ "role": "user", "content": "12345678" })),
             2
         );
-        // Blocks: text + thinking + serialized tool-call arguments + image.
         let message = json!({
             "role": "assistant",
             "content": [
@@ -156,10 +145,8 @@ mod tests {
                 { "type": "image" },
             ],
         });
-        // The tool-call block counts its name plus the serialized arguments.
-        let expected = (4_u64 + 4 + 7 /*name*/ + 17 /*arguments*/ + 4800).div_ceil(4);
+        let expected = (4_u64 + 4 + 7 + 17 + 4800).div_ceil(4);
         assert_eq!(estimate_tokens(&message), expected);
-        // Plain-string content only counts for user/custom/toolResult roles.
         assert_eq!(
             estimate_tokens(&json!({ "role": "assistant", "content": "12345678" })),
             0

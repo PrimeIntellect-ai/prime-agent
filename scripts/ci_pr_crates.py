@@ -144,11 +144,8 @@ def select_crates(rows: list[tuple[str, str]]) -> list[str] | None:
     if not crates:
         print("no crate paths in the change list: the full selection runs")
         return None
-    # pa-types owns the shared wire vocabulary: run every workspace test for
-    # its changes, including the independent pa-telemetry leaf crate.
     if "pa-types" in crates:
         return sorted(WORKSPACE_DEPS)
-    # Walk upward through the DAG until no dependent is left unselected.
     while True:
         dependents = {crate for crate, deps in WORKSPACE_DEPS.items()
                       if deps & crates}

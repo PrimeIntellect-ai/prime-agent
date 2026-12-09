@@ -29,7 +29,6 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-# The bundled-catalog gate (same release-scripts directory).
 from bundle_catalog import validate_bundled_catalog_dir
 from native_compat import validate_compatibility_archive
 # The release platform alias the archive name carries (TS parity; the update
@@ -41,11 +40,6 @@ from assemble_artifacts import (
     binary_name_for_target,
 )
 
-# Must mirror STAGED_ENTRIES in assemble_artifacts.py and §5 of the design doc.
-# POSIX archives preserve the native TS updater contract. Every archive
-# carries version metadata; Windows never had a native TS installation.
-# The binary entry is the target's name (`prime-agent.exe` on the MSVC
-# Windows target), resolved in `main` via `binary_name_for_target`.
 EXPECTED_TOP_LEVEL = {
     "prime-agent",
     "prime-agent-runtime",
@@ -54,9 +48,6 @@ EXPECTED_TOP_LEVEL = {
     "THIRD-PARTY-NOTICES.txt",
     "README.md",
     "package.json",
-    # The bundled catalog assets (spec §3.2): the installed artifact must
-    # contain both, and they must pass the same validation gates the packer
-    # enforced at assembly time.
     "models.bundled.json",
     "mcp-services.bundled.json",
 }
@@ -66,7 +57,6 @@ CONTINUOUS_EXTRA_TOP_LEVEL = {"package.json"}
 MAX_THIRD_PARTY_NOTICES_BYTES = 1_500_000
 NATIVE_COMPAT_TOP_LEVEL = {"theme", "export-html", "photon_rs_bg.wasm", "PHOTON-LICENSE.md", "install.sh"}
 
-# Same shape as `continuous_version` in assemble_artifacts.py.
 CONTINUOUS_SUFFIX = "continuous"
 
 
@@ -125,7 +115,6 @@ def main() -> int:
 
     validate_compatibility_archive(archive)
 
-    # 1. Deterministic tarball shape: exact top-level payload, no link entries.
     with tarfile.open(archive) as tar:
         members = tar.getmembers()
         if top_level_members(tar) != expected_top_level:
@@ -149,7 +138,6 @@ def main() -> int:
                 fail(f"THIRD-PARTY-NOTICES.txt is {member.size} bytes, above the "
                      f"{MAX_THIRD_PARTY_NOTICES_BYTES}-byte cap")
 
-    # 2. Checksums agree with SHA256SUMS and manifest.json.
     archive_sha = sha256_file(archive)
     sums_path = args.dist_dir / "SHA256SUMS"
     sums = {
@@ -168,8 +156,6 @@ def main() -> int:
     if args.sha is not None and manifest.get("commit") != args.sha:
         fail(f"manifest.json commit is {manifest.get('commit')!r}, expected {args.sha!r}")
 
-    # 3. The staged binary reports the release version from a scratch cwd with
-    #    PI_PACKAGE_DIR unset: shipped artifacts never depend on it.
     scratch = Path(tempfile.mkdtemp(prefix="prime-agent-verify-"))
     try:
         # Manual extraction: the deterministic-shape checks above already
@@ -183,12 +169,10 @@ def main() -> int:
                 else:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     source = tar.extractfile(member)
-                    assert source is not None  # plain-file member, links rejected above
+                    assert source is not None
                     with source, open(target, "wb") as sink:
                         shutil.copyfileobj(source, sink)
                     os.chmod(target, member.mode)
-        # The bundled catalog assets must be present and valid in the
-        # installed layout (the full packer gates: no small-fixture waiver).
         catalog_facts = validate_bundled_catalog_dir(scratch)
         if args.expect_package_json is not None:
             stamped = json.loads((scratch / "package.json").read_text(encoding="utf-8"))

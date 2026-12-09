@@ -1,7 +1,3 @@
-//! The coordinator's daemon-facing phase bodies: the prepare poll, the commit,
-//! the marker freshness gate, and the restore report (the driver owns the
-//! state writes).
-
 use std::path::Path;
 use std::time::Duration;
 
@@ -12,13 +8,8 @@ use pa_types::daemon::update_flow::{
 };
 use serde_json::Value;
 
-/// The prepare-poll and restore-poll interval.
 const PHASE_POLL: Duration = Duration::from_millis(500);
 
-/// Poll `prepare_update_restart` (idempotent on `update_id`) until the old
-/// supervisor reports `prepared` (spec §4), bounded by the prepare budget. A
-/// typed refusal is the spec's `Join` case: another update owns the
-/// transaction - the update aborts for a later retry.
 pub(super) async fn prepare_to_prepared(
     client: &pa_tui::daemon_client::DaemonClient,
     update_id: &UpdateId,
@@ -62,8 +53,6 @@ pub(super) async fn prepare_to_prepared(
     }
 }
 
-/// Consume the prepared artifact: `commit_update_restart` (spec §5). The RPC
-/// budget spans the graceful stops (a stop that exceeds its budget refuses).
 pub(super) async fn commit_update(
     client: &pa_tui::daemon_client::DaemonClient,
     update_id: &UpdateId,
@@ -90,7 +79,6 @@ pub(super) async fn commit_update(
     Ok(())
 }
 
-/// An expired marker is a refusal, never a restore of stale snapshots (spec §7).
 pub(super) fn check_marker_fresh(prepared_dir: &Path) -> Result<()> {
     let marker_path = update_marker_path(prepared_dir);
     let content = std::fs::read_to_string(&marker_path)
@@ -110,8 +98,6 @@ pub(super) fn check_marker_fresh(prepared_dir: &Path) -> Result<()> {
     }
 }
 
-/// The restore report: poll the successor's `update_restore_status` RPC (spec
-/// §6/§9) until the boot restore pass completes or the budget expires.
 pub(super) async fn restore_report(
     socket_path: &Path,
     budget: &UpdateTimeoutBudget,
@@ -140,21 +126,17 @@ pub(super) async fn restore_report(
                 if complete {
                     return (counts, failures);
                 }
-                // In flight: keep polling; the snapshot so far is not the settle report.
             } else {
                 client.close();
             }
         }
         if tokio::time::Instant::now() >= deadline {
-            // The budget expired mid-restore: report the snapshot's last poll rather than
-            // blocking forever (spec §9: a late pass still settles on the supervisor).
             return (UpdateStatusCounts::default(), Vec::new());
         }
         tokio::time::sleep(PHASE_POLL).await;
     }
 }
 
-/// Parse the RPC's `counts` object (TS `DaemonUpdateRestartCounts` shape).
 fn read_counts(data: &Value) -> UpdateStatusCounts {
     let counts = data.get("counts").cloned().unwrap_or(Value::Null);
     let field = |name: &str| counts.get(name).and_then(Value::as_u64).unwrap_or(0);
@@ -166,7 +148,6 @@ fn read_counts(data: &Value) -> UpdateStatusCounts {
     }
 }
 
-/// Parse the RPC's `failures` array (session file + message per row).
 fn read_failures(data: &Value) -> Vec<UpdateStatusFailure> {
     data.get("failures")
         .and_then(Value::as_array)

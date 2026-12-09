@@ -1,8 +1,3 @@
-//! Tool-argument validation, the TS `validateToolArguments` contract: the
-//! JSON Schema subset the product's tool schemas use, with the same
-//! primitive coercion behavior. The error message format matches the TS
-//! reference exactly so surfaced text is identical.
-
 use serde_json::Value;
 
 /// Validates tool call arguments against the tool's JSON Schema, returning
@@ -49,9 +44,6 @@ fn schema_type(schema: &Value) -> Vec<&str> {
     }
 }
 
-/// Primitive coercion mirroring `TypeBox` `Value.Convert`: strings parse
-/// into number/boolean when the schema requests it, and numbers/booleans
-/// stringify when the schema requests a string.
 fn coerce(schema: &Value, value: &mut Value) {
     let types = schema_type(schema);
     if types.is_empty() {
@@ -109,7 +101,6 @@ fn coerce_children(schema: &Value, value: &mut Value) {
                     coerce(sub_schema, v);
                 }
             }
-            // Coerce entries under `additionalProperties: { ... }` schemas too.
             if let Some(additional_schema) = schema.get("additionalProperties") {
                 if additional_schema.is_object() {
                     for (key, v) in map.iter_mut() {
@@ -122,7 +113,6 @@ fn coerce_children(schema: &Value, value: &mut Value) {
         }
         Value::Array(items) => {
             if let Some(Value::Array(item_schemas)) = schema.get("items") {
-                // Positional tuple validation; coerce each pair.
                 for (i, item) in items.iter_mut().enumerate() {
                     if let Some(s) = item_schemas.get(i) {
                         coerce(s, item);
@@ -149,8 +139,6 @@ fn number_value(n: f64) -> Value {
     }
 }
 
-/// Instance path formatting mirroring TS `formatValidationPath`: the
-/// empty path reads as `root`.
 fn format_path(path: &str) -> String {
     if path.is_empty() {
         "root".to_string()
@@ -159,8 +147,6 @@ fn format_path(path: &str) -> String {
     }
 }
 
-/// Check `value` against `schema`, appending `(path, message)` errors.
-// One arm per JSON Schema keyword, mirroring the TS reference's shape.
 #[allow(clippy::too_many_lines)]
 fn check(schema: &Value, value: &Value, path: &str, errors: &mut Vec<(String, String)>) {
     let types = schema_type(schema);
@@ -169,7 +155,6 @@ fn check(schema: &Value, value: &Value, path: &str, errors: &mut Vec<(String, St
         let found = type_name(value);
         let base = format_path(path);
         errors.push((base, format!("Expected {expected}, received {found}")));
-        // Type mismatch: deeper checks would only add noise.
         return;
     }
 

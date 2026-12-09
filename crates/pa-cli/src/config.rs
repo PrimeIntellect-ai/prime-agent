@@ -1,5 +1,3 @@
-//! Product-wide constants and environment handling.
-
 use std::path::PathBuf;
 
 pub const APP_NAME: &str = "prime-agent";
@@ -10,18 +8,10 @@ pub const ENV_AGENT_DIR: &str = "PRIME_AGENT_CODING_AGENT_DIR";
 
 pub const ENV_SESSION_DIR: &str = "PRIME_AGENT_SESSION_DIR";
 
-/// `PRIME_AGENT_DAEMON_SOCKET`: overrides the daemon socket path when no explicit
-/// `--daemon-socket` flag is given. The launcher pins it so the Rust daemon runs
-/// beside — never replacing — the TS daemon (a Rust CLI that found the TS daemon
-/// on the default socket would treat the schema-id mismatch as staleness).
 pub const ENV_DAEMON_SOCKET: &str = "PRIME_AGENT_DAEMON_SOCKET";
 
-/// `PRIME_AGENT_A2A_TOKEN`: the `--mode a2a` bearer token (minted per run
-/// when unset).
 pub const ENV_A2A_TOKEN: &str = "PRIME_AGENT_A2A_TOKEN";
 
-/// The daemon socket path: an explicit `--daemon-socket` flag wins, then
-/// [`ENV_DAEMON_SOCKET`], then the per-user default.
 pub fn resolve_daemon_socket_path(daemon_socket: Option<&str>) -> PathBuf {
     daemon_socket
         .map(expand_tilde_path)
@@ -34,9 +24,6 @@ pub fn resolve_daemon_socket_path(daemon_socket: Option<&str>) -> PathBuf {
         .unwrap_or_else(pa_daemon::socket::default_daemon_socket_path)
 }
 
-/// [`expand_tilde_path`] over a raw environment value: anything but a
-/// tilde-prefixed value passes through as the original bytes — a lossy read
-/// here would rewrite a non-UTF-8 socket path.
 pub fn expand_tilde_path_os(value: &std::ffi::OsStr) -> PathBuf {
     if value.to_str().is_some_and(|path| path.starts_with('~')) {
         return expand_tilde_path(&value.to_string_lossy());
@@ -46,12 +33,8 @@ pub fn expand_tilde_path_os(value: &std::ffi::OsStr) -> PathBuf {
 
 pub const ENV_LEGACY_SESSION_DIR: &str = "PRIME_AGENT_CODING_AGENT_SESSION_DIR";
 
-/// The version compiled into this build, used when no packaged manifest
-/// overrides it.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The product version: the packaged `package.json` manifest next to the
-/// executable wins, falling back to the compiled-in version.
 pub fn version() -> &'static str {
     static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     VERSION.get_or_init(|| match packaged_manifest_version() {
@@ -60,9 +43,6 @@ pub fn version() -> &'static str {
     })
 }
 
-/// The packaged package-dir (`PI_PACKAGE_DIR` wins, else the directory of
-/// the executable, launcher symlinks resolved through pa-core's
-/// `exe_dir_of`).
 fn package_dir() -> PathBuf {
     if let Ok(env_dir) = std::env::var("PI_PACKAGE_DIR") {
         if !env_dir.is_empty() {
@@ -86,8 +66,6 @@ pub const ENV_OFFLINE: &str = "PI_OFFLINE";
 
 pub const ENV_STARTUP_BENCHMARK: &str = "PI_STARTUP_BENCHMARK";
 
-/// Expand a leading `~`, `~/`, or (Windows) `~\` segment against the
-/// home directory.
 pub fn expand_tilde_path(path: &str) -> PathBuf {
     let Some(home) = pa_types::platform::home_dir() else {
         return PathBuf::from(path);
@@ -114,9 +92,6 @@ pub fn get_agent_dir() -> PathBuf {
     }
 }
 
-/// The CLI checks this before any command can read agent settings. Keep the
-/// error at the command boundary so a missing home is reported without a
-/// panic or a fallback into the repository.
 pub fn require_agent_dir() -> Result<(), String> {
     if std::env::var(ENV_AGENT_DIR).is_ok_and(|dir| !dir.is_empty())
         || pa_types::platform::home_dir().is_some()
@@ -137,8 +112,6 @@ pub fn get_session_dir_env_override() -> Option<PathBuf> {
         .map(|value| expand_tilde_path(&value))
 }
 
-/// Truthy environment flag check: only `1`, `true`, and `yes`
-/// (case-insensitive) count.
 pub fn is_truthy_env_flag(value: Option<&str>) -> bool {
     match value {
         None => false,
@@ -149,8 +122,6 @@ pub fn is_truthy_env_flag(value: Option<&str>) -> bool {
     }
 }
 
-/// The env-mutating tests serialize on one lock (the `client_traces`
-/// convention): both HOME mutators in this crate's test binary take it.
 #[cfg(test)]
 pub(crate) fn env_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -162,7 +133,6 @@ pub(crate) fn env_lock() -> std::sync::MutexGuard<'static, ()> {
 mod tests {
     use super::*;
 
-    /// The flag/env/default order is the co-existence contract (the launcher pins the env).
     #[test]
     fn daemon_socket_resolution_prefers_flag_then_env_then_default() {
         let default = pa_daemon::socket::default_daemon_socket_path();
@@ -192,7 +162,6 @@ mod tests {
         assert_eq!(expand_tilde_path("~foo"), PathBuf::from("~foo"));
     }
 
-    /// The TS `expandTildePath` win32 arm (the pa-types twin carries it too).
     #[test]
     #[cfg(windows)]
     fn expands_the_win32_backslash_tilde() {

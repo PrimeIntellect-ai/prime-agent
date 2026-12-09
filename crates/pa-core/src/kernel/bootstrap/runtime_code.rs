@@ -1,20 +1,10 @@
-//! The runtime bootstrap code injected into each kernel right after start or
-//! restore: binds the `rlm`, `bash`, and MCP surfaces and pre-imports every
-//! Python skill.
-
 use super::KernelPythonSkill;
 
-/// Line the runtime bootstrap prints when one or more pre-imported Python skills failed to import.
-/// The host scans the bootstrap cell's stdout for this marker.
 pub const PYTHON_SKILL_IMPORT_ERROR_REPORT_MARKER: &str =
     "__PRIME_AGENT_PYTHON_SKILL_IMPORT_ERRORS__";
 
-/// Failed skill imports reported by a bootstrap cell: `(import name, import error)` pairs in import
-/// order (TS `UnavailablePythonSkills = Record<string, string>`).
 pub type UnavailablePythonSkills = Vec<(String, String)>;
 
-/// Extract the unavailable-skill report a bootstrap cell printed, or `None` when it printed none:
-/// the marker must be followed by a JSON object with at least one non-empty string value.
 #[must_use]
 pub fn parse_unavailable_python_skills(stdout: &str) -> Option<UnavailablePythonSkills> {
     let at = stdout.find(PYTHON_SKILL_IMPORT_ERROR_REPORT_MARKER)?;
@@ -41,11 +31,6 @@ try:
     import rlm.mcp as mcp
 ";
 
-/// One line inside the bootstrap's try block, emitted only when the host
-/// registered the [`crate::kernel::shared::BASH_COMPLETED_REQUEST_TYPE`]
-/// handler: turns the runtime's bounded `await bash()` on. Without
-/// the notice nothing wakes a cell that ended its turn on a degraded command,
-/// so daemonless sessions keep the unbounded await.
 const RLM_BOOTSTRAP_BASH_NOTICES_LINE_CODE: &str =
     "    _prime_agent_rlm_module._set_completion_notices_wired(True)\n";
 
@@ -83,9 +68,6 @@ except Exception as _prime_agent_rlm_error:
         rlm._raise_missing()
 "#;
 
-/// The code the session injects right after kernel start/restore: binds the `rlm`, `bash`, and MCP
-/// surfaces, imports every Python skill. `bash_notices_wired` emits the bounded-await toggle only
-/// when the host registers the bash completion notice.
 #[must_use]
 pub fn build_rlm_bootstrap_code(
     python_skills: &[KernelPythonSkill],
@@ -97,10 +79,6 @@ pub fn build_rlm_bootstrap_code(
     }
     runtime_code.push_str(RLM_BOOTSTRAP_RUNTIME_TAIL_CODE);
     let base_code = format!("{RLM_BOOTSTRAP_HEADER_CODE}\n\n{runtime_code}");
-    // TS: `[...new Set(pythonSkills.map(...))]` — first-seen order, so the pre-import loop follows
-    // the session's skill discovery order. Carry each skill's selected `package_path` so an
-    // explicit `PRIME_AGENT_KERNEL_PYTHON` interpreter cannot silently substitute an unrelated
-    // installed package with the same import name (discussion #3971).
     let mut imports: Vec<(&str, String)> = Vec::new();
     for skill in python_skills {
         let import_name = skill.import_name.as_str();
@@ -416,8 +394,6 @@ stderr: {}",
         assert!(String::from_utf8_lossy(&output.stdout).contains("OK_UNAVAILABLE"));
     }
 
-    /// The TS #2381 parser table: marker+JSON, noise-prefixed marker, no marker, non-JSON payload
-    /// all land where the host-side report decides notice vs silence.
     #[test]
     fn parse_unavailable_python_skills_table() {
         let cases: Vec<(String, Option<UnavailablePythonSkills>)> = vec![
@@ -446,8 +422,6 @@ stderr: {}",
 
     #[test]
     fn parse_unavailable_python_skills_drops_non_string_and_empty_values() {
-        // Non-string values and empty messages drop (TS keeps only
-        // non-empty string entries); ordering follows the marker's JSON.
         let stdout = format!(
             "{PYTHON_SKILL_IMPORT_ERROR_REPORT_MARKER}{{\"edit\":\"boom\",\"null_skill\":null,\"list_skill\":[1],\"empty_skill\":\"\",\"websearch\":\"No module named 'websearch'\"}}"
         );
@@ -458,7 +432,6 @@ stderr: {}",
                 ("websearch".into(), "No module named 'websearch'".into()),
             ])
         );
-        // A report whose every value drops stays silent.
         let stdout = format!("{PYTHON_SKILL_IMPORT_ERROR_REPORT_MARKER}{{\"empty_skill\":\"\"}}");
         assert_eq!(parse_unavailable_python_skills(&stdout), None);
     }

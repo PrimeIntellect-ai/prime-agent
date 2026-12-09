@@ -1,8 +1,3 @@
-//! Which rows besides assistant messages bill a model call: compactions and
-//! branch summaries (the summarizer's usage on the row) and `model_usage`
-//! rows (refinement planning and review, side questions, uncommitted
-//! compaction summaries). Every usage reader classifies rows here.
-
 use pa_types::ai::{Usage, UsageCost};
 use pa_types::session::FileEntry;
 use pa_types::JsNumber;
@@ -10,12 +5,6 @@ use serde::Deserialize;
 
 use crate::session_engine::model_usage::MODEL_USAGE_CUSTOM_TYPE;
 
-/// The scan-side wire shape of a usage block. Persisted files carry
-/// partial objects (`{input, output, totalTokens}` without
-/// `cacheRead`/`cacheWrite`/`cost`), and TS `JSON.parse` never rejects
-/// one — the fold keeps the row and every field it does not find
-/// defaults to zero, instead of dropping the message (its count, model,
-/// and search text) with the block.
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScanUsage {
@@ -67,18 +56,14 @@ impl From<ScanUsage> for Usage {
     }
 }
 
-/// One model call a non-message row bills. `model` is the serving
-/// `(provider, modelId)` when the row records it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BilledRow {
     pub usage: Usage,
     pub model: Option<(String, String)>,
 }
 
-/// Receives each billed row a durable store appends.
 pub type BilledRowSink = std::sync::Arc<dyn Fn(&BilledRow) + Send + Sync>;
 
-/// The fields a billed row keeps its call in.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BilledRowFields {
@@ -90,8 +75,6 @@ struct BilledRowFields {
     provider: Option<String>,
     #[serde(default)]
     model_id: Option<String>,
-    /// Typed straight away: a custom row with other data fails the parse
-    /// and bills nothing, without building that data in memory.
     #[serde(default)]
     data: Option<ModelUsageData>,
 }
@@ -104,8 +87,6 @@ struct ModelUsageData {
     model_id: String,
 }
 
-/// The one rule: which row types bill and where each keeps its call.
-/// `fields` parses the row lazily: only a candidate row type pays for it.
 fn billed_row(type_: &str, fields: impl FnOnce() -> Option<BilledRowFields>) -> Option<BilledRow> {
     match type_ {
         "compaction" | "branch_summary" => {
@@ -140,19 +121,16 @@ impl BilledRow {
     }
 }
 
-/// [`billed_row`] over one raw JSONL line.
 #[must_use]
 pub fn billed_line(type_: &str, line: &str) -> Option<BilledRow> {
     billed_row(type_, || serde_json::from_str(line).ok())
 }
 
-/// [`billed_row`] over a row's parsed fields.
 #[must_use]
 pub fn billed_fields(type_: &str, fields: &serde_json::Value) -> Option<BilledRow> {
     billed_row(type_, || BilledRowFields::deserialize(fields).ok())
 }
 
-/// [`billed_row`] over a session entry.
 #[must_use]
 pub fn billed_file_entry(entry: &FileEntry) -> Option<BilledRow> {
     billed_row(super::manager_ext::entry_type(entry), || {

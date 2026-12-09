@@ -1,8 +1,3 @@
-//! The coordinator intent lock (spec §4 `Acquire`): `intent.json` under
-//! the per-socket update directory holds the holder's identity plus the
-//! `status_path`. A live holder means `Join`; a dead identity is the only
-//! legal cross-process steal - a dead coordinator owns nothing.
-
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -10,25 +5,17 @@ use pa_types::daemon::update_flow::{
     socket_update_dir, update_intent_path, update_status_path, UpdateId, UpdateIntent,
 };
 
-/// What `Acquire` found.
 pub enum AcquireOutcome {
-    /// This process holds the lock.
     Acquired,
-    /// A live coordinator holds it; relay its status file to terminal.
     Join { status_path: PathBuf },
 }
 
-/// The per-socket update directory for one daemon socket path.
 #[must_use]
 pub fn socket_update_directory(agent_dir: &Path, socket_path: &str) -> PathBuf {
     let hash = pa_daemon::paths::hash_key(socket_path, 64);
     socket_update_dir(agent_dir, &hash)
 }
 
-/// Contend for the coordinator lock (spec §4): create the socket dir, write the
-/// intent record with this process's identity. A live identity is a `Join`;
-/// a dead or unparseable record is overwritten.
-///
 /// # Errors
 /// Returns an error when the socket directory cannot be created, the intent
 /// record cannot be written, or the confirming re-read cannot parse.
@@ -56,8 +43,6 @@ pub fn acquire(
     }
     let intent = intent_record(update_id, u64::from(std::process::id()), status_path);
     write_atomically(&intent_path, &intent)?;
-    // Another coordinator may have stolen between the read and the write: re-read and let the
-    // winner be whoever's record is on disk.
     let persisted = read_intent(&intent_path).context("reread the intent lock")?;
     if persisted.update_id != *update_id {
         let join_path = persisted
@@ -72,9 +57,6 @@ pub fn acquire(
     Ok(AcquireOutcome::Acquired)
 }
 
-/// Hand the lock to the spawned coordinator: rewrite the intent record with
-/// the child's identity (if it dies, the next `Acquire` steals the record).
-///
 /// # Errors
 /// Returns an error when the intent record cannot be rewritten.
 pub fn hand_over(
@@ -90,9 +72,6 @@ pub fn hand_over(
     write_atomically(&intent_path, &intent)
 }
 
-/// Release the lock at a terminal state (the coordinator owns it then; the
-/// removal is idempotent for the boot sweep).
-///
 /// # Errors
 /// Returns an error when the intent record cannot be removed.
 pub fn release(agent_dir: &Path, socket_path: &str) -> Result<()> {
@@ -105,8 +84,6 @@ pub fn release(agent_dir: &Path, socket_path: &str) -> Result<()> {
     Ok(())
 }
 
-/// The status path this socket's coordinator writes (spec §7: one `status.json`
-/// per socket directory, so a joining process can tail it).
 #[must_use]
 pub fn status_path_for(agent_dir: &Path, socket_path: &str) -> PathBuf {
     update_status_path(&socket_update_directory(agent_dir, socket_path))
@@ -116,8 +93,6 @@ fn default_status_path(socket_dir: &Path) -> PathBuf {
     update_status_path(socket_dir)
 }
 
-/// One intent record: the holder's identity plus the `status_path` a joining
-/// process tails (the spec's schema, the coupling in the `rest` map).
 fn intent_record(update_id: &UpdateId, pid: u64, status_path: &Path) -> UpdateIntent {
     let mut rest = serde_json::Map::new();
     rest.insert(
@@ -192,7 +167,6 @@ mod tests {
             AcquireOutcome::Acquired => {}
             AcquireOutcome::Join { .. } => panic!("an empty socket dir must acquire"),
         }
-        // A second acquisition with this process still alive joins.
         let joined = acquire(
             agent_dir,
             "/tmp/s.sock",
@@ -216,8 +190,6 @@ mod tests {
         let agent_dir = dir.path();
         let socket_dir = socket_update_directory(agent_dir, "/tmp/s.sock");
         std::fs::create_dir_all(&socket_dir).unwrap();
-        // A record of a process that cannot exist (pid recycling cannot produce this start id): the
-        // steal is the documented one.
         let dead = UpdateIntent {
             update_id: UpdateId::from("dead".to_string()),
             pid: 4_000_000,

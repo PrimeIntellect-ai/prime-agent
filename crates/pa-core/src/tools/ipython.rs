@@ -1,8 +1,3 @@
-//! The `ipython` tool: persistent Python REPL execution through a kernel —
-//! the model-facing definition, result text composition, busy-kernel choice,
-//! and the rlm bootstrap code. Kernel process management lives behind the
-//! [`IpythonKernelProvisioner`] trait, owned by the kernel manager module.
-
 use std::fmt::Write as _;
 use std::future::Future;
 use std::pin::Pin;
@@ -19,13 +14,10 @@ use crate::tools::tool_definition::{
 };
 use diff::generate_diff_string;
 
-/// Mime types the model context accepts as images.
 pub const IMAGE_MIME_TYPES: [&str; 4] = ["image/jpeg", "image/png", "image/gif", "image/webp"];
 
 /// Mime types the model context accepts as videos (the attach-video skill's formats).
 pub const VIDEO_MIME_TYPES: [&str; 2] = ["video/mp4", "video/webm"];
-
-// Kernel execution types
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct KernelErrorInfo {
@@ -34,7 +26,6 @@ pub struct KernelErrorInfo {
     pub traceback: Vec<String>,
 }
 
-/// A media attachment loaded into context (e.g. by the attach-image skill).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelAttachment {
     pub mime_type: String,
@@ -57,37 +48,20 @@ pub struct ExecuteResult {
     pub stderr: String,
     pub result: Option<String>,
     pub duration_ms: Option<u64>,
-    /// Output that arrived without this cell's id, shown separately.
     pub background_output: Option<String>,
     pub error: Option<KernelErrorInfo>,
     pub attachments: Vec<KernelAttachment>,
-    /// File edits displayed by this cell, in order.
     pub diffs: Vec<crate::kernel::shared::KernelDiffDisplay>,
-    /// Agent messages sent from this cell, in order (TS
-    /// `sentAgentMessages` on the tool-result details).
     pub sent_agent_messages: Vec<crate::kernel::shared::KernelSentAgentMessage>,
-    /// The `bash()` commands this cell started, summarized for display
-    /// (`bashCommands` on the tool-result details).
     pub bash_commands: Option<crate::kernel::shared::KernelBashCommands>,
-    /// The cell's `rlm.session.messages` reads (`transcriptReads` on the
-    /// tool-result details).
     pub transcript_reads: Vec<serde_json::Value>,
-    /// `Some` when this call did not wait for the cell: the wait returned
-    /// early (a user/inbox interrupt, or the wait budget) and the cell keeps
-    /// running; its completion arrives as a notice.
     pub detached: Option<crate::kernel::shared::DetachedCell>,
     /// The messages the cell's `rlm.inbox.read` calls returned
     /// (`inboxMessages` on the tool-result details).
     pub inbox_messages: Vec<serde_json::Value>,
-    /// The cell ended the turn via the sanctioned `rlm.end_turn()` call:
-    /// the host marked the execution, and this result terminates the tool
-    /// batch (the "turn ended" note on the tool-result text).
     pub ended_turn: bool,
 }
 
-/// The wire form of one sent agent message (TS `KernelSentAgentMessage`):
-/// `id`, `message`, `deliveryStatus`, `receiverRole` when present, and the
-/// `target` endpoint (`sessionName` only when present).
 #[must_use]
 pub fn sent_agent_message_json(
     sent: &crate::kernel::shared::KernelSentAgentMessage,
@@ -135,61 +109,39 @@ pub type LateSentAgentMessageHandler =
 
 pub struct KernelExecuteOptions {
     pub signal: Option<AbortSignal>,
-    /// The model's per-call `timeout`, clamped to the allowed range; `None`
-    /// keeps the session's default limit.
     pub timeout_ms: Option<u64>,
-    /// Streams cell output while the cell runs.
     pub on_stream: StreamFn,
     pub on_late_sent_agent_message: Option<crate::kernel::shared::LateSentAgentMessageCallback>,
 }
 
 type ExecuteCellFuture = Pin<Box<dyn Future<Output = anyhow::Result<ExecuteResult>> + Send>>;
 
-/// A running kernel able to execute code cells.
 pub trait KernelExecutor: Send + Sync {
-    /// Execute one cell in the persistent kernel.
     fn execute(&self, code: &str, options: KernelExecuteOptions) -> ExecuteCellFuture;
 }
 
-/// Startup progress handler (TS: `KernelBootstrapProgressHandler`).
 pub type BootstrapProgressHandler = Arc<dyn Fn(&str) + Send + Sync>;
 
 type EnsureFuture = Pin<Box<dyn Future<Output = anyhow::Result<Box<dyn KernelExecutor>>> + Send>>;
 
-/// Owns the lazy create+start+bootstrap of one session's Python kernel.
-/// Implementations memoize one running kernel (concurrent `ensure` calls await
-/// the same in-flight startup; a failed startup clears the memo), and `kill`
-/// terminates the kernel losing all in-memory state. Object-safe on purpose.
 pub trait IpythonKernelProvisioner: Send + Sync {
-    /// Start (or reuse) the kernel; resolves once it is ready to execute.
     fn ensure(
         &self,
         on_progress: Option<BootstrapProgressHandler>,
         signal: Option<AbortSignal>,
     ) -> EnsureFuture;
 
-    /// Kill the kernel immediately, losing all in-memory state.
     fn kill(&self) -> Pin<Box<dyn Future<Output = ()> + Send>>;
-    /// Stop the backgrounded cell `cell_id` and resolve once it settled or
-    /// its kernel was retired for ignoring the interrupt.
     fn stop_cell(&self, cell_id: &str) -> Pin<Box<dyn Future<Output = CellStop> + Send>>;
-    /// Whether the kernel this provisioner serves restarted because a
-    /// forced stop retired its predecessor (a cell that ignored its stop
-    /// interrupt); reading takes the note, so exactly one foreground
-    /// result reports the restart.
     fn take_kernel_restart_note(&self) -> bool {
         false
     }
 }
 
-/// The outcome of a `stop_cell` request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CellStop {
-    /// No backgrounded cell with that id is running.
     NotRunning,
-    /// The cell stopped on its interrupt.
     Stopped,
-    /// The cell ignored its interrupt, so its kernel was retired.
     KernelRetired,
 }
 
@@ -209,7 +161,6 @@ pub fn media_blocks_from_attachments(attachments: &[KernelAttachment]) -> Vec<To
     blocks
 }
 
-/// Turn kernel image attachments into image blocks; non-images are dropped.
 pub fn image_blocks_from_attachments(attachments: &[KernelAttachment]) -> Vec<ToolContentBlock> {
     attachments
         .iter()
@@ -235,8 +186,6 @@ pub fn video_blocks_from_attachments(attachments: &[KernelAttachment]) -> Vec<To
 
 fn format_execute_text(result: &ExecuteResult, background_output: Option<&str>) -> String {
     if let Some(detached) = &result.detached {
-        // The detach note rides the foreground result; the settled output
-        // under it is the cell's partial text.
         let mut text = settled_cell_output_text(result, background_output);
         text.push_str(if text.is_empty() { "" } else { "\n" });
         text.push_str(&background_cell_message(detached));
@@ -245,14 +194,6 @@ fn format_execute_text(result: &ExecuteResult, background_output: Option<&str>) 
     settled_cell_output_text(result, background_output)
 }
 
-/// The settled-output text of one cell: stdout, stderr, the result value,
-/// a failed cell's failure, and the bounded unattributed background
-/// output. The composition the foreground tool result and the background
-/// completion notice share (the foreground appends its own detach and
-/// kernel-restart notes on top). A failure renders its traceback, or its
-/// error name and value when the traceback is empty — a host-generated
-/// stop (an ignored cancel retiring the kernel) has no traceback, so its
-/// cause must reach the model text, never only the structured details.
 #[must_use]
 pub fn settled_cell_output_text(result: &ExecuteResult, background_output: Option<&str>) -> String {
     let mut text = result.stdout.clone();
@@ -283,11 +224,6 @@ pub fn settled_cell_output_text(result: &ExecuteResult, background_output: Optio
     text
 }
 
-/// Merge one settled cell's structured details into `details`: the
-/// bash-command summary, transcript reads, the error fields, rendered
-/// diffs, and sent-agent-message receipts. The composition the foreground
-/// tool result and the background completion notice share; the callers add
-/// their own identity keys (status, ids, restarts) around it.
 pub fn settled_cell_details(details: &mut serde_json::Value, result: &ExecuteResult) {
     if let Some(bash) = &result.bash_commands {
         details["bashCommands"] = json!({
@@ -350,7 +286,6 @@ pub fn settled_cell_details(details: &mut serde_json::Value, result: &ExecuteRes
     }
 }
 
-/// Decoded byte length of a base64 payload, without materializing it.
 fn base64_byte_length(data: &str) -> u64 {
     let padding = if data.ends_with("==") {
         2
@@ -396,11 +331,6 @@ fn cumulative_stream_handler(on_update: OnUpdate, max_chars: usize) -> StreamHan
     })
 }
 
-/// The model-facing note for a call that returned early while its cell keeps
-/// running (the auto-background): names the cause, the cell, and the
-/// completion contract — a new cell can run while it waits at an await
-/// point, the completion arrives as a notice, and backgrounded work is
-/// stoppable.
 fn background_cell_message(detached: &crate::kernel::shared::DetachedCell) -> String {
     use crate::kernel::shared::DetachReason;
     let cause = match detached.reason {
@@ -423,8 +353,6 @@ lose unsnapshotted state.",
     )
 }
 
-/// Milliseconds as one plain reading: whole seconds when the value divides,
-/// a decimal otherwise, raw milliseconds under one second.
 fn humanize_ms(ms: u64) -> String {
     if ms < 1000 {
         format!("{ms}ms")
@@ -480,11 +408,8 @@ pub fn ipython_tool_schema() -> serde_json::Value {
     })
 }
 
-/// The largest per-call `timeout` the model may pass, in seconds.
 pub const PYTHON_REPL_TIMEOUT_MAX_S: u64 = 180;
 
-/// The model's `timeout` argument as a cell limit in milliseconds, clamped to
-/// 1..=[`PYTHON_REPL_TIMEOUT_MAX_S`] seconds.
 fn timeout_arg_ms(params: &serde_json::Value) -> Option<u64> {
     let seconds = params.get("timeout")?.as_f64()?;
     Some((seconds as u64).clamp(1, PYTHON_REPL_TIMEOUT_MAX_S) * 1000)
@@ -540,8 +465,6 @@ pub async fn execute_ipython(
     )
     .await;
 
-    // The full context chain, not just the outermost layer: a bare top-level
-    // message hides the actual cause of kernel failures.
     let (r, kernel_restarted) = result.map_err(|err| anyhow::anyhow!("{err:#}"))?;
 
     let mut text = format_execute_text(&r, r.background_output.as_deref());
@@ -552,8 +475,6 @@ pub async fn execute_ipython(
             format!("{}\n\n{}", kernel_restart_notice(), text)
         };
     }
-    // The sanctioned turn-end confirmation: short, and it lands in the
-    // transcript for replay of the ended turn.
     if r.ended_turn {
         let separator = if text.is_empty() { "" } else { "\n" };
         let _ = write!(text, "{separator}turn ended");
@@ -591,8 +512,6 @@ pub async fn execute_ipython(
     }
     settled_cell_details(&mut details, &r);
 
-    // The flagged cell ends the turn: the batch rule terminates the run's
-    // turn once every call in the message has executed.
     Ok(ToolExecutionResult {
         content,
         details: Some(details),
@@ -601,7 +520,6 @@ pub async fn execute_ipython(
     })
 }
 
-/// The `python_repl` tool definition: exact name, schema, and description.
 #[must_use]
 pub fn create_ipython_tool_definition(_cwd: &str, options: IpythonToolOptions) -> ToolDefinition {
     let options = Arc::new(options);
@@ -665,7 +583,6 @@ pub fn create_ipython_tool_definition(_cwd: &str, options: IpythonToolOptions) -
         prompt_snippet:
             "python_repl - persistent Python REPL for code, state, and bash() orchestration"
                 .to_string(),
-        // The kernel is single-threaded; calls must not run in parallel.
         execution_mode: Some(ExecutionMode::Sequential),
         parameters: ipython_tool_schema(),
         prepare_arguments: None,
@@ -752,7 +669,6 @@ mod tests {
                 },
             })
         );
-        // The queued receipt without a role or session name omits both.
         let queued = crate::kernel::shared::KernelSentAgentMessage {
             id: "agentmsg_2".to_string(),
             message: "Ping.".to_string(),

@@ -1,7 +1,3 @@
-//! Prime Inference login, API-key surface: the auth endpoints and the production prime-cli config
-//! reuse. The login orchestration is `prime_inference_login.rs`'s; the interactive surface lives in
-//! the composition root.
-
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -10,16 +6,10 @@ use std::time::Duration;
 use super::types::PrimeTeamCredential;
 
 pub const DEFAULT_PRIME_API_BASE_URL: &str = "https://api.primeintellect.ai";
-/// The browser challenge's URL host; the flow itself never opens a
-/// browser — the composition root does.
 pub const DEFAULT_PRIME_FRONTEND_URL: &str = "https://app.primeintellect.ai";
-/// The value the prime-cli config's `inference_url` must carry to count
-/// as production.
 const DEFAULT_PRIME_INFERENCE_URL: &str = "https://api.pinference.ai/api/v1";
 pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 30_000;
 
-/// The API the access check and team list run against, and the frontend
-/// URL the production guard compares.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrimeInferenceAuthConfig {
     pub base_url: String,
@@ -27,8 +17,6 @@ pub struct PrimeInferenceAuthConfig {
 }
 
 impl PrimeInferenceAuthConfig {
-    /// The production guard: the prime-cli config is only reused when
-    /// both URLs stay stock.
     #[must_use]
     pub fn is_production(&self) -> bool {
         self.base_url == DEFAULT_PRIME_API_BASE_URL
@@ -53,8 +41,6 @@ pub fn resolve_prime_inference_auth_config() -> PrimeInferenceAuthConfig {
     }
 }
 
-/// Trim, strip trailing slashes and the `/api/v1` suffix, defaulting to
-/// the production API.
 pub(super) fn normalize_base_url(value: Option<&str>) -> String {
     let fallback = match value.map(str::trim).filter(|value| !value.is_empty()) {
         Some(value) => value,
@@ -67,7 +53,6 @@ pub(super) fn normalize_base_url(value: Option<&str>) -> String {
         .to_string()
 }
 
-/// Trim, strip trailing slashes, defaulting to the fallback when empty.
 fn normalize_url(value: Option<&str>, fallback: &str) -> String {
     match value.map(str::trim).filter(|value| !value.is_empty()) {
         Some(value) => value.trim_end_matches('/').to_string(),
@@ -81,8 +66,6 @@ pub struct PrimeHttpResponse {
     pub body: String,
 }
 
-/// The login's injectable HTTP transport (the production default is
-/// reqwest); the timeout surfaces as `Prime Inference request timed out`.
 pub trait PrimeHttp: Send + Sync {
     fn get(
         &self,
@@ -91,8 +74,6 @@ pub trait PrimeHttp: Send + Sync {
         timeout_ms: u64,
     ) -> Pin<Box<dyn Future<Output = Result<PrimeHttpResponse, String>> + Send>>;
 
-    /// The bearer carries the challenge's status token, or is absent for
-    /// the generate request.
     fn post_json<'a>(
         &'a self,
         url: &'a str,
@@ -102,7 +83,6 @@ pub trait PrimeHttp: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<PrimeHttpResponse, String>> + Send + 'a>>;
 }
 
-/// The production transport (reqwest, the catalog fetch's shape).
 pub struct ReqwestPrimeHttp;
 
 impl PrimeHttp for ReqwestPrimeHttp {
@@ -172,15 +152,12 @@ impl PrimeHttp for ReqwestPrimeHttp {
     }
 }
 
-/// The prime-cli credential reuse candidate: `team: None` is the
-/// personal account.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PrimeCliConfig {
     pub api_key: Option<String>,
     pub team: Option<PrimeTeamCredential>,
 }
 
-/// The default prime-cli config path: `~/.prime/config.json`.
 #[must_use]
 pub fn default_prime_cli_config_path() -> PathBuf {
     pa_types::platform::home_dir()
@@ -189,7 +166,6 @@ pub fn default_prime_cli_config_path() -> PathBuf {
         .join("config.json")
 }
 
-/// A trimmed, non-empty string field.
 fn string_field(data: &serde_json::Value, key: &str) -> Option<String> {
     data.as_object()?
         .get(key)?
@@ -199,8 +175,6 @@ fn string_field(data: &serde_json::Value, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The error body's `error.message`, `detail`, or `message`, the raw
-/// text, or the status phrase.
 pub(super) fn read_response_message(status: u16, body: &str) -> String {
     if body.trim().is_empty() {
         return reqwest::StatusCode::from_u16(status)
@@ -225,8 +199,6 @@ pub(super) fn read_response_message(status: u16, body: &str) -> String {
     body.trim().to_string()
 }
 
-/// One denial of access: the HTTP status when the API answered, and
-/// the response's message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrimeAccessFailure {
     pub status: Option<u16>,
@@ -234,8 +206,6 @@ pub struct PrimeAccessFailure {
 }
 
 impl PrimeAccessFailure {
-    /// `HTTP {status}: {message}`; the status prefix drops when the API
-    /// never answered.
     #[must_use]
     pub fn format(&self) -> String {
         match self.status {
@@ -245,12 +215,9 @@ impl PrimeAccessFailure {
     }
 }
 
-/// The access check's error: denial vs failure to run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrimeAccessError {
-    /// The API denied the key.
     Denied(PrimeAccessFailure),
-    /// The check could not run.
     Failed(String),
 }
 
@@ -265,8 +232,6 @@ fn parse_prime_team(value: &serde_json::Value) -> Option<PrimeTeamCredential> {
     })
 }
 
-/// The stored or pasted key must carry the scope's write permission
-/// (the error text names the scope label).
 pub(super) async fn check_prime_scope_access(
     http: &dyn PrimeHttp,
     base_url: &str,
@@ -322,8 +287,6 @@ pub(super) async fn check_prime_scope_access(
     Ok(())
 }
 
-/// The `inference`-scope access check.
-///
 /// # Errors
 ///
 /// Returns [`PrimeAccessError::Failed`] when the `whoami` request fails or its body is invalid.
@@ -344,8 +307,6 @@ pub async fn check_prime_inference_access(
     .await
 }
 
-/// The key's teams, paginated at 100 a page.
-///
 /// # Errors
 ///
 /// Returns a human-readable error when a team-list request fails.
@@ -393,8 +354,6 @@ pub async fn fetch_prime_teams(
     }
 }
 
-/// The prime CLI's saved credential, but only when its URL overrides (if any)
-/// stay production. A missing or unparseable file is no candidate, not an error.
 pub fn read_prime_cli_config(path: &Path) -> Option<PrimeCliConfig> {
     let content = std::fs::read_to_string(path).ok()?;
     let parsed: serde_json::Value = serde_json::from_str(&content).ok()?;
@@ -440,7 +399,6 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    /// A scripted transport: exact URL -> response, in call order.
     struct ScriptedHttp(Mutex<VecDeque<(String, PrimeHttpResponse)>>);
 
     impl PrimeHttp for ScriptedHttp {
@@ -656,8 +614,6 @@ mod tests {
         );
     }
 
-    /// The production transport's wire shape: the request head the real
-    /// client sends.
     #[tokio::test]
     async fn the_reqwest_transport_sends_the_ts_request() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");

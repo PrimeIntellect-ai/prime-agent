@@ -1,8 +1,3 @@
-//! The strict `models/catalog.v1.json` schema.
-//! `schemaVersion` must be exactly `1`; an entry carrying a `headers`
-//! key is invalid (request headers live in the compiled transport
-//! templates).
-
 use std::collections::BTreeSet;
 
 use serde::Deserialize;
@@ -22,7 +17,6 @@ pub struct ModelCatalogV1 {
     pub models: Vec<Model>,
 }
 
-/// Summary of entries dropped during a [`InvalidEntries::SkipInvalid`] parse.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SkippedCatalogEntries {
     pub(crate) skipped: usize,
@@ -32,10 +26,6 @@ pub(crate) struct SkippedCatalogEntries {
 }
 
 impl SkippedCatalogEntries {
-    /// Format the one-line warning summary for a freshly fetched catalog
-    /// payload that dropped invalid entries. Routed through the catalog's
-    /// warning sink (the supervisor appends to the rotating daemon log; callers
-    /// without a sink fall back to `eprintln!`).
     #[must_use]
     pub(crate) fn log_line(&self) -> String {
         format!(
@@ -45,16 +35,12 @@ impl SkippedCatalogEntries {
     }
 }
 
-/// How an invalid entry is handled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InvalidEntries {
-    /// Remote refresh: drop bad entries, keep the rest.
     SkipInvalid,
-    /// Bundled/strict loads: one bad entry rejects the payload.
     Reject,
 }
 
-/// The strict catalog entry schema (TS `strictObject`).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct CatalogModelSchema {
@@ -106,8 +92,6 @@ pub fn parse_model_catalog(
     parse_model_catalog_with_report(value, policy).0
 }
 
-/// Parse a catalog payload and return any aggregate skip summary produced under
-/// [`InvalidEntries::SkipInvalid`], including when every entry was skipped.
 pub(crate) fn parse_model_catalog_with_report(
     value: &serde_json::Value,
     policy: InvalidEntries,
@@ -132,7 +116,7 @@ pub(crate) fn parse_model_catalog_with_report(
         return (Err("Invalid model catalog model count".into()), None);
     }
     // The envelope accepts only the declared keys (schemaVersion literal +
-    // the models array); unknown top-level keys are not rejected (TS parity).
+    // the models array); unknown top-level keys are not rejected.
     let envelope: CatalogEnvelope = match serde_json::from_value(value.clone()) {
         Ok(envelope) => envelope,
         Err(_) => return (Err("Invalid model catalog entry".to_string()), None),

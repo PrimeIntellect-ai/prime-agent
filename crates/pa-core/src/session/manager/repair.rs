@@ -1,6 +1,3 @@
-//! The crash-repair + load concern: the serialized-entry wire, the bounded
-//! damage scan, the torn-tail repair, and the header-validating load.
-
 use super::{parse_session_entries, FileEntry, Path};
 
 pub(super) fn serialize_entry(entry: &FileEntry) -> String {
@@ -13,7 +10,6 @@ fn parses_as_json(line: &[u8]) -> bool {
     serde_json::from_slice::<serde_json::Value>(line).is_ok()
 }
 
-/// A bounded tail read gates the repair scan: clean opens never copy the file.
 fn tail_looks_damaged(target_path: &Path) -> bool {
     use std::io::{Read, Seek};
 
@@ -82,7 +78,6 @@ fn first_line_is_session_header(file_path: &Path) -> bool {
         .is_some_and(|entry| matches!(entry, FileEntry::Header { .. }))
 }
 
-/// Repair crash damage (torn tail, zero-filled append) once at open.
 pub fn repair_jsonl_damage(file_path: &Path) {
     use std::io::{BufRead, Write};
 
@@ -139,14 +134,11 @@ pub fn repair_jsonl_damage(file_path: &Path) {
         output.sync_all()?;
         drop(output);
         drop(reader);
-        // TS repairs crash damage through `writeFileAtomicSync`: the repaired
-        // file lands by rename, never as a torn in-place write.
         crate::platform::rename_onto(&temp, file_path)
     })();
     let _ = std::fs::remove_file(&temp);
 }
 
-/// Load entries from a session file (repairing damage first when persisting).
 #[must_use]
 pub fn load_entries_from_file(file_path: &Path, repair: bool) -> Vec<FileEntry> {
     if !file_path.exists() {
@@ -161,7 +153,6 @@ pub fn load_entries_from_file(file_path: &Path, repair: bool) -> Vec<FileEntry> 
     finalize_loaded_entries(parse_session_entries(&content))
 }
 
-/// Finalize: entries need a valid header first; attributions fold in.
 fn finalize_loaded_entries(entries: Vec<FileEntry>) -> Vec<FileEntry> {
     if entries.is_empty() {
         return entries;

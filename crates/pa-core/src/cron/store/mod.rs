@@ -1,8 +1,3 @@
-//! The cron job store: file-backed job state with cross-process locking,
-//! claim-based dispatch, and heartbeat lifecycle management. Submodules:
-//! state save/load, generic jobs and dispatches, `/heartbeat` jobs, RLM
-//! heartbeats, per-session artifacts.
-
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -20,7 +15,6 @@ pub use session_artifacts::read_scheduled_jobs_artifact;
 
 pub const SESSION_SCHEDULED_JOBS_FILENAME: &str = "scheduled-jobs.json";
 
-/// One claimed dispatch of a due job.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentCronDispatch {
     pub id: String,
@@ -44,15 +38,11 @@ pub(crate) struct CronJobsState {
     pub(crate) dispatches: Vec<AgentCronDispatchRecord>,
 }
 
-/// `/heartbeat`-visible result states.
-pub type CronJobRunResult = &'static str; // "ran" | "skipped"
+pub type CronJobRunResult = &'static str;
 
-/// The file-backed job store.
 pub struct AgentCronJobStore {
     file_path: Option<PathBuf>,
     session_artifact_mode: bool,
-    /// Interior-mutex so an `Arc`-shared store can register a session's
-    /// artifact partition as sessions bind.
     session_artifact_files: std::sync::Mutex<HashMap<String, PathBuf>>,
     heartbeat_change_listeners: Vec<Box<dyn Fn() + Send + Sync>>,
 }
@@ -68,8 +58,6 @@ pub(crate) fn iso_from_millis(millis: u64) -> String {
     crate::session::manager::format_iso(millis as i64)
 }
 
-/// Opaque debug form (the store holds change listeners that have no debug
-/// representation); config dumps carry it as an unread marker.
 impl std::fmt::Debug for AgentCronJobStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AgentCronJobStore").finish_non_exhaustive()
@@ -77,7 +65,6 @@ impl std::fmt::Debug for AgentCronJobStore {
 }
 
 impl AgentCronJobStore {
-    /// Store backed by a single file.
     #[must_use]
     pub fn new(file_path: PathBuf) -> Self {
         Self {
@@ -88,7 +75,6 @@ impl AgentCronJobStore {
         }
     }
 
-    /// Store spanning per-session artifact files.
     #[must_use]
     pub fn for_session_artifacts() -> Self {
         Self {
@@ -109,9 +95,6 @@ impl AgentCronJobStore {
         }
     }
 
-    /// The listed heartbeat rows as one comparable string: any change a client renders (a fire
-    /// rolling `nextRunAt`, the run count, the last error) changes it, so a fire broadcasts
-    /// `heartbeats_changed` like a create or pause does.
     pub(crate) fn heartbeat_catalog_signature(jobs: &[AgentCronJob]) -> String {
         let mut heartbeat_jobs: Vec<&AgentCronJob> = jobs
             .iter()
@@ -125,7 +108,6 @@ impl AgentCronJobStore {
     }
 }
 
-/// Input to `create`/`create_heartbeat`/`create_rlm_heartbeat`.
 #[derive(Debug, Clone, Default)]
 pub struct CreateAgentCronJobInput {
     pub active_session_id: String,
@@ -188,11 +170,10 @@ pub struct RecordRunOptions {
 #[derive(Debug, Clone)]
 pub struct DispatchResultOptions {
     pub now: Option<u64>,
-    pub outcome: &'static str, // "ran" | "skipped"
+    pub outcome: &'static str,
     pub error: Option<String>,
 }
 
-/// Shared builder for [`CreateAgentCronJobInput`] used by the store's tests.
 #[cfg(test)]
 pub(crate) fn input(prompt: &str, schedule_text: &str, now: u64) -> CreateAgentCronJobInput {
     CreateAgentCronJobInput {

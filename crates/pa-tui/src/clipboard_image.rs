@@ -1,8 +1,3 @@
-//! Reading an image from the system clipboard for editor paste: prefer a supported
-//! image type (PNG, JPEG, GIF, WebP) and hand back the payload plus its mime type.
-//! Every reader is best-effort: a missing tool, an empty clipboard, or an unsupported
-//! type returns `None` (dropped, never sent).
-
 use std::time::Duration;
 
 use tokio::process::Command;
@@ -14,10 +9,8 @@ const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_POWERSHELL_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_MAX_BUFFER_BYTES: usize = 50 * 1024 * 1024;
 
-/// One clipboard image: the base64 payload plus its sniffed mime type.
 pub type ClipboardImage = LoadedImage;
 
-/// Strip parameters from a mime type (`image/png; charset=...`).
 fn base_mime_type(mime_type: &str) -> String {
     mime_type
         .split(';')
@@ -27,8 +20,6 @@ fn base_mime_type(mime_type: &str) -> String {
         .to_lowercase()
 }
 
-/// The supported image type among `types`, in the `SUPPORTED_IMAGE_MIME_TYPES` order;
-/// any other `image/*` type loses to `None` (it cannot be sent without a converter).
 fn select_supported_image_mime_type(types: &[String]) -> Option<String> {
     let normalized: Vec<String> = types
         .iter()
@@ -44,13 +35,9 @@ fn select_supported_image_mime_type(types: &[String]) -> Option<String> {
     None
 }
 
-/// Run one command with a hard timeout; `None` on spawn failure, nonzero
-/// exit, or timeout.
 async fn run_command(program: &str, args: &[&str], timeout: Duration) -> Option<Vec<u8>> {
     let child = Command::new(program)
         .args(args)
-        // Without the drop-kill, a hung converter keeps running past the
-        // deadline — an orphaned direct child of the TUI.
         .kill_on_drop(true)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -69,7 +56,6 @@ async fn run_command(program: &str, args: &[&str], timeout: Duration) -> Option<
     Some(output.stdout)
 }
 
-/// Whether this is a WSL session.
 fn is_wsl() -> bool {
     if std::env::var_os("WSL_DISTRO_NAME").is_some() || std::env::var_os("WSLENV").is_some() {
         return true;
@@ -79,13 +65,11 @@ fn is_wsl() -> bool {
     })
 }
 
-/// Whether this is a Wayland session.
 fn is_wayland_session() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some()
         || std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("wayland")
 }
 
-/// Split a command's textual stdout into trimmed lines.
 fn stdout_lines(stdout: &[u8]) -> Vec<String> {
     String::from_utf8_lossy(stdout)
         .lines()
@@ -94,8 +78,6 @@ fn stdout_lines(stdout: &[u8]) -> Vec<String> {
         .collect()
 }
 
-/// `wl-paste` (Wayland): list the offered types, pick the preferred
-/// supported image type, read it without a trailing newline.
 async fn read_via_wl_paste() -> Option<ClipboardImage> {
     let types =
         stdout_lines(&run_command("wl-paste", &["--list-types"], DEFAULT_LIST_TIMEOUT).await?);
@@ -109,8 +91,6 @@ async fn read_via_wl_paste() -> Option<ClipboardImage> {
     clipboard_image_from_bytes(bytes)
 }
 
-/// `xclip` (X11): enumerate `TARGETS`, then read the preferred supported
-/// image type (trying each in order when no target matched).
 async fn read_via_xclip() -> Option<ClipboardImage> {
     let targets = run_command(
         "xclip",
@@ -140,9 +120,6 @@ async fn read_via_xclip() -> Option<ClipboardImage> {
     None
 }
 
-/// Validate clipboard bytes by content (the clipboard-reported type may be wrong and
-/// there is no converter to fall back on — content sniffing is this port's equivalent of
-/// TS's Photon conversion). Returns the payload with the sniffed mime type, or `None`.
 fn clipboard_image_from_bytes(bytes: Vec<u8>) -> Option<ClipboardImage> {
     use base64::Engine;
     if bytes.is_empty() {
@@ -155,8 +132,6 @@ fn clipboard_image_from_bytes(bytes: Vec<u8>) -> Option<ClipboardImage> {
     })
 }
 
-/// WSL: PowerShell reads the Windows clipboard and saves it as a PNG at a
-/// temp path, which WSL reads back and removes.
 async fn read_via_powershell() -> Option<ClipboardImage> {
     let temp_dir = std::env::temp_dir();
     std::fs::create_dir_all(&temp_dir).ok()?;
@@ -199,8 +174,6 @@ async fn read_via_powershell() -> Option<ClipboardImage> {
     image
 }
 
-/// A unique temp-file suffix: the per-process random hasher seeded by the
-/// OS plus the current nanosecond clock.
 fn unique_suffix() -> String {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
@@ -214,8 +187,6 @@ fn unique_suffix() -> String {
     format!("{:016x}", hasher.finish())
 }
 
-/// macOS: a JavaScript-for-Automation script reads the pasteboard's PNG data and
-/// writes it to a temp file, which we read back and remove. Non-PNG flavors are not read.
 async fn read_via_osascript() -> Option<ClipboardImage> {
     let temp_dir = std::env::temp_dir();
     std::fs::create_dir_all(&temp_dir).ok()?;
@@ -250,13 +221,7 @@ if (!types.containsObject($.NSPasteboardTypePNG)) {{
     image
 }
 
-/// Read an image from the system clipboard, if one of the supported types is present.
-/// Wayland tries `wl-paste` then `xclip`; WSL additionally falls through to PowerShell;
-/// X11 uses `xclip`; macOS reads through osascript. Termux exposes no clipboard image path.
 pub async fn read_clipboard_image() -> Option<ClipboardImage> {
-    // Verification seam (never set by the product): a harness without a display server
-    // cannot drive the real clipboard readers, so a fixture file stands in for the
-    // clipboard and travels the exact paste path from there.
     if let Some(path) = std::env::var_os("PRIME_AGENT_TEST_CLIPBOARD_IMAGE") {
         return std::fs::read(path)
             .ok()
@@ -314,7 +279,6 @@ mod tests {
             select_supported_image_mime_type(&mixed),
             Some("image/png".to_string())
         );
-        // An unsupported image type is never selected.
         assert_eq!(
             select_supported_image_mime_type(&["image/bmp".to_string()]),
             None

@@ -1,8 +1,3 @@
-//! Scope-keyed last-good catalog cache with hourly, coalesced refresh.
-//!
-//! One last-good snapshot per source URL; a scope change discards the
-//! previous view (an account's models never leak across scopes).
-
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -14,15 +9,10 @@ use crate::fetch::{CatalogFetcher, FetchOutcome};
 use crate::offline::is_catalog_offline;
 use crate::CATALOG_REFRESH_INTERVAL_MS;
 
-/// The unauthenticated scope shared by both remote catalog URLs.
 pub const PUBLIC_SCOPE: &str = "public";
 
-/// Parser turning a fetched payload into the cache's value type.
 pub type CatalogParse<T> = Arc<dyn Fn(&serde_json::Value, &str) -> Result<T, String> + Send + Sync>;
 
-/// Why the cache is invoking its parser: callers that emit one-shot fetch
-/// diagnostics log only on [`ParseOrigin::FreshFetch`], never on disk reloads
-/// or in-memory reparses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ParseOrigin {
     Disk,
@@ -42,7 +32,6 @@ struct Snapshot<T> {
     models: T,
 }
 
-/// The disk form of a snapshot (`{url, scope, fetchedAt, etag?, payload}`).
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SnapshotFile {
@@ -54,16 +43,10 @@ struct SnapshotFile {
     payload: serde_json::Value,
 }
 
-/// Outcome of one [`CatalogCache::refresh_with_status`] call.
 #[derive(Debug, Clone)]
 pub struct RefreshResult<T> {
-    /// The snapshot served after the refresh (fresh, 304, gated cache hit, or
-    /// last-good fallback).
     pub value: Option<T>,
-    /// Non-`None` when the network fetch or payload validation failed; `value`
-    /// retains the last-good snapshot in that case (except 401/403 revocation).
     pub error: Option<String>,
-    /// True when HTTP 401/403 cleared an existing credential-scoped cached snapshot.
     pub cache_cleared: bool,
 }
 
@@ -108,18 +91,13 @@ struct CacheState<T> {
     snapshot_generation: u64,
 }
 
-/// Options for [`CatalogCache::refresh`].
 #[derive(Default)]
 pub struct RefreshOptions {
-    /// Skip the hourly gating window (startup, picker open, auth change).
     pub force: bool,
-    /// Extra request headers (credentials for the Prime Inference catalog).
     pub headers: Vec<(String, String)>,
-    /// Additional staleness guard consulted before applying any result.
     pub is_current: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
-/// The last-good cache for one catalog source.
 pub struct CatalogCache<T> {
     url: Arc<str>,
     cache_path: Option<PathBuf>,
@@ -131,8 +109,6 @@ pub struct CatalogCache<T> {
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        // Epoch millis fit u64 for any real clock; overflow degrades to the
-        // same default as an unreadable clock rather than truncating.
         .ok()
         .and_then(|since| u64::try_from(since.as_millis()).ok())
         .unwrap_or_default()
@@ -211,7 +187,6 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
                 state.snapshot = Some(snapshot);
                 Some(models)
             }
-            // Invalid or missing disk state falls back to the bundled catalog.
             Err(_) => None,
         }
     }
@@ -248,10 +223,6 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
         }
     }
 
-    /// The scope recorded in the disk snapshot, when one exists: a fresh
-    /// process's first auth-scope observation seeds its comparison from it,
-    /// so a credential change that predates the process is detected. `None`
-    /// when no snapshot is stored, or it belongs to another source URL.
     pub fn stored_scope(&self) -> Option<String> {
         let path = self.cache_path.as_ref()?;
         let bytes = std::fs::read(path).ok()?;
@@ -259,12 +230,6 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
         (stored.url == self.url.as_ref()).then_some(stored.scope)
     }
 
-    /// Drop the snapshot for `scope` (401/403 revocation); other scopes keep
-    /// their own snapshots.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the cache mutex is poisoned (a panicking thread held it).
     pub fn clear(&self, scope: &str) {
         let _ = self.clear_scope(scope);
     }
@@ -278,21 +243,12 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
         state.snapshot_generation += 1;
         if let Some(path) = &self.cache_path {
             if let Err(error) = std::fs::remove_file(path) {
-                // Read-only cache directories do not prevent model discovery.
                 tracing::debug!(path = %path.display(), %error, "catalog cache clear failed");
             }
         }
         had_snapshot
     }
 
-    /// Refresh the snapshot for `scope`: coalesces with an in-flight refresh,
-    /// skips fetches attempted less than an hour ago unless forced, and
-    /// returns the last-good value on every failure path.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the cache mutex is poisoned; in debug builds, also if a refresh
-    /// settles its shared result twice (the current code never does).
     pub async fn refresh(&self, scope: &str, opts: RefreshOptions) -> Option<T> {
         self.refresh_with_status(scope, opts).await.value
     }
@@ -315,8 +271,6 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
         if is_catalog_offline() {
             return RefreshResult::ok(cached);
         }
-        // The mutex guard must never live across an await: decide under the
-        // lock, then act outside it.
         let gate = {
             let mut state = self.state.lock().unwrap();
             let coalesced = state
@@ -352,11 +306,6 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
             Gate::Gated => return RefreshResult::ok(cached),
             Gate::Start(inflight, etag, generation) => (inflight, etag, generation),
         };
-        // The driver owns the gate's settlement: a caller that drops
-        // `refresh` mid-fetch must not leave the shared `pending` gate
-        // set with no settle left to run — coalesced callers would await
-        // a notify that never comes. The guard resolves the gate as a
-        // failed refresh and wakes every waiter.
         let _driver = SettleOnDrop {
             cache: self,
             inflight: Arc::clone(&inflight),
@@ -373,8 +322,6 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
             }
         }
         if inflight.result.set(result.clone()).is_err() {
-            // Only reachable if a future revision settles twice; the first
-            // result stays authoritative for all coalesced callers.
             debug_assert!(false, "catalog refresh settled twice");
         }
         inflight.notify.notify_waiters();
@@ -502,14 +449,11 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
                 return;
             };
             if let Err(error) = write_atomic(path, &bytes) {
-                // Keep the validated in-memory snapshot if persistence fails.
                 tracing::debug!(path = %path.display(), %error, "catalog cache write failed");
             }
         }
     }
 
-    /// Load + validate a disk snapshot through the parse function; only fully
-    /// validated payloads are ever served.
     fn read_snapshot(&self, path: &Path, scope: &str) -> Result<Snapshot<T>, String> {
         let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
         let stored: SnapshotFile =
@@ -528,9 +472,6 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
     }
 }
 
-/// The driving refresh's settle guard: when the driver is dropped before
-/// settling, the shared gate is resolved as a failed refresh (`None`) and
-/// every waiter is woken.
 struct SettleOnDrop<'a, T: Clone + Send + Sync + 'static> {
     cache: &'a CatalogCache<T>,
     inflight: Arc<InFlight<T>>,
@@ -538,9 +479,6 @@ struct SettleOnDrop<'a, T: Clone + Send + Sync + 'static> {
 
 impl<T: Clone + Send + Sync + 'static> Drop for SettleOnDrop<'_, T> {
     fn drop(&mut self) {
-        // The happy path settles before dropping (no await between the
-        // settle and the scope exit), so an unset result means the driver
-        // was cancelled mid-fetch.
         if self.inflight.result.get().is_some() {
             return;
         }
@@ -576,10 +514,6 @@ async fn await_inflight<T: Clone>(inflight: Arc<InFlight<T>>) -> RefreshResult<T
     }
 }
 
-/// Atomic snapshot write: temp file + rename at mode 0600. The temp file
-/// is unique per writer (`pid` + an in-process counter): one agent dir is
-/// shared by many processes, and a shared temp path would let concurrent
-/// refreshes truncate each other's temp file and publish a malformed snapshot.
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if let Some(parent) = path.parent() {
@@ -618,9 +552,6 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
-    /// The multi-process snapshot-write invariant (Macroscope on #2576):
-    /// a reader racing concurrent `write_atomic` writers always parses a
-    /// full document.
     #[test]
     fn concurrent_writers_never_publish_a_malformed_snapshot() {
         let dir = tempfile::tempdir().unwrap();
@@ -649,7 +580,6 @@ mod tests {
                 }
             });
         });
-        // Every rename consumed its temp: no writer litter remains.
         let leftovers: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .filter_map(Result::ok)

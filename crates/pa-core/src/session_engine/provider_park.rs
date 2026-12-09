@@ -1,48 +1,23 @@
-//! Provider quota park: park quota-blocked sessions until the provider-reported reset and
-//! auto-resume (the TS #2375 park mechanism, adapted): a quota failure whose reported reset
-//! exceeds the quick-retry wait cap ends the chain with `ExceedsCap`, the park seam; one
-//! without a reported reset keeps aborting — a blind park would guess a wake time.
-
 use pa_agent::types::AssistantMessage;
 
 use super::provider_retry::{provider_stream_failure_kind, provider_stream_failure_retry_after_ms};
 
-/// Parks wake slightly after the reported reset so the window has
-/// actually rolled over.
 pub const PROVIDER_RESUME_GRACE_MS: u64 = 30_000;
 
-/// Upper clamp for the configured park bound: one week per park, so
-/// long-horizon resets still get probed.
 pub const MAX_PROVIDER_PAUSE_MS: u64 = 7 * 86_400_000;
 
-/// Session-log entry recorded when a quota-blocked session parks until
-/// the provider reset.
 pub const PROVIDER_QUOTA_PARK_ENTRY: &str = "provider_quota_park";
 
-/// Session-log entry recorded when a parked session resumes (or a wake
-/// had to be dropped).
 pub const PROVIDER_QUOTA_RESUME_ENTRY: &str = "provider_quota_resume";
 
-/// Label for the durable one-shot wake that resumes a parked session.
 pub const QUOTA_RESUME_CRON_LABEL: &str = "quota-resume";
 
-/// In-context marker delivered on resume; the same text is the durable
-/// wake job's prompt, so scheduler-delivered resumes read identically.
 pub const QUOTA_RESUME_MARKER_TEXT: &str = "<provider_quota_resumed>\nThe provider usage limit that paused this session has been reported as reset; this resume is automatic (retry.provider.waitForUsage.pauseUntilReset). Continue the interrupted task from where it stopped.\n</provider_quota_resumed>";
 
-/// The quota-park policy (settings `retry.provider.waitForUsage`): whether resets beyond
-/// the bounded wait park the session, the per-park ceiling, and the per-episode park
-/// budget. The TS group's wait-loop keys stay unused; only the park keys have a consumer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderParkPolicy {
-    /// Park sessions for provider-reported resets beyond the bounded
-    /// wait. Default true; `false` restores the pre-park immediate abort.
     pub pause_until_reset: bool,
-    /// Maximum single park duration; values above
-    /// [`MAX_PROVIDER_PAUSE_MS`] clamp.
     pub max_pause_ms: u64,
-    /// Maximum parks per quota episode (a successful model call while
-    /// parked resets the episode).
     pub max_parks: u32,
 }
 
@@ -52,44 +27,29 @@ pub const DEFAULT_PROVIDER_PARK_POLICY: ProviderParkPolicy = ProviderParkPolicy 
     max_parks: 8,
 };
 
-/// Why no park happened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoParkReason {
-    /// `pauseUntilReset: false`: the pre-park immediate abort.
     Disabled,
-    /// The episode's park budget is spent.
     ParkBudget,
-    /// No provider-reported reset (a blind park would guess a wake time).
     NoReset,
 }
 
-/// Resolution of one park decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderParkDecision {
-    /// Park, then wake `resume_after_ms` from now.
     Park { resume_after_ms: u64 },
-    /// No park; the give-up it would have replaced stands.
     None { reason: NoParkReason },
 }
 
-/// What the park owner reports back when it parks a quota-blocked turn: the status
-/// surfaced as the chain's final `auto_retry_end` (the parked, or already-parked, sentence).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderParkOutcome {
     pub status_message: String,
 }
 
-/// The boxed park future: the engine parks async (the session-log append
-/// and the wake-job creation take async locks).
 pub type ParkFuture =
     std::pin::Pin<Box<dyn std::future::Future<Output = Option<ProviderParkOutcome>> + Send>>;
 
-/// The retry chains consult this at their give-up: `Some(outcome)` parks the session
-/// — the chain surfaces `outcome.status_message` instead of the give-up — and `None` keeps it.
 pub type ParkDecisionCallback<'a> = &'a mut dyn FnMut(AssistantMessage, &str) -> ParkFuture;
 
-/// Park decision after a quota failure whose reported reset exceeds the
-/// bounded wait; pure, the caller owns the clock at the seam.
 #[must_use]
 pub fn provider_park_decision(
     parks_used: u32,
@@ -119,44 +79,31 @@ pub fn provider_park_decision(
     }
 }
 
-/// Whether a failed assistant message is quota-classified: the
-/// `provider_stream_failure` diagnostic's `rate_limit` kind.
 #[must_use]
 pub fn is_quota_block_failure(message: &AssistantMessage) -> bool {
     provider_stream_failure_kind(message).as_deref() == Some("rate_limit")
 }
 
-/// The `provider_quota_park` entry's data.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistedQuotaPark {
-    /// Wall-clock wake time for the park (epoch ms).
     pub resume_at_ms: u64,
     pub park_count: u32,
-    /// Id of the durable one-shot wake job, when the entry carries one.
     pub job_id: Option<String>,
 }
 
-/// One park scan's verdict: a newest-first walk — an older park behind
-/// a newer resume entry must not restore.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BranchParkScan {
-    /// The newest relevant entry is a park: restore it.
     Park(PersistedQuotaPark),
-    /// The newest relevant entry is a resume: no park.
     Resumed,
-    /// No park or resume entries in the scanned range.
     None,
 }
 
-/// The park this branch ended on: the newest `provider_quota_park`
-/// entry not followed by a `provider_quota_resume` entry.
 pub fn scan_quota_park_entries(entries: &[pa_types::session::FileEntry]) -> BranchParkScan {
     for entry in entries.iter().rev() {
         let pa_types::session::FileEntry::Custom { payload, .. } = entry else {
             continue;
         };
         if payload.custom_type == PROVIDER_QUOTA_RESUME_ENTRY {
-            // The episode resumed: no park.
             return BranchParkScan::Resumed;
         }
         if payload.custom_type != PROVIDER_QUOTA_PARK_ENTRY {
@@ -189,17 +136,11 @@ pub fn scan_quota_park_entries(entries: &[pa_types::session::FileEntry]) -> Bran
     BranchParkScan::None
 }
 
-/// The provider-reported reset of a quota failure, in milliseconds (`retryAfterMs` on
-/// the stream-failure diagnostic; the codex usage-limit parse and Retry-After header both
-/// land there).
 #[must_use]
 pub fn quota_failure_reset_ms(message: &AssistantMessage) -> Option<u64> {
     provider_stream_failure_retry_after_ms(message)
 }
 
-/// The parked status text surfaced as the retry chain's `final_error`:
-/// the give-up sentence stays this port's own (the TS abort names the
-/// wait loop this port lacks), the parked sentence is the TS wording.
 #[must_use]
 pub fn quota_parked_final_error(abort: &str, resume_at_ms: u64, error: &str) -> String {
     format!(
@@ -347,8 +288,6 @@ mod tests {
             quota_failure_reset_ms(&quota_message(Some("rate_limit"), Some(600_000))),
             Some(600_000)
         );
-        // The details accessor stays reachable for the shape the engine
-        // parks on.
         assert!(
             provider_stream_failure_details(&quota_message(Some("rate_limit"), Some(600_000)))
                 .is_some()

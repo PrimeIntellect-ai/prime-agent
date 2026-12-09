@@ -1,18 +1,11 @@
-//! Interactive provider-failure e2e: a daemon worker session against a
-//! failing (then healing) OpenAI-compatible mock must retry per the shared
-//! policy, surface each retry (`auto_retry_start`/`auto_retry_end`), render
-//! the failed assistant message, and end the turn with the error.
 #![allow(clippy::large_futures)]
-// 64-bit-only targets; the narrowing casts sit at bounded OS boundaries.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-// Fn length is a style gate, not correctness.
 #![allow(clippy::too_many_lines)]
-// API-shape opinions, not defects; the surfaces are deliberate.
 #![allow(
     clippy::unnecessary_wraps,
     clippy::zero_sized_map_values,
@@ -44,7 +37,6 @@ impl Drop for Supervisor {
     }
 }
 
-/// A mock OpenAI-completions provider: the first `failures` requests 500; the rest fixed SSE.
 struct FailingMock {
     requests: Arc<Mutex<usize>>,
     port: u16,
@@ -236,8 +228,6 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path) -> Supervisor {
         .stderr(Stdio::from(stderr))
         .env_remove("PRIME_API_KEY")
         .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
-        // A supervisor killed at teardown must not leak session workers: the supervisor-lost
-        // exit runs here.
         .env(
             pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
             "15000",
@@ -251,8 +241,6 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path) -> Supervisor {
     }
 }
 
-// Socket presence precedes listen readiness; return the connection itself so
-// callers do not race a second connect after a successful probe.
 fn connect_when_ready(
     socket: &Path,
     mut exit_status: impl FnMut() -> std::io::Result<Option<std::process::ExitStatus>>,
@@ -267,8 +255,6 @@ fn connect_when_ready(
         }
         match std::os::unix::net::UnixStream::connect(socket) {
             Ok(stream) => return Ok(stream),
-            // On macOS/BSD, connect to a bound-but-not-yet-listening unix socket
-            // fails with EINVAL; treat it as pending, like NotFound/ConnectionRefused.
             Err(error)
                 if matches!(
                     error.kind(),
@@ -290,8 +276,6 @@ fn connect_when_ready(
     }
 }
 
-/// One client connection: request/response plus the session events that stream while a response is
-/// outstanding.
 struct Client {
     reader: BufReader<std::os::unix::net::UnixStream>,
     writer: std::os::unix::net::UnixStream,
@@ -377,8 +361,6 @@ impl Client {
         }
     }
 
-    /// Drain pending session events until the socket stays quiet for `quiet_ms`: the supervisor
-    /// buffers a client's events while a routed command is in flight and writes them after.
     fn drain_events(&mut self, quiet_ms: Duration) {
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut last_line = Instant::now();
@@ -407,8 +389,6 @@ impl Client {
     }
 }
 
-/// Shared harness: supervisor + models.json + fast retry settings + a created, attached
-/// session. The handle must outlive the test body: dropping it kills the supervisor mid-turn.
 fn setup(
     name: &str,
     failures: usize,
@@ -417,7 +397,6 @@ fn setup(
     setup_with_rejection(name, failures, answer, MockRejection::ServerError)
 }
 
-/// The shared harness with a choosable mock rejection mode (the 429 storm).
 #[allow(clippy::type_complexity)]
 fn setup_with_rejection(
     name: &str,
@@ -453,7 +432,6 @@ fn setup_with_rejection(
         .to_string(),
     )
     .expect("write models.json");
-    // A fast retry policy so the test asserts the loop, not the delays.
     std::fs::write(
         agent_dir.join("settings.json"),
         json!({ "retry": { "enabled": true, "maxRetries": 2, "baseDelayMs": 50 } }).to_string(),
@@ -511,8 +489,6 @@ fn provider_failure_is_retried_then_surfaced_to_attached_clients() {
 
     assert_eq!(mock.count(), 3, "requests: initial + 2 retries");
 
-    // The accepted user message is a message_start + message_end pair (TS wire),
-    // and an unchanged queue projection stays silent (TS `_emitQueueUpdate` dedup).
     let types = event_types(&client.events);
     assert!(
         !types.iter().any(|t| t == "session_action_update"),
@@ -553,8 +529,6 @@ fn provider_failure_is_retried_then_surfaced_to_attached_clients() {
         .expect("error message")
         .contains("mock provider overloaded"));
     assert_eq!(starts[1]["attempt"], 2);
-    // Each retry start's delay sits in the ±20% jitter band around its ladder step (50ms then
-    // 100ms).
     let jitter_band = |base: u64| (base * 4 / 5, base * 7 / 5);
     for (start, base) in starts.iter().zip([50u64, 100u64]) {
         let delay = start["delayMs"].as_u64().expect("delayMs");
@@ -591,8 +565,6 @@ fn provider_failure_is_retried_then_surfaced_to_attached_clients() {
         .expect("error message")
         .contains("mock provider overloaded"));
 
-    // The turn ends with the TS `turn_end` shape: the terminal frame carries the failed assistant
-    // message as its payload (no separate error field).
     let turn_end = client
         .events
         .iter()
@@ -612,8 +584,6 @@ fn provider_failure_is_retried_then_surfaced_to_attached_clients() {
         "the failed turn ran no tools"
     );
 
-    // Deliberate TS divergence (operator ruling 2026-09-23): the retry episode leaves
-    // ONE durable outcome row after `auto_retry_end`.
     let outcome_pair: Vec<&Value> = client
         .events
         .iter()
@@ -642,9 +612,6 @@ fn provider_failure_is_retried_then_surfaced_to_attached_clients() {
         .contains("mock provider overloaded"));
 }
 
-/// The 429-storm simulation (operator ruling 2026-09-23): a rate-limiting provider gets
-/// bounded exponential backoff; Retry-After wins over the tiny base delay, and the episode
-/// leaves exactly ONE durable outcome row.
 #[test]
 fn storm_429_caps_requests_honors_retry_after_and_leaves_one_outcome_row() {
     let (_dir, mock, _supervisor, mut client, session_id) = setup_with_rejection(
@@ -663,7 +630,6 @@ fn storm_429_caps_requests_honors_retry_after_and_leaves_one_outcome_row() {
     assert_eq!(done["success"], true, "prompt must recover: {done}");
     client.drain_events(Duration::from_secs(1));
 
-    // The request cap: a storm can never spam the endpoint past the policy budget.
     assert_eq!(mock.count(), 3, "requests: initial + 2 retries");
 
     let types = event_types(&client.events);
@@ -697,7 +663,6 @@ fn storm_429_caps_requests_honors_retry_after_and_leaves_one_outcome_row() {
                 .contains("Too many concurrent requests"),
             "the 429 text: {start}"
         );
-        // The server-requested wait (Retry-After: 1s) wins over the 50ms base delay.
         let delay = start["delayMs"].as_u64().expect("delayMs");
         assert!(
             (800..=1400).contains(&delay),
@@ -729,8 +694,6 @@ fn storm_429_caps_requests_honors_retry_after_and_leaves_one_outcome_row() {
     assert_eq!(outcome["message"]["details"]["success"], true);
     assert_eq!(outcome["message"]["details"]["attempts"], 2);
 
-    // The transcript holds the per-attempt failures (the collapse is a TUI presentation rule) plus
-    // exactly ONE outcome row.
     client.send_command(
         "g1",
         &json!({ "type": "get_messages", "activeSessionId": session_id }),
@@ -842,9 +805,6 @@ fn payment_402_settles_once_with_the_disclosure() {
     );
 }
 
-/// THE GOAL-SIDE 402 REGRESSION: a goal whose continuation turn dies on the wallet-drain
-/// 402 refuses the NEXT continuation and finishes the goal. The disclosure row still
-/// fires (BUG 1).
 #[test]
 fn goal_continuation_refuses_after_the_402_corpse() {
     let (dir, mock, _supervisor, mut client, session_id) = setup_with_rejection(
@@ -853,7 +813,6 @@ fn goal_continuation_refuses_after_the_402_corpse() {
         "never reached",
         MockRejection::PaymentRequired,
     );
-    // Arm the goal through the session command path (no model call), like the operator's session.
     client.send_command(
         "g1",
         &json!({
@@ -919,13 +878,8 @@ fn goal_continuation_refuses_after_the_402_corpse() {
         outcome_rows, 1,
         "one disclosure row: the silent arm is gone"
     );
-
-    // The failed continuation pair left the live loop context (BUG 2 (c)): the
-    // transcript keeps the rows, the loop context does not.
 }
 
-/// A direct-transport client: ticket from the supervisor, `peer_auth` + `attach` on the
-/// worker's own socket; turn events must stream live on this path.
 struct DirectClient {
     stream: std::os::unix::net::UnixStream,
 }
@@ -988,8 +942,6 @@ impl DirectClient {
         (header, payload)
     }
 
-    /// One frame read that returns `None` at `deadline` instead of panicking:
-    /// for bounded post-response drains whose end is "no more frames".
     fn read_frame_soft(&mut self, deadline: Instant) -> Option<(Value, Value)> {
         let mut prefix = [0u8; 8];
         read_exact_soft(&mut self.stream, &mut prefix, deadline)?;
@@ -1022,7 +974,6 @@ impl DirectClient {
     }
 }
 
-/// One frame read with a soft deadline: `None` if no complete frame arrives in time.
 fn read_exact_soft(
     stream: &mut std::os::unix::net::UnixStream,
     buffer: &mut [u8],
@@ -1088,8 +1039,6 @@ fn provider_failure_surfaces_on_the_direct_transport_path() {
             _ => {}
         }
     }
-    // The response and the per-connection fan-out are separate writer tasks, so trailing
-    // event frames can land just after the response (no post-response replay exists).
     let settle = Instant::now() + Duration::from_secs(10);
     loop {
         let mut retry_starts = 0;
@@ -1188,9 +1137,6 @@ fn provider_failure_recovered_by_retry_settles_the_turn() {
         "recovered reply"
     );
 
-    // One `agent_end` per agent run (TS parity: the `messages` payload carries the run's whole
-    // message set; each retry run carries only its own messages — the failed row left the loop
-    // context first, TS `messages.slice(0, -1)`).
     let agent_ends: Vec<&Value> = client
         .events
         .iter()
@@ -1265,12 +1211,8 @@ fn provider_failure_recovered_by_retry_settles_the_turn() {
 fn socket_presence_is_not_readiness_until_listen_succeeds() {
     let dir = tempfile::TempDir::new().expect("temp dir");
     let path = dir.path().join("bound-before-listen.sock");
-    let listener = socket2::Socket::new(
-        socket2::Domain::UNIX,
-        socket2::Type::STREAM,
-        /*protocol*/ None,
-    )
-    .expect("socket");
+    let listener =
+        socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).expect("socket");
     listener
         .bind(&socket2::SockAddr::unix(&path).expect("address"))
         .expect("bind without listen");

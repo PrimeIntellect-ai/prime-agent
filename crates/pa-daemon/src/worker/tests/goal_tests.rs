@@ -1,7 +1,5 @@
-//! Goal continuation and compact-mint e2e tests.
 use super::*;
 
-/// A scripted goal session's dispatch worker.
 async fn goal_dispatch_worker(goal: serde_json::Value) -> std::sync::Arc<Worker> {
     let dir = std::env::temp_dir().join(format!("pa-worker-goal-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -30,7 +28,6 @@ async fn goal_dispatch_worker(goal: serde_json::Value) -> std::sync::Arc<Worker>
     worker
 }
 
-/// TS `compact()`'s active-goal branch: a successful compact mints the owed continuation.
 #[tokio::test]
 async fn compact_with_active_goal_schedules_the_continue() {
     let worker = goal_dispatch_worker(json!({
@@ -44,13 +41,9 @@ async fn compact_with_active_goal_schedules_the_continue() {
         .dispatch("compact", &json!({ "activeSessionId": "goal-session" }))
         .await;
     assert!(compact.success, "scripted compact failed: {compact:?}");
-    // The scheduled continue drives the continuation turn; the idle
-    // wait settles only after it ran.
     let idle = worker.dispatch("wait_for_idle", &json!({})).await;
     assert!(idle.success, "never went idle: {idle:?}");
     let events = session_events_since(&mut subscription);
-    // The mint's `goal_update` surfaces first, then the continuation
-    // turn: the goal-context custom row plus its model turn.
     let goal_updates: Vec<&Value> = events
         .iter()
         .filter(|event| event.get("type").and_then(Value::as_str) == Some("goal_update"))
@@ -75,8 +68,6 @@ async fn compact_with_active_goal_schedules_the_continue() {
             .any(|event| event.get("type").and_then(Value::as_str) == Some("turn_end")),
         "the continuation turn never ran: {events:?}"
     );
-    // The resume site crossed the #234 suspension gate: a plain prompt
-    // is admitted again.
     let plain = worker
         .dispatch(
             "prompt_and_wait",
@@ -95,8 +86,6 @@ async fn compact_with_active_goal_and_parked_work_skips_the_mint() {
     .await;
     let mut subscription = worker.events.subscribe();
     {
-        // Park one queued follow-up behind the suspension gate, like a
-        // steer that arrived mid-compact-window.
         let mut core = worker.core.lock().unwrap();
         core.queued_input_suspended = true;
         core.follow_up.push_back(QueuedItem {
@@ -232,18 +221,9 @@ async fn goal_turn_end_loop_runs_to_completion() {
         )
         .await;
     assert!(start.success, "the goal start failed: {start:?}");
-    // The loop owns the session until the goal settles: the idle wait
-    // returns only when the completion turn's boundary minted nothing.
     let idle = worker.dispatch("wait_for_idle", &json!({})).await;
     assert!(idle.success, "the goal loop never settled: {idle:?}");
     let events = session_events_since(&mut subscription);
-    // A gate run without the kernel environment (the kernel venv with the
-    // bundled skills installed, or uv on PATH to build it) fails the
-    // completing ipython cell: the goal stays active and the loop
-    // keeps minting (TS parity: goal continuations are unbounded while
-    // the goal is active) until the faux script runs dry. Fail with
-    // the diagnosis instead of the misleading continuation-count
-    // mismatch.
     let kernel_failure = events.iter().find(|event| {
         event.get("type").and_then(Value::as_str) == Some("message_end")
             && event["message"]["role"] == "toolResult"
@@ -276,8 +256,6 @@ async fn goal_turn_end_loop_runs_to_completion() {
         })
         .count();
     assert!(assistant_rows >= 4, "events: {events:?}");
-    // The goal state settled complete through the worker's host
-    // handlers.
     let complete_update = events
         .iter()
         .rev()
@@ -351,8 +329,6 @@ async fn goal_pause_withdraws_the_queued_continuation() {
         )
         .await;
     assert!(start.success, "the goal start failed: {start:?}");
-    // Holding queued input lets the running goal turn settle and mint its
-    // continuation, which then stays queued.
     let input_pause = worker
         .dispatch(
             "acquire_session_input_pause",
@@ -393,7 +369,6 @@ async fn goal_pause_withdraws_the_queued_continuation() {
             })
     };
     let assistant_rows_before = assistant_rows().await;
-    // The pause takes the steering lane ahead of the queued continuation.
     let pause = worker
         .dispatch(
             "prompt",
@@ -426,8 +401,6 @@ async fn goal_pause_withdraws_the_queued_continuation() {
     );
 }
 
-/// A scripted goal session's dispatch worker with a durable session
-/// file, so the `thread_goal_state` mirror is observable.
 async fn goal_dispatch_worker_with_store(
     goal: serde_json::Value,
 ) -> (std::sync::Arc<Worker>, PathBuf) {
@@ -469,7 +442,6 @@ async fn goal_dispatch_worker_with_store(
     (worker, file)
 }
 
-/// The session file's `thread_goal_state` custom rows, in order.
 fn thread_goal_state_rows(path: &std::path::Path) -> Vec<Value> {
     crate::session_store::parse_session_entries(&std::fs::read_to_string(path).expect("read"))
         .into_iter()
@@ -481,7 +453,6 @@ fn thread_goal_state_rows(path: &std::path::Path) -> Vec<Value> {
         .collect()
 }
 
-/// The mirror row is what a recovery rebuild replays.
 #[tokio::test]
 async fn goal_update_events_mirror_the_durable_goal_row() {
     let (worker, file) = goal_dispatch_worker_with_store(json!({
@@ -513,7 +484,6 @@ async fn goal_update_events_mirror_the_durable_goal_row() {
     assert_eq!(rows[0]["data"]["continuationsUsed"], 2);
 }
 
-/// The mint persists its row before the `goal_update`, so the count survives a crash.
 #[tokio::test]
 async fn compact_mint_persists_the_goal_state_row() {
     let (worker, file) = goal_dispatch_worker_with_store(json!({

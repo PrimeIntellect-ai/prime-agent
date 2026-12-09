@@ -48,14 +48,10 @@ fn markdown_link_targets_use_the_owning_view_cwd() {
     assert!(targets(&mut first).iter().all(|link| link.url != first_url));
 }
 
-/// A raw OSC 8 sequence in model, tool, or file text renders as plain text: only the links the
-/// renderer adds (here the markdown link) are clickable.
 #[test]
 fn injected_terminal_links_are_not_clickable() {
     let injected = "\x1b]8;;https://evil.example/\x1b\\safe\x1b]8;;\x1b\\";
-    // Removing the inner opener must not join the outer prefix into a new one.
     let nested = "\x1b]8;;\x1b]8;;x\x1b\\file:///evil\x1b\\safe";
-    // Markdown decodes `\;` after the source is stripped.
     let escaped = "\x1b]8\\;;file:///evil\x1b\\safe";
     let entries = vec![
         ChatEntry::Assistant(Box::new(AssistantMessage {
@@ -125,31 +121,22 @@ fn the_factory_page_fills_the_parent_area() {
     let frame = v.render_frame(80, 24);
     assert_eq!(frame.len(), 24);
     let rows: Vec<String> = frame.iter().map(text_of).collect();
-    // The factory page claims the main area right below the top bar: row 1 is the page header,
-    // not transcript content or an empty transcript band.
     assert!(
         rows[1].contains("machines"),
         "row 1 starts the machines page, was: {:?}",
         rows[1]
     );
-    // The key hint is pinned at the bottom of the frame (row 23).
     assert!(
         rows[23].contains("Esc close"),
         "row 23 pins the key hint, was: {:?}",
         rows[23]
     );
-    // The transcript content is not rendered while the factory page owns the frame.
     assert!(
         !rows.iter().any(|r| r.contains("hello transcript")),
         "transcript is hidden while factory page is open"
     );
 }
 
-/// The hardware caret never sits over the factory page: the page is an
-/// input-less replacement view, so `frame_cursor` suppresses the stale
-/// editor dock position while it is open (the settings menu's guard
-/// family — Macroscope review finding: the factory page left the caret
-/// parked at the previous editor position over the panel).
 #[test]
 fn the_factory_page_suppresses_the_stale_editor_cursor() {
     let mut v = view();
@@ -162,27 +149,19 @@ fn the_factory_page_suppresses_the_stale_editor_cursor() {
         v.frame_cursor().is_none(),
         "the open factory page is an input-less overlay"
     );
-    // ...and the editor's position reports again once the page closes
-    // (`frame_cursor` maps the dock row through the window offset).
     v.overlay = None;
     assert_eq!(v.frame_cursor(), Some((11, 3)));
 }
 
-/// A paste never reaches the editor behind an overlay (the key
-/// dispatch's frame owners): the input-bearing pickers take it, the
-/// input-less overlays consume it, and only the bare dock's editor
-/// sees it.
 #[test]
 fn a_paste_never_reaches_the_editor_behind_an_overlay() {
     let editor_text = |view: &AgentView| view.editor.get_lines().join("\n");
-    // The /effort picker takes it into its search.
     let mut v = view();
     v.overlay = Some(Overlay::ChoicePicker(
         crate::choice_picker::ChoicePicker::effort(&["high".to_string()], None),
     ));
     assert!(v.route_paste("effort"));
     assert_eq!(editor_text(&v), "");
-    // The /login provider selector takes it into its search.
     let mut v = view();
     v.overlay = Some(Overlay::ProviderAuth(
         crate::provider_auth::ProviderAuthSelector::new(
@@ -199,13 +178,10 @@ fn a_paste_never_reaches_the_editor_behind_an_overlay() {
     )));
     assert!(v.route_paste("setting"));
     assert_eq!(editor_text(&v), "");
-    // The input-less overlays consume it (the reload box stands in for
-    // the whole consume set).
     let mut v = view();
     v.overlay = Some(Overlay::Reload("reloading".to_string()));
     assert!(v.route_paste("never"));
     assert_eq!(editor_text(&v), "");
-    // The bare dock: the editor takes it.
     let mut v = view();
     assert!(!v.route_paste("direct"));
     v.editor.handle_paste("direct");
@@ -265,8 +241,6 @@ fn bang_prompt_renders_in_place_of_the_typed_prefix() {
 
 #[test]
 fn autocomplete_dropdown_rows_carry_the_popup_background() {
-    // Every span of a menu row must carry a background, so an
-    // unselected row does not blend into the transcript behind.
     let mut v = view();
     v.editor.handle_input("/");
     v.editor.handle_input("m");
@@ -283,7 +257,6 @@ fn autocomplete_dropdown_rows_carry_the_popup_background() {
     );
 }
 
-/// The dropdown opens with its top border (operator directive 2026-09-26).
 #[test]
 fn autocomplete_panel_opens_with_the_top_border_rule() {
     let mut v = view();
@@ -314,7 +287,6 @@ fn autocomplete_panel_opens_with_the_top_border_rule() {
     );
 }
 
-/// The selected row's wash spans the panel's full width (operator directive 2026-09-26).
 #[test]
 fn autocomplete_selected_row_washes_the_full_panel_width() {
     let mut v = view();
@@ -387,7 +359,6 @@ fn frame_is_exactly_height_rows() {
     assert!(joined.contains('>'));
 }
 
-/// Fill the transcript past one window so there is scrollable history.
 fn filled(mut v: AgentView, turns: usize) -> AgentView {
     v.chrome.version = "0.0.0".to_string();
     v.chrome.cwd = "/w".to_string();
@@ -420,8 +391,6 @@ fn scroll_pages_from_tail_and_resumes_at_bottom() {
     assert_eq!(info.lines_below, 0);
     assert!(frame.iter().any(|l| row_text(l).contains("reply 29")));
 
-    // PageUp pauses following and moves the window up a page: `page`
-    // rows remain below the window.
     let page = v.page_size();
     v.scroll_by(-(page as isize));
     assert!(!v.is_following());
@@ -438,8 +407,6 @@ fn scroll_offset_is_visible_in_frames() {
     let following = v.render_frame(80, 24);
     v.scroll_to_top();
     let top = v.render_frame(80, 24);
-    // The top frame shows the earliest history the following frame
-    // scrolled past.
     assert!(top.iter().any(|l| row_text(l).contains("reply 0")));
     assert!(!following.iter().any(|l| row_text(l).contains("reply 0")));
     assert!(following.iter().any(|l| row_text(l).contains("reply 29")));
@@ -448,8 +415,6 @@ fn scroll_offset_is_visible_in_frames() {
 
 #[test]
 fn compaction_loader_replaces_the_working_loader() {
-    // TS `startCompactionLoader`: the compaction loader owns the status
-    // area while a compaction runs, working loader hidden.
     let mut v = view();
     v.working = Some(WorkingState {
         activity: "Waiting",
@@ -493,7 +458,6 @@ fn compaction_loader_replaces_the_working_loader() {
     );
 }
 
-/// The operator's "stream the compacted summary" feature: the delta renders under the loader row.
 #[test]
 fn compaction_streams_the_summary_under_the_loader_in_expanded_detail() {
     let mut v = view();
@@ -520,7 +484,6 @@ fn compaction_streams_the_summary_under_the_loader_in_expanded_detail() {
         gutter.contains("The session covered the fleet work."),
         "{flat:?}"
     );
-    // TS keeps the loader plain outside `all`.
     v.detail = crate::chat::Detail::Overview;
     let frame = v.render_frame(80, 24);
     let flat: Vec<String> = frame.iter().map(row_text).collect();
@@ -572,16 +535,12 @@ fn follow_hint_shows_when_paused_and_hides_when_following() {
     assert!(!resumed_frame
         .iter()
         .any(|l| row_text(l).contains("to follow")));
-    // TS shows the hint for every non-following window, even at the very
-    // top.
     v.scroll_to_top();
     let top_frame = v.render_frame(80, 24);
     assert!(!v.is_following());
     assert!(top_frame.iter().any(|l| row_text(l).contains("to follow")));
 }
 
-/// A transcript with thinking blocks: long in `all`/`details`, short in `overview` (thinking
-/// hidden).
 fn thinking_filled(v: AgentView, turns: usize) -> AgentView {
     let mut v = filled(v, 0);
     for index in 0..turns {
@@ -599,7 +558,6 @@ fn thinking_filled(v: AgentView, turns: usize) -> AgentView {
     v
 }
 
-/// The mode-exit follow recompute (operator directive 2026-09-26).
 #[test]
 fn collapse_resumes_following_when_the_tail_is_in_view() {
     let mut v = thinking_filled(view(), 2);
@@ -622,12 +580,8 @@ fn collapse_resumes_following_when_the_tail_is_in_view() {
 fn a_window_ending_exactly_at_the_tail_shows_no_hint() {
     let mut v = thinking_filled(view(), 8);
     v.render_frame(80, 24);
-    // The scroll distance to the exact bottom: a following window sits
-    // at `last_max_scroll`, which `lines_above` reports.
     let bottom = v.scroll_info().lines_above;
     v.scroll_to_top();
-    // Each row step keeps the walk (the sparse path), so the final
-    // window is a walked Top anchor sitting exactly on the bottom.
     v.render_frame(80, 24);
     for _ in 0..bottom {
         v.scroll_by(1);
@@ -662,7 +616,6 @@ fn collapse_keeps_the_hint_when_rows_remain_below() {
     );
 }
 
-/// The scroll indicators paint on the editor surface's background (operator directive 2026-09-26).
 #[test]
 fn the_more_indicator_carry_the_bar_background() {
     let bg = ratatui::style::Style::default().bg(ratatui::style::Color::Rgb(10, 11, 12));
@@ -679,18 +632,12 @@ fn the_more_indicator_carry_the_bar_background() {
     }
 }
 
-/// The hover affordance (operator directive 2026-09-26): Muted spans
-/// brighten to the theme's foreground, Dim to Muted.
 #[test]
 fn the_hover_affordance_brightens_the_hovered_card_row() {
-    // A settled tool card paints its header row Muted (the tool
-    // name) with the separator Dim — the affordance's exact input.
     let mut view = collapsed_view(settled_cards(1));
     let plain = view.render_frame(80, 24);
     let muted = view.theme.fg_style(crate::theme::ThemeColor::Muted).fg;
     let text = view.theme.fg_style(crate::theme::ThemeColor::Text).fg;
-    // The card's header row (the "bash \u{b7} done" row), not the
-    // entry's leading spacer: the affordance's visible surface.
     let row_text = |row: usize| -> String {
         plain[row]
             .iter()
@@ -723,8 +670,6 @@ fn the_hover_affordance_brightens_the_hovered_card_row() {
             );
         }
     }
-    // A motion across the same row changes nothing: the affordance is
-    // row-level.
     assert!(!view.note_hover(card_row, 5));
     assert_eq!(view.hover_pos, Some((card_row, 5)));
     assert!(view.note_hover(0, 2));
@@ -736,10 +681,8 @@ fn the_hover_affordance_brightens_the_hovered_card_row() {
     );
 }
 
-/// The hover is a screen coordinate: a scroll that brings content onto the hovered row clears it.
 #[test]
 fn a_scrolled_layout_revalidates_the_hover() {
-    // A transcript TALLER than the window: the revalidation is exercised by a real layout move.
     let mut entries = settled_cards(3);
     for index in 0..10 {
         entries.push(crate::chat::ChatEntry::User {
@@ -771,8 +714,6 @@ fn a_scrolled_layout_revalidates_the_hover() {
             );
         }
     }
-    // Scroll down past every card's span: user rows land on the
-    // recorded screen row, and a stale coordinate never brightens them.
     view.scroll_by(24);
     let scrolled = view.render_frame(80, 24);
     assert_eq!(
@@ -798,8 +739,6 @@ fn a_scrolled_layout_revalidates_the_hover() {
 
 #[test]
 fn follow_hint_keeps_zone_markers_on_the_composited_row() {
-    // A marked row composited with the hint keeps its zone flags and
-    // the visible text around the centered label.
     let mut row = vec![crate::Span::raw("x".repeat(80))];
     crate::osc133::mark_end(&mut row);
     let mut out = composite_follow_hint(&row, " ctrl+shift+down to follow ", 80);
@@ -814,8 +753,6 @@ fn follow_hint_keeps_zone_markers_on_the_composited_row() {
     assert_eq!(crate::osc133::row_markers(&out), RowMarkers::default());
 }
 
-/// Flush the inline frame into a byte sink, returning the exact bytes
-/// the terminal would receive.
 fn flush_bytes(v: &mut AgentView, width: usize, screen_height: usize) -> Vec<u8> {
     let mut sink: Vec<u8> = Vec::new();
     v.stream_flush_to(&mut sink, width, screen_height)
@@ -836,8 +773,6 @@ fn flush_streams_append_then_repaints_the_changed_tail() {
     // embedded — they must survive into scrollback for shell-integration jumps.
     let first = flush_bytes(&mut v, 80, 24);
     let joined = String::from_utf8_lossy(&first);
-    // The encoded bytes carry SGR styling between spans: assert on
-    // single-span fragments, not strings spanning a style boundary.
     assert!(joined.contains("0.0.0"));
     assert!(joined.contains("first turn"));
     assert!(first
@@ -847,8 +782,6 @@ fn flush_streams_append_then_repaints_the_changed_tail() {
 
     assert!(flush_bytes(&mut v, 80, 24).is_empty());
 
-    // New transcript rows land ABOVE the flushed dock: the changed
-    // region is rewritten, not appended below the stale dock.
     v.push(TranscriptItem::UserMessage {
         text: "second turn".to_string(),
     });
@@ -860,7 +793,6 @@ fn flush_streams_append_then_repaints_the_changed_tail() {
     let joined = String::from_utf8_lossy(&repaint);
     assert!(joined.contains("second turn"));
     assert!(joined.contains("first turn"));
-    // The repaint covers at most one screenful.
     let mut long = filled(view(), 30);
     let appended = flush_bytes(&mut long, 80, 10);
     assert!(
@@ -872,8 +804,6 @@ fn flush_streams_append_then_repaints_the_changed_tail() {
     });
     let repaint = flush_bytes(&mut long, 80, 10);
     assert!(repaint.starts_with(b"\x1b[2J\x1b[H"));
-    // One screenful of rows: at most `screen_height` CRLFs; the SIMD
-    // bytecount dependency would be pointless here.
     #[allow(clippy::naive_bytecount)]
     let newline_rows = repaint.iter().filter(|b| **b == b'\n').count();
     assert!(newline_rows <= 10);
@@ -881,7 +811,6 @@ fn flush_streams_append_then_repaints_the_changed_tail() {
     assert!(joined.contains("late turn"));
     assert!(!joined.contains("reply 0"));
 
-    // A shrinking rebuild never rewinds into a rewrite of scrollback.
     v.clear_chat();
     let repaint = flush_bytes(&mut v, 80, 24);
     assert!(repaint.starts_with(b"\x1b[2J\x1b[H"));
@@ -892,8 +821,6 @@ fn flush_streams_append_then_repaints_the_changed_tail() {
 #[test]
 fn inline_frame_is_transcript_plus_dock_without_padding() {
     let mut v = filled(view(), 30);
-    // The inline layout is the unpinned frame: every transcript row is
-    // present (no window slicing) and no height padding rows follow.
     let frame = v.render_frame(80, 24);
     let inline = v.render_inline_frame(80);
     assert!(inline.iter().any(|l| text_of(l).contains("reply 0")));
@@ -992,8 +919,6 @@ fn stale_entry_re_renders_new_content() {
     assert!(after.contains("part one part two"));
 }
 
-/// A settled assistant message keeps no markdown block cache, while a
-/// streaming message keeps its settled blocks cached.
 #[test]
 fn settled_messages_render_once_streaming_keeps_block_cache() {
     let settled_rows = {
@@ -1029,8 +954,6 @@ fn settled_messages_render_once_streaming_keeps_block_cache() {
     );
 }
 
-/// A running card's rows must not be cached: the spinner frame
-/// advances.
 #[test]
 fn running_card_is_not_cached_and_settled_card_is() {
     let running = ChatEntry::Tool(Box::new(ToolCallCard {
@@ -1051,7 +974,6 @@ fn running_card_is_not_cached_and_settled_card_is() {
     let frame1 = transcript_text(&mut view, 80);
     assert_ne!(frame0, frame1, "the running spinner must animate");
 
-    // With only a settled card, the pulse frame cannot change rows.
     let mut settled_view = view_with(vec![settled_tool_card("call_d")]);
     settled_view.pulse_frame = 0;
     let s0 = transcript_text(&mut settled_view, 80);
@@ -1092,8 +1014,6 @@ fn compaction_summary_block_toggles_with_the_detail_cycle() {
     assert!(collapsed.contains("\u{25c6} Context compacted"));
     assert!(collapsed.contains("## Summary the session story, first line"));
     assert!(!collapsed.contains("Compacted from"));
-    // The row is cached from the first render; a detail change must
-    // re-flow it or the block would stay collapsed forever.
     view.detail = view.detail.next();
     let at_details = transcript_text(&mut view, 80);
     assert_eq!(view.detail, Detail::Details);
@@ -1107,7 +1027,6 @@ fn compaction_summary_block_toggles_with_the_detail_cycle() {
         expanded.contains("Compacted from 12,345 tokens \u{b7} focus: the goal"),
         "the expanded metadata row renders: {expanded}"
     );
-    // The expanded body is markdown, not the EventSummary collapse.
     assert!(
         expanded.contains("Summary"),
         "the expanded markdown body renders: {expanded}"
@@ -1127,7 +1046,6 @@ fn user_row() -> ChatEntry {
     }
 }
 
-/// A tool-carrying assistant whose only body is a thinking block (TS `hideThinkingBlock`).
 fn thinking_tool_assistant() -> ChatEntry {
     ChatEntry::Assistant(Box::new(AssistantMessage {
         blocks: vec![MessageBlock::Thinking("thinking body".to_string())],
@@ -1154,8 +1072,6 @@ fn shell_completion_row() -> ChatEntry {
     }))
 }
 
-/// TS `UserMessageComponent` is a Box(2,1): its vertical padding row
-/// is the first of two blanks before a tool card.
 #[test]
 fn tool_card_after_user_message_keeps_ts_two_blank_seam() {
     let mut view = view_with(vec![
@@ -1173,8 +1089,6 @@ fn tool_card_after_user_message_keeps_ts_two_blank_seam() {
         .iter()
         .position(|r| r.contains("run the cell"))
         .expect("user row");
-    // The box padding row carries the OSC 133 zone-end markers behind
-    // its background spaces; both seam rows are visually empty.
     let empty = |row: &str| crate::width::str_width(row.trim()) == 0;
     assert!(empty(&flat[user + 1]), "box bottom padding row");
     assert!(empty(&flat[user + 2]), "tool leading spacer row");
@@ -1185,8 +1099,6 @@ fn tool_card_after_user_message_keeps_ts_two_blank_seam() {
     );
 }
 
-/// TS `createConversationSpacing.shouldAddLeadingSpace` for one
-/// spacing-driven row.
 #[test]
 fn conversation_leading_matches_ts_spacing_rules() {
     let visible_assistant = || {
@@ -1211,24 +1123,18 @@ fn conversation_leading_matches_ts_spacing_rules() {
         text: "hello".to_string(),
     };
 
-    // Nothing preceding: the collapsed form leads with a blank, the
-    // expanded form sits flush against the top of the chat.
     let view = view_with(vec![agent_message_row()]);
     assert!(view.conversation_leading(0, false));
     assert!(!view.conversation_leading(0, true));
 
-    // A user row is never a compact neighbor: both forms lead.
     let view = view_with(vec![user(), agent_message_row()]);
     assert!(view.conversation_leading(1, false));
     assert!(view.conversation_leading(1, true));
 
-    // A visible assistant with tool calls carries the trailing space.
     let view = view_with(vec![visible_assistant(), agent_message_row()]);
     assert!(!view.conversation_leading(1, false));
     assert!(!view.conversation_leading(1, true));
 
-    // A compact neighbor (tool card, shell completion, agent message):
-    // flush collapsed, blank expanded.
     for neighbor in [
         settled_tool_card("c1"),
         shell_completion_row(),
@@ -1239,23 +1145,16 @@ fn conversation_leading_matches_ts_spacing_rules() {
         assert!(view.conversation_leading(1, true), "blank expanded");
     }
 
-    // A tool-only assistant (no visible body) is a separator.
     let view = view_with(vec![tool_only_assistant(), agent_message_row()]);
     assert!(!view.conversation_leading(1, false));
     assert!(!view.conversation_leading(1, true));
 
-    // A user row NEWER than the separator ends the scan, so the
-    // agent message leads.
     let view = view_with(vec![tool_only_assistant(), user(), agent_message_row()]);
     assert!(view.conversation_leading(2, false));
     assert!(view.conversation_leading(2, true));
-    // With the separator NEWER than the non-compact row, the separator
-    // dominates (TS returns the tool separator with a trailing space).
     let view = view_with(vec![user(), tool_only_assistant(), agent_message_row()]);
     assert!(!view.conversation_leading(2, false));
     assert!(!view.conversation_leading(2, true));
-    // A compact row older than the separator ends the scan WITHOUT it
-    // (TS falls through the `toolSeparator` branch to the compact row).
     let view = view_with(vec![
         settled_tool_card("c2"),
         tool_only_assistant(),
@@ -1264,8 +1163,6 @@ fn conversation_leading_matches_ts_spacing_rules() {
     assert!(!view.conversation_leading(2, false));
     assert!(view.conversation_leading(2, true));
 
-    // A hidden thinking-only assistant contributes nothing to spacing:
-    // the scan skips it to the user row.
     let hidden_assistant = || {
         ChatEntry::Assistant(Box::new(AssistantMessage {
             blocks: vec![MessageBlock::Thinking("quiet".to_string())],
@@ -1280,7 +1177,6 @@ fn conversation_leading_matches_ts_spacing_rules() {
     assert!(view.conversation_leading(2, false));
 }
 
-/// TS `isCompactAgentMessageNeighbor`: renders ZERO rows — no spacer, no tool separator.
 #[test]
 fn hidden_thinking_after_an_agent_message_renders_zero_height() {
     let mut view = view_with(vec![
@@ -1297,14 +1193,10 @@ fn hidden_thinking_after_an_agent_message_renders_zero_height() {
         .iter()
         .position(|line| line.contains("Agent message \u{b7} \u{2193} lane"))
         .expect("the agent-message row renders");
-    // The card's panel header is its FIRST row; the seam check must
-    // look above it, never inside the panel's own padding.
     let header_row = lines
         .iter()
         .position(|line| line.contains("bash \u{b7} done"))
         .expect("the tool card header renders");
-    // Flush: the row directly above the card header is the agent
-    // message's own last row, never a hidden-thinking spacer.
     assert!(
         agent_row < header_row,
         "the card renders after the agent message:\n{text}"
@@ -1315,8 +1207,6 @@ fn hidden_thinking_after_an_agent_message_renders_zero_height() {
     );
 }
 
-/// A bash execution card is a compact neighbor (TS
-/// `isCompactAgentMessageNeighbor` includes `BashExecutionComponent`).
 #[test]
 fn hidden_thinking_after_a_bash_card_renders_zero_height() {
     let mut view = view_with(vec![
@@ -1345,13 +1235,10 @@ fn hidden_thinking_after_a_bash_card_renders_zero_height() {
         .iter()
         .position(|line| line.contains("echo hi"))
         .expect("the bash card renders");
-    // The tool panel's header is its first row; the seam sits above it.
     let header_row = lines
         .iter()
         .position(|line| line.contains("bash \u{b7} done"))
         .expect("the tool card header renders");
-    // Flush: the row above the tool card header is the bash card's own
-    // closing border, never a hidden-thinking spacer.
     assert!(
         bash_row < header_row,
         "the card renders after the bash card:\n{text}"
@@ -1383,8 +1270,6 @@ fn a_visible_assistant_after_an_agent_message_keeps_its_spacers() {
         .iter()
         .position(|line| line.contains("Agent message \u{b7} \u{2193} lane"))
         .expect("the agent-message row renders");
-    // In overview the agent message renders its header alone; the visible assistant body keeps
-    // the tool separator (TS `hasTrailingSpace`).
     assert!(lines[agent_row + 1].trim().is_empty(), "{text}");
     assert!(lines[agent_row + 2].contains("answer body"), "{text}");
     assert!(lines[agent_row + 3].trim().is_empty(), "{text}");
@@ -1421,12 +1306,8 @@ fn streaming_assistant_updates_across_frames() {
     assert!(frame1.contains("and more"));
 }
 
-/// The action toast renders as a compact right-aligned pill (the covered row keeps its own
-/// content).
 #[test]
 fn action_toasts_render_as_a_pill_coalesce_and_auto_dismiss() {
-    // A transcript taller than the window puts real content on the
-    // window's top row, so the pill lands over a covered row.
     let mut view = view_with(
         (0..40)
             .map(|index| ChatEntry::Status {
@@ -1445,8 +1326,6 @@ fn action_toasts_render_as_a_pill_coalesce_and_auto_dismiss() {
         .iter()
         .position(|row| row.contains("Copied to clipboard"))
         .expect("the toast renders");
-    // Right-aligned: the top bar stays above the overlay (fullscreen:
-    // row 0).
     assert!(toast_row >= 1, "the toast sits below the top bar");
     assert!(
         rows[toast_row].contains("covered line"),
@@ -1464,8 +1343,6 @@ fn action_toasts_render_as_a_pill_coalesce_and_auto_dismiss() {
         "the pill carries the reversed-chip style: {:?}",
         pill.style
     );
-    // Regression (the operator's brand-purple directive): the pill's
-    // color is the theme's Accent token, never the Success green.
     assert_eq!(
         pill.style.fg,
         view.theme.fg_style(ThemeColor::Accent).fg,
@@ -1520,8 +1397,6 @@ fn action_toasts_render_as_a_pill_coalesce_and_auto_dismiss() {
     );
 }
 
-/// The browse header inserts BELOW the editor's top row with an empty
-/// companion row (TS `CustomEditor.render`'s two header rows).
 #[test]
 fn browse_header_pair_sits_below_the_editor_top_row() {
     let mut v = view();
@@ -1533,8 +1408,6 @@ fn browse_header_pair_sits_below_the_editor_top_row() {
     });
     let frame = v.render_frame(80, 24);
     let joined: Vec<String> = frame.iter().map(text_of).collect();
-    // The header truncates at the content width; `browse` sits inside
-    // the visible prefix (the queue is empty here).
     let header_row = joined
         .iter()
         .position(|row| row.contains("browse"))
@@ -1555,8 +1428,6 @@ fn browse_header_pair_sits_below_the_editor_top_row() {
         joined[header_row + 2]
     );
 }
-// The collapsed view (operator directive 2026-09-28): "collapse mode should just be details mode,
-// but WITHOUT THINKING BLOCKS".
 
 fn collapsed_view(entries: Vec<ChatEntry>) -> AgentView {
     let mut view = view_with(entries);
@@ -1725,8 +1596,6 @@ fn a_landing_result_with_receipts_settles_the_card() {
             }),
             is_error: false,
         });
-        // The final result settles the call (the pipeline stamps
-        // `ended_at` with every settle path): the live timer stops.
         card.ended_at = Some(std::time::Instant::now());
     }
     view.mark_entry_stale(index);
@@ -1739,8 +1608,6 @@ fn a_landing_result_with_receipts_settles_the_card() {
         !text.contains("tool calls"),
         "no condensed block forms on the landing: {text}"
     );
-    // The same rows render at `details` (this transcript has no
-    // thinking).
     view.detail = Detail::Details;
     let details = transcript_text(&mut view, 80);
     let collapsed_body = text.replace("Collapsed mode (Ctrl+O to expand)", "MODE");
@@ -1766,8 +1633,6 @@ fn python_cell(code: &str) -> ChatEntry {
     }))
 }
 
-/// A bare `rlm.end_turn()` cell leaves the transcript exactly as if it were
-/// absent: no rows, no spacer, and no effect on its neighbors' spacing.
 #[test]
 fn a_bare_end_turn_cell_is_invisible_to_the_transcript() {
     let user = || ChatEntry::User {

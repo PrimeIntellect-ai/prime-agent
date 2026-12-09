@@ -1,12 +1,8 @@
-//! Editor text operations: character/word/line deletion and kill-ring yank.
-
 use super::text_utils::{char_prefix, char_suffix, split_at_char};
 use super::{Editor, EditorEvent, LastAction};
 
 impl Editor {
     pub(crate) fn handle_backspace(&mut self) {
-        // A selection backspaces the selection, like every standard
-        // editor (the whole selection is one undo step).
         if self.has_selection() {
             self.delete_selection().ok();
             return;
@@ -14,9 +10,6 @@ impl Editor {
         self.history_index = -1;
         self.last_action = None;
         let line = self.lines[self.cursor_line].clone();
-        // The hidden bang prefix protects the line's head (TS
-        // `handleBackspace`): deleting at the prefix end clears the whole
-        // line (the bang prefix included) instead of joining lines.
         let line_start = self.line_start_col(self.cursor_line);
         if self.cursor_col > line_start {
             self.push_undo_snapshot();
@@ -59,9 +52,6 @@ impl Editor {
                 .segment(&after_cursor)
                 .first()
                 .map_or(1, |g| g.segment.chars().count());
-            // Drop the first atomic segment after the cursor (TS
-            // `handleForwardDelete`: before + after with the segment
-            // removed — an atomic marker goes whole).
             let (before, after) = split_at_char(&current_line, self.cursor_col);
             let after = char_suffix(&after, first_len);
             self.lines[self.cursor_line] = format!("{before}{after}");
@@ -82,8 +72,6 @@ impl Editor {
         }
         self.history_index = -1;
         let current_line = self.lines[self.cursor_line].clone();
-        // The kill starts after the hidden bang prefix (TS
-        // `deleteToStartOfLine` kills from the line start, prefix kept).
         let line_start = self.line_start_col(self.cursor_line);
         if self.cursor_col > line_start {
             self.push_undo_snapshot();
@@ -235,10 +223,6 @@ impl Editor {
         if self.kill_ring.is_empty() {
             return;
         }
-        // A yank inserts at the cursor like typing: any active selection
-        // collapses first, or the stale anchor would cover different
-        // text than the highlight and the next keystroke would splice the
-        // wrong range.
         self.selection_anchor = None;
         self.push_undo_snapshot();
         let text = self.kill_ring.peek().unwrap_or_default().to_string();
@@ -346,9 +330,6 @@ mod tests {
         assert_eq!(e.get_text(), "hello world");
     }
 
-    /// Forward delete drops the grapheme after the cursor (found red by the
-    /// paste-marker suite: the pre-fix split kept the deleted span, so delete
-    /// was a no-op everywhere).
     #[test]
     fn forward_delete_drops_the_next_grapheme() {
         let mut e = ed();

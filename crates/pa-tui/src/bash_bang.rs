@@ -1,35 +1,19 @@
-//! The `!`/`!!` bash-from-chat shortcut: `!command` runs bash directly — no model turn —
-//! and the output enters the session context (the daemon records the durable
-//! `bashExecution` row); `!!command` runs the same way but stays excluded from the
-//! context; a bare `!`/`!!` is never sent as a prompt.
-
 use std::fmt::Write;
-/// The tail-truncation budget shared with the bash tool: the last 2000 lines within 50KB
-/// win, so a pane-mounted run cannot seed a follow-up with unbounded output.
 const TAIL_MAX_LINES: usize = 2000;
 pub(crate) const TAIL_MAX_BYTES: usize = 50 * 1024;
 
-/// One `!`/`!!` submission: the command and whether the run is excluded
-/// from the context.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BashShortcut {
     pub command: String,
     pub excluded: bool,
 }
 
-/// A submission routed through the bash shortcut.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BashBang {
-    /// A bare `!`/`!!` with nothing after it: bash mode with nothing to
-    /// run.
     Bare,
-    /// A command to run through the user-bash slot.
     Run(BashShortcut),
 }
 
-/// The prompt prefix the editor renders in place of a leading `!`/`!!`, and how many
-/// characters of the typed line stay hidden behind it (the leading whitespace plus the
-/// prefix, one wider when the user typed its trailing space).
 #[must_use]
 pub fn bash_prompt_info(line: &str) -> Option<(&'static str, usize)> {
     let trimmed = line.trim_start();
@@ -45,8 +29,6 @@ pub fn bash_prompt_info(line: &str) -> Option<(&'static str, usize)> {
     }
 }
 
-/// Parse a submitted text through the bash shortcut. `None` for
-/// submissions that do not start with `!`.
 #[must_use]
 pub fn parse_bash_bang(text: &str) -> Option<BashBang> {
     let rest = match text.strip_prefix("!!") {
@@ -65,8 +47,6 @@ pub fn parse_bash_bang(text: &str) -> Option<BashBang> {
     }))
 }
 
-/// Format bash output for the follow-up seed text: the fenced output (the fence outgrows
-/// any backtick run in it), then the cancellation or exit-code suffix and the truncation notice.
 #[must_use]
 pub fn bash_output_to_text(
     output: &str,
@@ -107,9 +87,6 @@ pub fn bash_output_to_text(
     text
 }
 
-/// The tail truncation applied to a run's raw output before seeding a follow-up: the
-/// last `TAIL_MAX_LINES` lines within `TAIL_MAX_BYTES` win. The result depends only on
-/// the input's last `TAIL_MAX_BYTES + 1` bytes (the bash card trims its stream to that).
 #[must_use]
 pub fn truncate_tail(content: &str) -> (String, bool) {
     let total_bytes = content.len();
@@ -138,7 +115,6 @@ pub fn truncate_tail(content: &str) -> (String, bool) {
 mod tests {
     use super::*;
 
-    /// Whitespace-only counts as bare; other submissions do not route here.
     #[test]
     fn parses_the_variants() {
         assert_eq!(
@@ -162,7 +138,6 @@ mod tests {
         assert_eq!(parse_bash_bang("/help"), None);
     }
 
-    /// The variant is the leading prefix, not the whole text.
     #[test]
     fn double_bang_keeps_the_command_body() {
         assert_eq!(
@@ -174,7 +149,6 @@ mod tests {
         );
     }
 
-    /// The fence floor is 3 and grows past a backtick run only by one.
     #[test]
     fn seed_text_matches_the_ts_shape() {
         assert_eq!(
@@ -192,7 +166,6 @@ mod tests {
         assert_eq!(bash_output_to_text("", None, false, None), "(no output)");
     }
 
-    /// `!!` outranks `!`; whitespace counts toward the hidden prefix.
     #[test]
     fn bash_prompt_info_matches_the_ts_ladder() {
         assert_eq!(bash_prompt_info("!echo hi"), Some(("! ", 1)));

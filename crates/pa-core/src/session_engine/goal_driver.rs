@@ -1,7 +1,3 @@
-//! The goal driver: goal-state lifecycle, usage accounting, budget limits,
-//! and continuation context, with persistence via `thread_goal_state`
-//! custom entries and the branch-seed/reload rules.
-
 use pa_types::session::CustomMessage;
 
 use crate::goals::{
@@ -11,29 +7,17 @@ use crate::goals::{
 };
 use crate::session::manager::SessionManager;
 
-/// The goal-state reload rule at a branch rebuild: a summary rebuild
-/// continues the same timeline; a plain branch move is time travel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GoalBranchReload {
-    /// A summary context rebuild: the rebuilt branch's last persisted goal
-    /// entry can lag (queue/flush races), so the same goal's counters clamp
-    /// to the max and its status or a fired gate never regresses.
     SameTimeline,
-    /// A plain branch move (tree navigation without a summary): the moved
-    /// branch's latest persisted goal state adopts as-is, even when older.
     FaithfulBranch,
 }
 
-/// The goal timer's contract (operator ruling 2026-09-28): `time_used_seconds` is
-/// the goal's AGE — the wall clock since `created_at`, computed fresh on every read.
-/// TS divergence (`_goalWithAccountedWallClock`): TS re-baselines an anchor at
-/// each fold and charges only active-status wall clock.
 #[must_use]
 pub fn creation_elapsed_seconds(created_at: Option<u64>, now: u64) -> u64 {
     created_at.map_or(0, |created| now.saturating_sub(created) / 1000)
 }
 
-/// What happened after accounting one assistant turn's usage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsageOutcome {
     Accounted,
@@ -43,29 +27,13 @@ pub enum UsageOutcome {
 
 pub struct GoalDriver {
     state: GoalState,
-    /// Ids of assistant messages already counted (double-counting guard).
     accounted_messages: std::collections::HashSet<String>,
-    /// A continuation is owed behind unsettled RLM descendant work.
-    /// In-memory only: descendant quiescence is a live-session fact.
     owed_continuation_for_rlm_work: bool,
-    /// A minted continuation its surface has not admitted yet; while set no
-    /// mint site re-arms another. In-memory only.
     pending_continuation: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// The consecutive-no-progress bookkeeping: a mint consult that finds the
-    /// just-settled turn produced no output arms the backoff window and at
-    /// the cap finishes the goal. In-memory only.
     no_progress_streak: u32,
     no_progress_backoff_until_ms: u64,
-    /// The quota-park refusal window (in-memory; separate so no probe
-    /// wake is ever scheduled into a parked session).
     parked_refusal_until_ms: u64,
-    /// The last turn the streak counted (re-consult dedup): adopted from the
-    /// durable `no_progress_turn_ms` so a restart never re-counts the same corpse.
     counted_no_progress_turn_ms: Option<i64>,
-    /// Goal tokens of the billed rows (compactions, branch summaries,
-    /// `model_usage` calls) the session's store appended since the last
-    /// accounting ([`Self::billed_row_recorder`]); the next accounted turn
-    /// charges them. In-memory only.
     billed_tokens: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
@@ -102,8 +70,6 @@ impl GoalDriver {
         }
     }
 
-    /// Rehydrate from the session branch's latest persisted entry: an `active`
-    /// newest row that failed on a provider error adopts the failure as terminal.
     #[must_use]
     pub fn load_persisted(session: &SessionManager) -> Self {
         let mut state = Self::latest_persisted_state(session);
@@ -121,14 +87,10 @@ impl GoalDriver {
         Self::restore_persisted(state)
     }
 
-    /// The branch's latest valid persisted goal state, or the empty
-    /// state when none exists.
     pub fn latest_persisted_state(session: &SessionManager) -> GoalState {
         session.active_goal_state().unwrap_or_else(empty_goal_state)
     }
 
-    /// Reload the goal state from the session's current branch: the
-    /// branch's latest persisted entry adopts under [`rule`].
     pub fn reload_from_branch(&mut self, session: &SessionManager, rule: GoalBranchReload) {
         let previous = self.state.clone();
         let reloaded = Self::latest_persisted_state(session);
@@ -136,7 +98,6 @@ impl GoalDriver {
             GoalBranchReload::SameTimeline
                 if reloaded.goal_id.is_some() && reloaded.goal_id == previous.goal_id =>
             {
-                // The counters clamp to the max; every other field keeps the in-memory state.
                 GoalState {
                     tokens_used: previous.tokens_used.max(reloaded.tokens_used),
                     continuations_used: previous
@@ -147,20 +108,14 @@ impl GoalDriver {
                 }
             }
             _ => {
-                // A different goal (or none) adopts: the previous goal's pending
-                // mint and deferral would block the adopted goal's continuations,
-                // and its billed calls never charge the adopted goal.
                 self.continuation_consumed();
                 self.billed_tokens
                     .store(0, std::sync::atomic::Ordering::SeqCst);
                 self.owed_continuation_for_rlm_work = false;
-                // The adopted goal's own durable streak applies; the backoff
-                // window does not survive the move.
                 self.no_progress_streak = reloaded.no_progress_streak.unwrap_or(0);
                 self.no_progress_backoff_until_ms = 0;
                 self.parked_refusal_until_ms = 0;
                 self.counted_no_progress_turn_ms = reloaded.no_progress_turn_ms;
-                // The restore-resurrection guard applies here as in `load_persisted`.
                 if reloaded.status == GoalStatus::Active {
                     match session.stale_active_goal_failure() {
                         Some(error) => GoalState {
@@ -179,8 +134,6 @@ impl GoalDriver {
         };
     }
 
-    /// Adopt an already-persisted goal state without re-persisting it:
-    /// a recovery rebuild continues the durable state verbatim.
     #[must_use]
     pub fn restore_persisted(state: GoalState) -> Self {
         let mut driver = Self::new();
@@ -188,12 +141,8 @@ impl GoalDriver {
         driver
     }
 
-    /// [`GoalDriver::restore_persisted`]'s in-place form: adopts the persisted
-    /// state without re-persisting or resetting the double-counting guard.
     pub fn restore_from_persisted(&mut self, state: GoalState) {
         self.state = normalize_goal_state(state);
-        // The no-progress streak is durable (a restart cannot reset it
-        // and un-cap a degenerate loop); the backoff window is not.
         self.no_progress_streak = self.state.no_progress_streak.unwrap_or(0);
         self.no_progress_backoff_until_ms = 0;
         self.parked_refusal_until_ms = 0;
@@ -206,8 +155,6 @@ impl GoalDriver {
         &self.state
     }
 
-    /// The served goal state: `time_used_seconds` reads the age fresh from
-    /// `created_at`; a state without `created_at` keeps its persisted value.
     #[must_use]
     pub fn state_with_creation_elapsed(&self) -> GoalState {
         match self.state.created_at {
@@ -219,15 +166,11 @@ impl GoalDriver {
         }
     }
 
-    /// Whether the branch may be seeded with an initial goal: only bootstrap
-    /// entries (model/thinking changes) and no prior persisted goal.
     #[must_use]
     pub fn is_branch_seedable(session: &SessionManager) -> bool {
         !session.has_non_bootstrap_entries()
     }
 
-    /// Start a new goal (validates objective and budget).
-    ///
     /// # Errors
     ///
     /// Returns an error when validation fails or the state cannot be persisted.
@@ -250,7 +193,6 @@ impl GoalDriver {
             time_used_seconds: 0,
             continuations_used: 0,
             created_at: Some(now),
-            // A fresh goal never inherits the previous goal's no-progress streak.
             no_progress_streak: Some(0),
             no_progress_turn_ms: None,
             updated_at: Some(now),
@@ -271,8 +213,6 @@ impl GoalDriver {
         self.counted_no_progress_turn_ms = None;
         self.continuation_consumed();
         if let Err(error) = self.set_state(session, goal) {
-            // A failed start leaves the previous goal's bookkeeping intact
-            // (the no-progress cap included).
             self.accounted_messages = previous_accounted;
             self.owed_continuation_for_rlm_work = previous_owed;
             self.no_progress_streak = previous_streak;
@@ -284,20 +224,16 @@ impl GoalDriver {
             }
             return Err(error);
         }
-        // Calls billed before the goal started never charge it.
         self.billed_tokens
             .store(0, std::sync::atomic::Ordering::SeqCst);
         Ok(self.state_with_creation_elapsed())
     }
 
-    /// Clear the goal entirely (empty state).
-    ///
     /// # Errors
     ///
     /// Returns an error when the cleared goal state cannot be persisted.
     pub fn clear(&mut self, session: &mut SessionManager) -> anyhow::Result<()> {
         self.set_state(session, empty_goal_state())?;
-        // Clearing drops any owed or pending continuation with the queued contexts.
         self.owed_continuation_for_rlm_work = false;
         self.continuation_consumed();
         Ok(())
@@ -309,8 +245,6 @@ impl GoalDriver {
             updated_at: Some(now),
             ..next
         });
-        // Every durable row carries the goal's age at the write:
-        // `time_used_seconds` recomputes from `created_at`, never accumulates.
         let normalized = match normalized.created_at {
             Some(created_at) => GoalState {
                 time_used_seconds: creation_elapsed_seconds(Some(created_at), now),
@@ -321,8 +255,6 @@ impl GoalDriver {
         let value = serde_json::to_value(&normalized)?;
         session.append_custom_entry(GOAL_STATE_CUSTOM_TYPE, Some(value))?;
         session.flush_now()?;
-        // A goal leaving the active state drops its pending mint: a continuation
-        // owed to a dead goal never wedges the next one's mint.
         if normalized.status != GoalStatus::Active {
             self.continuation_consumed();
         }
@@ -330,9 +262,6 @@ impl GoalDriver {
         Ok(())
     }
 
-    /// Count one billed row's call toward the goal: the session's store
-    /// reports each row it appends here, and the next accounted assistant
-    /// turn charges the sum (the store's append cannot take the driver lock).
     pub fn billed_row_recorder(&self) -> impl Fn(&pa_types::ai::Usage) + Send + Sync + 'static {
         let billed_tokens = std::sync::Arc::clone(&self.billed_tokens);
         move |usage| {
@@ -343,10 +272,6 @@ impl GoalDriver {
         }
     }
 
-    /// Account one assistant turn's usage plus the billed rows since the
-    /// last accounting. Double-counts are suppressed by message id. Returns
-    /// whether the budget was reached.
-    ///
     /// # Errors
     ///
     /// Returns an error when the accounted goal state cannot be persisted.
@@ -357,13 +282,10 @@ impl GoalDriver {
         usage: &pa_types::ai::Usage,
     ) -> anyhow::Result<UsageOutcome> {
         if self.state.status != GoalStatus::Active {
-            // Calls billed while no goal runs never charge a later one.
             self.billed_tokens
                 .store(0, std::sync::atomic::Ordering::SeqCst);
             return Ok(UsageOutcome::Ignored);
         }
-        // The double-counting guard stays open until the state is durable:
-        // a failed persist must let the retry account this message again.
         if self.accounted_messages.contains(message_id) {
             return Ok(UsageOutcome::Ignored);
         }
@@ -398,7 +320,6 @@ impl GoalDriver {
             self.set_state(session, next_goal)
         };
         if let Err(error) = persisted {
-            // The retry charges the billed calls again with the message.
             self.billed_tokens
                 .fetch_add(billed_tokens, std::sync::atomic::Ordering::SeqCst);
             return Err(error);
@@ -411,8 +332,6 @@ impl GoalDriver {
         })
     }
 
-    /// Pause the goal (no-op when not active).
-    ///
     /// # Errors
     ///
     /// Returns an error when the paused goal state cannot be persisted.
@@ -420,8 +339,6 @@ impl GoalDriver {
         if self.state.status != GoalStatus::Active {
             return Ok(());
         }
-        // Calls billed since the last accounted turn ran under this goal: the
-        // pause charges them (resume drops what the pause itself billed).
         let billed_tokens = self
             .billed_tokens
             .swap(0, std::sync::atomic::Ordering::SeqCst);
@@ -441,16 +358,11 @@ impl GoalDriver {
                 .fetch_add(billed_tokens, std::sync::atomic::Ordering::SeqCst);
             return Err(error);
         }
-        // The deferral drops after the durable write: a failed persist
-        // keeps the previous goal's deferral as it was.
         self.owed_continuation_for_rlm_work = false;
         self.continuation_consumed();
         Ok(())
     }
 
-    /// Resume a paused/budget-limited goal. Returns the continuation context
-    /// message when the goal becomes active again.
-    ///
     /// # Errors
     ///
     /// Returns an error when the resumed state or its continuation message cannot be persisted.
@@ -481,15 +393,12 @@ impl GoalDriver {
             GoalState {
                 active: next_status == GoalStatus::Active,
                 status: next_status,
-                // The reason is only set for an exhausted budget (which
-                // stays budget_limited); a live resume clears it.
                 last_reason: exhausted.then(|| "Goal token budget already reached".to_string()),
                 last_error: None,
                 ..self.state.clone()
             },
         )?;
         if next_status == GoalStatus::Active {
-            // Calls billed while the goal was paused never charge it.
             self.billed_tokens
                 .store(0, std::sync::atomic::Ordering::SeqCst);
             return Ok(create_goal_context_message(
@@ -502,8 +411,6 @@ impl GoalDriver {
         Ok(None)
     }
 
-    /// Complete the goal (host `goal.complete()`).
-    ///
     /// # Errors
     ///
     /// Returns an error when the completed goal state cannot be persisted.
@@ -523,8 +430,6 @@ impl GoalDriver {
         )
     }
 
-    /// Terminal-assistant handling: `aborted` keeps the goal, `error` fails it.
-    ///
     /// # Errors
     ///
     /// Returns an error when the terminal goal state cannot be persisted.
@@ -556,9 +461,6 @@ impl GoalDriver {
         Ok(())
     }
 
-    /// Build the next continuation context, consuming one continuation
-    /// slot; the state change persists before the turn is admitted.
-    ///
     /// # Errors
     ///
     /// Returns an error when the state or its context message cannot be persisted or built.
@@ -570,17 +472,12 @@ impl GoalDriver {
         if self.state.status != GoalStatus::Active || self.state.objective.is_none() {
             return Ok(None);
         }
-        // SANCTIONED DIVERGENCE (the 402 diagnosis, operator ruling): the
-        // mint checks progress. TS mints whenever the goal is Active; here
-        // the just-settled turn gates the mint.
         if let Some(turn) = last_turn {
             if !self.progress_gate(session, turn)? {
                 return Ok(None);
             }
         }
 
-        // The cap enforcement is UNCONDITIONAL: a restored goal already
-        // at the cap finishes at the FIRST consult.
         if self.state.status == GoalStatus::Active
             && self.no_progress_streak >= CONTINUATION_NO_PROGRESS_CAP
         {
@@ -598,14 +495,10 @@ impl GoalDriver {
             )?;
             return Ok(None);
         }
-        // A consult inside either window mints nothing; the next boundary
-        // after the window re-mints (the goal stays Active — a delay, not a death).
         let now = now_millis();
         if now < self.no_progress_backoff_until_ms || now < self.parked_refusal_until_ms {
             return Ok(None);
         }
-        // The pending-never-re-arms contract: a minted-but-unadmitted
-        // continuation blocks every further mint — never duplicates.
         if self.pending_continuation() {
             return Ok(None);
         }
@@ -620,16 +513,12 @@ impl GoalDriver {
         )?;
         let message =
             create_goal_context_message(&self.state, GoalContextKind::Continuation, &[]).ok();
-        // The mint is owed to the calling surface until it admits the turn; a rollback un-mints it.
         if message.is_some() {
             self.mark_continuation_pending();
         }
         Ok(message)
     }
 
-    /// Defer the continuation while descendant RLM work is unsettled: the
-    /// natural turn end arms it, descendant settlement delivers it
-    /// ([`GoalDriver::take_owed_continuation`]).
     pub fn mark_continuation_owed(&mut self) {
         if self.pending_continuation() {
             return;
@@ -642,9 +531,6 @@ impl GoalDriver {
         self.owed_continuation_for_rlm_work
     }
 
-    /// Deliver the owed continuation once, consuming one slot: an inactive
-    /// goal drops the deferral, a live one mints; a failed mint restores it.
-    ///
     /// # Errors
     ///
     /// Returns the mint error of the owed continuation.
@@ -663,8 +549,6 @@ impl GoalDriver {
         self.owed_continuation_for_rlm_work = false;
         match self.next_continuation_message(session, last_turn) {
             Ok(None) => {
-                // A refusal drops the deferral for an inactive goal; a live
-                // goal in backoff keeps it, so a later boundary still delivers.
                 if self.state.status == GoalStatus::Active {
                     self.owed_continuation_for_rlm_work = true;
                 }
@@ -678,38 +562,27 @@ impl GoalDriver {
         }
     }
 
-    /// The surface admitted the minted continuation: the pending guard
-    /// releases, so the next boundary may mint again.
     pub fn continuation_consumed(&mut self) {
         self.pending_continuation
             .store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Whether a minted continuation is still waiting for its surface's
-    /// admission (the pending-never-re-arms guard).
     #[must_use]
     pub fn pending_continuation(&self) -> bool {
         self.pending_continuation
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// The pending guard's lock-free handle: admission surfaces that cannot
-    /// take the async driver lock release the guard through it.
     #[must_use]
     pub fn pending_continuation_handle(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
         std::sync::Arc::clone(&self.pending_continuation)
     }
 
-    /// Arm the pending guard: one minted continuation is owed to the
-    /// calling surface until it admits the turn.
     fn mark_continuation_pending(&mut self) {
         self.pending_continuation
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Roll back one just-minted continuation: the next boundary
-    /// re-mints instead of double-counting.
-    ///
     /// # Errors
     ///
     /// Returns an error when the rolled-back goal state cannot be persisted.
@@ -718,7 +591,6 @@ impl GoalDriver {
         session: &mut SessionManager,
     ) -> anyhow::Result<()> {
         if self.state.continuations_used == 0 {
-            // The rolled-back mint never reaches a turn: the pending guard releases with the slot.
             self.continuation_consumed();
             return Ok(());
         }
@@ -729,32 +601,22 @@ impl GoalDriver {
                 ..self.state.clone()
             },
         );
-        // The pending guard releases on both outcomes. The CALLER must drop
-        // the re-owe on that failure: the slot stays spent.
         self.continuation_consumed();
         rolled_back
     }
 
-    /// The current consecutive-no-output-turn streak; the in-module
-    /// tests read it directly.
     #[cfg(test)]
     #[must_use]
     pub fn no_progress_streak(&self) -> u32 {
         self.no_progress_streak
     }
 
-    /// The armed backoff window's deadline, when the goal is Active and the
-    /// window is open: the daemon's boundary sites schedule a wake here.
     #[must_use]
     pub fn backoff_wake_at(&self) -> Option<u64> {
         let until = self.no_progress_backoff_until_ms;
         (self.state.status == GoalStatus::Active && until > now_millis()).then_some(until)
     }
 
-    /// Take the armed backoff window's deadline: the print surface's settled
-    /// boundary reads it after its run, so an overdue window still yields
-    /// (the caller's sleep saturates to zero) and the take consumes it —
-    /// one wake per strike.
     #[must_use]
     pub fn take_backoff_wake_at(&mut self) -> Option<u64> {
         let until = self.no_progress_backoff_until_ms;

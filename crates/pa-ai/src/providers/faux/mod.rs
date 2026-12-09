@@ -1,7 +1,3 @@
-//! Faux provider: deterministic in-process responses for tests and tooling: usage estimation,
-//! per-session prompt-cache simulation, token-paced streaming with aborts, and queued response
-//! factories.
-
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
@@ -36,7 +32,6 @@ fn default_usage() -> Usage {
     Usage::default()
 }
 
-/// Model definition accepted by `register_faux_provider`.
 #[derive(Debug, Clone, Default)]
 pub struct FauxModelDefinition {
     pub id: String,
@@ -85,7 +80,6 @@ fn normalize_faux_assistant_content(content: &str) -> Vec<AssistantContent> {
     vec![faux_text(content)]
 }
 
-/// Build a faux assistant message from plain text (TS `fauxAssistantMessage` string overload).
 #[must_use]
 pub fn faux_assistant_text_message(
     text: &str,
@@ -94,7 +88,6 @@ pub fn faux_assistant_text_message(
     faux_assistant_message(normalize_faux_assistant_content(text), options)
 }
 
-/// Build a faux assistant message.
 pub fn faux_assistant_message(
     content: Vec<AssistantContent>,
     options: FauxAssistantMessageOptions,
@@ -124,7 +117,6 @@ pub struct FauxAssistantMessageOptions {
     pub timestamp: Option<u64>,
 }
 
-/// Response step: a fixed message or a factory computing one per call.
 pub type FauxResponseFactory = Arc<
     dyn Fn(&Context, Option<&StreamOptions>, u64, &Model) -> Result<AssistantMessage, String>
         + Send
@@ -132,11 +124,9 @@ pub type FauxResponseFactory = Arc<
 >;
 
 #[derive(Clone)]
-#[allow(clippy::large_enum_variant)] // the TS shape is a tagged union of the same payloads
+#[allow(clippy::large_enum_variant)]
 pub enum FauxResponseStep {
     Message(AssistantMessage),
-    /// A message whose stream starts after `delay_ms` (harness pacing: the delay holds the request
-    /// in flight so harnesses can capture mid-turn states).
     Delayed {
         message: AssistantMessage,
         delay_ms: u64,
@@ -144,7 +134,6 @@ pub enum FauxResponseStep {
     Factory(FauxResponseFactory),
 }
 
-/// Registration handle returned by `register_faux_provider`.
 pub struct FauxProviderRegistration {
     pub api: String,
     pub models: Vec<Model>,
@@ -158,22 +147,11 @@ struct FauxSharedState {
     received_api_keys: Mutex<Vec<Option<String>>>,
     pending: Mutex<Vec<FauxResponseStep>>,
     prompt_cache: Mutex<HashMap<String, String>>,
-    /// The last served step, recorded on every serve: an exhausted queue re-serves it in
-    /// repeat-last mode, even one switched on after serving. Verification harness only.
     last_served: Mutex<Option<FauxResponseStep>>,
-    /// Repeat-last mode (verification harness only): `false` by default — the finite queue and its
-    /// exhaustion error are the response-budget contract harnesses script against.
     repeat_last_response: std::sync::atomic::AtomicBool,
 }
 
 impl FauxSharedState {
-    /// The next scripted step: the queued front, or — in repeat-last mode — the last served step
-    /// once the queue ran dry, or `None` (the caller's exhaustion error). The dequeue and the
-    /// last-served publish share one hold of the pending `Mutex`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the pending or last-served `Mutex` is poisoned.
     fn next_step(&self) -> Option<FauxResponseStep> {
         let repeat = self
             .repeat_last_response
@@ -191,13 +169,11 @@ impl FauxSharedState {
 }
 
 impl FauxProviderRegistration {
-    /// Default (first) model.
     #[must_use]
     pub fn get_model(&self) -> Model {
         self.models[0].clone()
     }
 
-    /// Look up a model by id.
     #[must_use]
     pub fn get_model_by_id(&self, model_id: &str) -> Option<Model> {
         self.models
@@ -255,25 +231,18 @@ impl FauxProviderRegistration {
         self.state.pending.lock().unwrap().len()
     }
 
-    /// Switch the registration into repeat-last mode: once the queued responses run out, the
-    /// provider serves the last response again on every further call instead of erroring.
-    /// Verification harness only (`register_faux_provider_from_script`, the `repeatLastResponse`
-    /// script key). The default stays `false`: the finite queue and its exhaustion error are the
-    /// response-budget contract.
     pub fn set_repeat_last_response(&self, repeat: bool) {
         self.state
             .repeat_last_response
             .store(repeat, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Unregister the provider from the api registry.
     pub fn unregister(&self) {
         unregister_api_providers(&self.source_id);
     }
 }
 
 fn estimate_tokens(text: &str) -> u64 {
-    // The faux token estimate is f64 math by design (chars/4, rounded up); ceil() makes it integral and non-negative.
     #[allow(
         clippy::cast_precision_loss,
         clippy::cast_possible_truncation,
@@ -463,9 +432,6 @@ fn clone_message(
     cloned.api = api.to_string();
     cloned.provider = provider.to_string();
     cloned.model = model_id.to_string();
-    // The served message is produced at serve time — a real provider stamps its assistant messages
-    // when the stream starts, while a scripted template carries its parse-time stamp; the `delayMs`
-    // pacing resolves before this, so a delayed response lands post-delay.
     cloned.timestamp = now_ms();
     cloned
 }
@@ -504,7 +470,6 @@ fn create_aborted_message(partial: &AssistantMessage) -> AssistantMessage {
 async fn schedule_chunk(chunk: &str, tokens_per_second: Option<f64>) {
     if let Some(rate) = tokens_per_second {
         if rate > 0.0 {
-            // The streaming rate delay is f64 math (tokens / rate -> ms); Duration's unit is u64 ms.
             #[allow(clippy::cast_precision_loss)]
             let delay_ms = (estimate_tokens(chunk) as f64 / rate) * 1000.0;
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -708,7 +673,6 @@ pub struct RegisterFauxProviderOptions {
     pub token_size_max: Option<usize>,
 }
 
-/// Register a faux provider and return its handle.
 #[must_use]
 // Long by design: mirrors the provider's stream shape.
 #[allow(clippy::too_many_lines)]
@@ -798,9 +762,6 @@ pub fn register_faux_provider(options: RegisterFauxProviderOptions) -> FauxProvi
 
                 let resolved = match step {
                     FauxResponseStep::Message(message) => Ok(message),
-                    // The harness pacing delay holds the stream closed before the first delta so
-                    // in-flight states (loaders, spinners) stay visible; the token races the hold,
-                    // so a mid-wait abort cancels the request like the real transport.
                     FauxResponseStep::Delayed { message, delay_ms } => {
                         if delay_ms > 0 {
                             let hold =
@@ -817,8 +778,6 @@ pub fn register_faux_provider(options: RegisterFauxProviderOptions) -> FauxProvi
                                 false
                             };
                             if cancelled {
-                                // The real providers' abort path: the request dies mid-flight, the
-                                // stream settles on the aborted message.
                                 let mut partial = message.clone();
                                 partial.content = Vec::new();
                                 let aborted = create_aborted_message(&partial);

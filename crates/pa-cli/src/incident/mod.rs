@@ -1,9 +1,3 @@
-//! `prime-agent incident`: reconstructs what the daemon did during a time
-//! window from its diagnostic logs (the shared classifier lives in
-//! `pa_types::incident`). The primary source is the shared structured log
-//! (`~/.prime/agent/logs/agent.jsonl` plus its `.old` rotation); when it is
-//! missing, empty, or unreadable, the newest per-daemon log is the fallback.
-
 pub(crate) mod report;
 pub(crate) mod time;
 
@@ -14,7 +8,6 @@ use pa_types::incident::{
 };
 use std::path::{Path, PathBuf};
 
-/// The default `--since` is 24 hours ago.
 const DEFAULT_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -24,7 +17,6 @@ pub(crate) struct IncidentCommandOptions {
     pub(crate) session: Option<String>,
 }
 
-/// A usage error carrying the operator-facing message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct IncidentUsageError(pub(crate) String);
 
@@ -42,8 +34,6 @@ pub(crate) struct IncidentWindow {
     pub(crate) until_ms: i64,
 }
 
-/// Parse `incident [--since <time>] [--until <time>] [--session <id>]` arguments.
-///
 /// # Errors
 ///
 /// Returns [`IncidentUsageError`] for an unknown option or a missing/empty value.
@@ -94,8 +84,6 @@ pub(crate) fn parse_incident_options(
     Ok(options)
 }
 
-/// Resolve `--since`/`--until` (default: last 24h until now) (TS `resolveIncidentWindow`).
-///
 /// # Errors
 ///
 /// Returns [`IncidentUsageError`] for a bad bound or an unordered window.
@@ -128,9 +116,7 @@ pub(crate) struct IncidentLogSource {
 }
 
 enum IncidentLogFileKind {
-    /// `agent.jsonl` (and its `.old` rotation): one JSON object per line.
     Jsonl,
-    /// A per-daemon log: `[<ISO>] supervisor: <msg>` plain-text lines.
     Daemon,
 }
 
@@ -138,8 +124,6 @@ fn incident_logs_dir() -> PathBuf {
     get_agent_dir().join("logs")
 }
 
-/// Read the daemon logs: agent.jsonl (plus its `.old` rotation) when it yields
-/// entries, otherwise the newest per-daemon log (rotated generations excluded).
 pub(crate) fn read_incident_log_entries() -> IncidentLogSource {
     let logs_dir = incident_logs_dir();
     let agent_log_path = logs_dir.join("agent.jsonl");
@@ -153,8 +137,6 @@ pub(crate) fn read_incident_log_entries() -> IncidentLogSource {
     if !structured.entries.is_empty() {
         return structured;
     }
-    // agent.jsonl is missing, empty, or unreadable: fall back to the
-    // newest per-daemon log. Window filtering happens later.
     let Some(fallback_path) = newest_daemon_log_path(&logs_dir) else {
         return structured;
     };
@@ -166,15 +148,11 @@ pub(crate) fn read_incident_log_entries() -> IncidentLogSource {
     }
 }
 
-/// Scan every non-empty line of the files; unreadable files are skipped
-/// whole.
 fn scan_incident_log_files(files: &[(PathBuf, IncidentLogFileKind)]) -> IncidentLogSource {
     let mut entries: Vec<IncidentLogEntry> = Vec::new();
     let mut scanned_count = 0;
     let mut skipped_count = 0;
     for (path, kind) in files {
-        // A torn multi-byte write at the live log's tail must not cost the whole scan:
-        // decode lossily and let the torn line itself fail the parse.
         let Ok(bytes) = std::fs::read(path) else {
             continue;
         };
@@ -206,8 +184,6 @@ fn scan_incident_log_files(files: &[(PathBuf, IncidentLogFileKind)]) -> Incident
     }
 }
 
-/// The newest per-daemon log file in the logs directory, skipping non-file
-/// entries (a matching directory would hide older valid logs).
 fn newest_daemon_log_path(logs_dir: &Path) -> Option<PathBuf> {
     let names = std::fs::read_dir(logs_dir).ok()?;
     let mut candidates: Vec<(PathBuf, i128)> = Vec::new();
@@ -221,7 +197,6 @@ fn newest_daemon_log_path(logs_dir: &Path) -> Option<PathBuf> {
         }
         let path = logs_dir.join(&file_name);
         let Ok(stat) = std::fs::metadata(&path) else {
-            // Lost a race with log rotation or permissions; skip it.
             continue;
         };
         if !stat.is_file() {
@@ -236,8 +211,6 @@ fn newest_daemon_log_path(logs_dir: &Path) -> Option<PathBuf> {
     candidates.first().map(|(path, _)| path.clone())
 }
 
-/// `<socket basename>.<hash8>.log`: the socket basename itself may lack `.sock`
-/// for custom sockets and Windows named pipes.
 fn is_daemon_log_file_name(name: &str) -> bool {
     let Some(stem) = name.strip_suffix(".log") else {
         return false;
@@ -250,7 +223,6 @@ fn is_daemon_log_file_name(name: &str) -> bool {
     hash.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) && bytes[bytes.len() - 9] == b'.'
 }
 
-/// The file's mtime in milliseconds; pre-epoch mtimes sort as negative.
 fn mtime_ms(stat: &std::fs::Metadata) -> Option<i128> {
     let modified = stat.modified().ok()?;
     Some(match modified.duration_since(std::time::UNIX_EPOCH) {
@@ -259,8 +231,6 @@ fn mtime_ms(stat: &std::fs::Metadata) -> Option<i128> {
     })
 }
 
-/// The report text for the resolved window, or `None` when no daemon logs exist.
-///
 /// # Errors
 ///
 /// Returns [`IncidentUsageError`] when no window was passed and the options
@@ -292,10 +262,6 @@ pub(crate) fn incident_report_text(
     Ok(Some(report.text))
 }
 
-/// Entry point for `prime-agent incident`; prints the timeline (or the
-/// missing-logs message) to stdout. A passed-back window resolves relative
-/// `HH:MM` bounds exactly once.
-///
 /// # Errors
 ///
 /// Returns [`IncidentUsageError`] when the window must be resolved here and
@@ -363,7 +329,7 @@ mod tests {
 
     #[test]
     fn resolves_the_default_window_and_rejects_unordered_bounds() {
-        let now_ms = 1_789_597_800_000i64; // 2026-09-16T22:30:00Z
+        let now_ms = 1_789_597_800_000i64;
         let window = resolve_incident_window(&IncidentCommandOptions::default(), now_ms)
             .expect("the default window");
         assert_eq!(
@@ -390,14 +356,11 @@ mod tests {
     fn daemon_log_file_names_match_the_hash_suffix() {
         assert!(is_daemon_log_file_name("daemon.sock.98ed5cb2.log"));
         assert!(is_daemon_log_file_name("old-sock.a1b2c3d4.log"));
-        // A custom socket basename without `.sock`.
         assert!(is_daemon_log_file_name("prime-daemon.a1b2c3d4.log"));
         assert!(!is_daemon_log_file_name("agent.jsonl"));
         assert!(!is_daemon_log_file_name("agent.jsonl.old"));
         assert!(!is_daemon_log_file_name("daemon.sock.log"));
         assert!(!is_daemon_log_file_name("daemon.sock.98ED5CB2.log"));
-        // The TS pattern needs only `.` + 8 hex before `.log`, so a bare
-        // hash-only name matches too.
         assert!(is_daemon_log_file_name(".98ed5cb2.log"));
     }
 }

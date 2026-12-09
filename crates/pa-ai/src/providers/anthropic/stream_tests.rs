@@ -1,6 +1,3 @@
-//! Characterization tests for the Anthropic SSE stream, replayed through a
-//! local in-process SSE server.
-
 use serde_json::{json, Map};
 
 use crate::event_stream::AssistantMessageEventExt;
@@ -11,7 +8,7 @@ use crate::types::{
 };
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // one inline SSE script plus a whole-value snapshot of every event
+#[allow(clippy::too_many_lines)]
 async fn stream_events_snapshot_current_content() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -144,9 +141,6 @@ data: {"type":"message_stop"}"#,
     );
 }
 
-/// Serve one SSE script for the provider's messages POST and hand the
-/// captured request head back to the caller (the one-request mock-server
-/// harness above, plus the capture).
 async fn serve_sse_capturing_head(
     sse: String,
 ) -> (std::net::SocketAddr, tokio::sync::oneshot::Receiver<String>) {
@@ -178,24 +172,18 @@ async fn serve_sse_capturing_head(
     (addr, head_rx)
 }
 
-/// The values of one wire header, case-insensitive on the name (HTTP/1.1
-/// headers are case-insensitive; a duplicated header shows up twice).
 fn wire_header_values(head: &str, name: &str) -> Vec<String> {
     head.lines()
-        .skip(1) // the request line: POST /v1/messages HTTP/1.1
+        .skip(1)
         .filter_map(|line| line.split_once(':'))
         .filter(|(key, _)| key.trim().eq_ignore_ascii_case(name))
         .map(|(_, value)| value.trim().to_string())
         .collect()
 }
 
-/// Stream the provider against the mock to completion and return the
-/// request head it put on the wire.
 async fn stream_capture_head(
     options_headers: Option<std::collections::HashMap<String, String>>,
 ) -> String {
-    // The known-green SSE script from the snapshot pin above: a thinking
-    // block, a tool call, the delta and stop events.
     let mut sse = [
         r#"event: message_start
 data: {"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":1,"output_tokens":2}}}"#,
@@ -254,10 +242,6 @@ data: {"type":"message_stop"}"#,
         .to_string()
 }
 
-/// Discussion #4453: `message_start` reports the usage counters inside `message.usage` (never flat
-/// on `message`), and a later `message_delta` that only repeats `output_tokens` must not lose the
-/// startup input and cache counts. The SSE script is Anthropic's documented basic streaming
-/// example, extended with startup cache counts.
 #[tokio::test]
 async fn message_start_usage_is_read_from_message_usage() {
     let mut sse = [
@@ -282,7 +266,6 @@ data: {"type":"message_stop"}"#,
         ),
         (25, 15, 100, 200, 340)
     );
-    // Configured rates ($3/M input, $15/M output, $0.30/M cache read, $3.75/M cache write).
     assert!((usage.cost.input.as_f64() - 0.000_075).abs() < 1e-12);
     assert!((usage.cost.output.as_f64() - 0.000_225).abs() < 1e-12);
     assert!((usage.cost.cache_read.as_f64() - 0.000_03).abs() < 1e-12);
@@ -290,9 +273,6 @@ data: {"type":"message_stop"}"#,
     assert!((usage.cost.total.as_f64() - 0.001_08).abs() < 1e-12);
 }
 
-/// Discussion #4453: the `cache_creation` 5m/1h breakdown is nested inside `message.usage` too.
-/// With cache retention on and standard Anthropic cache pricing, the split blends the cache-write
-/// rate applied to `cache_creation_input_tokens`.
 #[tokio::test]
 async fn message_start_cache_creation_breakdown_blends_write_rate() {
     let mut sse = [
@@ -314,7 +294,6 @@ data: {"type":"message_stop"}"#,
         ),
         (2048, 503, 1800, 248)
     );
-    // Blended write rate: $3/M * (148 * 1.25 + 100 * 2) / 248 = $4.657258.../M on 248 tokens.
     let blended_write = 3.0 * (148.0 * 1.25 + 100.0 * 2.0) / 248.0;
     assert!(
         (usage.cost.cache_write.as_f64() - 248.0 * blended_write / 1_000_000.0).abs() < 1e-12,
@@ -324,7 +303,6 @@ data: {"type":"message_stop"}"#,
     assert!((usage.cost.total.as_f64() - 0.015_384).abs() < 1e-9);
 }
 
-/// Stream one SSE script against a priced Claude model to completion and return the final usage.
 async fn stream_final_usage(sse: String, cache_retention: Option<CacheRetention>) -> Usage {
     let (addr, _head_rx) = serve_sse_capturing_head(sse).await;
     let model: Model = serde_json::from_value(json!({
@@ -355,8 +333,6 @@ async fn stream_final_usage(sse: String, cache_retention: Option<CacheRetention>
     }
     final_usage.expect("at least one event")
 }
-/// The messages POST carries exactly one `content-type: application/json`
-/// label; a strict anthropic-compatible frontend 400s without it.
 #[tokio::test]
 async fn wire_carries_one_content_type_application_json() {
     let head = stream_capture_head(None).await;
@@ -367,9 +343,6 @@ async fn wire_carries_one_content_type_application_json() {
     );
 }
 
-/// A caller-configured content-type (stream-options headers) still wins:
-/// the transport stamps its label only when the caller did not provide
-/// one, and it never duplicates the header.
 #[tokio::test]
 async fn wire_caller_content_type_override_wins() {
     let headers = std::collections::HashMap::from([(

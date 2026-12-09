@@ -1,6 +1,3 @@
-//! `prime-agent config`: the resource-configuration view — resolve session
-//! resources, report settings errors, then open the interactive selector.
-
 use std::path::PathBuf;
 
 use pa_core::packages::{resource_config, PackageManager};
@@ -10,8 +7,6 @@ use pa_tui::config_selector::{
 };
 use pa_tui::keybindings::KeybindingsManager;
 
-/// Run the config command. Returns the process exit code; exits 0
-/// after the view closes (Esc) or immediately on Ctrl+C.
 pub fn run() -> i32 {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let agent_dir = crate::config::get_agent_dir();
@@ -34,7 +29,6 @@ pub fn run() -> i32 {
         eprintln!("Warning: {warning}");
     }
     let theme = loaded_theme.theme;
-    // The config selector navigates with the user's effective bindings.
     let keybindings = KeybindingsManager::create(&agent_dir);
     let options = ConfigSelectorOptions::new(theme, keybindings);
     let mut toggle_settings = SettingsManager::create(&cwd, &agent_dir);
@@ -57,8 +51,6 @@ pub fn run() -> i32 {
     }
 }
 
-/// Flatten the resource groups into selector rows; item rows carry their
-/// index in the parallel item vector as the caller's identity key.
 fn selector_rows(
     groups: &[resource_config::ResourceGroup],
 ) -> (Vec<SelectorRow>, Vec<resource_config::ResourceItem>) {

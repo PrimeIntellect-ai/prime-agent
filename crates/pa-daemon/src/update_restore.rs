@@ -1,9 +1,3 @@
-//! Boot sweep + roster restore + the dormant scheduled-jobs report (spec §6):
-//! the durable truth rehydrates from recovery journals and session files.
-//!
-//! THE NO-AUTO-RESUME CONTRACT: a boot never creates a worker the user did
-//! not ask for; due heartbeats stay dormant (restore never fails the boot).
-
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
@@ -22,34 +16,22 @@ use crate::backpressure::RouteAdmission;
 use crate::registry::ResidentWorker;
 use crate::supervisor::Supervisor;
 
-/// The client id the supervisor uses for roster-row creates.
 pub(crate) const UPDATE_RESTORE_CLIENT_ID: &str = "update-restore";
 
-/// TS `UPDATE_RESTART_CONTINUATION_PROMPT`, verbatim (spec §10.5).
 pub(crate) const UPDATE_RESTART_CONTINUATION_PROMPT: &str = "Prime Agent restarted after an update. Continue the interrupted task from the saved transcript and restored tool/kernel state. Inspect current state before retrying commands when needed.";
 
-/// How long a client attach queues behind an in-flight restore pass (spec §10.4).
 const RESTORE_ATTACH_WAIT_MS: u64 = 120_000;
 
-// Shared restore state (hello contract, status RPC, queued attaches)
-
-/// One roster row's settle outcome, for attach queuing (spec §10.4).
 #[derive(Debug, Clone)]
 struct RestoreTarget {
     active_session_id: String,
     session_file: String,
-    /// The row's session name: `SessionRegistry::resolve` accepts name selectors.
     name: Option<String>,
-    /// The row needs the TS-parity continuation treatment (§10.5): an
-    /// early settle must not wake its waiters ahead of the prompt.
     needs_continuation: bool,
-    /// Set the moment the pass finishes this row (or adoption brings the worker up).
     settled: bool,
     failure: Option<String>,
 }
 
-/// The supervisor's restore pass state (hello contract, `update_restore_status` RPC, attach queue):
-/// a brief `std` mutex, no awaits inside; waiters park on the notify.
 #[derive(Debug, Default)]
 pub(crate) struct RestoreProgress {
     update_id: Mutex<Option<UpdateId>>,
@@ -60,8 +42,6 @@ pub(crate) struct RestoreProgress {
 #[derive(Debug, Default)]
 struct RestoreInner {
     done: bool,
-    /// Bumped on every row settle: the per-row waiters' budget re-arms
-    /// while the pass keeps making progress.
     settled_generation: u64,
     targets: BTreeMap<String, RestoreTarget>,
     counts: UpdateStatusCounts,
@@ -73,8 +53,6 @@ impl RestoreProgress {
         Self::default()
     }
 
-    /// Record the boot's update identity before serving, and register
-    /// the roster rows: a mid-recovery reconnect queues behind its row (spec §10.4).
     pub(crate) fn begin(&self, roster: Option<&UpdateRoster>) {
         *self.update_id.lock().unwrap() = roster.map(|roster| roster.update_id.clone());
         if let Some(roster) = roster {
@@ -86,7 +64,6 @@ impl RestoreProgress {
         self.update_id.lock().unwrap().clone()
     }
 
-    /// The hello resume contract (spec §10.3).
     pub(crate) fn hello_resume(&self) -> DaemonUpdateResume {
         let state = self.state.lock().unwrap();
         DaemonUpdateResume {
@@ -95,7 +72,6 @@ impl RestoreProgress {
         }
     }
 
-    /// Register the roster rows the restore pass will settle.
     fn register_targets(&self, roster: &UpdateRoster) {
         let mut state = self.state.lock().unwrap();
         for row in &roster.sessions {
@@ -118,8 +94,6 @@ impl RestoreProgress {
         }
     }
 
-    /// Record one row's settle outcome the moment the recovery finishes
-    /// it: the row's waiters wake immediately. Idempotent.
     pub(crate) fn settle_target(&self, selector: &str, failure: Option<String>) {
         {
             let mut state = self.state.lock().unwrap();
@@ -136,9 +110,6 @@ impl RestoreProgress {
         self.notify.notify_waiters();
     }
 
-    /// Settle a row an adoption or live (re-)registration brought up, not
-    /// the pass itself; a row pending its continuation treatment (§10.5)
-    /// stays queued — the skip still bumps the generation.
     pub(crate) fn settle_adopted(&self, selector: &str) {
         {
             let mut state = self.state.lock().unwrap();
@@ -158,7 +129,6 @@ impl RestoreProgress {
         self.notify.notify_waiters();
     }
 
-    /// Mark the pass settled: per-row outcomes, counts, and the waiters' wakeup. Idempotent.
     fn settle(&self, counts: UpdateStatusCounts, failures: Vec<UpdateStatusFailure>) {
         {
             let mut state = self.state.lock().unwrap();
@@ -183,7 +153,6 @@ impl RestoreProgress {
         self.notify.notify_waiters();
     }
 
-    /// One row's failure message once settled, if any (spec §10.4).
     fn settled_failure(&self, selector: &str) -> Option<(String, String)> {
         let state = self.state.lock().unwrap();
         let target = restore_target(&state.targets, selector)?;
@@ -193,16 +162,11 @@ impl RestoreProgress {
             .map(|message| (target.session_file.clone(), message.clone()))
     }
 
-    /// Whether an in-flight pass owns the selector: any roster row the
-    /// registry-shaped selector resolves to.
     fn owns_target(&self, selector: &str) -> bool {
         let state = self.state.lock().unwrap();
         !state.done && restore_target(&state.targets, selector).is_some()
     }
 
-    /// Wait for one target's settle outcome, not the whole pass (spec
-    /// §10.4). The deadline bounds the queue's quiet time: every settle
-    /// progress re-arms it, so a wedged pass cannot hold a client.
     async fn wait_for_settle_target(&self, selector: &str) {
         let quiet = std::time::Duration::from_millis(RESTORE_ATTACH_WAIT_MS.max(1));
         let (mut last_generation, mut deadline) = {
@@ -213,8 +177,6 @@ impl RestoreProgress {
             )
         };
         loop {
-            // Register interest before re-checking: a settle that runs
-            // between the check and the registration must still wake us.
             let notified = self.notify.notified();
             let (settled, generation) = {
                 let state = self.state.lock().unwrap();
@@ -243,8 +205,6 @@ impl RestoreProgress {
     }
 }
 
-/// Whether one target answers the registry-shaped selector (the durable
-/// id is the map key, checked first) — the same shapes `SessionRegistry::resolve` accepts.
 fn matches_selector(target: &RestoreTarget, selector: &str) -> bool {
     if target.active_session_id == selector {
         return true;
@@ -264,8 +224,6 @@ fn matches_selector(target: &RestoreTarget, selector: &str) -> bool {
         .is_some_and(|name| !name.is_empty() && name == selector)
 }
 
-/// The map key a selector addresses: the exact durable id, or the key
-/// of the single row the selector matches (ambiguous matches nothing).
 fn restore_target_key(targets: &BTreeMap<String, RestoreTarget>, selector: &str) -> Option<String> {
     if targets.contains_key(selector) {
         return Some(selector.to_string());
@@ -277,8 +235,6 @@ fn restore_target_key(targets: &BTreeMap<String, RestoreTarget>, selector: &str)
     matches.next().is_none().then(|| key.clone())
 }
 
-/// The roster row a selector addresses: any selector shape the registry
-/// accepts, resolved to exactly one row.
 fn restore_target<'a>(
     targets: &'a BTreeMap<String, RestoreTarget>,
     selector: &str,
@@ -286,7 +242,6 @@ fn restore_target<'a>(
     restore_target_key(targets, selector).and_then(|key| targets.get(&key))
 }
 
-/// The mutable counterpart of [`restore_target`].
 fn restore_target_mut<'a>(
     targets: &'a mut BTreeMap<String, RestoreTarget>,
     selector: &str,
@@ -294,18 +249,11 @@ fn restore_target_mut<'a>(
     restore_target_key(targets, selector).and_then(|key| targets.get_mut(&key))
 }
 
-// Spec §6 step 1: the boot sweep
-
-/// Delete this socket's scratch directory and stale legacy names after consuming
-/// the roster env. Keep a TS manifest while its socket-bound prepare attempt is
-/// pending: an ordinary boot after a lost reply must not destroy recovery input.
-/// Flat TS status records remain available to callers waiting for their result.
 pub(crate) fn boot_sweep(agent_dir: &Path, socket_path: &Path) {
     let socket_hash = crate::paths::hash_key(&socket_path.to_string_lossy(), 64);
     let _ = std::fs::remove_dir_all(socket_update_dir(agent_dir, &socket_hash));
     let legacy_dir = legacy_update_restarts_dir(agent_dir);
     if legacy_dir.is_symlink() {
-        // Never walk a symlink while deleting scratch entries.
         let _ = std::fs::remove_file(&legacy_dir);
     } else if let Ok(entries) = std::fs::read_dir(&legacy_dir) {
         for entry in entries {
@@ -339,9 +287,6 @@ pub(crate) fn boot_sweep(agent_dir: &Path, socket_path: &Path) {
                     else {
                         return false;
                     };
-                    // Retain attempts for every socket, including older target versions.
-                    // The CLI owns full predecessor/freshness validation and removes the
-                    // attempt only after confirmed restoration or a safe prepare refusal.
                     crate::paths::hash_key(socket, 64) == key
                         && attempt["version"]
                             .as_str()
@@ -368,16 +313,11 @@ pub(crate) fn boot_sweep(agent_dir: &Path, socket_path: &Path) {
                 }
             }
         }
-        // Only remove an empty directory; pending sources keep their original paths.
         let _ = std::fs::remove_dir(&legacy_dir);
     }
     let _ = std::fs::remove_file(legacy_update_restart_status(agent_dir));
 }
 
-// Spec §6 step 2: consume the roster from the spawn env
-
-/// Read `PRIME_AGENT_UPDATE_ROSTER`: a coordinator-passed path, never
-/// discovered. `None` on a normal boot; a malformed roster never fails the boot (spec §9).
 pub(crate) fn consume_roster_env() -> Option<UpdateRoster> {
     let path = std::env::var(UPDATE_ROSTER_ENV).ok()?;
     let path = Path::new(&path);
@@ -403,10 +343,6 @@ pub(crate) fn consume_roster_env() -> Option<UpdateRoster> {
     }
 }
 
-// Spec §6 steps 2-3: the restore pass + the re-arm
-
-/// Order roster rows bottom-up (spec §8): deepest first so parents attach to existing children;
-/// subagents before top-level rows of equal depth; stable by session id otherwise.
 fn sort_rows_bottom_up(rows: &mut [&UpdateRosterSession]) {
     rows.sort_by(|a, b| {
         b.rlm_depth.cmp(&a.rlm_depth).then_with(|| {
@@ -418,10 +354,6 @@ fn sort_rows_bottom_up(rows: &mut [&UpdateRosterSession]) {
     });
 }
 
-/// The boot restore driver: run after the descriptor-adoption task
-/// settles, then walk Rust rows bottom-up (spec §8), or TS rows parent-first
-/// so their fresh active handles can be remapped. NOT-RUNNING
-/// sessions stay down; the dormant report runs AFTER the replay.
 pub(crate) async fn restore_pass(
     supervisor: &std::sync::Arc<Supervisor>,
     adoption: tokio::task::JoinHandle<()>,
@@ -528,14 +460,10 @@ pub(crate) async fn restore_pass(
             }
         }
     }
-    // The dormant report runs here, AFTER the replay: only the sessions that stayed down count.
     report_dormant_scheduled_jobs(supervisor).await;
     supervisor.restore.settle(counts, failures);
 }
 
-/// Replay the TS manifest, whose queues have no Rust recovery journal. The
-/// command boundary is injectable so regression tests exercise the same ordering
-/// and acknowledgement handling as the live supervisor route.
 async fn restore_legacy_session<F, Fut>(
     row: &UpdateRosterSession,
     origin: Option<&str>,
@@ -552,9 +480,6 @@ where
         .get("actions")
         .and_then(serde_json::Value::as_array);
     let has_actions = actions.is_some_and(|actions| !actions.is_empty());
-    // restore_actions wakes Rust's runner immediately. Hold its existing input
-    // pause across queue replay and continuation admission, including unrelated
-    // wakeups, so a follow-up cannot overtake the interrupted turn.
     let pause = if row.should_resume && has_actions {
         let response = route(
             "acquire_session_input_pause",
@@ -648,11 +573,7 @@ where
     }
     .await;
     if let Some(pause_id) = pause {
-        // A partial restore remains parked on failure, but release the temporary
-        // lease so the ordinary user resume action can recover the session.
         if outcome.is_err() {
-            // Best-effort abort: its failure must not skip the release below
-            // and leave the input pause held.
             match route("abort", json!({})).await {
                 Ok(response) if response.success => {}
                 Ok(response) => eprintln!(
@@ -680,8 +601,6 @@ where
     outcome
 }
 
-/// Re-create one roster row's session from the durable create command the roster captured (spec §8
-/// `runtime_config`): the supervisor's own create path, under the restore client id.
 async fn restore_session(
     supervisor: &std::sync::Arc<Supervisor>,
     roster: &UpdateRoster,
@@ -703,9 +622,6 @@ async fn restore_session(
         .context("the restored session did not register")
 }
 
-/// The roster row's create command. The durable create does not carry the telemetry
-/// opt-out; the row's worker launch env does, and a telemetry-disabled client can only
-/// reattach to a worker that kept it.
 fn restore_create_command(
     roster: &UpdateRoster,
     row: &UpdateRosterSession,
@@ -735,8 +651,6 @@ fn restore_create_command(
     serde_json::from_value(payload).context("rebuild the create command")
 }
 
-/// TS restores parent sessions first and substitutes their new active handles;
-/// omit an unavailable parent handle instead of retaining a dead TS handle.
 fn remap_legacy_parent(payload: &mut serde_json::Value, restored_ids: &BTreeMap<String, String>) {
     let Some(metadata) = payload
         .get_mut("runtimeMetadata")
@@ -755,8 +669,6 @@ fn remap_legacy_parent(payload: &mut serde_json::Value, restored_ids: &BTreeMap<
     }
 }
 
-/// The TS-parity continuation treatment (spec §10.5): a row mid-turn when the snapshot was taken
-/// gets the continuation prompt; a failed prompt is a resume failure, not a restore failure.
 async fn continuation_treatment(
     supervisor: &std::sync::Arc<Supervisor>,
     resident: &std::sync::Arc<ResidentWorker>,
@@ -767,7 +679,6 @@ async fn continuation_treatment(
         return;
     }
     if !row.in_flight.streaming {
-        // Queued work: the relaunch/create replay restored the lanes.
         counts.resumed += 1;
         return;
     }
@@ -794,8 +705,6 @@ async fn continuation_treatment(
     }
 }
 
-/// The boot's dormant-scheduled-jobs report (the no-auto-resume contract): report ACTIVE, DUE jobs
-/// whose session has no live worker — never wake them.
 async fn report_dormant_scheduled_jobs(supervisor: &std::sync::Arc<Supervisor>) {
     let jobs = crate::update_roster::scan_scheduled_jobs(&supervisor.options.agent_dir);
     let now = crate::util::now_ms();
@@ -816,7 +725,6 @@ async fn report_dormant_scheduled_jobs(supervisor: &std::sync::Arc<Supervisor>) 
     if dormant.is_empty() {
         return;
     }
-    // One log line per dormant job keeps the log greppable (job id + session file).
     for job in &dormant {
         supervisor.log_line(&format!(
             "scheduled job {} on {} is due but stays dormant: no session auto-boots on daemon start (resume the session to arm its schedule; the heartbeat catalog surfaces it)",
@@ -829,23 +737,14 @@ async fn report_dormant_scheduled_jobs(supervisor: &std::sync::Arc<Supervisor>) 
     ));
 }
 
-// Supervisor integration helpers
-
 impl Supervisor {
-    /// Spec §10.4: queue behind an in-flight restore pass that owns the
-    /// selector, then re-resolve or fail typed against the settled outcome.
     pub(crate) async fn await_restore_target(&self, selector: &str) {
         if !self.restore.owns_target(selector) {
-            // No pass is in flight, or the selector is not a roster row:
-            // an unrelated dead session must fail immediately.
             return;
         }
-        // Queue behind this session's own row only (spec §10.4).
         self.restore.wait_for_settle_target(selector).await;
     }
 
-    /// Spec §10.4: the settled per-row failure, as the typed attach
-    /// error with the session file path and the manual-resume hint.
     pub(crate) fn restore_failure_for(&self, selector: &str) -> Option<String> {
         self.restore
             .settled_failure(selector)
@@ -857,7 +756,6 @@ impl Supervisor {
             })
     }
 
-    /// The `update_restore_status` RPC body (the coordinator's `Restoring` report, spec §9).
     pub(crate) fn restore_status_body(&self) -> serde_json::Value {
         let state = self.restore.state.lock().unwrap();
         json!({
@@ -881,8 +779,6 @@ mod tests {
     use pa_types::daemon::update_flow::UpdateStatusCounts;
     use serde_json::Map;
 
-    /// A two-row roster (update `u-1`): row `a-1`, and row `durable-b`
-    /// whose session-file stem (`b-2`) differs from its durable id.
     fn two_row_roster() -> UpdateRoster {
         serde_json::from_value(serde_json::json!({
             "format_version": 1,
@@ -1130,8 +1026,6 @@ mod tests {
         })
         .await
         .unwrap_err();
-        // A failed abort must not skip the release: a leaked pause would leave
-        // the session unable to accept input.
         assert_eq!(
             calls,
             [
@@ -1244,8 +1138,6 @@ mod tests {
             restore_legacy_session(&row, None, "1.0.0", |command, payload| {
                 let worker = &worker;
                 async move {
-                    // Observe the real runner handling the restore wake before the
-                    // coordinator can admit its continuation. No sleeps or retries.
                     let parked = worker.idle_notify.notified();
                     tokio::pin!(parked);
                     parked.as_mut().enable();
@@ -1341,7 +1233,6 @@ mod tests {
         let hello = progress.hello_resume();
         assert!(hello.complete);
         assert_eq!(hello.update_id, Some(UpdateId::from("u-1".to_string())));
-        // Idempotent settle: a second settle never overwrites the first.
         progress.settle(UpdateStatusCounts::default(), Vec::new());
         assert!(progress.hello_resume().complete);
     }
@@ -1357,11 +1248,9 @@ mod tests {
         };
         let mut queued_a = waiter(&progress, "a-1");
         let mut queued_b = waiter(&progress, "durable-b");
-        // Neither row settled (the deadline, not this test's ticks, bounds the queue).
         let tick = std::time::Duration::from_millis(1);
         assert!(tokio::time::timeout(tick, &mut queued_a).await.is_err());
         assert!(tokio::time::timeout(tick, &mut queued_b).await.is_err());
-        // One row settles by its stem selector `b-2`: only that row's waiter wakes.
         progress.settle_target("b-2", None);
         assert!(tokio::time::timeout(tick, queued_b).await.is_ok());
         assert!(tokio::time::timeout(tick, &mut queued_a).await.is_err());
@@ -1374,7 +1263,6 @@ mod tests {
         let progress = RestoreProgress::new();
         progress.begin(Some(&two_row_roster()));
         progress.settle_target("durable-b", Some("worker create failed".to_string()));
-        // Every selector shape for the failed row resolves the failure.
         for selector in ["durable-b", "active-b", "b-2"] {
             let (file, message) = progress.settled_failure(selector).unwrap();
             assert_eq!(file, "/sessions/b-2.jsonl");
@@ -1388,15 +1276,12 @@ mod tests {
     fn registry_shaped_selectors_own_their_row_and_ambiguous_ones_own_nothing() {
         let progress = RestoreProgress::new();
         progress.begin(Some(&two_row_roster()));
-        // Every selector shape `SessionRegistry::resolve` accepts owns the
-        // row; the durable id is exact-key only.
         for selector in ["a-1", "active-a", "alpha", "ve-a", "IVEA", "b-2", "e-b"] {
             assert!(progress.owns_target(selector), "owns {selector}");
         }
         assert!(!progress.owns_target("unknown"));
         assert!(!progress.owns_target(""));
 
-        // An ambiguous selector owns nothing, like the registry.
         let mut roster = two_row_roster();
         roster.sessions[1].active_session_id = "xx-active-a".to_string();
         let ambiguous = RestoreProgress::new();
@@ -1424,12 +1309,10 @@ mod tests {
         let tick = std::time::Duration::from_millis(1);
         let mut queued_a = waiter(&progress, "a-1");
         let queued_b = waiter(&progress, "durable-b");
-        // The adoption settles skip the continuation row but settle the ordinary one.
         progress.settle_adopted("a-1");
         progress.settle_adopted("durable-b");
         assert!(tokio::time::timeout(tick, queued_b).await.is_ok());
         assert!(tokio::time::timeout(tick, &mut queued_a).await.is_err());
-        // The pass's own settle is unconditional.
         progress.settle_target("a-1", None);
         assert!(tokio::time::timeout(tick, queued_a).await.is_ok());
     }
@@ -1463,11 +1346,8 @@ mod tests {
         let mut queued_a = waiter(&progress, "a-1");
         let tick = std::time::Duration::from_millis(1);
         assert!(tokio::time::timeout(tick, &mut queued_a).await.is_err());
-        // Quiet for 110s, then an adoption brings a continuation row up:
-        // the skipped settle still counts as progress (re-arms the budget).
         tokio::time::advance(std::time::Duration::from_secs(110)).await;
         progress.settle_adopted("durable-b");
-        // Past the original deadline: only the re-arm keeps the waiter queued.
         tokio::time::advance(std::time::Duration::from_secs(30)).await;
         assert!(
             tokio::time::timeout(tick, &mut queued_a).await.is_err(),
@@ -1489,8 +1369,6 @@ mod tests {
         let mut queued_a = waiter(&progress, "a-1");
         let tick = std::time::Duration::from_millis(1);
         assert!(tokio::time::timeout(tick, &mut queued_a).await.is_err());
-        // Quiet for 110s (budget 120s), then one unrelated settle:
-        // the budget re-arms instead of expiring.
         tokio::time::advance(std::time::Duration::from_secs(110)).await;
         progress.settle_target("b-2", None);
         tokio::time::advance(std::time::Duration::from_secs(30)).await;
@@ -1506,7 +1384,6 @@ mod tests {
     #[test]
     fn settle_target_without_a_registered_pass_is_a_no_op() {
         let progress = RestoreProgress::new();
-        // No pass began: the settle must be a silent no-op.
         progress.settle_target("a-1", None);
         progress.settle_target("a-1", Some("never happens".to_string()));
         assert!(progress.settled_failure("a-1").is_none());
@@ -1648,7 +1525,6 @@ mod tests {
         std::fs::write(&checkpoint, "converted roster").unwrap();
         let stale = sources.join("unrelated.json");
         std::fs::write(&stale, "stale snapshot").unwrap();
-        // A marker at the wrong key cannot preserve an unrelated source.
         std::fs::copy(&attempts[0], recovery.join("unrelated.attempt.json")).unwrap();
         let malformed = sources.join("malformed.json");
         std::fs::write(&malformed, "stale snapshot").unwrap();
@@ -1673,8 +1549,6 @@ mod tests {
             "converted roster"
         );
 
-        // Successful coordinator adoption removes its attempt. A later boot can
-        // sweep that source without destroying another socket's pending recovery.
         std::fs::remove_file(&attempts[0]).unwrap();
         boot_sweep(&agent_dir, &socket);
         assert!(!manifests[0].exists());
@@ -1693,8 +1567,6 @@ mod tests {
 
     #[test]
     fn consume_roster_env_none_without_the_env() {
-        // NOTE: process env is global; this documents the None path only when no
-        // other test set the var.
         if std::env::var(UPDATE_ROSTER_ENV).is_err() {
             assert!(consume_roster_env().is_none());
         }

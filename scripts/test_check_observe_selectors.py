@@ -1,4 +1,3 @@
-"""Guard exact changed-surface receipts without running product binaries."""
 import ast
 import json
 import unittest

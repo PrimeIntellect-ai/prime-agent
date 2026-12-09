@@ -1,4 +1,3 @@
-//! Geometry uses the same wrapping traversal as painted Markdown rows.
 use super::{
     block_cache_key, code_rows, heading_spans, normalize_source, parse_blocks, render_inline,
     wrapped_span_count, Block, BlockKind, MarkdownBlockCache, MarkdownStyle,
@@ -66,12 +65,6 @@ pub(super) fn blank_after(next: Option<&Block>, exclude_lists: bool) -> bool {
     }
 }
 
-/// Count rows without collecting the painted rows; fenced code measures
-/// the same (highlighted) rows the paint wraps. A non-empty `cache`
-/// replays the block's painted rows: the count==paint invariant holds by
-/// construction (the cached rows ARE what the render emits for the same
-/// key). The cache is only read — a cold cache costs what
-/// [`markdown_row_count`] costs.
 pub(crate) fn markdown_row_count_tagged(
     text: &str,
     width: usize,
@@ -89,7 +82,6 @@ pub(crate) fn markdown_row_count_tagged(
     for (index, block) in blocks.iter().enumerate() {
         let next = blocks.get(index + 1);
         total += usize::from(block.sep_blank);
-        // The key build clones the block's lines, so an empty cache skips it.
         let cached = (!cache.0.is_empty())
             .then(|| {
                 block_cache_key(
@@ -149,7 +141,6 @@ pub(crate) fn markdown_row_count_tagged(
     total
 }
 
-/// The count-only callers' path: no cache, no replays.
 pub(crate) fn markdown_row_count(text: &str, width: usize, style: &MarkdownStyle) -> usize {
     markdown_row_count_tagged(text, width, style, "", &MarkdownBlockCache::default())
 }

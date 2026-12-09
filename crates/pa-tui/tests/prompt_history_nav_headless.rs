@@ -1,10 +1,3 @@
-//! Headless e2e for the prompt bar's up/down input-history recall (TS
-//! `packages/tui/src/components/editor.ts`'s `navigateHistory` behind
-//! `tui.editor.cursorUp`/`cursorDown`): Up walks the recalled prompts
-//! backward, Down walks them forward, and one Down past the newest returns
-//! to the draft. The compact dock coexists with the recall: the draft's
-//! own Down enters the dock in every session shape, and the Up that
-//! follows returns to the prompt before the next Up recalls.
 #![cfg(unix)]
 #![warn(clippy::allow_attributes_without_reason)]
 
@@ -20,8 +13,6 @@ use support::{
 };
 
 impl MockSupervisor {
-    /// Serve one connection: attach an empty session, list one heartbeat (selectable while no
-    /// subagents exist — the session shape that must not steal the prompt's Down).
     fn serve(self) {
         let (stream, _) = self.listener.accept().expect("accept");
         serve_connection(stream, &[], |writer, Request { id, kind, .. }| {
@@ -33,8 +24,6 @@ impl MockSupervisor {
                     write_json(writer, &attach_response(id, "recall session"));
                 }
                 "heartbeats_list" => {
-                    // One in-scope heartbeat row: the dock renders its heartbeats group, and that
-                    // group is selectable.
                     write_json(
                         writer,
                         &json!({
@@ -64,10 +53,6 @@ impl MockSupervisor {
                     );
                 }
                 "prompt" => {
-                    // An admitted prompt: the ack, then the turn's bookends (`turn_start` +
-                    // `turn_end`, no message rows — the transcript keeps nothing of the prompt).
-                    // The client marks the turn active on the ack and only `turn_end` clears it;
-                    // the harness's idle gate requires the turn settled.
                     write_json(
                         writer,
                         &json!({
@@ -88,7 +73,6 @@ impl MockSupervisor {
     }
 }
 
-/// Run a headless plan; the captured frames show the editor surface (the prompt box) and the dock.
 fn run_plan(steps: Vec<HeadlessStep>) -> Vec<String> {
     let outcome = run_headless(
         HeadlessPlan {
@@ -105,8 +89,6 @@ fn run_plan(steps: Vec<HeadlessStep>) -> Vec<String> {
     outcome.frames
 }
 
-/// Every step's condition wait must have been satisfied: a barrier that timed out renders its note
-/// naming the broken step.
 fn assert_no_barrier_timeouts(frames: &[String]) {
     let all = frames.join("\n");
     assert!(
@@ -115,8 +97,6 @@ fn assert_no_barrier_timeouts(frames: &[String]) {
     );
 }
 
-/// Submit one prompt through the typed path (`HeadlessStep::Submit` bypasses the editor and would
-/// leave the history empty), then hold until the prompt box renders empty again.
 fn submit(prompt: &str) -> Vec<HeadlessStep> {
     vec![
         HeadlessStep::Type(prompt.to_string()),
@@ -140,7 +120,6 @@ fn down() -> KeyEvent {
     KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)
 }
 
-/// Alt+A: the dock's own focus shortcut (`app.subagents.focus`).
 fn alt_a() -> KeyEvent {
     KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT)
 }
@@ -187,27 +166,17 @@ fn up_walks_backward_down_forward_and_the_draft_returns() {
     );
 }
 
-/// The draft's Down enters the dock in every session shape (the
-/// operator's 2026-10-01 consistency ruling — here one heartbeat and no
-/// subagents), and the recall stays one press away: the Up after that
-/// Down returns the focus to the prompt, and the next Up recalls.
 #[test]
 fn the_drafts_down_enters_the_dock_and_up_returns_before_the_recall() {
     let mut steps = Vec::new();
-    // The dock's heartbeats group is mounted before the walk starts: the
-    // frame carries its `◷ 1 heartbeat` row.
     steps.push(wait_render("heartbeat"));
     steps.extend(submit("first prompt"));
     steps.extend(submit("second prompt"));
     steps.push(HeadlessStep::Key(up()));
     steps.push(wait_render("second prompt"));
-    // The overshoot: Down back to the draft, then the draft's own Down —
-    // the press that enters the dock.
     steps.push(HeadlessStep::Key(down()));
     steps.push(wait_gone("second prompt"));
     steps.push(HeadlessStep::Key(down()));
-    // The first Up only leaves the dock, so the second Up recalls the
-    // NEWEST prompt (two recalls would have walked on to the older one).
     steps.push(HeadlessStep::Key(up()));
     steps.push(HeadlessStep::Key(up()));
     steps.push(wait_render("second prompt"));
@@ -221,23 +190,17 @@ fn the_drafts_down_enters_the_dock_and_up_returns_before_the_recall() {
     );
 }
 
-/// Coexistence: Down walks the expanded dock to the heartbeats row, and Escape closes the panel
-/// onto the dock's own item (the 2026-09-26 panel-exit ruling): the history recall works right
-/// after the round trip.
 #[test]
 fn alt_a_arrows_and_enter_still_open_the_dock_group_view_and_recall_survives_it() {
     let mut steps = Vec::new();
     steps.push(wait_render("heartbeat"));
     steps.extend(submit("first prompt"));
     steps.push(HeadlessStep::Key(alt_a()));
-    // The dock's focus starts on the subagents row; one Down steps to heartbeats.
     steps.push(HeadlessStep::Key(down()));
     steps.push(HeadlessStep::Key(enter()));
     steps.push(wait_render("Heartbeats"));
     steps.push(HeadlessStep::Key(escape()));
     steps.push(wait_gone("Heartbeats"));
-    // The panel's exit hands the keyboard focus to the dock's own Heartbeates item (the panel-exit
-    // ruling): the cancel Escape returns the editor, and only then the Up recalls the prompt.
     steps.push(HeadlessStep::Key(escape()));
     steps.push(HeadlessStep::Key(up()));
     steps.push(wait_render("first prompt"));

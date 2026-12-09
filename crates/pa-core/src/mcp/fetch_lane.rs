@@ -1,9 +1,3 @@
-//! The plugins service-catalog fetch lane: the background keep-warm for the `/mcp` view's remote
-//! catalog over pa-models' [`CatalogCache`] machinery; the reader.
-//!
-//! TS parity (sanctioned divergence): the TS `SERVICE_CATALOG` is compile-time baked —
-//! TS never fetches at runtime.
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -15,22 +9,17 @@ use pa_models::CATALOG_REFRESH_INTERVAL_MS;
 use super::catalog_schema::{parse_plugins_catalog, PluginsCatalog};
 use super::remote_source::PLUGINS_CACHE_FILE;
 
-/// The plugins-catalog parse seam for the generic cache: the fetched payload parses through the
-/// same fail-closed validator the reader uses.
 fn plugins_parse(payload: &serde_json::Value, _scope: &str) -> Result<PluginsCatalog, String> {
     let bytes = serde_json::to_vec(payload).map_err(|error| format!("payload encode: {error}"))?;
     parse_plugins_catalog(&bytes)
 }
 
-/// One plugins-catalog cache: the generic cache plus the per-instance hourly-loop guard (the models
-/// chain guards its loop the same way, so one loop runs per agent dir).
 struct PluginsCatalogCache {
     cache: CatalogCache<PluginsCatalog>,
     hourly_loop: OnceLock<()>,
 }
 
 impl PluginsCatalogCache {
-    /// A cache writing `cache_path`, fetched from `url`.
     fn at_url(url: &str, cache_path: PathBuf) -> Self {
         Self {
             cache: CatalogCache::new(
@@ -44,7 +33,6 @@ impl PluginsCatalogCache {
     }
 }
 
-/// The process-shared plugins-catalog caches, keyed by the cache path.
 type SharedCaches = HashMap<PathBuf, Arc<PluginsCatalogCache>>;
 
 fn shared() -> &'static Mutex<SharedCaches> {
@@ -52,8 +40,6 @@ fn shared() -> &'static Mutex<SharedCaches> {
     SHARED.get_or_init(Default::default)
 }
 
-/// The process-shared plugins-catalog cache for `agent_dir`: one cache per agent dir, so the
-/// supervisor's startup refresh and hourly loop share the same snapshots.
 fn plugins_catalog_cache_for(agent_dir: &Path) -> Arc<PluginsCatalogCache> {
     let cache_path = agent_dir.join(PLUGINS_CACHE_FILE);
     let mut shared = shared().lock().unwrap();
@@ -65,8 +51,6 @@ fn plugins_catalog_cache_for(agent_dir: &Path) -> Arc<PluginsCatalogCache> {
     }))
 }
 
-/// One fire-and-forget refresh of the plugins service catalog: every failure path keeps the
-/// last-good snapshot, and the settle log is one debug line.
 async fn refresh_plugins_catalog(cache: &PluginsCatalogCache, force: bool) {
     let fresh = cache
         .cache
@@ -86,7 +70,6 @@ async fn refresh_plugins_catalog(cache: &PluginsCatalogCache, force: bool) {
     );
 }
 
-/// The daemon's plugins-catalog warm-up: a forced fire-and-forget refresh at startup.
 pub fn startup_plugins_refresh(agent_dir: &Path) {
     let cache = plugins_catalog_cache_for(agent_dir);
     tokio::spawn(async move {
@@ -94,8 +77,6 @@ pub fn startup_plugins_refresh(agent_dir: &Path) {
     });
 }
 
-/// The daemon's hourly plugins-catalog refresh loop (one loop per agent
-/// dir). Errors never surface; the task does not keep the runtime alive.
 pub fn spawn_hourly_plugins_refresh(agent_dir: &Path) {
     let cache = plugins_catalog_cache_for(agent_dir);
     if cache.hourly_loop.set(()).is_err() {
@@ -118,12 +99,8 @@ mod tests {
     use serde_json::Value;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    /// The real shipped catalog payload (the fixture the schema's parity
-    /// tests parse): what a fetch from the catalog repo returns.
     const REAL_CATALOG: &str = include_str!("../../tests/fixtures/mcp/plugins-catalog.v2.json");
 
-    /// The production cache pins the reader's contract: the catalog-repo URL the reader's url gate
-    /// requires and one shared instance per agent dir.
     #[test]
     fn the_production_cache_pins_the_readers_contract() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -137,14 +114,11 @@ mod tests {
         assert!(Arc::ptr_eq(&cache, &plugins_catalog_cache_for(&agent_dir),));
     }
 
-    /// A fetched catalog lands as the reader's disk envelope: the `SnapshotFile` form
-    /// (`url` + public scope + `fetchedAt` + the payload), at the reader's cache path.
     #[tokio::test]
     async fn a_fetched_catalog_lands_as_the_readers_envelope() {
         let dir = tempfile::tempdir().expect("temp dir");
         let agent_dir = dir.path().join("agent");
         std::fs::create_dir_all(&agent_dir).expect("agent dir");
-        // A hermetic one-shot fetch server over the real payload.
         let server = one_shot_server(REAL_CATALOG.to_string()).await;
         let cache = PluginsCatalogCache::at_url(server.uri(), agent_dir.join(PLUGINS_CACHE_FILE));
         let fresh = cache
@@ -174,8 +148,6 @@ mod tests {
         );
     }
 
-    /// A one-request local HTTP server answering the catalog payload: an async task
-    /// (not a blocking accept), so the runtime never hangs on shutdown.
     async fn one_shot_server(body: String) -> TestServer {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await

@@ -1,12 +1,5 @@
-//! Package source parsing: `npm:` specs, git URLs, and local paths, plus
-//! the path-resolution helpers that bind sources to install locations and
-//! settings entries. `git://` URLs are *not* git sources: the `git:` prefix strips
-//! first, so `git://host/path` parses as a local path (product behavior, not a bug).
-
 use std::path::{Path, PathBuf};
 
-/// Scope a package source belongs to: user settings, project settings, or an
-/// ephemeral resolve-only scope (temporary sources are never persisted).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SourceScope {
     User,
@@ -14,7 +7,6 @@ pub enum SourceScope {
     Temporary,
 }
 
-/// Persisted settings scope for package sources.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserOrProject {
     User,
@@ -40,33 +32,22 @@ impl From<UserOrProject> for SourceScope {
     }
 }
 
-/// A parsed `npm:` source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NpmSource {
-    /// The spec with the `npm:` prefix removed (`@scope/pkg@1.2.3`).
     pub spec: String,
     pub name: String,
-    /// True when the spec pins a version; pinned packages never auto-update.
     pub pinned: bool,
 }
 
-/// A parsed git source (subset of the hosted-git-info forms; the generic
-/// fallback covers every host containing a dot or `localhost`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitSource {
-    /// Clone URL, always valid for `git clone` (no ref suffix).
     pub repo: String,
-    /// Git host domain (`github.com`).
     pub host: String,
-    /// Repository path (`user/repo`).
     pub path: String,
-    /// Optional ref (branch, tag, or commit).
     pub r#ref: Option<String>,
-    /// True when a ref was specified; pinned packages never auto-update.
     pub pinned: bool,
 }
 
-/// A local filesystem source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalSource {
     pub path: String,
@@ -79,10 +60,7 @@ pub enum ParsedSource {
     Local(LocalSource),
 }
 
-/// Split a possibly ref-suffixed git URL into clone URL and ref, matching the
-/// three URL shapes the product accepts (scp-like, protocol, shorthand).
 fn split_ref(url: &str) -> (String, Option<String>) {
-    // scp-like: git@host:path[@ref]
     if let Some(rest) = url.strip_prefix("git@") {
         if let Some((host, path_with_ref)) = rest.split_once(':') {
             if let Some((repo_path, r)) = split_ref_after(path_with_ref) {
@@ -92,7 +70,6 @@ fn split_ref(url: &str) -> (String, Option<String>) {
         }
     }
 
-    // protocol URLs: ref is the segment after '@' in the path
     if let Some((prefix, path)) = split_protocol_url(url) {
         let path_with_ref = path.trim_start_matches('/');
         if let Some((repo_path, r)) = split_ref_after(path_with_ref) {
@@ -101,7 +78,6 @@ fn split_ref(url: &str) -> (String, Option<String>) {
         return (url.to_string(), None);
     }
 
-    // shorthand: host/path[@ref]
     if let Some((host, path_with_ref)) = url.split_once('/') {
         if let Some((repo_path, r)) = split_ref_after(path_with_ref) {
             return (format!("{host}/{repo_path}"), Some(r.to_string()));
@@ -111,8 +87,6 @@ fn split_ref(url: &str) -> (String, Option<String>) {
     (url.to_string(), None)
 }
 
-/// Split a protocol URL into `scheme://authority` and the path (the path
-/// separator is kept in the prefix so URLs can be rebuilt by appending).
 fn split_protocol_url(url: &str) -> Option<(&str, &str)> {
     let scheme_end = url.find("://")?;
     let path_start = url[scheme_end + 3..]
@@ -121,7 +95,6 @@ fn split_protocol_url(url: &str) -> Option<(&str, &str)> {
     Some((&url[..path_start], &url[path_start..]))
 }
 
-/// Split `path[@ref]` at the first `@`; an empty side keeps the URL intact.
 fn split_ref_after(path: &str) -> Option<(&str, &str)> {
     let index = path.find('@')?;
     let (repo, r) = (&path[..index], &path[index + 1..]);
@@ -131,9 +104,6 @@ fn split_ref_after(path: &str) -> Option<(&str, &str)> {
     Some((repo, r))
 }
 
-/// A known git host recognized from short forms, mirroring the hosted-git-info
-/// domain table the TS product uses (`github.com`, `gitlab.com`,
-/// `bitbucket.org`, `gist.github.com`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HostedInfo {
     domain: String,
@@ -149,7 +119,6 @@ const HOSTED_SHORTCUTS: &[(&str, &str)] = &[
     ("gist:", "gist.github.com"),
 ];
 
-/// Recognized hosted domains and the `www.`/`git.` prefixes they tolerate.
 const HOSTED_DOMAINS: &[(&str, &str)] = &[
     ("github.com", "github.com"),
     ("www.github.com", "github.com"),
@@ -161,16 +130,12 @@ const HOSTED_DOMAINS: &[(&str, &str)] = &[
     ("www.bitbucket.org", "bitbucket.org"),
 ];
 
-/// Resolve a URL to a known hosted domain, or `None` otherwise; supports
-/// `#committish` suffixes and `git+` prefixes (what the TS candidate loop
-/// relies on).
 fn hosted_from_url(candidate: &str) -> Option<HostedInfo> {
     let (url_part, committish) = match candidate.split_once('#') {
         Some((url, c)) => (url, Some(c.to_string())),
         None => (candidate, None),
     };
 
-    // Shortcut forms: github:user/repo
     for (prefix, domain) in HOSTED_SHORTCUTS {
         if let Some(rest) = url_part.strip_prefix(prefix) {
             let (user, project) = rest.split_once('/')?;
@@ -210,8 +175,6 @@ fn hosted_from_url(candidate: &str) -> Option<HostedInfo> {
     None
 }
 
-/// Generic git URL parser: scp-like, protocol, and `host/path` shorthand forms
-/// where the host contains a dot or is `localhost`.
 fn parse_generic_git_url(url: &str) -> Option<GitSource> {
     let (repo, r) = split_ref(url);
     let repo = repo.as_str();
@@ -260,8 +223,6 @@ fn parse_generic_git_url(url: &str) -> Option<GitSource> {
     })
 }
 
-/// Rules: with the `git:` prefix every historical shorthand form is accepted; without it only
-/// explicit protocol URLs.
 #[must_use]
 pub fn parse_git_url(source: &str) -> Option<GitSource> {
     let trimmed = source.trim();
@@ -278,8 +239,6 @@ pub fn parse_git_url(source: &str) -> Option<GitSource> {
 
     let (split_repo, split_ref) = split_ref(url);
 
-    // Hosted candidates first (carries the ref as #committish), then the raw
-    // URL, matching the TS candidate order.
     let candidates = [
         split_ref.as_ref().map(|r| format!("{split_repo}#{r}")),
         Some(url.to_string()),
@@ -311,8 +270,6 @@ pub fn parse_git_url(source: &str) -> Option<GitSource> {
     parse_generic_git_url(url)
 }
 
-/// `https?://`, `ssh://`, or `git://` prefix check (the TS gate for
-/// non-`git:`-prefixed URLs).
 fn is_protocol_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
     lower.starts_with("https://")
@@ -321,8 +278,6 @@ fn is_protocol_url(url: &str) -> bool {
         || lower.starts_with("git://")
 }
 
-/// True when the value is a package source or URL protocol prefix rather than
-/// a local path; bare names and relative paths are local.
 pub fn is_local_path(value: &str) -> bool {
     let trimmed = value.trim();
     !(trimmed.starts_with("npm:")
@@ -333,10 +288,7 @@ pub fn is_local_path(value: &str) -> bool {
         || trimmed.starts_with("ssh:"))
 }
 
-/// Parse an npm spec into name and optional pinned version.
 pub fn parse_npm_spec(spec: &str) -> (String, Option<String>) {
-    // `^(@?[^@]+(?:\/?[^@]+)?)(?:@(.+))?$`: a scope marker may lead, and the
-    // version is everything after the first `@` that follows any other char.
     let version_at = spec
         .char_indices()
         .skip(1)
@@ -376,8 +328,6 @@ pub fn parse_source(source: &str) -> ParsedSource {
     })
 }
 
-/// Lexical absolutization (node `path.resolve`): joins onto the base and
-/// collapses `.`/`..` without touching the filesystem.
 pub fn lexical_resolve(base: &Path, input: &str) -> PathBuf {
     let path = Path::new(input);
     let joined = if path.is_absolute() {
@@ -398,7 +348,6 @@ pub fn lexical_resolve(base: &Path, input: &str) -> PathBuf {
     out
 }
 
-/// node `path.relative` over pre-resolved absolute paths.
 pub fn path_relative(from: &Path, to: &Path) -> String {
     let from: Vec<_> = from.components().collect();
     let to: Vec<_> = to.components().collect();
@@ -545,8 +494,6 @@ mod tests {
 
     #[test]
     fn treats_protocol_git_urls_with_git_prefix_as_local() {
-        // The `git:` prefix is stripped before parsing, so `git://host/path`
-        // never reaches the protocol branch - product behavior.
         assert_eq!(kind("git://localhost/fixtures/repo.git"), "local");
     }
 

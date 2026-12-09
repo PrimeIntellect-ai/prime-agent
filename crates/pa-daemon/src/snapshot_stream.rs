@@ -1,19 +1,9 @@
-//! Chunked snapshot streaming on the client attach path: with the
-//! `chunked_snapshot` capability the attach response omits the transcript,
-//! which travels as `session_snapshot_begin`/`chunk`/`end` records — each
-//! chunk's `messages` array stays under a byte budget. A failure after the
-//! streamed response surfaces as `session_snapshot_failed`.
-
 use anyhow::{anyhow, Result};
 use pa_types::daemon::SnapshotPurpose;
 use serde_json::{json, Value};
 
-/// Byte budget for one chunk's serialized `messages` array. Mirrors the
-/// product default (`SNAPSHOT_TARGET_CHUNK_BYTES`).
 pub(crate) const SNAPSHOT_TARGET_CHUNK_BYTES: usize = 512 * 1024;
 
-/// Stream identity announced in the attach response and carried by every
-/// snapshot event (`snapshotStream` on the wire).
 #[derive(Debug, Clone)]
 pub(crate) struct SnapshotStream {
     pub id: String,
@@ -21,12 +11,9 @@ pub(crate) struct SnapshotStream {
     pub target_chunk_bytes: u64,
 }
 
-/// The outbound records of one snapshot transfer.
 #[derive(Debug)]
 pub(crate) enum SnapshotStreamEvents {
-    /// `session_snapshot_begin`, the chunk records, `session_snapshot_end`.
     Streamed(Vec<Value>),
-    /// The transcript could not be transferred: `session_snapshot_failed`.
     Failed(Value),
 }
 
@@ -39,8 +26,6 @@ impl SnapshotStreamEvents {
     }
 }
 
-/// The client capability set for one attach command: unsupported entries
-/// dropped, missing capabilities defaulted to the standard pair.
 pub(crate) fn attach_client_capabilities(capabilities: Option<&[String]>) -> Vec<String> {
     let capabilities = capabilities.map_or_else(
         crate::protocol::default_client_capabilities,
@@ -49,7 +34,6 @@ pub(crate) fn attach_client_capabilities(capabilities: Option<&[String]>) -> Vec
     crate::protocol::normalize_client_capabilities(&capabilities)
 }
 
-/// True when the client asked for chunked snapshot delivery.
 pub(crate) fn wants_chunked(capabilities: &[String]) -> bool {
     capabilities.iter().any(|cap| cap == "chunked_snapshot")
 }
@@ -58,18 +42,12 @@ pub(crate) fn wants_windowed(capabilities: &[String]) -> bool {
     capabilities.iter().any(|cap| cap == "windowed_snapshot")
 }
 
-/// True when the client asked for image payloads to leave the snapshot (`elide_snapshot_images`).
 pub(crate) fn wants_image_elision(capabilities: &[String]) -> bool {
     capabilities
         .iter()
         .any(|cap| cap == "elide_snapshot_images")
 }
 
-/// The attach snapshot's image-payload elision: a `toolResult` image block
-/// travels with its payload replaced by an empty string plus `elidedBytes` and
-/// `widthPx`/`heightPx`. The transcript's image rows are fallback-only metadata
-/// (TS mounts `Image` components with `fallbackOnly`), so an image-heavy session
-/// stops shipping megabytes of base64 per attach; the store keeps the payload.
 /// A `toolResult` video block is elided the same way, with `elidedBytes` only.
 pub(crate) fn elide_snapshot_image_payloads(messages: &mut [Value]) {
     for message in messages.iter_mut() {
@@ -82,8 +60,6 @@ pub(crate) fn elide_snapshot_image_payloads(messages: &mut [Value]) {
         for block in content.iter_mut() {
             let is_image = block.get("type").and_then(Value::as_str) == Some("image");
             let is_video = block.get("type").and_then(Value::as_str) == Some("video");
-            // The immutable reads (payload length, the bounded-prefix dimension parse) end
-            // here; the marker writes below borrow the block mutably.
             let (payload_chars, dimensions) = match (
                 is_image,
                 block.get("data").and_then(Value::as_str),
@@ -114,8 +90,6 @@ pub(crate) fn elide_snapshot_image_payloads(messages: &mut [Value]) {
     }
 }
 
-/// Snapshot id: `<activeSessionId>-<generation>-<sequence>` derived from
-/// the event cursor, so a regenerated snapshot never reuses an old id.
 fn snapshot_stream_id(
     active_session_id: &str,
     generation: &str,
@@ -124,11 +98,6 @@ fn snapshot_stream_id(
     format!("{active_session_id}-{generation}-{last_event_sequence}")
 }
 
-/// Convert a worker attach result into its streamed form plus the snapshot
-/// event records (the transcript leaves the response). `Err` means the
-/// response could not identify a snapshot; [`SnapshotStreamEvents::Failed`]
-/// means the transcript could not be transferred — send the streamed
-/// response, then the failed record.
 pub(crate) fn stream_attach(
     mut data: Value,
     active_session_id: &str,
@@ -151,16 +120,10 @@ pub(crate) fn stream_attach(
         .get_mut("snapshot")
         .and_then(Value::as_object_mut)
         .ok_or_else(|| anyhow!("Session worker did not provide a snapshot"))?;
-    // The transcript leaves the response; the snapshot header keeps an
-    // empty `messages` array so the streamed shape matches the full one.
     let messages = snapshot.remove("messages").unwrap_or(Value::Null);
     snapshot.insert("messages".to_string(), Value::Array(Vec::new()));
-    // The stream's count is the transcript it carries: a windowed attach
-    // streams the tail alone, while `summary.messageCount` stays the
-    // session's total (the page cursor is `historyBeforeEntryId`).
     let message_count = match &messages {
         Value::Array(messages) => messages.len() as u64,
-        // A missing or malformed transcript fails the transfer below.
         _ => 0,
     };
     let stream = SnapshotStream {
@@ -168,8 +131,6 @@ pub(crate) fn stream_attach(
         message_count,
         target_chunk_bytes: SNAPSHOT_TARGET_CHUNK_BYTES as u64,
     };
-    // Legacy (non-slim) attach results duplicate the transcript at the top
-    // level; the streamed form drops the copy instead of shipping it empty.
     match object.get_mut("messages") {
         Some(Value::Array(_)) => {
             object.insert("messages".to_string(), Value::Array(Vec::new()));
@@ -207,8 +168,6 @@ fn json_type_name(value: &Value) -> &'static str {
     }
 }
 
-/// Split the transcript into chunk `messages` arrays under the byte budget; a single
-/// message larger than the budget travels alone, messages are never split.
 fn chunk_messages(messages: &[Value], target_chunk_bytes: usize) -> Vec<Vec<Value>> {
     let mut chunks: Vec<Vec<Value>> = Vec::new();
     let mut current: Vec<Value> = Vec::new();
@@ -229,8 +188,6 @@ fn chunk_messages(messages: &[Value], target_chunk_bytes: usize) -> Vec<Vec<Valu
     chunks
 }
 
-/// Build the begin/chunk/end records (or the failed record) for a streamed
-/// attach result (the end record's event cursor comes from `data`).
 fn snapshot_event_lines(
     messages: &Value,
     stream: &SnapshotStream,
@@ -329,8 +286,6 @@ mod tests {
         json!({ "role": "user", "content": format!("message {index}"), "timestamp": index as u64 })
     }
 
-    /// A tiny PNG header payload (base64 of the signature + IHDR with the given dimensions),
-    /// built without a base64 dependency: the header bytes are all one-byte base64 triples.
     fn tiny_png(width: u32, height: u32) -> String {
         let mut bytes = vec![0x89, b'P', b'N', b'G'];
         bytes.extend(vec![0u8; 8]);
@@ -406,7 +361,6 @@ mod tests {
             messages[3]["content"][1],
             json!({ "type": "video", "data": "", "mimeType": "video/mp4", "elidedBytes": 600_000 })
         );
-        // The other messages and the text block stay verbatim.
         assert_eq!(
             messages[0],
             json!({ "role": "user", "content": "hello", "timestamp": 0 })
@@ -420,8 +374,6 @@ mod tests {
 
     #[test]
     fn elision_marks_unparseable_headers_with_the_size_only() {
-        // A payload whose dimensions do not parse from the bounded prefix carries the byte
-        // count alone.
         let payload = "x".repeat(186_328);
         let mut messages = vec![image_tool_result(&payload)];
         elide_snapshot_image_payloads(&mut messages);
@@ -433,8 +385,6 @@ mod tests {
 
     #[test]
     fn elision_skips_empty_payloads_and_non_tool_results() {
-        // A user message carrying an image block (the pasted-image wire) stays verbatim:
-        // the elision targets tool-result payloads only.
         let pasted = json!({
             "role": "user",
             "content": [
@@ -447,7 +397,6 @@ mod tests {
         elide_snapshot_image_payloads(&mut messages);
         assert_eq!(messages[0], pasted);
 
-        // An already-elided block (empty data) is left as-is.
         let mut elided = vec![image_tool_result("")];
         elide_snapshot_image_payloads(&mut elided);
         assert_eq!(elided[0]["content"][1]["data"], json!(""));

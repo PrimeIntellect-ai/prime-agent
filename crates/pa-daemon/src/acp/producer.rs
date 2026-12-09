@@ -1,9 +1,3 @@
-//! The sole producer of ACP `session/update` notifications for one session:
-//! serializes publication and stamps the delivered order (a strictly
-//! increasing `eventSequence`, the `promptTurnId` allocated at prompt
-//! admission, and a phase). Updates published before the `session/new`
-//! response is queued are held and released after it.
-
 use std::sync::Arc;
 
 use tokio::sync::Mutex;
@@ -16,9 +10,6 @@ use super::meta::{
 use super::types::AcpSessionUpdate;
 use serde_json::{json, Value};
 
-/// How updates leave the producer: an ordered write queue shared with the
-/// response writer, so responses and notifications interleave in
-/// publication order.
 pub type FrameSink = tokio::sync::mpsc::UnboundedSender<Value>;
 
 pub struct UpdateProducer {
@@ -38,7 +29,6 @@ struct ProducerState {
 #[derive(Debug, Default)]
 struct AdmissionState {
     mode: AdmissionMode,
-    /// Updates held while `session/new` has not yet replied.
     held: Vec<Value>,
 }
 
@@ -59,9 +49,6 @@ impl UpdateProducer {
         })
     }
 
-    /// Allocate the causal turn for an accepted prompt. Called before the
-    /// first await of the prompt handler so late events cannot relabel an
-    /// update onto the next turn.
     pub async fn begin_prompt(&self) -> u64 {
         let mut state = self.state.lock().await;
         state.next_prompt_turn_id += 1;
@@ -74,8 +61,6 @@ impl UpdateProducer {
         self.state.lock().await.active_prompt_turn_id
     }
 
-    /// End the prompt turn: after this, connection-scoped updates resume
-    /// turn id `0`.
     pub async fn finish_prompt(&self, turn_id: u64) {
         let mut state = self.state.lock().await;
         if state.active_prompt_turn_id == turn_id {
@@ -83,9 +68,6 @@ impl UpdateProducer {
         }
     }
 
-    /// Open admission: the `session/new` response has been queued on the
-    /// sink, so held updates may now flow behind it. The flush holds the
-    /// lock so a concurrent publish cannot interleave.
     pub async fn commit_session_new_response(&self) {
         let mut state = self.state.lock().await;
         if state.admission.mode != AdmissionMode::Buffering {
@@ -101,17 +83,12 @@ impl UpdateProducer {
         }
     }
 
-    /// Fence the producer: no further updates are admitted, matching a
-    /// closed session until a replacement `session/new` is admitted.
     pub async fn close(&self) {
         let mut state = self.state.lock().await;
         state.admission.mode = AdmissionMode::Closed;
         state.admission.held.clear();
     }
 
-    /// Publish one update with its correlation fields. Returns `false` when
-    /// the producer is fenced or the sink is gone; a false boundary
-    /// publication fails the prompt.
     pub async fn publish(
         &self,
         update: &AcpSessionUpdate,
@@ -119,8 +96,6 @@ impl UpdateProducer {
         phase: PrimeAgentEventPhase,
         outcome: Option<PrimeAgentOutcome>,
     ) -> bool {
-        // Stamp and send under one lock hold so `eventSequence` order is
-        // delivery order.
         let mut state = self.state.lock().await;
         state.event_sequence += 1;
         let frame = self.correlate(update, turn_id, phase, outcome, state.event_sequence);
@@ -146,7 +121,6 @@ impl UpdateProducer {
         }
     }
 
-    /// Stamp the update with its `eventSequence` and namespace payload.
     fn correlate(
         &self,
         update: &AcpSessionUpdate,
@@ -163,9 +137,6 @@ impl UpdateProducer {
             outcome,
             ..Default::default()
         };
-        // Merge with any namespace payload the update already carries
-        // (e.g. ipython rich output): correlation fields are stamped onto
-        // the delivered frame, never dropped.
         let meta = value
             .as_object_mut()
             .expect("session updates are objects")

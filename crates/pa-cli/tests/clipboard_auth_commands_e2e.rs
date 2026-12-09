@@ -1,5 +1,3 @@
-// large_futures: stack futures on hot paths by design. too_many_lines: style gate
-// only. Casts: 64-bit targets; narrowing sits at bounded OS/protocol boundaries.
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -8,10 +6,6 @@
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-
-//! End-to-end verifier for the clipboard/auth/update command group: a scripted
-//! daemon session driven headlessly — `/copy`, `/import`, `/traces`, `/login`,
-//! `/logout`, and `/update` through their composition-root hooks.
 #![cfg(unix)]
 
 use std::path::{Path, PathBuf};
@@ -78,7 +72,7 @@ fn child_pids_of(ppid: u32) -> Vec<u32> {
             continue;
         };
         let mut fields = rest.split_whitespace();
-        fields.next(); // process state
+        fields.next();
         let Ok(parent) = fields.next().unwrap_or_default().parse::<u32>() else {
             continue;
         };
@@ -125,7 +119,7 @@ fn graceful_shutdown(socket: &Path) {
     let mut reader = BufReader::new(stream);
     let mut writer = write_half;
     let mut hello = String::new();
-    let _ = reader.read_line(&mut hello); // daemon_hello
+    let _ = reader.read_line(&mut hello);
     let command = serde_json::json!({
         "type": "command",
         "id": "test-shutdown",
@@ -201,8 +195,6 @@ fn spawn_supervisor(dir: &Path) -> Supervisor {
     panic!("supervisor never accepted a connection within 15s; stderr: {stderr}");
 }
 
-// Scripted hooks (composition-root seams; the verifier drives the traits directly).
-
 use std::sync::{Arc, Mutex};
 
 use pa_tui::provider_auth::{
@@ -265,7 +257,6 @@ impl TracesCommands for ScriptedTraces {
     }
 
     fn preview(&self, session_file: Option<&str>) -> TracesFuture<TracePreviewOutcome> {
-        // The scripted preview: a session file renders the ready block header.
         let outcome = match session_file {
             Some(file) => TracePreviewOutcome::Ready(Box::new(TracePreviewInfo {
                 session_file: file.to_string(),
@@ -291,7 +282,6 @@ impl TracesCommands for ScriptedTraces {
         &self,
         _session_file: Option<&str>,
     ) -> TracesFuture<pa_tui::traces::TraceUploadReport> {
-        // The scripted one-shot upload: the queued reports answer in order.
         let report =
             self.uploads
                 .lock()
@@ -310,8 +300,6 @@ impl TracesCommands for ScriptedTraces {
         progress: TraceUploadAllNoteSender,
         cancel: TraceUploadCancel,
     ) -> TracesFuture<TraceUploadAllReport> {
-        // The scripted sweep: two files upload with a live counter; the hold
-        // keeps the run in flight across a second submit.
         Box::pin(async move {
             let _ = cancel;
             let _ = progress.send(TraceUploadAllNote::Progress {
@@ -338,7 +326,6 @@ impl TracesCommands for ScriptedTraces {
         &self,
         _panel: pa_tui::auth_panel::AuthPanelHandle,
     ) -> TracesFuture<TraceLoginOutcome> {
-        // The scripted login flow: the queued outcomes answer in order.
         let outcome = self.logins.lock().unwrap().pop_front().unwrap_or_else(|| {
             if self.credential.lock().unwrap().is_some() {
                 TraceLoginOutcome::Status(
@@ -353,11 +340,9 @@ impl TracesCommands for ScriptedTraces {
     }
 }
 
-/// The login/logout flows the scripted hook serves (one API-key provider).
 struct ScriptedProviderAuth {
     stored_keys: Mutex<std::collections::HashMap<String, String>>,
     calls: Mutex<Vec<String>>,
-    /// Whether the login catalog carries the Prime Inference row (team picker test).
     prime_row: bool,
 }
 
@@ -397,7 +382,6 @@ impl ScriptedProviderAuth {
         }
     }
 
-    /// The Prime Inference row (the team picker test drives it).
     fn prime_row() -> ProviderRow {
         ProviderRow {
             id: PRIME_INFERENCE_PROVIDER_ID.to_string(),
@@ -417,7 +401,6 @@ impl ScriptedProviderAuth {
 impl ProviderAuthCommands for ScriptedProviderAuth {
     fn login_options(&self) -> ProviderRowsFuture {
         let row = self.openai_row("OpenAI", AuthType::ApiKey);
-        // TS sorts prime-inference first among the configured rows.
         let rows = if self.prime_row {
             vec![Self::prime_row(), row]
         } else {
@@ -478,11 +461,9 @@ impl ProviderAuthCommands for ScriptedProviderAuth {
     }
 
     fn anthropic_subscription_warning(&self) -> ProviderWarningFuture {
-        // The clipboard e2e drives no Anthropic subscription auth.
         Box::pin(async move { None })
     }
 
-    /// The panel-driven flow: one progress line, then the team picker (TS status).
     fn login_on_panel(
         &self,
         provider: &ProviderRow,
@@ -524,7 +505,6 @@ impl ProviderAuthCommands for ScriptedProviderAuth {
     }
 }
 
-/// The `/update` funnel the verifier scripts: record the run, answer a fixed outcome.
 struct ScriptedUpdate {
     calls: Mutex<u32>,
     outcome: Result<String, String>,
@@ -538,7 +518,6 @@ impl UpdateCommands for ScriptedUpdate {
     }
 }
 
-/// The interactive options over one attached scripted session, hooks injected.
 #[allow(clippy::too_many_arguments)]
 fn command_options(
     socket: &Path,
@@ -586,7 +565,6 @@ fn command_options(
     }
 }
 
-/// One scripted session created against the supervisor (the interactive create flow).
 async fn create_session_via_daemon(
     socket: &Path,
     script_path: &Path,
@@ -627,7 +605,6 @@ async fn create_session_via_daemon(
         .to_string()
 }
 
-/// The joined rendered frames of one headless run.
 fn rendered_frames(outcome: &pa_tui::interactive::InteractiveOutcome) -> String {
     outcome.frames.join("\n")
 }
@@ -639,12 +616,9 @@ fn enter() -> pa_tui::interactive::HeadlessStep {
     ))
 }
 
-// /copy
-
 #[tokio::test]
 async fn tui_copy_emits_the_ts_osc52_sequence() {
     use base64::Engine;
-    // No clipboard tools in the verifier: the copy chain falls to OSC 52 (the TS fallback).
     for var in [
         "DISPLAY",
         "WAYLAND_DISPLAY",
@@ -686,7 +660,6 @@ async fn tui_copy_emits_the_ts_osc52_sequence() {
         steps: vec![
             pa_tui::interactive::HeadlessStep::Submit("/copy".to_string()),
             pa_tui::interactive::HeadlessStep::Submit("hi".to_string()),
-            // Let the turn start before the idle barrier samples the state (it passes when idle).
             pa_tui::interactive::HeadlessStep::WaitMs(400),
             pa_tui::interactive::HeadlessStep::WaitIdle { timeout_ms: 30_000 },
             pa_tui::interactive::HeadlessStep::Submit("/copy".to_string()),
@@ -712,7 +685,6 @@ async fn tui_copy_emits_the_ts_osc52_sequence() {
         rendered.contains("Usage: /copy"),
         "the usage error renders:\n{rendered}"
     );
-    // The exact TS OSC 52 sequence for the scripted assistant text.
     let encoded = base64::engine::general_purpose::STANDARD.encode("hello from scripted");
     assert_eq!(
         outcome.clipboard_emissions,
@@ -769,14 +741,12 @@ async fn tui_copy_toast_coalesces_consecutive_copies_and_auto_dismisses() {
             pa_tui::interactive::HeadlessStep::Submit("/copy".to_string()),
             pa_tui::interactive::HeadlessStep::Submit("/copy".to_string()),
             pa_tui::interactive::HeadlessStep::Submit("/copy".to_string()),
-            // The coalesced count-bump toast renders (observed, not slept-for).
             pa_tui::interactive::HeadlessStep::WaitRender {
                 needle:
                     "Clipboard request sent; paste in the local terminal to verify delivery (x3)"
                         .to_string(),
                 timeout_ms: 10_000,
             },
-            // Past the toast's TTL: the overlay dismisses.
             pa_tui::interactive::HeadlessStep::WaitGone {
                 needle: "Clipboard request sent; paste in the local terminal to verify delivery"
                     .to_string(),
@@ -800,9 +770,6 @@ async fn tui_copy_toast_coalesces_consecutive_copies_and_auto_dismisses() {
         }
     }
     let label = "Clipboard request sent; paste in the local terminal to verify delivery";
-    // Every copy registered: the headless OSC 52 sink is one buffer for
-    // the whole run, so the exact TS sequence appears three times
-    // concatenated - one emission per copy.
     let encoded = base64::engine::general_purpose::STANDARD.encode("hello from scripted");
     let emission = format!("\x1b]52;c;{encoded}\x07");
     let joined = outcome.clipboard_emissions.join("");
@@ -811,7 +778,6 @@ async fn tui_copy_toast_coalesces_consecutive_copies_and_auto_dismisses() {
         emission.repeat(3),
         "every copy ran the OSC 52 chain"
     );
-    // Three consecutive copies read as one "(x3)" toast, never stacked rows.
     let coalesced_label = format!("{label} (x3)");
     assert!(
         outcome
@@ -827,7 +793,6 @@ async fn tui_copy_toast_coalesces_consecutive_copies_and_auto_dismisses() {
             "frame {index} shows the copy toast at most once, got {rows}"
         );
     }
-    // The toast is ephemeral: past its TTL the settled frame no longer shows it.
     let last = outcome.frames.last().expect("the settled frame");
     assert!(
         !last.contains(label),
@@ -835,9 +800,6 @@ async fn tui_copy_toast_coalesces_consecutive_copies_and_auto_dismisses() {
     );
 }
 
-// /login Prime Inference: the inline team picker
-
-/// One raw key step (the arrows and Esc the typed-text path cannot express).
 fn key(code: crossterm::event::KeyCode) -> pa_tui::interactive::HeadlessStep {
     pa_tui::interactive::HeadlessStep::Key(crossterm::event::KeyEvent::new(
         code,
@@ -883,12 +845,10 @@ async fn tui_prime_login_renders_the_inline_team_picker() {
         steps: vec![
             pa_tui::interactive::HeadlessStep::Submit("/login".to_string()),
             enter(),
-            // The team rows exist only once the picker loaded its teams.
             pa_tui::interactive::HeadlessStep::WaitRender {
                 needle: "slug: acme".to_string(),
                 timeout_ms: 10_000,
             },
-            // Personal rides first (TS order): down selects Acme Corp.
             key(crossterm::event::KeyCode::Down),
             enter(),
             pa_tui::interactive::HeadlessStep::WaitRender {
@@ -953,7 +913,6 @@ async fn tui_prime_login_renders_the_inline_team_picker() {
         vec!["login_on_panel".to_string()],
         "the panel flow ran"
     );
-    // No terminal takeover: the flow never clears the screen (the alt-screen leave is gone).
     assert!(
         !rendered.contains("\u{1b}[2J"),
         "no clear-screen escape in any frame:\n{rendered}"
@@ -968,7 +927,6 @@ async fn tui_prime_login_renders_the_inline_team_picker() {
     );
 }
 
-/// Esc on the team picker cancels the SELECTION (TS `onCancel`): the login still completes.
 #[tokio::test]
 async fn tui_prime_login_escape_keeps_the_default_team_status() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -1006,7 +964,6 @@ async fn tui_prime_login_escape_keeps_the_default_team_status() {
         steps: vec![
             pa_tui::interactive::HeadlessStep::Submit("/login".to_string()),
             enter(),
-            // The team rows exist only once the picker loaded its teams.
             pa_tui::interactive::HeadlessStep::WaitRender {
                 needle: "slug: acme".to_string(),
                 timeout_ms: 10_000,
@@ -1029,7 +986,6 @@ async fn tui_prime_login_escape_keeps_the_default_team_status() {
         rendered.contains("Select a Prime Team:"),
         "the team picker mounted:\n{rendered}"
     );
-    // TS `onCancel` resolves the default team status: the login succeeded (key stored first).
     assert!(
         rendered.contains("Saved API key for Prime Inference. Using personal account."),
         "the cancelled pick settles the default team status:\n{rendered}"
@@ -1040,8 +996,6 @@ async fn tui_prime_login_escape_keeps_the_default_team_status() {
         "the panel unmounts after the settle:\n{last}"
     );
 }
-
-// /import
 
 #[tokio::test]
 async fn tui_import_replaces_the_session_from_a_fixture() {
@@ -1073,12 +1027,10 @@ async fn tui_import_replaces_the_session_from_a_fixture() {
         None,
         None,
     );
-    // The fixture: the exported branch, plus a copy whose header cwd points at a gone directory.
     let fixture = dir.path().join("fixture.jsonl");
     let gone_fixture = dir.path().join("gone-cwd-fixture.jsonl");
     let plan = pa_tui::interactive::HeadlessPlan {
         steps: vec![
-            // The missing-file error (confirm first, then the TS error).
             pa_tui::interactive::HeadlessStep::Submit(
                 "/import /definitely/not/there.jsonl".to_string(),
             ),
@@ -1113,7 +1065,6 @@ async fn tui_import_replaces_the_session_from_a_fixture() {
         "the export status renders:\n{rendered}"
     );
     assert!(fixture.is_file(), "the export wrote the fixture");
-    // The gone-cwd fixture: a header cwd that no longer exists (TS `MissingSessionCwdError`).
     let gone_cwd = dir.path().join("gone-dir");
     let lines: Vec<String> = std::fs::read_to_string(&fixture)
         .expect("read fixture")
@@ -1150,7 +1101,6 @@ async fn tui_import_replaces_the_session_from_a_fixture() {
             pa_tui::interactive::HeadlessStep::Submit(format!("/import {}", fixture.display())),
             enter(),
             pa_tui::interactive::HeadlessStep::WaitMs(400),
-            // The gone-cwd confirm; Yes retries with the fallback cwd.
             pa_tui::interactive::HeadlessStep::Submit(format!(
                 "/import {}",
                 gone_fixture.display()
@@ -1182,7 +1132,6 @@ async fn tui_import_replaces_the_session_from_a_fixture() {
         rendered.contains("cwd from session file does not exist"),
         "the missing-cwd message renders:\n{rendered}"
     );
-    // The imported branch answers on the fresh session's daemon state.
     let (client, _events) = pa_tui::daemon_client::DaemonClient::connect(&supervisor.socket)
         .await
         .expect("connect supervisor");
@@ -1226,8 +1175,6 @@ async fn tui_import_replaces_the_session_from_a_fixture() {
         "the usage error renders"
     );
 }
-
-// /traces
 
 #[tokio::test]
 async fn tui_traces_renders_status_and_toggles_the_setting() {
@@ -1298,7 +1245,6 @@ async fn tui_traces_renders_status_and_toggles_the_setting() {
         rendered.contains("Session file: "),
         "the session file row renders:\n{rendered}"
     );
-    // The enable arm: the setting write, then the upload's message on the status row.
     assert!(
         rendered.contains("Trace sharing enabled. Trace uploaded (64 bytes)."),
         "the enable status renders:\n{rendered}"
@@ -1313,7 +1259,6 @@ async fn tui_traces_renders_status_and_toggles_the_setting() {
         ),
         "the usage warning renders:\n{rendered}"
     );
-    // The preview arm renders the TS block over the scripted engine result.
     assert!(
         rendered.contains("Trace Preview"),
         "the preview block renders:\n{rendered}"
@@ -1326,7 +1271,6 @@ async fn tui_traces_renders_status_and_toggles_the_setting() {
         rendered.contains("Uploadable: Yes"),
         "the preview uploadable row renders:\n{rendered}"
     );
-    // The one-shot upload arm: the same formatted row, as a status row.
     assert!(
         rendered.contains("Trace uploaded (64 bytes)."),
         "the upload row renders:\n{rendered}"
@@ -1382,18 +1326,14 @@ async fn tui_traces_upload_all_sweeps_with_live_progress() {
             .await
             .expect("interactive run");
     let rendered = rendered_frames(&outcome);
-    // The live counter (the clear-key hint follows the run loop's binding).
     assert!(
         rendered.contains("Uploading traces: 2/2 (Ctrl+C to cancel)"),
         "the progress row renders:\n{rendered}"
     );
-    // The settled summary (TS's parts joined with `; `).
     assert!(
         rendered.contains("Uploaded 2 of 2 traces; 128 bytes stored."),
         "the summary row renders:\n{rendered}"
     );
-    // The one-sweep guard: a second submit while the first runs shows a status
-    // row the later progress rewrites in place.
     assert_eq!(
         rendered.matches("Uploading traces: 0/2").count(),
         1,
@@ -1442,8 +1382,6 @@ async fn tui_traces_without_a_credential_runs_the_login_flow() {
     let plan = pa_tui::interactive::HeadlessPlan {
         steps: vec![
             pa_tui::interactive::HeadlessStep::Submit("/traces on".to_string()),
-            // The login flow runs against the inline panel: the settle wait lets
-            // its outcome row land in the captured frames.
             pa_tui::interactive::HeadlessStep::WaitMs(400),
         ],
         width: 120,
@@ -1463,7 +1401,6 @@ async fn tui_traces_without_a_credential_runs_the_login_flow() {
         "the enable stops after the failed login:\n{rendered}"
     );
 
-    // A cancelled login stays silent; the upload arms answer their TS rows.
     let traces = Arc::new(ScriptedTraces::new(None));
     let traces_view = Arc::clone(&traces);
     let options = command_options(
@@ -1526,7 +1463,6 @@ async fn tui_traces_login_enables_and_uploads() {
     )
     .await;
     let traces = Arc::new(ScriptedTraces::new(None));
-    // The login succeeds and the credential resolves afterwards (TS re-reads it).
     traces
         .logins
         .lock()
@@ -1564,8 +1500,6 @@ async fn tui_traces_login_enables_and_uploads() {
             .await
             .expect("interactive run");
     let rendered = rendered_frames(&outcome);
-    // TS `showStatus` rewrites back-to-back status rows in place: the login's row
-    // is superseded by the enable row; the enable write proves the flow completed.
     assert!(
         rendered.contains("Trace sharing enabled. Trace uploaded (64 bytes)."),
         "the enable continues after the login:\n{rendered}"
@@ -1576,8 +1510,6 @@ async fn tui_traces_login_enables_and_uploads() {
         "the enable write reached the hook"
     );
 }
-
-// /login + /logout
 
 #[tokio::test]
 async fn tui_login_and_logout_run_the_provider_flows() {
@@ -1700,11 +1632,6 @@ async fn tui_login_and_logout_run_the_provider_flows() {
     );
 }
 
-// /update
-
-/// `/update` runs OUT-OF-BAND, mid-turn: the confirm renders while the turn
-/// streams (the update replaces only the binary; the daemon keeps running);
-/// the outcome lands as a note row; a second in-flight run is refused.
 #[tokio::test]
 async fn tui_update_runs_out_of_band_during_a_turn() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -1712,7 +1639,6 @@ async fn tui_update_runs_out_of_band_during_a_turn() {
     let session_dir = agent_dir.join("sessions");
     std::fs::create_dir_all(&session_dir).expect("session dir");
     let supervisor = spawn_supervisor(dir.path());
-    // A slow scripted turn keeps the session busy while the update runs.
     let script = serde_json::json!({ "engine": "faux", "responses": [
         { "text": "slow turn", "delayMs": 2500 },
     ] });
@@ -1830,7 +1756,6 @@ async fn tui_update_failure_lands_the_error_row() {
                 needle: "the installer exited with code 3".to_string(),
                 timeout_ms: 10_000,
             },
-            // The outcome landed: the guard is clear; a second run confirms again.
             pa_tui::interactive::HeadlessStep::Submit("/update".to_string()),
             pa_tui::interactive::HeadlessStep::WaitMs(400),
         ],
@@ -1899,7 +1824,6 @@ async fn tui_logout_with_no_stored_credentials_reports_the_ts_status() {
             .await
             .expect("interactive run");
     let rendered = rendered_frames(&outcome);
-    // The long status wraps at the frame width; assert its two line segments.
     assert!(
         rendered.contains("No stored credentials to remove. /logout only removes credentials saved by /login; environment variables and"),
         "the empty-store status head renders:\n{rendered}"

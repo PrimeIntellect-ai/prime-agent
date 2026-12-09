@@ -1,5 +1,3 @@
-//! Package command validation and help.
-
 use pa_core::packages::{PackageManager, ProgressEvent, ProgressEventKind, UserOrProject};
 use pa_core::update::version::UpdateChannel;
 
@@ -11,8 +9,6 @@ use crate::public_command::{
     DAEMON_UPDATE_RESTART_ORIGIN_FLAG, DAEMON_UPDATE_RESTART_STATUS_FLAG,
 };
 
-/// Result of running a package command: printed output is handled here, and the
-/// exit code is reported for the caller to propagate.
 #[derive(Debug, Clone)]
 pub struct PackageCommandOutcome {
     pub exit_code: Option<i32>,
@@ -21,7 +17,6 @@ pub struct PackageCommandOutcome {
 const HANDLED_OK: PackageCommandOutcome = PackageCommandOutcome { exit_code: None };
 
 fn fail(message: &str, hint: Option<&str>) -> PackageCommandOutcome {
-    // handlePackageCommand prints its errors without the "Error: " prefix.
     eprintln!("{message}");
     if let Some(hint) = hint {
         eprintln!("{hint}");
@@ -75,7 +70,7 @@ impl UpdateTarget {
 }
 
 #[derive(Debug, Default)]
-#[allow(clippy::struct_excessive_bools)] // the package command's flag set is the deliberate surface
+#[allow(clippy::struct_excessive_bools)]
 struct PackageCommandOptions {
     local: bool,
     help: bool,
@@ -382,8 +377,6 @@ fn print_package_command_help(command: PackageCommand) {
     }
 }
 
-/// Validation and help here, the package manager subsystem below, and the
-/// update case's self target through the native self-update flow.
 pub fn handle_package_command(args: &[String]) -> PackageCommandOutcome {
     let Some(options) = parse_package_command(args) else {
         return PackageCommandOutcome { exit_code: None };
@@ -462,8 +455,6 @@ pub fn handle_package_command(args: &[String]) -> PackageCommandOutcome {
         };
     }
     if options.restart_coordinator {
-        // The detached coordinator mode (spec §4): this process adopts the staged
-        // status file and drives the FSM to a terminal state.
         let (Some(socket), Some(status_path)) = (
             options.restart_daemon_socket.clone(),
             options.restart_status_path,
@@ -542,7 +533,6 @@ pub fn handle_package_command(args: &[String]) -> PackageCommandOutcome {
         UserOrProject::User
     };
 
-    // One outcome per case, the exit code the case itself decides.
     match command {
         PackageCommand::Install => {
             let source = options.source.as_deref().expect("checked above");
@@ -581,10 +571,6 @@ pub fn handle_package_command(args: &[String]) -> PackageCommandOutcome {
     }
 }
 
-/// The `package update` case: the nightly-switch confirmation runs before any
-/// update work so declining changes nothing, then the extensions half, then the
-/// self target through the native flow. An unsupported self-update surfaces the
-/// installer-ownership message instead of a misleading refusal.
 fn run_package_update(
     manager: &mut PackageManager,
     options: PackageCommandOptions,
@@ -645,7 +631,6 @@ fn run_package_update(
     }
 }
 
-/// Print the configured package list (user section, then project section).
 fn print_package_list(packages: &[pa_core::packages::ConfiguredPackage]) {
     if packages.is_empty() {
         println!("No packages installed.");
@@ -688,8 +673,6 @@ fn print_configured_package(package: &pa_core::packages::ConfiguredPackage) {
     }
 }
 
-/// Print settings-load warnings exactly once (`Warning (<context>, <scope>
-/// settings): <message>`).
 pub(crate) fn report_settings_errors(
     settings: &mut pa_core::settings::SettingsManager,
     context: &str,
@@ -720,17 +703,13 @@ mod tests {
         assert_eq!(options.update_target, Some(UpdateTarget::All));
         let options = parse(&["update", "--stable"]);
         assert_eq!(options.channel, Some(UpdateChannel::Stable));
-        // The conflict survives: both channel flags never resolve to one.
         assert!(parse(&["update", "--nightly", "--stable"])
             .conflicting_options
             .is_some());
-        // The other commands reject both flags outright.
         assert!(parse(&["install", "--force"]).invalid_option.is_some());
         assert!(parse(&["remove", "--nightly"]).invalid_option.is_some());
     }
 
-    /// An empty package-manager store in its own sandbox: the extensions half is
-    /// a no-op and the self target is the only thing under observation.
     fn sandbox_manager(dir: &std::path::Path, update_channel: Option<&str>) -> PackageManager {
         let cwd = dir.join("cwd");
         let agent_dir = dir.join("agent");
@@ -747,8 +726,6 @@ mod tests {
         PackageManager::new(cwd, agent_dir, settings)
     }
 
-    /// A recording self-update runner: the invoked options plus the
-    /// persisted channel, and the exit code to hand back.
     struct RecordedSelfUpdates {
         seen: std::sync::Mutex<Vec<(SelfUpdateOptions, Option<String>)>>,
         code: i32,
@@ -777,8 +754,6 @@ mod tests {
         }
     }
 
-    /// The self-update invocation the flags produce (no direct-install payload:
-    /// the package path cannot carry `--archive`).
     fn expected_invocation(
         force: bool,
         rollback: bool,
@@ -799,12 +774,7 @@ mod tests {
         let mut manager = sandbox_manager(dir.path(), Some("stable"));
         let options = parse(&["update", "--nightly"]);
         let recorded = RecordedSelfUpdates::new(0);
-        let outcome = run_package_update(
-            &mut manager,
-            options,
-            /*stdin_is_terminal*/ false,
-            &recorded.runner(),
-        );
+        let outcome = run_package_update(&mut manager, options, false, &recorded.runner());
         assert_eq!(
             outcome.exit_code,
             Some(1),
@@ -822,12 +792,7 @@ mod tests {
         let mut manager = sandbox_manager(dir.path(), Some("stable"));
         let options = parse(&["update", "--force", "--nightly"]);
         let recorded = RecordedSelfUpdates::new(0);
-        let outcome = run_package_update(
-            &mut manager,
-            options,
-            /*stdin_is_terminal*/ false,
-            &recorded.runner(),
-        );
+        let outcome = run_package_update(&mut manager, options, false, &recorded.runner());
         assert_eq!(outcome.exit_code, None, "a completed run exits 0");
         assert_eq!(
             recorded.invocations(),
@@ -842,16 +807,9 @@ mod tests {
     fn a_rollback_runs_the_self_target_only() {
         let dir = tempfile::tempdir().unwrap();
         let mut manager = sandbox_manager(dir.path(), None);
-        // `--rollback` parses as the self target; with no persisted channel
-        // the runner receives none either.
         let options = parse(&["update", "--rollback"]);
         let recorded = RecordedSelfUpdates::new(0);
-        let outcome = run_package_update(
-            &mut manager,
-            options,
-            /*stdin_is_terminal*/ false,
-            &recorded.runner(),
-        );
+        let outcome = run_package_update(&mut manager, options, false, &recorded.runner());
         assert_eq!(outcome.exit_code, None);
         assert_eq!(
             recorded.invocations(),
@@ -865,12 +823,7 @@ mod tests {
         let mut manager = sandbox_manager(dir.path(), None);
         let options = parse(&["update", "--extensions"]);
         let recorded = RecordedSelfUpdates::new(0);
-        let outcome = run_package_update(
-            &mut manager,
-            options,
-            /*stdin_is_terminal*/ false,
-            &recorded.runner(),
-        );
+        let outcome = run_package_update(&mut manager, options, false, &recorded.runner());
         assert_eq!(outcome.exit_code, None);
         assert!(recorded.invocations().is_empty());
     }
@@ -881,12 +834,7 @@ mod tests {
         let mut manager = sandbox_manager(dir.path(), None);
         let options = parse(&["update", "--self"]);
         let recorded = RecordedSelfUpdates::new(75);
-        let outcome = run_package_update(
-            &mut manager,
-            options,
-            /*stdin_is_terminal*/ false,
-            &recorded.runner(),
-        );
+        let outcome = run_package_update(&mut manager, options, false, &recorded.runner());
         assert_eq!(
             outcome.exit_code,
             Some(75),
@@ -900,12 +848,7 @@ mod tests {
         let mut manager = sandbox_manager(dir.path(), None);
         let options = parse(&["update", "--self"]);
         let recorded = RecordedSelfUpdates::new(1);
-        let outcome = run_package_update(
-            &mut manager,
-            options,
-            /*stdin_is_terminal*/ false,
-            &recorded.runner(),
-        );
+        let outcome = run_package_update(&mut manager, options, false, &recorded.runner());
         assert_eq!(outcome.exit_code, Some(1));
     }
 }

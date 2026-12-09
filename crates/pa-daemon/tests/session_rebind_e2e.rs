@@ -1,20 +1,11 @@
-//! Stale active-session rebind e2e: a worker replacement supersedes the
-//! active id an attached client holds, and the supervisor resolves the
-//! superseded id through the session-binding table instead of failing with
-//! `Unknown active session`.
-// Stack-resident futures by design on the daemon's hot paths.
 #![allow(clippy::large_futures)]
-// Narrowing casts sit at OS boundaries (pid/fd/time/size) where the kernel
-// bounds the values.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-// Style gate only, not correctness.
 #![allow(clippy::too_many_lines)]
-// API-shape opinions, not defects; the surfaces are deliberate.
 #![allow(
     clippy::unnecessary_wraps,
     clippy::zero_sized_map_values,
@@ -45,8 +36,6 @@ impl Drop for Daemon {
     }
 }
 
-// The timeout panic path cannot wait on the child; the test process exits
-// immediately afterwards, reaping it.
 #[allow(clippy::zombie_processes)]
 fn spawn_daemon(socket: &std::path::Path, agent_dir: &std::path::Path) -> Daemon {
     let binary = env!("CARGO_BIN_EXE_pa-daemon");
@@ -157,7 +146,6 @@ impl Client {
         }
     }
 
-    /// Drive one prompt to its final scripted text, through the turn end.
     fn prompt_and_final_text(&mut self, id: &str, command: &serde_json::Value) -> String {
         self.send_command(id, command);
         let mut final_text = String::new();
@@ -233,8 +221,6 @@ fn stale_active_id_rebinds_after_worker_replacement() {
     );
     let attached = attached_client.read_response("a1");
     assert_eq!(attached["success"], true, "attach failed: {attached}");
-    // The id a pane actually holds: the attach result's active id (a
-    // create-id selector resolves to the worker's current id).
     let old_id = attached["data"]["activeSessionId"]
         .as_str()
         .expect("active id in attach result")
@@ -249,9 +235,6 @@ fn stale_active_id_rebinds_after_worker_replacement() {
         .expect("session file in stats")
         .to_string();
 
-    // Forced replacement: kill the worker (registry entry and descriptor
-    // gone), then re-open the same session file; the new worker mints a
-    // new active id over the same durable session.
     let mut driver = Client::connect(&socket);
     driver.send_command(
         "k1",
@@ -276,8 +259,6 @@ fn stale_active_id_rebinds_after_worker_replacement() {
         .to_string();
     assert_ne!(new_id, old_id, "the replacement must mint a new active id");
 
-    // The advertised id is the replacement worker's own active id (the
-    // create response echoes the supervisor-side id, which may differ).
     let binding = attached_client.read_line_of_type("session_binding");
     assert_eq!(binding["previousActiveSessionId"], old_id.as_str());
     let new_active = binding["activeSessionId"]
@@ -287,8 +268,6 @@ fn stale_active_id_rebinds_after_worker_replacement() {
     assert_ne!(new_active, old_id);
     assert_eq!(binding["sessionFile"].as_str(), Some(session_file.as_str()));
 
-    // A prompt through the SUPERSEDED id (with an admission id: the
-    // admission route's rebind seam) streams its turn back to this client.
     let first = attached_client.prompt_and_final_text(
         "p1",
         &serde_json::json!({
@@ -300,8 +279,6 @@ fn stale_active_id_rebinds_after_worker_replacement() {
     );
     assert_eq!(first, "first scripted");
 
-    // Exactly-once: the rebound prompt consumed one scripted response, so
-    // a follow-up through the CURRENT id gets the next one.
     let second = attached_client.prompt_and_final_text(
         "p2",
         &serde_json::json!({
@@ -312,8 +289,6 @@ fn stale_active_id_rebinds_after_worker_replacement() {
     );
     assert_eq!(second, "second scripted");
 
-    // The pane-restart path: a fresh client attaching by the superseded id
-    // lands on the session's current worker.
     let mut restarted_pane = Client::connect(&socket);
     restarted_pane.send_command(
         "a2",
@@ -326,8 +301,6 @@ fn stale_active_id_rebinds_after_worker_replacement() {
     );
     assert_eq!(reattached["data"]["activeSessionId"], new_active.as_str());
 
-    // A selector that never matched anything keeps the raw TS error: the
-    // rebind only applies to superseded ids with a live successor.
     driver.send_command(
         "p3",
         &serde_json::json!({

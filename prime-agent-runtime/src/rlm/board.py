@@ -1,12 +1,3 @@
-"""The tree-scoped shared swarm board.
-
-Every session of one tree — the root and each descendant, daemon worker or
-inline child alike — resolves the same durable board, so siblings and
-parent/child workers coordinate without racing: a capped post log with keyed
-upserts, atomic cross-process claims with expiring leases, and one vote per
-session per proposal with live tallies (voters per proposal and retained
-proposals both capped).
-"""
 
 from __future__ import annotations
 
@@ -162,7 +153,6 @@ async def tally(proposal_id: str, *, quorum: int | None = None) -> dict[str, Any
 
 
 class _RLMBoardNamespace:
-    """The tree-scoped shared swarm board: posts, claims, and votes."""
 
     async def post(
         self,

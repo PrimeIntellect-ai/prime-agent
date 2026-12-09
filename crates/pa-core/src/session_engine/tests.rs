@@ -62,9 +62,6 @@ async fn prompt_persists_user_and_assistant() {
 
 #[tokio::test]
 async fn a_skill_command_prompt_expands_into_the_skill_block() {
-    // TS `_expandSkillCommand`: a `/skill:<name> [args]` submission
-    // persists as the `<skill>` block plus the argument text; the
-    // renderer parses that block back out.
     let mut session = scripted_session().await;
     let dir = tempfile::tempdir().unwrap();
     let file_path = dir.path().join("SKILL.md");
@@ -133,9 +130,6 @@ async fn an_unknown_skill_command_passes_through() {
     assert_eq!(user_text, "/skill:missing do a thing");
 }
 
-/// A scripted session wired like production: the engine-level
-/// `convert_to_llm` plus a harness-digest context, so the deferred
-/// first-turn digest rides the first prompt.
 async fn digest_session(provider: Arc<ScriptedProvider>) -> (AgentSession, tempfile::TempDir) {
     let tmp = tempfile::tempdir().unwrap();
     let harness = crate::session_engine::harness_digest::HarnessDigestContext {
@@ -175,8 +169,6 @@ async fn digest_session_with_harness(
     .unwrap()
 }
 
-/// A resumed session over the entries of a prior session (converted
-/// loop context, adopted manager).
 pub(super) async fn resumed_digest_session(
     entries: Vec<FileEntry>,
     harness: crate::session_engine::harness_digest::HarnessDigestContext,
@@ -214,8 +206,6 @@ pub(super) async fn resumed_digest_session(
     .unwrap()
 }
 
-/// The digest rows in the live loop context (custom wire rows and the
-/// user turns a rebuild converted) with their fingerprint, when known.
 async fn loop_digest_rows(session: &AgentSession) -> Vec<(String, Option<String>)> {
     let state = session.agent().state().await;
     state
@@ -277,8 +267,6 @@ async fn resume_dedupes_by_state_fingerprint_and_appends_stale_digest_update() {
         include_refine: false,
     };
 
-    // First session: the deferred first-turn digest rides the turn and
-    // persists (unranked: the pre-turn context has no task signal yet).
     let provider = Arc::new(ScriptedProvider::new(test_model()));
     provider.push_text_turn("noted");
     let session = digest_session_with_harness(Arc::clone(&provider), harness.clone()).await;
@@ -401,7 +389,6 @@ async fn resume_dedupes_by_state_fingerprint_and_appends_stale_digest_update() {
     assert_eq!(Some(persisted[1].as_str()), rows[1].1.as_deref());
 }
 
-/// The digest body of the newest digest custom entry (fixture lookup).
 fn digest_of_entries(entries: &[FileEntry]) -> String {
     entries
         .iter()
@@ -464,9 +451,6 @@ async fn prompt_rides_digest_row_into_the_run() {
         .unwrap();
     session.agent().wait_for_idle().await;
 
-    // The run's agent_end carries the digest custom row with the turn's
-    // prompt messages (TS parity). The lock snapshots the captured
-    // events and never crosses an await.
     let (end_messages, kinds) = {
         let captured = events.lock().unwrap();
         let Some(AgentEvent::AgentEnd { messages, .. }) = captured
@@ -503,7 +487,6 @@ async fn prompt_rides_digest_row_into_the_run() {
             .and_then(serde_json::Value::as_str),
         Some(crate::session_engine::headless::HARNESS_DIGEST_CUSTOM_TYPE)
     );
-    // The message pair streamed ahead of the user prompt's pair.
     assert_eq!(
         kinds,
         vec![
@@ -517,15 +500,11 @@ async fn prompt_rides_digest_row_into_the_run() {
         ]
     );
 
-    // The provider request carries the digest as a user turn ahead of
-    // the prompt (the engine-level conversion at the LLM boundary).
     let calls = provider.calls();
     assert_eq!(calls.len(), 1);
     assert!(user_text(&calls[0].messages[0]).contains("[harness-digest]"));
     assert_eq!(user_text(&calls[0].messages[1]), "hi there");
 
-    // The digest persisted exactly once (the loop's message_end), ahead
-    // of the user row.
     let entries = session.entries().await;
     let digest_rows = entries
         .iter()
@@ -537,8 +516,6 @@ async fn prompt_rides_digest_row_into_the_run() {
         .count();
     assert_eq!(digest_rows, 1);
 
-    // The second prompt does not re-deliver: the flag is consumed and the
-    // delivered row is the newest in-context digest.
     session
         .prompt("again", PromptOptions::default())
         .await
@@ -576,9 +553,6 @@ async fn prompt_rides_digest_row_into_the_run() {
     assert_eq!(digest_rows, 1);
 }
 
-/// The transcript and the loop context hold ONE representation of the
-/// turn (the custom row, appended once), never a duplicate user
-/// message.
 #[tokio::test]
 async fn prompt_injected_message_persists_one_custom_row() {
     let provider = Arc::new(ScriptedProvider::new(test_model()));
@@ -600,10 +574,6 @@ async fn prompt_injected_message_persists_one_custom_row() {
     session.prompt_injected_message(&notice).await.unwrap();
     session.agent().wait_for_idle().await;
 
-    // The provider request carries the notice text as its user-role
-    // view — once, with no duplicate user message. The first-turn
-    // harness digest rides ahead of it, exactly like a plain prompt's
-    // request.
     let calls = provider.calls();
     assert_eq!(calls.len(), 1);
     let user_texts: Vec<String> = calls[0]
@@ -623,8 +593,6 @@ async fn prompt_injected_message_persists_one_custom_row() {
         "no duplicate user message: {calls:?}"
     );
 
-    // One representation in the transcript: the custom row, exactly
-    // once, and no user row with the same text.
     let entries = session.entries().await;
     let notice_rows = entries
         .iter()
@@ -652,16 +620,6 @@ async fn prompt_injected_message_persists_one_custom_row() {
     );
 }
 
-/// The busy-delivery pins (the inbox-notice injection class): a message
-/// admitted while the agent streams must QUEUE with its streaming
-/// behavior — steer or follow-up — report the parked outcome
-/// ([`PromptOutcome::Queued`]), and carry every batched co-delivered row
-/// in the same batch; the streamingBehavior rejection stays only for the
-/// no-behavior call (the exact live failure text). Mutation: reverting
-/// the behavior-carrying admission to the busy bail turns the queue pins
-/// red; dropping the batch walk turns the batch pin red; reporting
-/// `Prompt` from the busy branch turns the outcome pins red; dropping the
-/// no-behavior bail turns the rejection pins red.
 #[tokio::test]
 async fn a_busy_session_queues_deliveries_with_a_behavior_and_rejects_without_one() {
     let provider = Arc::new(ScriptedProvider::new(test_model()));
@@ -684,7 +642,6 @@ async fn a_busy_session_queues_deliveries_with_a_behavior_and_rejects_without_on
         .await
         .unwrap(),
     );
-    // Start the stalled run and wait until the session streams.
     let held = {
         let session = Arc::clone(&session);
         tokio::spawn(async move {
@@ -710,9 +667,6 @@ async fn a_busy_session_queues_deliveries_with_a_behavior_and_rejects_without_on
         rest: serde_json::Map::default(),
     };
 
-    // The injected notice class queues by the delivery's behavior, and
-    // the outcome says so: a parked row is never reported as a finished
-    // turn (the daemon's delivery seat keys its drain off `Queued`).
     let outcome = session
         .prompt_injected_message_with_behavior(&notice("steer notice"), StreamingBehavior::Steer)
         .await
@@ -730,8 +684,6 @@ async fn a_busy_session_queues_deliveries_with_a_behavior_and_rejects_without_on
         .await
         .unwrap();
     assert_eq!(outcome, PromptOutcome::Queued);
-    // A custom row previews as an empty string, so the queue COUNTS are
-    // the observable: each behavior landed one batch on its queue.
     assert_eq!(
         session.agent().steering_previews().len(),
         1,
@@ -743,8 +695,6 @@ async fn a_busy_session_queues_deliveries_with_a_behavior_and_rejects_without_on
         "the follow-up delivery queues behind the run"
     );
 
-    // A user message with the steer behavior queues the same way (the
-    // operator ruling: user messages steer, never fail the delivery).
     let outcome = session
         .prompt(
             "continue",
@@ -767,9 +717,6 @@ async fn a_busy_session_queues_deliveries_with_a_behavior_and_rejects_without_on
         "the user's steer rides the steering queue"
     );
 
-    // The batched co-delivery rows ride the busy branch too (the accepted
-    // rows a batched turn already persisted must reach the agent): ONE
-    // batch, primary first, the rows in delivery order.
     let outcome = session
         .prompt(
             "batched primary",
@@ -802,7 +749,6 @@ async fn a_busy_session_queues_deliveries_with_a_behavior_and_rejects_without_on
         session.agent().steering_previews()
     );
 
-    // Without a behavior the busy rejection stays LOUD, both classes.
     let rejection = "Agent is already processing. \
 Specify streamingBehavior ('steer' or 'followUp') to queue the message.";
     let error = session
@@ -816,7 +762,6 @@ Specify streamingBehavior ('steer' or 'followUp') to queue the message.";
         .unwrap_err();
     assert_eq!(error.to_string(), rejection);
 
-    // Cleanup: abort the stalled run and let everything unwind.
     session.agent().abort();
     session.agent().wait_for_idle().await;
     let _ = held.await;
@@ -977,8 +922,6 @@ async fn blocked_images_refuse_primary_and_batched_image_prompts_at_admission() 
     assert!(session.agent().state().await.messages.is_empty());
 }
 
-/// The comparison covers the whole request - system prompt, tools, and
-/// every message row - with only the per-run timestamps normalized.
 #[tokio::test]
 async fn an_agent_message_custom_row_matches_the_plain_prompt_context() {
     let prompt = "[agent-message from child:research-lane]\n\nthe research is done";
@@ -992,8 +935,6 @@ async fn an_agent_message_custom_row_matches_the_plain_prompt_context() {
         .unwrap();
     plain_session.agent().wait_for_idle().await;
 
-    // The delivered shape: the `agent_message` custom row whose content
-    // is the same prompt (TS `createAgentSessionMessage`).
     let row_provider = Arc::new(ScriptedProvider::new(test_model()));
     row_provider.push_text_turn("ack");
     let (row_session, _row_tmp) = digest_session(Arc::clone(&row_provider)).await;
@@ -1028,8 +969,6 @@ async fn an_agent_message_custom_row_matches_the_plain_prompt_context() {
     );
 }
 
-/// The provider request with the per-run timestamps zeroed (every
-/// other byte is compared).
 fn normalized_context(context: &pa_agent::stream::LlmContext) -> serde_json::Value {
     let mut value = serde_json::to_value(context).unwrap();
     for message in value["messages"].as_array_mut().unwrap() {
@@ -1115,8 +1054,6 @@ async fn prompt_persists_tool_results() {
             _ => None,
         })
         .expect("toolResult entry persisted");
-    // Whole-object compare through the TS wire shape (timestamp is
-    // turn-dependent and asserted only by type).
     let value = serde_json::to_value(SessionAgentMessage::ToolResult(tool_result)).unwrap();
     assert_eq!(
         value,
@@ -1129,8 +1066,6 @@ async fn prompt_persists_tool_results() {
             "timestamp": value["timestamp"],
         })
     );
-    // The persisted file line carries the live-TS entry envelope: the
-    // message under `message`, chained to its assistant parent.
     let file = tmp
         .path()
         .join(format!("{}.jsonl", engine.session_id().await))
@@ -1157,12 +1092,6 @@ async fn prompt_persists_tool_results() {
     assert!(entry["timestamp"].as_str().is_some());
 }
 
-/// The tool-call lifecycle trace: a `tool_started` row at call issuance
-/// (call id, tool name, the command text), `tool_progress` heartbeat ticks
-/// while a long call runs, and the completed result carrying its duration.
-/// A stalled call is visible in the session trace while it runs — the
-/// Oscar incident showed a 13-minute recursive grep with a blank trace
-/// between issuance and the user's cancel.
 #[tokio::test]
 async fn long_tool_call_persists_started_tick_and_duration_rows() {
     struct SlowTool;
@@ -1186,8 +1115,6 @@ async fn long_tool_call_persists_started_tick_and_duration_rows() {
         ) -> pa_agent::BoxFut<'static, anyhow::Result<pa_agent::types::AgentToolResult>> {
             Box::pin(async {
                 let started = std::time::Instant::now();
-                // Staged long call: ~5s run with the tick threshold pinned
-                // at 1s, so the heartbeat fires well before completion.
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                 let mut result = pa_agent::types::AgentToolResult::text("done");
                 result.details = serde_json::json!({
@@ -1289,8 +1216,6 @@ async fn long_tool_call_persists_started_tick_and_duration_rows() {
         .expect("completed result carries durationMs");
     assert!(duration >= 4_500, "durationMs: {duration}");
 
-    // The rows also live on disk in the session jsonl (the trace the
-    // session zip contains), with the new types round-tripping.
     let file = tmp
         .path()
         .join(format!("{}.jsonl", engine.session_id().await))
@@ -1316,8 +1241,6 @@ async fn long_tool_call_persists_started_tick_and_duration_rows() {
     );
 }
 
-/// The short-call contract: the start row and the result row persist, and
-/// the heartbeat stays quiet (no `tool_progress` row under the threshold).
 #[tokio::test]
 async fn short_tool_call_persists_started_row_without_progress() {
     struct FastTool;
@@ -1392,10 +1315,6 @@ async fn short_tool_call_persists_started_row_without_progress() {
     );
 }
 
-/// The aborted completion carries the elapsed duration: the trace shows how
-/// long the call ran before the kill, not just that it died. Before this
-/// fix, the aborted toolResult row carried only the bare "Tool execution
-/// aborted" text with no duration.
 #[tokio::test]
 async fn aborted_tool_call_result_carries_elapsed_duration() {
     struct StalledTool(Arc<std::sync::atomic::AtomicBool>);
@@ -1420,8 +1339,6 @@ async fn aborted_tool_call_result_carries_elapsed_duration() {
             let entered = Arc::clone(&self.0);
             Box::pin(async move {
                 entered.store(true, std::sync::atomic::Ordering::SeqCst);
-                // The recursive-scan shape: unbounded runtime, only the
-                // abort ends it.
                 tokio::time::sleep(std::time::Duration::from_secs(600)).await;
                 Ok(pa_agent::types::AgentToolResult::text("done"))
             })
@@ -1456,8 +1373,6 @@ async fn aborted_tool_call_result_carries_elapsed_duration() {
     let prompt_engine = Arc::clone(&engine);
     let prompting =
         tokio::spawn(async move { prompt_engine.prompt("hi", PromptOptions::default()).await });
-    // Bounded entered wait: a stalled tool that never starts fails the
-    // test instead of hanging the suite.
     let tool_entered = tokio::time::timeout(std::time::Duration::from_secs(2), async {
         while !entered.load(std::sync::atomic::Ordering::SeqCst) {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -1468,7 +1383,6 @@ async fn aborted_tool_call_result_carries_elapsed_duration() {
         tool_entered.is_ok(),
         "the stalled tool never entered within 2s"
     );
-    // Let the call run briefly so the elapsed duration is non-zero.
     tokio::time::sleep(std::time::Duration::from_millis(150)).await;
     engine.agent().abort();
     prompting.await.unwrap().unwrap();
@@ -1503,8 +1417,6 @@ async fn aborted_tool_call_result_carries_elapsed_duration() {
     assert!(duration >= 100, "durationMs: {duration}");
 }
 
-/// Persisted `ipython`/`python` calls dispatch through `ToolDefinitionBridge`
-/// to the registered Python tool.
 #[tokio::test]
 async fn python_tool_aliases_dispatch_to_python_repl() {
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1585,9 +1497,6 @@ async fn python_tool_aliases_dispatch_to_python_repl() {
     assert_eq!(texts, ["echo:a", "echo:b"]);
 }
 
-/// A `toolResult` entry captured from a live TS session (read-only, from
-/// the installed product's own session store) parses into the Rust
-/// session types and re-serializes to the identical wire shape.
 #[test]
 fn ts_toolresult_entry_round_trips() {
     let golden: serde_json::Value = serde_json::from_str(include_str!(
@@ -1674,11 +1583,6 @@ async fn template_expansion_applies() {
     assert_eq!(user_text, "Fix lint please");
 }
 
-/// Git state is captured at both run boundaries (the TS run-boundary event
-/// path calls `recordGitStateIfChanged` on `agent_start`/`agent_end`): a commit
-/// made between session creation and the run lands as a `git_state` entry, a
-/// branch switch between turns is recorded by the next run, and an unchanged
-/// context at `agent_end` adds nothing.
 #[tokio::test]
 async fn run_boundaries_record_git_state() {
     fn git(cwd: &std::path::Path, args: &[&str]) {
@@ -1761,8 +1665,6 @@ async fn run_boundaries_record_git_state() {
     );
 }
 
-/// Cancelling a caller once its bill is resolved must not cancel that bill,
-/// whether the session lock or the durable store is busy.
 #[tokio::test]
 async fn a_resolved_model_bill_survives_its_callers_cancellation() {
     use std::future::Future;
@@ -1819,8 +1721,6 @@ async fn a_resolved_model_bill_survives_its_callers_cancellation() {
     .unwrap();
     let busy_session = Arc::clone(session.session_handle()).lock_owned().await;
     let mut recording = Box::pin(session.record_model_usage(Some(bill.clone())));
-    // One poll hands the bill to its recording task, which waits on the
-    // held session lock. Readiness is the store's signal, never a fixed sleep.
     assert!(recording
         .as_mut()
         .poll(&mut Context::from_waker(Waker::noop()))

@@ -1,7 +1,3 @@
-//! The scheduling protocol arms on the worker (`cron_list`, `heartbeats_list`,
-//! `heartbeat_manage`, `cron_add`, `cron_cancel`, `heartbeat_get`,
-//! `heartbeat_set`, `heartbeat_update`): payload validation and the store
-//! calls behind each `scheduled`-surface command.
 use super::{
     is_heartbeat_cron_job, json, normalize_heartbeat_delivery_mode, normalize_heartbeat_schedule,
     response_failure, response_success, CreateAgentCronJobInput, DaemonResponse,
@@ -9,8 +5,6 @@ use super::{
 };
 
 impl Worker {
-    /// `cron_list` (TS daemon-mode case): the store's jobs filtered by the
-    /// selector and the inactive cut.
     pub(crate) fn handle_cron_list(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("cron_list") {
             return response;
@@ -48,8 +42,6 @@ impl Worker {
         response_success(None, "cron_list", Some(json!({ "jobs": jobs })))
     }
 
-    /// `heartbeats_list` (TS daemon-mode `listHeartbeats`): the live or
-    /// paused heartbeat jobs as `{ job, sessionName?, firstMessage? }`.
     pub(crate) fn handle_heartbeats_list(&self) -> DaemonResponse {
         if let Err(response) = self.require_created("heartbeats_list") {
             return response;
@@ -91,8 +83,6 @@ impl Worker {
         )
     }
 
-    /// `heartbeat_manage` (TS daemon-mode case over `manageHeartbeat`): pause/resume/stop
-    /// a heartbeat by job id; an unknown id answers the TS error.
     pub(crate) async fn handle_heartbeat_manage(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("heartbeat_manage") {
             return response;
@@ -107,7 +97,6 @@ impl Worker {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        // The TS store treats any non-pause/non-stop action as resume.
         let action = match payload.get("action").and_then(Value::as_str) {
             Some("pause") => HeartbeatManagementAction::Pause,
             Some("stop") => HeartbeatManagementAction::Stop,
@@ -150,7 +139,6 @@ impl Worker {
         )
     }
 
-    /// `cron_add` (TS daemon-mode case over `createCronJobForState`).
     pub(crate) async fn handle_cron_add(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("cron_add") {
             return response;
@@ -204,8 +192,6 @@ impl Worker {
         }
     }
 
-    /// `cron_cancel` (TS daemon-mode case): cancel by job id, drop any
-    /// queued fire, and re-arm the timer.
     pub(crate) async fn handle_cron_cancel(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("cron_cancel") {
             return response;
@@ -246,8 +232,6 @@ impl Worker {
         }
     }
 
-    /// `heartbeat_get` (TS daemon-mode case): the session's live or paused
-    /// heartbeat, or null.
     pub(crate) fn handle_heartbeat_get(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("heartbeat_get") {
             return response;
@@ -277,8 +261,6 @@ impl Worker {
         )
     }
 
-    /// `heartbeat_set` (TS daemon-mode case over `createHeartbeatForState`): replace the
-    /// session's heartbeat.
     pub(crate) async fn handle_heartbeat_set(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("heartbeat_set") {
             return response;
@@ -316,8 +298,6 @@ impl Worker {
                     return response_failure(None, "heartbeat_set", &error.to_string(), None);
                 }
             };
-            // A replacement keeps the previous delivery mode unless the
-            // command carries one (TS `createHeartbeatForState`).
             let delivery_mode =
                 delivery_mode.or(previous.as_ref().and_then(|job| job.delivery_mode));
             (
@@ -360,8 +340,6 @@ impl Worker {
         }
     }
 
-    /// `heartbeat_update` (TS daemon-mode case over `updateHeartbeatForState`):
-    /// pause/resume/clear the session's heartbeat.
     pub(crate) async fn handle_heartbeat_update(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("heartbeat_update") {
             return response;
@@ -389,8 +367,6 @@ impl Worker {
                 .scheduled
                 .store()
                 .resume_heartbeat(&active_session_id, now),
-            // TS `updateHeartbeatForState`: anything but pause/resume clears the
-            // heartbeat.
             _ => self
                 .scheduled
                 .store()

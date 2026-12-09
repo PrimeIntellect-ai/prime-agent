@@ -1,10 +1,5 @@
-//! Thread-goal view state: the `goal_update` surface plus the tray goal
-//! label. Pure state and formatting; the session view owns the
-//! transcript rows.
-
 use pa_types::goal::{empty_goal_state, GoalState, GoalStatus};
 
-/// The announcement dedupe snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoalAnnouncementSnapshot {
     pub goal_id: Option<String>,
@@ -31,9 +26,6 @@ pub fn announcement_snapshot(goal: &GoalState) -> GoalAnnouncementSnapshot {
     }
 }
 
-/// State changes always announce; a goal-id change announces unless the
-/// new state is idle; within one goal only reason/error changes
-/// re-announce (an active goal never does).
 #[must_use]
 pub fn should_announce(
     previous: &GoalAnnouncementSnapshot,
@@ -54,7 +46,6 @@ pub fn should_announce(
     }
 }
 
-/// The token budget usage, or wall-clock seconds.
 #[must_use]
 pub fn format_goal_usage(goal: &GoalState) -> Option<String> {
     if let Some(budget) = goal.token_budget {
@@ -66,7 +57,6 @@ pub fn format_goal_usage(goal: &GoalState) -> Option<String> {
     Some(format!("{}s", goal.time_used_seconds))
 }
 
-/// The status-row text for one goal state at the given terminal width.
 #[must_use]
 pub fn format_goal_status(goal: &GoalState, columns: usize) -> String {
     let usage_text = format_goal_usage(goal)
@@ -115,8 +105,6 @@ pub fn format_goal_status(goal: &GoalState, columns: usize) -> String {
     }
 }
 
-/// `: <collapsed detail>` truncated to the remaining width (capped at
-/// 120 columns; dropped under 8).
 fn goal_detail_suffix(value: &str, prefix_width: usize, columns: usize) -> String {
     let detail: String = value.split_whitespace().collect::<Vec<_>>().join(" ");
     if detail.is_empty() {
@@ -129,7 +117,6 @@ fn goal_detail_suffix(value: &str, prefix_width: usize, columns: usize) -> Strin
     format!(": {}", truncate_plain(&detail, available_width))
 }
 
-/// `truncateToWidth` over unstyled text with the default `...` ellipsis.
 fn truncate_plain(text: &str, width: usize) -> String {
     let line: crate::Line = vec![crate::Span::raw(text.to_string())];
     crate::width::truncate_line(&line, width, "...")
@@ -138,8 +125,6 @@ fn truncate_plain(text: &str, width: usize) -> String {
         .collect::<String>()
 }
 
-/// The tray label while the goal is running; terminal states
-/// (idle/complete/error) carry no label.
 #[must_use]
 pub fn tray_goal_label(goal: &GoalState) -> Option<String> {
     match goal.status {
@@ -159,7 +144,6 @@ pub fn tray_goal_label(goal: &GoalState) -> Option<String> {
     }
 }
 
-/// `45s`, `12m 05s`, `1h 07m`.
 #[must_use]
 pub fn format_goal_elapsed(seconds: u64) -> String {
     if seconds < 60 {
@@ -175,20 +159,12 @@ pub fn format_goal_elapsed(seconds: u64) -> String {
     format!("{hours}h {remaining_minutes:02}m")
 }
 
-/// The read-only goal panel (the operator's 2026-09-24 directive): the
-/// dock's `Pursuing goal` row opens "what the goal prompt is" — the
-/// wrapped objective, the status facts, the same bottom-shortcuts shape
-/// as the docked panes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GoalPanel {
     pub goal: GoalState,
-    /// The panel's row budget (`picker_viewport_rows` at open): the
-    /// objective clips to it — a front-crop would hide the title and the
-    /// prompt's start.
     pub viewport_rows: usize,
 }
 
-/// The status word for the panel's facts row (`Active`/`Paused`/...).
 fn goal_status_word(status: GoalStatus) -> &'static str {
     match status {
         GoalStatus::Idle => "idle",
@@ -200,7 +176,6 @@ fn goal_status_word(status: GoalStatus) -> &'static str {
     }
 }
 
-/// Render the goal panel's frame.
 pub fn render_goal_panel(
     panel: &GoalPanel,
     theme: &crate::theme::Theme,
@@ -230,21 +205,11 @@ pub fn render_goal_panel(
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .unwrap_or("No objective recorded");
-    // Non-newline control characters scrub before the wrap: an escape
-    // sequence in an objective can never execute terminal control
-    // operations when rendered.
     let objective: String = objective
         .chars()
         .map(|c| if c.is_control() && c != '\n' { ' ' } else { c })
         .collect();
-    // The wrap width stays inside the frame (2 indent + wrapped text <=
-    // width): at a narrow terminal the objective wraps tighter rather
-    // than rendering rows the frame would silently truncate.
     let objective_width = width.saturating_sub(4).max(1);
-    // The frame's fixed rows outside the objective block (10): the objective
-    // renders in whatever the viewport budget leaves, clipping with a marker
-    // (a multi-screen objective keeps its title and first lines instead of
-    // front-cropping them away).
     let fixed = 10;
     let objective_budget = panel.viewport_rows.saturating_sub(fixed).max(1);
     let wrapped = crate::width::wrap_text(&objective, objective_width);
@@ -304,21 +269,14 @@ pub fn render_goal_panel(
         &format!("{close} close"),
     ));
     lines.push(Vec::new());
-    // The frame never renders past its budget; a terminal shorter than
-    // the pane degrades by truncation, same as the docked pickers.
     lines.truncate(panel.viewport_rows.max(1));
     lines
 }
 
-/// The session view's goal state (the current `goal_update` payload) and
-/// its announcement bookkeeping.
 #[derive(Debug, Default)]
 pub struct GoalView {
     pub goal: GoalState,
     last_announcement: GoalAnnouncementSnapshot,
-    /// The transcript index of the status row the last announcement wrote:
-    /// a following announcement rewrites it in place while it is still the
-    /// last entry (TS `showStatus` keeps its own last row current).
     pub last_status_index: Option<usize>,
 }
 
@@ -328,21 +286,15 @@ impl GoalView {
         Self::default()
     }
 
-    /// Drop the tracked status row after a transcript rebuild (the indices
-    /// belong to the previous chat).
     pub fn reset_row_tracking(&mut self) {
         self.last_status_index = None;
     }
 
-    /// Seed the state from an attach snapshot: the baseline absorbs the
-    /// state so reattachment never announces.
     pub fn seed(&mut self, goal: GoalState) {
         self.goal = goal;
         self.last_announcement = announcement_snapshot(&self.goal);
     }
 
-    /// Apply one `goal_update` (the baseline always advances): `true` when
-    /// the update announces as a status row.
     pub fn apply_update(&mut self, goal: GoalState) -> bool {
         let next = announcement_snapshot(&goal);
         let announce = should_announce(&self.last_announcement, &next);
@@ -456,9 +408,6 @@ mod tests {
         );
     }
 
-    /// The read-only goal panel (the operator's 2026-09-24 directive): the
-    /// dock's `Pursuing goal` row opens the wrapped objective and the status
-    /// facts.
     #[test]
     fn the_goal_panel_renders_the_objective_and_facts() {
         let theme = crate::theme::Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
@@ -524,9 +473,6 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(joined.contains("No objective recorded"), "{joined}");
-        // A multi-screen objective clips to the viewport budget with an ellipsis
-        // marker: the title and the prompt's first lines stay (the panel has no
-        // scrolling).
         let mut tall = goal(GoalStatus::Active);
         tall.objective = Some(
             (1..=200)
@@ -565,7 +511,6 @@ mod tests {
             !joined.contains("word-200"),
             "the clipped tail does not render"
         );
-        // A narrow frame wraps the objective inside its width: every rendered row fits.
         let mut narrow = goal(GoalStatus::Active);
         narrow.objective = Some("check the narrow wrap path".to_string());
         for width in [4usize, 5, 8, 12] {

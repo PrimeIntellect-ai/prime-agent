@@ -1,8 +1,3 @@
-//! Resource resolution wiring: the package manager resolves configured
-//! packages, settings arrays, auto-discovery, and bundled skills; the loader
-//! consumes the enabled paths (skills and prompts join the session). Theme
-//! loading is a downstream seam.
-
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -20,8 +15,6 @@ use crate::skills::{
     SourceScope as SkillSourceScope,
 };
 
-/// Session-facing provenance for resolved paths, keyed by resolved path
-/// (ordered: first entry wins, matching the TS metadata map).
 pub(crate) type SourceInfoIndex = Vec<(String, SkillSourceInfo)>;
 
 fn metadata_source_info(metadata: &PathMetadata, path: &Path) -> SkillSourceInfo {
@@ -44,7 +37,6 @@ fn metadata_source_info(metadata: &PathMetadata, path: &Path) -> SkillSourceInfo
     }
 }
 
-/// Record provenance for every resolved resource path (first wins).
 pub(crate) fn index_source_infos(index: &mut SourceInfoIndex, resources: &[ResolvedResource]) {
     for resource in resources {
         let key = resource.path.display().to_string();
@@ -57,8 +49,6 @@ pub(crate) fn index_source_infos(index: &mut SourceInfoIndex, resources: &[Resol
     }
 }
 
-/// The resolved-path provenance of a loaded file: exact match, else the
-/// nearest parent entry (a resource directory owns the files under it).
 pub(crate) fn find_source_info(
     index: &SourceInfoIndex,
     file_path: &Path,
@@ -83,8 +73,6 @@ pub(crate) fn find_source_info(
     None
 }
 
-/// Auto-discovered and package skill resources that point at a directory
-/// resolve to its `SKILL.md` when present.
 fn map_skill_path(resource: &ResolvedResource) -> PathBuf {
     let is_mappable = resource.metadata.source == MetadataSource::Auto
         || resource.metadata.origin == crate::packages::ResourceOrigin::Package;
@@ -112,7 +100,6 @@ pub(crate) fn enabled_paths(resources: &[ResolvedResource]) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Deduplicate by canonicalized path, preserving first-seen order.
 pub(crate) fn merge_paths(primary: &[String], additional: &[String], cwd: &Path) -> Vec<String> {
     let mut merged: Vec<String> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
@@ -126,8 +113,6 @@ pub(crate) fn merge_paths(primary: &[String], additional: &[String], cwd: &Path)
     merged
 }
 
-/// Resolve a resource path: tilde expansion, then cwd-relative
-/// absolutization.
 fn resolve_resource_path(input: &str, cwd: &Path) -> PathBuf {
     let trimmed = input.trim();
     if trimmed == "~" {
@@ -149,9 +134,6 @@ fn home_dir() -> PathBuf {
     pa_types::platform::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// The full resolve step of resource loading: package-manager resolution,
-/// returning the resolved paths, the enabled session paths (skills mapped
-/// to `SKILL.md`), and the provenance index.
 pub(crate) struct ResolutionOutput {
     pub resolved: ResolvedPaths,
     pub skill_paths: Vec<String>,
@@ -185,10 +167,6 @@ pub(crate) fn resolve_session_resources(
     index_source_infos(&mut source_infos, &resolved.themes);
 
     let enabled_prompts = as_strings(&enabled_paths(&resolved.prompts));
-    // Skill loading is first-wins by name, and bundled skills win every name
-    // collision: they load ahead of every other source, explicit paths
-    // included. The loser's collision diagnostic names the settings line
-    // that disables the bundled skill.
     let (builtin_skills, other_skills): (Vec<&ResolvedResource>, Vec<&ResolvedResource>) = resolved
         .skills
         .iter()

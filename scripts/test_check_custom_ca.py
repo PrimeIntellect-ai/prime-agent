@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Check receipt parsing rejects historical or non-completed assistant output."""
 from pathlib import Path
 from unittest.mock import patch
 import unittest

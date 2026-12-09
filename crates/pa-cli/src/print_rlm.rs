@@ -1,11 +1,3 @@
-//! Inline (daemonless) RLM subagents for the print runtime: the
-//! in-process child-session host over a tree of session nodes, the
-//! agent-messaging controller for that tree, the quiescence drive that
-//! holds a print run open until every admitted descendant settles, and
-//! the exit disposal. TS parity is `_createInlineRlmSubagentRuntime` +
-//! `waitForRlmQuiescence` minus the #2270 bug (print must wait for RLM
-//! quiescence, not just headless idle).
-
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
@@ -99,7 +91,6 @@ impl InlineSessionNode {
         self.session_name.lock().unwrap().clone()
     }
 
-    /// The endpoint block a delivered row's `from`/`target` fields carry.
     fn endpoint(&self) -> Value {
         let mut endpoint = json!({
             "activeSessionId": self.session_id,
@@ -111,13 +102,11 @@ impl InlineSessionNode {
         endpoint
     }
 
-    /// The session's own name for prompts (the recorded name, else the id).
     fn sender_name(&self) -> String {
         self.session_name()
             .unwrap_or_else(|| self.session_id.clone())
     }
 
-    /// Resolve one direct child by every selector the roster exposes.
     async fn find_child(&self, target: &str) -> Result<Arc<InlineChild>, String> {
         let children: Vec<Arc<InlineChild>> = self.children.lock().await.clone();
         let mut matches = Vec::new();
@@ -142,15 +131,11 @@ impl InlineSessionNode {
     }
 }
 
-/// One spawned child: its node, engine, driver task, and live state.
 pub(crate) struct InlineChild {
     pub(crate) rlm_child_id: String,
-    /// A factory state's child: the factory reads its settle through
-    /// collect, so no terminal notice reaches the parent.
     factory: bool,
     pub(crate) node: Arc<InlineSessionNode>,
     pub(crate) engine: Arc<SessionEngine>,
-    /// The child's model and request auth (the drive's boundary calls).
     model: Model,
     api_key: Option<String>,
     driver: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -185,7 +170,7 @@ pub(crate) fn root_node(
             .get_session_file()
             .map(|path| path.display().to_string())
             .as_deref(),
-        /*inherited*/ None,
+        None,
         &options.config.cwd,
         &options.config.agent_dir,
     );
@@ -216,8 +201,6 @@ pub(crate) fn root_node(
     })
 }
 
-/// Publish the built engine onto its node: the host and the messaging
-/// controller reach the session through this weak edge.
 pub(crate) async fn adopt_built_engine(
     node: &Arc<InlineSessionNode>,
     engine: &Arc<SessionEngine>,
@@ -229,8 +212,6 @@ pub(crate) async fn adopt_built_engine(
     *node.thinking.lock().unwrap() = Some(model_thinking_level(level));
 }
 
-/// The inline host and the agent-message handlers one engine build wires
-/// over its node (the root and every child get both).
 pub(crate) fn inline_subagent_wiring(
     node: &Arc<InlineSessionNode>,
 ) -> (
@@ -245,24 +226,17 @@ pub(crate) fn inline_subagent_wiring(
     (Arc::new(InlineHost(Arc::clone(node))), handlers)
 }
 
-/// The late fire-and-forget `agent_message.send` receipt sink: the
-/// receipt records through the node's adopted engine (the engine is
-/// published by `adopt_built_engine` right after the build).
 pub(crate) fn late_sent_agent_message_sink(
     node: &Arc<InlineSessionNode>,
 ) -> pa_core::LateSentAgentMessageHandler {
     let node = Arc::clone(node);
     Arc::new(move |tool_call_id, message| {
-        // Account on the whole ancestor chain before spawning: even a previously
-        // settled child may receive a late callback while the root is parking.
         let mut pending_nodes = Vec::new();
         let mut current = Some(Arc::clone(&node));
         while let Some(current_node) = current {
             current_node
                 .pending_receipts
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            // Admission must wake an already armed zero-count quiescence scan;
-            // waiting only for completion leaves a window for false success.
             current_node.activity.notify_waiters();
             current = current_node.parent_node();
             pending_nodes.push(current_node);
@@ -287,8 +261,6 @@ pub(crate) fn late_sent_agent_message_sink(
     })
 }
 
-/// Record one late receipt through the node's adopted engine; the sync
-/// sink spawns this, but correctness no longer depends on its timing.
 async fn record_late_sent_receipt(
     node: Arc<InlineSessionNode>,
     tool_call_id: String,
@@ -302,21 +274,6 @@ async fn record_late_sent_receipt(
         .await
 }
 
-// The quiescence drive
-
-/// Whether one child has live work (TS `child.isSessionActive`): not
-/// settled, or a delivered row waiting in its lane, or a turn
-/// streaming. (Live backgrounded cells are a child's own-drive hold,
-/// via [`has_unsettled_rlm_work`]'s engine arm — a child never settles
-/// while one of its cells is still running in the background, so it
-/// needs no arm here. A lingering background `bash()` handle is not
-/// live work: neither the root nor a child stays open for a detached
-/// process the model left behind.)
-/// The quiescence predicate, the collect wait, and the roster rows all
-/// read this one fact — never a second bookkeeping writer — so a
-/// follow-up delivered to a settled child reads unsettled until its
-/// driver re-admits the run. A disposed child keeps no live work: its
-/// terminal verdict stands.
 async fn child_is_unsettled(child: &Arc<InlineChild>) -> bool {
     if child.node.is_disposed() {
         return false;
@@ -334,19 +291,6 @@ async fn child_is_unsettled(child: &Arc<InlineChild>) -> bool {
     agent.has_queued_messages() || agent.state().await.is_streaming
 }
 
-/// Whether inline subagent work is unsettled (TS
-/// `_hasUnsettledRlmQuiescenceWork`): a running child, a delivered row
-/// waiting in a child's lane, or a row queued on the root's own agent,
-/// plus live backgrounded cells on either (a detached cell's terminal
-/// notice must still drain). Live background `bash()` handles do NOT
-/// hold the run: the daemon lane's headless barrier never waits for
-/// them (TS `--print` exits before the background command), so a
-/// lingering daemon the model left behind must not keep `-p` open —
-/// its completion still steers a row while other unsettled work holds
-/// the run, and the exit teardown reaps the process group.
-/// The goal/autonomous continuation gates and the drive's return read
-/// this one predicate: the live session state — not a bookkeeping flag
-/// alone — is the fact (TS `child.isSessionActive`).
 pub(crate) async fn has_unsettled_rlm_work(node: &Arc<InlineSessionNode>) -> bool {
     if node
         .pending_receipts
@@ -368,11 +312,6 @@ pub(crate) async fn has_unsettled_rlm_work(node: &Arc<InlineSessionNode>) -> boo
         })
 }
 
-/// Drive one inline session to quiescence: drain delivered messages as
-/// turns (through the print turn-boundary pair), wait out unsettled
-/// descendants, and return once the session is idle with an empty queue
-/// and a settled subtree — `true` when any turn drained (the drive loop
-/// re-enters the boundary so the turns it armed drain).
 pub(crate) async fn drive_to_quiescence(
     node: &Arc<InlineSessionNode>,
     engine: &Arc<SessionEngine>,
@@ -385,9 +324,6 @@ pub(crate) async fn drive_to_quiescence(
         if node.is_disposed() {
             return Ok(drained);
         }
-        // The wake registers before the checks (the enable-then-check
-        // pattern): a settle or delivery that lands mid-scan still wakes
-        // the parked drive; `notify_waiters` is the one event source.
         let notified = node.activity.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
@@ -412,9 +348,6 @@ pub(crate) async fn drive_to_quiescence(
             continue;
         }
         if !streaming && !has_unsettled_rlm_work(node).await {
-            // A settle that landed mid-scan fires the armed wake: poll
-            // it once instead of returning a false quiescence (the zero
-            // timeout is the one non-blocking poll).
             if tokio::time::timeout(std::time::Duration::ZERO, notified.as_mut())
                 .await
                 .is_ok()
@@ -446,8 +379,6 @@ async fn drive_child(child: Arc<InlineChild>) {
             return;
         }
         settle_child(&child, run_error).await;
-        // A settled child keeps listening: the enable-then-check park —
-        // a delivered row that lands mid-scan still wakes the driver.
         loop {
             let notified = child.node.activity.notified();
             tokio::pin!(notified);
@@ -469,15 +400,7 @@ async fn drive_child(child: Arc<InlineChild>) {
     }
 }
 
-/// Settle one child: capture its last assistant text as the answer,
-/// publish the terminal status, deliver the no-reply notice or the
-/// failure row to the parent, and fire the parent's activity. A terminal
-/// assistant row that stopped on a provider error settles failed like a
-/// drive error (the run path itself returns `Ok` for it).
 async fn settle_child(child: &Arc<InlineChild>, run_error: Option<String>) {
-    // The last assistant row: its text is the answer the collect envelope
-    // and the no-reply notice carry (trailing non-assistant rows are
-    // skipped); a provider-error stop on it is the terminal error.
     let (answer, terminal_error) =
         if let Some(pa_types::session::AgentMessage::Assistant(assistant)) =
             child.engine.session.last_assistant_message().await
@@ -542,11 +465,6 @@ async fn settle_child(child: &Arc<InlineChild>, run_error: Option<String>) {
                 )
             })
         };
-        // The notice queues on the parent's lane while this lock is held:
-        // every reader of `settled` reads it under this same lock, so none
-        // can observe the settled child before the parent's queue holds its
-        // row — the quiescence check reads the child state before the
-        // parent's queue and cannot return through the gap.
         if let (Some(parent), Some(notice)) = (&parent, notice.filter(|_| !child.factory)) {
             let delivered = match serde_json::to_value(notice) {
                 Ok(value) => deliver_row(parent, value),
@@ -564,11 +482,6 @@ async fn settle_child(child: &Arc<InlineChild>, run_error: Option<String>) {
     }
 }
 
-/// Deliver one custom row to a node's session: steer the loop form into
-/// the agent's steering lane (a streaming target picks it up at its next
-/// turn boundary; the quiescence drive drains it when idle), then fire
-/// the node's activity. One delivery path for kickoffs, replies, and
-/// notices alike.
 fn deliver_row(node: &Arc<InlineSessionNode>, row: Value) -> anyhow::Result<()> {
     let _delivery_guard = node.delivery_gate.lock().unwrap();
     if node.is_disposed() {
@@ -589,12 +502,6 @@ fn deliver_row(node: &Arc<InlineSessionNode>, row: Value) -> anyhow::Result<()> 
     Ok(())
 }
 
-// The exit disposal (TS `disposeHostedSubagentRuntimes`)
-
-/// Tear one inline child down, its subtree with it: mark it disposed,
-/// abort any running turn, dispose the kernel with a final namespace
-/// snapshot, and join the driver task. No child kernel may outlive the
-/// print process.
 async fn dispose_child(child: &Arc<InlineChild>) {
     let mut pending = vec![Arc::clone(child)];
     while let Some(current) = pending.pop() {
@@ -615,7 +522,6 @@ async fn dispose_child(child: &Arc<InlineChild>) {
     }
 }
 
-/// Tear every inline descendant of the root down.
 pub(crate) async fn dispose_inline_subagents(root: &Arc<InlineSessionNode>) {
     {
         let _delivery_guard = root.delivery_gate.lock().unwrap();
@@ -670,9 +576,6 @@ impl RlmSubagentHost for InlineHost {
                     &child_id,
                 )
             });
-            // Host requests run as detached tasks: same-parent spawns
-            // serialize on the node's spawn gate so the name check and the
-            // push are atomic.
             let spawn_gate = node.spawn_gate.lock().await;
             if node.is_disposed() {
                 anyhow::bail!("Cannot spawn from a disposed inline session");
@@ -763,11 +666,6 @@ impl RlmSubagentHost for InlineHost {
                 let thinking = pa_ai::models::clamp_thinking_level(&model, thinking);
                 (selector, ChildLane::Real(Box::new(model)), thinking)
             };
-            // The child's session: its own directory under the parent's
-            // artifacts tree; a persisted parent gives the child its own file
-            // with the parent edge, a no-session parent keeps the child in
-            // memory (TS `_createInlineRlmSubagentRuntime`), still pinned to
-            // the child's dir for its artifacts.
             let child_dir = rlm_child_session_dir(
                 &config.agent_dir,
                 node.session_file
@@ -857,9 +755,6 @@ impl RlmSubagentHost for InlineHost {
                     replied_since_task: false,
                 }),
             });
-            // Teardown can run while the engine is being built. Check while
-            // holding the roster lock so disposal either takes this child or
-            // admission rejects it; no child can land after the teardown drain.
             let mut children = node.children.lock().await;
             if node.is_disposed() {
                 drop(children);
@@ -869,8 +764,6 @@ impl RlmSubagentHost for InlineHost {
             children.push(Arc::clone(&child));
             drop(children);
             drop(spawn_gate);
-            // The kickoff: the task prompt rides the parent's `agent_message` row
-            // (TS `spawnMessage`), delivered through the one steer path.
             let kickoff_content = format!("[task from parent]\n\n{}", request.prompt);
             let kickoff_row = create_agent_session_message_row(&AgentSessionMessageRowPayload {
                 id: &format!(
@@ -922,8 +815,6 @@ impl RlmSubagentHost for InlineHost {
         Box::pin(async move {
             let child = node.find_child(&target).await.map_err(anyhow::Error::msg)?;
             let was_running = !child.state.lock().await.settled;
-            // Cancel the child and its subtree: runs abort, kernels get
-            // their final snapshots, drivers join.
             dispose_child(&child).await;
             let unsettled = child_is_unsettled(&child).await;
             let entry = {
@@ -940,7 +831,6 @@ impl RlmSubagentHost for InlineHost {
                 .lock()
                 .await
                 .retain(|other| !Arc::ptr_eq(other, &child));
-            // The settle that the parked parent drive waits for.
             node.activity.notify_waiters();
             Ok(RlmDeleteSubagentResult {
                 subagent: entry,
@@ -968,8 +858,6 @@ impl RlmSubagentHost for InlineHost {
             };
             let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
             loop {
-                // The wake registers before the snapshot: a settle that
-                // lands mid-scan still wakes the collect.
                 let notified = node.activity.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
@@ -1065,7 +953,6 @@ impl RlmSubagentHost for InlineHost {
     }
 }
 
-/// Append one durable `session_info` name row to a node's session.
 async fn rename_session(node: &Arc<InlineSessionNode>, name: &str) -> anyhow::Result<()> {
     let parent = node.parent_node();
     let _name_guard = if let Some(parent) = &parent {
@@ -1130,10 +1017,6 @@ fn roster_entry(
     }
 }
 
-// The messaging controller (the `agent_message.*` kernel surface)
-
-/// The family roster and delivery controller over one node's tree
-/// position: the parent, the siblings, and the children.
 struct InlineMessages(Arc<InlineSessionNode>);
 
 impl AgentMessageController for InlineMessages {
@@ -1184,9 +1067,6 @@ impl AgentMessageController for InlineMessages {
         if input.target == node.session_id {
             anyhow::bail!("Agent messaging cannot target the sending session");
         }
-        // The sender's relationship to the target: the parent (the
-        // sender is its child), a sibling, or one of the sender's own
-        // children (the sender is their parent).
         let mut target: Option<(Arc<InlineSessionNode>, AgentFamilyRelationship)> = None;
         if let Some(parent) = node.parent_node() {
             if parent.session_id == input.target {
@@ -1214,10 +1094,6 @@ impl AgentMessageController for InlineMessages {
         let Some((target_node, relationship)) = target else {
             anyhow::bail!("No family member matches \"{}\"", input.target);
         };
-        // Marked before the delivery, so a fast child's reply cannot race
-        // the marking: a reply to the parent withholds the no-reply
-        // notice; a fresh task from the parent means silence this round
-        // earns it.
         match relationship {
             AgentFamilyRelationship::Child => {
                 for child in target_node.children.lock().await.iter() {
@@ -1255,9 +1131,6 @@ impl AgentMessageController for InlineMessages {
             .get()
             .and_then(Weak::upgrade)
             .ok_or_else(|| anyhow::anyhow!("the target session is not running"))?;
-        // One delivery path: the steer lane; a streaming target picks
-        // the row up at its next turn boundary, the drive drains it when
-        // idle.
         let streaming = engine.session.agent().state().await.is_streaming;
         deliver_row(&target_node, row)?;
         let (delivered_at, queued_at, status) = if streaming {
@@ -1359,9 +1232,6 @@ mod tests {
         assert_eq!(admitted, 0);
     }
 
-    /// The fake python tool of the landing test: records one late receipt
-    /// through the print path (the factored async fn) while its cell's
-    /// result row has not landed.
     struct LateReceiptPythonTool {
         node: Arc<InlineSessionNode>,
     }
@@ -1486,7 +1356,6 @@ mod tests {
                 },
             },
         );
-        // Even with no active child turn in the root's roster, pending work holds it.
         assert!(has_unsettled_rlm_work(&root).await);
         assert!(
             tokio::time::timeout(std::time::Duration::ZERO, notified)
@@ -1545,9 +1414,6 @@ mod tests {
         .unwrap();
         let engine = Arc::new(headless.engine);
         adopt_built_engine(&node, &engine, &headless.model).await;
-        // The scripted turn runs a fake python tool in place of the
-        // kernel-backed one: the tool records the receipt while its cell's
-        // result row has not landed.
         engine
             .session
             .agent()
@@ -1566,7 +1432,6 @@ mod tests {
         assert_eq!(outcome, pa_core::session_engine::PromptOutcome::Prompt);
         engine.session.agent().wait_for_idle().await;
 
-        // The landed row carries the receipt in live state.
         let state = engine.session.agent().state().await;
         let result = state
             .messages

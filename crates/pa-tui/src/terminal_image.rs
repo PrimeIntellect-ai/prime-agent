@@ -1,11 +1,3 @@
-//! Terminal image metadata: pixel-dimension parsing, the bounded-prefix
-//! dimension read the render path uses, and the textual fallback row.
-//! Every tool-result image row is the textual fallback (TS mounts `Image`
-//! components with `fallbackOnly`), so the TUI never decodes a whole
-//! payload: [`get_image_dimensions_prefix`] reads dimensions from a
-//! bounded prefix. [`is_image_line`] stays for the exit-flush scrollback.
-
-/// Image pixel dimensions (TS `ImageDimensions`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageDimensions {
     pub width_px: u32,
@@ -15,8 +7,6 @@ pub struct ImageDimensions {
 const KITTY_PREFIX: &str = "\x1b_G";
 const ITERM2_PREFIX: &str = "\x1b]1337;File=";
 
-/// Whether a rendered row carries an image placement sequence (TS
-/// `isImageLine`).
 pub fn is_image_line(line: &str) -> bool {
     line.contains(KITTY_PREFIX) || line.contains(ITERM2_PREFIX)
 }
@@ -127,29 +117,17 @@ fn webp_dimensions(bytes: &[u8]) -> Option<ImageDimensions> {
     }
 }
 
-/// The bounded-prefix decode budget for [`get_image_dimensions_prefix`]:
-/// a payload whose header spills past the budget reports `None`.
 pub const IMAGE_DIMENSIONS_PREFIX_BYTES: usize = 1024;
 
-/// Read an image's pixel dimensions from a BOUNDED PREFIX of its base64
-/// payload (image-heavy tool results must never be decoded whole for a
-/// metadata row). `None` for unsupported mime types, payloads that do
-/// not decode at the quantum-aligned prefix, or headers that spill past
-/// [`IMAGE_DIMENSIONS_PREFIX_BYTES`].
 pub fn get_image_dimensions_prefix(
     base64_data: &str,
     mime_type: &str,
     max_decoded_bytes: usize,
 ) -> Option<ImageDimensions> {
     use base64::Engine;
-    // The bounded window comes first and the trim stays INSIDE it: a
-    // payload padded with megabytes of trailing whitespace never pays a
-    // full-suffix scan.
     let window = base64_data.trim_start();
     let take = (max_decoded_bytes.div_ceil(3) * 4).min(window.len());
     let window = window.get(..take)?.trim_end();
-    // Keep the prefix at a multiple of 4 base64 characters so the slice
-    // decodes as a complete unpadded sequence.
     let aligned = window.len() - window.len() % 4;
     let prefix = window.get(..aligned)?;
     let bytes = base64::engine::general_purpose::STANDARD
@@ -164,8 +142,6 @@ pub fn get_image_dimensions_prefix(
     }
 }
 
-/// The textual fallback for an image that cannot be displayed (TS
-/// `imageFallback`).
 pub fn image_fallback(
     mime_type: &str,
     dimensions: Option<ImageDimensions>,
@@ -189,7 +165,7 @@ mod tests {
 
     fn tiny_png(width: u32, height: u32) -> String {
         let mut bytes = vec![0x89, b'P', b'N', b'G'];
-        bytes.extend(vec![0u8; 12]); // length + IHDR tag
+        bytes.extend(vec![0u8; 12]);
         bytes.extend(width.to_be_bytes());
         bytes.extend(height.to_be_bytes());
         base64::engine::general_purpose::STANDARD.encode(bytes)
@@ -219,12 +195,11 @@ mod tests {
     fn jpeg_dimensions_parse_from_sof_marker() {
         let mut bytes = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10];
         bytes.extend(*b"JFIF");
-        bytes.extend(vec![0u8; 12]); // APP0 body
-        bytes.extend([0xff, 0xc0, 0x00, 0x11, 0x08]); // SOF0
-        bytes.extend(720u16.to_be_bytes()); // height
-        bytes.extend(1080u16.to_be_bytes()); // width
-        bytes.extend(vec![0u8; 8]); // SOF payload tail: the scan needs
-                                    // `offset + 9 < len`
+        bytes.extend(vec![0u8; 12]);
+        bytes.extend([0xff, 0xc0, 0x00, 0x11, 0x08]);
+        bytes.extend(720u16.to_be_bytes());
+        bytes.extend(1080u16.to_be_bytes());
+        bytes.extend(vec![0u8; 8]);
         let data = base64::engine::general_purpose::STANDARD.encode(bytes);
         assert_eq!(
             get_image_dimensions_prefix(&data, "image/jpeg", IMAGE_DIMENSIONS_PREFIX_BYTES),
@@ -250,11 +225,11 @@ mod tests {
         );
 
         let mut webp = b"RIFF".to_vec();
-        webp.extend([0x24, 0x00, 0x00, 0x00]); // size
+        webp.extend([0x24, 0x00, 0x00, 0x00]);
         webp.extend(b"WEBPVP8X");
-        webp.extend(vec![0u8; 14]); // VP8X size + flags + canvas minus-1
-        webp[24] = 0x63; // width - 1 = 99
-        webp[27] = 0x4f; // height - 1 = 79
+        webp.extend(vec![0u8; 14]);
+        webp[24] = 0x63;
+        webp[27] = 0x4f;
         let data = base64::engine::general_purpose::STANDARD.encode(webp);
         assert_eq!(
             get_image_dimensions_prefix(&data, "image/webp", IMAGE_DIMENSIONS_PREFIX_BYTES),
@@ -295,8 +270,6 @@ mod tests {
 
     #[test]
     fn the_prefix_read_never_touches_the_payload_past_the_budget() {
-        // A payload whose prefix decodes but whose tail (past the
-        // budget) is invalid base64 still reports its dimensions.
         let header = tiny_png(640, 480);
         let poisoned = format!("{header}{}{}", "A".repeat(4096), "!".repeat(64));
         assert_eq!(
@@ -306,8 +279,6 @@ mod tests {
                 height_px: 480
             })
         );
-        // A header that spills past the budget reports None: dims sit
-        // at byte 16 here, so a 12-byte budget cannot see them.
         assert_eq!(get_image_dimensions_prefix(&header, "image/png", 12), None);
     }
 

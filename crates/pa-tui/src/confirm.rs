@@ -1,25 +1,16 @@
-//! The yes/no confirm selector: the shared menu grammar over the title,
-//! the message as its description lines, and a small option list that
-//! answers the pending question.
-
 use crate::keybindings::KeybindingsManager;
 use crate::menu_panel::{hint_row, key_hint, menu_row};
 use crate::theme::{Theme, ThemeColor};
 use crate::width::truncate_line;
 use crate::Line;
 
-/// One answer to the pending question.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfirmAction {
-    /// Enter on an option: its label.
     Select(String),
-    /// Escape or ctrl+c: the question was declined.
     Cancel,
-    /// Navigation only.
     None,
 }
 
-/// A pending confirm. Owns the editor dock while open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfirmPanel {
     title: String,
@@ -69,7 +60,6 @@ impl ConfirmPanel {
         ConfirmAction::None
     }
 
-    /// The pane's rendered rows.
     #[must_use]
     pub fn render(&self, theme: &Theme, width: usize, kb: &KeybindingsManager) -> Vec<Line> {
         let mut lines: Vec<Line> = Vec::new();
@@ -98,8 +88,6 @@ impl ConfirmPanel {
     }
 }
 
-/// The pane's key hint: the shared hint-row grammar (an unbound action is
-/// omitted, never advertised with a default key).
 fn hint(kb: &KeybindingsManager) -> String {
     [
         key_hint(kb, &["tui.select.up", "tui.select.down"], "navigate"),

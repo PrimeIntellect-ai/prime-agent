@@ -1,10 +1,4 @@
 #!/usr/bin/env python3
-"""Real daemon check of preserved legacy sockets and the byte-length fallback.
-
-A Darwin uname shim exercises the actual published launcher on Linux with the
-exact CI-built payload. The daemon runs only in fixture-owned homes and socket
-paths. No installer downloads occur.
-"""
 import argparse
 import json
 import os
@@ -106,7 +100,6 @@ def main():
             long_pin = f'{long_tmp}/prime-agent-rust-{fixture_uid}/daemon.sock'
             assert len(long_pin) <= 103 and len(long_pin.encode()) > 103, long_pin
             candidate = Path(f'/tmp/prime-agent-rust-{fixture_uid}')
-            # Atomic reservation: a collision never authorizes cleanup.
             candidate.mkdir(mode=0o700, exist_ok=False)
             fallback_dir = candidate
             fallback = fallback_dir / 'daemon.sock'

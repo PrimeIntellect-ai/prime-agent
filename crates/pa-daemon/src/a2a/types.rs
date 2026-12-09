@@ -31,8 +31,6 @@ pub enum TaskState {
 }
 
 impl TaskState {
-    /// The terminal states: a task accepts no more work and its streams
-    /// close.
     #[must_use]
     pub fn is_terminal(self) -> bool {
         matches!(
@@ -50,7 +48,6 @@ pub enum Role {
     Agent,
 }
 
-/// One message part: exactly one of `text`, `raw`, `url`, `data`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Part {
@@ -92,16 +89,12 @@ impl Part {
     }
 }
 
-/// Why a message's parts cannot become a prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PartsError {
-    /// No parts, an invalid part, or no text at all (-32602).
     Invalid(&'static str),
-    /// A valid non-text part (-32005: the card declares text input only).
     NotText,
 }
 
-/// The prompt text of a message: its text parts joined by newlines.
 pub fn prompt_text(parts: &[Part]) -> Result<String, PartsError> {
     if parts.is_empty() {
         return Err(PartsError::Invalid("message.parts must not be empty"));
@@ -156,7 +149,6 @@ pub struct Task {
     pub id: String,
     pub context_id: String,
     pub status: TaskStatus,
-    /// `None` omits the field (a `ListTasks` row without `includeArtifacts`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub artifacts: Option<Vec<Artifact>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -181,7 +173,6 @@ pub struct TaskArtifactUpdateEvent {
     pub last_chunk: bool,
 }
 
-/// The opening `task` frame is written from the snapshot.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum StreamResponse {
@@ -211,8 +202,6 @@ pub struct SendMessageConfiguration {
 }
 
 impl SendMessageConfiguration {
-    /// Whether the client takes `media_type` in the reply; no list takes
-    /// anything.
     #[must_use]
     pub fn accepts_output(&self, media_type: &str) -> bool {
         self.accepted_output_modes.is_empty()

@@ -1,9 +1,5 @@
-//! The outcome/provider/model/error classification family: the TS
-//! `runOutcome`/`telemetryProviderCategory`/`modelCategory`/`errorCategory`
-//! ports and their string-matching helpers.
 use super::{AssistantMessage, StopReason, Value};
 
-/// Run outcome per the TS `runOutcome`: aborted beats error beats success.
 pub(super) fn run_outcome(last_assistant: Option<&AssistantMessage>) -> &'static str {
     match last_assistant {
         Some(message) => match message.stop_reason {
@@ -55,9 +51,6 @@ pub(super) fn model_category(model: &str) -> &str {
         .unwrap_or("custom")
 }
 
-/// TS `errorCategory`: classify the assistant error message; null when the
-/// run did not end in an error. Regex ports:
-/// `\b401\b|\b403\b|auth|api.?key|credential|unauthori[sz]ed|forbidden` etc.
 pub(super) fn error_category(last_assistant: Option<&AssistantMessage>) -> Value {
     let Some(message) = last_assistant else {
         return Value::Null;
@@ -105,7 +98,6 @@ pub(super) fn error_category(last_assistant: Option<&AssistantMessage>) -> Value
     Value::from("other")
 }
 
-/// TS `a.?b` two-word match: the words with at most one character between.
 fn near(haystack: &str, first: &str, second: &str) -> bool {
     haystack.match_indices(first).any(|(index, _)| {
         let rest = &haystack[index + first.len()..];
@@ -113,7 +105,6 @@ fn near(haystack: &str, first: &str, second: &str) -> bool {
     })
 }
 
-/// TS `a.*b` two-word match: both present, `first` before `second`.
 fn contains_in_order(haystack: &str, first: &str, second: &str) -> bool {
     haystack
         .find(first)
@@ -125,8 +116,6 @@ fn contains_any(haystack: &str, needles: &[&str]) -> bool {
     needles.iter().any(|needle| haystack.contains(needle))
 }
 
-/// `\b5\d\d\b` from the TS regex, approximated on a lowercased message: a
-/// 500..=599 run bounded by non-digits.
 fn looks_like_5xx(error: &str) -> bool {
     let bytes = error.as_bytes();
     for index in 0..bytes.len() {

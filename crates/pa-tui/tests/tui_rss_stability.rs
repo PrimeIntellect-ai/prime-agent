@@ -18,7 +18,6 @@ use support::{
     write_json, MockSupervisor, Request,
 };
 
-/// Resident memory of this process in bytes.
 fn resident_bytes() -> u64 {
     let statm = std::fs::read_to_string("/proc/self/statm").expect("read statm");
     let pages: u64 = statm
@@ -30,8 +29,6 @@ fn resident_bytes() -> u64 {
     pages * 4096
 }
 
-/// The plateau allowance: transient allocator growth plus the headless harness's own retained
-/// frames (one small text per distinct frame).
 const PLATEAU_BYTES: u64 = 256 * 1024 * 1024;
 
 impl MockSupervisor {
@@ -166,8 +163,6 @@ fn stream_turn(writer: &mut UnixStream) {
     write_json(writer, &event(json!({ "type": "agent_end" })));
 }
 
-/// A long scripted session must not grow the TUI's resident memory without bound: the transcript
-/// grows with the session (as designed), but no per-frame or per-event class may accumulate.
 #[test]
 fn interactive_session_rss_plateaus_over_long_stream() {
     const TURNS: usize = 40;

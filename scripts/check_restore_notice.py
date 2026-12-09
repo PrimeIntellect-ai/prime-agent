@@ -46,7 +46,6 @@ def texts(value):
         for item in value:
             yield from texts(item)
     elif isinstance(value, dict):
-        # Content blocks have one text member. Avoid matching tool-call arguments.
         if isinstance(value.get('text'), str):
             yield value['text']
 
@@ -87,9 +86,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             finish = 'tool_calls'
         else:
             if self.server.phase == 'setup':
-                # Observe the real debounced snapshot before ending either process.
-                # Rust's existing print shutdown only disposes descendant kernels;
-                # the fixture does not claim root shutdown/flush parity.
                 deadline = time.monotonic() + 15
                 while time.monotonic() < deadline:
                     paths = list(self.server.root.rglob('kernel-state.dill'))
@@ -157,7 +153,6 @@ def skill_availability(requests):
 
 
 def validate_skill_availability(actual):
-    """Print mode hides the unwired agent-observe and rlm-heartbeat skills."""
     assert actual == {
         'preimports': {'agent_message': True, 'agent_observe': False, 'rlm_heartbeat': False},
         'model_visible': {'agent-message': True, 'agent-observe': False, 'rlm-heartbeat': False}}, actual
@@ -216,15 +211,12 @@ def run_case(binary, root, observation):
                                for phase, requests in server.requests.items()})
         actual = probe_from(server.requests['resume'], PROBE)
         assert actual == {'marker': 'namespace-survived', 'cwd': str(cwd), 'env': None}, actual
-        # A restore triggered by the first cell is queued for the next user turn;
-        # the acknowledgement prompt must carry it. Every request is recorded.
         notice_request_numbers = [i + 1 for i, body in enumerate(server.requests['resume'])
                                   if notices_in(body)]
         notices = notices_in(server.requests['resume'][-1])
         assert len(notices) == 1, 'restore notice missing from acknowledgement request: %s' % notices
         notice = notices[0]
         assert 'revived from your previous session' in notice and 'restore_parity_marker' in notice, notice
-        # Persisted/renderable notice is inspected separately from the provider request.
         entries = [json.loads(line) for line in session_files[0].read_text().splitlines()]
         stored = [row for row in entries if row.get('customType') == 'ipython_state_restored']
         assert len(stored) == 1 and stored[0].get('display') is True, stored

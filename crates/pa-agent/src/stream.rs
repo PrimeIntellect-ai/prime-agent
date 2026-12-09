@@ -1,16 +1,9 @@
-//! Minimal model-facing streaming surface for the agent loop, mirroring the
-//! parts of the TS provider layer the loop consumes. Provider failures are
-//! encoded as a terminal `error` event, not thrown; a Rust `StreamFn` may
-//! still return `Err`, which the loop treats as a run failure.
-
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::{mpsc, Notify};
 
 use crate::types::{AssistantMessage, Model, StopReason, ThinkingLevel, ToolCall};
 
-/// Event protocol for a model stream: `Start` before partial updates, then a
-/// terminal `Done`/`Error` carrying the final message.
 #[derive(Debug, Clone)]
 pub enum AssistantMessageEvent {
     Start {
@@ -94,7 +87,6 @@ impl AssistantMessageEvent {
     }
 }
 
-/// Tool definition sent to the model in the LLM context.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolDefinition {
     pub name: String,
@@ -109,45 +101,29 @@ pub struct LlmContext {
     pub tools: Vec<ToolDefinition>,
 }
 
-/// Provider response as the response hook sees it (the pa-ai mirror lives
-/// in `pa-types`).
 #[derive(Debug, Clone)]
 pub struct ProviderResponse {
     pub status: u16,
-    /// Ordered (`BTreeMap`): response metadata can serialize into failure
-    /// diagnostics on the wire; unordered iteration would leak random key
-    /// order into the bytes.
     pub headers: std::collections::BTreeMap<String, String>,
 }
 
-/// Hook invoked with the outbound provider payload before sending; return
-/// `Some` to replace the payload. The payload crosses in its wire shape
-/// (JSON), not as a provider-crate type.
 pub type OnPayloadHook =
     std::sync::Arc<dyn Fn(serde_json::Value, &Model) -> Option<serde_json::Value> + Send + Sync>;
 
-/// Hook invoked after the HTTP response is received and before the body is
-/// read.
 pub type OnResponseHook = std::sync::Arc<dyn Fn(ProviderResponse, &Model) + Send + Sync>;
 
-/// Stream request options (subset of the TS `SimpleStreamOptions` the loop
-/// uses, plus the request hooks the TS options carry).
 #[derive(Clone)]
 pub struct StreamRequestOptions {
     pub temperature: Option<f64>,
     pub max_tokens: Option<u64>,
     pub reasoning: ThinkingLevel,
     pub session_id: Option<String>,
-    /// The requested provider transport; `None` leaves it to the provider.
     pub transport: Option<crate::types::Transport>,
-    /// The requested provider service tier; `None` means no tier request.
     pub service_tier: Option<crate::types::ServiceTier>,
     pub api_key: Option<String>,
     pub signal: crate::abort::AbortSignal,
     pub on_payload: Option<OnPayloadHook>,
     pub on_response: Option<OnResponseHook>,
-    /// Extra request headers (TS `SimpleStreamOptions.headers`), merged
-    /// over the provider's auth-resolved headers at the adapter seam.
     pub headers: Option<std::collections::BTreeMap<String, String>>,
 }
 
@@ -187,18 +163,9 @@ impl Default for StreamRequestOptions {
     }
 }
 
-/// The streaming surface the agent loop consumes.
-///
-/// `next_event` returns `None` when the event sequence is exhausted; `result`
-/// must resolve after a terminal event. A stream that ends without one
-/// returns an error (the TS version would hang forever).
 pub trait ModelStream: Send {
     fn next_event(&mut self) -> crate::BoxFut<'_, Option<AssistantMessageEvent>>;
-    /// Final assistant message; resolves after a terminal `done`/`error` event
-    /// or an explicit `end(result)`.
     fn result(&mut self) -> crate::BoxFut<'_, anyhow::Result<AssistantMessage>>;
-    /// Close/cancel the underlying stream, used when the agent aborts
-    /// mid-stream. Must be idempotent.
     fn close(&mut self) {}
 }
 
@@ -218,14 +185,12 @@ struct SharedStreamState {
     closed: std::sync::Mutex<bool>,
 }
 
-/// Producer handle of an [`AssistantMessageEventStream`].
 #[derive(Clone)]
 pub struct AssistantMessageEventStreamHandle {
     tx: mpsc::UnboundedSender<AssistantMessageEvent>,
     shared: Arc<SharedStreamState>,
 }
 
-/// Consumer side of the event stream; implements [`ModelStream`].
 pub struct AssistantMessageEventStream {
     rx: mpsc::UnboundedReceiver<AssistantMessageEvent>,
     shared: Arc<SharedStreamState>,
@@ -296,8 +261,6 @@ impl AssistantMessageEventStreamHandle {
 }
 
 impl AssistantMessageEventStream {
-    /// Drain any already-queued events, returning `None` once the queue is
-    /// empty and the stream was ended/closed.
     fn try_next(&mut self) -> Option<AssistantMessageEvent> {
         if *self.shared.closed.lock().unwrap() {
             return self.rx.try_recv().ok();
@@ -325,8 +288,6 @@ impl ModelStream for AssistantMessageEventStream {
                             self.closed = true;
                             return self.try_next();
                         }
-                        // A terminal event resolved `result()` early (its push
-                        // notifies waiters); keep waiting for channel events.
                     }
                 }
             }
@@ -340,8 +301,6 @@ impl ModelStream for AssistantMessageEventStream {
                     return Ok(message);
                 }
                 if *self.shared.closed.lock().unwrap() {
-                    // Stream ended without a terminal event; unlike TS (which
-                    // hangs forever), surface an error.
                     return Err(anyhow::anyhow!(
                         "Assistant message event stream ended without a terminal done/error event"
                     ));

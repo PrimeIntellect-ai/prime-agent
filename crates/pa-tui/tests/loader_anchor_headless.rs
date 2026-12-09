@@ -1,7 +1,3 @@
-//! Headless e2e for the loader's anchor (operator report 2026-09-28: "the waiting/executing timer
-//! resets on every agents-view round trip"): the re-mounted loader anchors at the LAST HUMAN
-//! PROMPT's time, never the re-attach instant (TS anchors at the mount — deliberate divergence).
-//! Each `run_plan` below is one leg of the round trip: the returning client is a fresh process.
 #![cfg(unix)]
 #![warn(clippy::allow_attributes_without_reason)]
 
@@ -20,8 +16,6 @@ use support::{
     write_json, Request,
 };
 
-/// One mock daemon: serves one client connection, answering the attach with a mid-turn snapshot
-/// whose user message is `prompt_age_ms` old.
 struct MockSupervisor {
     listener: UnixListener,
     prompt_age_ms: u64,
@@ -35,8 +29,6 @@ impl MockSupervisor {
         }
     }
 
-    /// Serve one client connection until it goes quiet (bounded, so the plan teardown join always
-    /// finishes).
     fn serve(self) {
         let Some(stream) = accept_within_idle_window(&self.listener) else {
             return;
@@ -48,9 +40,6 @@ impl MockSupervisor {
                 }
                 "attach" => {
                     write_json(writer, &attach_data(id, self.prompt_age_ms));
-                    // The turn settles 2.5s later from a side thread (the reader loop keeps
-                    // answering, so the loader's anchored frame always renders before the end
-                    // clears it), and the run's settle completes instead of waiting forever.
                     let mut event_writer = writer.try_clone().expect("clone event socket");
                     std::thread::spawn(move || {
                         std::thread::sleep(std::time::Duration::from_millis(2500));
@@ -73,8 +62,6 @@ impl MockSupervisor {
     }
 }
 
-/// The attach result: a mid-turn snapshot whose LAST HUMAN PROMPT is `prompt_age_ms` old and whose
-/// state is streaming (the frame the agents-view round trip returns into).
 fn attach_data(id: &str, prompt_age_ms: u64) -> Value {
     #[expect(
         clippy::cast_possible_truncation,
@@ -96,8 +83,6 @@ fn attach_data(id: &str, prompt_age_ms: u64) -> Value {
     response
 }
 
-/// Run one headless leg against a fresh mock whose prompt is `prompt_age_ms` old, and return the
-/// loader's rendered elapsed seconds (the `Waiting · {elapsed}` readout).
 fn loader_elapsed_secs(prompt_age_ms: u64) -> u64 {
     // The ambient TMUX variable adds a startup notice; scrub it so runs are the same inside tmux
     // and out.
@@ -111,8 +96,6 @@ fn loader_elapsed_secs(prompt_age_ms: u64) -> u64 {
         .enable_all()
         .build()
         .expect("tokio runtime");
-    // The headless renderer paints on the event cadence: one harmless editor keystroke after the
-    // attach lands forces the frame that carries the re-anchored loader's readout.
     let plan = HeadlessPlan {
         steps: vec![
             HeadlessStep::WaitMs(700),
@@ -155,25 +138,18 @@ fn loader_elapsed_secs(prompt_age_ms: u64) -> u64 {
     elapsed
 }
 
-/// The operator's contract (2026-09-28): the waiting/executing timer counts since the LAST HUMAN
-/// PROMPT and NEVER resets on a view transition; a NEWER prompt re-anchors the clock onto itself.
 #[test]
 fn the_loader_anchor_survives_the_agents_view_round_trip() {
-    // The turn's prompt landed 25s ago. First attach (the turn running): the loader already counts
-    // ~25s.
     let first = loader_elapsed_secs(25_000);
     assert!(
         first >= 20,
         "the loader counts since the prompt on the first attach: {first}s"
     );
-    // The round trip: a fresh process re-attaches to the SAME mid-turn session. The anchor holds —
-    // the clock continues from the prompt, never the re-attach instant.
     let returned = loader_elapsed_secs(25_000);
     assert!(
         returned >= 20,
         "the round trip keeps the prompt's anchor (the timer continues, not ~0s): {returned}s"
     );
-    // A NEWER human prompt re-anchors: the clock follows the newest prompt.
     let reanchored = loader_elapsed_secs(3_000);
     assert!(
         reanchored <= 15,

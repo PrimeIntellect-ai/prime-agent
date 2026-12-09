@@ -1,6 +1,3 @@
-//! End-to-end `--mode a2a`: the real binary serves the A2A JSON-RPC
-//! binding over a sandboxed supervisor hosting scripted faux workers.
-
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
@@ -18,8 +15,6 @@ struct A2a {
 }
 
 impl A2a {
-    /// Start the mode on port 0 with a scripted worker (and scripted RLM
-    /// children); readiness is the listening line.
     fn start(script: &Value, child_script: Option<&Value>, env: &[(&str, &str)]) -> Self {
         Self::start_full(script, child_script, env, &[])
     }
@@ -87,7 +82,6 @@ impl A2a {
             lines.push(line);
         }
         std::thread::spawn(move || std::io::copy(&mut stderr, &mut std::io::sink()));
-        // An `--a2a-clients` run has no single token: its test picks one.
         let token = env
             .iter()
             .find(|(name, _)| *name == "PRIME_AGENT_A2A_TOKEN")
@@ -110,8 +104,6 @@ impl A2a {
         }
     }
 
-    /// One HTTP/1.0 exchange (the server closes after the reply, so an SSE
-    /// body reads to its end): status, lowercase headers, body.
     fn http(
         &self,
         method: &str,
@@ -186,7 +178,6 @@ impl A2a {
         serde_json::from_str(&body).unwrap()
     }
 
-    /// A streaming method: every SSE frame's JSON-RPC result.
     fn sse(&self, method: &str, params: &Value) -> Vec<Value> {
         let (_, body) = self.post(method, params);
         body.split("\n\n")
@@ -199,9 +190,6 @@ impl A2a {
         self.rpc("SendMessage", &send_params(text, context, configuration))
     }
 
-    /// Follow the task's `SubscribeToTask` stream until a frame satisfies
-    /// `until` (the observable readiness); a task that already finished
-    /// answers an error instead of a stream. Returns the task's snapshot.
     fn wait_task(&self, id: &str, until: impl Fn(&Value) -> bool) -> Value {
         let mut stream = TcpStream::connect(&self.addr).unwrap();
         let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "SubscribeToTask", "params": { "id": id } })
@@ -241,7 +229,6 @@ impl A2a {
             .expect("the daemon answers")
     }
 
-    /// The daemon sessions the A2A contexts host (not their child agents).
     fn sessions(&self) -> Vec<Value> {
         self.daemon(&json!({ "type": "list", "all": true }))["data"]["sessions"]
             .as_array()
@@ -289,9 +276,6 @@ fn artifact_text(task: &Value) -> &str {
 
 #[test]
 fn send_stream_get_and_list() {
-    // Two text content blocks emit a `text_end` kind-switch between them,
-    // which flushes `TurnStreamCoalescer`'s parked `text_delta` synchronously
-    // even if CI CPU load delays the 50ms flusher tick across the whole burst.
     let server = A2a::start(
         &json!({ "engine": "faux", "tokensPerSecond": 40, "responses": [
             "first reply",
@@ -329,7 +313,6 @@ fn send_stream_get_and_list() {
     assert_eq!(blocking["history"][1]["parts"][0]["text"], "first reply");
     let context = blocking["contextId"].as_str().unwrap();
 
-    // The second task continues the same conversation, streamed.
     let frames = server.sse(
         "SendStreamingMessage",
         &send_params("again", Some(context), &json!({})),
@@ -376,8 +359,6 @@ fn send_stream_get_and_list() {
         -32001
     );
 
-    // A taskId message takes its context from the task; a task takes one
-    // message; a client message has the user role.
     let on_task = |task_context: Option<&str>| {
         let mut message = json!({ "messageId": "m", "role": "ROLE_USER", "taskId": streamed_id, "parts": [{ "text": "x" }] });
         if let Some(task_context) = task_context {
@@ -528,8 +509,6 @@ fn contexts_run_in_parallel_and_tasks_in_one_context_in_order() {
         .unwrap()
         .to_string();
     server.wait_task(&first, |frame| frame_state(frame) == "TASK_STATE_WORKING");
-    // A second task on the same context, streamed: its frames show when it
-    // started working.
     let (queued_frames, other) = std::thread::scope(|scope| {
         let queued = scope.spawn(|| {
             server.sse(
@@ -574,8 +553,6 @@ fn contexts_run_in_parallel_and_tasks_in_one_context_in_order() {
 
 #[test]
 fn cancel_stops_the_turn_and_the_child_agents() {
-    // The parent spawns a child agent that holds its turn, so the task
-    // waits for the child; a cancel must stop it.
     let spawn =
         "handle = await rlm.spawn(\"run the child task\", name=\"kid\")\nprint(\"SPAWNED\")";
     let server = A2a::start(
@@ -596,8 +573,6 @@ fn cancel_stops_the_turn_and_the_child_agents() {
         ["task"]
         .clone();
     let id = task["id"].as_str().unwrap();
-    // The parent's answer streams after its spawn call returned: the child
-    // exists and the task now waits for it.
     let streamed = std::cell::RefCell::new(String::new());
     server.wait_task(id, |frame| {
         let mut streamed = streamed.borrow_mut();
@@ -638,7 +613,6 @@ fn cancel_stops_the_turn_and_the_child_agents() {
         -32002
     );
 
-    // A turn canceled mid-flight stops too, and the context serves on.
     let context = canceled["contextId"].as_str().unwrap();
     let held = server.send(
         "again",
@@ -649,7 +623,6 @@ fn cancel_stops_the_turn_and_the_child_agents() {
     let held_id = held["id"].as_str().unwrap();
     server.wait_task(held_id, |frame| frame_state(frame) == "TASK_STATE_WORKING");
     let started = Instant::now();
-    // Two cancels at once: both answer the canceled task.
     let canceled = std::thread::scope(|scope| {
         let other = scope.spawn(|| server.rpc("CancelTask", &json!({ "id": held_id })));
         let canceled = server.rpc("CancelTask", &json!({ "id": held_id }));
@@ -690,8 +663,6 @@ fn another_clients_turn_stays_out_of_the_reply() {
         .as_str()
         .unwrap()
         .to_string();
-    // Another daemon client's turn is running when the task arrives: the
-    // task's prompt waits behind it instead of joining it.
     let queued = server
         .daemon(&json!({ "type": "prompt", "activeSessionId": session, "message": "foreign" }));
     assert_eq!(queued["success"], true, "{queued}");
@@ -734,8 +705,6 @@ fn cancel_retires_the_goal_loop() {
     server.wait_task(id, |frame| frame.get("artifactUpdate").is_some());
     let canceled = server.rpc("CancelTask", &json!({ "id": id }))["result"].clone();
     assert_eq!(state(&canceled), "TASK_STATE_CANCELED", "{canceled}");
-    // A goal that resumed would mint another turn after this one and fail it
-    // (the script has no answer left).
     let next =
         server.send("hello", canceled["contextId"].as_str(), &json!({}))["result"]["task"].clone();
     assert_eq!(state(&next), "TASK_STATE_COMPLETED", "{next}");
@@ -762,8 +731,6 @@ fn the_context_cap_refuses_new_conversations_and_the_public_url_serves() {
     );
     let again = server.send("again", Some("ctx-1"), &json!({}))["result"]["task"].clone();
     assert_eq!(state(&again), "TASK_STATE_COMPLETED", "{again}");
-    // Behind the TLS front: its Host passes the loopback gate and the card
-    // advertises its URL.
     let (status, _, card) = server.http(
         "GET",
         "/.well-known/agent-card.json",
@@ -822,7 +789,6 @@ fn a_client_sees_only_its_own_tasks_and_contexts() {
     let id = task["id"].as_str().unwrap();
     server.wait_task(id, |frame| frame_state(frame) == "TASK_STATE_WORKING");
 
-    // Alice's running task answers Bob exactly like an unknown task.
     let bob = |method: &str, params: &Value| server.rpc_as("bob-token", method, params);
     let unknown = bob("GetTask", &json!({ "id": "unknown" }))["error"].clone();
     let same_as_unknown = |answer: &Value| {
@@ -840,7 +806,6 @@ fn a_client_sees_only_its_own_tasks_and_contexts() {
     assert!(same_as_unknown(&continued), "{continued}");
     assert_eq!(bob("ListTasks", &json!({}))["result"]["totalSize"], 0);
 
-    // Bob's message on the same contextId opens his own conversation.
     let own =
         bob("SendMessage", &send_params("hi", Some("ctx"), &json!({})))["result"]["task"].clone();
     assert_eq!(state(&own), "TASK_STATE_COMPLETED", "{own}");
@@ -857,7 +822,6 @@ fn a_client_sees_only_its_own_tasks_and_contexts() {
         ),
         (json!(1), own["id"].clone())
     );
-    // Bob's cancel left Alice's task running to completion.
     let done = server.wait_task(id, |frame| frame_state(frame) == "TASK_STATE_COMPLETED");
     assert_eq!(state(&done), "TASK_STATE_COMPLETED", "{done}");
     assert_eq!(

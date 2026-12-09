@@ -1,6 +1,3 @@
-//! The lifecycle concern: the constructors, the open/fork/new/materialize/
-//! adopt arm, and the fork's branch-copy helpers.
-
 #[cfg(test)]
 use super::repair::repair_jsonl_damage;
 use super::{
@@ -10,12 +7,7 @@ use super::{
     NewSessionOptions, Path, PathBuf, SessionHeader, SessionManager, CURRENT_SESSION_VERSION,
 };
 
-/// The fork's branch copy: drop the source header and its `git_state` rows,
-/// re-linking any child whose parent was dropped to the nearest kept
-/// ancestor. Re-parented entries round-trip through their own JSON; other
-/// fields stay verbatim.
 fn forked_branch_entries(entries: Vec<FileEntry>) -> Vec<FileEntry> {
-    // git_state rows describe the source repo; the fork reports its own.
     let mut dropped_parent: HashMap<String, Option<String>> = HashMap::new();
     for entry in &entries {
         if matches!(entry, FileEntry::GitState { .. }) {
@@ -24,9 +16,6 @@ fn forked_branch_entries(entries: Vec<FileEntry>) -> Vec<FileEntry> {
             }
         }
     }
-    // Resolve each dropped id to its nearest kept ancestor lazily (memoized
-    // over the ACYCLIC walks only): a cycle's terminal depends on the walk's
-    // start, so memoizing one would make the outcome depend on map order.
     let mut resolved: HashMap<String, Option<String>> = HashMap::new();
     entries
         .into_iter()
@@ -34,8 +23,6 @@ fn forked_branch_entries(entries: Vec<FileEntry>) -> Vec<FileEntry> {
         .map(|entry| {
             let parent = entry.parent_id().map(str::to_string);
             let live = match &parent {
-                // A dropped parent re-links to its resolved kept ancestor
-                // (possibly None, re-rooting); a kept parent stays.
                 Some(id) if dropped_parent.contains_key(id) => {
                     resolve_dropped_ancestor(&dropped_parent, &mut resolved, id)
                 }
@@ -59,9 +46,6 @@ fn forked_branch_entries(entries: Vec<FileEntry>) -> Vec<FileEntry> {
         .collect()
 }
 
-/// The nearest kept ancestor for one dropped `git_state` row: walk the
-/// dropped parents until an id that survives the fork (or a null parent),
-/// memoizing the ACYCLIC nodes; a cycle stops at the first repeated id.
 fn resolve_dropped_ancestor(
     dropped_parent: &HashMap<String, Option<String>>,
     resolved: &mut HashMap<String, Option<String>>,
@@ -79,7 +63,6 @@ fn resolve_dropped_ancestor(
             return answer;
         }
         if !seen.insert(id.clone()) {
-            // The first repeated id of THIS walk — memoized for no one else.
             return Some(id.clone());
         }
         if let Some(next) = dropped_parent.get(id.as_str()) {
@@ -93,7 +76,6 @@ fn resolve_dropped_ancestor(
             return answer;
         }
     }
-    // The chain ends at a null parent: every node on it re-links to the root.
     for node in path {
         resolved.insert(node, None);
     }
@@ -165,10 +147,6 @@ impl SessionManager {
         )
     }
 
-    /// Copy a source session file into a fresh session under `target_cwd`,
-    /// parented at the source; the new header carries the source path as
-    /// `parentSession`, the resolved RLM depth, and the TARGET cwd's git context.
-    ///
     /// # Errors
     ///
     /// Error when the source is not a regular file, is empty or invalid, or
@@ -178,9 +156,6 @@ impl SessionManager {
         target_cwd: &Path,
         session_dir: &Path,
     ) -> Result<Self, String> {
-        // A non-regular source (a FIFO or a device) would block the copy's
-        // read until a writer appears; a missing path falls through to the
-        // empty-or-invalid contract.
         if let Ok(metadata) = std::fs::metadata(source_path) {
             if !metadata.is_file() {
                 return Err(format!(
@@ -189,8 +164,6 @@ impl SessionManager {
                 ));
             }
         }
-        // Read-only: repairing would REWRITE the source (dropping a torn row
-        // mid-append); the copy skips a torn tail like TS `loadEntriesFromFile`.
         let mut entries = load_entries_from_file(source_path, false);
         if entries.is_empty() {
             return Err(format!(
@@ -214,25 +187,18 @@ impl SessionManager {
         let rlm_depth = resolve_session_rlm_depth(&source_header, source_path);
 
         let mut forked = Self::persisted(target_cwd, session_dir);
-        // A fresh unique id + header: the fork's git context comes from the
-        // TARGET cwd, and the source rides along as `parentSession`.
         forked.new_session(&NewSessionOptions {
             id: None,
             parent_session: Some(source_path.display().to_string()),
             rlm_depth: Some(rlm_depth),
         });
         let branch = forked_branch_entries(entries);
-        // The copied rows' assistant entries keep the append path durable
-        // from the first new entry: one predicate for the durable-append rule.
         forked.refresh_has_assistant_entry(&branch);
         forked.adopt_entries(branch);
         forked.flush_now().map_err(|error| error.to_string())?;
         Ok(forked)
     }
 
-    /// Open only the compacted active window off the async executor; use
-    /// `active_context` until `ensure_full_history` completes.
-    ///
     /// # Errors
     ///
     /// Returns an error when the windowed session store cannot be opened.
@@ -258,20 +224,12 @@ impl SessionManager {
             manager.session_dir = session_dir;
             manager.session_file = Some(path);
             manager.persist = true;
-            // The production adoption path: the test constructor rides the
-            // same detach semantics the daemon's engine uses.
             manager.adopt_window(window);
             Ok(manager)
         })
         .await?
     }
-    /// Adopt a verified read-only window into an externally persisted
-    /// manager: rows go straight to disk, never deferred behind the
-    /// bootstrap rule.
     pub fn adopt_window(&mut self, mut window: super::window::WindowedSessionStore) {
-        // One-copy adoption: the parsed trees move in (no `to_vec` clone); the
-        // window stays attached for its snapshot/settings/metadata state, and
-        // `active_context` walks `file_entries` with the window's settings overlay.
         let (entries, _raw_entries) = window.take_retained();
         self.file_entries = entries;
         self.build_index();
@@ -281,15 +239,9 @@ impl SessionManager {
         self.window = Some(window);
     }
 
-    /// Whether this manager's durable appends may certify the window cache
-    /// incrementally: only a lease holder may raise it (exactly one writer
-    /// per lease); every other manager evicts the live snapshot instead of
-    /// extending a certification it cannot guarantee.
     pub fn set_append_ownership(&mut self, ownership: super::window::AppendOwnership) {
         self.append_ownership = ownership;
     }
-    /// Switch to a different session file (resume/branch).
-    ///
     /// # Panics
     ///
     /// The `unwrap` on the session file path is guarded by the existence check above.
@@ -341,8 +293,6 @@ impl SessionManager {
         }
     }
 
-    /// Create a new session; returns the session file path when persisting.
-    ///
     /// # Panics
     ///
     /// Panics when an explicit session id is requested while persisting and that id's file exists.
@@ -410,8 +360,6 @@ impl SessionManager {
         }
         session_file
     }
-    /// Materialize an in-memory session into a persisted file.
-    ///
     /// # Panics
     ///
     /// Asserts that the manager holds no windowed store: hydrate the full session history first.

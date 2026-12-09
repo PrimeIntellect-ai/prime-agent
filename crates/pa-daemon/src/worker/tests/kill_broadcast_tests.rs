@@ -33,8 +33,6 @@ async fn aborted_turn_row_broadcasts_and_persists_through_the_worker_gate() {
         .await;
     assert!(created.success, "create failed: {created:?}");
     let mut subscription = worker.events.subscribe();
-    // `/goal`: the goal-start continuation turn runs to completion
-    // inside the prompt, its usage accounted.
     let start = worker
         .dispatch(
             "prompt_and_wait",
@@ -55,8 +53,6 @@ async fn aborted_turn_row_broadcasts_and_persists_through_the_worker_gate() {
         goal_before["tokensUsed"].as_u64().unwrap_or(0) > 0,
         "the goal-start turn's usage accounted: {goal_before:?}"
     );
-    // The turn-end mint queues the next continuation; the runner
-    // admits it, then the provider fetch holds (the 60s reply).
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         let events = session_events_since(&mut subscription);
@@ -74,15 +70,11 @@ async fn aborted_turn_row_broadcasts_and_persists_through_the_worker_gate() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
-    // Let the admitted turn reach the provider: the held reply keeps the fetch
-    // in flight, so the abort lands mid-provider-wait and settles the aborted row.
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     let abort = worker.dispatch("abort", &json!({})).await;
     assert!(abort.success, "abort failed: {abort:?}");
     let idle = worker.dispatch("wait_for_idle", &json!({})).await;
     assert!(idle.success, "never went idle: {idle:?}");
-    // The row's own start frame (a no-partial abort begins a new
-    // message) and the settled end frame with the aborted shape.
     let events = session_events_since(&mut subscription);
     let aborted_start = events
         .iter()
@@ -113,8 +105,6 @@ async fn aborted_turn_row_broadcasts_and_persists_through_the_worker_gate() {
     assert_eq!(row["usage"]["input"], json!(0));
     assert_eq!(row["usage"]["output"], json!(0));
     assert_eq!(row["content"], json!([{ "type": "text", "text": "" }]));
-    // The terminal `turn_end` carries the aborted assistant row as
-    // its payload; the trailing `Done` stays silent.
     let aborted_turn_end = events
         .iter()
         .rev()
@@ -135,7 +125,6 @@ async fn aborted_turn_row_broadcasts_and_persists_through_the_worker_gate() {
         bare_turn_end_count, 0,
         "no bare turn_end frames: {events:?}"
     );
-    // The session file holds the same aborted assistant row.
     let store_row = {
         let core = worker.core.lock().unwrap();
         core.store
@@ -156,8 +145,6 @@ async fn aborted_turn_row_broadcasts_and_persists_through_the_worker_gate() {
         store_row["content"],
         json!([{ "type": "text", "text": "" }])
     );
-    // The accounting fields are the state the goal-start turn left
-    // (the wall-clock fields are time-based).
     let goal_after = worker.engine.goal_state_value();
     assert_eq!(
         goal_after["status"],
@@ -208,7 +195,6 @@ async fn kill_cancels_the_sessions_scheduled_jobs() {
         .get("sessionFile")
         .and_then(Value::as_str)
         .expect("session file");
-    // A lane-liveness heartbeat on the session's artifact store.
     let job = worker
         .scheduled
         .store()
@@ -229,7 +215,6 @@ async fn kill_cancels_the_sessions_scheduled_jobs() {
     let killed = worker.dispatch("kill", &json!({})).await;
     assert!(killed.success, "kill failed: {killed:?}");
 
-    // The job cancelled durably: no later fire can wake the session.
     let stored = worker.scheduled.store().list();
     let cancelled = stored
         .iter()
@@ -274,8 +259,6 @@ async fn kill_cancels_a_mid_provider_wait_turn_and_surfaces_the_aborted_row() {
         .await;
     assert!(created.success, "create failed: {created:?}");
     let mut subscription = worker.events.subscribe();
-    // The turn runs detached (`prompt` answers immediately): its fetch
-    // holds on the 60s reply, so the kill below lands mid-provider-wait.
     let prompt = worker
         .dispatch(
             "prompt",
@@ -286,8 +269,6 @@ async fn kill_cancels_a_mid_provider_wait_turn_and_surfaces_the_aborted_row() {
         )
         .await;
     assert!(prompt.success, "prompt failed: {prompt:?}");
-    // The busy flag is the runner's own admission marker (`await_session_work_settled`
-    // parks on it too): no assistant message_start arrives before the kill.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         if worker.core.lock().unwrap().busy {
@@ -300,8 +281,6 @@ async fn kill_cancels_a_mid_provider_wait_turn_and_surfaces_the_aborted_row() {
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    // The kill must answer on the cancelled turn, not the 60s hold: the abort
-    // funnel fires before the archive/dispose waits on the session mutex.
     let started = std::time::Instant::now();
     let killed = worker.dispatch("kill", &json!({})).await;
     assert!(killed.success, "kill failed: {killed:?}");
@@ -310,9 +289,6 @@ async fn kill_cancels_a_mid_provider_wait_turn_and_surfaces_the_aborted_row() {
         elapsed < std::time::Duration::from_secs(15),
         "kill waited out the held provider response ({elapsed:?})"
     );
-    // The aborted row surfaced. Drain every session-event frame: the close
-    // rides the same outbound type as the whole frame (the SessionClosed payload
-    // has no `event` wrapper), so it must surface whole.
     let mut events = Vec::new();
     while let Ok(frame) = subscription.try_recv() {
         if frame.outbound_type != "session_event" {
@@ -340,7 +316,6 @@ async fn kill_cancels_a_mid_provider_wait_turn_and_surfaces_the_aborted_row() {
         aborted_end["message"]["errorMessage"],
         json!("Request was aborted")
     );
-    // The close reached the wire as `session_closed` (reason "killed").
     assert!(
         events.iter().any(|event| {
             event.get("type").and_then(Value::as_str) == Some("session_closed")
@@ -348,8 +323,6 @@ async fn kill_cancels_a_mid_provider_wait_turn_and_surfaces_the_aborted_row() {
         }),
         "the kill closed the session on the wire: {events:?}"
     );
-    // The aborted row persisted, and the `archived` entry lands ahead of it
-    // (the archive runs before the abort settles the row).
     let entries = {
         let core = worker.core.lock().unwrap();
         core.store
@@ -424,8 +397,6 @@ async fn compact_interrupt_swallows_the_aborted_row() {
         )
         .await;
     assert!(turn.success, "the prompt failed: {turn:?}");
-    // Let the admitted turn reach the provider (the 60s hold), then compact: the
-    // aborted row must stay off the wire (TS `_disconnectFromAgent`).
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     let compact = worker
         .dispatch(
@@ -433,7 +404,6 @@ async fn compact_interrupt_swallows_the_aborted_row() {
             &json!({ "activeSessionId": "compact-abort-session" }),
         )
         .await;
-    // The faux engine's compact outcome is not the claim; the turn settled before it.
     let _ = compact;
     let idle = worker.dispatch("wait_for_idle", &json!({})).await;
     assert!(idle.success, "never went idle: {idle:?}");
@@ -465,7 +435,6 @@ async fn compact_interrupt_swallows_the_aborted_row() {
         agent_ends[0].get("messages").is_none(),
         "the closer is the worker's fallback, not the engine's frame: {events:?}"
     );
-    // And out of the session file.
     let aborted_store_rows = {
         let core = worker.core.lock().unwrap();
         core.store

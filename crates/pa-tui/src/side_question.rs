@@ -1,36 +1,24 @@
-//! The side-question pane: the `/btw` conversation mounted above the
-//! prompt dock. Turns render in the popup surface; the first turn keeps
-//! its `/btw` header, follow-ups render as user-message bubbles, and local
-//! notices render as complete turns that never reach the daemon.
-
 use crate::theme::{Theme, ThemeBg, ThemeColor};
 use crate::width::{str_width, wrap_text};
 
-/// One pane turn (a streamed event, or a client-local notice).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SideQuestionTurn {
     pub id: String,
     pub question: String,
     pub answer: String,
-    /// `running` | `complete` | `cancelled` | `error`.
     pub status: String,
     pub error_message: Option<String>,
-    /// A client-local notice: rendered like a turn, never sent to the daemon.
     pub local: bool,
 }
 
-/// Whether the turn can seed a follow-up (local notices never join).
 #[must_use]
 pub fn turn_seeds_follow_up(turn: &SideQuestionTurn) -> bool {
     !turn.local && !turn.answer.is_empty()
 }
 
-/// A pane-mounted bash run: the pane renders the same bordered card the main thread mounts, at the
-/// pane width. The `!` variant seeds follow-up side questions.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PaneBash {
     pub command: String,
-    /// The raw accumulated output chunks.
     pub output: String,
     pub running: bool,
     pub exit_code: Option<i64>,
@@ -38,12 +26,10 @@ pub struct PaneBash {
     pub truncated: bool,
     pub full_output_path: Option<String>,
     pub error_message: Option<String>,
-    /// The `!!` variant: the pane card's border renders dim.
     pub excluded: bool,
 }
 
 impl PaneBash {
-    /// A running pane-mounted run for one command.
     #[must_use]
     pub fn new_running(command: &str, excluded: bool) -> Self {
         Self {
@@ -59,7 +45,6 @@ impl PaneBash {
         }
     }
 
-    /// The card the pane renders: the rows come from the shared card renderer.
     #[must_use]
     pub fn execution_card(&self) -> crate::bash_card::BashExecutionCard {
         let mut card =
@@ -79,25 +64,17 @@ impl PaneBash {
     }
 }
 
-/// The pane: the turns in order, a bash run mounted after them, the invisible follow-up seeds a
-/// finished bash run contributed, and the expansion flag the detail cycle toggles.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SideQuestionPane {
     pub turns: Vec<SideQuestionTurn>,
     pub bash: Option<PaneBash>,
-    /// Follow-up seeds that never render in the pane: the raw `!input` and the
-    /// formatted output.
     pub extra_seeds: Vec<(String, String)>,
     pub expanded: bool,
 }
 
-/// The pane's horizontal padding (TS `paddingX = max(2, editorPaddingX)`;
-/// this surface's editor padding is the default two columns).
 const PADDING_X: usize = 2;
 
 impl SideQuestionPane {
-    /// The answered turns the follow-up seeds its context with, plus the
-    /// pane-mounted bash runs the `!` variant contributed.
     #[must_use]
     pub fn seed_turns(&self) -> Vec<(String, String)> {
         self.turns
@@ -108,15 +85,12 @@ impl SideQuestionPane {
             .collect()
     }
 
-    /// Whether any turn or bash run is still running (a completed notice can
-    /// sit below a running turn).
     #[must_use]
     pub fn running(&self) -> bool {
         self.turns.iter().any(|turn| turn.status == "running")
             || self.bash.as_ref().is_some_and(|bash| bash.running)
     }
 
-    /// Upsert a streamed event into its turn.
     pub fn upsert(&mut self, turn: SideQuestionTurn) {
         match self
             .turns
@@ -128,7 +102,6 @@ impl SideQuestionPane {
         }
     }
 
-    /// The running turn the escape key cancels (the latest the pane tracks).
     #[must_use]
     pub fn active_turn(&self) -> Option<&SideQuestionTurn> {
         self.turns
@@ -137,8 +110,6 @@ impl SideQuestionPane {
             .find(|turn| turn.status == "running" && !turn.local)
     }
 
-    /// Render the pane: blank surfaced row, the turns, and the dim hint row, every row painted with
-    /// the popup background and padded to the full width.
     #[must_use]
     pub fn render(
         &self,
@@ -169,7 +140,6 @@ impl SideQuestionPane {
         let mut rows: Vec<crate::Line> = vec![blank()];
         for (index, turn) in self.turns.iter().enumerate() {
             if index > 0 {
-                // Follow-ups and notices render as standard user-message bubbles.
                 rows.extend(render_bubble(&turn.question, theme, width));
             } else {
                 let mut line: crate::Line = Vec::new();
@@ -183,8 +153,6 @@ impl SideQuestionPane {
             }
             rows.push(blank());
             let mut style = crate::markdown::MarkdownStyle::from_theme(theme);
-            // The plain text renders in the user-message color, not the markdown
-            // body color.
             style.body = theme.fg_style(ThemeColor::UserMessageText);
             let content_width = width.saturating_sub(PADDING_X).max(1);
             let mut rendered = if turn.answer.is_empty() {
@@ -193,12 +161,9 @@ impl SideQuestionPane {
                 crate::markdown::render_markdown(&turn.answer, content_width, &style)
             };
             if let Some(message) = &turn.error_message {
-                // The error row is a single-paddingX row; the `padded` prefix below
-                // supplies the pad.
                 rendered.push(vec![crate::Span::styled(message.clone(), error)]);
             }
             if rendered.is_empty() {
-                // The placeholder rows are single-paddingX rows too.
                 let text = match turn.status.as_str() {
                     "cancelled" => "Cancelled".to_string(),
                     "complete" => "No response".to_string(),
@@ -217,8 +182,6 @@ impl SideQuestionPane {
             }
             rows.push(blank());
         }
-        // A pane-mounted bash run: one blank before and after, the card's own leading spacer
-        // excluded (the pane adds the blank itself, matching the component's `Spacer(1)` row).
         if let Some(bash) = &self.bash {
             rows.push(blank());
             let card = bash.execution_card();
@@ -248,8 +211,6 @@ impl SideQuestionPane {
     }
 }
 
-/// Wrap one rendered row to the width, keeping the bg style on the tail: the markdown renderer
-/// wraps its own lines, this re-wraps when the terminal is narrower than the rendered content.
 fn wrap_row(line: &crate::Line, width: usize) -> Vec<crate::Line> {
     let used: usize = line.iter().map(|span| str_width(&span.content)).sum();
     if used <= width || width == 0 {
@@ -276,8 +237,6 @@ fn wrap_row(line: &crate::Line, width: usize) -> Vec<crate::Line> {
         .collect()
 }
 
-/// The follow-up bubble: blank surface row, wrapped question rows, blank
-/// surface row, every row padded to the full width on the block background.
 fn render_bubble(text: &str, theme: &Theme, width: usize) -> Vec<crate::Line> {
     let bg = theme.bg_style(ThemeBg::UserMessageBg);
     let text_style = theme.fg_style(ThemeColor::UserMessageText);
@@ -343,14 +302,11 @@ mod tests {
         let mut pane = SideQuestionPane::default();
         pane.upsert(turn("a", "complete", "done"));
         assert!(!pane.running());
-        // A running pane bash run owns the hint's cancel affordance.
         let mut bash = PaneBash::new_running("echo pane", true);
         bash.output.push_str("hi\n");
         pane.bash = Some(bash);
         assert!(pane.running());
         assert!(pane.active_turn().is_none());
-        // The finished run renders its rows and seeds the follow-up list
-        // without joining the pane's turns.
         let mut bash = pane.bash.take().unwrap();
         bash.running = false;
         bash.exit_code = Some(0);
@@ -393,7 +349,6 @@ mod tests {
                 .any(|row| row.contains("Running... (Esc/Ctrl+C to cancel)")),
             "the running loader rendered: {joined:?}"
         );
-        // A settled failing run shows its exit status instead.
         pane.bash.as_mut().unwrap().running = false;
         pane.bash.as_mut().unwrap().exit_code = Some(3);
         let joined: Vec<String> = pane
@@ -435,14 +390,12 @@ mod tests {
         assert!(joined
             .iter()
             .any(|row| row.contains("reply to follow up · esc to return to session")));
-        // A running turn swaps the hint.
         pane.upsert(turn("b", "running", ""));
         let rows = pane.render(&theme, 0, false, "Esc/Ctrl+C", 80);
         let joined: Vec<String> = rows.iter().map(&text).collect();
         assert!(joined
             .iter()
             .any(|row| row.contains("esc to cancel and return to session")));
-        // The cancelled placeholder shows when no answer streamed.
         pane.upsert(SideQuestionTurn {
             status: "cancelled".to_string(),
             answer: String::new(),

@@ -1,10 +1,5 @@
-//! Thread-goal wire state, carried to every attached surface by the `goal_update` session event and
-//! the attach snapshot's `state.goal` field; the goal engine lives in pa-core. Field shape is the
-//! TS `GoalState` (camelCase, optional keys omitted).
-
 use serde::{Deserialize, Serialize};
 
-/// The lifecycle status of a thread goal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GoalStatus {
@@ -17,8 +12,6 @@ pub enum GoalStatus {
 }
 
 impl GoalStatus {
-    /// The wire/persisted slug (`"active"`, `"budget_limited"`, ...), the
-    /// TS `GoalStatus` union's string.
     #[must_use]
     pub fn slug(self) -> &'static str {
         match self {
@@ -32,8 +25,6 @@ impl GoalStatus {
     }
 }
 
-/// The persisted thread-goal state (custom entry data of the
-/// `thread_goal_state` session record, and the `goal_update` event payload).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct GoalState {
@@ -50,13 +41,8 @@ pub struct GoalState {
     pub continuations_used: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_at: Option<u64>,
-    /// The consecutive-no-output-turn streak at the continuation mint (the hot-loop killer's cap
-    /// counter): durable so a worker restart cannot reset the streak and un-cap a degenerate loop;
-    /// a turn that produced output resets it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_progress_streak: Option<u32>,
-    /// The last turn the streak counted (Unix-ms): the re-consult dedup across a worker restart
-    /// (the in-process key is live-only, so the durable row carries it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_progress_turn_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -73,7 +59,6 @@ impl Default for GoalState {
     }
 }
 
-/// The state with no goal (TS `emptyGoalState`).
 #[must_use]
 pub fn empty_goal_state() -> GoalState {
     GoalState {

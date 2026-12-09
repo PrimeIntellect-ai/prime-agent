@@ -1,7 +1,3 @@
-//! Headless e2e for the persisted conversation-detail level (TS #2709):
-//! Ctrl+O saves the cycled level as the `chatDetail` setting, and a later
-//! chat — the same session re-entered or a fresh one — opens at the saved
-//! level instead of the `overview` startup default.
 #![cfg(unix)]
 #![warn(clippy::allow_attributes_without_reason)]
 
@@ -17,8 +13,6 @@ use serde_json::{json, Value};
 
 use support::{options, run_headless, serve_connection, write_json, Request};
 
-/// The session identity one run attaches to: the second run uses a different id, so the saved
-/// level is shown to apply to another chat too.
 struct MockSession {
     active: &'static str,
     wire: &'static str,
@@ -69,7 +63,6 @@ impl MockSupervisor {
     }
 }
 
-/// The slim attach result: one empty session.
 fn attach_data(id: &str, session: &MockSession) -> Value {
     json!({
         "type": "response",
@@ -103,15 +96,12 @@ fn attach_data(id: &str, session: &MockSession) -> Value {
     })
 }
 
-/// A minimal settings seam for the harness: every getter returns its TS default; the `chatDetail`
-/// pair is stateful — the store models the settings file a fresh process re-reads.
 #[derive(Default)]
 struct StubSettings {
     chat_detail: Mutex<Option<String>>,
 }
 
 impl StubSettings {
-    /// The stored level (what the settings file holds after a save).
     fn stored(&self) -> Option<String> {
         self.chat_detail.lock().expect("chat detail lock").clone()
     }
@@ -225,8 +215,6 @@ impl pa_tui::client_settings::ClientSettings for StubSettings {
         Ok(())
     }
     fn chat_detail(&self) -> String {
-        // `getChatDetail`: unset reads as the `overview` startup level (the collapse mode; operator
-        // directive 2026-09-28).
         self.stored().unwrap_or_else(|| "overview".to_string())
     }
     fn set_chat_detail(&self, detail: &str) -> Result<()> {
@@ -304,13 +292,8 @@ fn wait_label(label: &str) -> HeadlessStep {
     }
 }
 
-/// TS #2709's regression shape: pick a level with Ctrl+O in one chat; the pick is saved as the
-/// `chatDetail` setting, and a later run — a fresh process re-reading the store — opens at the
-/// saved level. The later run attaches to a DIFFERENT session id: the setting is global.
 #[test]
 fn ctrl_o_pick_persists_and_a_later_chat_reopens_at_it() {
-    // Run one: an unset store, so the chat starts at the `overview` startup level (the collapse
-    // mode); one Ctrl+O reveals the thinking (details-with-thinking) and saves it.
     let run_one = Arc::new(StubSettings::default());
     let frames = run_plan(
         run_one.clone(),
@@ -340,8 +323,6 @@ fn ctrl_o_pick_persists_and_a_later_chat_reopens_at_it() {
         "the ctrl+o pick saves the chatDetail setting"
     );
 
-    // Run two: a fresh process whose store carries the saved level, opening a different chat. TS
-    // #2709 (`next = createMode(harness)`): it starts at `details`, no key pressed.
     let run_two = Arc::new(StubSettings {
         chat_detail: Mutex::new(Some("details".to_string())),
     });

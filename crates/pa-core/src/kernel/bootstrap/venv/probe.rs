@@ -1,6 +1,3 @@
-//! The runtime-ready probe concern: the two-layer memo (in-process map + the cross-process on-disk
-//! verdict) that skips re-probing a venv nobody damaged.
-
 use super::{
     collect_python_files, Digest, HashMap, KernelPythonSkill, Mutex, Path, PathBuf, Stdio,
     DEFAULT_RLM_EXTRA_PACKAGES,
@@ -13,8 +10,6 @@ fn python_imports(python: &str, module_name: &str) -> bool {
 fn run_quiet(command: &str, args: &[&str]) -> bool {
     let mut child = std::process::Command::new(command);
     child
-        // Never let the repository cwd shadow the installed runtime during a
-        // readiness probe.
         .arg("-P")
         .arg("-s")
         .args(args)
@@ -24,7 +19,6 @@ fn run_quiet(command: &str, args: &[&str]) -> bool {
     child
         .env_clear()
         .envs(crate::kernel::python_env::inherited_python_env());
-    // Hidden window on Windows (TS `spawnHidden`).
     crate::platform::process::set_no_window(&mut child);
     if cfg!(windows) {
         child.env("PYTHONUTF8", "1");
@@ -71,9 +65,6 @@ mod safe_path_tests {
     }
 }
 
-/// The runtime-ready assertion from the TS product: a current
-/// prime-agent-runtime with the callable RLM surface, harness CRUD, bash
-/// handles, and protocol version 3.
 const RUNTIME_READY_CHECK: &str = "import inspect; import rlm; from rlm import McpIntegration; import rlm.mcp as mcp; from rlm.harness import HarnessEntry; _harness_methods = ['create_memory', 'update_memory', 'delete_memory', 'create_skill', 'update_skill', 'delete_skill', 'create_subagent', 'update_subagent', 'delete_subagent', 'create_prompt_note', 'update_prompt_note', 'delete_prompt_note', 'record_refinement']; _mcp_discovery_methods = ['list_plugins', 'search_plugins', 'list_connections', 'search_tools', 'describe_tool']; assert callable(mcp.list_tools); assert callable(mcp.call_tool); assert all(callable(getattr(mcp, _m, None)) for _m in _mcp_discovery_methods), \"rlm.mcp is missing MCP discovery methods (list_plugins, search_plugins, list_connections, search_tools, describe_tool); the kernel venv needs a current prime-agent-runtime\"; assert callable(rlm.spawn); assert hasattr(rlm, 'rlm'); assert callable(rlm.rlm.spawn); assert inspect.signature(rlm.spawn).parameters['name'].default is inspect.Parameter.empty; assert not hasattr(rlm, 'run'); assert not hasattr(rlm.rlm, 'run'); assert callable(rlm.end_turn); assert callable(rlm.rlm.end_turn); assert callable(rlm.host_request); assert callable(rlm.find_models); assert callable(rlm.rlm.find_models); assert callable(rlm.create_session); assert callable(rlm.rlm.create_session); assert callable(rlm.progress_note); assert callable(rlm.rlm.progress_note); assert callable(rlm.rename); assert callable(rlm.rlm.rename); assert hasattr(rlm, 'harness'); assert hasattr(rlm, 'get_harness_state'); assert hasattr(rlm.rlm, 'harness'); assert hasattr(rlm.rlm, 'get_harness_state'); assert all(callable(getattr(_harness, _method, None)) for _harness in (rlm.harness, rlm.rlm.harness) for _method in _harness_methods); assert 'reference' in HarnessEntry.__dataclass_fields__; assert 'scope' in HarnessEntry.__dataclass_fields__; assert 'reference' in inspect.signature(rlm.harness.create_skill).parameters; assert 'reference' in inspect.signature(rlm.harness.update_skill).parameters; assert 'global_' in inspect.signature(rlm.harness.create_memory).parameters; assert 'global_' in inspect.signature(rlm.get_harness_state).parameters; assert not hasattr(rlm, 'background'); assert not hasattr(rlm.rlm, 'background'); from rlm.bash import BashHandle, BashResult; assert callable(rlm.bash); assert list(inspect.signature(rlm.bash).parameters) == ['command', 'persistent', 'unknown']; assert callable(rlm.persistent_shells); assert callable(rlm._set_completion_notices_wired); assert all(callable(getattr(BashHandle, _m, None)) for _m in ('tail', 'output', 'poll', 'kill')); assert {'exit_code', 'output', 'duration'} <= set(BashResult.__dataclass_fields__); import rlm.repl as _repl; assert callable(_repl.main); assert callable(_repl.emit); assert callable(_repl.host_request); assert callable(_repl.is_active); assert _repl.PROTOCOL_VERSION == 3; assert callable(rlm.emit); assert not hasattr(rlm, 'HOST_COMM_TARGET'); assert not hasattr(mcp, 'install_shutdown_hook')";
 
 pub(crate) fn has_prime_agent_runtime(python: &str) -> bool {
@@ -267,10 +258,6 @@ mod skill_probe_tests {
     }
 }
 
-/// Process-global memo of a successful runtime-ready probe, tiered above the cross-process on-disk
-/// memo ([`super::super::disk_memo`]): the probe is a full interpreter start. Memoized on success
-/// only: the key carries every input the probe observes; a failed kernel start drops both layers
-/// ([`invalidate_runtime_probe_cache`]).
 static RUNTIME_PROBE_MEMO: Mutex<Option<HashMap<String, PathBuf>>> = Mutex::new(None);
 
 pub(super) fn lock_probe_memo() -> std::sync::MutexGuard<'static, Option<HashMap<String, PathBuf>>>
@@ -280,9 +267,6 @@ pub(super) fn lock_probe_memo() -> std::sync::MutexGuard<'static, Option<HashMap
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Identity of the runtime as installed in the venv: the interpreter binary's stat plus a content
-/// hash of the installed `rlm` package tree. Out-of-band damage changes this identity, so a
-/// memoized probe result can never mask a mutated install.
 pub(super) fn installed_runtime_identity(python: &Path, venv: &Path) -> String {
     let mut hasher = sha2::Sha256::new();
     match std::fs::metadata(python) {
@@ -306,9 +290,6 @@ pub(super) fn installed_runtime_identity(python: &Path, venv: &Path) -> String {
     format!("sha256:{}", hex::encode(hasher.finalize()))
 }
 
-/// The installed `rlm` package under the venv's site-packages: the Windows layout
-/// `<venv>/Lib/site-packages/rlm` (no python-version layer) or the Unix layout
-/// `<venv>/lib/python*/site-packages/rlm`.
 #[cfg(test)]
 pub(super) fn installed_rlm_dir(venv: &Path) -> Option<PathBuf> {
     installed_package_dir(venv, "rlm")
@@ -336,8 +317,6 @@ pub(super) fn installed_package_dir(venv: &Path, package: &str) -> Option<PathBu
     None
 }
 
-/// Content hash of a python tree: every `.py` file's relative path and
-/// bytes, in sorted order (same witness shape as `hash_runtime_source`).
 fn hash_python_tree(dir: &Path) -> anyhow::Result<String> {
     let mut files = Vec::new();
     collect_python_files(dir, &mut files)?;
@@ -353,7 +332,6 @@ fn hash_python_tree(dir: &Path) -> anyhow::Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// The memo key: every input the runtime-ready probe observes.
 pub(super) fn runtime_probe_key(
     python: &str,
     runtime_identity: &str,
@@ -366,10 +344,6 @@ pub(super) fn runtime_probe_key(
     )
 }
 
-/// The runtime-ready check, memoized on success across two layers: the process-global map first,
-/// then the on-disk cross-process memo. `version_raw` is the raw `.bootstrap-version` text the
-/// caller already read. The key is recomputed fresh on every call so a hit skips only the two
-/// interpreter probes. A caller-owned `PRIME_AGENT_KERNEL_PYTHON` override never reaches this.
 pub(super) fn has_prime_agent_runtime_memoized(
     python: &str,
     runtime_identity: &str,
@@ -407,8 +381,6 @@ pub(super) fn has_prime_agent_runtime_memoized(
     true
 }
 
-/// Drop every memoized runtime-ready result, both layers: the in-process map dies with this call.
-/// The next kernel start re-runs the probe.
 pub fn invalidate_runtime_probe_cache() {
     let tracked: Vec<PathBuf> = lock_probe_memo()
         .take()
@@ -419,8 +391,6 @@ pub fn invalidate_runtime_probe_cache() {
     }
 }
 
-/// Drop only the in-process memo layer, leaving the on-disk layer intact:
-/// the fresh-process simulation the disk-memo oracles use. Unix only.
 #[cfg(all(test, unix))]
 pub(crate) fn clear_in_process_probe_memo_for_tests() {
     *lock_probe_memo() = None;

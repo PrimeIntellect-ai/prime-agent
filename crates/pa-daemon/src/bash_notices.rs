@@ -1,20 +1,9 @@
-//! The daemon worker's kernel-notice seams (bash completions and factory
-//! progress): the notice types, the validation, and the handler
-//! registration live in pa-core (`session_engine::bash_notices`); the
-//! worker keeps its queue-lane sinks here.
-
 use pa_core::kernel::shared::HostRequestHandlers;
 
 use crate::agent_engine::AgentSessionEngine;
 
 impl AgentSessionEngine {
-    /// Wire the worker's kernel-notice queue seams (called once at
-    /// construction, before the first session build reads them).
-    ///
     /// # Panics
-    ///
-    /// Panics when a sink mutex is poisoned (a holder panicked while
-    /// holding the notice or consumed-sink lock).
     pub fn set_kernel_notice_sinks(
         &self,
         notice: crate::engine::KernelNoticeSink,
@@ -54,9 +43,6 @@ impl AgentSessionEngine {
         );
     }
 
-    /// The `bash.completed`/`bash.consumed`/`factory.progress` kernel host
-    /// handlers. Registered only when both seams are wired — no worker queue
-    /// leaves the requests honestly unavailable.
     pub(crate) fn register_kernel_notice_host_handlers(&self, handlers: &mut HostRequestHandlers) {
         let Some(notice) = self
             .kernel_notice_sink

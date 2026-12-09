@@ -1,4 +1,3 @@
-// Pedantic-gate dispositions as src/lib.rs (large_futures/too_many_lines/casts).
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -7,11 +6,6 @@
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-
-//! Verifier integration tests: spawn a real `python -m rlm.repl` kernel
-//! (the same JSON-lines protocol v3 runtime the TS product ships) and check
-//! state persistence, kill -9 revival (unserializable objects are dropped
-//! and reported), and the RLM bootstrap surface against the TS contract.
 #![cfg(unix)]
 
 use std::collections::HashMap;
@@ -26,9 +20,6 @@ use pa_core::kernel::shared::{
 };
 use pa_core::kernel::state_snapshot::{manifest_path_in, snapshot_path_in};
 
-/// The kernel Python with prime-agent-runtime installed (the TS product's auto-bootstrapped kernel
-/// venv). Ambient product state, not test input: skipped (with a note) when absent;
-/// `PA_CORE_KERNEL_PYTHON` points at an explicit interpreter instead.
 fn kernel_python() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("PA_CORE_KERNEL_PYTHON") {
         let explicit = PathBuf::from(explicit);
@@ -53,8 +44,6 @@ fn kernel_python() -> Option<PathBuf> {
     None
 }
 
-/// Test options, or `None` when no kernel interpreter is available on this
-/// machine (see [`kernel_python`]); the caller skips the test then.
 fn test_options(snapshot_dir: Option<&std::path::Path>) -> Option<KernelManagerOptions> {
     let python = kernel_python()?;
     Some(KernelManagerOptions {
@@ -73,14 +62,11 @@ fn test_options(snapshot_dir: Option<&std::path::Path>) -> Option<KernelManagerO
             max_variable_bytes: None,
             debounce_ms: None,
         }),
-        // The TS provisioner always runs the RLM bootstrap after start; tests match that contract.
         bootstrap_code: Some(build_rlm_bootstrap_code(&[], false)),
         stderr_log_path: None,
     })
 }
 
-/// Start a manager and run the RLM bootstrap, mirroring the TS provisioner:
-/// start, then `m.execute(bootstrapCode)` must be `ok`.
 async fn started_manager(options: KernelManagerOptions) -> ReplKernelManager {
     let bootstrap = options
         .bootstrap_code
@@ -138,11 +124,9 @@ async fn kernel_state_persists_across_cells_and_turns() {
         "trailing expression repr is captured"
     );
 
-    // _ is bound to the last trailing expression value.
     let third = execute(&manager, "_ + 1").await;
     assert_eq!(third.result.as_deref(), Some("43"));
 
-    // await works at top level across turns.
     let fourth = execute(
         &manager,
         "import asyncio\nresult = await asyncio.sleep(0, 'done')\nresult",
@@ -150,7 +134,6 @@ async fn kernel_state_persists_across_cells_and_turns() {
     .await;
     assert_eq!(fourth.result.as_deref(), Some("'done'"));
 
-    // Error cells report ename/evalue/traceback, and state survives them.
     let error = execute(&manager, "1 / 0").await;
     assert_eq!(error.status, ExecuteStatus::Error);
     let kernel_error = error.error.expect("error cell carries the kernel error");
@@ -169,7 +152,6 @@ async fn background_thread_output_is_separated_from_cell_output() {
         return;
     };
     let manager = started_manager(options).await;
-    // A user thread writing after its cell finished lands in background output.
     let first = execute(
         &manager,
         "import threading, time\ndef _bg():\n    time.sleep(0.3)\n    print('late from thread')\nt = threading.Thread(target=_bg); t.start()\nprint('from cell')",
@@ -252,8 +234,6 @@ async fn host_requests_round_trip_to_registered_handlers() {
     };
     let manager = started_manager(options).await;
 
-    // rlm.find_models runs through the runtime's host_request bridge; the
-    // host reply must reach the awaiting cell.
     let result = execute(
         &manager,
         "result = await rlm.find_models('glm', 2)\nresult[0].selector",
@@ -262,15 +242,12 @@ async fn host_requests_round_trip_to_registered_handlers() {
     assert_eq!(result.status, ExecuteStatus::Ok, "cell: {:?}", result.error);
     assert_eq!(result.result.as_deref(), Some("'pi/glm-5.3'"));
 
-    // An unregistered request type fails the cell with the TS error text.
     let error = execute(
         &manager,
         "import rlm\nawait rlm.host_request('nope.custom', {})",
     )
     .await;
     assert_eq!(error.status, ExecuteStatus::Error);
-    // The runtime raises the host-reply error inside the awaiting cell: it
-    // surfaces as the cell's KernelError (evalue), not as stderr.
     let message = error
         .error
         .as_ref()
@@ -283,9 +260,6 @@ async fn host_requests_round_trip_to_registered_handlers() {
         error.error
     );
 
-    // rlm.end_turn needs no registration: the manager answers it before the
-    // registry lookup (a reorder would fail the cell like `nope.custom`),
-    // marks the executing cell, and the flag rides the settled result.
     let ended = execute(&manager, "result = await rlm.end_turn()\nresult").await;
     assert_eq!(ended.status, ExecuteStatus::Ok, "cell: {:?}", ended.error);
     assert_eq!(ended.result.as_deref(), Some("{'endedTurn': True}"));
@@ -308,15 +282,13 @@ async fn kill9_then_restart_revives_snapshot_and_reports_unserializable() {
     };
     let manager = started_manager(options).await;
 
-    // Serializable variables plus one unserializable object (an open socket) across separate turns.
     execute(
         &manager,
         "answer = 42\nitems = ['a', 'b']\nimport socket\nconn = socket.socket()",
     )
     .await;
-    execute(&manager, "answer += 0").await; // second turn touches the namespace
+    execute(&manager, "answer += 0").await;
 
-    // Flush a snapshot so the namespace is durable before the kill.
     let snapshot = tokio::time::timeout(Duration::from_secs(15), manager.snapshot_state())
         .await
         .expect("snapshot must settle")
@@ -334,7 +306,6 @@ async fn kill9_then_restart_revives_snapshot_and_reports_unserializable() {
 
     let pid = manager.process_id().expect("kernel pid");
     assert!(pid > 0);
-    // kill -9 the kernel process, like a host OOM/infra kill.
     let _ =
         pa_core::platform::process::kill_pid(pid as i32, pa_core::platform::process::Signal::Kill);
     for _ in 0..100 {
@@ -359,9 +330,6 @@ async fn kill9_then_restart_revives_snapshot_and_reports_unserializable() {
         "restored: {:?}",
         restore.restored
     );
-    // TS semantics (state-snapshot.ts): `failed` names are entries present
-    // in the snapshot that failed to revive. `conn` was skipped at snapshot
-    // time, so it is absent from the payload and cannot appear here.
 
     let check = execute(&revived, "answer").await;
     assert_eq!(check.result.as_deref(), Some("42"));
@@ -383,9 +351,6 @@ async fn kill9_then_restart_revives_snapshot_and_reports_unserializable() {
         .expect("shutdown");
 }
 
-/// Background `bash()` handles hold kernel residency, and a held
-/// continuation waits for their settlement: its completion settles the
-/// track exactly once; a graceful teardown over the settled track fires nothing.
 #[tokio::test]
 async fn background_bash_settlement_fires_the_callback_once() {
     let Some(mut options) = test_options(None) else {
@@ -393,8 +358,6 @@ async fn background_bash_settlement_fires_the_callback_once() {
     };
     let settled = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counter = std::sync::Arc::clone(&settled);
-    // The callback itself is the observable event: the test awaits its notice (a stored permit
-    // wakes the wait even if the callback fired first; the counter is the exactly-once witness).
     let settled_notify = std::sync::Arc::new(tokio::sync::Notify::new());
     let notify = std::sync::Arc::clone(&settled_notify);
     options.on_background_work_settled = Some(std::sync::Arc::new(move || {
@@ -411,8 +374,6 @@ async fn background_bash_settlement_fires_the_callback_once() {
     );
     assert_eq!(settled.load(std::sync::atomic::Ordering::SeqCst), 0);
 
-    // The handle finishes: the settlement callback is the wake-up, so the
-    // test waits for it directly (the timeout only bounds failure).
     execute(&manager, "live.kill()").await;
     let notified = settled_notify.notified();
     tokio::time::timeout(Duration::from_secs(10), notified)
@@ -424,7 +385,6 @@ async fn background_bash_settlement_fires_the_callback_once() {
     );
     assert_eq!(settled.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-    // A graceful teardown over the already-settled track fires nothing.
     manager
         .shutdown(KernelShutdownOptions::default())
         .await
@@ -432,9 +392,6 @@ async fn background_bash_settlement_fires_the_callback_once() {
     assert_eq!(settled.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
-/// Teardown with live background handles fires the settlement exactly
-/// once: the handles die with the kernel, so owed continuations waiting
-/// on them must hear it before it is lost — once, not once per handle.
 #[tokio::test]
 async fn kernel_teardown_with_live_handles_settles_the_callback_once() {
     let Some(mut options) = test_options(None) else {
@@ -453,17 +410,11 @@ async fn kernel_teardown_with_live_handles_settles_the_callback_once() {
     assert!(manager.has_background_work());
     assert_eq!(settled.load(std::sync::atomic::Ordering::SeqCst), 0);
 
-    // kill() tears the handles down with the kernel, and the settlement fires once for the whole
-    // track — synchronously, so the state is assertable here.
     manager.kill();
     assert!(!manager.has_background_work());
     assert_eq!(settled.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
-/// Each `bash()` call a cell starts reports its command text and line
-/// count through the bash-command display MIME, aggregated into the cell's
-/// execute result — including calls routed through a helper function,
-/// which a static scan of the cell source cannot see.
 #[tokio::test]
 async fn cell_result_summarizes_the_bash_commands_it_ran() {
     let Some(options) = test_options(None) else {
@@ -502,7 +453,6 @@ async fn graceful_shutdown_flushes_the_final_snapshot() {
     let manager = started_manager(options).await;
     execute(&manager, "persisted = 'value'\n").await;
 
-    // shutdown({snapshot: true}) must flush the namespace without an explicit snapshot call.
     let performed = tokio::time::timeout(
         Duration::from_secs(15),
         manager.shutdown(KernelShutdownOptions {

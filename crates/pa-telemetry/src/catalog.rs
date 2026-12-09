@@ -1,65 +1,37 @@
-//! The versioned event catalog: every product event's name and typed property
-//! rules, the successor of the deleted `docs/telemetry-events.md`.
-//!
-//! The catalog is the low-frequency set: per-run facts ride the one
-//! `agent run completed` per run (TS parity), per-session facts ride
-//! `agent session ended`, the interactive client's adoption counters ride
-//! its one `tui exit`; the remaining events are lifecycle moments
-//! (startup, onboarding, installation, update, daemon incidents). Schema
-//! version 2 is the #2117 vocabulary (the v2 enrichment on the legacy
-//! events and the onboarding/startup/installation stages).
-//!
-//! [`sanitize`] is the platform adjust layer: before a batch reaches any
-//! sink, every catalogued event's properties are normalized against its
-//! rule - unknown keys are dropped, out-of-vocabulary enums fall back to
-//! the documented fallback, numbers are clamped to their caps, strings
-//! are capped. Together with the primitive-only [`Properties`] boundary
-//! this pins the privacy contract: no prompt, tool, or provider text can
-//! ride a property, and no firing site can invent a property name.
-
 use serde_json::Value;
 
 use crate::properties::Properties;
 
-/// The current schema version stamped on every event; additive property
-/// changes do not bump it.
 pub const SCHEMA_VERSION: u64 = 2;
 
-// ---------------------------------------------------------------------------
-// Rule kinds
-
-/// One property's validation rule.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PropKind {
-    /// Fixed vocabulary; an out-of-vocabulary value falls back to the
-    /// fallback, a null stays null when `nullable`.
     Enum {
         values: &'static [&'static str],
         fallback: &'static str,
         nullable: bool,
     },
-    /// Numeric primitive, clamped to `max` (integers stay integers).
     Number {
         max: u64,
         integer: bool,
         nullable: bool,
     },
-    /// Float cost in USD, clamped to `max`.
-    Cost { max: f64, nullable: bool },
-    /// Boolean primitive (null only when `nullable`).
-    Boolean { nullable: bool },
-    /// A random uuid string (shape-checked).
+    Cost {
+        max: f64,
+        nullable: bool,
+    },
+    Boolean {
+        nullable: bool,
+    },
     Uuid,
-    /// A version string (capped at 64 bytes).
     Version,
-    /// A free string capped at `max` bytes.
-    BoundedString { max: usize },
-    /// The documented nested primitive-map exception (`phase_timings`).
+    BoundedString {
+        max: usize,
+    },
     PrimitiveMap,
 }
 
 impl PropKind {
-    /// Normalize one value against this kind. `None` drops the property.
     fn normalize(&self, value: Value) -> Option<Value> {
         match self {
             PropKind::Enum {
@@ -84,8 +56,6 @@ impl PropKind {
                         Some(Value::from(n.min(*max)))
                     } else if let Some(n) = number.as_i64() {
                         if *integer || n < 0 {
-                            // Negative or fractional where an integer is
-                            // required: not a valid sample.
                             None
                         } else {
                             Some(Value::from((n as u64).min(*max)))
@@ -147,28 +117,18 @@ impl PropKind {
     }
 }
 
-/// One event property's rule.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PropertyRule {
-    /// The value rule.
     pub kind: PropKind,
-    /// True when the event is malformed without this property; sanitize
-    /// never invents required values.
     pub required: bool,
 }
 
-/// One catalogued event: its stable name and every property it may carry.
 #[derive(Debug)]
 pub struct EventRule {
-    /// Stable event name, e.g. `agent started`.
     pub name: &'static str,
-    /// Every property the event may carry (base properties are separate).
     pub properties: &'static [(&'static str, PropertyRule)],
-    /// The schema version the event entered the catalog at.
     pub since: u64,
 }
-
-// Shared vocabularies
 
 pub const ERROR_CATEGORIES: &[&str] = &[
     "authentication",
@@ -204,7 +164,6 @@ pub const ERROR_SUBTYPES: &[&str] = &[
     "unknown",
 ];
 
-/// The #2117 tool categories.
 pub const TOOL_CATEGORIES: &[&str] = &[
     "read", "write", "edit", "bash", "grep", "find", "ls", "ipython", "mcp", "custom", "unknown",
 ];
@@ -217,7 +176,6 @@ pub const TERMINAL_OUTCOMES: &[&str] = &[
     "unknown",
 ];
 
-/// The #2117 run triggers.
 pub const RUN_TRIGGERS: &[&str] = &["prompt", "continuation", "unknown"];
 
 pub const RUN_OUTCOMES: &[&str] = &["success", "error", "aborted"];
@@ -272,7 +230,6 @@ pub const FEATURE_OUTCOMES: &[&str] = &[
     "unavailable",
 ];
 
-/// The #2117 onboarding stages.
 pub const ONBOARDING_STAGES: &[&str] = &[
     "entry",
     "provider_selection",
@@ -380,7 +337,6 @@ pub const INPUT_STAGES: &[&str] = &[
     "cancellation_to_idle",
 ];
 
-/// The #2117 startup stages.
 pub const STARTUP_STAGES: &[&str] = &[
     "ui_ready",
     "session_attach",
@@ -396,8 +352,6 @@ pub const STARTUP_KINDS: &[&str] = &["cold", "warm_attach", "resumed", "unknown"
 pub const BUILD_CHANNELS: &[&str] = &["release", "prerelease", "development", "unknown"];
 
 pub const WORKLOAD_ORIGINS: &[&str] = &["interactive", "automated", "internal", "test", "unknown"];
-
-// Rule constructors
 
 const fn enum_rule(values: &'static [&'static str], fallback: &'static str) -> PropKind {
     PropKind::Enum {
@@ -437,8 +391,6 @@ const fn count() -> PropKind {
     }
 }
 
-/// The base properties merged under every event (the platform module stamps them): sanitize
-/// validates them against these rules instead of dropping them as uncatalogued.
 pub const BASE_PROPERTIES: &[(&str, PropertyRule)] = &[
     ("version", optional(PropKind::Version)),
     (
@@ -533,7 +485,6 @@ const fn free_string(max: usize) -> PropKind {
 // The catalog: every event the product emits has exactly one row here; the
 // seams are the complete emission set (privacy contract).
 
-/// Session creation, depth-0 only.
 const AGENT_STARTED: EventRule = EventRule {
     name: "agent started",
     since: 1,
@@ -544,7 +495,6 @@ const AGENT_STARTED: EventRule = EventRule {
     ],
 };
 
-/// `agent run completed` (v1, enriched in v2): run finalize.
 const AGENT_RUN_COMPLETED: EventRule = EventRule {
     name: "agent run completed",
     since: 1,
@@ -601,7 +551,6 @@ const AGENT_RUN_COMPLETED: EventRule = EventRule {
         ("retry_wait_ms", optional(duration())),
         ("compaction_duration_ms", optional(duration())),
         ("max_stream_gap_ms", optional(duration())),
-        // The folded per-run aggregates (one event per run):
         ("model_latency_p50_ms", optional(duration())),
         ("model_error_count", optional(count())),
         ("error_authentication_count", optional(count())),
@@ -654,7 +603,6 @@ const AGENT_RUN_COMPLETED: EventRule = EventRule {
     ],
 };
 
-/// Session dispose.
 const AGENT_SESSION_ENDED: EventRule = EventRule {
     name: "agent session ended",
     since: 1,
@@ -680,7 +628,6 @@ const AGENT_SESSION_ENDED: EventRule = EventRule {
             "terminal_outcome",
             optional(enum_rule(TERMINAL_OUTCOMES, "unknown")),
         ),
-        // The folded per-session counters:
         ("retry_count", optional(count())),
         ("failover_count", optional(count())),
         ("model_error_count", optional(count())),
@@ -753,16 +700,12 @@ const AGENT_SESSION_ENDED: EventRule = EventRule {
     ],
 };
 
-/// `agent command used` (v1): builtin command names only, never arguments.
-/// The TUI client sends it with the base properties and the command name
-/// alone (TS `captureAgentCommandUsed`), so it carries no session id.
 const AGENT_COMMAND_USED: EventRule = EventRule {
     name: "agent command used",
     since: 1,
     properties: &[("command_name", required(free_string(64)))],
 };
 
-/// Adoption of the automatic compaction percentage setting; no session content.
 const AUTOCOMPACT_THRESHOLD_CHANGED: EventRule = EventRule {
     name: "autocompact threshold changed",
     since: 2,
@@ -776,7 +719,6 @@ const AUTOCOMPACT_THRESHOLD_CHANGED: EventRule = EventRule {
     )],
 };
 
-/// The onboarding journey's real stages only.
 const ONBOARDING_STAGE: EventRule = EventRule {
     name: "onboarding stage",
     since: 2,
@@ -811,7 +753,6 @@ const ONBOARDING_STAGE: EventRule = EventRule {
     ],
 };
 
-/// The onboarding flow's terminal outcome.
 const ONBOARDING_COMPLETED: EventRule = EventRule {
     name: "onboarding completed",
     since: 1,
@@ -830,7 +771,6 @@ const ONBOARDING_COMPLETED: EventRule = EventRule {
     ],
 };
 
-/// `agent startup stage` (v2): startup-phase timing per stage.
 const AGENT_STARTUP_STAGE: EventRule = EventRule {
     name: "agent startup stage",
     since: 2,
@@ -849,7 +789,6 @@ const AGENT_STARTUP_STAGE: EventRule = EventRule {
     ],
 };
 
-/// `agent installation stage` (v2): installer/updater stage outcomes.
 const AGENT_INSTALLATION_STAGE: EventRule = EventRule {
     name: "agent installation stage",
     since: 2,
@@ -894,7 +833,6 @@ const AGENT_INSTALLATION_STAGE: EventRule = EventRule {
     ],
 };
 
-/// `startup` (v1): process entry to ready interactive session environment.
 const STARTUP: EventRule = EventRule {
     name: "startup",
     since: 1,
@@ -905,7 +843,6 @@ const STARTUP: EventRule = EventRule {
     ],
 };
 
-/// Supervision lifecycle, counts only.
 const DAEMON_EVENT: EventRule = EventRule {
     name: "daemon event",
     since: 1,
@@ -941,7 +878,6 @@ const DAEMON_EVENT: EventRule = EventRule {
     ],
 };
 
-/// The settings allowlist guardrail.
 const MODEL_REFUSED: EventRule = EventRule {
     name: "model refused",
     since: 1,
@@ -970,7 +906,6 @@ const MODEL_REFUSED: EventRule = EventRule {
     ],
 };
 
-/// `session archived` (v1): the daemon `kill` path.
 const SESSION_ARCHIVED: EventRule = EventRule {
     name: "session archived",
     since: 1,
@@ -980,11 +915,6 @@ const SESSION_ARCHIVED: EventRule = EventRule {
     ],
 };
 
-/// A settled ipython cell that rendered as bash (v2): its executed
-/// `bash()` line share and command count, never command text. One of the
-/// standalone TUI events (with `agent command used`),
-/// tracked per render by the upstream #3307
-/// addition and kept intact.
 const TUI_IPYTHON_BASH_RENDERED: EventRule = EventRule {
     name: "tui ipython bash rendered",
     since: 2,
@@ -995,10 +925,6 @@ const TUI_IPYTHON_BASH_RENDERED: EventRule = EventRule {
     ],
 };
 
-/// `tui exit` (v1, enriched): one per interactive session run (each agents
-/// view handoff ends one), carrying that run's adoption counters (the TUI
-/// interactions, the client-side feature outcomes, the input-stage counts
-/// and maxima) instead of one event per interaction.
 const TUI_EXIT: EventRule = EventRule {
     name: "tui exit",
     since: 1,
@@ -1115,8 +1041,6 @@ const TUI_EXIT: EventRule = EventRule {
     ],
 };
 
-/// `update completed` plus the per-phase events (one per status
-/// transition, the same names the `phase` property carries).
 const UPDATE_EVENTS: &[EventRule] = &[
     EventRule {
         name: "update completed",
@@ -1283,16 +1207,12 @@ pub fn catalog() -> Vec<&'static EventRule> {
     all
 }
 
-/// The `feature_<name>_<outcome>_count` counter key for a feature outcome
-/// in the fixed vocabulary (`None` outside it).
 #[must_use]
 pub fn feature_outcome_key(feature_name: &str, outcome: &str) -> Option<String> {
     (FEATURE_NAMES.contains(&feature_name) && FEATURE_OUTCOMES.contains(&outcome))
         .then(|| format!("feature_{feature_name}_{outcome}_count"))
 }
 
-/// The `input_<stage>_*` key prefix for an input stage in the fixed
-/// vocabulary (`None` outside it).
 #[must_use]
 pub fn input_stage_key(stage: &str) -> Option<String> {
     INPUT_STAGES
@@ -1300,21 +1220,13 @@ pub fn input_stage_key(stage: &str) -> Option<String> {
         .then(|| format!("input_{stage}"))
 }
 
-/// Look up one event's rule.
 #[must_use]
 pub fn lookup(name: &str) -> Option<&'static EventRule> {
     catalog().into_iter().find(|rule| rule.name == name)
 }
 
-/// Normalize one event's properties against its catalog rule: unknown
-/// keys are dropped, out-of-vocabulary enums fall back, numbers clamp to
-/// their caps, strings cap at their byte budget. Events outside the
-/// catalog pass through unchanged.
-///
-/// Returns the number of properties adjusted or dropped.
 pub fn sanitize(name: &str, properties: &mut Properties) -> usize {
     let Some(rule) = lookup(name) else {
-        // Not catalogued: the primitive-only boundary still applies.
         return 0;
     };
     let mut adjusted = 0usize;
@@ -1340,9 +1252,6 @@ pub fn sanitize(name: &str, properties: &mut Properties) -> usize {
             if &value != value_ref(properties, key) {
                 adjusted += 1;
             }
-            // Already validated against the rule; the primitive-map
-            // exception inserts through the internal path (the public
-            // `set` boundary stays primitive-only).
             normalized.insert_validated(key, value);
         } else {
             tracing::debug!(event = name, key, "dropped invalid telemetry property");
@@ -1358,12 +1267,10 @@ pub fn sanitize(name: &str, properties: &mut Properties) -> usize {
     adjusted
 }
 
-/// Read back one property (sanitize bookkeeping).
 fn value_ref<'a>(properties: &'a Properties, key: &str) -> &'a Value {
     properties.get(key).unwrap_or(&Value::Null)
 }
 
-/// True for a hex uuid in the canonical dashed shape.
 pub(crate) fn is_uuid(value: &str) -> bool {
     let bytes = value.as_bytes();
     if bytes.len() != 36 {
@@ -1376,7 +1283,6 @@ pub(crate) fn is_uuid(value: &str) -> bool {
             .all(|i| bytes[i].is_ascii_hexdigit())
 }
 
-/// Cap a string at `max` bytes on a char boundary.
 fn cap_string(value: &str, max: usize) -> String {
     if value.len() <= max {
         return value.to_string();
@@ -1393,9 +1299,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// Every property key matches the platform backend's key pattern
-    /// (`^[a-zA-Z][a-zA-Z0-9_]*$`, at most 64 chars; a bad key drops the
-    /// whole event there) and every event stays under its 128-key cap.
     #[test]
     fn every_key_passes_the_backend_pattern() {
         for rule in catalog() {
@@ -1457,9 +1360,9 @@ mod tests {
         properties.set("session_id", json!("0197d0a0-8f5c-7f2a-b0e3-2d7e0d2b3b1a"));
         properties.set("outcome", json!("success"));
         properties.set("duration_ms", json!(5));
-        properties.set("trigger", json!("spontaneous")); // out of vocabulary
+        properties.set("trigger", json!("spontaneous"));
         properties.set("tool_bash_call_count", json!(3u64));
-        properties.set("tool_name", json!("private_tool")); // not a catalogued property
+        properties.set("tool_name", json!("private_tool"));
         properties.set("error_category", Value::Null); // nullable
         properties.set("compaction_count", Value::Null); // NOT nullable
         let adjusted = sanitize("agent run completed", &mut properties);
@@ -1482,8 +1385,8 @@ mod tests {
         properties.set("session_id", json!("0197d0a0-8f5c-7f2a-b0e3-2d7e0d2b3b1a"));
         properties.set("outcome", json!("success"));
         properties.set("duration_ms", json!(5));
-        properties.set("turn_count", json!(u64::MAX)); // over the count cap
-        properties.set("retry_count", json!(3.5)); // fractional where integer
+        properties.set("turn_count", json!(u64::MAX));
+        properties.set("retry_count", json!(3.5));
         let _ = sanitize("agent run completed", &mut properties);
         assert_eq!(properties.get("turn_count"), Some(&json!(1_000_000u64)));
         assert!(properties.get("retry_count").is_none(), "fraction dropped");

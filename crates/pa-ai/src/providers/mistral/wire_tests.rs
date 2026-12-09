@@ -2,8 +2,6 @@ use super::*;
 use std::fmt::Write as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// Serve one streamed response of `deltas` (one `tool_calls` delta per event) ending in
-/// `finish_reason`, and return the provider's final message.
 async fn stream_tool_call_deltas(
     deltas: Vec<Value>,
     finish_reason: &'static str,
@@ -77,7 +75,6 @@ async fn stream_tool_call_deltas(
     result
 }
 
-// Keep the split/interleaved fixtures beside their full HTTP/SSE verification.
 #[allow(clippy::too_many_lines)]
 #[tokio::test]
 async fn streamed_tool_calls_keep_index_identity_and_complete_arguments() {
@@ -111,7 +108,6 @@ async fn streamed_tool_calls_keep_index_identity_and_complete_arguments() {
             json!([{"id": "python123", "name": "ipython", "arguments": {"code": "print(1)"}}]),
         ),
         (
-            // A phantom call that never gets a name (#3648) is dropped from the final message.
             vec![
                 json!({"index": 0, "id": "python123", "function": {"name": "ipython", "arguments": "{\"code\":\"print(1)\"}"}}),
                 json!({"index": 1, "function": {"arguments": "{\"code\":\"print(2)\"}"}}),
@@ -141,13 +137,8 @@ async fn streamed_tool_calls_keep_index_identity_and_complete_arguments() {
     }
 }
 
-/// An error stop settles partial tool-call arguments by streamed content index; dropping a
-/// nameless call first would shift the named call into its slot and overwrite its arguments with
-/// the nameless call's buffered text.
 #[tokio::test]
 async fn an_error_stop_keeps_the_named_call_arguments_beside_a_dropped_nameless_call() {
-    // A large first delta, then a small one: the accumulator throttles the reparse, so the error
-    // settle has unflushed text to write back.
     let large = "x".repeat(16 * 1024);
     let deltas = vec![
         json!({"index": 0, "function": {"arguments": format!("{{\"code\":\"{large}")}}),

@@ -1,12 +1,4 @@
 #!/usr/bin/env python3
-"""Check actual reconnect banners and their SemVer restart advice.
-
-An all-numeric prerelease suffix is older than its release, so it never asks for
-a window restart. Raw screens and actual versions are retained. The ordinary
-post-reconnect command catalog response is held until capture so a resync cannot
-erase the transient status before paint. This checks version advice, not restart
-durability. No fake renderer or extracted comparator executes here.
-"""
 import argparse
 import errno
 import json
@@ -39,15 +31,10 @@ class RestartSupervisor(Supervisor):
 
     def send(self, sock, data):
         if self.closed and data.get('type') == 'response' and data.get('command') == 'get_commands':
-            # A resync rebuild can clear the transcript after the status shows.
-            # Hold that rebuild at its ordinary catalog request so a real
-            # terminal frame can expose the banner.
             self.catalog_held.set()
             if not self.release_catalog.wait(35):
                 raise TimeoutError('restart catalog gate was not released')
         if data.get('type') == 'response' and data.get('command') in ('attach', 'list'):
-            # Announced restart recovery locates its durable session in list
-            # before attaching it, unlike the ordinary transport EOF path.
             summary = fixture_state(self.root, 's1')
             summary.update(id='s1', sessionFile=str(self.root / 'agent/sessions/fixture.jsonl'))
             if data['command'] == 'attach':
@@ -59,9 +46,6 @@ class RestartSupervisor(Supervisor):
         super().send(sock, data)
 
     def restart(self, version):
-        # The client reserves the versioned restart banner for an announced
-        # daemon shutdown/update. A bare EOF exercises transport recovery and
-        # emits a different generic reconnect status.
         with self.lock:
             connections = [connection for connection in self.sockets if connection.fileno() >= 0]
             self.hello = dict(self.hello, appVersion=version,
@@ -117,7 +101,6 @@ def run_case(binary, root, hello, client, name, observed=None):
                         '- restart the window to pick up the update.')
         else:
             expected = f'Daemon restarted (v{daemon}), this window runs v{client}.'
-        # Reflow is terminal layout only; all rendered cells and raw bytes are retained.
         assert expected in ' '.join(screen.split()), (expected, screen)
         observed.update({'daemon_version': daemon, 'client_version': client,
                 'restart_advice': actual_advice, 'expected_banner': expected,
@@ -159,8 +142,6 @@ def main():
             root.mkdir()
             env = env_for(root)
             client = runtime_version(binary, root, env)
-            # Fixture expects a current stable binary; prerelease algorithm edges
-            # are separately covered by red-first exact production-module tests.
             assert '-' not in client and '+' not in client, client
             hello = actual_hello(binary, root, env)
             receipt.update(binary_sha256=digest(binary), actual_hello=hello, client_version=client)

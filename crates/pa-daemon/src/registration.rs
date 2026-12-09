@@ -1,8 +1,3 @@
-//! Worker -> supervisor self-registration link. Each session worker
-//! registers itself on boot and re-registers whenever the connection
-//! returns, so a supervisor restart rebuilds its roster without losing
-//! sessions. The registration connection doubles as the liveness watch.
-
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,12 +14,8 @@ use pa_types::platform::transport::{
     connect_transport, AsyncReadHalf, AsyncWriteHalf, TransportStream,
 };
 
-/// The supervisor's definitive rejection of a registration: no daemon
-/// will ever adopt or route to the process again — the worker retires.
 pub(crate) const UNKNOWN_SESSION_WORKER_PREFIX: &str = "Unknown session worker";
 
-/// Whether a registration failure is the definitive unknown-worker
-/// rejection rather than a transient one.
 fn is_definitive_rejection(message: &str) -> bool {
     message.contains(UNKNOWN_SESSION_WORKER_PREFIX)
 }
@@ -35,39 +26,26 @@ pub(crate) fn tombstoned_registration_refusal(active_session_id: &str) -> String
     )
 }
 
-/// Backoff between failed registration attempts, mirroring the worker-restart backoff.
 const BASE_BACKOFF_MS: u64 = 250;
 const MAX_BACKOFF_MS: u64 = 30_000;
 const CONNECT_TIMEOUT_MS: u64 = 1_000;
 const RESPONSE_TIMEOUT_MS: u64 = 10_000;
 
-/// Runtime signals into the registration loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegistrationSignal {
-    /// The worker's session was created; re-register so the supervisor's
-    /// roster entry carries the persisted session id.
     SessionCreated { session_id: String },
 }
 
-/// Handle for the worker runtime to notify the registration loop.
 #[derive(Clone)]
 pub struct RegistrationHandle {
     session_id: Arc<std::sync::Mutex<Option<String>>>,
     tx: mpsc::UnboundedSender<RegistrationSignal>,
-    /// Set when the supervisor definitively rejected this worker's identity: the worker runtime
-    /// watches it to retire instead of serving on with no daemon able to reach it.
     retired: Arc<tokio::sync::Notify>,
-    /// Monotonic counter incremented after each successful `connect_and_register`
-    /// (boot registration and every reconnect after a supervisor restart).
     registered: tokio::sync::watch::Sender<u64>,
 }
 
 impl RegistrationHandle {
-    /// Record the persisted session id and trigger a re-registration.
-    ///
     /// # Panics
-    ///
-    /// Panics when the session-id mutex is poisoned.
     pub fn notify_session_created(&self, session_id: String) {
         *self.session_id.lock().unwrap() = Some(session_id.clone());
         let _ = self
@@ -75,21 +53,16 @@ impl RegistrationHandle {
             .send(RegistrationSignal::SessionCreated { session_id });
     }
 
-    /// Resolve once the supervisor definitively rejected this identity.
     pub async fn retired(&self) {
         self.retired.notified().await;
     }
 
-    /// Subscribe to successful supervisor registrations (boot and every
-    /// re-registration after a supervisor restart).
     #[must_use]
     pub fn subscribe_registered(&self) -> tokio::sync::watch::Receiver<u64> {
         self.registered.subscribe()
     }
 }
 
-/// The registration identity a worker presents: its supervisor-issued
-/// bootstrap identity plus where its own socket lives (stable across supervisor restarts).
 #[derive(Debug, Clone)]
 struct Identity {
     active_session_id: String,
@@ -98,8 +71,6 @@ struct Identity {
     token: String,
 }
 
-/// Start the registration loop for a worker spawned under a supervisor;
-/// `None` when the worker has no supervisor socket.
 #[must_use]
 pub fn start(config: &WorkerConfig) -> Option<RegistrationHandle> {
     if config.supervisor_socket_path.as_os_str().is_empty() {
@@ -138,8 +109,6 @@ struct RegistrationTask {
     supervisor_socket_path: PathBuf,
     identity: Identity,
     session_id: Arc<std::sync::Mutex<Option<String>>>,
-    /// Shared with the handle: set once the supervisor's rejection of
-    /// this identity is definitive, so the worker runtime can retire.
     retired: Arc<tokio::sync::Notify>,
     registered: tokio::sync::watch::Sender<u64>,
     signals: mpsc::UnboundedReceiver<RegistrationSignal>,
@@ -150,8 +119,6 @@ fn current_session_id(session_id: &Arc<std::sync::Mutex<Option<String>>>) -> Opt
 }
 
 impl RegistrationTask {
-    /// Register, hold the connection open as the liveness watch, and repeat with backoff for as
-    /// long as the worker lives. The one terminal exit: the definitive unknown-worker rejection.
     async fn run(mut self) {
         let mut backoff = BASE_BACKOFF_MS;
         loop {
@@ -162,9 +129,6 @@ impl RegistrationTask {
                     self.registered
                         .send_modify(|count| *count = count.saturating_add(1));
                     if let Err(error) = self.hold_connection(reader, writer).await {
-                        // The in-place `SessionCreated` re-registration
-                        // runs on this connection, so its refusal carries
-                        // the same terminal verdict as the initial one.
                         let message = format!("{error:#}");
                         if is_definitive_rejection(&message) {
                             debug_log(&format!(
@@ -175,8 +139,6 @@ impl RegistrationTask {
                         }
                         debug_log(&format!("registration connection lost: {message}"));
                     }
-                    // Immediately retry: the supervisor may just have closed
-                    // for a restart, and the first reconnect is cheap.
                 }
                 Err(error) => {
                     let message = format!("{error:#}");
@@ -197,8 +159,6 @@ impl RegistrationTask {
         }
     }
 
-    /// Connect to the supervisor, consume its hello, and send one
-    /// `worker_register` envelope. Returns the open connection on success.
     async fn connect_and_register(
         &self,
     ) -> Result<(BufReader<Box<dyn AsyncReadHalf>>, Box<dyn AsyncWriteHalf>)> {
@@ -210,7 +170,6 @@ impl RegistrationTask {
         let (read_half, mut write_half) = stream.split();
         let mut reader = BufReader::new(read_half);
         let mut line = Vec::new();
-        // The supervisor writes daemon_hello before reading any command.
         let hello = read_line(&mut reader, &mut line)
             .await
             .context("read daemon hello")?;
@@ -267,7 +226,6 @@ impl RegistrationTask {
                 Err(_) => bail!("registration response timed out"),
             };
             if response.get("id").and_then(Value::as_str) != Some(request_id.as_str()) {
-                // A broadcast line; keep reading for our response.
                 continue;
             }
             if response.get("success").and_then(Value::as_bool) != Some(true) {
@@ -283,12 +241,6 @@ impl RegistrationTask {
         }
     }
 
-    /// Hold the registration connection open as the liveness watch (its
-    /// death triggers re-registration); ends on close or a session-id signal.
-    ///
-    /// The signal arm can win while a broadcast line is half received.
-    /// `read_until` keeps those bytes in `line`, so `send_register` first
-    /// finishes that broadcast line before it reads its own response.
     async fn hold_connection(
         &mut self,
         mut reader: BufReader<Box<dyn AsyncReadHalf>>,
@@ -300,15 +252,12 @@ impl RegistrationTask {
                 read = reader.read_until(b'\n', &mut line) => match read {
                     Ok(0) => bail!("supervisor closed the registration connection"),
                     Ok(_) => {
-                        // Broadcast lines (daemon_closing, session events);
-                        // registration only watches for connection death.
                         line.clear();
                     }
                     Err(error) => bail!("registration connection error: {error}"),
                 },
                 signal = self.signals.recv() => match signal {
                     None => {
-                        // The worker runtime went away; nothing to watch for.
                         return Ok(());
                     }
                     Some(RegistrationSignal::SessionCreated { session_id }) => {
@@ -328,8 +277,6 @@ impl RegistrationTask {
     }
 }
 
-/// Read one line into `line` and parse it. `line` may already hold the head
-/// of a line whose earlier read was cancelled; it is emptied once the line is complete.
 async fn read_line(
     reader: &mut BufReader<Box<dyn AsyncReadHalf>>,
     line: &mut Vec<u8>,
@@ -358,9 +305,6 @@ mod tests {
     use crate::protocol::{DAEMON_PROTOCOL_NAME, DAEMON_PROTOCOL_VERSION};
     use pa_types::platform::transport::{bind_transport, TransportStream};
 
-    /// Only the supervisor's unknown-worker verdict is definitive: the
-    /// transient failures stay retryable, and the loop's own
-    /// "registration rejected" wrap still exposes the verdict inside it.
     #[test]
     fn only_the_unknown_worker_verdict_is_definitive() {
         assert!(is_definitive_rejection(
@@ -391,8 +335,6 @@ mod tests {
         }
     }
 
-    /// Fake supervisor connection: write hello, read the registration
-    /// envelope, respond success, and return the parsed command.
     async fn fake_supervisor_handshake(
         stream: Box<dyn TransportStream>,
     ) -> anyhow::Result<(
@@ -434,12 +376,9 @@ mod tests {
     async fn worker_registers_then_re_registers_with_same_identity() {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let supervisor_socket = dir.path().join("supervisor.sock");
-        // No listener yet: the first attempts must fail and retry with
-        // backoff until the supervisor appears.
         let config = test_config(dir.path(), &supervisor_socket);
         let handle = start(&config).expect("registration starts");
 
-        // Let at least one failed attempt land (backoff path coverage).
         tokio::time::sleep(Duration::from_millis(300)).await;
 
         let listener = bind_transport(&supervisor_socket).await.expect("bind");
@@ -460,8 +399,6 @@ mod tests {
         assert!(command["sessionId"].is_null());
         assert!(command["pid"].as_u64().unwrap_or_default() > 0);
 
-        // The session is created while connected: re-register in place with
-        // the persisted session id on the same connection.
         handle.notify_session_created("session-uuid-1".to_string());
         let mut line = String::new();
         tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
@@ -483,8 +420,6 @@ mod tests {
             .expect("respond");
         fake_writer.flush().await.expect("flush");
 
-        // Supervisor dies: the worker must re-register with the SAME
-        // identity (plus the session id) within a bounded window.
         drop(reader);
         drop(fake_writer);
         let stream2 = tokio::time::timeout(Duration::from_secs(10), listener.accept())
@@ -506,8 +441,6 @@ mod tests {
         drop(writer2);
     }
 
-    /// A definitive rejection on the HELD connection retires too: the
-    /// in-place `SessionCreated` re-registration can carry the unknown-worker verdict.
     #[tokio::test]
     async fn a_definitive_rejection_on_the_held_connection_retires() {
         let dir = tempfile::TempDir::new().expect("temp dir");
@@ -524,8 +457,6 @@ mod tests {
             fake_supervisor_handshake(stream).await.expect("handshake");
         assert_eq!(command["type"], "worker_register");
 
-        // The session is created while connected: the in-place
-        // re-registration is refused for good.
         handle.notify_session_created("session-uuid-1".to_string());
         let mut line = String::new();
         tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
@@ -555,7 +486,6 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), handle.retired())
             .await
             .expect("the definitive rejection on the held connection retires the worker");
-        // No further registration attempt: the loop ended.
         tokio::time::sleep(Duration::from_millis(750)).await;
         let late = tokio::time::timeout(Duration::from_millis(750), listener.accept()).await;
         assert!(late.is_err(), "a retired registration never retries");
@@ -632,8 +562,6 @@ mod tests {
         let handle = start(&config).expect("registration starts");
         let listener = bind_transport(&supervisor_socket).await.expect("bind");
 
-        // The supervisor refuses the identity for good: the loop must
-        // resolve the retirement signal and stop registering.
         let stream = tokio::time::timeout(Duration::from_secs(5), listener.accept())
             .await
             .expect("first registration within bounded window")
@@ -664,13 +592,10 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), handle.retired())
             .await
             .expect("the definitive rejection retires the worker");
-        // No further registration attempt: the loop ended.
         tokio::time::sleep(Duration::from_millis(750)).await;
         let late = tokio::time::timeout(Duration::from_millis(750), listener.accept()).await;
         assert!(late.is_err(), "a retired registration never retries");
 
-        // A transient refusal keeps the loop alive: the next attempt
-        // arrives within the backoff cadence.
         let config = test_config(dir.path(), &supervisor_socket);
         let handle = start(&config).expect("registration starts");
         let stream = tokio::time::timeout(Duration::from_secs(5), listener.accept())
@@ -708,8 +633,6 @@ mod tests {
         drop(handle);
     }
 
-    /// Reports each read that hands bytes to the worker, so a test knows
-    /// when the worker has taken part of a line.
     struct ReportingRead<R> {
         inner: R,
         delivered: Arc<tokio::sync::Notify>,
@@ -730,10 +653,6 @@ mod tests {
         }
     }
 
-    /// A `SessionCreated` signal that wins while a broadcast line is half
-    /// received must not lose the head of that line. The re-registration
-    /// reads the rest of the broadcast, accepts its own response, and keeps
-    /// the connection.
     #[tokio::test]
     async fn a_signal_mid_broadcast_line_keeps_the_registration_connection() {
         let (worker_side, supervisor_side) = tokio::io::duplex(4096);
@@ -793,8 +712,6 @@ mod tests {
             .write_all(format!("{response}\n").as_bytes())
             .await
             .expect("respond");
-        // A closed signal channel ends the hold with `Ok`. An `Err` means the
-        // worker dropped the connection and would re-register.
         drop(tx);
         let held = tokio::time::timeout(Duration::from_secs(5), held)
             .await

@@ -1,19 +1,4 @@
 #!/usr/bin/env python3
-"""Exercise an unchanged TS installer against real candidate release archives.
-
-This is an opt-in integration gate, not a mocked-binary unit test. Example:
-  python3 scripts/release/test_legacy_upgrade.py \
-    --archive /tmp/prime-agent-1.0.0-darwin-arm64.tar.gz \
-    --installer-ref v0.9.8 --previous-archive /tmp/prime-agent-0.9.8-darwin-arm64.tar.gz
-
-Supply one --installer-ref per verified Prime release, or --installer-file to
-use exact bytes extracted from a published artifact. Do not assume every old
-Git tag belongs to Prime Agent: the repository includes upstream project tags.
-The JSON report distinguishes installer execution from CLI/TUI update coverage.
-All download requests use a local HTTP server, and all installation/user paths
-live in a temporary directory. Kernel bootstrap is deliberately disabled; that
-requires its own real-runtime migration test.
-"""
 from __future__ import annotations
 
 import argparse
@@ -82,8 +67,6 @@ def publish_archive(feed: Path, archive: Path) -> Path:
 
 
 def isolated_environment(root: Path, base_url: str, layout: str = "custom") -> dict[str, str]:
-    # An allowlist prevents inheriting credentials, daemon addresses, package
-    # roots, update overrides, or user-specific runtime paths from the host.
     env = {name: os.environ[name] for name in ("PATH", "LANG", "LC_ALL", "SYSTEMROOT") if name in os.environ}
     for name, relative in {
         "HOME": "home", "TMPDIR": "tmp", "XDG_DATA_HOME": "data",
@@ -119,7 +102,6 @@ def execute(command: list[str], env: dict[str, str], expected_success: bool = Tr
     try:
         stdout, stderr = process.communicate(timeout=180)
     except subprocess.TimeoutExpired:
-        # Installer descendants must not outlive the temporary installation.
         os.killpg(process.pid, signal.SIGKILL)
         stdout, stderr = process.communicate()
         raise RuntimeError(json.dumps({"command": command, "error": "timed out after 180s", "stdout": stdout, "stderr": stderr}))
@@ -152,7 +134,6 @@ def exercise(installer: Path, archive: Path, previous: Path | None, root: Path, 
     with release_server(feed) as base_url:
         env = isolated_environment(root / "user", base_url, layout)
         state = Path(env["PRIME_AGENT_CODING_AGENT_DIR"])
-        # Opaque content witnesses that installation never edits existing state.
         witnesses = {
             "settings.json": '{"migrationWitness":"settings"}\n',
             "auth.json": '{"migrationWitness":"credentials"}\n',
@@ -172,7 +153,6 @@ def exercise(installer: Path, archive: Path, previous: Path | None, root: Path, 
             steps.append(probe)
             old_target = os.readlink(active)
             old_binary_hash = digest(active.resolve())
-            # A corrupted candidate must not change the active TS installation.
             good_checksums = checksums.read_text()
             checksums.write_text(f"{'0' * 64}  {archive.name}\n")
             steps.append(execute(["sh", str(installer), version], env, expected_success=False))
@@ -209,8 +189,6 @@ def exercise(installer: Path, archive: Path, previous: Path | None, root: Path, 
                 raise RuntimeError(json.dumps({"error": "Second update did not advance the original public command", "expected_version": next_version, "steps": steps}))
             for relative, contents in witnesses.items():
                 assert (state / relative).read_text() == contents, f"Second update changed user state: {relative}"
-            # The managed coordinator can start a successor even when there
-            # was no prior daemon. Stop that isolated successor before cleanup.
             steps.append(execute([str(public), "shutdown", "--force"], env))
     return {"status": "passed", "layout": layout,
  "platform": platform, "candidate_version": version,

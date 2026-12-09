@@ -1,5 +1,3 @@
-// large_futures: stack futures on hot paths by design. too_many_lines: style gate
-// only. Casts: 64-bit targets; narrowing sits at bounded OS/protocol boundaries.
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -8,13 +6,6 @@
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-
-//! End-to-end verifier for the interactive `--fork` launch: the fork copies
-//! its source into a fresh session file client-side, the daemon opens the
-//! copy — never the source — through the create `sessionPath`, and the TUI
-//! renders the copied transcript and takes new turns on the fork. The source
-//! stays hosted by a live worker for the whole run (TS parity: no
-//! daemon-active guard on the fork arm).
 #![cfg(unix)]
 
 #[path = "../../pa-daemon/tests/support/daemon_socket.rs"]
@@ -32,13 +23,8 @@ use serde_json::{json, Map, Value};
 
 use pa_types::daemon::DaemonCommand;
 
-/// The parent hands the child its launch through this env var; unset, the
-/// test passes trivially (a plain `cargo test` runs only the parent).
 const CHILD_ENV: &str = "PA_INTERACTIVE_FORK_CHILD";
 
-/// The interactive client half: the same entry point the shipped binary
-/// calls, over the pty the parent opened — the real fork startup. The exit
-/// code lands in the outcome file for the parent to assert.
 #[test]
 fn interactive_fork_child_mode() {
     let Ok(config) = std::env::var(CHILD_ENV) else {
@@ -65,8 +51,6 @@ struct Supervisor {
     socket: PathBuf,
 }
 
-/// Stop the supervisor by protocol and reap every worker it spawned, so a
-/// failing test leaks nothing. Drop runs even on panic.
 impl Drop for Supervisor {
     fn drop(&mut self) {
         let supervisor_pid = graceful_shutdown(&self.socket);
@@ -91,7 +75,6 @@ fn child_pids_of(ppid: u32) -> Vec<u32> {
         let Ok(stat) = std::fs::read_to_string(format!("/proc/{entry_pid}/stat")) else {
             continue;
         };
-        // `comm` can contain spaces and parens, so parse after the last ')'.
         let Some((_, rest)) = stat.rsplit_once(')') else {
             continue;
         };
@@ -107,8 +90,6 @@ fn child_pids_of(ppid: u32) -> Vec<u32> {
     pids
 }
 
-/// Liveness that ignores zombies: an unreaped child keeps its `/proc`
-/// entry, so path existence alone would call an exited process alive.
 #[cfg(target_os = "linux")]
 fn process_alive(pid: u32) -> bool {
     let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
@@ -159,8 +140,6 @@ fn kill_worker(pid: u32) {
     }
 }
 
-/// Send the daemon protocol shutdown and return the supervisor pid it
-/// names, so the caller can reap the detached workers it spawned.
 fn graceful_shutdown(socket: &Path) -> Option<u32> {
     let Ok(stream) = std::os::unix::net::UnixStream::connect(socket) else {
         return None;
@@ -225,8 +204,6 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path, session_dir: &Path) -> Supe
     ] {
         command.env_remove(var);
     }
-    // The supervisor-lost exit window (a short one for the teardown) and
-    // the worker connect budget (the gate boxes are slower than a laptop).
     command.env(
         pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
         "15000",
@@ -240,9 +217,6 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path, session_dir: &Path) -> Supe
     }
 }
 
-/// Open the source session as a live daemon worker (a create with
-/// `sessionPath` over the socket), so the fork runs against a session the
-/// daemon already hosts. Returns the worker's active session id.
 async fn make_session_active(socket: &Path, session_path: &Path, cwd: &Path) -> String {
     let (client, _events) = pa_tui::daemon_client::DaemonClient::connect(socket)
         .await
@@ -275,8 +249,6 @@ async fn make_session_active(socket: &Path, session_path: &Path, cwd: &Path) -> 
         .to_string()
 }
 
-/// The live daemon roster rows: `sessionFile` (canonical) and
-/// `activeSessionId` per hosted session.
 async fn daemon_roster(socket: &Path) -> Vec<(PathBuf, String)> {
     let (client, _events) = pa_tui::daemon_client::DaemonClient::connect(socket)
         .await
@@ -328,8 +300,6 @@ fn session_files(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Non-blocking reader over the pty master, collecting the raw byte stream
-/// the child writes (the login-panel harness's reader).
 struct PtyReader {
     file: std::fs::File,
     output: Vec<u8>,
@@ -349,8 +319,6 @@ impl PtyReader {
         self.file.write_all(payload).expect("write to the pty");
     }
 
-    /// Drain the master until the needle appears in the collected stream,
-    /// bounded by the harness deadline.
     fn wait_for(&mut self, needle: &str, what: &str) {
         let deadline = Instant::now() + Duration::from_secs(45);
         loop {
@@ -430,19 +398,10 @@ async fn interactive_fork_launch_copies_and_the_daemon_opens_the_fork() {
     let source_entries = read_entries(&source);
     let source_id = source_entries[0]["id"].as_str().expect("id").to_string();
 
-    // Host the source on a live worker: the fork must work on a session the
-    // daemon already owns (the copy never touches the hosted file). The
-    // daemon hosts a saved file under its own worker id, so the response
-    // names that id.
     let active_source = make_session_active(&socket, &source, &cwd).await;
     assert!(!active_source.is_empty(), "the source hosts on a worker");
     let source_before = std::fs::read(&source).expect("read source");
 
-    // The interactive launch child on a pty, forking the hosted source by
-    // its id; the seam reads PRIME_AGENT_FAUX_SCRIPT as a script FILE path.
-    // The scripted engine indexes responses by the prompt ordinal
-    // (message_count / 2): the copied exchange occupies index 0, so the
-    // first LIVE turn runs at index 1.
     let fork_script = root.join("script-fork.json");
     std::fs::write(
         &fork_script,
@@ -487,11 +446,8 @@ async fn interactive_fork_launch_copies_and_the_daemon_opens_the_fork() {
         .expect("spawn the interactive client child");
     let mut pty_reader = PtyReader::new(pty.master);
 
-    // The TUI renders the forked transcript: the source's exchange.
     pty_reader.wait_for("seedphrase4fork", "the copied transcript");
 
-    // The daemon hosts the fork: a roster row naming a new session file —
-    // never the source — under its own id.
     let source_canonical = pa_daemon::lease::canonical_session_path(&source);
     let deadline = Instant::now() + Duration::from_secs(45);
     let (fork_file, fork_id) = 'hosted: {
@@ -510,9 +466,6 @@ async fn interactive_fork_launch_copies_and_the_daemon_opens_the_fork() {
     };
 
     let fork_entries = read_entries(&fork_file);
-    // The roster row hosts the fork under the daemon's own worker id
-    // (every create does, saved files included); the fork file's own
-    // header id stays on disk and is a fresh one.
     assert!(!fork_id.is_empty(), "the fork hosts under a worker id");
     assert_ne!(
         fork_entries[0]["id"].as_str(),
@@ -529,7 +482,6 @@ async fn interactive_fork_launch_copies_and_the_daemon_opens_the_fork() {
         Some(cwd.display().to_string().as_str()),
         "the fork adopts the launch cwd"
     );
-    // The branch copied the source's exchange.
     let texts: Vec<&str> = fork_entries
         .iter()
         .filter(|entry| entry["type"] == "message")
@@ -544,12 +496,9 @@ async fn interactive_fork_launch_copies_and_the_daemon_opens_the_fork() {
         "the copied assistant row rides the fork: {texts:?}"
     );
 
-    // The fork is live: a new turn on it answers through the scripted
-    // engine.
     pty_reader.write(b"forked turn\r");
     pty_reader.wait_for("forkfollowanswer", "the new turn on the fork");
 
-    // Exit cleanly (ctrl+d), and the launch reports success.
     pty_reader.write(b"\x04");
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -572,8 +521,6 @@ async fn interactive_fork_launch_copies_and_the_daemon_opens_the_fork() {
     let outcome = std::fs::read_to_string(&outcome).expect("the child wrote its outcome");
     assert_eq!(outcome, "0", "the fork launch exits 0");
 
-    // The source is untouched and both sessions stay hosted (resident
-    // sessions outlive the client).
     let source_after = std::fs::read(&source).expect("read source");
     assert_eq!(source_before, source_after, "the source file is unchanged");
     let roster = daemon_roster(&socket).await;

@@ -1,11 +1,5 @@
-//! The `AuthStorage` unit battery: the candidate memo + staleness
-//! machinery, the resolution precedence, the OAuth refresh contract, and
-//! the Prime Inference credential + team writes (hermetic `ScriptedEnv`).
-
 use super::*;
 
-/// Fixed environment credential source: hermetic against the ambient
-/// process env (e.g. this sandbox exports `PRIME_API_KEY` globally).
 struct ScriptedEnv(HashMap<String, String>);
 
 impl EnvCredentialSource for ScriptedEnv {
@@ -43,8 +37,6 @@ fn storage_with_env(data: &serde_json::Value, env: ScriptedEnv) -> AuthStorage {
 
 #[test]
 fn runtime_override_wins() {
-    // Non-prime provider: runtime beats stored; stored outranks env,
-    // so ambient env cannot interfere.
     let mut auth = storage_with(&serde_json::json!({
         "anthropic": { "type": "api_key", "key": "stored-key" }
     }));
@@ -76,8 +68,6 @@ fn stale_marking_skips_source_and_clears() {
 
 #[test]
 fn candidate_memos_supersede_exactly_when_material_changes() {
-    // The memo is keyed by the hashed material: a changed env value re-resolves to
-    // the new fingerprint, so a stale marking of the old value never gates the new one.
     let mut auth = storage_with_env(
         &serde_json::json!({}),
         ScriptedEnv(HashMap::from([(
@@ -92,7 +82,6 @@ fn candidate_memos_supersede_exactly_when_material_changes() {
         None,
         "the marked value is gated"
     );
-    // A changed value changes the memo key, so the new value resolves.
     auth.env_credentials = Arc::new(ScriptedEnv(HashMap::from([(
         "ANTHROPIC_API_KEY".to_string(),
         "sk-two".to_string(),
@@ -102,7 +91,6 @@ fn candidate_memos_supersede_exactly_when_material_changes() {
         Some("sk-two"),
         "the memo must not serve the superseded candidate"
     );
-    // The marked material's candidate re-serves when its value returns.
     auth.env_credentials = Arc::new(ScriptedEnv(HashMap::from([(
         "ANTHROPIC_API_KEY".to_string(),
         "sk-one".to_string(),
@@ -110,8 +98,6 @@ fn candidate_memos_supersede_exactly_when_material_changes() {
     assert_eq!(auth.get_api_key("anthropic"), None);
     auth.clear_auth_stale("anthropic");
     assert_eq!(auth.get_api_key("anthropic").as_deref(), Some("sk-one"));
-    // The stored arm: a replaced credential changes the hashed material,
-    // so the old stale marking never gates it.
     let mut auth = storage_with(&serde_json::json!({
         "anthropic": { "type": "api_key", "key": "sk-old" }
     }));
@@ -142,8 +128,6 @@ fn set_and_remove_credentials() {
     assert!(auth.has("anthropic"));
     assert!(auth.has_auth("anthropic"));
     assert_eq!(auth.get_api_key("anthropic").as_deref(), Some("sk-ant"));
-    // The generic `set` keeps the TS omit shape: a non-prime key
-    // carries no `primeTeam` property.
     assert!(!auth
         .get_all()
         .get("anthropic")
@@ -293,7 +277,6 @@ fn provider_headers_team_selection() {
     assert!(auth
         .get_provider_headers(PRIME_INFERENCE_PROVIDER_ID)
         .is_none());
-    // PRIME_TEAM_ID env wins over the stored selection.
     let auth = storage_with_env(
         &serde_json::json!({
             "prime-inference": {
@@ -337,7 +320,6 @@ fn prime_inference_key_writes_follow_the_ts_assignment_rules() {
             prime_team: Some(team("1", "Team 1")),
         })
     );
-    // TS `undefined`: the same key preserves the stored team.
     auth.set_prime_inference_api_key("sk-1", PrimeTeamAssignment::PreserveWhenKeyMatches);
     assert_eq!(
         auth.get_all().credential(PRIME_INFERENCE_PROVIDER_ID),
@@ -346,7 +328,6 @@ fn prime_inference_key_writes_follow_the_ts_assignment_rules() {
             prime_team: Some(team("1", "Team 1")),
         })
     );
-    // TS `undefined`: a different key drops the stored team.
     auth.set_prime_inference_api_key("sk-2", PrimeTeamAssignment::PreserveWhenKeyMatches);
     assert_eq!(
         auth.get_all().credential(PRIME_INFERENCE_PROVIDER_ID),
@@ -355,7 +336,6 @@ fn prime_inference_key_writes_follow_the_ts_assignment_rules() {
             prime_team: None,
         })
     );
-    // TS `null`: the personal account, explicitly.
     auth.set_prime_inference_api_key("sk-2", PrimeTeamAssignment::Team(team("2", "Team 2")));
     auth.set_prime_inference_api_key("sk-2", PrimeTeamAssignment::PersonalAccount);
     assert_eq!(
@@ -365,15 +345,12 @@ fn prime_inference_key_writes_follow_the_ts_assignment_rules() {
             prime_team: None,
         })
     );
-    // The write clears a stale marking on the stored source.
     assert!(auth.mark_auth_stale(PRIME_INFERENCE_PROVIDER_ID));
     auth.set_prime_inference_api_key("sk-3", PrimeTeamAssignment::PersonalAccount);
     assert_eq!(
         auth.get_api_key(PRIME_INFERENCE_PROVIDER_ID).as_deref(),
         Some("sk-3")
     );
-    // The TS wire shape: the personal account persists `primeTeam:
-    // null`, never an omitted field.
     let stored = auth.get_all();
     let credential = stored
         .get(PRIME_INFERENCE_PROVIDER_ID)
@@ -421,7 +398,6 @@ fn prime_inference_team_selection_rebinds_only_the_stored_key() {
     );
 }
 
-/// A backend that serves reads but fails every write.
 struct WriteFailingBackend(std::sync::Mutex<Option<String>>);
 
 impl AuthStorageBackend for WriteFailingBackend {
@@ -440,16 +416,12 @@ impl AuthStorageBackend for WriteFailingBackend {
 
 #[test]
 fn a_failed_prime_inference_key_write_keeps_the_stale_marking() {
-    // TS: `setPrimeInferenceApiKey` throws before `clearStaleAuthSource`,
-    // so a failed replacement never re-enables the server-rejected credential.
     let mut auth = AuthStorage::from_storage(
         Arc::new(WriteFailingBackend(std::sync::Mutex::new(Some(
             r#"{"prime-inference": {"type": "api_key", "key": "sk-rejected"}}"#.to_string(),
         )))),
         Arc::new(NoOAuth),
     );
-    // The scripted empty env keeps the stored credential the active source
-    // (an ambient PRIME_API_KEY would outrank it).
     auth.env_credentials = Arc::new(ScriptedEnv(HashMap::new()));
     assert!(auth.mark_auth_stale(PRIME_INFERENCE_PROVIDER_ID));
     auth.set_prime_inference_api_key("sk-new", PrimeTeamAssignment::PersonalAccount);
@@ -506,7 +478,6 @@ fn prime_inference_team_selection_reads_follow_the_ts_tri_state() {
         auth.get_prime_inference_team_selection(),
         StoredPrimeTeam::NotSelected
     );
-    // An environment key does NOT hide the stored selection.
     let auth = storage_with_env(
         &serde_json::json!({
             "prime-inference": {
@@ -524,7 +495,6 @@ fn prime_inference_team_selection_reads_follow_the_ts_tri_state() {
         auth.get_prime_inference_team_selection(),
         StoredPrimeTeam::Team(team("team-1", "Team 1"))
     );
-    // A runtime override does not hide it either.
     let mut auth = storage_with(&serde_json::json!({
         "prime-inference": {
             "type": "api_key",
@@ -539,8 +509,6 @@ fn prime_inference_team_selection_reads_follow_the_ts_tri_state() {
     );
 }
 
-/// A scripted OAuth integration for the refresh-flow tests: counts refresh calls,
-/// optionally delays inside the fetch, and serves a fixed fresh credential.
 struct CountingOAuth {
     calls: std::sync::atomic::AtomicUsize,
     delay_ms: u64,
@@ -648,8 +616,6 @@ fn an_unexpired_oauth_credential_serves_without_a_fetch() {
 
 #[test]
 fn the_token_fetch_holds_no_document_lock_and_a_peer_write_keeps_its_fresher_credential() {
-    // The fetch runs outside every lock: a locked writer lands mid-fetch, and the
-    // write phase keeps the peer's fresher credential.
     let oauth = Arc::new(CountingOAuth {
         calls: std::sync::atomic::AtomicUsize::new(0),
         delay_ms: 120,
@@ -659,7 +625,6 @@ fn the_token_fetch_holds_no_document_lock_and_a_peer_write_keeps_its_fresher_cre
     let writer_backend = Arc::clone(&backend);
     let (wrote_tx, wrote_rx) = std::sync::mpsc::channel::<std::time::Duration>();
     std::thread::spawn(move || {
-        // Mid-fetch: the resolving thread is inside the token fetch.
         std::thread::sleep(std::time::Duration::from_millis(40));
         let mut peer = AuthStorageData::default();
         peer.insert(
@@ -703,7 +668,6 @@ fn the_token_fetch_holds_no_document_lock_and_a_peer_write_keeps_its_fresher_cre
     );
 }
 
-/// Probe the persistence boundary itself: main releases the flight before this write.
 #[test]
 fn the_refresh_flight_stays_held_through_credential_commit() {
     struct CommitProbe {
@@ -756,8 +720,6 @@ fn the_refresh_flight_stays_held_through_credential_commit() {
 
 #[test]
 fn a_second_refresh_joins_the_first_flight_instead_of_fetching_again() {
-    // Two resolutions race: the flight gate serializes them, and the
-    // second serves the first's fresh credential.
     let oauth = Arc::new(CountingOAuth {
         calls: std::sync::atomic::AtomicUsize::new(0),
         delay_ms: 80,
@@ -1415,10 +1377,6 @@ fn a_failed_refresh_with_an_environment_key_resolves() {
 
 #[test]
 fn refresh_oauth_reloads_latest_refresh_token_after_waiting_on_flight() {
-    // Caller 1 refreshes R1 -> (A2, R2, expires = now + 5s).
-    // Caller 2 entered refresh_oauth_ahead(now + 60s) with pre-lock data holding R1,
-    // waited on the flight, and still needs a refresh because A2 expires before now + 60s.
-    // Caller 2 MUST re-read the post-lock credential and pass R2, never stale R1.
     struct RotatingOAuth {
         seen_refresh_tokens: std::sync::Mutex<Vec<String>>,
         first_entered: std::sync::Barrier,
@@ -1558,9 +1516,6 @@ fn refresh_oauth_reloads_latest_refresh_token_after_waiting_on_flight() {
         auth.get_api_key(provider)
     });
 
-    // Wait until t1 is inside the first refresh flight (before it commits R2),
-    // then start t2; its 2nd backend read (refresh_oauth's unlocked LOAD of R1)
-    // releases t1 deterministically with no fixed sleep.
     oauth.first_entered.wait();
     let o2 = Arc::clone(&oauth) as Arc<dyn OAuthIntegration>;
     let b2: Arc<dyn crate::auth::storage::AuthStorageBackend> = Arc::new(LoadSignalingBackend {
@@ -1585,11 +1540,6 @@ fn refresh_oauth_reloads_latest_refresh_token_after_waiting_on_flight() {
 
 #[test]
 fn cross_process_oauth_refresh_serializes_rotating_refresh_tokens() {
-    // Real two-process race against the same file-backed auth.json:
-    // Both OS processes observe the same expired OAuth credential with R1 and call
-    // get_api_key("mcp:notion") concurrently. Exactly ONE process may execute the
-    // refresh (rotating R1 -> R2); the other MUST wait on the cross-process refresh
-    // lock, reload auth.json, and reuse the fresh token without double-spending R1.
     const CHILD_DIR_ENV: &str = "PA_TEST_CROSS_PROCESS_REFRESH_DIR";
     const PROVIDER: &str = "mcp:notion";
 
@@ -1695,8 +1645,6 @@ fn cross_process_oauth_refresh_serializes_rotating_refresh_tokens() {
         .spawn()
         .expect("spawn child process");
 
-    // Block on the child's stdout pipe until it signals entry into its token
-    // refresh window (no polling loop or readiness sleep).
     let mut child_stdout =
         std::io::BufReader::new(child.stdout.take().expect("piped child stdout"));
     let mut line = String::new();
@@ -1715,7 +1663,6 @@ fn cross_process_oauth_refresh_serializes_rotating_refresh_tokens() {
     }
     assert!(saw_in_flight, "child process never entered refresh");
 
-    // Parent OS process tries to resolve the same expired MCP OAuth token mid-flight.
     let oauth = Arc::new(RecordingFileOAuth {
         log_path: log_path.clone(),
         signal_stdout: false,

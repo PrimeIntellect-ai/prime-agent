@@ -1,8 +1,3 @@
-//! Provider retry policy: the single shared policy for provider-failure retries
-//! (permanent kinds, Retry-After-aware capped delays), shared by the session
-//! auto-retry loop and one-shot completion helpers; failures ride the assistant
-//! message as a `provider_stream_failure` diagnostic (kind, status, `retryAfterMs`).
-
 use pa_agent::abort::AbortSignal;
 use pa_agent::types::{AssistantContent, AssistantMessage, AssistantMessageDiagnostic, StopReason};
 use serde_json::Value;
@@ -12,17 +7,12 @@ pub struct ProviderRetryPolicy {
     pub enabled: bool,
     pub max_retries: u32,
     pub base_delay_ms: u64,
-    /// Max server-requested retry delay before giving up; 0 disables the cap.
     pub max_retry_delay_ms: u64,
-    /// Ceiling on the exponential backoff; the default is unbounded
-    /// (the TS quick-retry loop grows without bound).
     pub max_delay_ms: u64,
 }
 
-/// No backoff ceiling (the TS quick-retry schedule).
 pub const UNBOUNDED_BACKOFF_MS: u64 = u64::MAX;
 
-/// Default policy (also the settings defaults).
 pub const DEFAULT_PROVIDER_RETRY_POLICY: ProviderRetryPolicy = ProviderRetryPolicy {
     enabled: true,
     max_retries: 3,
@@ -31,20 +21,14 @@ pub const DEFAULT_PROVIDER_RETRY_POLICY: ProviderRetryPolicy = ProviderRetryPoli
     max_delay_ms: UNBOUNDED_BACKOFF_MS,
 };
 
-/// Resolution of one retry-delay decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderRetryDelay {
-    /// Wait `delay_ms`, then retry.
     Wait { delay_ms: u64 },
-    /// The server-requested wait exceeds the policy cap; give up.
     ExceedsCap { retry_after_ms: u64 },
 }
 
-/// Node caps timers at 2^31-1 ms; longer delays overflow setTimeout and fire
-/// after ~1ms. Cap the computed wait at the same bound.
 const MAX_TIMER_DELAY_MS: u64 = 2_147_483_647;
 
-/// Local listener/lifecycle crashes are not provider failures; never retry them.
 #[must_use]
 pub fn is_agent_lifecycle_failure(message: &AssistantMessage) -> bool {
     message.diagnostics.as_ref().is_some_and(|diagnostics| {
@@ -69,14 +53,8 @@ pub fn is_context_overflow_failure(message: &AssistantMessage, context_window: u
     pa_ai::is_context_overflow(&wire, (context_window > 0).then_some(context_window))
 }
 
-/// The model router's tool-use rejection marker, matched case-insensitively but
-/// only together with the classified 404 status: the text alone is
-/// provider-controllable and must never steer the retry policy on its own.
 const UNSUPPORTED_TOOL_FAILURE_MARKER: &str = "no endpoints found that support tool use";
 
-/// A router rejection for a model that cannot serve tool use: a
-/// permanent capability mismatch (every provider rejects identically),
-/// never retried and never failed over.
 #[must_use]
 pub fn is_unsupported_tool_failure(message: &AssistantMessage) -> bool {
     provider_stream_failure_status(message) == Some(404)
@@ -87,7 +65,6 @@ pub fn is_unsupported_tool_failure(message: &AssistantMessage) -> bool {
         })
 }
 
-/// The `details` payload of the `provider_stream_failure` diagnostic.
 #[must_use]
 pub fn provider_stream_failure_details(message: &AssistantMessage) -> Option<&Value> {
     message
@@ -210,7 +187,6 @@ pub fn incomplete_reply_reason(
     }
 }
 
-/// `message` as a retryable provider failure carrying `reason`.
 #[must_use]
 pub fn incomplete_reply_failure(mut message: AssistantMessage, reason: &str) -> AssistantMessage {
     message.stop_reason = StopReason::Error;
@@ -227,14 +203,8 @@ pub fn incomplete_reply_failure(mut message: AssistantMessage, reason: &str) -> 
     message
 }
 
-/// Jitter band on the computed backoff (SANCTIONED DIVERGENCE from TS
-/// `providerRetryDelay`, which has none): sessions hammering one rate-limited
-/// provider do not re-converge on the same exponential-ladder ticks (the
-/// 429-storm operator incident). The jittered value is what the caller waits AND reports.
 const RETRY_JITTER_FRACTION: f64 = 0.2;
 
-/// The retry wait for `delay_ms`, jittered by `rand01` (a uniform sample in
-/// `[0, 1]`; `0.5` is the identity); pure so tests stay deterministic.
 #[must_use]
 pub fn jittered_delay_ms(delay_ms: u64, rand01: f64) -> u64 {
     let rand01 = rand01.clamp(0.0, 1.0);
@@ -242,8 +212,6 @@ pub fn jittered_delay_ms(delay_ms: u64, rand01: f64) -> u64 {
     ((delay_ms as f64) * factor).round() as u64
 }
 
-/// One uniform sample in `[0, 1]` for [`jittered_delay_ms`]: a time-seeded
-/// xorshift step (uniformity is not security here, only spread).
 pub fn retry_jitter_rand01() -> f64 {
     static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let count = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -259,7 +227,6 @@ pub fn retry_jitter_rand01() -> f64 {
     (x % 10_000) as f64 / 10_000.0
 }
 
-/// Delay before retry `attempt` (1-based), honoring a server-requested wait.
 #[must_use]
 pub fn provider_retry_delay(
     attempt: u32,
@@ -281,10 +248,6 @@ pub fn provider_retry_delay(
     ProviderRetryDelay::Wait { delay_ms }
 }
 
-/// One-shot completion with the shared retry policy, for consumers outside the session
-/// auto-retry loop. A message whose stop reason is `error` is classified against the
-/// policy and retried when transient; `wait` returning `false` aborts with `Aborted`.
-///
 /// # Errors
 ///
 /// Returns the `attempt` future's error when the completion attempt fails.
@@ -405,19 +368,17 @@ mod tests {
         }
     }
 
-    /// SANCTIONED DIVERGENCE, operator ruling 2026-09-23: ±20% around
-    /// the computed backoff.
     #[test]
     fn jitter_stays_inside_the_band_and_mid_is_identity() {
         assert_eq!(jittered_delay_ms(1000, 0.5), 1000);
         assert_eq!(jittered_delay_ms(1000, 0.0), 800);
         assert_eq!(jittered_delay_ms(1000, 1.0), 1200);
-        assert_eq!(jittered_delay_ms(1000, 7.5), 1200); // clamped high
-        assert_eq!(jittered_delay_ms(1000, -0.5), 800); // clamped low
+        assert_eq!(jittered_delay_ms(1000, 7.5), 1200);
+        assert_eq!(jittered_delay_ms(1000, -0.5), 800);
         assert_eq!(jittered_delay_ms(0, 0.1), 0);
         assert_eq!(jittered_delay_ms(1, 0.5), 1);
-        assert_eq!(jittered_delay_ms(1, 0.1), 1); // 0.8 rounds to 1
-        assert_eq!(jittered_delay_ms(2, 0.0), 2); // 1.6 rounds to 2
+        assert_eq!(jittered_delay_ms(1, 0.1), 1);
+        assert_eq!(jittered_delay_ms(2, 0.0), 2);
         for _ in 0..64 {
             let sample = retry_jitter_rand01();
             assert!((0.0..=1.0).contains(&sample), "sample {sample}");
@@ -466,7 +427,6 @@ mod tests {
                 retry_after_ms: 60001
             }
         );
-        // Cap disabled (0): the server wait is honored.
         let uncapped = ProviderRetryPolicy {
             max_retry_delay_ms: 0,
             max_delay_ms: UNBOUNDED_BACKOFF_MS,
@@ -491,15 +451,12 @@ mod tests {
             0,
             None
         ));
-        // TS #2472: safety filters deterministically reject identical
-        // requests.
         assert!(is_permanent_provider_failure_kind(Some("safety"), 0, None));
         assert!(is_permanent_provider_failure_kind(
             Some("safety"),
             0,
             Some(400)
         ));
-        // Auth retries once before it can be marked stale.
         assert!(!is_permanent_provider_failure_kind(
             Some("auth"),
             0,
@@ -515,7 +472,6 @@ mod tests {
             0,
             Some(404)
         ));
-        // A 402's deterministic kind is permanent on the first attempt.
         assert!(is_permanent_provider_failure_kind(
             Some("payment_required"),
             0,
@@ -526,9 +482,6 @@ mod tests {
             0,
             None
         ));
-        // A dropped stream is transient at every rung of the ladder: the
-        // provider ended the response mid-block without a stop signal, so
-        // re-issuing the same request can succeed.
         for retries_performed in 0..3 {
             assert!(
                 !is_permanent_provider_failure_kind(Some("stream_drop"), retries_performed, None),
@@ -536,7 +489,6 @@ mod tests {
             );
         }
         assert!(!is_permanent_provider_failure_kind(None, 0, None));
-        // An incomplete reply gets MAX_EMPTY_REPLY_RETRIES retries.
         for retries_performed in 0..MAX_EMPTY_REPLY_RETRIES {
             assert!(
                 !is_permanent_provider_failure_kind(
@@ -556,15 +508,11 @@ mod tests {
 
     #[test]
     fn empty_reply_compaction_fires_on_half_the_window_or_200k_tokens() {
-        // Half the window: due.
         assert!(empty_reply_compaction_due(64_000, 128_000));
         assert!(!empty_reply_compaction_due(63_999, 128_000));
-        // An unknown window falls back to the absolute bar.
         assert!(empty_reply_compaction_due(200_000, 0));
         assert!(!empty_reply_compaction_due(199_999, 0));
-        // The absolute bar also covers a window whose half sits below it.
         assert!(empty_reply_compaction_due(250_000, 1_000_000));
-        // A small context never compacts, whatever the window.
         assert!(!empty_reply_compaction_due(1_000, 128_000));
         assert!(!empty_reply_compaction_due(0, 0));
     }
@@ -661,8 +609,6 @@ mod tests {
 
     #[test]
     fn a_silent_overflow_stays_with_the_overflow_recovery() {
-        // The input alone overflowed the window: a clean stop past it, and
-        // a length stop with no output, are overflows, not incomplete replies.
         let mut silent = reply(StopReason::Stop, Vec::new());
         silent.usage.input = WINDOW + 1;
         assert_eq!(incomplete_reply_reason(&silent, true, WINDOW), None);
@@ -692,21 +638,13 @@ mod tests {
         ));
     }
 
-    /// The stream-drop arc, end to end: the REAL provider against the
-    /// dropped-mid-thinking SSE fixture (no stop signal, no `[DONE]`),
-    /// through the real stream adapter and the retry driver — the retry
-    /// fires and the completion settles on the retry's healthy stream
-    /// (the fleet's death shape, replayed).
     #[tokio::test]
     async fn a_dropped_sse_stream_retries_and_completes_on_the_retry() {
         use crate::session_engine::provider_adapter::{json_round_trip, real_stream_fn};
         use pa_agent::stream::{LlmContext, StreamRequestOptions};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        // The dropped body: a thinking delta, then the connection ends
-        // mid-block (no `finish_reason`, no `[DONE]`).
         let dropped = "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"glm-test\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Let me work through\"},\"finish_reason\":null}]}\n\n";
-        // The healthy body the retry receives.
         let healthy = "data: {\"id\":\"c2\",\"object\":\"chat.completion.chunk\",\"model\":\"glm-test\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Recovered on the retry.\"}}]}\n\ndata: {\"id\":\"c2\",\"object\":\"chat.completion.chunk\",\"model\":\"glm-test\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -766,7 +704,6 @@ mod tests {
         )
         .await
         .unwrap();
-        // The drop consumed one attempt; the retry completed the turn.
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert_eq!(message.stop_reason, StopReason::Stop);
         let AssistantContent::Text(text) = &message.content[0] else {
@@ -775,10 +712,6 @@ mod tests {
         assert_eq!(text.text, "Recovered on the retry.");
     }
 
-    /// The one-shot completion arms (side questions, compaction,
-    /// refinement) take the `stream_drop` class through the same retry
-    /// ladder: a dropped stream retries and the completion settles on the
-    /// retry.
     #[tokio::test]
     async fn stream_drop_failures_retry_in_the_one_shot_arms() {
         let policy = ProviderRetryPolicy {
@@ -854,9 +787,6 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
-        // The waits sit in the ±20% jitter band around the 5ms/10ms
-        // ladder steps (SANCTIONED DIVERGENCE, operator ruling
-        // 2026-09-23).
         let waits = waited.lock().unwrap().clone();
         assert_eq!(waits.len(), 2, "two waits: {waits:?}");
         assert!(
@@ -1110,8 +1040,6 @@ mod tests {
         assert_eq!(retry_after, ProviderRetryDelay::Wait { delay_ms: 2000 });
     }
 
-    /// Provider-controllable text alone never steers the retry policy;
-    /// the rejection is permanent only together with the 404 status.
     #[test]
     fn unsupported_tool_rejections_are_terminal() {
         let mut unsupported = error_message(Some("invalid_request"), Some(404), None);

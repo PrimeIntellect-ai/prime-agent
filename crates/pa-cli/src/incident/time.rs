@@ -1,13 +1,7 @@
-//! `--since`/`--until` time parsing and the timeline's UTC stamp.
-
 use super::IncidentUsageError;
 
-/// Milliseconds since the Unix epoch.
 pub(crate) type EpochMs = i64;
 
-/// Parse a `--since`/`--until` bound. Times without a timezone read as UTC,
-/// matching the daemon logs; "20:02" means today at 20:02 UTC.
-///
 /// # Errors
 ///
 /// Returns [`IncidentUsageError`] for a value that is not an ISO date-time, a
@@ -26,18 +20,15 @@ pub(crate) fn parse_incident_time_bound(
             "Invalid time for {flag}: \"{value}\". Use \"2026-09-16T20:02\", \"2026-09-16\", or \"20:02\" (today, UTC)."
         ))
     };
-    // `^(\d{2}):(\d{2})$` — a bare time reads as today, UTC.
     if raw.len() == 5 && raw.as_bytes()[2] == b':' {
         if let (Some(hour), Some(minute)) = (digits(&raw[..2]), digits(&raw[3..])) {
             if hour > 23 || minute > 59 {
                 return Err(invalid());
             }
-            // Today's UTC midnight plus the given time of day.
             let midnight = now_ms.div_euclid(86_400_000) * 86_400_000;
             return Ok(midnight + i64::from(hour) * 3_600_000 + i64::from(minute) * 60_000);
         }
     }
-    // `^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?(?:\.(\d{1,3}))?)?(Z|[+-]\d{2}(?::?\d{2})?)?$`
     let mut rest = raw;
     let Some(year) = take_digits(&mut rest, 4).map(i64::from) else {
         return Err(invalid());
@@ -82,7 +73,6 @@ pub(crate) fn parse_incident_time_bound(
             second = parsed_second;
             if let Some(after_seconds) = rest.strip_prefix('.') {
                 rest = after_seconds;
-                // `(\d{1,3})`: one to three fraction digits, `.7` is 700ms.
                 let mut digits = String::new();
                 while digits.len() < 3 && rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
                     digits.push(rest.chars().next().unwrap_or_default());
@@ -112,7 +102,6 @@ pub(crate) fn parse_incident_time_bound(
         let Some(zone_hour) = take_digits(&mut rest, 2) else {
             return Err(invalid());
         };
-        // `(?::?\d{2})?` — optional minutes behind an optional colon.
         let zone_minute = if let Some(after_colon) = rest.strip_prefix(':') {
             rest = after_colon;
             i64::from(take_digits(&mut rest, 2).ok_or_else(invalid)?)
@@ -138,8 +127,6 @@ pub(crate) fn parse_incident_time_bound(
         + minute.map_or(0, |m| i64::from(m) * 60_000)
         + i64::from(second) * 1_000
         + millis;
-    // The date must round-trip: `2026-02-31` is not a day, and an hour or
-    // minute that rolls over (`25:00`) mismatches on the way back.
     let (check_year, check_month, check_day, check_hour, check_minute, _) = utc_parts(base_ms);
     if check_year != year
         || check_month != month
@@ -169,8 +156,6 @@ fn take_digits(rest: &mut &str, len: usize) -> Option<u32> {
     Some(value)
 }
 
-/// `(year, month, day, hour, minute, second)` of an epoch-milliseconds
-/// instant, UTC.
 fn utc_parts(ms: EpochMs) -> (i64, u32, u32, u32, u32, u32) {
     let days = ms.div_euclid(86_400_000);
     let secs_of_day = ms.rem_euclid(86_400_000) / 1_000;
@@ -185,14 +170,11 @@ fn utc_parts(ms: EpochMs) -> (i64, u32, u32, u32, u32, u32) {
     )
 }
 
-/// `MM-DD HH:MM:SS` of the instant, UTC.
 pub(crate) fn format_incident_time(ms: EpochMs) -> String {
     let (_, month, day, hour, minute, second) = utc_parts(ms);
     format!("{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
 }
 
-/// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's
-/// `days_from_civil`); `None` outside the supported year range.
 fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
     let month = i64::from(month);
     let day = i64::from(day);
@@ -208,8 +190,6 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
     Some(era * 146_097 + doe - 719_468)
 }
 
-/// `(year, month, day)` for days since 1970-01-01 (Howard Hinnant's
-/// `civil_from_days`).
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -228,7 +208,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 mod tests {
     use super::*;
 
-    const NOW: i64 = 1_789_597_800_000; // 2026-09-16T22:30:00Z
+    const NOW: i64 = 1_789_597_800_000;
 
     fn date_ms(text: &str) -> i64 {
         pa_types::incident::timestamp_to_ms(text).expect("the fixture date parses")
@@ -244,7 +224,6 @@ mod tests {
             parse_incident_time_bound("2026-09-16", NOW, "--since").expect("bound"),
             date_ms("2026-09-16T00:00:00.000Z")
         );
-        // "20:02" reads as today (2026-09-16) at 20:02 UTC.
         assert_eq!(
             parse_incident_time_bound("20:02", NOW, "--since").expect("bound"),
             date_ms("2026-09-16T20:02:00.000Z")
@@ -291,8 +270,6 @@ mod tests {
             parse_incident_time_bound("2026-09-16T20:02+05:45", NOW, "--since").expect("bound"),
             date_ms("2026-09-16T14:17:00.000Z")
         );
-        // A zone-less offset without minutes (`+05`) is a legal hour
-        // offset (TS `digits.slice(2) || 0`).
         assert_eq!(
             parse_incident_time_bound("2026-09-16T20:02+05", NOW, "--since").expect("bound"),
             date_ms("2026-09-16T15:02:00.000Z")
@@ -321,7 +298,6 @@ mod tests {
         let error = parse_incident_time_bound("garbage", NOW, "--since").unwrap_err();
         assert!(error.to_string().contains("--since"), "{error}");
         assert!(error.to_string().contains("20:02"), "{error}");
-        // An empty value names the flag.
         let empty = parse_incident_time_bound("", NOW, "--until").unwrap_err();
         assert_eq!(empty.to_string(), "--until requires a time.");
     }

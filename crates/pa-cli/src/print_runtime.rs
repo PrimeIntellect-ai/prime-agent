@@ -1,6 +1,3 @@
-//! The headless print runtime: single-shot prompt -> answer over the pa-core
-//! session engine with a real pa-ai provider.
-
 use std::sync::Arc;
 
 use pa_agent::types::Model as AgentModel;
@@ -34,8 +31,6 @@ impl crate::mode::Runtime for PrintRuntime {
             };
         }
         match options.app_mode {
-            // Runtime failures print themselves and exit non-zero; the typed
-            // MissingSubsystem channel stays reserved for unwired subsystems.
             AppMode::Print | AppMode::Json => match run_print_mode(options) {
                 Ok(code) => Ok(code),
                 Err(message) => {
@@ -59,8 +54,6 @@ impl crate::mode::Runtime for PrintRuntime {
                     }
                 }
             }
-            // ACP mode: a thin JSON-RPC stdio transport over a daemon
-            // session.
             AppMode::Acp => match run_acp_mode(options) {
                 Ok(code) => Ok(code),
                 Err(error) => {
@@ -86,11 +79,6 @@ impl crate::mode::Runtime for PrintRuntime {
     }
 }
 
-/// The ACP headless mode (TS main.ts, `useDaemonClient`): ensure a
-/// supervisor is listening (spawning one detached), create the daemon
-/// session the CLI session flags select, and serve the ACP surface over it
-/// until the client disconnects. Any startup failure is an `Error:` exit 1
-/// before the first ACP frame.
 fn run_acp_mode(options: &RunOptions) -> Result<i32, String> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -100,15 +88,7 @@ fn run_acp_mode(options: &RunOptions) -> Result<i32, String> {
 }
 
 async fn acp_mode_main(options: &RunOptions) -> Result<i32, String> {
-    // The disclosure prints on the ACP client's stderr before any
-    // transport starts (TS pushes the daemon-created session's diagnostics
-    // to the client; the Rust stderr surface prints it here).
     crate::telemetry_notice::print_if_due(&options.config);
-    // Flag > env > default: the same `PRIME_AGENT_DAEMON_SOCKET` contract
-    // as every other mode (the `prime-agent` launcher written by
-    // install-rust.sh pins that env, so the ACP path must honor it or it
-    // would target the TypeScript default socket and treat the schema
-    // mismatch as a stale daemon).
     let socket_path = crate::config::resolve_daemon_socket_path(options.daemon_socket.as_deref());
     crate::interactive_mode::ensure_daemon_running(&socket_path, &options.config.cwd)
         .await
@@ -124,8 +104,6 @@ async fn acp_mode_main(options: &RunOptions) -> Result<i32, String> {
     .map_err(|error| format!("{error:#}"))
 }
 
-/// The `--mode a2a` server: resolve the bearer token, ensure a supervisor
-/// is listening, and serve until a signal or the daemon goes away.
 fn run_a2a_mode(options: &RunOptions) -> Result<i32, String> {
     if options.session.fork.is_some()
         || options.session.resume.is_some()
@@ -137,14 +115,11 @@ fn run_a2a_mode(options: &RunOptions) -> Result<i32, String> {
                 .to_string(),
         );
     }
-    // The token leaves the environment before the runtime starts threads:
-    // the supervisor spawn and every worker's launch env read it.
     let configured = std::env::var(crate::config::ENV_A2A_TOKEN)
         .ok()
         .map(|token| token.trim().to_string())
         .filter(|token| !token.is_empty());
     std::env::remove_var(crate::config::ENV_A2A_TOKEN);
-    // A single token is one implicit client.
     let single = |token: String| std::collections::BTreeMap::from([("default".to_string(), token)]);
     let (clients, minted_token_dir) = match (&options.a2a.clients_file, configured) {
         (Some(_), Some(_)) => {
@@ -205,12 +180,6 @@ fn run_a2a_mode(options: &RunOptions) -> Result<i32, String> {
     })
 }
 
-/// The headless daemon session's create for ACP and print (TS main.ts
-/// `defaultSessionConfig` and the startup create): the session the flags
-/// select, plus the session's cwd. The worker opens and leases the selected file
-/// itself. TS `isClientOwnedDaemonSession`: an ACP session is client-owned
-/// only for `--no-session`; a print session always is, so it ends with
-/// the run.
 pub(crate) fn headless_daemon_create(
     options: &RunOptions,
 ) -> Result<(std::path::PathBuf, pa_types::daemon::DaemonCommand), String> {
@@ -245,12 +214,9 @@ pub(crate) fn headless_daemon_create(
             HeadlessSession::Fresh => (config.cwd.clone(), None),
         }
     };
-    // The CLI session flags, under the TS `runtimeConfigFromArgs`
-    // names.
     let mut create_config = serde_json::json!({
         "cwd": cwd.display().to_string(),
         "sessionDir": session_dir.display().to_string(),
-        // The telemetry execution mode (TS main.ts `executionMode: appMode`).
         "executionMode": options.app_mode.as_str(),
     });
     if let Some(provider) = &config.provider {
@@ -291,22 +257,13 @@ pub(crate) fn headless_daemon_create(
     if let Some(autonomous) = &config.autonomous {
         create_config["autonomous"] = serde_json::json!(autonomous_runtime_config(autonomous));
     }
-    // Verification seam (the interactive mode's contract): a scripted daemon
-    // session from a script FILE path. The product never sets it.
     if let Some(script) = std::env::var_os("PRIME_AGENT_FAUX_SCRIPT") {
         create_config["script"] = serde_json::Value::String(script.to_string_lossy().to_string());
     }
-    // Verification seam (the TS child runtime inherits the parent's
-    // `sessionConfig`): a scripted parent session's children run this script
-    // FILE. The product never sets it.
     if let Some(child_script) = std::env::var_os("PRIME_AGENT_FAUX_CHILD_SCRIPT") {
         create_config["childScript"] =
             serde_json::Value::String(child_script.to_string_lossy().to_string());
     }
-    // TS main.ts `launchEnv` (:1092 via the daemon-client create): the
-    // client's own environment travels on the create so the session's
-    // worker runs in the environment of the terminal that invoked it,
-    // not the daemon's boot environment.
     let launch_env = {
         let env = pa_types::daemon::launch_env::collect_process_launch_env();
         (!env.is_empty()).then_some(env)
@@ -366,13 +323,10 @@ async fn rpc_mode_main(options: &RunOptions) -> Result<i32, String> {
     Ok(exit_code)
 }
 
-/// The engine-replacement seam the RPC mode's `new_session`/`switch_session`/
-/// `fork` commands drive: pa-cli owns the assembly, the mode owns the swap.
 fn rpc_engine_factory(options: &RunOptions) -> pa_daemon::rpc::session::RpcEngineFactory {
     let options = options.clone();
     std::sync::Arc::new(move |request| {
         let mut options = options.clone();
-        // The replacement sessions ignore the CLI's session-selection flags.
         options.session.resume = None;
         options.session.resume_bare = false;
         options.session.continue_recent = false;
@@ -384,8 +338,6 @@ fn rpc_engine_factory(options: &RunOptions) -> pa_daemon::rpc::session::RpcEngin
                     cwd,
                 } => {
                     let session_dir = replacement_session_dir(&options);
-                    // The active session's cwd when the command passed one, else the CLI startup
-                    // directory.
                     let cwd = cwd.clone().unwrap_or_else(|| options.config.cwd.clone());
                     let manager = match parent_session {
                         Some(parent) => {
@@ -403,7 +355,6 @@ fn rpc_engine_factory(options: &RunOptions) -> pa_daemon::rpc::session::RpcEngin
                             pa_core::session::manager::SessionManager::persisted(&cwd, &session_dir)
                         }
                     };
-                    // The fresh session's file is leased BEFORE the replacement can write it.
                     let lease = pa_daemon::lease::acquire_runtime_session_lease(
                         manager
                             .get_session_file()
@@ -420,7 +371,6 @@ fn rpc_engine_factory(options: &RunOptions) -> pa_daemon::rpc::session::RpcEngin
                 } => {
                     let session_dir = replacement_session_dir(&options);
                     let cwd = options.config.cwd.clone();
-                    // A same-path reopen skips the guard (the session layer adopted it).
                     let lease = if *reuse_lease {
                         None
                     } else {
@@ -430,8 +380,6 @@ fn rpc_engine_factory(options: &RunOptions) -> pa_daemon::rpc::session::RpcEngin
                         )?)
                     };
                     let manager = open_session_file(session_path, &session_dir, &cwd, None)?;
-                    // The replacement ADOPTS the opened session's own cwd: tools,
-                    // settings, and file work run against the session's repository.
                     options.config.cwd = manager.get_cwd().to_path_buf();
                     (manager, lease)
                 }
@@ -481,12 +429,6 @@ impl From<HeadlessEngine> for pa_daemon::rpc::session::RpcEngineHandle {
 }
 
 fn run_print_mode(options: &RunOptions) -> Result<i32, String> {
-    // TS main.ts `useDaemonClient`: with a daemon running, print drives a
-    // daemon session, so the daemon holds the session lease and family
-    // peers list and message it; without one, print stays daemonless. Two
-    // inputs the daemon create cannot carry keep the run daemonless:
-    // `--goal`, and the inline faux script of the in-process verification
-    // seam (the daemon seam takes a script file).
     if options.config.initial_goal.is_none()
         && std::env::var_os("PRIME_AGENT_FAUX_SCRIPT").is_none()
     {
@@ -499,8 +441,6 @@ fn run_print_mode(options: &RunOptions) -> Result<i32, String> {
     })
 }
 
-/// Own the print lease through runtime shutdown, including errors and unwinding.
-/// The operation seam lets the regression exercise a writer pending at shutdown.
 fn with_print_runtime<Context>(
     context: &Context,
     run: impl for<'a> FnOnce(
@@ -510,15 +450,12 @@ fn with_print_runtime<Context>(
         Box<dyn std::future::Future<Output = Result<i32, String>> + 'a>,
     >,
 ) -> Result<i32, String> {
-    // Declared first so unwinding also stops all runtime tasks before release.
     let mut lease = None;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|error| error.to_string())?;
     let result = rt.block_on(run(context, &mut lease));
-    // Runtime Drop joins blocking writers and cancels async host tasks. Engine
-    // Drop alone cannot do that: detached host requests retain session writers.
     drop(rt);
     result
 }
@@ -552,8 +489,6 @@ async fn print_mode_main(
     .await?;
     let engine = std::sync::Arc::new(headless.engine);
     crate::print_rlm::adopt_built_engine(&root_node, &engine, &headless.model).await;
-    // The CLI `--goal` seed: a fresh root branch starts the goal; a resumed
-    // branch keeps its persisted goal. Depth 0 only — the print session is a root.
     if let Some(goal) = &options.config.initial_goal {
         engine
             .seed_initial_goal(&goal.objective, goal.token_budget.map(u64::from))
@@ -568,21 +503,11 @@ async fn print_mode_main(
         &root_node,
     )
     .await;
-    // No inline descendant outlives the print process: kernels get their
-    // final snapshot, drivers join, runs abort (every exit path).
     crate::print_rlm::dispose_inline_subagents(&root_node).await;
-    // The root's own kernel leaves the same way (T-0327): the run no
-    // longer waits out a lingering background `bash()` handle, and the
-    // graceful protocol shutdown is what kills its process group — a
-    // bare Drop kill would leak the detached process the model left
-    // behind (the daemonless host sets no orphan journal for the reaper).
     engine.dispose_kernel().await;
     exit
 }
 
-/// One engine build for every headless embedding: the scripted
-/// verification seam when a faux script is set, the real provider
-/// otherwise.
 pub(crate) async fn build_engine(
     options: &RunOptions,
     faux: Option<&serde_json::Value>,
@@ -601,62 +526,39 @@ pub(crate) async fn build_engine(
     }
 }
 
-/// The faux-script verification seam (`PRIME_AGENT_FAUX_SCRIPT`; never
-/// set by the product): the script env parse, the per-child queues, and
-/// the scripted engine build.
 mod faux;
 
 pub(crate) use faux::{
     build_faux_engine_with, faux_response_steps, faux_script_env, FauxChildQueue,
 };
 
-/// The switchable provider target the session's stream reads per call
-/// (shared with the RPC mode, whose picker model switches swap it live).
 pub type ProviderTargetSlot = std::sync::Arc<std::sync::RwLock<Option<ProviderTarget>>>;
 
-/// What one engine build varies by session: the print root (inline
-/// subagents over its node), a spawned inline child (its own model,
-/// auth, and session), or the RPC mode (no inline subagents — today's
-/// behavior).
 pub(crate) enum HeadlessEmbedding {
     Root {
         node: std::sync::Arc<crate::print_rlm::InlineSessionNode>,
     },
     Child(Box<ChildEngineOverrides>),
     Rpc {
-        /// A same-path reopen's gate: the replaced kernel's final snapshot flush.
         kernel_ready_gate: Option<pa_core::kernel::provisioner::KernelReadyGate>,
     },
 }
 
-/// One spawned inline child's engine deltas: its model lane, the
-/// thinking level it runs, and the parent-edge identity.
 pub(crate) struct ChildEngineOverrides {
     pub node: std::sync::Arc<crate::print_rlm::InlineSessionNode>,
     pub lane: ChildLane,
     pub thinking: pa_types::ai::ModelThinkingLevel,
     pub semantic_parent_session_id: Option<String>,
     pub spawned_by_request_id: Option<String>,
-    /// The spawn carried a factory run tag.
     pub factory_child: bool,
-    /// The factory state's output contract from the spawn's run tag: the
-    /// child's `rlm.factory.emit` checks against it.
     pub factory_contract: Option<serde_json::Value>,
 }
 
-/// A child's model source: a real-provider child carries its resolved
-/// model; a scripted child runs its own faux queue.
 pub(crate) enum ChildLane {
     Real(Box<Model>),
     Faux(FauxChildQueue),
 }
 
-/// The per-embedding fields both headless builders (the real provider
-/// and the faux script) share: the inline host + agent-message handlers
-/// with the RLM depth, the background-bash wake both engine seams fire
-/// (the completion row's admission wake and the kernel's
-/// background-settle callback), and the late agent-message receipt sink
-/// print sessions record through.
 pub(crate) struct HeadlessEmbeddingFields {
     pub(crate) rlm_subagent_host:
         Option<Arc<dyn pa_core::session_engine::rlm_host::RlmSubagentHost>>,
@@ -665,18 +567,11 @@ pub(crate) struct HeadlessEmbeddingFields {
     pub(crate) factory_child: bool,
     pub(crate) factory_contract: Option<serde_json::Value>,
     pub(crate) bash_wake: pa_core::session_engine::bash_notices::BashNoticeWake,
-    /// The RPC mode's wake handle, carried onto the engine handle so the
-    /// queue-pump listener parks on it; `None` outside the RPC embedding.
     pub(crate) rpc_bash_wake: Option<Arc<Notify>>,
-    /// The late fire-and-forget `agent_message.send` receipt sink
-    /// (#10-print); `None` for the RPC embedding (no print node).
     pub(crate) on_late_sent_agent_message: Option<pa_core::LateSentAgentMessageHandler>,
     pub(crate) kernel_ready_gate: Option<pa_core::kernel::provisioner::KernelReadyGate>,
 }
 
-/// The embedding-owned fields for one headless engine build: print
-/// sessions wake on the inline node's activity (every quiescence park
-/// listens on it), the RPC mode on the built handle's notify.
 pub(crate) fn headless_embedding_fields(embedding: &HeadlessEmbedding) -> HeadlessEmbeddingFields {
     let node = match embedding {
         HeadlessEmbedding::Root { node } => Some(Arc::clone(node)),
@@ -775,8 +670,6 @@ async fn build_headless_engine_parts(
     .await
 }
 
-/// The session-manager selection every engine build shares, returning the opened session's runtime
-/// lease.
 fn select_session_manager_with_lease(
     options: &RunOptions,
 ) -> Result<
@@ -793,8 +686,6 @@ fn select_session_manager_with_lease(
     Ok((Some(manager), lease))
 }
 
-/// The real-provider engine assembly over one session-manager selection:
-/// model resolution, session persistence, and the engine facade.
 pub(crate) async fn build_headless_engine_with(
     options: &RunOptions,
     session_manager: Option<pa_core::session::manager::SessionManager>,
@@ -803,9 +694,6 @@ pub(crate) async fn build_headless_engine_with(
 ) -> Result<HeadlessEngine, String> {
     let config = &options.config;
 
-    // Model registry: composed catalog + models.json with real auth. A
-    // spawned child carries its already-resolved model and request auth
-    // (the spawn resolved them against this same catalog).
     let auth = pa_core::auth::AuthStorage::create(&config.agent_dir);
     let mut registry =
         pa_core::models::ModelRegistry::create(auth, config.agent_dir.join("models.json"));
@@ -817,16 +705,12 @@ pub(crate) async fn build_headless_engine_with(
             }
         },
         HeadlessEmbedding::Root { .. } | HeadlessEmbedding::Rpc { .. } => {
-            // The opened session's active context joins the selection (TS
-            // `createAgentSession`); `--no-session` selects from no session.
             let session = session_manager
                 .as_ref()
                 .map(pa_core::session::manager::SessionManager::active_context);
             select_model(&mut registry, config, session.as_ref()).await?
         }
     };
-    // Resolve request auth once: the stored team / `PRIME_TEAM_ID` reach the wire through these
-    // headers (children resolve against the same catalog the spawn used).
     let resolved = registry.get_api_key_and_headers(&model, model.headers.as_ref());
 
     let provider_target: ProviderTargetSlot =
@@ -838,25 +722,18 @@ pub(crate) async fn build_headless_engine_with(
         })));
     let agent_model: AgentModel = json_round_trip(&model).ok_or("model conversion failed")?;
 
-    // Children serve their own provider target (the route-authoritative
-    // stream would serve the parent's model, and children have no
-    // image-model routing).
     let (stream_fn, image_model_router) = if matches!(embedding, HeadlessEmbedding::Child(_)) {
         (
             switchable_stream_fn(std::sync::Arc::clone(&provider_target)),
             None,
         )
     } else {
-        // While an episode is armed the stream serves THIS target, so a concurrent
-        // `set_model` picker write cannot redirect an in-flight routed turn.
         let armed_target: std::sync::Arc<std::sync::Mutex<Option<ProviderTarget>>> =
             std::sync::Arc::new(std::sync::Mutex::new(None));
         let stream_fn = route_authoritative_stream_fn(
             std::sync::Arc::clone(&provider_target),
             std::sync::Arc::clone(&armed_target),
         );
-        // TS settings.imageModel routing: image-attaching batches on a session model
-        // without image input route to the configured image model or refuse.
         (
             stream_fn,
             Some(headless_image_model_router(
@@ -869,8 +746,6 @@ pub(crate) async fn build_headless_engine_with(
         )
     };
 
-    // Telemetry: the CLI's env/settings opt-out decides; depth 0 only, enforced by the engine.
-    // A spawned child never reports (the engine's depth gate holds anyway).
     let telemetry = (!config.telemetry_disabled
         && matches!(
             embedding,
@@ -897,7 +772,6 @@ pub(crate) async fn build_headless_engine_with(
     };
     let steering_mode = Some(queue_mode(queue_settings.get_steering_mode()));
     let follow_up_mode = Some(queue_mode(queue_settings.get_follow_up_mode()));
-    // Auth construction blocks; run it off the async runtime like the engine's own gating does.
     let mcp_manager = {
         let cwd = config.cwd.clone();
         let agent_dir = config.agent_dir.clone();
@@ -908,10 +782,6 @@ pub(crate) async fn build_headless_engine_with(
         .map_err(|error| format!("MCP manager construction failed: {error}"))?;
         std::sync::Arc::new(std::sync::Mutex::new(manager))
     };
-    // TS print mode records too (`semanticEdgeLedgerPath`): the session
-    // id names the ledger under the session artifact dir; `--no-session`
-    // runs on the in-memory manager (no artifact dir), so the identity is
-    // ledger-less but the request ids still go on the wire.
     let session_manager = session_manager
         .unwrap_or_else(|| pa_core::session::manager::SessionManager::in_memory(&config.cwd));
     let HeadlessEmbeddingFields {
@@ -930,7 +800,6 @@ pub(crate) async fn build_headless_engine_with(
             Some(
                 pa_core::session_engine::semantic_edges::SemanticEdgeIdentity {
                     session_id: session_manager.get_session_id().to_string(),
-                    // A spawned child's ledger lives in its rlm session dir.
                     ledger_path: pa_core::session_engine::semantic_edges::semantic_edge_ledger_path(
                         Some(std::path::Path::new(&overrides.node.session_dir)),
                         session_manager.get_session_artifact_dir().as_deref(),
@@ -1000,14 +869,9 @@ pub(crate) async fn build_headless_engine_with(
             refine_child: false,
             daemonless: true,
             model_info: Some(model.clone()),
-            // The kernel boots in the background at creation; a spawned
-            // child boots lazily on first use.
             prewarm_ipython_kernel: (!matches!(embedding, HeadlessEmbedding::Child(_)))
                 .then_some(true),
             kernel_ready_gate,
-            // The background-bash wake pair: the completion row's
-            // admission fires it, and the kernel's background settle does
-            // too, so the embedding's parked drive or pump re-checks.
             bash_notice_wake: Some(Arc::clone(&bash_wake)),
             on_background_work_settled: Some(bash_wake),
             queued_goal_context_purge: None,
@@ -1027,8 +891,6 @@ pub(crate) async fn build_headless_engine_with(
     })
 }
 
-/// The armed image route stays AUTHORITATIVE while an episode is armed: a
-/// `set_model` picker write to the slot lands only when the settle clears it.
 fn route_authoritative_stream_fn(
     provider_target: ProviderTargetSlot,
     armed_target: std::sync::Arc<std::sync::Mutex<Option<ProviderTarget>>>,
@@ -1089,8 +951,6 @@ fn route_authoritative_stream_fn(
     )
 }
 
-/// The routing decision for one dispatched batch (`Err` fails the turn with the
-/// actionable refusal) and the serving-target swap (`None` restores the target).
 fn headless_image_model_router(
     provider_target: &std::sync::Arc<
         std::sync::RwLock<Option<pa_core::session_engine::provider_adapter::ProviderTarget>>,
@@ -1102,11 +962,7 @@ fn headless_image_model_router(
     agent_dir: std::path::PathBuf,
     session_model: pa_types::ai::Model,
 ) -> pa_core::session_engine::image_model_routing::ImageModelRouter {
-    // The pre-route session target, captured at the FIRST arm (not at build):
-    // the restore must return the SWITCHED-TO target, never the build-time one.
     let armed_from = std::sync::Arc::new(std::sync::Mutex::new(None));
-    // Holds the routed target the arm wrote, so the settle can tell a slot
-    // that still holds the route from one a mid-run `/model` switch rewrote.
     let armed_to = armed_target;
     let decide_agent_dir = agent_dir.clone();
     let decide_provider_target = std::sync::Arc::clone(provider_target);
@@ -1118,8 +974,6 @@ fn headless_image_model_router(
             if !carries_images {
                 return Ok(None);
             }
-            // The routing decision needs the SESSION model: during an armed episode
-            // the live slot holds the ROUTED target; un-armed, it is the live slot.
             let armed_capture = decide_armed_from
                 .lock()
                 .expect("armed-from lock")
@@ -1146,8 +1000,6 @@ fn headless_image_model_router(
                 pa_core::models::ModelRegistry::create(auth, decide_agent_dir.join("models.json"));
             let available: Vec<pa_types::ai::Model> =
                 registry.get_available().into_iter().cloned().collect();
-            // Route acceptance uses the same resolved-auth result the arm path
-            // installs: a provider can be signed in while its key resolution still fails.
             let resolvable_auth: std::collections::HashSet<(String, String)> = available
                 .iter()
                 .filter(|model| {
@@ -1164,8 +1016,6 @@ fn headless_image_model_router(
                     service_tier: None,
                     image_model_reference: image_model_reference.as_deref(),
                     available_models: &available,
-                    // Keyed (provider, id): one provider's authenticated row must not vouch for
-                    // another provider's same-id model.
                     has_configured_auth: &|model| {
                         resolvable_auth.contains(&(model.provider.clone(), model.id.clone()))
                     },
@@ -1179,7 +1029,6 @@ fn headless_image_model_router(
         let armed_to = std::sync::Arc::clone(&armed_to);
         std::sync::Arc::new(move |route: Option<&pa_core::models::ResolvedImageModel>| {
             if let Some(resolved) = route {
-                // The first swap of the episode captures the session target it replaces.
                 let mut armed_from = armed_from.lock().expect("armed-from lock");
                 if armed_from.is_none() {
                     armed_from.clone_from(&provider_target.read().expect("provider target lock"));
@@ -1198,16 +1047,12 @@ fn headless_image_model_router(
                 *armed_to.lock().expect("armed-to lock") = Some(target.clone());
                 *provider_target.write().expect("provider target lock") = Some(target);
             } else {
-                // Restore the captured session target ONLY when the slot still holds the routed
-                // target the arm wrote.
                 let captured = armed_from.lock().expect("armed-from lock").take();
                 let routed = armed_to.lock().expect("armed-to lock").take();
                 let current = provider_target
                     .read()
                     .expect("provider target lock")
                     .clone();
-                // The full serving target, credentials included: a switch may keep the same
-                // id while rotating its api key; the guard treats that slot as switched.
                 let still_routed = match (&current, &routed) {
                     (Some(current), Some(routed)) => {
                         current.model.id == routed.model.id
@@ -1231,15 +1076,12 @@ fn headless_image_model_router(
     }
 }
 
-/// The session header line: the session file's `type: "session"` entry in the
-/// TS wire shape and field order.
 async fn session_header_json(
     engine: &pa_core::session_engine::engine::SessionEngine,
 ) -> Option<String> {
     let persistence = engine.session.shared_persistence();
     let session = persistence.lock().await;
     let header = session.get_header()?;
-    // The TS field order, optional fields only when present.
     let mut object = serde_json::Map::new();
     let field = |map: &mut serde_json::Map<String, serde_json::Value>,
                  key: &str,
@@ -1304,8 +1146,6 @@ async fn select_model(
     config: &crate::mode::RuntimeConfig,
     session: Option<&pa_core::session::SessionContext>,
 ) -> Result<Model, String> {
-    // Explicit selectors retain the CLI resolver's provider inference and do
-    // not inherit an unrelated saved provider.
     if let Some(model_name) = config.model.as_deref() {
         let available: Vec<Model> = registry.get_available().into_iter().cloned().collect();
         let resolved =
@@ -1317,9 +1157,6 @@ async fn select_model(
             .model
             .ok_or_else(|| "No matching model found.".to_string());
     }
-    // A resumed session with messages restores its own model before the
-    // defaults chain (TS `createAgentSession`), through the daemon restore's
-    // bounded catalog-readiness wait; a miss falls through on the record.
     if let Some((provider, model_id)) = session
         .filter(|context| !context.messages.is_empty())
         .and_then(|context| context.model.as_ref())
@@ -1336,8 +1173,6 @@ async fn select_model(
         }
         eprintln!("Could not restore model {provider}/{model_id}");
     }
-    // A missed restore's readiness window may have refreshed the catalog, so
-    // the defaults chain resolves against the refreshed view.
     let settings = pa_core::settings::SettingsManager::create(&config.cwd, &config.agent_dir);
     let available: Vec<Model> = registry.get_available().into_iter().cloned().collect();
     let saved_provider = settings.get_default_provider();
@@ -1348,10 +1183,6 @@ async fn select_model(
         })
     });
     if let Some(saved_model) = saved_model {
-        // Saved IDs must exist in the authenticated catalog. Do not synthesize
-        // a fallback model, especially an unauthorized private Prime model.
-        // The lookup is scoped like TS findInitialModel's saved default: the
-        // flag, when given, has already matched the saved provider above.
         let scope = flag_provider.or(saved_provider);
         return available.iter().find(|model| {
             scope.is_none_or(|provider| model.provider.eq_ignore_ascii_case(provider))
@@ -1359,8 +1190,6 @@ async fn select_model(
                     || format!("{}/{}", model.provider, model.id).eq_ignore_ascii_case(saved_model))
         }).cloned().ok_or_else(|| format!("Configured default model \"{saved_model}\" is unavailable. Check settings.json, models.json, and provider authentication."));
     }
-    // A settings defaultProvider without a defaultModel does not scope the
-    // no-flag choice (TS reads the two keys together); only the flag does.
     let candidates: Vec<Model> = available
         .into_iter()
         .filter(|model| {
@@ -1402,20 +1231,12 @@ fn resolve_thinking_level(
     map_thinking_level(clamped)
 }
 
-/// The headless session selection, in the flag order of TS
-/// `createSessionManager` (noSession -> fork -> resume -> continue ->
-/// create). `--no-session` never reaches here: its callers skip the
-/// selection.
 enum HeadlessSession {
-    /// Fork this source session into a fresh file.
     Fork(std::path::PathBuf),
-    /// Open this existing session file.
     Open(std::path::PathBuf),
     Fresh,
 }
 
-/// main.ts `explicitCwdOverride`: with --cwd, the flag's directory wins
-/// over the stored session cwd on resume.
 fn explicit_cwd_override(options: &RunOptions) -> Option<&std::path::Path> {
     options
         .session
@@ -1426,13 +1247,7 @@ fn explicit_cwd_override(options: &RunOptions) -> Option<&std::path::Path> {
 fn select_headless_session(options: &RunOptions) -> Result<HeadlessSession, String> {
     let cwd = &options.config.cwd;
     let session_dir = replacement_session_dir(options);
-    // TS `createSessionManager`'s fork arm: every resolution shape forks —
-    // a GLOBAL session is exactly what --fork is for (a different
-    // project's session copied into this cwd) — with no daemon-active
-    // guard: the copy writes a fresh file, never the hosted source.
     if let Some(selector) = &options.session.fork {
-        // A leading `~` expands against the home dir (the resume
-        // selector's convention; the interactive fork arm matches).
         let expanded = crate::config::expand_tilde_path(selector);
         let selector = expanded.to_string_lossy();
         let resolved = resolve_session_path(&selector, cwd, &session_dir)
@@ -1457,7 +1272,6 @@ fn select_headless_session(options: &RunOptions) -> Result<HeadlessSession, Stri
                 path: _,
                 cwd: session_cwd,
             } => {
-                // Headless modes have no fork prompt; mirror the TS non-TTY path.
                 Err(format!(
                     "session {selector} belongs to a different project ({}). Pass --fork {selector} to use it here, or run from that project's directory.",
                     session_cwd.display()
@@ -1466,7 +1280,6 @@ fn select_headless_session(options: &RunOptions) -> Result<HeadlessSession, Stri
         };
     }
     if options.session.continue_recent {
-        // Absolute like the resume arm (TS `setSessionFile` resolves it).
         if let Some(path) = find_most_recent_session_for_cwd(&session_dir, cwd) {
             return Ok(HeadlessSession::Open(
                 std::path::absolute(&path).map_err(|error| error.to_string())?,
@@ -1476,9 +1289,6 @@ fn select_headless_session(options: &RunOptions) -> Result<HeadlessSession, Stri
     Ok(HeadlessSession::Fresh)
 }
 
-/// The in-process session manager for the selected session. The opened
-/// session's runtime lease returns alongside: the driving mode owns it for
-/// its run's lifetime.
 fn build_session_manager_with_lease(
     options: &RunOptions,
 ) -> Result<
@@ -1494,16 +1304,10 @@ fn build_session_manager_with_lease(
         HeadlessSession::Fork(source) => {
             let manager =
                 pa_core::session::manager::SessionManager::fork_from(&source, &cwd, &session_dir)?;
-            // The materialized fork leases its own file before the engine
-            // writes it (the fresh-session rule): another process resuming
-            // the new file can never become a second writer while this
-            // engine appends — the source was only read, never leased.
             Ok(lease_fresh_manager(manager))
         }
         HeadlessSession::Open(path) => {
             let lease = session_open_guard(options.daemon_socket.as_deref(), &path)?;
-            // A failed open's early return drops the lease (released),
-            // never leaving an orphaned hold behind.
             let manager =
                 open_session_file(&path, &session_dir, &cwd, explicit_cwd_override(options))?;
             Ok((manager, Some(lease)))
@@ -1512,8 +1316,6 @@ fn build_session_manager_with_lease(
     }
 }
 
-/// Build a FRESH persisted manager and lease its eagerly selected file before the engine can write
-/// it.
 fn fresh_session_with_lease(
     cwd: &std::path::Path,
     session_dir: &std::path::Path,
@@ -1525,8 +1327,6 @@ fn fresh_session_with_lease(
     lease_fresh_manager(manager)
 }
 
-/// Lease a freshly materialized session file before the engine can write it: the
-/// ungated runtime acquire (`Ok(None)` whenever the env gate is unset).
 fn lease_fresh_manager(
     manager: pa_core::session::manager::SessionManager,
 ) -> (
@@ -1551,8 +1351,6 @@ fn lease_fresh_manager(
     (manager, lease)
 }
 
-/// Guard an in-process open: probe the daemon's live roster, then acquire the
-/// runtime lease. Returns the HELD lease — the caller owns its lifetime.
 fn session_open_guard(
     socket_path: Option<&str>,
     session_path: &std::path::Path,
@@ -1577,18 +1375,12 @@ fn session_open_guard(
             }
         }
     }
-    // The daemon's roster covers only its own sessions; the session store is
-    // shared, so the lease table is the one cross-daemon ownership record.
     let agent_dir = crate::config::get_agent_dir();
-    // Acquire, not observe: a probe leaves a window where another process acquires
-    // between the check and this open — two writers on one file.
     match pa_daemon::lease::acquire_runtime_session_lease(session_path, &agent_dir) {
         Ok(lease) => Ok(lease),
         Err(error) => {
             let Some(active) = error.downcast_ref::<pa_daemon::lease::SessionAlreadyActiveError>()
             else {
-                // The lease table itself failed (io, permissions): never silently proceed over an
-                // undeterminable ownership record.
                 return Err(format!(
                     "could not verify the session file is not held: {error:#}"
                 ));
@@ -1618,10 +1410,6 @@ fn open_session_file(
     ))
 }
 
-/// The cwd an opened session runs in: the explicit override (main.ts
-/// `explicitCwdOverride`), else the stored session cwd, else the
-/// fallback. A session stored against a deleted directory must not
-/// silently continue somewhere else (main.ts `getMissingSessionCwdIssue`).
 fn stored_session_cwd(
     path: &std::path::Path,
     fallback_cwd: &std::path::Path,
@@ -1656,14 +1444,10 @@ pub(crate) fn render_selector_error(error: &SessionSelectorError) -> String {
     )
 }
 
-/// Model tools for the print runtime: `python_repl` only — the engine adds the kernel-backed tool
-/// itself.
 fn builtin_tools(_cwd: &std::path::Path) -> Vec<Arc<dyn pa_agent::types::AgentTool>> {
     Vec::new()
 }
 
-/// Admit prompts, stream json events when requested, and decide the exit code
-/// from the headless terminal result plus the autonomous gate contract.
 pub(crate) async fn run_prompts_and_emit(
     engine: &std::sync::Arc<pa_core::session_engine::engine::SessionEngine>,
     model: &Model,
@@ -1742,22 +1526,15 @@ async fn run_prompts(
                 .await,
         );
     }
-    // The goal continuation surface: wired in every output mode — the loop runs in text mode too,
-    // only silently.
     let goal = std::sync::Arc::new(crate::print_goal::PrintGoalSurface::new(json_mode));
     goal.seed_publish_baseline(engine).await;
     let goal_updated_at_start = engine.goal_state().await.updated_at;
     let goal_accounting = goal.wire_accounting(engine, engine.session.agent()).await;
-    // The autonomous run: the CLI flags enable it, a no-flag session starts disabled and
-    // `/autonomous` rewrites it live.
     let autonomous = std::sync::Arc::new(match options.config.autonomous.as_ref() {
         Some(config) => HeadlessAutonomous::from_cli(config, &options.config.cwd),
         None => HeadlessAutonomous::disabled(&options.config.cwd),
     });
     let accounting = autonomous.wire_accounting(engine.session.agent()).await;
-    // The composed natural-turn-end hook: the goal arm first (exclusive priority), the
-    // autonomous arm on the fall-through; both arms defer while inline-subagent work is
-    // unsettled.
     crate::print_autonomous::wire_continuation_hook(
         engine,
         engine.session.agent(),
@@ -1766,21 +1543,14 @@ async fn run_prompts(
         &autonomous,
         Some(root_node),
     );
-    // The autonomous runtime state the session-command executor mutates —
-    // `/autonomous` rewrites what the hook, accounting, and exit contract read.
     let autonomous_state = autonomous.state_handle();
-    // A failed session command rejects the prompt wait: the raw error prints to stderr and the run
-    // exits 1.
     let mut command_failure: Option<String> = None;
-    // The `@file` image attachments ride the initial prompt only; the later CLI messages stay text.
     'prompts: for (prompt, images) in options
         .initial_message
         .iter()
         .map(|prompt| (prompt, options.initial_images.clone()))
         .chain(options.messages.iter().map(|prompt| (prompt, Vec::new())))
     {
-        // Session commands never reach the model loop: the pre-turn boundary stays theirs to skip
-        // and the prompt's turn never exists.
         if let Some(command) = engine.session.classify_session_command(prompt) {
             let execution = crate::print_session_command::execute_prompt_session_command(
                 engine,
@@ -1797,8 +1567,6 @@ async fn run_prompts(
                 command_failure = Some(error);
                 break 'prompts;
             }
-            // A `/goal` start scheduled its continuation as queued session input: the prompt wait
-            // drains it inside the same wait.
             if let Some(continuation) = execution.continuation_message {
                 goal.run_session_command_continuation(
                     engine,
@@ -1809,8 +1577,6 @@ async fn run_prompts(
                 )
                 .await?;
             }
-            // The same queue drain a settled turn gets: held continuations and armed steers run as
-            // this prompt's follow-up turns.
             goal.drive_boundary(engine, boundary, model, api_key.clone())
                 .await?;
             continue;
@@ -1818,10 +1584,6 @@ async fn run_prompts(
         boundary
             .run_pre_turn(engine, model, api_key.clone())
             .await?;
-        // The prompt runs under the shared auto-retry loop: a transient
-        // provider failure backs off and re-issues the turn instead of
-        // failing the run (the daemon engine's contract, wired into the
-        // daemonless print path).
         let settled = boundary
             .auto_retry()
             .run_turn(
@@ -1833,9 +1595,6 @@ async fn run_prompts(
             )
             .await
             .map_err(|error| format!("{error:#}"))?;
-        // A cancelled turn (a Ctrl-C that aborted the run or cancelled a
-        // retry backoff) ends the prompt loop: the settled aborted row
-        // answers the run, and the later prompts never start.
         if settled.stop_reason == pa_agent::types::StopReason::Aborted
             || boundary.retry_cancel().is_cancelled()
         {
@@ -1849,11 +1608,7 @@ async fn run_prompts(
         if boundary.retry_cancel().is_cancelled() {
             break 'prompts;
         }
-        // The autonomous arm runs only when the goal does not own the boundary (the goal arm takes
-        // exclusive priority).
         if !engine.goal_owns_continuation_wakeup().await {
-            // The held threshold continuation drains as this invocation's follow-up
-            // turn; the stop surfaces only through the exit contract.
             autonomous
                 .drive_boundary(engine, boundary, model, api_key.clone())
                 .await
@@ -1874,18 +1629,7 @@ async fn run_prompts(
         }
         return Ok(1);
     }
-    // The #2270 fix: print waits for RLM quiescence — every admitted
-    // descendant settles and its replies and notices drain as turns —
-    // before the terminal result is selected (json mode keeps streaming;
-    // the subscription lives until after the drive). One drive loop then
-    // keeps the run alive while deferred work exists: the deferred
-    // goal/autonomous continuations deliver after the settle ("no
-    // front": the settling child's terminal notice is read first), and
-    // the boundary drain runs whatever turns it drained armed — a
-    // threshold continuation, a budget steer, more descendants.
     loop {
-        // A Ctrl-C that cancelled a retry backoff stops the deferred work
-        // too: no continuation turn starts after the user asked to stop.
         if boundary.retry_cancel().is_cancelled() {
             break;
         }
@@ -1926,10 +1670,6 @@ async fn run_prompts(
         {
             continue;
         }
-        // The boundary drain: turns it ran may spawn descendants or arm
-        // more holds, so it reports whether it ran and the loop goes
-        // around — the leading quiescence pass then waits for whatever
-        // they left behind.
         let mut boundary_ran = goal
             .drive_boundary(engine, boundary, model, api_key.clone())
             .await?;
@@ -1948,8 +1688,6 @@ async fn run_prompts(
     if let Some(subscription) = unsubscribe {
         subscription.unsubscribe().await;
     }
-    // The print-mode exit contract: json mode never derives the exit code from the
-    // terminal selection — only the autonomous gates exit non-zero.
     let mut exit_code = 0;
     if !json_mode {
         emit_goal_cap_result(
@@ -2024,8 +1762,6 @@ pub(crate) fn emit_text_terminal_result(
 #[cfg(test)]
 mod tests {
 
-    /// Runtime cancellation unblocks a pending writer; ownership must remain
-    /// held until that blocking writer finishes, even on errors or unwinding.
     #[test]
     fn print_lease_outlives_runtime_writers_on_every_return_path() {
         #[derive(Clone, Copy)]
@@ -2114,8 +1850,6 @@ mod tests {
         }
     }
 
-    /// The settle restores the captured session target only while the slot still holds the route;
-    /// a mid-run `/model` switch rewrote the slot, and stays.
     #[test]
     fn headless_image_router_settle_preserves_a_mid_run_model_switch() {
         fn fixture_model(id: &str) -> pa_types::ai::Model {
@@ -2189,8 +1923,6 @@ mod tests {
             provider_target.read().unwrap().as_ref().unwrap().model.id,
             "switched-model"
         );
-        // The next episode captures the live slot at ITS first arm: its baseline is the post-switch
-        // session model.
         (router.swap_target)(Some(&expected_route));
         (router.swap_target)(None);
         assert_eq!(
@@ -2199,8 +1931,6 @@ mod tests {
         );
     }
 
-    /// Serves a settings-declared server through `mcp.config` and resolves settings LIVE: a
-    /// rewrite reaches `refresh()`.
     #[tokio::test]
     async fn print_mode_mcp_manager_serves_settings_servers_and_resolves_live() {
         let home = tempfile::TempDir::new().unwrap();
@@ -2289,8 +2019,6 @@ mod tests {
         );
     }
 
-    /// Local service-catalog sources reach the catalog resolution; dropping the declaration
-    /// withdraws the entry on the next resolve.
     #[test]
     fn print_mode_mcp_manager_resolves_declared_catalog_sources() {
         let home = tempfile::TempDir::new().unwrap();

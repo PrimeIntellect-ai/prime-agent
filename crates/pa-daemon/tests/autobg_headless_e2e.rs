@@ -1,28 +1,10 @@
-//! Bounded bash await, headless e2e: a `python_repl` tool call that does a
-//! blocking `await bash(...)` keeps the turn moving instead of wedging it,
-//! with NO override — the kernel bootstrap's default wiring (the
-//! bash.completed host handler flips the runtime's bounded default on) is
-//! the thing under test. The late completion lands in the session inbox
-//! (the default agent-inbox routing) and its short steering notice wakes
-//! the idle session.
-//!
-//! The mock provider scripts the turn: request 1 calls `python_repl` with a
-//! one-shot `await bash('sleep 5; echo ...')`. The await degrades at the
-//! 1s window: the tool result carries the still-running handle, and the
-//! turn settles while the command keeps running. Its `[bash-done ...]`
-//! notice then wakes the idle session. Everything is asserted by transcript
-//! event ORDER, not wall-clock caps.
-
-// 64-bit-only targets; the narrowing casts sit at bounded OS boundaries.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-// Fn length is a style gate, not correctness.
 #![allow(clippy::too_many_lines)]
-// API-shape opinions, not defects; the surfaces are deliberate.
 #![allow(
     clippy::unnecessary_wraps,
     clippy::zero_sized_map_values,
@@ -58,7 +40,6 @@ impl Drop for Daemon {
     }
 }
 
-/// The kernel Python with prime-agent-runtime installed; `PA_E2E_KERNEL_PYTHON` overrides.
 fn kernel_python() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("PA_E2E_KERNEL_PYTHON") {
         let explicit = PathBuf::from(explicit);
@@ -83,7 +64,6 @@ fn kernel_python() -> Option<PathBuf> {
     None
 }
 
-/// The sequential mock: one SSE answer per request in order.
 fn spawn_mock(next: &'static AtomicUsize) -> PathBuf {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
     let url = format!(
@@ -132,9 +112,6 @@ fn serve(mut stream: TcpStream, next: &AtomicUsize) -> std::io::Result<()> {
     if content_length > 0 {
         reader.read_exact(&mut body)?;
     }
-    // The scripted sequence: request 1 answers the python_repl tool call that
-    // runs the bounded one-shot await, request 2 ends the turn, every later
-    // request the woken reply.
     let request = next.fetch_add(1, Ordering::SeqCst);
     let mut payload = String::new();
     let data = match request {
@@ -164,11 +141,6 @@ fn serve(mut stream: TcpStream, next: &AtomicUsize) -> std::io::Result<()> {
             ),
             chunk(&json!({}), Some("stop")),
         ],
-        // The wake turn collects the saved handle through the production
-        // wiring: the `poll()` read fires `bash.consumed`, whose
-        // withdrawal drains the pushed inbox message. The count probe runs
-        // a model round later — host requests process concurrently, so
-        // the withdrawal may land after the poll's own count would have.
         2 => [
             chunk(
                 &json!({
@@ -207,8 +179,6 @@ fn serve(mut stream: TcpStream, next: &AtomicUsize) -> std::io::Result<()> {
             ),
             chunk(&json!({}), Some("tool_calls")),
         ],
-        // Every later request (the woken turn's settle and anything past
-        // it) answers with the woken reply.
         _ => [
             chunk(
                 &json!({"role": "assistant", "content": "woken by the bash-done notice"}),
@@ -324,7 +294,6 @@ fn spawn_daemon(socket: &Path, agent_dir: &Path, kernel_python: Option<&Path>) -
         .arg(agent_dir)
         .env_remove("PRIME_API_KEY")
         .env("PRIME_AGENT_CODING_AGENT_DIR", agent_dir)
-        // A supervisor killed at teardown must not leak its session workers.
         .env(
             pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
             "20000",
@@ -410,9 +379,6 @@ fn a_bounded_bash_await_degrades_and_the_notice_wakes_the_session() {
         .expect("active session id")
         .to_string();
 
-    // THE TURN: the tool call awaits a 5s command; the
-    // default wiring must degrade the await and settle the turn while the
-    // command is still running.
     let turn = client.request(
         "p1",
         &json!({
@@ -423,9 +389,6 @@ fn a_bounded_bash_await_degrades_and_the_notice_wakes_the_session() {
     );
     assert_eq!(turn["success"], true, "turn failed: {turn}");
 
-    // Event ORDER, part 1 — the tool result shows the RUNNING snapshot (the
-    // degrade hint rides the same stderr lane) and the turn settled before
-    // the command finished: no completed-result repr anywhere yet.
     let after_turn = client.messages(&active_id);
     let snapshot = after_turn
         .find("<BashSnapshot running pid=")
@@ -493,7 +456,6 @@ fn a_bounded_bash_await_degrades_and_the_notice_wakes_the_session() {
         inbox.contains("BOUNDED_AWAIT_E2E_DONE"),
         "the completion message never journaled: {inbox}"
     );
-    // The wake itself: the woken reply can only exist after the notice.
     wait_until(Duration::from_mins(1), || {
         let messages = client.messages(&active_id);
         let woken_after_notice = messages
@@ -525,8 +487,6 @@ fn a_bounded_bash_await_degrades_and_the_notice_wakes_the_session() {
         "the collection journaled its withdrawal: {journal}"
     );
 
-    // Teardown: stop the session through the live supervisor so the worker
-    // (and its kernel + the 5s sleeper) do not leak past the test.
     client.request(
         "k1",
         &json!({ "type": "kill", "activeSessionId": active_id }),

@@ -10,7 +10,6 @@ fn kb() -> KeybindingsManager {
     KeybindingsManager::new()
 }
 
-/// One catalog model with explicit cost and an optional thinking map.
 fn model(provider: &str, id: &str, name: &str, reasoning: bool, map: Option<&str>) -> Model {
     serde_json::from_value(serde_json::json!({
         "id": id, "name": name, "api": "openai-completions", "provider": provider,
@@ -23,22 +22,18 @@ fn model(provider: &str, id: &str, name: &str, reasoning: bool, map: Option<&str
     .expect("mock model deserializes")
 }
 
-/// The fable map: low..max on, off/minimal off.
 fn fable_map() -> &'static str {
     r#"{"off": null, "minimal": null, "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"}"#
 }
 
-/// A reasoning model whose only on-level is high.
 fn high_only_map() -> &'static str {
     r#"{"minimal": null, "low": null, "medium": null, "high": "high", "xhigh": null, "max": null}"#
 }
 
-/// The 4.6 map: low..max on except xhigh.
 fn opus_map() -> &'static str {
     r#"{"minimal": null, "low": "low", "medium": "medium", "high": "high", "xhigh": null, "max": "max"}"#
 }
 
-/// A battery-shaped catalog: the mock-1 current model plus the featured Claude ladder.
 fn battery_catalog() -> Vec<Model> {
     vec![
         model("prime-inference", "mock-1", "Mock 1", false, None),
@@ -123,7 +118,6 @@ fn picker_options(catalog: Vec<Model>) -> ModelPickerOptions {
     }
 }
 
-/// Rendered frame rows as trimmed plain text (tmux-capture shape).
 fn frame_text(picker: &mut ModelPicker) -> Vec<String> {
     picker
         .render(&theme(), 120, &kb())
@@ -137,9 +131,6 @@ fn frame_text(picker: &mut ModelPicker) -> Vec<String> {
         .collect()
 }
 
-/// The frame matches the TS inline menu panel row for row (the f17 model-selector capture
-/// geometry): bordered search field, `›` rows with the effort cluster centered (squares at column
-/// 54, label at 62), trailing flush right, scroll indicator, price detail, key hint.
 #[test]
 fn renders_the_ts_inline_panel_shape() {
     let mut picker = ModelPicker::new(picker_options(battery_catalog()));
@@ -147,10 +138,7 @@ fn renders_the_ts_inline_panel_shape() {
     let border = "\u{2500}".repeat(120);
     assert_eq!(rows[0], border, "top rule");
     assert_eq!(rows[2], border, "bottom rule");
-    // The search field: prompt, caret cell, dim placeholder.
     assert_eq!(rows[1], " >  Search models");
-    // The current model leads, marked `current · provider`, no effort cluster
-    // (no thinking surface); the trailing sits flush right.
     assert_eq!(
         rows[3],
         format!(
@@ -158,8 +146,6 @@ fn renders_the_ts_inline_panel_shape() {
             " ".repeat(87)
         )
     );
-    // The effort cluster: name cell (17), centered gap (33), arrow slots,
-    // squares, label cell (6), then the trailing provider.
     let effort_row = |name: &str, squares: &str, label: &str| {
         let name_pad = " ".repeat(17 - name.chars().count());
         let label_pad = " ".repeat(6 - label.chars().count());
@@ -250,14 +236,10 @@ fn typed_filter_selects_the_match_and_enter_applies_it() {
     );
 }
 
-/// The Tab-intercepted partial keeps the caret at its end, so typing extends the
-/// filter instead of inserting before it.
 #[test]
 fn a_row_click_lands_the_arrows_on_the_clicked_rows_effort() {
     let kb = kb();
     let mut picker = ModelPicker::new(picker_options(battery_catalog()));
-    // A nonempty search keeps Left/Right on the search field until the user
-    // enters the list (an arrow move) — a row click is the same entry.
     picker.set_query("fable");
     assert!(
         picker.search.value().contains("fable"),
@@ -343,9 +325,7 @@ fn navigation_wraps_and_enter_applies_the_moved_selection() {
 #[test]
 fn left_right_adjust_the_selected_effort_and_enter_carries_it() {
     let mut picker = ModelPicker::new(picker_options(battery_catalog()));
-    // Move onto a reasoning model; its seeded effort is medium.
     picker.handle_key("down", &kb());
-    // The empty filter keeps arrows on the effort cluster.
     assert_eq!(picker.handle_key("left", &kb()), ModelPickerAction::None);
     let model = picker.selected_model().expect("selection").clone();
     assert_eq!(picker.effort_of(&model), Some(ModelThinkingLevel::Low));
@@ -365,12 +345,8 @@ fn a_nonempty_filter_keeps_arrows_on_the_search_cursor() {
     for character in "claude fable".chars() {
         picker.handle_key(&character.to_string(), &kb());
     }
-    // The caret sits at the field's end: left moves the caret inside the text,
-    // not the effort cluster or the picker.
     assert_eq!(picker.handle_key("left", &kb()), ModelPickerAction::None);
     assert_eq!(picker.query(), "claude fable");
-    // Home walks the caret to the field's start; a further left acts like Esc (back
-    // only at column 0).
     assert_eq!(picker.handle_key("home", &kb()), ModelPickerAction::None);
     assert_eq!(picker.handle_key("left", &kb()), ModelPickerAction::Cancel);
 }
@@ -403,7 +379,6 @@ fn update_state_keeps_the_selection_on_the_surviving_model() {
     let mut picker = ModelPicker::new(picker_options(battery_catalog()));
     picker.handle_key("down", &kb());
     let mut catalog = battery_catalog();
-    // The refresh drops one model and adds another.
     catalog.pop();
     catalog.push(model(
         "prime-inference",
@@ -431,7 +406,6 @@ fn the_effort_seed_clamps_to_the_model_levels() {
     ];
     let picker = ModelPicker::new(picker_options(catalog));
     let haiku = picker.model_at(1).expect("catalog").clone();
-    // Medium clamps up to the only supported level.
     assert_eq!(picker.effort_of(&haiku), Some(ModelThinkingLevel::High));
 }
 
@@ -459,7 +433,6 @@ fn paging_moves_by_the_visible_window() {
 
 #[test]
 fn the_sorted_order_matches_the_ts_chain() {
-    // The full sort chain: configured, pinned, current, recent, provider, featured, id.
     let catalog = vec![
         model("other", "b-model", "B", false, None),
         model("prime-inference", "z-model-2", "Z2", false, None),
@@ -479,8 +452,6 @@ fn the_sorted_order_matches_the_ts_chain() {
 
 #[test]
 fn an_empty_catalog_opens_the_empty_panel() {
-    // TS `handleModelCommand` opens the menu regardless: an empty catalog
-    // renders the bordered field and the no-match row.
     let ModelCommandOutcome::Open(mut picker) = ModelPicker::open(picker_options(Vec::new()), "");
     let rows = frame_text(&mut picker);
     assert_eq!(rows[1], " >  Search models");
@@ -517,7 +488,6 @@ fn paste_edits_the_filter_like_the_ts_input() {
     );
 }
 
-/// The ids of the filtered (search-ordered) rows.
 fn filtered_ids(picker: &ModelPicker) -> Vec<String> {
     picker
         .filtered
@@ -528,8 +498,6 @@ fn filtered_ids(picker: &ModelPicker) -> Vec<String> {
 
 #[test]
 fn version_key_parses_the_catalog_id_formats() {
-    // Hyphen- and dot-joined releases, letter-glued versions, dated snapshots,
-    // namespaced ids, and digit-free ids.
     assert_eq!(version_key("claude-opus-5-5"), vec!["5", "5"]);
     assert_eq!(version_key("claude-opus-5.5"), vec!["5", "5"]);
     assert_eq!(version_key("glm-5.3"), vec!["5", "3"]);
@@ -556,7 +524,6 @@ fn version_key_parses_the_catalog_id_formats() {
     );
     assert_eq!(version_key("claude-opus-latest"), Vec::<String>::new());
     assert_eq!(version_key("auto-beta"), Vec::<String>::new());
-    // Overlong digit runs (beyond `u64`) are preserved, not dropped.
     assert_eq!(
         version_key("model-18446744073709551616"),
         vec!["18446744073709551616"]
@@ -565,7 +532,6 @@ fn version_key_parses_the_catalog_id_formats() {
 
 #[test]
 fn version_desc_orders_runs_newest_first() {
-    // Higher versions first; digit value, not text.
     assert_eq!(
         version_desc(&version_key("model-5.5"), &version_key("model-4.7")),
         std::cmp::Ordering::Less
@@ -574,7 +540,6 @@ fn version_desc_orders_runs_newest_first() {
         version_desc(&version_key("model-2"), &version_key("model-10")),
         std::cmp::Ordering::Greater
     );
-    // The dated snapshot of a release leads its undated alias.
     assert_eq!(
         version_desc(
             &version_key("model-4-5-20251101"),
@@ -582,17 +547,14 @@ fn version_desc_orders_runs_newest_first() {
         ),
         std::cmp::Ordering::Less
     );
-    // Ids without a version trail every versioned match.
     assert_eq!(
         version_desc(&version_key("model-latest"), &version_key("model-3-8")),
         std::cmp::Ordering::Greater
     );
-    // Leading zeros compare by value.
     assert_eq!(
         version_desc(&version_key("model-05"), &version_key("model-5")),
         std::cmp::Ordering::Equal
     );
-    // Digit runs beyond `u64` keep their numeric order.
     assert_eq!(
         version_desc(
             &version_key("model-18446744073709551616"),
@@ -608,8 +570,6 @@ fn version_desc_orders_runs_newest_first() {
 
 #[test]
 fn search_ranks_version_descending() {
-    // Searching `opus` lists 5.5 before 4.7; both id spellings of 5.5 tie on
-    // their version run, and the dated 4.5 snapshot stays below the newer 4.7.
     let catalog = vec![
         model(
             "prime-inference",
@@ -655,8 +615,6 @@ fn search_ranks_version_descending() {
 
 #[test]
 fn search_keeps_logged_in_providers_above_newer_matches() {
-    // The logged-in tier outranks text match and version: the configured provider's older model
-    // leads the unconfigured provider's newer, better-scoring match.
     let catalog = vec![
         model(
             "prime-inference",
@@ -679,8 +637,6 @@ fn search_keeps_logged_in_providers_above_newer_matches() {
 
 #[test]
 fn search_ranks_version_above_the_current_model() {
-    // The version tier outranks the current-model marker: searching `opus` lists
-    // 4.8 first even when 4.7 is the session's model.
     let catalog = vec![
         model(
             "prime-inference",
@@ -712,8 +668,6 @@ fn search_ranks_version_above_the_current_model() {
 
 #[test]
 fn search_keeps_recent_use_within_an_equal_version() {
-    // Equal version runs keep the sub-tier tiebreakers: the recent-use rank leads
-    // `4.7` over the id-sorted-first `4-7` spelling.
     let catalog = vec![
         model(
             "prime-inference",
@@ -743,8 +697,6 @@ fn search_keeps_recent_use_within_an_equal_version() {
 
 #[test]
 fn search_compares_version_numbers_and_leaves_unversioned_ids_last() {
-    // Digit runs compare by value (10 over 2) and ids without a version trail
-    // every versioned match.
     let catalog = vec![
         model("prime-inference", "z-model-2", "Z Model 2", false, None),
         model("prime-inference", "z-model-10", "Z Model 10", false, None),
@@ -766,7 +718,6 @@ fn search_compares_version_numbers_and_leaves_unversioned_ids_last() {
 
 #[test]
 fn search_ranks_preview_suffixed_ids_by_their_version() {
-    // A prerelease suffix never hides the version: `hy4-preview` outranks `hy3`.
     let catalog = vec![
         model("prime-inference", "tencent/hy3", "HY3", false, None),
         model(
@@ -787,8 +738,6 @@ fn search_ranks_preview_suffixed_ids_by_their_version() {
 
 #[test]
 fn search_preserves_overlong_version_runs() {
-    // A digit run beyond `u64` is a version like any other: the oversized newer
-    // release leads, not trails, when text scores tie.
     let catalog = vec![
         model("prime-inference", "model-2", "Model Two", false, None),
         model(

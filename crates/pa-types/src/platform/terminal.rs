@@ -1,8 +1,3 @@
-//! Tty line-discipline verification (the platform wall for the dying-surface restore). crossterm's
-//! `disable_raw_mode` restores the termios its *first* `enable_raw_mode` saved and swallows every
-//! error, so a forced exit can still leave the tty raw: the saved "original" was itself raw (a
-//! killed previous run never restored the tty), or the restore write failed silently.
-
 #[cfg(unix)]
 use std::fs::File;
 #[cfg(unix)]
@@ -10,8 +5,6 @@ use std::io;
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 
-/// The classic control characters `stty sane` restores (Linux defaults); a poisoned tty may carry
-/// zeroes here, and canonical editing depends on them.
 #[cfg(unix)]
 const SANE_CONTROL_CHARS: [(usize, u8); 12] = [
     (libc::VINTR, 3),
@@ -28,34 +21,23 @@ const SANE_CONTROL_CHARS: [(usize, u8); 12] = [
     (libc::VMIN, 1),
 ];
 
-/// The outcome of a cooked-tty verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TtyCooked {
-    /// The tty already reads cooked; nothing changed.
     AlreadyCooked,
-    /// The tty read raw and the sane reconstruction was applied.
     Repaired,
-    /// No tty or no termios access: nothing to verify (headless harness, dead terminal).
     Unavailable,
 }
 
-/// Whether the attrs describe a cooked tty: canonical input and echo -
-/// the two flags a raw leak takes away.
 #[cfg(unix)]
 fn cooked(attrs: &libc::termios) -> bool {
     attrs.c_lflag & (libc::ICANON | libc::ECHO) == (libc::ICANON | libc::ECHO)
 }
 
-/// `OLCUC` (map lowercase to uppercase on output) is the one recipe flag
-/// only Linux termios carries - macOS never grew the bit.
 #[cfg(target_os = "linux")]
 const OLCUC: libc::tcflag_t = libc::OLCUC;
-/// Other unixes never see the flag; the constant itself stays unix-only.
 #[cfg(all(unix, not(target_os = "linux")))]
 const OLCUC: libc::tcflag_t = 0;
 
-/// Rebuild a sane cooked mode in place (the `stty sane` recipe): canonical
-/// input, echo, signal characters, and classic control characters restored.
 #[cfg(unix)]
 fn make_sane(attrs: &mut libc::termios) {
     attrs.c_iflag &=
@@ -71,16 +53,11 @@ fn make_sane(attrs: &mut libc::termios) {
     }
 }
 
-/// The reopen-stdin fallback for the no-controlling-terminal case:
-/// Linux exposes open descriptors under /proc, macOS through its
-/// fdesc `/dev/fd` (there is no /proc on the Mac).
 #[cfg(all(unix, target_os = "linux"))]
 const STDIN_TTY_PATH: &str = "/proc/self/fd/0";
 #[cfg(all(unix, not(target_os = "linux")))]
 const STDIN_TTY_PATH: &str = "/dev/fd/0";
 
-/// The process tty (`/dev/tty`, stdin when no controlling terminal - the
-/// restore must still repair the pane it owns).
 #[cfg(unix)]
 fn tty() -> Option<File> {
     match File::open("/dev/tty") {
@@ -89,11 +66,6 @@ fn tty() -> Option<File> {
     }
 }
 
-/// Lift a pending Ctrl+S output stop on the process tty: a stop armed from a VSTOP received while
-/// cooked is RUNTIME state - it survives every `tcsetattr`, and the kernel lifts it only on the
-/// IXON
-/// transition to off (`tcflow(TCOON)` clears only the separate `TCOFF` state). The two-step toggle
-/// clears IXON once (lifting the stop), then writes the captured attributes back.
 #[cfg(unix)]
 pub fn restart_output() {
     let Some(tty) = tty() else {
@@ -116,13 +88,9 @@ pub fn restart_output() {
     }
 }
 
-/// The non-unix arm: no POSIX software flow control to lift.
 #[cfg(not(unix))]
 pub fn restart_output() {}
 
-/// Verify the process tty and repair a raw state: the force-quit restore
-/// already ran its best-effort `disable_raw_mode`, so a raw read here
-/// means the saved original was poisoned or the restore write failed.
 #[cfg(unix)]
 #[must_use]
 pub fn ensure_cooked_tty() -> TtyCooked {
@@ -162,8 +130,6 @@ pub fn ensure_cooked_tty() -> TtyCooked {
 mod tests {
     use super::*;
 
-    /// Linux's `termios` alone carries the `c_line` field (macOS omits
-    /// it), so the all-zero construction splits by shape.
     #[cfg(target_os = "linux")]
     fn attrs_with(lflag: libc::tcflag_t) -> libc::termios {
         libc::termios {
@@ -191,7 +157,6 @@ mod tests {
         }
     }
 
-    /// A tty missing either canonical input or echo reads as not cooked.
     #[test]
     fn cooked_requires_icanon_and_echo() {
         assert!(!cooked(&attrs_with(0)));
@@ -200,7 +165,6 @@ mod tests {
         assert!(cooked(&attrs_with(libc::ICANON | libc::ECHO)));
     }
 
-    /// The repair rebuilds the `stty sane` mode from any poisoned baseline.
     #[test]
     fn sane_restores_the_line_discipline_and_control_chars() {
         let mut attrs = attrs_with(0);

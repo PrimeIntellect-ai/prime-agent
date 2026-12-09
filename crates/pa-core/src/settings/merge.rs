@@ -1,10 +1,7 @@
-//! Deep-merge and migration.
-
 use serde_json::Value;
 
 use super::types::Settings;
 
-/// Deep merge: overrides win; nested objects merge recursively; arrays and scalars replace.
 pub fn deep_merge(base: &Settings, overrides: &Settings) -> Settings {
     let mut base_value = serde_json::to_value(base).unwrap_or_default();
     let overrides_value = serde_json::to_value(overrides).unwrap_or_default();
@@ -16,8 +13,6 @@ fn merge_values(base: &mut Value, overrides: &Value) {
     match (base, overrides) {
         (Value::Object(base_obj), Value::Object(overrides_obj)) => {
             for (key, value) in overrides_obj {
-                // `null` means the key is unset (TS documents omit undefined
-                // keys); it must never override a real value.
                 if value.is_null() {
                     continue;
                 }
@@ -39,8 +34,6 @@ fn merge_values(base: &mut Value, overrides: &Value) {
     }
 }
 
-/// Migrate legacy settings shapes (queueMode, websockets, skills object,
-/// retry.maxDelayMs, telemetry bool, bad markdown).
 pub fn migrate(document: &mut serde_json::Map<String, Value>) {
     if let Some(queue_mode) = document.remove("queueMode") {
         document.entry("steeringMode").or_insert(queue_mode);

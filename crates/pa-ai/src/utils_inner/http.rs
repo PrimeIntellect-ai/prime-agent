@@ -1,8 +1,3 @@
-//! Minimal async HTTP client plumbing for providers: one streaming HTTP request through a shared
-//! `reqwest` client (TS SDKs run `maxRetries: 0`). Aborts surface as [`ProviderError::Aborted`];
-//! HTTP failures as [`ProviderError::Http`]; request-send failures as
-//! [`ProviderError::Connection`].
-
 use std::sync::OnceLock;
 
 use tokio_util::sync::CancellationToken;
@@ -36,8 +31,6 @@ pub fn client() -> &'static reqwest::Client {
     })
 }
 
-/// The TLS-ALPN client for bedrock https endpoints: HTTP/2 preferred (ALPN-negotiated), like the TS
-/// default transport; cleartext bedrock endpoints go through `providers/bedrock/h2.rs` instead.
 fn h2_alpn_client() -> &'static reqwest::Client {
     H2_ALPN_CLIENT.get_or_init(|| {
         crate::utils_inner::tls::http_client_builder()
@@ -47,32 +40,22 @@ fn h2_alpn_client() -> &'static reqwest::Client {
     })
 }
 
-/// The wire transport a request is issued with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transport {
-    /// HTTP/1.1 (the default; all providers but bedrock https).
     Http1,
-    /// HTTP/2 preferred over TLS ALPN (bedrock https endpoints).
     H2Alpn,
 }
 
-/// An opened HTTP response: status, headers, and the byte stream.
 pub struct HttpResponse {
     pub status: u16,
     pub headers: std::collections::HashMap<String, String>,
     body: reqwest::Response,
     signal: Option<CancellationToken>,
-    /// Trailing bytes of a UTF-8 sequence split across body chunks, held until the rest arrives.
     utf8_tail: Vec<u8>,
-    /// The request's connection-error profile: body-read failures on the AWS http2 profile surface
-    /// the TS bedrock transport's mid-stream texts.
     pub(crate) connection: ConnectionErrorProfile,
 }
 
 impl HttpResponse {
-    /// Read the next text chunk from the body (None at end of stream). A UTF-8 sequence split
-    /// across body chunks is held until it completes; a sequence still incomplete at end of
-    /// stream yields one U+FFFD.
     pub async fn next_text(&mut self) -> Result<Option<String>, ProviderError> {
         loop {
             if self
@@ -130,7 +113,6 @@ impl HttpResponse {
         }
     }
 
-    /// Read the next raw byte chunk from the body (None at end of stream).
     pub async fn next_bytes(&mut self) -> Result<Option<Vec<u8>>, ProviderError> {
         if self
             .signal
@@ -157,9 +139,6 @@ impl HttpResponse {
         }
     }
 
-    /// Classify a body-read failure: the AWS bedrock http2 profile surfaces the TS transport's
-    /// mid-stream texts (the AWS SDK appends its deserialization hint); every other provider keeps
-    /// the generic body-read error.
     fn body_error(&self, error: &reqwest::Error) -> ProviderError {
         if let ConnectionErrorProfile::AwsHttp2 { .. } = self.connection {
             let failure = crate::utils_inner::h2_classify::classify_reqwest_error(error);
@@ -181,7 +160,6 @@ impl HttpResponse {
         })
     }
 
-    /// Read the entire body as text (for error responses and small payloads).
     pub async fn read_all_text(&mut self) -> Result<String, ProviderError> {
         let mut out = String::new();
         while let Some(chunk) = self.next_text().await? {
@@ -198,16 +176,11 @@ pub struct RequestOptions {
     pub body: Option<String>,
     pub signal: Option<CancellationToken>,
     pub timeout_ms: Option<u64>,
-    /// The provider family's connection-error shape (fixed texts, names, and error codes the TS
-    /// binary surfaces per SDK); the openai/anthropic `Sdk` default covers the Stainless-generated
-    /// SDK family.
     pub connection: ConnectionErrorProfile,
-    /// The wire transport (HTTP/1.1 by default; bedrock https requests use ALPN-negotiated HTTP/2).
     pub transport: Transport,
 }
 
 impl RequestOptions {
-    /// Request options with the openai/anthropic `Sdk` connection profile.
     pub fn new(method: reqwest::Method, url: String) -> Self {
         Self {
             method,
@@ -222,8 +195,6 @@ impl RequestOptions {
     }
 }
 
-/// Issue a request and return the response with a streaming body. No retries: retry ownership lives
-/// with the caller (agent layer), matching the TS `maxRetries: 0` client configuration.
 pub async fn send(request: RequestOptions) -> Result<HttpResponse, ProviderError> {
     let signal = request.signal.clone();
     if signal
@@ -329,8 +300,7 @@ pub async fn send(request: RequestOptions) -> Result<HttpResponse, ProviderError
     })
 }
 
-/// JSON POST helper used by non-streaming calls (OAuth token refresh, catalogs).
-#[allow(dead_code)] // token refresh/catalog fetches for upcoming providers
+#[allow(dead_code)]
 pub async fn post_json(
     url: &str,
     headers: Vec<(String, String)>,
@@ -360,8 +330,6 @@ pub async fn post_json(
 mod tests {
     use super::*;
 
-    /// Serve one plain-text body split across two writes. The second write is held until `hold`
-    /// fires, so the chunk boundary lands where the caller put it.
     async fn serve_split_body(
         first: Vec<u8>,
         second: Vec<u8>,
@@ -396,9 +364,6 @@ mod tests {
         addr
     }
 
-    /// A multi-byte character split across two body chunks decodes once, whole: the first chunk
-    /// ends inside 你, and the server sends the rest only after that chunk was read. A body that
-    /// ends inside a multi-byte character yields the valid text plus exactly one U+FFFD.
     #[tokio::test]
     async fn next_text_rejoins_a_multi_byte_character_split_across_body_chunks() {
         for (first, rest, expected) in [
@@ -425,8 +390,6 @@ mod tests {
         }
     }
 
-    /// Each shared client offers exactly its own ALPN protocols: reqwest uses the preconfigured
-    /// TLS configuration as-is, so the client builders set them.
     #[tokio::test]
     async fn each_transport_offers_its_own_alpn_protocols() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

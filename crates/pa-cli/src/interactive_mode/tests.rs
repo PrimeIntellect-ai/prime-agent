@@ -1,9 +1,4 @@
-//! The interactive-mode unit battery: the session flag mapping, the continue-recent
-//! view target, the onboarding gate, and the startup fork/select contracts.
-
 use super::*;
-// The tests call the trait methods directly (the impl header alone
-// does not import them).
 use pa_tui::interactive::OnboardingSink;
 use serde_json::Map;
 
@@ -17,8 +12,6 @@ fn session_flags_map_to_selections() {
         session_selection(&session, Some(session_dir.as_path())),
         SessionSelection::New
     );
-    // `--continue` never maps to a resume: the candidate resolves through the
-    // agents view or falls through to a fresh session.
     session.continue_recent = true;
     assert_eq!(
         session_selection(&session, Some(session_dir.as_path())),
@@ -71,8 +64,6 @@ fn run_options_for_continue(dir: &std::path::Path) -> RunOptions {
     }
 }
 
-/// A saved session file the cwd-scoped scans resolve, in the same
-/// shape `SessionFile::create` writes (header with id + cwd).
 fn seed_saved_session(
     session_dir: &std::path::Path,
     id: &str,
@@ -100,7 +91,6 @@ fn continue_recent_targets_the_newest_saved_session_for_the_cwd() {
     seed_saved_session(&session_dir, "old0000000000000000000000000001", dir.path());
     let candidate =
         seed_saved_session(&session_dir, "newest00000000000000000000000001", dir.path());
-    // A session from another cwd is never the candidate.
     let other_cwd = tempfile::TempDir::new().expect("other cwd");
     seed_saved_session(
         &session_dir,
@@ -247,8 +237,6 @@ fn onboarding_gate_follows_settings_and_auth() {
 
     settings.set_onboarding_shown(false).expect("reset flag");
 
-    // Flagless launch: a models.json provider key + saved default model resolve the
-    // startup model, so the onboarding task mounts; a fresh home completes silently.
     std::fs::write(
         agent.join("models.json"),
         r#"{ "providers": {
@@ -282,8 +270,6 @@ fn onboarding_gate_follows_settings_and_auth() {
         "the configured default model is ready (the question flow)"
     );
 
-    // Explicit flags that resolve to a provider without configured auth mount the
-    // task too — the full sign-in flow, not the question.
     let mut options = run_options(dir.path());
     options.config.provider = Some("onboard-naked".into());
     options.config.model = Some("m2".into());
@@ -307,8 +293,6 @@ fn settings_sink_completes_a_provisioned_home_without_touching_the_choice() {
     let dir = tempfile::TempDir::new().expect("temp dir");
     let agent_dir = dir.path().join("agent");
     std::fs::create_dir_all(&agent_dir).expect("agent dir");
-    // The provisioned home: sharing opted out, telemetry off (no
-    // telemetry client for the completion event).
     let mut provisioned = pa_core::settings::SettingsManager::create(dir.path(), &agent_dir);
     provisioned
         .set_agent_traces_enabled(false)
@@ -342,8 +326,6 @@ fn settings_sink_completes_a_provisioned_home_without_touching_the_choice() {
     );
     sink.mark_onboarding_complete().expect("silent completion");
 
-    // The next launch reads through its own fresh manager: the gate
-    // never mounts the task again.
     let settings = pa_core::settings::SettingsManager::create(dir.path(), &agent_dir);
     assert!(settings.get_onboarding_shown(), "the flag persisted");
     assert!(
@@ -352,10 +334,6 @@ fn settings_sink_completes_a_provisioned_home_without_touching_the_choice() {
     );
 }
 
-/// A flow that ran but did not complete reports `onboarding completed`
-/// with the `aborted` outcome (TS `runStartupOnboarding`'s `finally`), and
-/// a completed flow never reports a second, aborted outcome. Telemetry is
-/// on for this test (the repo's `cargo test` env opts out).
 #[test]
 fn settings_sink_reports_an_aborted_flow_once() {
     crate::mode::tests::with_clean_telemetry_env(|| {
@@ -384,7 +362,6 @@ async fn report_an_aborted_flow_once() {
             api_key: None,
         },
     };
-    // The sink's own report resolves only once the event is delivered.
     pa_tui::interactive::OnboardingSink::onboarding_incomplete(&sink, "aborted").await;
     let mirror = std::fs::read_to_string(agent_dir.join("telemetry.jsonl")).unwrap();
     let lines: Vec<&str> = mirror.lines().collect();
@@ -402,10 +379,6 @@ async fn report_an_aborted_flow_once() {
     );
 }
 
-/// A fresh home (no choice written) is the one home the question still
-/// mounts for — the opt-in moment: the flow's `Share` answer persists
-/// beside the completion flag, and both read back through the next
-/// launch's fresh manager.
 #[test]
 fn settings_sink_persists_the_fresh_home_answer_with_the_flag() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -456,8 +429,6 @@ fn settings_sink_persists_the_fresh_home_answer_with_the_flag() {
 
 #[test]
 fn build_tui_options_reads_code_block_indent_settings() {
-    // `markdown.codeBlockIndent` rides InteractiveOptions at startup; a non-default
-    // value reaches the TUI, no setting keeps the default two spaces.
     fn run_options(dir: &std::path::Path) -> RunOptions {
         RunOptions {
             app_mode: crate::mode::AppMode::Interactive,
@@ -508,8 +479,6 @@ fn build_tui_options_reads_code_block_indent_settings() {
     assert_eq!(options.code_block_indent, "  ");
 }
 
-/// A session with one user/assistant exchange, in the same shape
-/// `SessionManager::persisted` + appends produce.
 fn seed_session(
     session_dir: &std::path::Path,
     cwd: &std::path::Path,
@@ -520,8 +489,6 @@ fn seed_session(
     let mut session = pa_core::session::manager::SessionManager::persisted(cwd, session_dir);
     session
         .append_message(AgentMessage::User(UserMessage {
-            // The block shape a real run writes, so the assertions read the shape
-            // the shipped sessions carry.
             content: UserContent::Blocks(vec![pa_types::ai::UserContentBlock::Text(
                 pa_types::ai::TextContent {
                     text: user_text.to_string(),
@@ -661,7 +628,6 @@ fn fork_startup_selection_reports_the_ts_contracts() {
     std::fs::create_dir_all(&cwd).expect("cwd");
     std::fs::create_dir_all(&session_dir).expect("sessions dir");
 
-    // An empty source file: the `forkFrom` failure contract.
     let empty = session_dir.join("empty.jsonl");
     std::fs::write(&empty, "").expect("write empty file");
     let error =
@@ -675,8 +641,6 @@ fn fork_startup_selection_reports_the_ts_contracts() {
         "unexpected error: {error:#}"
     );
 
-    // A source file with only an unreadable row: the loader finalizes
-    // it to zero entries (the `forkFrom` contract).
     let torn = session_dir.join("torn.jsonl");
     std::fs::write(&torn, "{\"type\":\"message\"}\n").expect("write torn file");
     let error = fork_startup_selection(torn.to_str().expect("utf8 path"), &cwd, Some(&session_dir))
@@ -688,8 +652,6 @@ fn fork_startup_selection_reports_the_ts_contracts() {
         "unexpected error: {error:#}"
     );
 
-    // A parseable but headerless source file: the loader finalizes it to zero
-    // entries — never a half-copied fork.
     let headerless = session_dir.join("headerless.jsonl");
     std::fs::write(
         &headerless,
@@ -722,12 +684,9 @@ fn fork_startup_selection_reports_the_ts_contracts() {
     );
 }
 
-// The tilde selector expands a unix HOME path.
 #[cfg(unix)]
 #[test]
 fn fork_startup_selection_expands_a_tilde_selector() {
-    // The resume selector's convention: a leading `~` resolves against the home
-    // dir, so forking a home-located session by that path opens it.
     let dir = tempfile::TempDir::new().expect("temp dir");
     let home = dir.path().join("home");
     let project = dir.path().join("project");
@@ -769,8 +728,6 @@ fn fork_startup_selection_expands_a_tilde_selector() {
 #[cfg(unix)]
 #[test]
 fn fork_startup_selection_rejects_a_fifo_source_without_hanging() {
-    // A FIFO with no writer blocks the copy's read forever; the guard
-    // rejects it before any open.
     let dir = tempfile::TempDir::new().expect("temp dir");
     let project = dir.path().join("project");
     let session_dir = dir.path().join("sessions");
@@ -834,51 +791,35 @@ fn build_tui_options_opens_a_fork_as_the_startup_session() {
 
 #[test]
 fn a_fork_launch_never_opens_the_agents_view() {
-    // `--fork` opens its target directly — even alongside an explicit
-    // `agents` request.
     let mut options = run_options_for_continue(std::path::Path::new("/does/not/matter"));
     options.agents_view_requested = true;
     assert!(
-        should_open_agents_view(&options, /*onboarding_pending*/ false, /*continue_view*/ false,),
+        should_open_agents_view(&options, false, false,),
         "an explicit agents request still opens the view"
     );
     options.session.resume_bare = true;
     assert!(
-        should_open_agents_view(&options, /*onboarding_pending*/ false, /*continue_view*/ false,),
+        should_open_agents_view(&options, false, false,),
         "a bare --resume still opens the view"
     );
     options.session.resume_bare = false;
     options.session.fork = Some("source".to_string());
     assert!(
-        !should_open_agents_view(&options, /*onboarding_pending*/ false, /*continue_view*/ false,),
+        !should_open_agents_view(&options, false, false,),
         "a fork opens its target, never the agents view"
     );
     assert!(
-        should_open_agents_view(&options, /*onboarding_pending*/ false, /*continue_view*/ true,),
+        should_open_agents_view(&options, false, true,),
         "a --continue with a saved candidate still opens the view"
     );
 }
 
-/// A sink whose `send_batch` hangs until the test releases it: the
-/// stand-in for the analytics POST's network round-trip (the same
-/// delivery contract the production sink carries, minus its own
-/// timeout — the point is that delivery takes longer than the paint).
 #[derive(Default)]
 struct GatedSink {
-    /// Send entry: `notify_one` when a batch reaches the sink; a
-    /// stored permit keeps the entry wait race-free in both orders.
     entered_notify: tokio::sync::Notify,
-    /// The delivered batches' event names (delivery finished).
     delivered: std::sync::Mutex<Vec<String>>,
-    /// The release flag the hanging send waits on.
     released: std::sync::atomic::AtomicBool,
-    /// The hang gate's waker: `notify_waiters` on release, no
-    /// permits — a stale permit would unhang the sink before the
-    /// test releases it.
     notify: tokio::sync::Notify,
-    /// Delivery completion: `notify_one` stores a permit when no
-    /// waiter is registered yet, so the completion future is
-    /// race-free in both orders and can be awaited directly.
     delivered_notify: tokio::sync::Notify,
 }
 
@@ -893,12 +834,10 @@ impl GatedSink {
         self.delivered.lock().expect("gate lock").clone()
     }
 
-    /// The first send's entry future.
     fn wait_until_entered(&self) -> impl std::future::Future<Output = ()> + '_ {
         self.entered_notify.notified()
     }
 
-    /// The first delivery's completion future.
     fn wait_until_delivered(&self) -> impl std::future::Future<Output = ()> + '_ {
         self.delivered_notify.notified()
     }
@@ -938,12 +877,6 @@ impl pa_telemetry::TelemetrySink for GatedSink {
     }
 }
 
-/// The interactive startup flush is fire-and-forget from the paint
-/// path's perspective: the first frame must never await the tracked
-/// `startup` events' delivery. The gated sink stands in for the
-/// analytics POST's network round-trip: the flush hand-off must
-/// complete while delivery still hangs, and the released drain must
-/// still deliver the tracked events.
 #[test]
 fn the_startup_flush_never_blocks_the_first_frame() {
     tokio::runtime::Runtime::new()
@@ -959,8 +892,6 @@ async fn startup_flush_never_blocks_the_first_frame() {
     config.sinks = vec![sink.clone() as std::sync::Arc<dyn pa_telemetry::TelemetrySink>];
     let client = pa_telemetry::TelemetryClient::spawn(config).expect("startup client");
 
-    // The composition root's startup tracks: the event and the ui_ready
-    // stage on the one-shot client.
     let mut properties = pa_telemetry::base_properties("interactive");
     properties.set("duration_ms", serde_json::Value::from(1));
     client.track("startup", properties);
@@ -973,21 +904,10 @@ async fn startup_flush_never_blocks_the_first_frame() {
     }
     .track(&client);
 
-    // The paint path's contract, run as its own task so a regression
-    // back to a blocking flush reds the timeout instead of wedging the
-    // suite (an inner assert failure reds through the join error).
     let hand_off = tokio::time::timeout(
         std::time::Duration::from_secs(2),
         tokio::spawn(async move {
-            // The hand-off: while the sink still hangs, it must already
-            // be done — the first frame paints with delivery pending.
             let flush = flush_startup_telemetry(client);
-            // The batch must have entered the sink before the boundary
-            // is meaningful: a release that beats the send's entry
-            // drains without ever hanging, and the hand-off below would
-            // pass vacuously. The entry deadline sits under the outer
-            // hand-off bound, so a sink that never starts reports
-            // here, not as a blocked paint path.
             let entered = tokio::time::timeout(
                 std::time::Duration::from_millis(500),
                 sink.wait_until_entered(),
@@ -1002,9 +922,6 @@ async fn startup_flush_never_blocks_the_first_frame() {
                 "delivery was still pending when the paint path proceeded"
             );
 
-            // The released drain still delivers the tracked startup
-            // events: completion is awaited on the sink's own notify,
-            // the timeout only bounds failure — no polling loop.
             sink.release();
             let delivered = tokio::time::timeout(
                 std::time::Duration::from_secs(1),
@@ -1025,10 +942,6 @@ async fn startup_flush_never_blocks_the_first_frame() {
                 "the ui_ready stage delivered: {names:?}"
             );
 
-            // The quick-exit seam: the composition root joins this
-            // handle under the shared exit bound when a run ends inside
-            // the delivery window — the join settles with the drain, so
-            // the events never die with the runtime teardown.
             let joined = tokio::time::timeout(std::time::Duration::from_millis(500), flush).await;
             assert!(
                 matches!(joined, Ok(Ok(()))),

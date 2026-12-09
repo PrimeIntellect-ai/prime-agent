@@ -1,5 +1,3 @@
-//! Dedicated binary: Codex WSS is the first process-default TLS client.
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -65,7 +63,6 @@ async fn the_first_codex_websocket_trusts_node_extra_ca_certs() {
             .accept(socket)
             .await
             .expect("custom-CA TLS handshake");
-        // The old default tungstenite connector also advertises no ALPN.
         assert_eq!(tls.get_ref().1.alpn_protocol(), None);
         let mut websocket = tokio_tungstenite::accept_hdr_async(
             tls,

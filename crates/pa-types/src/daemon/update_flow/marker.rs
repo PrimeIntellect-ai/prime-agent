@@ -1,14 +1,9 @@
-//! `marker.json` — the durable self-expiry marker of a prepared update — and
-//! the expiry verdict every consumer of the prepared directory must apply.
-
 use serde::{Deserialize, Serialize};
 
 use crate::JsonMap;
 
 use super::artifact::UpdateId;
 
-/// The supervisor identity recorded in update artifacts: `{pid,
-/// process_start_id, generation}` (spec §7, §8).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateSupervisorIdentity {
     pub pid: u64,
@@ -17,38 +12,22 @@ pub struct UpdateSupervisorIdentity {
     pub generation: String,
 }
 
-/// `prepared/<update-id>/marker.json` (spec §7): written with `roster.json` at `Snapshotted`.
-/// `expires_at` makes `Prepared` self-expiring - the supervisor arms a timer against it and the
-/// coordinator reads it before consuming the roster; an expired marker is a refusal, never a
-/// restore
-/// of stale snapshots.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdatePreparedMarker {
     pub update_id: UpdateId,
-    /// RFC 3339 timestamp; see [`prepared_marker_expiry`] for the verdict.
     pub expires_at: String,
     pub supervisor: UpdateSupervisorIdentity,
     #[serde(flatten)]
     pub rest: JsonMap,
 }
 
-/// The verdict of a marker's `expires_at` against the current time. Both
-/// sides are RFC 3339 strings (durable across process death, so wall-clock
-/// text is the contract), parsed here without a date-time dependency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreparedMarkerExpiry {
-    /// `expires_at` is still in the future: the prepared directory
-    /// authorizes the `Prepared -> Stopping` consumption.
     Active,
-    /// The deadline passed: the prepared directory is garbage (supervisor
-    /// back to `Serving`, coordinator `Aborted`).
     Expired,
-    /// Either timestamp is malformed: treated as garbage; restore is refused.
     Malformed,
 }
 
-/// Decide whether a prepared marker still authorizes consumption at `now`;
-/// a marker at exactly its deadline is expired (spec §5).
 #[must_use]
 pub fn prepared_marker_expiry(expires_at: &str, now: &str) -> PreparedMarkerExpiry {
     match (rfc3339_nanos(expires_at), rfc3339_nanos(now)) {
@@ -58,9 +37,6 @@ pub fn prepared_marker_expiry(expires_at: &str, now: &str) -> PreparedMarkerExpi
     }
 }
 
-/// Parse an RFC 3339 timestamp into nanoseconds since the Unix epoch.
-/// Accepts `YYYY-MM-DDTHH:MM:SS` with optional fractional seconds and a
-/// `Z`/`±HH:MM`/`±HHMM`/`±HH` offset; returns `None` for anything else.
 fn rfc3339_nanos(timestamp: &str) -> Option<i64> {
     let t = timestamp;
     let b = |i: usize| t.as_bytes().get(i).copied();
@@ -155,7 +131,6 @@ fn rfc3339_nanos(timestamp: &str) -> Option<i64> {
         _ => return None,
     };
 
-    // `month` and `day` are validated 1..=12 / 1..=31 above.
     let month = u64::try_from(month).expect("month validated 1..=12");
     let day = u64::try_from(day).expect("day validated 1..=31");
     let days = days_from_civil(year, month, day);
@@ -163,7 +138,6 @@ fn rfc3339_nanos(timestamp: &str) -> Option<i64> {
     Some(secs * 1_000_000_000 + nanos)
 }
 
-/// `d` ASCII digits of `s` starting at `start`, as an integer.
 fn digits(s: &str, start: usize, len: usize) -> Option<i64> {
     let sub = s.get(start..start + len)?;
     if !sub.bytes().all(|b| b.is_ascii_digit()) {
@@ -172,7 +146,6 @@ fn digits(s: &str, start: usize, len: usize) -> Option<i64> {
     sub.parse::<i64>().ok()
 }
 
-/// Days since the Unix epoch for a civil (proleptic Gregorian) date.
 fn days_from_civil(year: i64, month: u64, day: u64) -> i64 {
     let year = if month <= 2 { year - 1 } else { year };
     let era = year.div_euclid(400);
@@ -191,22 +164,18 @@ mod tests {
     #[test]
     fn marker_expires_at_behavior() {
         use PreparedMarkerExpiry::{Active, Expired, Malformed};
-        // Still inside the 45 s window.
         assert_eq!(
             prepared_marker_expiry("2026-10-01T12:00:45.000Z", "2026-10-01T12:00:30.000Z"),
             Active
         );
-        // Deadline passed — garbage.
         assert_eq!(
             prepared_marker_expiry("2026-10-01T12:00:45.000Z", "2026-10-01T12:01:00.000Z"),
             Expired
         );
-        // The exact instant of expiry already counts as expired.
         assert_eq!(
             prepared_marker_expiry("2026-10-01T12:00:45.000Z", "2026-10-01T12:00:45.000Z"),
             Expired
         );
-        // Sub-second precision decides both directions.
         assert_eq!(
             prepared_marker_expiry("2026-10-01T12:00:45.500Z", "2026-10-01T12:00:45.250Z"),
             Active
@@ -225,12 +194,10 @@ mod tests {
             prepared_marker_expiry("2026-10-01T12:00:00Z", "2026-10-01T12:00:00.123Z"),
             Expired
         );
-        // Offsets normalize to the same instant.
         assert_eq!(
             prepared_marker_expiry("2026-10-01T14:00:45+02:00", "2026-10-01T12:00:45.000Z"),
             Expired
         );
-        // Malformed timestamps are garbage, never a silent decision.
         assert_eq!(
             prepared_marker_expiry("not-a-date", "2026-10-01T12:00:45.000Z"),
             Malformed
@@ -244,7 +211,6 @@ mod tests {
 
     #[test]
     fn rfc3339_parser_known_instants() {
-        // Anchors cross-checked against a reference ISO-8601 implementation.
         assert_eq!(
             rfc3339_nanos("2026-10-01T12:00:00Z"),
             Some(1_790_856_000_000_000_000)
@@ -265,12 +231,10 @@ mod tests {
             rfc3339_nanos("2026-10-01T13:00:00+01"),
             rfc3339_nanos("2026-10-01T12:00:00Z")
         );
-        // Year boundary through an offset form.
         assert_eq!(
             rfc3339_nanos("2026-12-31T23:59:59Z"),
             rfc3339_nanos("2027-01-01T00:59:59+0100")
         );
-        // Leap day in a leap year parses; in a non-leap year it is malformed.
         assert_eq!(
             rfc3339_nanos("2028-02-29T00:00:00Z"),
             Some(1_835_395_200_000_000_000)

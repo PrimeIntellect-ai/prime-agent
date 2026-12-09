@@ -63,7 +63,7 @@ def stable_rows(rows, root):
         path = Path(row['path'])
         assert path.parent == root / 'agent/sessions', 'catalog escaped owned fixture'
         value = {field: row[field] for field in FIELDS}
-        value['path'] = path.name  # The sole normalization: per-run owned root.
+        value['path'] = path.name
         values.append(value)
     ids = [row['id'] for row in values]
     assert len(set(ids)) == len(ids), 'duplicate catalog rows'
@@ -105,7 +105,6 @@ class CatalogClient(Client):
     def __init__(self, path, process):
         super().__init__(path, process)
         self.received, self.sent = [], []
-        # Hello is retained decoded separately; all subsequent traffic is raw.
         self.reader = RawReader(self.reader, self.received)
         self.sock = RawSocket(self.sock, self.sent)
 
@@ -131,7 +130,6 @@ def validate(observed, root, expected):
             assert frame.get('type') == 'session_list_progress', frame
             assert 0 <= frame['loaded'] <= frame['total'], frame
             progress.append(frame)
-    # Three small rows must all stream; no large-store/backpressure claim.
     assert progress, 'missing catalog progress'
     check_rows(streamed, root, expected)
     return stable_rows(data['sessions'], root)

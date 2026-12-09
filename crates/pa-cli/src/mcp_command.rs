@@ -1,6 +1,3 @@
-//! User MCP server management, plus the minimal `mcpServers` settings
-//! store it reads and writes.
-
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -11,7 +8,6 @@ use crate::config::get_agent_dir;
 use pa_core::auth::AuthStorageBackend;
 use pa_core::settings::SettingsStorage;
 
-/// Built-in MCP integrations that reserve their server name.
 pub const BUILTIN_MCP_CATALOG: &[&str] = &["linear", "notion"];
 
 const NAME_PATTERN: fn(&str) -> bool = is_valid_server_name;
@@ -35,8 +31,6 @@ fn is_valid_env_name(value: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// A user-configured MCP server entry, matching the TS `McpServerConfig`
-/// wire shape (camelCase keys).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all_fields = "camelCase")]
 pub enum McpServerConfig {
@@ -85,11 +79,6 @@ fn read_settings() -> serde_json::Value {
         .unwrap_or_else(|| serde_json::json!({}))
 }
 
-/// Locked read/modify/write of the global settings document: writes here hold
-/// the same cross-process lock as the TS settings manager. `mutate` returns
-/// whether the document changed (unchanged is not rewritten); a `mutate` error
-/// leaves the file unchanged. The storage re-invokes the mutator when a racing
-/// first writer lands mid-acquisition, so it must be idempotent.
 fn mutate_global_settings(
     mut mutate: impl FnMut(&mut serde_json::Value) -> Result<bool>,
 ) -> Result<()> {
@@ -140,7 +129,6 @@ fn set_global_mcp_server(name: &str, config: &McpServerConfig) -> Result<()> {
             .ok_or_else(|| anyhow!("settings.json must contain a JSON object"))?
             .entry("mcpServers".to_string())
             .or_insert_with(|| serde_json::json!({}));
-        // Older settings saves emitted null for an absent optional map.
         if servers.is_null() {
             *servers = serde_json::json!({});
         }
@@ -170,8 +158,6 @@ fn remove_global_mcp_server(name: &str) -> Result<bool> {
     Ok(removed)
 }
 
-/// Drop the `mcp:<name>` credential from auth.json under the auth storage lock,
-/// so a TS credential refresh and a Rust drop never race on the file.
 fn drop_server_credentials(name: &str) -> Result<()> {
     if BUILTIN_MCP_CATALOG.contains(&name) {
         return Ok(());
@@ -197,8 +183,6 @@ fn drop_server_credentials(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Run an `mcp <add|list|get|remove>` command; the returned message is printed
-/// by the caller, and errors are printed as `Error: <message>` with exit 1.
 pub fn run_mcp_management_command(args: &[String]) -> Result<String> {
     let action = args.first().map(String::as_str).unwrap_or_default();
     match action {
@@ -395,7 +379,6 @@ fn validate_http_url(value: &str) -> Result<String> {
     if !matches!(scheme, "http" | "https") {
         bail!("MCP URL must be an http(s) URL without embedded credentials.");
     }
-    // The parser skips any extra slashes and backslashes after the scheme.
     let after_authority = rest
         .trim_start_matches(['/', '\\'])
         .split(['/', '?', '#'])
@@ -407,7 +390,6 @@ fn validate_http_url(value: &str) -> Result<String> {
         .rsplit_once('@')
         .is_some_and(|(user, _)| user.is_empty())
     {
-        // `user@host` and `:pw@host` both carry credentials.
         bail!("MCP URL must be an http(s) URL without embedded credentials.");
     }
     if host.is_empty() {
@@ -416,8 +398,6 @@ fn validate_http_url(value: &str) -> Result<String> {
     if after_authority.contains('@') {
         bail!("MCP URL must be an http(s) URL without embedded credentials.");
     }
-    // Normalize the way `url.toString()` does: lowercase scheme and host,
-    // default path to "/".
     let authority = after_authority;
     let host_lower = authority.to_ascii_lowercase();
     let path = &rest[rest.find(authority).unwrap_or(0) + authority.len()..];

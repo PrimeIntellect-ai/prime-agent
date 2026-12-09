@@ -1,8 +1,3 @@
-//! Supervisor runtime: one process spawning one worker per active session:
-//! clients connect over a JSONL Unix socket; the supervisor spawns a dedicated
-//! worker per session, supervises it (restart with backoff, bounded attempts),
-//! and persists worker descriptors so a restarted supervisor can adopt live sessions.
-
 mod accept_loop;
 mod adoption;
 mod clients;
@@ -21,7 +16,6 @@ mod worker_lifecycle;
 
 use adoption::AdoptionBoot;
 use launch_budget::WORKER_AUTH_FLOOR_MS;
-// Called only by the clients sibling module (its `use super::*` glob); unused on the lib target.
 #[allow(unused_imports)]
 use signals_shutdown::daemon_closing_shutdown_event;
 mod supervision;
@@ -37,31 +31,25 @@ mod spend_invariant_tests;
 #[cfg(test)]
 mod tests;
 
-// Read only by this facade's in-file tests; the lib-target import is flagged unused.
 #[allow(unused_imports)]
 use supervision::{MAX_CONSECUTIVE_FAILURES, STABLE_LIFETIME_MS};
 
-// Called only by this facade's in-file test modules; the lib-target import is unused.
 #[allow(unused_imports)]
 use sessions::{saved_session_row, saved_session_summary};
 
 pub(crate) use options::ClientRouting;
 pub use options::SupervisorOptions;
 
-// Called only by the routing and clients siblings (their `use super::*` globs); lib-unused.
 #[allow(unused_imports)]
 use update_restart::{salvage_command_type, salvage_id, streamed_attach_lines};
 
 pub(crate) use clients::client_command_payload;
 
-// The routing consts and refusal string keep their crate::supervisor::* paths stable
-// (external callers: supervisor_parent_death, create_reuse, prompt_admission, update_restore).
 pub(crate) use routing::{
     client_route_timeout, ROUTE_TIMEOUT_MS, SUMMARY_TIMEOUT_MS, WORKER_NOT_CONNECTED,
     WORKER_READ_TIMED_OUT,
 };
 
-// Called only by the supervision sibling module and in-file tests; lib-target unused.
 pub(crate) use worker_lifecycle::RosterFamilySeedOwner;
 #[allow(unused_imports)]
 use worker_lifecycle::{probe_worker_socket, worker_connect_deadline};
@@ -105,13 +93,12 @@ use crate::registry::{
 };
 use crate::saved_session_commands::{name_unavailable_error, reservation_key, NameScope};
 use crate::snapshot_stream::{attach_client_capabilities, stream_attach, wants_chunked};
+#[cfg(unix)]
+use crate::update_prepare::PrepareState;
 use crate::update_prepare::{
     marker_expires_at_iso, update_gate_refuses, write_prepared_artifacts, AbortOutcome,
     BeginOutcome, MutationDrainLatch, PrepareCoordinator, PrepareOp, UPDATE_PREPARING_MESSAGE,
 };
-// The drain-state machine that names it is the unix signal path.
-#[cfg(unix)]
-use crate::update_prepare::PrepareState;
 use crate::update_roster::{
     build_update_roster, supervisor_identity, UpdateRosterInputs, WorkerSnapshot,
 };
@@ -121,140 +108,51 @@ use crate::{socket, util};
 pub struct Supervisor {
     pub(crate) options: SupervisorOptions,
     descriptor_dir: PathBuf,
-    /// The bind-time filesystem identity of this supervisor's socket file
-    /// (TS `DaemonSupervisor` captures `socketIdentity` right after
-    /// `listen`, daemon-supervisor.ts:879): the exit cleanup passes it as
-    /// the unlink's expected identity, so a file REPLACED at the path
-    /// after this bind - an external sweep plus a successor's bind - is
-    /// never unlinked by this process. `None` until `run` binds (named
-    /// pipes keep `None`: there is no file to stat).
     bound_socket_identity: std::sync::Mutex<Option<socket::SocketIdentity>>,
-    /// The per-supervisor launch-probe budget override: `None` rides the
-    /// process-wide env seam (`PA_DAEMON_WORKER_CONNECT_TIMEOUT_MS`),
-    /// a pinned budget keeps a launch oracle's probe immediate without
-    /// mutating that env var (a set value would leak into every
-    /// parallel test's launch).
     worker_connect_budget: std::sync::Mutex<Option<Duration>>,
-    /// The durable session-binding table (the stale-active-id rebind
-    /// surface): every active id the supervisor has routed stays
-    /// addressable through its session's durable identity, so a client
-    /// holding a superseded id resolves to the session's current
-    /// resident instead of `Unknown active session`.
     pub(crate) session_bindings: crate::session_bindings::SessionBindingTable,
-    /// Per-session-file single-flight for opens (TS `openingWorkers`): a concurrent create
-    /// reuses the first one's worker instead of losing the runtime session lease.
     pub(crate) opening_files:
         std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Daemon-lifecycle telemetry (`daemon event` schema v1), resolved at
-    /// run start (None = opted out); never blocks supervision paths.
     telemetry: std::sync::Mutex<Option<pa_telemetry::TelemetryClient>>,
-    /// The frequent supervision events (attach/detach, worker exits and
-    /// restarts, overloads, saved-session listings), counted and sent as
-    /// one `daemon event` summary per window instead of one event each.
     daemon_event_counts: std::sync::Mutex<notes::DaemonEventCounts>,
     pub(crate) registry: SessionRegistry,
-    /// Worker outbound frames, with their client routing. The payload is shared (`Arc`):
-    /// a per-receiver deep `Value` clone would multiply the heap by the connection
-    /// count on every event.
     pub(crate) events: broadcast::Sender<(ClientRouting, std::sync::Arc<Value>)>,
-    /// Session-event subscribers: the send-time routing index (TS parity —
-    /// `handleWorkerFrame` evaluates the attached set in the same pass that
-    /// writes the socket). Broadcast-class events keep the ring above.
     pub(crate) session_subscribers: subscribers::SessionSubscribers,
-    /// Live client connections: connection id -> the connection's
-    /// effective client id (TS `this.clients` + `protocolClientId`).
     pub(crate) client_connections:
         std::sync::Mutex<std::collections::HashMap<String, Arc<std::sync::Mutex<String>>>>,
-    /// The supervisor's agent roster (classified entries; the roster arms
-    /// live in `supervisor_roster.rs`).
     pub(crate) roster: std::sync::Mutex<crate::agent_roster::AgentRoster>,
-    /// The last `roster_update` content published per agent id (the content-diff
-    /// guard): an unchanged row is dropped from the push.
     pub(crate) last_published_roster:
         std::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>,
-    /// In-flight registration-seed tasks: a `roster_subscribe` drains and awaits
-    /// them before building its snapshot, so a seeded row's push never overtakes
-    /// the answer.
     pub(crate) pending_registration_seeds: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
-    /// In-flight name reservations (TS `pendingSessionNames`): one per `[depth, parent, name]`
-    /// scope, shared by the rename ladder and the subagent spawn admission, so a concurrent
-    /// same-name rename or spawn fails the second caller.
     pub(crate) pending_session_names: std::sync::Mutex<std::collections::HashSet<String>>,
     pub(crate) shutting_down: AtomicBool,
-    /// Whether some path has taken ownership of the one terminal stop pass: exactly one
-    /// connection runs `begin_shutdown`, even if several clients notice the shutdown.
     shutdown_started: AtomicBool,
-    /// The connection that accepted the one terminal shutdown request: only it may
-    /// run the stop pass from its response-write or disconnect paths.
     shutdown_owner: std::sync::Mutex<Option<String>>,
-    /// The accept loop's exit flag: the loop must stay up until
-    /// [`Supervisor::begin_shutdown`] has stopped every resident worker — an
-    /// inbound connection must not fall it out mid-stop.
     accept_exit: AtomicBool,
-    /// Wakes the accept loop when [`Supervisor::begin_shutdown`] sets [`Self::accept_exit`]:
-    /// a socket blocking in `accept` must be interrupted by the completed shutdown.
     shutdown_notify: tokio::sync::Notify,
     log: paths::RotatingLog,
-    /// Memoized ledger over the default sessions dir (ledgers are per
-    /// sessions-dir families; another dir gets a fresh instance).
     rlm_ledger: tokio::sync::Mutex<Option<std::sync::Arc<crate::rlm_ledger::RlmSpawnLedger>>>,
     /// The usage ledger this supervisor alone writes, folded over the
     /// default sessions dir's spawn ledger.
     pub(crate) usage_ledger: Arc<crate::usage_ledger::UsageLedger>,
-    /// The update-prepare transaction: at most one per supervisor;
-    /// empty = `Serving`.
     update_prepare: PrepareCoordinator,
-    /// In-flight mutating-command counter feeding the prepare transaction's `Draining` wait.
     mutation_drain: MutationDrainLatch,
-    /// Timeout budget of the update flow (`PRIME_AGENT_UPDATE_*_MS`
-    /// overridable for CI).
     update_budget: UpdateTimeoutBudget,
-    /// The boot-time restore pass (spec §6): sweep + roster restore + scheduled-work
-    /// re-arm; read by the hello resume contract and the `update_restore_status` RPC.
     pub(crate) restore: crate::update_restore::RestoreProgress,
-    /// The session input-pause leases: pause id -> lease, the bookkeeping
-    /// behind `acquire`/`release_session_input_pause`.
     pub(crate) input_pauses: crate::input_pause_lease::SupervisorPauseTable,
-    /// The passive scheduled-jobs snapshot the catalog READ paths serve: the
-    /// session-artifacts tree scans once per generation instead of once per request;
-    /// daemon-owned mutations drop it through `invalidate_passive_catalog`.
     pub(crate) passive_catalog:
         std::sync::Mutex<Option<crate::scheduling_catalog::PassiveCatalogSnapshot>>,
-    /// One passive-catalog scan at a time: concurrent cold reads share one in-flight scan.
     pub(crate) passive_scan_gate: tokio::sync::Mutex<()>,
-    /// A stale refresh is already queued: readers that arrive while it runs share it.
     pub(crate) passive_scan_pending: std::sync::atomic::AtomicBool,
-    /// The passive snapshot's publish epoch: an invalidation claims a newer epoch, so a
-    /// scan that raced the invalidation cannot republish its pre-mutation rows as fresh.
     pub(crate) passive_catalog_epoch: std::sync::atomic::AtomicU64,
-    /// The terminal-compaction journal: durable record of compactions declared aborted
-    /// when the worker could not answer; feeds the replacement-worker create replay,
-    /// cleared by a landed `compaction_end`.
     pub(crate) compaction_journal:
         std::sync::Mutex<Option<crate::compaction_supervision::TerminalCompactionJournal>>,
-    /// The factory overview's live half: the last rows each resident
-    /// owner's kernel answered through the non-arming `peek` read, each
-    /// stamped with its read time, plus the live warnings that carry a
-    /// real read failure. The overview request SERVES this snapshot and
-    /// never awaits a kernel read; guarded per-owner background refreshes
-    /// update it, so one busy owner can neither stall the reply nor hold
-    /// another owner's refresh back — and rows older than two page poll
-    /// windows serve with the saved marker, never as unqualified live.
     pub(crate) factory_live: std::sync::Mutex<factory_overview::FactoryLiveCache>,
-    /// The overview's durable-record cache: the last projection of every
-    /// record file the catalog scan read, keyed by path with the file's
-    /// last-seen modification time (`factory_overview` owns the scan's
-    /// use). Each scan prunes entries for records it no longer projects,
-    /// so the cache holds exactly the records the page still lists.
     pub(crate) factory_records: std::sync::Arc<factory_overview::FactoryRecordsCache>,
 }
 
 impl Supervisor {
-    /// Build the supervisor: descriptor dir, persisted config, event channel, and log.
-    ///
     /// # Errors
-    ///
-    /// Returns an error when the descriptor dir, sessions dir, or config cannot be opened.
     pub fn new(options: SupervisorOptions) -> Result<Self> {
         let descriptor_dir =
             crate::descriptor::descriptor_dir(&options.agent_dir, &options.socket_path);
@@ -333,8 +231,6 @@ impl Supervisor {
         })
     }
 
-    /// Route fresh provider-catalog skipped-entry warnings into the supervisor's
-    /// rotating daemon log (`paths::daemon_log_path`).
     pub(crate) fn wire_catalog_warning_sink(&self) {
         let catalog_log = paths::RotatingLog::new(paths::daemon_log_path(
             &self.options.socket_path,
@@ -347,26 +243,10 @@ impl Supervisor {
         });
     }
 
-    /// Bind the client socket, adopt or relaunch persisted workers, serve.
-    ///
     /// # Errors
-    ///
-    /// Returns an error when the socket path cannot be prepared (already in use), the
-    /// socket cannot be bound, the recovery journal cannot be opened, or the accept loop
-    /// exhausts its give-up budget.
-    ///
     /// # Panics
-    ///
-    /// Panics when the telemetry mutex is poisoned (the holder panicked mid-lock).
     pub async fn run(self: Arc<Self>) -> Result<()> {
-        // Before any socket or worker exists: workers and their kernels
-        // inherit the raised limit.
         let open_file_limit = pa_core::platform::process::raise_open_file_limit();
-        // Daemon telemetry: same env/settings posture as the sessions
-        // (the supervisor is the `daemon` execution mode). Only an
-        // environment opt-out skips the client: a settings opt-out is the
-        // client's live switch, so `/telemetry on` resumes without a
-        // daemon restart.
         {
             let settings = pa_core::settings::SettingsManager::create(
                 std::env::current_dir().unwrap_or_default(),
@@ -380,19 +260,11 @@ impl Supervisor {
                 pa_core::session_engine::telemetry::build_client(&settings, &self.options.agent_dir)
             });
         }
-        // Live model catalog (both fetch layers): the supervisor keeps the disk caches warm
-        // for every worker it spawns — startup refresh plus the hourly loop, fire-and-forget.
-        // Detached supervisors discard stderr, so route fresh-fetch skip summaries into the
-        // rotating daemon log before the startup and hourly refreshes fire.
         self.wire_catalog_warning_sink();
         let _ = pa_core::models::startup_refresh(&self.options.agent_dir);
         pa_core::models::spawn_hourly_refresh(&self.options.agent_dir);
-        // The plugins service catalog's keep-warm (the `/mcp` view's remote catalog): same
-        // cadence — startup refresh plus the hourly loop, failures keep the last-good cache.
         pa_core::mcp::startup_plugins_refresh(&self.options.agent_dir);
         pa_core::mcp::spawn_hourly_plugins_refresh(&self.options.agent_dir);
-        // Adoption telemetry: one `daemon event` (kind `catalog_refresh`) when the startup
-        // refresh settles — the served model count, primitives only.
         {
             let supervisor = Arc::clone(&self);
             tokio::spawn(async move {
@@ -406,8 +278,6 @@ impl Supervisor {
                 supervisor.note_catalog_refresh(count);
             });
         }
-        // The first open's family walk reads the spawn ledger: replay it
-        // while that open's worker launches, not on its reply path.
         {
             let supervisor = Arc::clone(&self);
             tokio::spawn(async move {
@@ -426,11 +296,6 @@ impl Supervisor {
                 )
             })?;
         socket::bind_capture_gap().await;
-        // Capture the bound file's identity before anything can replace
-        // it (TS daemon-supervisor.ts:879, between `listen` and
-        // `restrictDaemonSocketPath`): the exit cleanup below compares
-        // against THIS value, never a fresh read, so a successor's file
-        // at the same path survives this supervisor's exit.
         *self.bound_socket_identity.lock().unwrap() =
             socket::socket_identity(&self.options.socket_path);
         socket::restrict_socket_path(&self.options.socket_path);
@@ -514,21 +379,6 @@ impl Supervisor {
             });
         }
 
-        // Warm the passive scheduled-jobs snapshot (the input-latency
-        // lane): the first selector-less `heartbeats_list`/`cron_list`
-        // after boot would otherwise scan the whole session-artifacts tree
-        // inline while the interactive client's open waits on it. The scan
-        // waits out the boot's adopt pass first (the pre-bar review's
-        // race finding): the scan's live-worker filter consults the
-        // registry, so a scan that raced the adopt pass would cache the
-        // just-adopted worker's artifacts as a passive row and serve the
-        // stale row for the snapshot's whole refresh window — adoption
-        // never invalidates the catalog. After the signal (a plain
-        // startup's adopt pass is ms-scale) the scan still lands well
-        // before the first client read; every invalidation and refresh
-        // rule is unchanged. The signal is fail-open: an adopt pass that
-        // died without signaling still warms (a degraded boot keeps the
-        // pre-warmup cold-read behavior, never a colder one).
         {
             let supervisor = Arc::clone(&self);
             let mut adopted = adoption_signal;
@@ -538,9 +388,6 @@ impl Supervisor {
             });
         }
 
-        // Journals without verifiable ownership and flat TS update status
-        // records stay intact: a missing descriptor or a dead coordinator
-        // does not prove that no worker or waiting caller still needs them.
         {
             let supervisor = Arc::clone(&self);
             tokio::task::spawn_blocking(move || {
@@ -559,8 +406,6 @@ impl Supervisor {
             });
         }
 
-        // Update-prepare watchdog: aborts deadline- or self-expiry-breached
-        // prepare transactions even when no command arrives to re-check.
         {
             let supervisor = Arc::clone(&self);
             tokio::spawn(async move {
@@ -582,18 +427,12 @@ impl Supervisor {
     }
 }
 
-/// One outbound client-socket line: a JSON value the connection serializes, or the
-/// pre-serialized bytes of a relayed worker response.
 pub(crate) enum Outbound {
     Line(Value),
     Raw(Vec<u8>),
 }
 
-/// Entry point for the supervisor process.
-///
 /// # Errors
-///
-/// Returns an error when the supervisor cannot start or its serve loop fails.
 pub async fn run_supervisor(options: SupervisorOptions) -> Result<()> {
     let supervisor = Arc::new(Supervisor::new(options)?);
     supervisor.run().await

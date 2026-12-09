@@ -1,7 +1,3 @@
-//! The run page's session surface: the page open (the machines page's
-//! run rows), the view's key loop, the refresh cadence, and the daemon
-//! `factory_activity` lane the page's actions ride.
-
 use std::time::Duration;
 
 use anyhow::Result;
@@ -19,11 +15,6 @@ use crate::interactive::{SelectionOrigin, SessionPanel, SessionSelection};
 use crate::session_ui::{picker_viewport_rows, UI_REQUEST_TIMEOUT_MS};
 use crate::subagents::{descendant_entries_with_depth, SessionIdentity};
 
-/// One background factory refresh's delivery: the session the request
-/// asked about (a late reply from a previous session never repaints the
-/// newly attached one), the epoch it was issued under (an older response
-/// never overwrites a newer snapshot), and the graph list (or the error
-/// that replaced it).
 pub(crate) enum FactoryUpdate {
     Snapshot {
         session: String,
@@ -40,18 +31,12 @@ pub(crate) enum FactoryUpdate {
         message: String,
         tone: crate::agents_view::StatusTone,
     },
-    /// One `node` action reply (the node view's document): the run and
-    /// state it answers, the request epoch that rejects older selector
-    /// replies, and the reply payload or its request error.
     Node {
         run_id: String,
         state_id: String,
         request_epoch: u64,
         result: Result<Value, String>,
     },
-    /// The node view's template-files fetch (the machine's `library`
-    /// payload): the run and state whose node view is open, and the
-    /// payload (or its independent files-fetch error).
     NodeFiles {
         session: String,
         run_id: String,
@@ -61,9 +46,6 @@ pub(crate) enum FactoryUpdate {
 }
 
 impl super::SessionUi {
-    /// Whether the daemon advertises the factory lane (older daemons never
-    /// see the command): the open and every refresh tick key on the same
-    /// gate, so an unsupported daemon spends no wakeups.
     pub(crate) fn factory_activity_supported(&self) -> bool {
         self.client
             .hello()
@@ -75,12 +57,6 @@ impl super::SessionUi {
             })
     }
 
-    /// Open the run page (the machines page's run rows, and a return from
-    /// a state's child session), on `row` when given. The keypress never
-    /// waits on the daemon (the heartbeats/bash page pattern): the poll
-    /// cycle's cached graph mounts at once and the refresh cadence keeps
-    /// it current; a daemon without the lane reports exactly that instead
-    /// of mounting nothing silently.
     pub(crate) fn open_factory_runs(&mut self, view: &mut AgentView, row: Option<FactoryRow>) {
         if !self.factory_activity_supported() {
             self.note(
@@ -89,12 +65,7 @@ impl super::SessionUi {
             );
             return;
         }
-        // The mounted view belongs to this durable session: a later
-        // rebind fold keeps it only across the SAME session's reattach.
         self.factory_view_session = Some(self.session_id.clone());
-        // The mount holds the fold's malformed-reply contract: a cached
-        // malformed lane mounts with its error line, never as a silent
-        // fake empty state waiting for the first fold.
         // The run page sits over the machines page it opens from, so its close returns there.
         let run = FactoryView::from_reply(
             &self.factory_graph,
@@ -114,11 +85,6 @@ impl super::SessionUi {
         self.spawn_factory_refresh();
     }
 
-    /// Open the node view on one state: mount the (loading) view and
-    /// fetch the node document (the realized prompt, the inputs, the
-    /// answer, the instance list) through the `node` action. The
-    /// selectors pick one instance when the walk moves (`entry` +
-    /// `instance`, both or neither).
     pub(crate) fn open_factory_node(
         &mut self,
         view: &mut AgentView,
@@ -138,9 +104,6 @@ impl super::SessionUi {
         let request_epoch = self.factory_node_epoch;
         let mut fetch_files = false;
         let mut spec_id = None;
-        // Whether the focused run is listed with no spec id: only then is
-        // there no machine to read files from (a run the cache does not
-        // list yet keeps the fetch for a later refresh).
         let mut listed_without_spec = false;
         if let Some(factory_view) = view.run_page_mut() {
             let new_mount = !factory_view
@@ -157,8 +120,6 @@ impl super::SessionUi {
                 .as_ref()
                 .is_some_and(|node| node.wants_files(&self.active_session_id));
             if fetch_files {
-                // The machine's spec id rides the focused run: the node's
-                // template files fetch (the library payload) needs it.
                 let focused = factory_view.focused_run();
                 listed_without_spec = focused.is_some_and(|run| run.spec_id.is_empty());
                 spec_id = focused
@@ -184,8 +145,6 @@ impl super::SessionUi {
         let run_id = run_id.to_string();
         let state_id = state_id.to_string();
         let tx = self.factory_updates.clone();
-        // The files fetch's own copies (the node fetch's spawn below
-        // moves the originals).
         let files_run_id = run_id.clone();
         let files_state_id = state_id.clone();
         tokio::spawn(async move {
@@ -219,9 +178,6 @@ impl super::SessionUi {
                 result,
             });
         });
-        // The node's template files (the machine's library payload) are
-        // fetched until a snapshot lands; this also retries a request lost
-        // when a same-session reattach replaced its active worker.
         if let Some(spec_id) = spec_id.filter(|_| fetch_files) {
             let client = self.client.clone();
             let session = self.active_session_id.clone();
@@ -238,9 +194,6 @@ impl super::SessionUi {
                     timeout_ms: None,
                     rest: Map::default(),
                 };
-                // The read may boot the session's kernel, which can outlast
-                // the UI request bound; it runs off the key loop, so it takes
-                // the long-running class like the machines page's drill-in.
                 let result = client
                     .request_ok_with_timeout(
                         request,
@@ -259,10 +212,6 @@ impl super::SessionUi {
         self.dirty = true;
     }
 
-    /// One key press while the view is open: the view resolves the key;
-    /// Open hands off to the child's session, the run stop/resume ride the
-    /// daemon lane and the child stop rides `cancel_rlm_child` (bounded,
-    /// with the outcome reported), and Close closes.
     pub(crate) async fn handle_factory_view_key(
         &mut self,
         key: crossterm::event::KeyEvent,
@@ -283,8 +232,6 @@ impl super::SessionUi {
             Some(FactoryViewAction::Close) => {
                 self.factory_selected_run = None;
                 self.factory_view_session = None;
-                // The run page opened from the machines page closes back
-                // to it; the machines page's own close leaves.
                 match view.overlay.take() {
                     Some(Overlay::Factory {
                         page: Some(page), ..
@@ -330,8 +277,6 @@ impl super::SessionUi {
             self.pending_selection_origin = Some(SelectionOrigin {
                 panel: SessionPanel::FactoryRuns {
                     row: view.run_page().and_then(FactoryView::selected_row).cloned(),
-                    // A jump from the node view returns to the node view,
-                    // on the instance it jumped from.
                     node: view
                         .run_page()
                         .and_then(|factory_view| factory_view.node.as_ref())
@@ -348,11 +293,6 @@ impl super::SessionUi {
         self.dirty = true;
     }
 
-    /// Stop a state's running child through the agents view's stop
-    /// (`cancel_rlm_child` on this session, its parent). The kernel
-    /// treats the cancel as a failed attempt under the state's retries
-    /// and failure policy. Success toasts; a no-effect or failed stop
-    /// lands on the page's error line.
     fn stop_factory_child(&mut self, child_id: String, label: String) {
         let action = crate::agents_view::DeleteAction::StopSubagent {
             active_session_id: self.active_session_id.clone(),
@@ -383,9 +323,6 @@ impl super::SessionUi {
         });
     }
 
-    /// One orchestration action (stop/resume): bounded request, the
-    /// outcome reported on the view's error line, then an immediate
-    /// refresh (the state change repaints without waiting a full cycle).
     async fn factory_control(
         &mut self,
         view: &mut AgentView,
@@ -408,10 +345,6 @@ impl super::SessionUi {
             .await
         {
             Ok(data) => {
-                // The reply's state is daemon-provided text painted by
-                // the toast, so it scrubs (`scrub_controls`, the factory
-                // view's parse-seam rule): a control byte can never ride
-                // the toast to the terminal.
                 let state = data
                     .get("state")
                     .and_then(Value::as_str)
@@ -430,23 +363,6 @@ impl super::SessionUi {
         Ok(())
     }
 
-    /// The session's live factory-run count, the `/factory off` lifecycle
-    /// guard's read: the same lane request and the same liveness rule the
-    /// dock's count reads (`is_live` — a live state, or children still in
-    /// flight), so the refusal names exactly what the dock shows. The
-    /// request rides regardless of the hello's advertisement: a client
-    /// started before `/factory on` keeps its unadvertised hello, but the
-    /// kernel gate reads the settings live, so runs started after the
-    /// toggle are live in that same client — the guard must see them.
-    /// `Some(0)` also answers the kernel-not-running refusal: the lane
-    /// never builds a kernel, and the kernel owns its run registry in
-    /// memory, so a session without a kernel cannot host live runs — a
-    /// definitive zero, never an unreadable count (the lane answers the
-    /// same refusal until some other action boots the kernel, so leaving
-    /// it unreadable would pin the lane-advertised client's off behind a
-    /// retry that never resolves). `None` when the count cannot be read:
-    /// the request failed (an older daemon answers the unknown command
-    /// with a failure), or the reply is not the runs list.
     pub(crate) async fn live_factory_runs(&mut self) -> Option<usize> {
         let reply = match self
             .bounded_request(
@@ -464,14 +380,9 @@ impl super::SessionUi {
             .await
         {
             Ok(reply) => reply,
-            // The no-kernel class: the count is exactly zero (nothing
-            // can host live runs), so the guard proceeds.
             Err(error) if crate::daemon_client::is_kernel_not_running(&error) => {
                 return Some(0);
             }
-            // Every other failure class stays unreadable: a timed-out or
-            // malformed lane reply cannot prove zero live runs, and the
-            // lane-advertised client fails closed on it.
             Err(_) => return None,
         };
         if !factory_reply_lists_runs(&reply) {
@@ -480,19 +391,6 @@ impl super::SessionUi {
         Some(live_run_count(&reply))
     }
 
-    /// The refresh cadence (the run's collect cycle): a bounded watch on
-    /// the selected run — the kernel returns as soon as it changed —
-    /// then the full graph list. The cycle runs on the bash poll's
-    /// always-on 2-second cadence (the dock's factory count stays live
-    /// while the page is closed); an open page adds its selected run's
-    /// watch ahead of the graph. At most one refresh runs in flight with
-    /// one queued trailing refresh (the heartbeat refresh's
-    /// serialization): a tick that fires while the watch/graph pair is
-    /// still in flight queues behind it instead of minting a newer epoch
-    /// the in-flight reply could never match (the watch alone can span a
-    /// whole tick, so overlapping cycles would leave the view
-    /// permanently stale). Every request stamps the epoch it was issued
-    /// under, and only the latest issued request's response lands.
     pub(crate) fn spawn_factory_refresh(&mut self) {
         if !self.factory_activity_supported() {
             return;
@@ -509,12 +407,6 @@ impl super::SessionUi {
         let selected_run = self.factory_selected_run.clone();
         let tx = self.factory_updates.clone();
         tokio::spawn(async move {
-            // The watch first: the selected run's change wakes the refresh
-            // at the run's own pace instead of a fixed poll interval; a
-            // failed or unsupported watch degrades to the plain cadence.
-            // The whole cycle sits inside the shared request bound so the
-            // refresh slot always frees (a hung request must never pin
-            // the cadence), exactly like the heartbeat refresh.
             let cycle = async {
                 if let Some(run_id) = selected_run {
                     let _ = client
@@ -570,12 +462,6 @@ impl super::SessionUi {
         });
     }
 
-    /// The fold's cache decision (the Cursor review finding: a malformed
-    /// batch used to clobber the dock's cached reply anyway): a
-    /// well-formed batch replaces the cache and parses; a malformed one
-    /// keeps the last good reply, so the dock's live-run count and a
-    /// later remount never paint a fake empty state (the malformed
-    /// contract the view's mount already carries).
     fn fold_factory_reply(
         cache: &mut Value,
         incoming: Value,
@@ -588,17 +474,6 @@ impl super::SessionUi {
         Some(runs)
     }
 
-    /// Fold one refresh delivery into the session: the dock's count
-    /// cache always absorbs the snapshot, the open view applies it, and
-    /// a stale epoch (a newer request already landed) or a foreign
-    /// session drops. The refresh slot frees whether the response
-    /// landed, failed, or timed out, and a tick's queued refresh runs
-    /// next (the heartbeat fold's shape). The changed markers land with
-    /// the snapshot (the repaint hysteresis — only a notice-worthy
-    /// run-shape change repaints the diagram). A reply without the
-    /// runs list is a malformed lane, not zero runs: the open view
-    /// reports it on its error line instead of painting a fake empty
-    /// state (the emptiness the view shows is real).
     pub(crate) fn apply_factory_update(&mut self, update: FactoryUpdate, view: &mut AgentView) {
         let update = match update {
             // The epoch alone names a node request: it is unique per session UI, and a
@@ -656,8 +531,6 @@ impl super::SessionUi {
                 message,
             } => (session, epoch, Err(message)),
             FactoryUpdate::Node { .. } | FactoryUpdate::NodeFiles { .. } => {
-                // Handled above (the node documents' early return); the
-                // arm exists so this match stays exhaustive.
                 return;
             }
             FactoryUpdate::ChildStop {
@@ -683,8 +556,6 @@ impl super::SessionUi {
                 return;
             }
         };
-        // Only refresh deliveries release the refresh slot; child-stop
-        // results are independent of any snapshot currently in flight.
         self.factory_refresh_in_flight = false;
         let queued = std::mem::take(&mut self.factory_refresh_queued);
         if session != self.active_session_id || epoch != self.factory_list_epoch {
@@ -696,14 +567,6 @@ impl super::SessionUi {
         match payload {
             Ok(data) => match Self::fold_factory_reply(&mut self.factory_graph, data) {
                 Some(runs) => {
-                    // The scoped graph feeds the local run detail and
-                    // the dock; the machines page reads the same cache
-                    // only through its own seams (the mount seed's
-                    // merge, the overview fold's uncarried-row fill, and
-                    // the version-skew fallback's rows), never through this
-                    // fold — this seam never repaints the page (a late
-                    // scoped graph must not erase the all-session rows
-                    // with the attached session's own list).
                     if let Some(factory_view) = view.run_page_mut() {
                         factory_view.set_error(None);
                         factory_view.apply_runs(runs);
@@ -746,9 +609,6 @@ impl super::SessionUi {
         }
     }
 
-    /// Record the view's selected run id (the watch target for the next
-    /// refresh tick): the view owns the selection, the session UI owns
-    /// the spawned refresh.
     pub(crate) fn sync_factory_selection(&mut self, view: &AgentView) {
         self.factory_selected_run = view
             .run_page()
@@ -758,10 +618,6 @@ impl super::SessionUi {
     }
 }
 
-/// How a factory child opens: its roster row among this session's DIRECT
-/// children (child ids are only unique among siblings), opened like an
-/// agents-view row ([`SessionSelection::open_summary`], with the row's
-/// `rlmDepth`).
 fn factory_child_selection(
     roster: &[Value],
     session: &SessionIdentity,
@@ -785,10 +641,6 @@ mod fold_tests {
     use super::{factory_child_selection, SessionIdentity, SessionSelection};
     use serde_json::json;
 
-    /// A factory child opens through the roster: among this session's
-    /// direct children, a live runtime attaches and a saved-only child
-    /// resumes its file, each with its row's depth; a deeper descendant reusing the id (child ids
-    /// are only unique among siblings) and an unknown id resolve nothing.
     #[test]
     fn a_factory_child_resolves_to_attach_or_resume_via_the_roster() {
         let child = |agent: &str, child_id: &str, parent: &str, extra: serde_json::Value| {
@@ -831,10 +683,6 @@ mod fold_tests {
         assert_eq!(factory_child_selection(&roster, &root, "missing"), None);
     }
 
-    /// The malformed fold keeps the dock's cached reply (the Cursor
-    /// review finding): a bad batch never replaces the last good reply,
-    /// so the dock's live-run count and a later remount keep reading it
-    /// instead of painting a fake empty state.
     #[test]
     fn a_malformed_batch_never_replaces_the_cached_reply() {
         let mut cache = json!({"runs": [{"runId": "r1", "machine": {}}]});
@@ -847,7 +695,6 @@ mod fold_tests {
             cache["runs"][0]["runId"], "r1",
             "the last good reply survives the malformed fold"
         );
-        // ...and a well-formed batch replaces the cache and parses.
         let taken = SessionUi::fold_factory_reply(
             &mut cache,
             json!({"runs": [{"runId": "r2", "machine": {}}]}),

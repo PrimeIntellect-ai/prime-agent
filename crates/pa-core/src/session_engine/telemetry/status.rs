@@ -1,24 +1,13 @@
-//! The telemetry on/off switch and its explanation: one resolution shared by
-//! the live client switch, the CLI opt-out check, `/telemetry`, and
-//! `prime-agent telemetry`.
-
 use std::path::Path;
 
 use pa_telemetry::parse_bool_override;
 
 use crate::settings::SettingsManager;
 
-/// What decides whether telemetry is on, in precedence order (TS
-/// `isTelemetryEnabled`): `PI_OFFLINE` / `DO_NOT_TRACK` force off,
-/// `PRIME_AGENT_TELEMETRY` forces either way, then settings
-/// `telemetry.enabled`, then the default (on).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TelemetrySwitch {
-    /// Nothing set: on.
     Default,
-    /// Settings `telemetry.enabled` (any scope false turns it off).
     Settings(bool),
-    /// An environment variable decides.
     Env { var: &'static str, enabled: bool },
 }
 
@@ -31,7 +20,6 @@ impl TelemetrySwitch {
         }
     }
 
-    /// Why it is on or off, in plain words.
     #[must_use]
     pub fn reason(self) -> String {
         match self {
@@ -51,7 +39,6 @@ impl TelemetrySwitch {
     }
 }
 
-/// Resolve the switch from the environment and `settings`.
 #[must_use]
 pub fn telemetry_switch(settings: &SettingsManager) -> TelemetrySwitch {
     switch_from(
@@ -60,9 +47,6 @@ pub fn telemetry_switch(settings: &SettingsManager) -> TelemetrySwitch {
     )
 }
 
-/// Whether the process environment (`PI_OFFLINE`, `DO_NOT_TRACK`, or
-/// `PRIME_AGENT_TELEMETRY=0`) enforces telemetry opt-out for this invocation.
-/// Never consults `settings.json`, so settings-only opt-out stays dynamic.
 #[must_use]
 pub fn env_telemetry_disabled() -> bool {
     matches!(
@@ -94,15 +78,11 @@ fn switch_from(env: impl Fn(&str) -> Option<String>, setting: Option<bool>) -> T
     setting.map_or(TelemetrySwitch::Default, TelemetrySwitch::Settings)
 }
 
-/// Where events go: the platform endpoint in release builds, nowhere in
-/// debug builds (every `cargo test` and dev run), so tests and local
-/// development never reach production analytics.
 #[must_use]
 pub fn telemetry_endpoint() -> Option<&'static str> {
     (!cfg!(debug_assertions)).then_some(pa_telemetry::ANALYTICS_ENDPOINT)
 }
 
-/// The `status` report: state and why, the endpoint, the installation id.
 #[must_use]
 pub fn telemetry_status_text(settings: &SettingsManager, agent_dir: &Path) -> String {
     let switch = telemetry_switch(settings);
@@ -116,12 +96,6 @@ pub fn telemetry_status_text(settings: &SettingsManager, agent_dir: &Path) -> St
     )
 }
 
-/// Persist `telemetry.enabled` (the TS key: global `settings.json`
-/// `{"telemetry": {"enabled": <bool>}}`) and report the result. Running
-/// clients pick the change up at their next delivery pass. When something
-/// else still decides (an environment variable, a project setting), the
-/// report says so instead of claiming the requested state.
-///
 /// # Errors
 ///
 /// Returns an error when the global settings file cannot be written, or
@@ -133,12 +107,6 @@ pub fn set_telemetry_enabled_text(
     agent_dir: &Path,
     enabled: bool,
 ) -> anyhow::Result<String> {
-    // The opt-out is the settings write itself and cannot fail on
-    // telemetry state: the recording seams re-check the live switch at
-    // turn boundaries and the client drops every queued event while the
-    // switch is off, which covers the off period without a persisted
-    // epoch — so the command never touches (and never mints) the
-    // install-id state.
     settings.set_telemetry_enabled(enabled)?;
     let switch = telemetry_switch(&settings.reopen());
     let requested = if enabled { "on" } else { "off" };
@@ -209,7 +177,6 @@ mod tests {
             switch_from(env(&[("PRIME_AGENT_TELEMETRY", "0")]), None).reason(),
             "forced off by PRIME_AGENT_TELEMETRY=0"
         );
-        // Falsy DO_NOT_TRACK is no override.
         assert_eq!(
             switch_from(env(&[("DO_NOT_TRACK", "0")]), None),
             TelemetrySwitch::Default

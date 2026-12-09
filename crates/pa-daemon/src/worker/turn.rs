@@ -1,5 +1,3 @@
-//! One agent turn: the runner that admits queued input, drives the
-//! engine, and settles the result.
 use super::{
     checkpoint_queue_recovery, compact_action_label, consume_shown_inbox_items_locked,
     create_daemon_event_meta, deliver_inbox_arrival_row_for_route_locked,
@@ -15,8 +13,6 @@ use std::sync::{Arc, Mutex};
 pub(super) struct TurnRunner {
     pub(crate) core: Arc<Mutex<SessionCore>>,
     pub(super) input_pauses: crate::session_input_pause::InputPauseTable,
-    /// The prompt-admission registry: an admitted prompt clears when its
-    /// turn settles.
     pub(super) prompt_admissions: crate::prompt_admission::WorkerAdmissions,
     pub(super) work_notify: Arc<super::WorkNotify>,
     pub(super) idle_notify: Arc<Notify>,
@@ -68,13 +64,9 @@ impl TurnRunner {
                 let mut core = self.core.lock().unwrap();
                 if core.shutdown_requested {
                     drop(core);
-                    // The shutdown handler waits on the idle notify before
-                    // disposing the kernel; the runner's last chance to fire it.
                     self.idle_notify.notify_waiters();
                     return;
                 }
-                // A cleared suspension alone must not admit: a manual
-                // compaction is a busy state the resume sites do NOT clear.
                 if core.queued_input_parked(&self.input_pauses) {
                     core.busy = false;
                     None
@@ -98,10 +90,6 @@ impl TurnRunner {
                 }
             };
             if let Some((lane, items)) = item {
-                // No pickup checkpoint: admission recorded its busy evidence; the
-                // settle's `turn_end` verdict parks the session later. The item leaves
-                // the queue projection BEFORE its turn starts (a stale row would
-                // reject a browse edit).
                 let visible_index = items.iter().position(|item| item.queue_visible);
                 let anchor = visible_index.map(|index| &items[index]);
                 {
@@ -265,20 +253,6 @@ impl TurnRunner {
         }
     }
 
-    /// The idle-eviction window for an unowned session (TS's
-    /// `idleEvictionMinutes` consumer, worker-side; TS `canEvictWorker`
-    /// reaches roots and children alike): `Some(remaining)` when the
-    /// park state holds (unattached, not compacting, not shutting down,
-    /// no live background bash, no queued input in the lanes — TS
-    /// `isSessionActive`'s pending-prompt-admissions arm) and the
-    /// setting is a live threshold; `None` otherwise (attached
-    /// sessions, `"off"`, and any state the engine gates would reject
-    /// stay parked without a timer). The client-owned refusal is
-    /// supervisor-side (the descriptor's `ownerClientId`). The engine gate
-    /// (`SessionEngine::can_passivate_worker`) is re-checked at the fire
-    /// inside [`Self::maybe_request_idle_passivation`] — the
-    /// fresh-snapshot fence — so this window only decides whether to
-    /// arm.
     pub(super) fn idle_passivation_window(&self) -> Option<std::time::Duration> {
         let (attached, compacting, shutdown, queued, last_activity, cwd) = {
             let core = self.core.lock().unwrap();
@@ -286,13 +260,9 @@ impl TurnRunner {
                 core.attached_client_ids.is_empty(),
                 core.compacting,
                 core.shutdown_requested,
-                // Queued work lives only on this resident worker, so
-                // the passivation must never discard it.
                 !core.steering.is_empty()
                     || !core.follow_up.is_empty()
                     || !core.pending_next_turn.is_empty()
-                    // A paused pump or an input pause keeps the session resident:
-                    // a revival starts un-suspended and would accept a post-abort prompt.
                     || core.queued_input_suspended
                     || self.input_pauses.paused(),
                 core.last_activity_ms,
@@ -302,8 +272,6 @@ impl TurnRunner {
         if !attached || compacting || shutdown || queued {
             return None;
         }
-        // A live background bash keeps the worker resident (a snapshot
-        // cannot resurrect a live process).
         if self.user_bash.is_running() {
             return None;
         }
@@ -321,8 +289,6 @@ impl TurnRunner {
         ))
     }
 
-    /// Re-check the gates on a fresh snapshot, then ask the supervisor
-    /// for the graceful stop. A failed request leaves the worker resident.
     pub(super) async fn maybe_request_idle_passivation(&self) {
         let (attached, compacting, shutdown, queued, last_activity, cwd) = {
             let core = self.core.lock().unwrap();
@@ -339,8 +305,6 @@ impl TurnRunner {
                 core.cwd.clone(),
             )
         };
-        // Any state change since the window armed cancels the
-        // passivation.
         if !attached || compacting || shutdown || queued {
             return;
         }
@@ -353,27 +317,12 @@ impl TurnRunner {
             pa_core::settings::IdleEviction::Off => return,
             pa_core::settings::IdleEviction::Minutes(minutes) => minutes,
         };
-        // The idle threshold still holds on the fresh clock.
         if crate::util::now_ms().saturating_sub(last_activity) < minutes.saturating_mul(60_000) {
             return;
         }
-        // The engine gate's one definition lives with the engine
-        // (`SessionEngine::can_passivate_worker`); a failing worker stays resident.
         if !self.engine.can_passivate_worker().await {
             return;
         }
-        // The post-await revalidation (the fresh bots' race findings):
-        // the engine gate's await opened a window - a bash admitted, a
-        // prompt parked in a lane, a replay prefix restored, a manual
-        // compaction started, a CLIENT ATTACHED, or the worker's own
-        // graceful SHUTDOWN starting during it must all cancel the stop
-        // (the shutdown would cancel the compaction and disconnect the
-        // new client; a stop ask under a running shutdown races the
-        // worker's own exit). The shutdown arm is stricter than TS:
-        // daemon-mode.ts `passivateSession` checks `shuttingDown` only
-        // BEFORE its fresh-snapshot await, not after it. The bash that
-        // started in the window keeps the worker resident exactly like
-        // the pre-gate check.
         {
             let core = self.core.lock().unwrap();
             if core.compacting
@@ -398,8 +347,6 @@ impl TurnRunner {
             "workerToken": self.passivation.worker_token,
             "idleMinutes": minutes,
         });
-        // The timeout only bounds the ask, not the stop: the supervisor's
-        // stop path runs the routed shutdown back into this worker.
         let _ = self
             .passivation
             .link
@@ -407,17 +354,10 @@ impl TurnRunner {
             .await;
     }
 
-    /// Push a roster delta after a busy flip, so subscribed clients see
-    /// live status; the queue's consumer coalesces any racing flush.
     pub(crate) fn push_roster_delta(&self) {
         self.roster_pushes.push();
     }
 
-    /// The run's `agent_start`, tagged with its anchor row: the client's
-    /// own admission id for an admitted prompt, or `continuation` for a row
-    /// that continues the session's own work. An inbox wake (arrival or
-    /// reminder) while the inbox holds an agent message brings a new
-    /// delivery, so it is no continuation.
     fn agent_start_frame(&self, first: &QueuedItem) -> Value {
         let mut frame = json!({ "type": "agent_start" });
         let inbox = self
@@ -439,8 +379,6 @@ impl TurnRunner {
         frame
     }
 
-    /// One delivery: the first item anchors the turn and the rest ride
-    /// as co-delivered user rows of the same run.
     pub(super) async fn run_turn(
         &self,
         engine: std::sync::Arc<dyn SessionEngine>,
@@ -453,7 +391,6 @@ impl TurnRunner {
         let agent_start = self.agent_start_frame(first);
         self.emit_turn_event(agent_start.clone());
         self.emit_turn_event(json!({ "type": "turn_start" }));
-        // The pane reporter's run boundary (TS `agent_start`): working.
         self.herdr.lock().unwrap().run_started();
         engine.on_turn_start();
 
@@ -506,8 +443,6 @@ impl TurnRunner {
         let turn_coalescer = Arc::clone(&coalescer);
         let herdr = std::sync::Arc::clone(&self.herdr);
         let agent_dir = crate::paths::agent_dir().unwrap_or_default();
-        // Own engine clone, fenced on the session identity it serviced:
-        // a branch move or replacement swaps the store mid-review.
         let review_engine = std::sync::Arc::clone(&engine);
         let settle_engine = std::sync::Arc::clone(&engine);
         let review_session_id = {
@@ -681,24 +616,9 @@ impl TurnRunner {
                     }
                     _ => {}
                 }
-                // The pane reporter's engine boundaries (the TS
-                // `agent_start` / `agent_end` hooks and the auto-retry
-                // hold): a run start or a retry keeps the pane working,
-                // and the run's end settles it — an error end holds
-                // working through the retry grace first, a queued-work
-                // end debounces the idle. A run whose `agent_end` the
-                // abort gate swallowed above never reaches here, so the
-                // pane keeps its last state exactly like the TS detached
-                // run.
                 match &event {
                     EngineEvent::AgentStart => {
                         herdr.lock().unwrap().run_started();
-                        // A later run in the same turn (the retry, the
-                        // continuation) re-opens its own end: the settle
-                        // fallback keys on the flag, so a run start must
-                        // clear it or an end-swallowed abort of the
-                        // LATER run would skip the settle and strand the
-                        // pane working.
                         herdr_run_end_seen.store(false, std::sync::atomic::Ordering::SeqCst);
                     }
                     EngineEvent::AgentEnd { messages, .. } => {
@@ -710,19 +630,10 @@ impl TurnRunner {
                     }
                     EngineEvent::AutoRetryStart { .. } => {
                         herdr.lock().unwrap().retry_started();
-                        // The retry re-runs the turn body: its end (when
-                        // the abort gate lets it through) re-sets the
-                        // flag; clearing here lets a swallowed retry end
-                        // still settle at the turn's close.
                         herdr_run_end_seen.store(false, std::sync::atomic::Ordering::SeqCst);
                     }
                     _ => {}
                 }
-                // The engine cuts its in-memory entries; its
-                // `firstKeptEntryId` never matches this store's file ids,
-                // so a verbatim copy retains nothing on the durable read.
-                // Re-pin the boundary to the durable cut (TS: one store,
-                // ids match by construction) before persist + broadcast.
                 if let EngineEvent::Compaction {
                     ref mut entry,
                     event: ref mut payload,
@@ -770,7 +681,6 @@ impl TurnRunner {
                             return false;
                         }
                     }
-                    // A `message` entry per row (TS's appendMessage path).
                     EngineEvent::UserMessage(message)
                     | EngineEvent::AssistantMessage(message)
                     | EngineEvent::ToolResultMessage(message) => {
@@ -778,11 +688,6 @@ impl TurnRunner {
                             let _ = store.persist_entry("message", json!({ "message": message }));
                         }
                     }
-                    // The in-flight tool-call set, updated under the same core lock
-                    // the frames sequence under: the roster feed never reads a
-                    // half-applied transition. The session's tool counter bumps
-                    // with the same set, so the summary a roster push composes
-                    // from this event already carries it.
                     EngineEvent::ToolExecutionStart { tool_call_id, .. } => {
                         core.running_tool_calls.insert(tool_call_id.clone());
                         core.tool_use_count += 1;
@@ -804,8 +709,6 @@ impl TurnRunner {
                         }
                     }
                     EngineEvent::Compaction { entry, .. } => {
-                        // A skipped compaction carries a null entry:
-                        // publish the event, never persist it.
                         if let Some(store) = core.store.as_mut().filter(|_| !entry.is_null()) {
                             let persist_started = std::time::Instant::now();
                             let _ = store.persist_entry("compaction", entry.clone());
@@ -817,7 +720,6 @@ impl TurnRunner {
                             );
                         }
                     }
-                    // The durable mirror of a goal-state change: each row is the new state.
                     EngineEvent::GoalUpdate { goal } => {
                         if let Some(store) = core.store.as_mut() {
                             let _ = store.persist_entry(
@@ -831,7 +733,6 @@ impl TurnRunner {
                     }
                     _ => {}
                 }
-                // The `committing`/`running` transitions ride the events that mark the moments.
                 let mut action_frame: Option<SessionActionSnapshot> = None;
                 if !emitting_prefix_rows.get()
                     && accepted_rows < batch_len
@@ -886,8 +787,6 @@ impl TurnRunner {
                             Err(error) => TurnSettle::Failed(error.clone()),
                         })
                     }
-                    // The aborted settle carries its classification
-                    // structurally, not through the error text.
                     EngineEvent::DoneAborted => {
                         core.last_turn_error = None;
                         Some(TurnSettle::Aborted)
@@ -904,8 +803,6 @@ impl TurnRunner {
                     EngineEvent::AgentEnd { messages, aborted: false }
                         if crate::herdr::error_hold_message(messages).is_some()
                 );
-                // One event may map to several wire frames (a custom row
-                // is a message_start + message_end pair).
                 let mut frames: Vec<Value> = match event {
                     EngineEvent::UserMessage(message) => {
                         vec![
@@ -922,15 +819,11 @@ impl TurnRunner {
                             .and_then(|event| event.get("type"))
                             .and_then(Value::as_str);
                         let starts_message = stream_kind == Some("start");
-                        // A block-end event settles the parked delta run, so it travels
-                        // direct (flushing the parked update first, in order).
                         let settles_run = matches!(
                             stream_kind,
                             Some("text_end" | "thinking_end" | "toolcall_end")
                         );
                         if !starts_message && !settles_run {
-                            // Streaming updates park in the coalescer; `park_update` only
-                            // returns false after the turn joined, which cannot race this closure.
                             if let Ok(path) = std::env::var("PA_DAEMON_EVENT_LOG") {
                                 use std::io::Write;
                                 if let Some(value) = message.clone().into_wire() {
@@ -979,8 +872,6 @@ impl TurnRunner {
                                     }
                                     vec![event]
                                 }
-                                // Unreachable for streamed partials; a
-                                // failed conversion frames nothing.
                                 None => Vec::new(),
                             }
                         }
@@ -1068,8 +959,6 @@ impl TurnRunner {
                         "message": message,
                         "toolResults": tool_results,
                     })],
-                    // The fallback terminal frame, silent once the
-                    // engine's own frame covered the run.
                     EngineEvent::Done(Ok(())) if !engine_turn_ended => {
                         vec![json!({ "type": "turn_end" })]
                     }
@@ -1135,8 +1024,6 @@ impl TurnRunner {
                         if let Some(restored_model) = restored_model {
                             event["restoredModel"] = json!(restored_model);
                         }
-                        // The episode's ONE durable outcome row (operator ruling
-                        // 2026-09-23), instead of one error row per failed attempt.
                         let error = final_error
                             .or_else(|| last_retry_error.take())
                             .unwrap_or_else(|| "Unknown error".to_string());
@@ -1164,9 +1051,6 @@ impl TurnRunner {
                         ]
                     }
                 };
-                // The phase flip's queue-update frame rides the same batch,
-                // after the row frames it follows; an unchanged projection
-                // stays silent.
                 if let Some(snapshot) = action_frame {
                     if core.last_action_snapshot.as_ref() != Some(&snapshot) {
                         core.last_action_snapshot = Some(snapshot.clone());
@@ -1185,8 +1069,6 @@ impl TurnRunner {
                         .position(|frame| frame["type"] == "agent_end")
                         .map(|index| frames.remove(index));
                 }
-                // Verification seam: dump the emitted session events for
-                // harness debugging (PA_DAEMON_EVENT_LOG=<path>).
                 if let Ok(path) = std::env::var("PA_DAEMON_EVENT_LOG") {
                     use std::io::Write;
                     if let Ok(mut file) = std::fs::OpenOptions::new()
@@ -1218,15 +1100,10 @@ impl TurnRunner {
                     let payload = serde_json::to_vec(&outbound).unwrap_or_default();
                     direct_payloads.push(payload);
                 }
-                // Direct frames go out while their sequence still owns the
-                // store lock, so another row cannot overtake them.
-                // Flush the parked update first; pure updates stay parked.
                 if !direct_payloads.is_empty() {
                     turn_coalescer.send_direct(&direct_payloads, &events);
                 }
                 drop(core);
-                // The waiting response must observe the frames'
-                // sequences and resolves only after the idle flip.
                 if let Some(result) = done_result {
                     *turn_outcome_slot.lock().unwrap() = Some(result);
                 }
@@ -1234,8 +1111,6 @@ impl TurnRunner {
             };
             let aborted_probe = {
                 let core = Arc::clone(&core);
-                // `abort_retry` stops an in-flight retry without
-                // aborting the turn itself.
                 move || {
                     core.lock().unwrap().abort_requested
                         || core.lock().unwrap().retry_abort_requested
@@ -1264,9 +1139,6 @@ impl TurnRunner {
                     )
                 })
             };
-            // noSession's in-memory prefix IDs do not identify any durable
-            // context the engine can restore. Only file-backed stores supply
-            // this boundary; their missing-ID validation remains strict.
             if file_backed {
                 engine.set_prompt_context_boundary(prompt_context_leaf);
             }
@@ -1275,9 +1147,6 @@ impl TurnRunner {
         });
         let held_run_end = turn.await.ok().flatten();
         let accepted_rows = accepted_prefix.load(std::sync::atomic::Ordering::SeqCst);
-        // The emit path is joined: flush any remaining non-suppressed parked
-        // delta before closing, while suppressed/aborted turns drop stale
-        // partials so nothing surfaces after suppressed or aborted settles.
         let flush_on_close = {
             let core = self.core.lock().unwrap();
             !core.abort_requested && !core.turn_cancelled && !core.suppress_aborted_row
@@ -1290,9 +1159,6 @@ impl TurnRunner {
 
         let more_queued = {
             let mut core = self.core.lock().unwrap();
-            // A shutdown never loses admitted input: the batch items whose
-            // transcript row never persisted exist nowhere else, so they
-            // return to the front of their lane, in order.
             if core.shutdown_requested && !core.turn_cancelled {
                 let lane_items = match lane {
                     Lane::Steering => &mut core.steering,
@@ -1313,12 +1179,6 @@ impl TurnRunner {
                 inbox_for_clear.as_ref(),
             );
             let more_queued = !core.steering.is_empty() || !core.follow_up.is_empty();
-            // Publish the note clear and idle transition atomically to
-            // roster readers, which capture core then the engine note.
-            // An abort-gated run may emit no later event to repair a
-            // roster push that observes idle with its old note.
-            // AgentEnd may have retained the note for work withdrawn before
-            // this settle. Recheck the lanes even when that frame was observed.
             if !more_queued {
                 settle_engine.clear_progress_note();
             }
@@ -1367,9 +1227,6 @@ impl TurnRunner {
             let core = self.core.lock().unwrap();
             Self::snapshot_from(&core)
         };
-        // The settle checkpoint: the idle flip precedes it, so an unclean
-        // kill from here on must NOT read as interrupted work; undelivered
-        // lanes stay busy (admitted work a revive must redeliver).
         checkpoint_queue_recovery(
             &self.recovery,
             &self.core,
@@ -1390,28 +1247,18 @@ impl TurnRunner {
         for admission_id in settled_admissions {
             self.prompt_admissions.clear(&admission_id);
         }
-        // The turn is fully unwound: the waiting prompt now resolves, so
-        // a client's next request always observes the idle session.
         let settled_outcome = turn_outcome.lock().unwrap().take();
         if let Some(result) = settled_outcome {
             for done in items_done {
                 let _ = done.send(result.clone());
             }
         }
-        // The compact-trigger round services off the settle as a
-        // background task: the queued next prompt's admission never waits
-        // on it. The round is the refinement child's spawn — fire-and-wake;
-        // the child's proposal applies when it settles (the apply emits the
-        // outcome rows and the `refine_complete` event).
         {
             let engine = review_engine;
             let core = Arc::clone(&self.core);
             let events = self.events.clone();
             let review_session_id = review_session_id.clone();
             tokio::spawn(async move {
-                // The round takes the engine's session mutex on the blocking
-                // pool, never on this async task: a `blocking_lock` from the
-                // runtime thread deadlocks.
                 let spawned = tokio::task::spawn_blocking(move || {
                     pa_core::session_engine::compaction_trace::trace(
                         "autorefine.round_started",
@@ -1441,8 +1288,6 @@ impl TurnRunner {
         }
     }
 
-    /// The post-turn queue projection: an unchanged snapshot stays
-    /// silent.
     fn emit_action_update(&self, snapshot: &SessionActionSnapshot) -> Result<()> {
         let mut core = self.core.lock().unwrap();
         if core.last_action_snapshot.as_ref() == Some(snapshot) {
@@ -1495,8 +1340,6 @@ impl TurnRunner {
     }
 }
 
-/// The compaction cut budget the engine ran with: the durable boundary
-/// re-cut in the turn callback must pin the same cut.
 fn keep_recent_tokens(cwd: &str, agent_dir: &std::path::Path) -> u64 {
     pa_core::settings::SettingsManager::create(cwd, agent_dir)
         .settings()

@@ -11,7 +11,6 @@ rlm_module = importlib.import_module("rlm")
 
 
 class FakeHost:
-    """Records each request and answers with a fixed slice reply."""
 
     def __init__(self, reply: dict) -> None:
         self.reply = reply

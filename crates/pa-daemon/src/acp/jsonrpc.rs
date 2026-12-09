@@ -1,23 +1,11 @@
-//! Line-delimited JSON-RPC 2.0 framing for the ACP stdio transport: one
-//! JSON object per line; requests carry `method` + `params` + `id`,
-//! responses exactly one of `result` / `error`, notifications omit `id`.
-//! Parse failures answer with the JSON-RPC error codes so a client never
-//! sees a dropped line.
-
 use serde_json::{json, Value};
 
-/// The request could not be parsed as JSON.
 pub const PARSE_ERROR: i64 = -32700;
-/// The JSON is valid but not a JSON-RPC message.
 pub const INVALID_REQUEST: i64 = -32600;
-/// The method is not part of the served ACP surface.
 pub const METHOD_NOT_FOUND: i64 = -32601;
-/// The method exists but a parameter failed validation.
 pub const INVALID_PARAMS: i64 = -32602;
-/// A handler failed while processing the request.
 pub const INTERNAL_ERROR: i64 = -32603;
 
-/// One incoming frame off the stdio stream.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Incoming {
     Request {
@@ -73,12 +61,10 @@ pub fn parse_line(line: &str) -> Result<Incoming, Value> {
     }
 }
 
-/// A successful response frame.
 pub fn response(id: &Value, result: &Value) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "result": result })
 }
 
-/// An error response frame. `data` rides under the error object.
 pub fn error_response(id: &Value, code: i64, message: &str, data: Option<&Value>) -> Value {
     let error = match data {
         Some(data) => json!({ "code": code, "message": message, "data": data }),

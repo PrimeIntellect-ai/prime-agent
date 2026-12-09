@@ -1,6 +1,3 @@
-//! The scenario runner: pty harness, daemon lifecycle, per-run corpus
-//! restore, and the scenario mechanics. Unix-only.
-
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -13,26 +10,16 @@ use crate::corpus::{self, CacheMode, CorpusOptions, Manifest, Profile};
 
 use super::pty::PtyChild;
 
-/// The first paint's needle: the brand splash is the empty chat's header
-/// (the corpus settings keep the TUI out of the first-run flow). Pinned
-/// empirically against the real binary.
 const FIRST_PAINT_NEEDLE: &[u8] = "▗▄▄█▀".as_bytes();
 
-/// The ready needle: the tray's session-usage pill ("model · tokens
-/// (percent)") — the first content the chat surface can only paint once
-/// the daemon session is attached. A fresh session's usage is always
-/// "0 (0%)".
 const READY_NEEDLE: &str = "0 (0%)";
 
 const PAGE_UP: &[u8] = b"\x1b[5~";
-/// Few enough pages to stay inside the attach tail (TUI-local scrolling).
 const PAGES: usize = 20;
-/// The product's default `tui.viewport.top` key (shift+alt+up).
 const VIEWPORT_TOP: &[u8] = b"\x1b[1;4A";
 
 const IDLE_WINDOW: Duration = Duration::from_secs(30);
 
-/// One run's measurements (transcript-paging settles once per page).
 #[derive(Debug, Default)]
 struct Measured {
     settled: Vec<f64>,
@@ -51,7 +38,6 @@ impl Measured {
     }
 }
 
-/// A trigger -> mark interval and its longest no-output gap.
 #[derive(Debug, Clone, Copy)]
 struct Mark {
     ms: f64,
@@ -71,7 +57,6 @@ fn millis(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1000.0
 }
 
-/// One bench run's anchored paths.
 struct RunCtx {
     binary: PathBuf,
     manifest: Manifest,
@@ -82,7 +67,6 @@ struct RunCtx {
 }
 
 impl RunCtx {
-    /// The manifest's agent dir paths, from the corpus at `root`.
     fn load(binary: &Path, corpus_root: &Path, liveness: Duration) -> anyhow::Result<Self> {
         let manifest_path = corpus_root.join("corpus.json");
         let manifest: Manifest = serde_json::from_str(
@@ -91,8 +75,6 @@ impl RunCtx {
         )
         .with_context(|| format!("parse {}", manifest_path.display()))?;
         Ok(Self {
-            // Spawns run in the generated project directory. Resolve the
-            // caller's path before changing cwd (including `make perf`).
             binary: binary
                 .canonicalize()
                 .with_context(|| format!("resolve benchmark binary {}", binary.display()))?,
@@ -107,7 +89,6 @@ impl RunCtx {
     }
 }
 
-/// The child environment: hermetic (a clean env plus the isolation vars).
 fn child_env(ctx: &RunCtx) -> Vec<(String, String)> {
     let mut env = vec![
         (
@@ -118,9 +99,6 @@ fn child_env(ctx: &RunCtx) -> Vec<(String, String)> {
         ("TERM".to_string(), "xterm-ghostty".to_string()),
         ("TERM_PROGRAM".to_string(), "ghostty".to_string()),
     ];
-    // PI_PACKAGE_DIR carries the packaged runtime dir to the binary and its
-    // workers (a release binary resolves prime-agent-runtime/ beside the
-    // executable or through it); PATH/HOME/TMPDIR are the ambient basics.
     for carry in ["PATH", "HOME", "TMPDIR", "PI_PACKAGE_DIR"] {
         if let Some(value) = std::env::var_os(carry) {
             env.push((carry.to_string(), value.to_string_lossy().to_string()));
@@ -129,12 +107,6 @@ fn child_env(ctx: &RunCtx) -> Vec<(String, String)> {
     env
 }
 
-// The single-scenario entry (`pa-perf bench`): one scenario over the given
-// corpus — the debugging/investigation path.
-
-/// Run one scenario `options.runs` times (plus one discarded warm-up), then
-/// write the result JSON.
-///
 /// # Errors
 ///
 /// Propagates spawn, needle-timeout, daemon, and IO failures.
@@ -153,9 +125,6 @@ pub(super) fn run(options: &BenchOptions) -> anyhow::Result<BenchResult> {
     Ok(result)
 }
 
-/// Restore the manifest baseline before every standalone launch, including
-/// its discarded warm-up. The scenario callback keeps this loop testable
-/// with filesystem mutations instead of running the product.
 fn sample_runs(
     ctx: &RunCtx,
     runs: usize,
@@ -182,10 +151,6 @@ fn sample_runs(
     Ok(measured)
 }
 
-/// The ONE launch path: the pre-started daemon for warm-* scenarios, the
-/// scenario's own resume target + first needle, the post-launch mechanics,
-/// and the daemon teardown on every path. Both `run()` (single scenario)
-/// and `run_suite()` call this.
 fn launch(ctx: &RunCtx, scenario: Scenario, run: usize) -> anyhow::Result<(Measured, Launch)> {
     let socket = run_socket(ctx, run);
     std::fs::create_dir_all(socket.parent().expect("a socket dir"))?;
@@ -193,11 +158,6 @@ fn launch(ctx: &RunCtx, scenario: Scenario, run: usize) -> anyhow::Result<(Measu
         scenario,
         Scenario::WarmStart | Scenario::WarmReady | Scenario::AgentsViewWarm | Scenario::IdleCost
     ) {
-        // AgentsViewWarm pre-starts so both TUIs share the daemon the first
-        // populate warms; the single-scenario path cannot express that (its
-        // second launch would spawn a second daemon), so it runs the first
-        // populate only and the sample is the suite's warm number. IdleCost
-        // pre-starts so the daemon is an owned pid whose /proc it can read.
         Some(start_daemon(ctx, &socket)?)
     } else {
         None
@@ -206,9 +166,6 @@ fn launch(ctx: &RunCtx, scenario: Scenario, run: usize) -> anyhow::Result<(Measu
     let outcome: anyhow::Result<(Measured, Launch)> = (|| {
         let mut launched = spawn_for_scenario(ctx, &socket, scenario, run)?;
         let sample = launch_scenario(ctx, &mut launched, scenario, daemon_pid)?;
-        // The measured client must disconnect before daemon shutdown.
-        // Keeping it alive while waiting for daemon exit can hold server
-        // connection draining open or start the client's reconnect path.
         launched.child.finish();
         Ok((sample, launched))
     })();
@@ -242,12 +199,6 @@ fn launch(ctx: &RunCtx, scenario: Scenario, run: usize) -> anyhow::Result<(Measu
     Ok(result)
 }
 
-// The whole-suite driver (`pa-perf run`): generates the cold and warm
-// corpora and runs every scenario on the corpus state it needs.
-
-/// Run the full scenario schedule on freshly generated corpora, writing one
-/// result JSON per scenario under `<out>/results/`.
-///
 /// # Errors
 ///
 /// Propagates corpus-generation, spawn, needle-timeout, daemon, and IO
@@ -274,15 +225,10 @@ pub(super) fn run_suite(options: &RunOptions) -> anyhow::Result<Vec<BenchResult>
     let warm_ctx = RunCtx::load(&options.binary, &options.out.join("corpus-warm"), liveness)?;
 
     let mut samples: BTreeMap<Scenario, Vec<Measured>> = BTreeMap::new();
-    // Each scenario's share of the suite's wall time (the CI budget).
     let mut wall: BTreeMap<Scenario, Duration> = BTreeMap::new();
     let total = options.runs + 1;
     for index in 0..total {
         let started = Instant::now();
-        // The schedule: cold scenarios on the cold corpus, warm-* on the
-        // warm corpus. `launch_cold`/`launch_warm` below run one scenario
-        // per launch; the cold-start/cold-ready (and warm-*) pairs share
-        // one launch each.
         restore(&cold_ctx)?;
         let (start, launched) = launch(&cold_ctx, Scenario::ColdStart, index)?;
         let ready = launched.ready.context("the cold launch never attached")?;
@@ -324,8 +270,6 @@ pub(super) fn run_suite(options: &RunOptions) -> anyhow::Result<Vec<BenchResult>
             started.elapsed().as_secs_f32()
         );
     }
-    // One idle window per suite on one profile: an idle ready session's
-    // cost is per process, not per corpus size, so one leg pays the window.
     if options.profile == Profile::Medium {
         if cfg!(target_os = "linux") {
             let launched = Instant::now();
@@ -363,8 +307,6 @@ pub(super) fn run_suite(options: &RunOptions) -> anyhow::Result<Vec<BenchResult>
         let ctx = corpus_for(scenario, &cold_ctx, &warm_ctx);
         let result = build_result(ctx, scenario, runs);
         let name = crate::report::key_of(scenario);
-        // Per-profile unique names: the CI legs merge their artifacts into
-        // one results dir, and same-named files would overwrite each other.
         let profile = crate::report::profile_key(options.profile);
         write_result(&result, &results_dir.join(format!("{profile}-{name}.json")))?;
         println!(
@@ -378,7 +320,6 @@ pub(super) fn run_suite(options: &RunOptions) -> anyhow::Result<Vec<BenchResult>
     Ok(results)
 }
 
-/// Keep result provenance paired with the corpus used by the schedule.
 fn corpus_for<'a>(scenario: Scenario, cold: &'a RunCtx, warm: &'a RunCtx) -> &'a RunCtx {
     match scenario {
         Scenario::WarmStart | Scenario::WarmReady => warm,
@@ -395,7 +336,6 @@ fn corpus_for<'a>(scenario: Scenario, cold: &'a RunCtx, warm: &'a RunCtx) -> &'a
     }
 }
 
-/// Push a run unless this is the discarded warm-up run.
 fn push(
     samples: &mut BTreeMap<Scenario, Vec<Measured>>,
     index: usize,
@@ -407,7 +347,6 @@ fn push(
     }
 }
 
-/// The resume target + first needle per scenario, then the spawn.
 fn spawn_for_scenario(
     ctx: &RunCtx,
     socket: &Path,
@@ -443,8 +382,6 @@ fn spawn_for_scenario(
     Ok(launch)
 }
 
-/// The scenario mechanics after the launch needle; a completed launch
-/// never dumps its stream.
 fn launch_scenario(
     ctx: &RunCtx,
     launch: &mut Launch,
@@ -456,7 +393,6 @@ fn launch_scenario(
     Ok(measured)
 }
 
-/// The scenario mechanics after the launch needle.
 fn post_launch(
     ctx: &RunCtx,
     launch: &mut Launch,
@@ -469,8 +405,6 @@ fn post_launch(
         }
         Scenario::AgentsView => agents_view_populate(ctx, &mut launch.child),
         Scenario::AgentsViewWarm => {
-            // The first populate warms the daemon's in-process scan cache;
-            // the second TUI measures the warm path on the same daemon.
             agents_view_populate(ctx, &mut launch.child)?;
             let socket = launch.socket.clone();
             let dump = ctx
@@ -496,8 +430,6 @@ fn post_launch(
     }
 }
 
-/// One TUI child plus its teardown: Drop finishes the child, so every path —
-/// success, `?` bubbles, panics — cleans up.
 struct Launch {
     child: PtyChild,
     socket: PathBuf,
@@ -505,16 +437,11 @@ struct Launch {
     ready: Option<Mark>,
     spawned: Instant,
     liveness: Duration,
-    /// Where the raw pty stream lands when the launch does NOT complete (the
-    /// CI failure artifact for empty-tail debugging).
     stream_dump: Option<PathBuf>,
     completed: bool,
 }
 
 impl Launch {
-    /// Spawn the TUI (fresh daemon when none listens on `socket`), wait the
-    /// first needle (the brand-splash paint, or the resumed transcript's
-    /// marker), and record exec -> needle.
     fn spawn(
         ctx: &RunCtx,
         socket: &Path,
@@ -567,8 +494,6 @@ impl Launch {
         Ok(launch)
     }
 
-    /// The ready metric: exec -> the tray's session-usage pill, the first
-    /// attach-only content on the chat surface.
     fn wait_ready(&mut self) -> anyhow::Result<()> {
         self.child.wait_screen_contains(
             READY_NEEDLE,
@@ -594,11 +519,6 @@ impl Drop for Launch {
     }
 }
 
-/// The left-arrow opens the agents view; populate completes when the
-/// roster settles (see [`roster_settled`]; the heading count repaints as
-/// cell diffs, so the byte stream cannot see it — the screen model does).
-/// The count includes the TUI's own fresh session (rendered as one more
-/// inactive row).
 fn agents_view_populate(ctx: &RunCtx, child: &mut PtyChild) -> anyhow::Result<Measured> {
     let started = Instant::now();
     child.write(b"\x1b[D")?;
@@ -613,9 +533,6 @@ fn agents_view_populate(ctx: &RunCtx, child: &mut PtyChild) -> anyhow::Result<Me
     })
 }
 
-/// The agents view's roster accounting: the `Inactive (N)` heading counts
-/// the loaded rows and the `M older sessions not loaded` footer the rest
-/// (an unpaged roster has no footer). `None` while no roster is on screen.
 fn roster_counts(screen: &str) -> Option<(usize, usize)> {
     let loaded = screen
         .split_once("Inactive (")
@@ -631,8 +548,6 @@ fn roster_counts(screen: &str) -> Option<(usize, usize)> {
     Some((loaded, unloaded))
 }
 
-/// The first catalog page is settled once the loaded and not-yet-loaded
-/// counts account for every expected session.
 fn roster_settled(screen: &str, expected: usize) -> bool {
     roster_counts(screen).is_some_and(|(loaded, unloaded)| loaded + unloaded == expected)
 }
@@ -645,22 +560,10 @@ fn wait_roster(ctx: &RunCtx, child: &mut PtyChild, expected: usize) -> anyhow::R
     )
 }
 
-/// From the opened session A: open the agents view, uniquely filter to
-/// switch-b, and time enter -> B's transcript marker. The `zq` token in
-/// switch-b's name matches no other row (no generated text carries the
-/// letter z), so Enter always drills THE row. (No first-paint mark: the
-/// agents view stays up until B's first chat frame, which already carries
-/// the marker.)
 fn switch_to_target_b(ctx: &RunCtx, child: &mut PtyChild) -> anyhow::Result<Measured> {
     child.write(b"\x1b[D")?;
-    // Wait the settled roster before typing: keys racing the scan flood
-    // were the CI-runner failure (the query echoed nothing). The resumed
-    // session A renders as one IDLE row, so the settled roster counts the
-    // remaining sessions.
     wait_roster(ctx, child, ctx.manifest.markers.roster_inactive - 1)?;
     child.write(ctx.manifest.markers.switch_query.as_bytes())?;
-    // The echoed query does not contain the row's "switch" prefix, so this
-    // needle is the picker's result row, not the echo.
     child.wait_from(
         child.mark(),
         ctx.manifest.markers.switch_row.as_bytes(),
@@ -679,16 +582,9 @@ fn switch_to_target_b(ctx: &RunCtx, child: &mut PtyChild) -> anyhow::Result<Meas
     Ok(Measured::single(Mark::since(child, started)))
 }
 
-/// The `@` completion: the trigger is the `@` keystroke alone; the needle
-/// is the first painted completion menu row (the menu lists the project
-/// tree's entries — `src/` is a top-level dir of the generated project
-/// that the pre-menu screen never contains).
 fn at_completion(ctx: &RunCtx, child: &mut PtyChild) -> anyhow::Result<Measured> {
     let started = Instant::now();
     child.write(b"@")?;
-    // The menu lists the project tree's entries — `src/` is a top-level
-    // dir of the generated project that the pre-menu screen never contains
-    // (the visible first rows are dirs, not the .rs files).
     child.wait_screen_contains(
         "src/",
         "the completion menu row",
@@ -697,8 +593,6 @@ fn at_completion(ctx: &RunCtx, child: &mut PtyChild) -> anyhow::Result<Measured>
     Ok(Measured::single(Mark::since(child, started)))
 }
 
-/// From the resumed tail: PAGES PageUps, each timed to the first frame whose
-/// topmost block ordinal is above the previous frame's.
 fn transcript_paging(ctx: &RunCtx, child: &mut PtyChild) -> anyhow::Result<Measured> {
     wait_ordinal_frame(ctx, child)?;
     let first = topmost_ordinal(&child.screen_text());
@@ -726,8 +620,6 @@ fn transcript_paging(ctx: &RunCtx, child: &mut PtyChild) -> anyhow::Result<Measu
     })
 }
 
-/// The top key -> the first frame showing block ordinal 0. The head is never
-/// in the attach tail, so the TUI fetches it from the daemon.
 fn transcript_top(ctx: &RunCtx, child: &mut PtyChild) -> anyhow::Result<Measured> {
     wait_ordinal_frame(ctx, child)?;
     let started = Instant::now();
@@ -748,7 +640,6 @@ fn wait_ordinal_frame(ctx: &RunCtx, child: &mut PtyChild) -> anyhow::Result<Inst
     )
 }
 
-/// The smallest block ordinal on screen is the topmost block.
 fn topmost_ordinal(screen: &str) -> Option<u64> {
     screen
         .match_indices(corpus::ORDINAL_PREFIX)
@@ -762,7 +653,6 @@ fn topmost_ordinal(screen: &str) -> Option<u64> {
         .min()
 }
 
-/// The per-run isolated socket path.
 fn run_socket(ctx: &RunCtx, run: usize) -> PathBuf {
     ctx.corpus_root
         .join("bench-runs")
@@ -770,8 +660,6 @@ fn run_socket(ctx: &RunCtx, run: usize) -> PathBuf {
         .join("daemon.sock")
 }
 
-/// Start the daemon (own session, detached) and wait for the socket to
-/// accept — the observable readiness.
 fn start_daemon(ctx: &RunCtx, socket: &Path) -> anyhow::Result<DaemonChild> {
     std::fs::create_dir_all(socket.parent().expect("a socket dir"))?;
     let args: [std::ffi::OsString; 4] = [
@@ -797,8 +685,6 @@ fn start_daemon(ctx: &RunCtx, socket: &Path) -> anyhow::Result<DaemonChild> {
     .wait_until_ready(socket, Instant::now() + Duration::from_secs(30))
 }
 
-/// Direct child ownership survives startup and normal protocol shutdown.
-/// Drop is an error-path fallback, restricted to this exact child handle.
 struct DaemonChild {
     child: std::process::Child,
 }
@@ -837,10 +723,6 @@ fn socket_accepts(socket: &Path) -> bool {
     std::os::unix::net::UnixStream::connect(socket).is_ok()
 }
 
-/// Stop the daemon on `socket` by the shutdown protocol: the hello line,
-/// the shutdown command, one response read, then wait until the socket no
-/// longer accepts (the observable exit). A daemon that never stops fails
-/// the run loudly — no pid sweeps.
 fn stop_daemon(socket: &Path) -> anyhow::Result<()> {
     protocol_shutdown(socket);
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -857,8 +739,6 @@ fn stop_daemon(socket: &Path) -> anyhow::Result<()> {
     )
 }
 
-/// The daemon-shutdown protocol (the e2es' `graceful_shutdown` shape): the
-/// hello line, the shutdown command, one response read.
 fn protocol_shutdown(socket: &Path) {
     let Ok(stream) = std::os::unix::net::UnixStream::connect(socket) else {
         return;
@@ -868,7 +748,6 @@ fn protocol_shutdown(socket: &Path) {
     };
     let mut reader = BufReader::new(stream);
     let mut writer = write_half;
-    // The hello can stall too: bound every read, not just the reply.
     if reader
         .get_ref()
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -901,9 +780,6 @@ fn protocol_shutdown(socket: &Path) {
     let _ = reader.read_line(&mut response);
 }
 
-/// Restore the corpus's exact generated state: delete every file under the
-/// agent dir that the manifest does not list (the product's new session
-/// files, sidecars, logs, leases), then prune the emptied dirs.
 fn restore(ctx: &RunCtx) -> anyhow::Result<()> {
     let baseline: std::collections::HashSet<&str> =
         ctx.manifest.files.iter().map(String::as_str).collect();
@@ -913,7 +789,6 @@ fn restore(ctx: &RunCtx) -> anyhow::Result<()> {
         for entry in std::fs::read_dir(&dir)? {
             let entry = entry?;
             let path = entry.path();
-            // Never follow product-created links outside the owned corpus.
             if entry.file_type()?.is_dir() {
                 dirs.push(path.clone());
                 stack.push(path);
@@ -928,7 +803,6 @@ fn restore(ctx: &RunCtx) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The result object for one scenario's runs (settled marks pooled).
 fn build_result(ctx: &RunCtx, scenario: Scenario, runs: Vec<Measured>) -> BenchResult {
     let mut samples: Vec<f64> = runs.iter().flat_map(|run| run.settled.clone()).collect();
     samples.sort_by(f64::total_cmp);
@@ -956,7 +830,6 @@ fn build_result(ctx: &RunCtx, scenario: Scenario, runs: Vec<Measured>) -> BenchR
     }
 }
 
-/// The series when every run measured it.
 fn series(samples: Option<Vec<f64>>) -> Option<Series> {
     let mut samples = samples?;
     samples.sort_by(f64::total_cmp);
@@ -969,7 +842,6 @@ fn series(samples: Option<Vec<f64>>) -> Option<Series> {
     })
 }
 
-/// Median, p95, and max over the samples.
 fn stats(samples: &[f64]) -> (f64, f64, f64) {
     let mut sorted = samples.to_vec();
     sorted.sort_by(f64::total_cmp);
@@ -1028,8 +900,6 @@ fn write_result(result: &BenchResult, path: &Path) -> anyhow::Result<()> {
     std::fs::write(path, json).with_context(|| format!("write {}", path.display()))
 }
 
-/// idle-cost: processes are found from the owned pids down (/proc
-/// children), never by name.
 #[cfg(target_os = "linux")]
 mod idle {
     use std::collections::BTreeMap;
@@ -1039,7 +909,6 @@ mod idle {
 
     use super::{Measured, PtyChild, IDLE_WINDOW};
 
-    /// utime+stime (clock ticks) and context switches summed over threads.
     #[derive(Debug, Clone, Copy, Default)]
     struct Usage {
         ticks: u64,
@@ -1055,8 +924,6 @@ mod idle {
             after.contains_key(&daemon),
             "the daemon exited inside the idle window"
         );
-        // A process that exited inside the window is gone from `after`, so
-        // its share is not counted.
         let delta = after.iter().fold(Usage::default(), |sum, (pid, end)| {
             let start = before.get(pid).copied().unwrap_or_default();
             Usage {
@@ -1079,7 +946,6 @@ mod idle {
         })
     }
 
-    /// Every live process under `roots` (inclusive) with its counters.
     fn snapshot(roots: &[i32]) -> BTreeMap<i32, Usage> {
         let mut usage = BTreeMap::new();
         let mut stack = roots.to_vec();
@@ -1106,9 +972,6 @@ mod idle {
         })
     }
 
-    /// utime + stime (stat fields 14 and 15, counted after the comm, which
-    /// may contain spaces and parentheses); `None` for an unreaped zombie,
-    /// whose stat file outlives it.
     fn live_ticks(stat: &str) -> Option<u64> {
         let (_, fields) = stat.rsplit_once(')')?;
         let mut fields = fields.split_whitespace();
@@ -1142,7 +1005,6 @@ mod idle {
             .filter_map(|entry| Some(entry.ok()?.file_name().to_string_lossy().into_owned()))
     }
 
-    /// The direct children of every thread of `pid`.
     fn children(pid: i32) -> Vec<i32> {
         tasks(pid)
             .filter_map(|tid| {
@@ -1182,7 +1044,6 @@ mod tests {
             ..crate::corpus::Profile::Small.defaults()
         })
         .expect("generate the tiny corpus");
-        // A relative file is sufficient: loading does not execute it.
         RunCtx::load(Path::new("Cargo.toml"), root, Duration::ZERO).expect("load corpus")
     }
 
@@ -1200,8 +1061,6 @@ mod tests {
     #[test]
     fn relative_corpus_paths_anchor_the_socket_before_changing_project() {
         let dir = tempfile::tempdir_in(".").expect("relative corpus directory");
-        // TempDir may return an absolute path even for a relative parent.
-        // The directory lives in cwd, so its name is the caller's relative path.
         let relative_root = Path::new(dir.path().file_name().expect("temporary directory name"));
         assert!(
             relative_root.is_relative(),
@@ -1247,7 +1106,6 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let ctx = tiny_context(dir.path());
         let sidecar = ctx.agent_dir.join("sessions/mock.window-cache.json");
-        // Even the discarded warm-up starts from the original baseline.
         std::fs::write(&sidecar, "previous invocation").expect("old sidecar");
         let mut launches = Vec::new();
         let samples = sample_runs(&ctx, 2, |index| {
@@ -1327,8 +1185,6 @@ mod tests {
         let (release, released) = std::sync::mpsc::channel();
         let peer = std::thread::spawn(move || {
             let (_stream, _) = listener.accept().expect("accept shutdown client");
-            // The bounded watchdog also lets this test terminate on the
-            // old implementation, where hello has no read timeout.
             let _ = released.recv_timeout(Duration::from_secs(8));
         });
         let started = Instant::now();

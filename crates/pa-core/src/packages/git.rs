@@ -1,7 +1,3 @@
-//! git package operations: clone with optional ref checkout, npm dependency
-//! install after clone, fetch/reset/clean updates against the upstream ref,
-//! and removal with empty-parent pruning.
-
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -30,7 +26,6 @@ pub fn git_install_path(
     }
 }
 
-/// Git install root (used for the `.gitignore` write); `None` for temporary.
 pub fn git_install_root(scope: SourceScope, cwd: &Path, agent_dir: &Path) -> Option<PathBuf> {
     match scope {
         SourceScope::Temporary => None,
@@ -39,7 +34,6 @@ pub fn git_install_root(scope: SourceScope, cwd: &Path, agent_dir: &Path) -> Opt
     }
 }
 
-/// Clone the package repo and install its npm dependencies when present.
 pub fn install_git(
     source: &GitSource,
     scope: SourceScope,
@@ -80,8 +74,6 @@ pub fn install_git(
     Ok(())
 }
 
-/// The upstream target a git package updates against: the tracking branch
-/// when one exists, otherwise the remote HEAD after refreshing it.
 struct GitUpdateTarget {
     git_ref: String,
     fetch_args: Vec<String>,
@@ -111,7 +103,6 @@ fn get_local_git_update_target(installed_path: &Path) -> GitUpdateTarget {
         }
     }
 
-    // No usable upstream branch: re-detect the remote HEAD and fetch it.
     let _ = run_command(
         "git",
         &["remote", "set-head", "origin", "-a"],
@@ -152,8 +143,6 @@ fn get_local_git_update_target(installed_path: &Path) -> GitUpdateTarget {
     }
 }
 
-/// Update an installed git package: fetch the upstream target, hard-reset to
-/// it when moved, prune untracked files, and reinstall dependencies.
 pub fn update_git(
     source: &GitSource,
     scope: SourceScope,
@@ -199,7 +188,6 @@ pub fn update_git(
         &["reset", "--hard", &target.git_ref],
         Some(&target_dir),
     )?;
-    // Package checkouts must be pristine after an update.
     run_command("git", &["clean", "-fdx"], Some(&target_dir))?;
 
     if target_dir.join("package.json").exists() {
@@ -215,7 +203,6 @@ pub fn update_git(
     Ok(())
 }
 
-/// True when the remote head differs from the local HEAD (network probe).
 pub fn git_has_available_update(installed_path: &Path) -> bool {
     let timeout = Some(std::time::Duration::from_millis(NETWORK_TIMEOUT_MS));
     let Ok(local_head) = run_command_capture(
@@ -233,8 +220,6 @@ pub fn git_has_available_update(installed_path: &Path) -> bool {
     local_head != remote_head
 }
 
-/// Resolve the remote HEAD commit (`ls-remote` against the upstream branch,
-/// falling back to the remote HEAD ref).
 fn get_remote_git_head(installed_path: &Path) -> Result<String> {
     let timeout = Some(std::time::Duration::from_millis(NETWORK_TIMEOUT_MS));
     if let Some(upstream_ref) = get_git_upstream_ref(installed_path) {
@@ -255,7 +240,6 @@ fn get_remote_git_head(installed_path: &Path) -> Result<String> {
         .ok_or_else(|| anyhow::anyhow!("Failed to determine remote HEAD"))
 }
 
-/// Extract the 40-char commit hash from the first `ls-remote` line.
 fn first_head_commit(output: &str) -> Option<String> {
     output.lines().find_map(|line| {
         let hash = line.split_whitespace().next()?;
@@ -267,7 +251,6 @@ fn first_head_commit(output: &str) -> Option<String> {
     })
 }
 
-/// `refs/heads/<branch>` for the tracked upstream branch, if any.
 fn get_git_upstream_ref(installed_path: &Path) -> Option<String> {
     let upstream = run_command_capture(
         "git",
@@ -299,8 +282,6 @@ fn run_git_remote_command(
     )
 }
 
-/// Remove an installed git package and prune now-empty parent directories up
-/// to the install root.
 pub fn remove_git(
     source: &GitSource,
     scope: SourceScope,

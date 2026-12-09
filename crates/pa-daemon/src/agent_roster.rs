@@ -1,8 +1,3 @@
-//! The supervisor's agent roster: per-agent entries keyed by roster agent
-//! id, with active-session and canonical-session-file indexes so lookups
-//! converge across worker restarts and re-registrations. Classification
-//! uses the shared formula in `pa_types::daemon::agent_roster`.
-
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -53,8 +48,6 @@ enum ChildOutcomeKey {
     ActiveSessionId(String),
 }
 
-/// One worker's stale-delta slot: the process generation the watermark
-/// orders and the newest sequence applied from that generation.
 struct DeltaWatermark {
     instance: String,
     watermark: u64,
@@ -72,9 +65,6 @@ impl AgentRoster {
         }
     }
 
-    /// The stale-delta gate for one worker's `worker_roster_delta`: a sequence at or below
-    /// the newest applied one must not write; a frame from a generation the slot no longer
-    /// names is stale (the answer is still success). `0` means unsequenced and always applies.
     pub(crate) fn accept_delta_sequence(
         &mut self,
         worker_id: &str,
@@ -82,8 +72,6 @@ impl AgentRoster {
         sequence: u64,
     ) -> bool {
         if sequence == 0 {
-            // Unsequenced frames apply only from the slot's own generation: a replaced
-            // process's delayed frame must not overwrite the replacement.
             return self
                 .delta_watermarks
                 .get(worker_id)
@@ -112,13 +100,6 @@ impl AgentRoster {
         }
     }
 
-    /// The gate for one authoritative pull (registration, adoption, create, refresh):
-    /// applies when its counter is at or above the applied watermark, dropped below it.
-    /// The worker captures the counter and state under one core lock: at equal
-    /// counters the pull follows the push snapshot and has the newer content.
-    /// The caller must run this gate, the summary write, and the watermark raise in ONE
-    /// roster-lock critical section. A summary without the counter stamp always applies;
-    /// a STAMPED counter — zero included — orders against the slot like any other pull.
     pub(crate) fn accept_roster_pull(
         &mut self,
         worker_id: &str,
@@ -137,8 +118,6 @@ impl AgentRoster {
                     true
                 }
             }
-            // The slot names the current generation; the pull answered
-            // for a predecessor.
             Some(_) => false,
             None => {
                 self.delta_watermarks.insert(
@@ -153,14 +132,9 @@ impl AgentRoster {
         }
     }
 
-    /// Record the worker's current process generation: a replacement flips the slot to a
-    /// fresh watermark and the predecessor's delayed frames drop; a same-generation
-    /// re-register keeps the slot.
     pub(crate) fn note_worker_generation(&mut self, worker_id: &str, instance: &str) {
         let generation_flipped = match self.delta_watermarks.get(worker_id) {
             Some(slot) => slot.instance != instance,
-            // A first registration starts the slot: the pull that follows may never land, so
-            // the slot alone must already gate the predecessor's frames.
             None => true,
         };
         if generation_flipped {
@@ -174,13 +148,10 @@ impl AgentRoster {
         }
     }
 
-    /// Forget the stopped worker's stale-delta slot (keeps the map bounded).
     pub(crate) fn forget_worker_sequences(&mut self, worker_id: &str) {
         self.delta_watermarks.remove(worker_id);
     }
 
-    /// Classify and store one entry from a worker's slim summary: a session file that changed
-    /// agent ownership evicts the previous owner (TS `write` index convergence).
     pub(crate) fn write_summary(
         &mut self,
         summary: Value,
@@ -359,11 +330,6 @@ impl AgentRoster {
         Some(outcome)
     }
 
-    /// Record the parent child registry's projected outcome for a child and
-    /// re-stamp any existing roster row immediately. Resolves by durable
-    /// `sessionFile`, then `sessionId`, then live `activeSessionId`, so
-    /// outcomes survive passivation (which strips `activeSessionId`) and
-    /// revival (which assigns a new one).
     pub(crate) fn record_child_outcome(
         &mut self,
         child_active_session_id: &str,
@@ -499,19 +465,16 @@ impl AgentRoster {
         self.entries.get(agent_id)
     }
 
-    /// The session-file index has a row (TS `hasSessionFile`): never a second seeded row.
     pub(crate) fn has_session_file(&self, canonical_file: &str) -> bool {
         self.agent_id_by_session_file.contains_key(canonical_file)
     }
 
-    /// The entry owning one canonical session file.
     pub(crate) fn by_session_file(&self, canonical_file: &str) -> Option<&AgentRosterEntry> {
         self.agent_id_by_session_file
             .get(canonical_file)
             .and_then(|agent_id| self.entries.get(agent_id))
     }
 
-    /// The entry keyed by one active session id.
     pub(crate) fn by_active_session_id(
         &self,
         active_session_id: &str,
@@ -528,9 +491,6 @@ impl AgentRoster {
             .collect()
     }
 
-    /// The rows a worker's root-slot swap retires: a whole-session
-    /// replacement (`new_session`/`switch_session`/`import_jsonl`/`fork`)
-    /// serves a NEW durable session under the SAME active session id.
     pub(crate) fn swapped_out_root_rows(
         &self,
         worker_id: &str,
@@ -554,7 +514,6 @@ impl AgentRoster {
             .collect()
     }
 
-    /// All entries in stable (insertion) order for pushes and snapshots.
     pub(crate) fn entries(&self) -> Vec<AgentRosterEntry> {
         self.entries.values().cloned().collect()
     }
@@ -592,7 +551,6 @@ impl AgentRoster {
     }
 }
 
-/// The canonical key for a session file: lexically normalized, falling back to the raw path.
 fn canonical_roster_path(path: &str) -> String {
     Path::new(path).canonicalize().map_or_else(
         |_| path.to_string(),
@@ -607,8 +565,6 @@ mod tests {
     use serde_json::json;
     use std::sync::Mutex;
 
-    /// The store is not Sync-friendly in tests through `&mut`; the
-    /// supervisor holds it behind a lock, so tests do too.
     fn locked() -> Mutex<AgentRoster> {
         let agent_dir = std::env::temp_dir().join(format!("pa-roster-{}", uuid::Uuid::new_v4()));
         let spawns = Arc::new(crate::rlm_ledger::RlmSpawnLedger::new(
@@ -706,7 +662,6 @@ mod tests {
         assert_eq!(seeded.seeded_cwd, Some(true));
         assert_eq!(seeded.worker_id, None);
         assert_eq!(seeded.agent_id, "/tmp/parent.jsonl#sub-1");
-        // The session-file index answers the seed's duplicate guard (a nonexistent file keys raw).
         assert!(roster.has_session_file("/tmp/artifacts/sub-1.jsonl"));
         assert!(!roster.has_session_file("/tmp/other.jsonl"));
         let hydrated = roster.write_seeded(
@@ -742,23 +697,18 @@ mod tests {
         let mut roster = roster.lock().unwrap();
         assert!(roster.accept_delta_sequence("w1", "i1", 1));
         assert!(roster.accept_delta_sequence("w1", "i1", 2));
-        // A delayed older snapshot is stale: lower sequences never overwrite the newer state.
         assert!(!roster.accept_delta_sequence("w1", "i1", 1));
         assert!(!roster.accept_delta_sequence("w1", "i1", 2));
         assert!(roster.accept_delta_sequence("w1", "i1", 0));
-        // Another worker's slot is independent.
         assert!(roster.accept_delta_sequence("w2", "i1", 1));
 
-        // A new generation restarts its counter: the slot flips, the predecessor's frames drop.
         roster.note_worker_generation("w1", "i2");
         assert!(!roster.accept_delta_sequence("w1", "i1", 9_000_000));
         assert!(roster.accept_delta_sequence("w1", "i2", 1));
         assert!(roster.accept_delta_sequence("w1", "i2", 2));
         assert!(!roster.accept_delta_sequence("w1", "i2", 1));
-        // A same-generation re-register keeps the slot untouched.
         roster.note_worker_generation("w1", "i2");
         assert!(!roster.accept_delta_sequence("w1", "i2", 1));
-        // The stop cleanup forgets the slot: the next frame starts a fresh one.
         roster.forget_worker_sequences("w1");
         assert!(roster.accept_delta_sequence("w1", "i1", 1));
         assert!(!roster.accept_delta_sequence("w1", "i2", 1));
@@ -768,34 +718,21 @@ mod tests {
     fn pull_gate_orders_authoritative_writes_by_the_snapshot_counter() {
         let roster = locked();
         let mut roster = roster.lock().unwrap();
-        // A stamped ZERO counter (before the first push) starts the slot and applies.
         assert!(roster.accept_roster_pull("w1", "i1", Some(0)));
         assert!(roster.accept_delta_sequence("w1", "i1", 1));
-        // An unsequenced summary (a legacy build) applies without touching the slot.
         assert!(roster.accept_roster_pull("w1", "i1", None));
-        // The pull applies and raises the watermark: a delta still in
-        // flight when the pull answered never overwrites the pull.
         assert!(roster.accept_roster_pull("w1", "i1", Some(5)));
         assert!(!roster.accept_delta_sequence("w1", "i1", 5));
         assert!(!roster.accept_delta_sequence("w1", "i1", 4));
         assert!(roster.accept_delta_sequence("w1", "i1", 6));
-        // The raise never lowers the watermark.
         assert!(!roster.accept_roster_pull("w1", "i1", Some(3)));
-        // A pull AT the applied watermark still applies: its snapshot was taken after that
-        // delta stamped, so it carries the delta's change and possibly more.
         assert!(roster.accept_roster_pull("w1", "i1", Some(6)));
-        // A pull below the applied watermark is stale: a delta stamped after already applied.
         assert!(roster.accept_delta_sequence("w1", "i1", 8));
         assert!(!roster.accept_roster_pull("w1", "i1", Some(7)));
-        // The stamped-zero pull is sequenced like any other: a DELAYED
-        // zero-counter snapshot drops instead of overwriting the newer
-        // delta's state.
         assert!(!roster.accept_roster_pull("w1", "i1", Some(0)));
-        // A replaced process's delayed answer drops on the generation mismatch, at any counter.
         roster.note_worker_generation("w1", "i2");
         assert!(!roster.accept_roster_pull("w1", "i1", Some(9_000_000)));
         assert!(!roster.accept_roster_pull("w1", "i1", Some(0)));
-        // The replacement's own pull applies from the fresh watermark.
         assert!(roster.accept_roster_pull("w1", "i2", Some(0)));
         assert!(roster.accept_roster_pull("w1", "i2", Some(3)));
         assert!(!roster.accept_delta_sequence("w1", "i2", 3));
@@ -806,13 +743,11 @@ mod tests {
     fn replacement_watermarks_stay_bounded() {
         let roster = locked();
         let mut roster = roster.lock().unwrap();
-        // Repeated replacements never grow the store: one slot per worker.
         for generation in 1..=64 {
             roster.note_worker_generation("w1", &format!("i{generation}"));
             assert!(roster.accept_delta_sequence("w1", &format!("i{generation}"), 1));
             assert!(roster.accept_roster_pull("w1", &format!("i{generation}"), Some(2)));
             assert_eq!(roster.delta_watermarks.len(), 1);
-            // Every earlier generation's delayed frames and pulls drop.
             assert!(!roster.accept_delta_sequence("w1", &format!("i{}", generation - 1), 5));
             assert!(!roster.accept_roster_pull("w1", &format!("i{}", generation - 1), Some(5)));
         }

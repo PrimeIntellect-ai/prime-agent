@@ -1,6 +1,3 @@
-//! Process-kill primitives: every signal is identity-gated by the process start
-//! id so a recycled pid can never be mistaken for the process discovery saw.
-
 use std::path::Path;
 
 use pa_core::platform::process::{kill_pid, Signal};
@@ -8,15 +5,8 @@ use pa_types::platform::process::{is_process_alive, process_start_id, RecordedPr
 
 use super::{evaluate_shutdown_quiet_period, DaemonStateRoot, DiscoveredDaemonProcess};
 
-/// How long the residual sweep may run before it declares the listener
-/// set stuck.
 const SHUTDOWN_CONVERGENCE_TIMEOUT_MS: u128 = 10_000;
 
-/// Verified force-kill, hardened: SIGTERM, a 1s grace, then SIGKILL, then a
-/// poll loop (25ms slices, 1s deadline) reporting the kill only once the
-/// process is confirmed gone (zombies count as dead — [`is_process_alive`]).
-/// Deliberate TS divergence (TS fires SIGKILL and returns without verifying):
-/// a stop path must not claim a stop a D-state process never performed.
 pub(super) fn force_kill_daemon(pid: u32) -> bool {
     kill_daemon(pid);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
@@ -49,7 +39,6 @@ pub(super) fn is_alive(pid: u32) -> bool {
     is_process_alive(pid).unwrap_or(false)
 }
 
-/// Remove a socket file if present; false when the unlink fails.
 pub(super) fn remove_socket_file(socket_path: &Path) -> bool {
     match std::fs::remove_file(socket_path) {
         Ok(()) => true,
@@ -107,13 +96,6 @@ pub(super) fn stop_tracked_process(pid: u32, expected_start_id: Option<&str>) ->
     RecordedProcess::probe(pid, expected_start_id) == RecordedProcess::Gone
 }
 
-/// The `--force` residual sweep: kill whatever product listeners remain in
-/// the invocation's state root until the set quiets down or proves stuck;
-/// report the survivors as failures. The sweep re-scans with the same root,
-/// so daemons in any other root are never candidates, and worker sockets
-/// never appear in the census (a supervisor's workers stop through their
-/// tracked descriptors; deliberate TS divergence: TS's sweep killed worker
-/// listeners too).
 pub(super) fn terminate_verified_residuals(
     root: &DaemonStateRoot,
     stopped: &mut Vec<(String, String)>,
@@ -181,8 +163,6 @@ pub(super) fn record_residuals(
     }
 }
 
-/// Kill one verified listener: the start-id gate must still name the
-/// same process before and after the signal.
 pub(super) fn terminate_verified_listener(listener: &DiscoveredDaemonProcess) -> bool {
     let Some(start_id) = process_start_id(listener.pid) else {
         return false;
@@ -233,8 +213,6 @@ mod tests {
     use std::collections::HashSet;
     use std::path::PathBuf;
 
-    /// A state root inside a test-created fixture dir; the ambient
-    /// environment's real paths are never part of any sweep.
     fn fixture_root(dir: &Path) -> DaemonStateRoot {
         DaemonStateRoot {
             agent_dir: dir.join("agent"),
@@ -243,9 +221,6 @@ mod tests {
         }
     }
 
-    /// A tracked-worker descriptor plus the record files the stop path prunes.
-    /// The record names the given pid and start id, so a test can point it at a
-    /// recycled pid or at a live worker.
     struct TrackedWorkerFixture {
         descriptor: PathBuf,
         worker_socket: PathBuf,
@@ -291,8 +266,6 @@ mod tests {
 
     #[test]
     fn residual_sweep_over_an_empty_fixture_root_reports_nothing() {
-        // No product daemon is spawned here: the sweep over an empty listener
-        // set completes after the quiet period and reports nothing.
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = fixture_root(tmp.path());
         let mut stopped: Vec<(String, String)> = Vec::new();
@@ -378,8 +351,6 @@ mod tests {
     fn force_stop_tracked_workers_prunes_a_recycled_pid_without_signalling_it() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let supervisor_socket_path = tmp.path().join("sockets").join("daemon.sock");
-        // A live process stands in for the recycled pid: the record's start id
-        // names the worker that used to own this pid, not its current owner.
         let mut child = std::process::Command::new("sleep")
             .arg("60")
             .stdout(std::process::Stdio::null())

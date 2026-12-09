@@ -1,6 +1,3 @@
-//! The key wiring: user overrides over the inert defaults, the page keys,
-//! the double ctrl+c exit, and the kitty releases.
-
 use super::*;
 
 use super::super::rename::RenameTarget;
@@ -51,8 +48,6 @@ fn page_keys_step_by_visible_list_rows() {
         row.summary = serde_json::json!({ "sessionName": row.identity.clone() });
         mode.rows.push(row);
     }
-    // The terminal height of the last frame sets the page step (`max(1, max(4, rows - 9))`),
-    // with the 4-row floor covering short terminals and the pre-render height 0.
     for (height, step) in [(40usize, 31usize), (24, 15), (12, 4), (5, 4), (0, 4)] {
         mode.render_frame(120, height);
         assert_eq!(mode.page_step(), step, "step at terminal height {height}");
@@ -85,10 +80,6 @@ fn expand_and_new_key_overrides_fire_and_defaults_are_inert() {
     assert!(mode.opened.is_none());
 }
 
-/// The scoped view's ctrl+n creates the new session under the scope
-/// root (the operator's 2026-09-28 directive): one level below it and
-/// in its directory, so it lists in this view and the agents-back
-/// return lands here.
 #[test]
 fn new_key_in_a_scoped_view_creates_under_the_scope_root() {
     let mut parent = parent_summary("p");
@@ -122,13 +113,9 @@ fn new_key_in_a_scoped_view_creates_under_the_scope_root() {
     );
 }
 
-/// The `app.agents.program` key (default ctrl+o): the parent expands its list with the
-/// program's capped, padded rows; the code rows never take the selection.
 #[test]
 fn program_key_shows_and_hides_the_spawn_program() {
     let mut mode = mode_with_parent_and_child();
-    // The child spawned from a 12-line cell: the program block caps at 10 lines and counts the
-    // remainder (the trailing newline strips).
     mode.roster[1]["summary"]["spawnCode"] = serde_json::json!(
         "line0\nline1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\nline11\n"
     );
@@ -169,13 +156,6 @@ fn program_key_shows_and_hides_the_spawn_program() {
     );
 }
 
-/// TS `enterRenameMode`/`confirmRename` (the `app.agents.rename` key,
-/// default ctrl+r): the composer owns the prompt and the key routing —
-/// the header and the save/cancel hint render, the prefill is the
-/// session's name, the editing grammar matches the search field, Enter
-/// submits the trimmed name with the live target, a large paste saves
-/// expanded, Esc exits with the query untouched, and a child row enters
-/// with its own live target.
 #[test]
 fn rename_key_composes_edits_and_dispatches() {
     let mut mode = mode_with_parent_and_child();
@@ -188,8 +168,6 @@ fn rename_key_composes_edits_and_dispatches() {
         "p name",
         "the prefill is the session name"
     );
-    // The rendered frame: the warning header rides INSIDE the box; the hint:
-    // save/cancel.
     let (frame, _) = mode.render_frame(120, 20);
     let rendered: Vec<String> = frame.iter().map(flat).collect();
     let header_row = rendered
@@ -236,8 +214,6 @@ fn rename_key_composes_edits_and_dispatches() {
     assert_eq!(mode.status_text(), Some("Renaming agent..."));
     mode.rename_result(rename.expect("the dispatched rename"), Ok(()));
     assert_eq!(mode.status_text(), Some("Renamed to new"));
-    // Esc exits back to search; the query stays untouched. Ctrl+C cancels too (the default
-    // cancel binding includes it; the force-quit guard's handled note rides the routing).
     mode.handle_key("ctrl+r");
     mode.handle_key("escape");
     assert!(matches!(mode.composer, Composer::Search));
@@ -247,7 +223,6 @@ fn rename_key_composes_edits_and_dispatches() {
         matches!(mode.composer, Composer::Search),
         "ctrl+c cancels rename mode (TS :1120)"
     );
-    // A large paste shows as a marker; the save expands it.
     mode.handle_key("ctrl+r");
     mode.handle_key("ctrl+u");
     let pasted = "x".repeat(1200);
@@ -257,9 +232,6 @@ fn rename_key_composes_edits_and_dispatches() {
         mode.pending_rename.take().map(|rename| rename.name),
         Some(pasted)
     );
-    // A subagent row enters rename mode too (TS #2529: agent and
-    // subagent rows both carry a renameable session). Expand the list
-    // so the child row is the selection's landing.
     mode.handle_key("down");
     mode.handle_key("enter");
     mode.handle_key("down");
@@ -296,8 +268,6 @@ fn second_ctrl_c_exits_and_other_keys_clear_the_hint() {
     assert!(mode.running);
 }
 
-/// Kitty-protocol key releases map to no key id: a release never runs `handle_key`'s "any
-/// other key" arm — which would clear the armed exit hint mid double-Ctrl+C.
 #[test]
 fn kitty_releases_map_to_no_key_id() {
     let mut release = crossterm::event::KeyEvent::new(
@@ -311,7 +281,6 @@ fn kitty_releases_map_to_no_key_id() {
 #[test]
 fn exit_hint_renders_the_effective_app_clear_key() {
     let mut mode = mode_with_user_bindings(&[("app.clear", "ctrl+q")]);
-    // The rebound key arms the hint, rendered with the override.
     mode.handle_key("ctrl+q");
     assert!(mode.exit_armed);
     assert_eq!(

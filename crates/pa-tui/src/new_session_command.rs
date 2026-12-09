@@ -1,16 +1,9 @@
-//! `/new` argument parsing (TS `new-session-command.ts`): the `--name`
-//! option plus the verbatim initial prompt, with `--` separating the two.
-
-/// A parsed `/new` suffix: the `--name` value and the initial prompt, both
-/// verbatim (never trimmed).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct NewSessionCommand {
     pub(crate) name: Option<String>,
     pub(crate) prompt: Option<String>,
 }
 
-/// Parse the raw suffix after the `/new` command name
-/// (TS `parseNewSessionCommand`).
 pub(crate) fn parse_new_session_command(raw_args: &str) -> Result<NewSessionCommand, String> {
     if raw_args.is_empty() {
         return Ok(NewSessionCommand::default());
@@ -71,8 +64,6 @@ pub(crate) fn parse_new_session_command(raw_args: &str) -> Result<NewSessionComm
     })
 }
 
-/// TS `consumeNewSeparator`: any run of spaces/tabs, then at most one
-/// newline — a zero-length consumption is the given error.
 fn consume_new_separator<'a>(value: &'a str, error: &str) -> Result<&'a str, String> {
     let trimmed = value.trim_start_matches([' ', '\t']);
     let offset = value.len() - trimmed.len();
@@ -89,8 +80,6 @@ fn consume_new_separator<'a>(value: &'a str, error: &str) -> Result<&'a str, Str
     Ok(&value[offset..])
 }
 
-/// TS `requireNewPrompt`: a separator, then a prompt with non-whitespace
-/// content, returned verbatim.
 fn require_new_prompt(value: &str) -> Result<String, String> {
     let prompt = consume_new_separator(value, "Missing prompt after /new \"--\"")?;
     if prompt.trim().is_empty() {
@@ -99,23 +88,18 @@ fn require_new_prompt(value: &str) -> Result<String, String> {
     Ok(prompt.to_string())
 }
 
-/// TS's `/^<token>(?:\s|$)/` checks: the token starts the value and is
-/// followed by whitespace or the end.
 fn starts_with_token(value: &str, token: &str) -> bool {
     value
         .strip_prefix(token)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
 }
 
-/// TS `args.match(/^\S+/)?.[0] ?? args`: the first non-whitespace run.
 fn first_word(value: &str) -> &str {
     value
         .find(char::is_whitespace)
         .map_or(value, |end| &value[..end])
 }
 
-/// The `--name` value: quoted (the quote pair preserved spaces) or the first
-/// word, with the remainder after it.
 fn split_name(rest: &str) -> Result<(String, &str), String> {
     if let Some(quote @ ('"' | '\'')) = rest.chars().next() {
         let Some(closing) = rest[1..].find(quote) else {
@@ -156,7 +140,6 @@ mod tests {
                     prompt: Some("  --keep\nformat  ".to_string()),
                 },
             ),
-            // The bare `--` form the TS wiring depends on.
             (
                 " -- prompt",
                 NewSessionCommand {
@@ -164,7 +147,6 @@ mod tests {
                     prompt: Some("prompt".to_string()),
                 },
             ),
-            // The bare `/new`.
             ("", NewSessionCommand::default()),
         ];
         for (raw, expected) in ok {

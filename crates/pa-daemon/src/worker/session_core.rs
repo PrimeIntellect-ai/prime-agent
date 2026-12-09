@@ -1,4 +1,3 @@
-//! The live session's state block.
 use super::QueuedItem;
 
 use std::collections::VecDeque;
@@ -8,8 +7,6 @@ use serde_json::Value;
 use crate::session_store::SessionFile;
 use crate::types::SessionActionSnapshot;
 
-/// The live session: store, queue, sequencing; shared by the connection
-/// tasks, the runner, and the compaction manager via the core mutex.
 pub(crate) struct SessionCore {
     pub(crate) active_session_id: String,
     pub(crate) generation: String,

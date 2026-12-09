@@ -110,7 +110,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             with self.server.children_arrived:
                 self.server.child_requests.setdefault(task, []).append(body)
                 self.server.children_arrived.notify_all()
-            # Keep the actual spawned child live; no settle/passive hydration is exercised.
             if not self.server.release_children.wait(300):
                 self.server.child_reply_timeout = True
             phase, requests = task, self.server.child_requests[task]
@@ -143,7 +142,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             self.wfile.write(wire.encode())
         except (BrokenPipeError, ConnectionResetError):
-            pass  # Actual shutdown interrupts the held child's connection.
+            pass
 
 
 def current_probe(requests, phase):
@@ -167,7 +166,6 @@ def suffix(identifier, all_ids):
     for size in range(8, len(identifier) + 1):
         candidate = identifier[-size:]
         if sum(value.endswith(candidate) for value in {normalize(value) for value in all_ids}) == 1:
-            # Exercise both case and hyphen normalization, not just a substring.
             return candidate[:4].upper() + '-' + candidate[4:].upper()
     raise AssertionError('fixture did not generate a unique ID suffix')
 
@@ -194,8 +192,6 @@ def ready_children(snapshot, expected_child_ids, expected_tasks=MAIN_CHILD_TASKS
         assert all(isinstance(value, str) and value for value in published), 'invalid published live child ID'
         assert len(set(published)) == len(published), 'duplicate published live child IDs'
         complete = complete and len(published) == len(expected_tasks)
-    # Only explicit None is a transient admission/publication state. Validate
-    # every present ID first, even if another field has not been published.
     return rows if complete else None
 
 
@@ -209,8 +205,6 @@ def await_child_identities(first, read_snapshot, observation, clock=time.monoton
     while rows is None:
         remaining = deadline - clock()
         assert remaining > 0, 'spawned children did not publish live IDs before deadline'
-        # Each poll executes the actual RLM host read in another REPL tool call.
-        # The request itself yields to publication; no fixed sleep grants readiness.
         snapshot = read_snapshot(len(observation['identity_polls']) + 1, remaining)
         observation['identity_polls'].append(snapshot)
         assert clock() < deadline, 'spawned child identity observation exceeded deadline'
@@ -253,7 +247,7 @@ def selected(row, expected, marker):
 
 def rejected(row, kind):
     errors = [row[operation].get('error', '') for operation in ('get', 'recent')]
-    assert all(errors), row  # A successful foreign/ambiguous read is never accepted.
+    assert all(errors), row
     if kind == 'ambiguous':
         assert all('Ambiguous active session' in error for error in errors), errors
     else:
@@ -328,7 +322,7 @@ def run_case(binary, root, observation):
                             assert scope.ownership(pid, identity), 'worker lacked fixture ownership'
                             matches.append((pid, identity))
                     except (OSError, ValueError):
-                        pass  # Atomic/transitional descriptor reads are not readiness.
+                        pass
                 if matches:
                     assert len(matches) == 1, 'duplicate descriptor identity'
                     observation.setdefault('worker_identities', {})[name] = matches[0]
@@ -338,8 +332,6 @@ def run_case(binary, root, observation):
             return row
         parent = create('observe-parent')
         other_parent = create('observe-other-parent')
-        # Parentless roots are siblings in both products. An actual child of
-        # that sibling is outside this root's nuclear family (nephew/niece).
         provider.phase = 'foreign_spawn_setup'
         provider.code = """import json, dataclasses
 await rlm.spawn('OBSERVE_TASK_FOREIGN', name='observe-foreign-child', model='fixture/observe-fixture')
@@ -419,12 +411,9 @@ print('OBSERVE_SELECTORS_PARITY=' + json.dumps({'children': [dataclasses.asdict(
         collision = probe('collision', {'exact_id_over_name': a['active']})
         contract['exact_id_over_name'] = selected(collision['exact_id_over_name'], a, 'OBSERVE_TASK_A')
         client.call('rename', activeSessionId=b['active'], name='observe-child-b')
-        # Parent and child belong to distinct name namespaces, but both are
-        # reachable from the parent.
         client.call('rename', activeSessionId=parent['active'], name='observe-child-a')
         ambiguous = probe('ambiguity', {'duplicate_name': 'observe-child-a'})
         contract['duplicate_name'] = rejected(ambiguous['duplicate_name'], 'ambiguous')
-        # Selection is proven only for resident rows; no hydration or full summary equality.
         assert len(observation['worker_identities']) == 2, 'missing owned root-worker proof'
         assert set(provider.child_requests) == ALL_TASKS, 'missing live spawned-child proof'
         assert all(len(requests) == 1 for requests in provider.child_requests.values()), 'child retried/finished during selection'
@@ -443,7 +432,6 @@ print('OBSERVE_SELECTORS_PARITY=' + json.dumps({'children': [dataclasses.asdict(
         done.set()
         if tracker.ident is not None:
             tracker.join(timeout=2)
-        # Shutdown must interrupt the held child turns before provider teardown.
         finish(scope, client, process, observation)
         provider.release_children.set()
         observation['requests'] = provider.requests
@@ -490,7 +478,7 @@ def main():
                 receipt['directory_cleanup_error'] = str(cleanup_error)
                 receipt['verified'] = False
                 if not primary_pending:
-                    raise  # Preserve an earlier probe error instead of replacing it.
+                    raise
 
     except Exception as error:
         receipt['error'] = str(error)

@@ -1,7 +1,3 @@
-//! Late (fire-and-forget) `agent_message.send` receipts: the persisted
-//! custom entry plus the `python_repl` tool-result patch (TS
-//! `IPYTHON_SENT_AGENT_MESSAGE_CUSTOM_ENTRY` handling in agent-session.ts).
-
 use std::sync::Arc;
 
 use pa_agent::agent::Agent;
@@ -14,19 +10,14 @@ use crate::kernel::shared::{parse_sent_agent_message, KernelSentAgentMessage};
 use crate::session::manager::SessionManager;
 use crate::tools::ipython::sent_agent_message_json;
 
-/// The persisted row for one receipt that landed after its cell's tool
-/// result (TS `IPYTHON_SENT_AGENT_MESSAGE_CUSTOM_ENTRY`).
 pub const IPYTHON_SENT_AGENT_MESSAGE_CUSTOM_TYPE: &str = "ipython_sent_agent_message";
 
-/// One persisted receipt parsed off the session branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistedSentAgentMessage {
     pub tool_call_id: String,
     pub message: KernelSentAgentMessage,
 }
 
-/// The custom-entry payload: `{ toolCallId, message }` with the TS wire
-/// shape for the message.
 #[must_use]
 pub fn sent_agent_message_entry(tool_call_id: &str, message: &KernelSentAgentMessage) -> Value {
     json!({
@@ -35,7 +26,6 @@ pub fn sent_agent_message_entry(tool_call_id: &str, message: &KernelSentAgentMes
     })
 }
 
-/// Parse one persisted receipt payload; `None` on a malformed record.
 #[must_use]
 pub fn parse_persisted_sent_agent_message(payload: &Value) -> Option<PersistedSentAgentMessage> {
     let tool_call_id = payload.get("toolCallId")?.as_str()?;
@@ -46,7 +36,6 @@ pub fn parse_persisted_sent_agent_message(payload: &Value) -> Option<PersistedSe
     })
 }
 
-/// The receipts on session entries, oldest first.
 #[must_use]
 pub fn scan_sent_agent_message_entries<'a>(
     entries: impl IntoIterator<Item = &'a FileEntry>,
@@ -67,9 +56,6 @@ pub fn scan_sent_agent_message_entries<'a>(
         .collect()
 }
 
-/// Patch one receipt onto a `python_repl` tool result's `sentAgentMessages`
-/// details (TS `appendSentAgentMessageToToolResult`): `true` when the row
-/// is the matching tool result, whether or not the receipt is new.
 pub(crate) fn append_to_tool_result(
     row: &mut AgentMessage,
     tool_call_id: &str,
@@ -78,9 +64,6 @@ pub(crate) fn append_to_tool_result(
     let AgentMessage::Standard(Message::ToolResult(result)) = row else {
         return false;
     };
-    // The python tool's aliases all count (an `ipython`/`python`-named
-    // call, and TS-era files, store the name the model called): the
-    // receipt patches the row whatever the alias was.
     if result.tool_call_id != tool_call_id || !pa_types::ai::is_python_tool_name(&result.tool_name)
     {
         return false;
@@ -105,9 +88,6 @@ pub(crate) fn append_to_tool_result(
     true
 }
 
-/// Record one late receipt (TS `_recordLateIpythonSentAgentMessage`): the
-/// custom entry persists it (once per message id) and the newest matching
-/// `python_repl` tool result in agent state carries it.
 pub(crate) async fn record(
     session: &Arc<Mutex<SessionManager>>,
     agent: &Arc<Agent>,
@@ -145,9 +125,6 @@ pub(crate) async fn record(
     persistence
 }
 
-/// Patch every persisted receipt onto the rebuilt tool results (TS
-/// `_restoreLateIpythonSentAgentMessages`): the engine build's
-/// restoration pass over the session's loaded branch.
 pub(crate) async fn restore(session: &Arc<Mutex<SessionManager>>, agent: &Arc<Agent>) {
     let persisted = session.lock().await.late_sent_agent_messages();
     if persisted.is_empty() {
@@ -166,10 +143,6 @@ pub(crate) async fn restore(session: &Arc<Mutex<SessionManager>>, agent: &Arc<Ag
         .await;
 }
 
-/// The landing arm (TS `_applyLateIpythonSentAgentMessages`): one row
-/// landing through the agent's `MessageEnd` seam picks up every receipt
-/// already persisted for its call. The session's custom entries are the
-/// single parked-receipt source, so no second map exists here.
 pub(crate) fn landing_transform(
     session: &Arc<Mutex<SessionManager>>,
 ) -> pa_agent::agent::MessageEndTransformFn {
@@ -177,9 +150,6 @@ pub(crate) fn landing_transform(
     Arc::new(move |message| {
         let session = Arc::clone(&session);
         Box::pin(async move {
-            // The cheap filter runs before any lock: only a python tool
-            // result can carry receipts. `append_to_tool_result` owns the
-            // call-id match.
             if !matches!(
                 &message,
                 AgentMessage::Standard(Message::ToolResult(result))
@@ -273,7 +243,6 @@ mod tests {
         assert_eq!(rows[0]["id"], "agentmsg_1");
         assert_eq!(rows[0]["target"]["sessionName"], "Worker");
 
-        // The same receipt id does not double-append.
         assert!(append_to_tool_result(&mut matching, "call-1", &sent));
         assert_eq!(
             tool_result_details(&matching).expect("details")["sentAgentMessages"]
@@ -283,8 +252,6 @@ mod tests {
             1
         );
 
-        // A row without details gains them; a foreign tool id and a
-        // non-python_repl result stay untouched.
         let mut bare = python_tool_result("call-2", None);
         assert!(append_to_tool_result(&mut bare, "call-2", &sent));
         assert_eq!(
@@ -310,8 +277,6 @@ mod tests {
         assert!(!append_to_tool_result(&mut foreign_tool, "call-3", &sent));
         assert!(tool_result_details(&foreign_tool).is_none());
 
-        // The python tool's aliases count too (an `ipython`-named call,
-        // the name TS-era files store).
         let mut aliased = AgentMessage::Standard(Message::ToolResult(ToolResultMessage {
             tool_call_id: "call-4".to_string(),
             tool_name: "ipython".to_string(),
@@ -390,7 +355,7 @@ mod tests {
                 .unwrap();
             let file = session.get_session_file().unwrap().to_path_buf();
             std::fs::remove_file(&file).unwrap();
-            std::fs::create_dir(&file).unwrap(); // deterministic append failure, even as root
+            std::fs::create_dir(&file).unwrap();
             let session = Arc::new(Mutex::new(session));
             let agent = agent_with(if landed {
                 vec![python_tool_result("call-1", None)]
@@ -432,8 +397,6 @@ mod tests {
         .await
         .unwrap();
 
-        // The rebuilt engine's rows: the tool result alone, without the
-        // receipts (they landed after the cell settled).
         let agent = agent_with(vec![python_tool_result("call-1", None)]);
         restore(&session, &agent).await;
         let state = agent.state().await;

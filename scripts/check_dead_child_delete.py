@@ -98,8 +98,6 @@ def observe(binary, root, observed):
         assert len(boundary) == 1, 'expected exactly one original deletion boundary'
         observed['retry_response'] = control.call('kill', **payload)
         observed['ledger_after_retry'] = ledger()
-        # No second deletion boundary; usage amendments, if any, retain
-        # their actual rows and are not normalized out of this count.
         after = delete_contract(observed['ledger_after_retry'], child_id)
         assert after == boundary, 'idempotent retry changed the original boundary'
         observed['behavior_verified'] = True

@@ -1,5 +1,3 @@
-//! `SessionManager` part 2: queries, branches, labels, status entries.
-
 use pa_types::session::{
     AgentMessage, CustomMessageEntry, FileEntry, GitContext, GitStateEntry, LabelEntry,
     SessionStateStatus,
@@ -9,7 +7,6 @@ use super::manager::SessionManager;
 use super::CONTENT_ENTRY_TYPES;
 
 impl SessionManager {
-    /// The active session state (latest normalized `session_state` entry).
     #[must_use]
     pub fn get_session_state(&self) -> Option<SessionStateStatus> {
         for entry in self.get_entries().iter().rev() {
@@ -20,8 +17,6 @@ impl SessionManager {
         None
     }
 
-    /// True when the session holds user-meaningful content beyond the default
-    /// creation prefix (`model_change`, `thinking_level_change`, `service_tier_change`).
     #[must_use]
     pub fn has_user_content(&self) -> bool {
         let owned_entries = self.get_entries();
@@ -64,8 +59,6 @@ impl SessionManager {
         Ok(id)
     }
 
-    /// Append `git` as a `git_state` row when it differs from the nearest
-    /// git context on the active branch (or the header); returns the new id.
     pub fn record_git_state_if_changed(&mut self, git: GitContext) -> Option<String> {
         if self.active_git_context().as_ref() == Some(&git) {
             return None;
@@ -111,6 +104,7 @@ impl SessionManager {
     ///
     /// The underlying I/O error when the durable append fails.
     ///
+    ///
     /// # Panics
     ///
     /// Asserts that the target entry exists.
@@ -137,8 +131,6 @@ impl SessionManager {
         Ok(id)
     }
 
-    /// `getFlatTree`: every entry in file order with its active label and
-    /// label timestamp (the `get_session_tree` wire shape's source).
     #[must_use]
     pub fn get_flat_tree(&self) -> Vec<(FileEntry, Option<String>, Option<String>)> {
         self.get_entries()
@@ -152,8 +144,6 @@ impl SessionManager {
             .collect()
     }
 
-    /// `getUserMessagesForForking`: user messages with their text, in file
-    /// order (TS `AgentSession.getUserMessagesForForking`).
     #[must_use]
     pub fn get_user_messages_for_forking(&self) -> Vec<(String, String)> {
         self.get_entries()
@@ -172,7 +162,6 @@ impl SessionManager {
             .collect()
     }
 
-    /// The ancestor path (file order) ending at `from_id` (default: leaf).
     pub fn get_branch(&self, from_id: Option<&str>) -> Vec<&FileEntry> {
         let start = from_id
             .map(str::to_string)
@@ -190,8 +179,6 @@ impl SessionManager {
         path
     }
 
-    /// Move the leaf to `branch_from_id` (the session keeps its file).
-    ///
     /// # Panics
     ///
     /// Asserts that the target entry exists.
@@ -203,16 +190,14 @@ impl SessionManager {
         self.set_leaf_id(Some(branch_from_id));
     }
 
-    /// Reset the leaf to the root (next append starts a new root branch).
     pub fn reset_leaf(&mut self) {
         self.set_leaf_id(None);
     }
 
-    /// Branch with a summary message describing what the abandoned branch held.
-    ///
     /// # Errors
     ///
     /// I/O error when the summary append fails; the leaf is restored.
+    ///
     ///
     /// # Panics
     ///
@@ -248,7 +233,6 @@ impl SessionManager {
             base,
         });
         if let Err(error) = appended {
-            // The move must not outlive the failed append.
             self.set_leaf_id(previous_leaf.as_deref());
             return Err(error);
         }
@@ -338,7 +322,6 @@ mod tests {
     fn user_content_detection() {
         let tmp = tempfile::tempdir().unwrap();
         let mut manager = SessionManager::in_memory(tmp.path());
-        // Creation prefix only: no user content.
         manager.append_model_change("openai", "m").unwrap();
         manager.append_thinking_level_change("medium").unwrap();
         assert!(!manager.has_user_content());

@@ -1,9 +1,3 @@
-//! Passive inbound GOAWAY tracking for the bedrock h2c transport.
-//!
-//! The `h2` crate files a received GOAWAY as the connection's pending error, but a later
-//! failure overwrites it before a mid-body read observes it; this module scans the wire for
-//! GOAWAYs and feeds the classification to [`super::h2`].
-
 use std::sync::{Arc, Mutex};
 
 use crate::utils_inner::h2_classify::classify_h2_error;
@@ -12,21 +6,17 @@ use crate::utils_inner::stream_failure::H2Failure;
 const H2_FRAME_HEADER_LEN: usize = 9;
 const H2_FRAME_GOAWAY: u8 = 0x7;
 
-/// The inbound frame scanner. `h2` reads through it, so every inbound byte is observed in order;
-/// frame headers are self-delimiting so no HPACK knowledge is needed to track boundaries.
 #[derive(Default)]
 struct GoAwayTracker {
     header: [u8; H2_FRAME_HEADER_LEN],
     header_filled: usize,
     payload_remaining: usize,
     tracking_goaway: bool,
-    /// First bytes of a GOAWAY payload (`last_stream_id` + error code prefix).
     goaway_prefix: Vec<u8>,
     last_goaway_code: Option<u32>,
 }
 
 impl GoAwayTracker {
-    /// Feed the bytes just read from the wire.
     fn observe(&mut self, chunk: &[u8]) {
         let mut rest = chunk;
         loop {
@@ -81,23 +71,18 @@ impl GoAwayTracker {
     }
 }
 
-/// The shared tracker a transport response reads its GOAWAY state from.
 #[derive(Clone, Default)]
 pub(crate) struct GoAwayObserver {
     inner: Arc<Mutex<GoAwayTracker>>,
 }
 
 impl GoAwayObserver {
-    /// The last GOAWAY error code the peer sent, if any.
     fn last_goaway_code(&self) -> Option<u32> {
         self.inner
             .lock()
             .map_or(None, |tracker| tracker.last_goaway_code)
     }
 
-    /// The mid-body failure detail behind an `h2` error, preferring a received GOAWAY over the
-    /// stream/socket failure that followed it (the TS transport reports the session error even when
-    /// a reset clobbers it).
     pub(crate) fn classify_mid_body(&self, error: &h2::Error) -> H2Failure {
         if let Some(code) = self.last_goaway_code() {
             return H2Failure::SessionClosed { code };
@@ -106,7 +91,6 @@ impl GoAwayObserver {
     }
 }
 
-/// The pass-through read half: observes the inbound bytes, then hands them to the socket untouched.
 pub(crate) struct TrackedReadHalf {
     inner: tokio::net::tcp::OwnedReadHalf,
     observer: GoAwayObserver,
@@ -142,7 +126,6 @@ impl tokio::io::AsyncRead for TrackedReadHalf {
     }
 }
 
-/// The stream handed to `h2::client::handshake`: tracked inbound half, pass-through outbound half.
 pub(crate) struct TrackedStream {
     read: TrackedReadHalf,
     write: tokio::net::tcp::OwnedWriteHalf,
@@ -204,26 +187,21 @@ mod tests {
         out
     }
 
-    /// Byte-chunked observation: HEADERS, DATA, then GOAWAY(1) split across arbitrary read
-    /// boundaries is still recognized. A later GOAWAY-shaped frame on a stream (not stream 0)
-    /// is ignored.
     #[test]
     fn tracks_goaway_across_chunk_boundaries() {
         let observer = GoAwayObserver::default();
         let mut tracker = observer.inner.lock().unwrap();
         let mut wire = Vec::new();
-        wire.extend_from_slice(&frame(0x1, 0x4, 1, &[0x88])); // HEADERS
-        wire.extend_from_slice(&frame(0x0, 0x0, 1, &[0u8; 16])); // DATA
+        wire.extend_from_slice(&frame(0x1, 0x4, 1, &[0x88]));
+        wire.extend_from_slice(&frame(0x0, 0x0, 1, &[0u8; 16]));
         let mut goaway_payload = Vec::new();
-        goaway_payload.extend_from_slice(&1u32.to_be_bytes()); // last stream id
-        goaway_payload.extend_from_slice(&1u32.to_be_bytes()); // error code
+        goaway_payload.extend_from_slice(&1u32.to_be_bytes());
+        goaway_payload.extend_from_slice(&1u32.to_be_bytes());
         wire.extend_from_slice(&frame(0x7, 0x0, 0, &goaway_payload));
         let mut stream_scoped = Vec::new();
         stream_scoped.extend_from_slice(&1u32.to_be_bytes());
         stream_scoped.extend_from_slice(&2u32.to_be_bytes());
-        // A GOAWAY-shaped frame on the wrong stream.
         wire.extend_from_slice(&frame(0x7, 0x0, 3, &stream_scoped));
-        // Feed in odd-size chunks.
         let mut rest = wire.as_slice();
         while !rest.is_empty() {
             let take = rest.len().min(7);

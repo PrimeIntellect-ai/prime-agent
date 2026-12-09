@@ -1,4 +1,3 @@
-// Pedantic-gate dispositions as src/lib.rs (large_futures/too_many_lines/casts).
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -7,10 +6,6 @@
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-
-//! Verifier integration tests for the restore-path guards: a restored function runs against the
-//! LIVE namespace; the post-restore debounced auto-snapshot skips while unchanged; a failed restore
-//! keeps the on-disk payload the fresher copy.
 #![cfg(unix)]
 
 use std::collections::HashMap;
@@ -49,8 +44,6 @@ fn kernel_python() -> Option<PathBuf> {
     None
 }
 
-/// Options with a snapshot dir; `None` (skip) when no kernel interpreter is
-/// available. `debounce_ms` shortens the auto-snapshot window in tests.
 fn test_options(
     snapshot_dir: Option<&Path>,
     debounce_ms: Option<u64>,
@@ -92,7 +85,6 @@ fn file_bytes(path: &Path) -> Vec<u8> {
     std::fs::read(path).expect("read file")
 }
 
-/// Wait out the debounced auto-snapshot window.
 async fn wait_out_debounce(ms: u64) {
     tokio::time::sleep(Duration::from_millis(ms)).await;
 }
@@ -119,8 +111,6 @@ async fn restored_functions_run_against_live_namespace_globals() {
     assert!(snapshot.saved.iter().any(|name| name == "reader"));
     writer.kill();
 
-    // A fresh kernel on the same snapshot: the restore revives the saved
-    // functions against the live namespace of THIS kernel.
     let Some(reader_options) = test_options(Some(dir.path()), None) else {
         return;
     };
@@ -133,8 +123,6 @@ async fn restored_functions_run_against_live_namespace_globals() {
     assert!(restore.restored.iter().any(|name| name == "reader"));
     assert!(restore.restored.iter().any(|name| name == "prober"));
 
-    // A global redefined after the restore wins over the frozen value the
-    // saved function captured at snapshot time (pre-fix this returned 1).
     let live = execute(&reader, "G = 2\nreader()").await;
     assert_eq!(
         live.status,
@@ -144,8 +132,6 @@ async fn restored_functions_run_against_live_namespace_globals() {
     );
     assert_eq!(live.result.as_deref(), Some("2"));
 
-    // A name the saved function references but the snapshot never saved
-    // resolves once defined in the live namespace (pre-fix: NameError).
     let late = execute(&reader, "late = 'live'\nprober()").await;
     assert_eq!(
         late.status,
@@ -190,8 +176,6 @@ async fn post_restore_auto_snapshot_skips_until_a_real_cell_changes_the_namespac
         "the dispose flush wrote the manifest"
     );
 
-    // Production order (the provisioner): restore, then the bootstrap
-    // (whose execution schedules the debounced snapshot), then the arm.
     let Some(reader_options) = test_options(Some(dir.path()), Some(50)) else {
         return;
     };
@@ -211,8 +195,6 @@ async fn post_restore_auto_snapshot_skips_until_a_real_cell_changes_the_namespac
     assert_eq!(bootstrap.status, ExecuteStatus::Ok);
     reader.mark_restored_namespace_fresh();
 
-    // The debounced snapshot scheduled by the bootstrap must skip: the
-    // payload and manifest are byte-identical to what the restore read.
     let payload_before = file_bytes(&snapshot_path);
     let manifest_before = file_bytes(&manifest_path);
     wait_out_debounce(400).await;
@@ -223,8 +205,6 @@ async fn post_restore_auto_snapshot_skips_until_a_real_cell_changes_the_namespac
     );
     assert_eq!(file_bytes(&manifest_path), manifest_before);
 
-    // A real cell changes the namespace: the next debounced snapshot runs and
-    // carries both variables.
     let changed = execute(&reader, "user_var = 7").await;
     assert_eq!(changed.status, ExecuteStatus::Ok);
     wait_out_debounce(400).await;
@@ -247,8 +227,6 @@ async fn failed_restore_keeps_the_on_disk_payload_through_the_debounced_snapshot
     let dir = tempfile::TempDir::new().expect("temp dir");
     let snapshot_path = snapshot_path_in(dir.path());
     let manifest_path = manifest_path_in(dir.path());
-    // An unloadable payload takes the same failed-restore branch as a
-    // timeout: nothing the kernel can do makes it load.
     std::fs::write(&snapshot_path, b"not-a-snapshot").expect("write bad payload");
 
     let Some(reader_options) = test_options(Some(dir.path()), Some(50)) else {
@@ -264,15 +242,10 @@ async fn failed_restore_keeps_the_on_disk_payload_through_the_debounced_snapshot
         "the unloadable payload must fail the restore"
     );
 
-    // Production order: a cell, then the arm. The first execute reprovisions (the failed restore
-    // left pending_restore set): the re-attempt fails again and hands the flush duty back — exactly
-    // why the debounced snapshot needs its own guard.
     let pass = execute(&reader, "pass").await;
     assert_eq!(pass.status, ExecuteStatus::Ok);
     reader.mark_restored_namespace_fresh();
 
-    // The debounced auto-snapshot must skip: the on-disk payload is still the
-    // fresher copy of the namespace the restore never delivered.
     wait_out_debounce(400).await;
     assert_eq!(
         file_bytes(&snapshot_path),
@@ -284,9 +257,6 @@ async fn failed_restore_keeps_the_on_disk_payload_through_the_debounced_snapshot
         "no manifest may be written for a skipped snapshot"
     );
 
-    // The dispose flush (snapshot: true) after the reprovision consumed pending_restore: the
-    // failed-restore guard is sticky until a restore fully succeeds, so the skills-only namespace
-    // still cannot replace the on-disk payload.
     let _ = reader
         .shutdown(KernelShutdownOptions {
             snapshot: true,
@@ -304,7 +274,6 @@ async fn failed_restore_keeps_the_on_disk_payload_through_the_debounced_snapshot
     );
 }
 
-/// One v2 snapshot record: 4-byte LE name length + name + 8-byte LE blob length + blob.
 fn v2_record(name: &str, blob: &[u8]) -> Vec<u8> {
     let mut record = Vec::new();
     record.extend_from_slice(&(name.len() as u32).to_le_bytes());
@@ -319,11 +288,8 @@ async fn partial_restore_keeps_the_fuller_on_disk_payload_through_the_dispose_fl
     let dir = tempfile::TempDir::new().expect("temp dir");
     let snapshot_path = snapshot_path_in(dir.path());
     let manifest_path = manifest_path_in(dir.path());
-    // A v2 payload with one loadable record and one whose blob cannot unpickle:
-    // the restore reports a partial namespace, and the on-disk payload (which
-    // still carries both) must stay the fresher copy at dispose.
     let magic = b"PRIME-AGENT-KERNEL-SNAPSHOT-V2\n";
-    let good_blob: &[u8] = &[0x80, 0x04, b'K', 0x07, b'.']; // protocol-4 pickle of 7
+    let good_blob: &[u8] = &[0x80, 0x04, b'K', 0x07, b'.'];
     let bad_blob: &[u8] = &[
         0x80, 0x00, b'n', b'o', b't', b'-', b'a', b'-', b'p', b'i', b'c', b'k', b'l', b'e',
     ];
@@ -385,9 +351,6 @@ async fn failed_restore_keeps_the_on_disk_payload_through_the_dispose_flush() {
         "the unloadable payload must fail the restore"
     );
 
-    // No cell runs between the failed restore and the dispose: the flush's
-    // pending_restore guard (armed by the failed restore itself) is the only
-    // thing standing between the skills-only namespace and the payload.
     let _ = manager
         .shutdown(KernelShutdownOptions {
             snapshot: true,
@@ -412,9 +375,6 @@ async fn zero_debounce_after_a_failed_restore_still_cannot_clobber_the_payload()
     let manifest_path = manifest_path_in(dir.path());
     std::fs::write(&snapshot_path, b"not-a-snapshot").expect("write bad payload");
 
-    // A zero debounce schedules the auto-snapshot for the first scheduler tick after the bootstrap
-    // settles — before the skip arm's production order (bootstrap, then mark) can install it. The
-    // boot hold suppresses that early shot.
     let Some(options) = test_options(Some(dir.path()), Some(0)) else {
         return;
     };
@@ -436,7 +396,6 @@ async fn zero_debounce_after_a_failed_restore_still_cannot_clobber_the_payload()
     );
     assert!(!manifest_path.exists());
 
-    // A real cell ends the boot hold: the debounced snapshot runs again.
     let changed = execute(&reader, "user_var = 7").await;
     assert_eq!(changed.status, ExecuteStatus::Ok);
     wait_out_debounce(400).await;

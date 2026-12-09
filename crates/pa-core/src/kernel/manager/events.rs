@@ -1,6 +1,3 @@
-//! Event dispatch: kernel protocol events routed to streams, display updates,
-//! and background output buffers.
-
 use super::{
     append_truncated, lock, parse_attachment_display, parse_diff_display, parse_sent_agent_message,
     Arc, Event, ExecBuffers, ExecuteStatus, Guarded, Inner, KernelBashCommands, KernelError,
@@ -37,8 +34,6 @@ impl Inner {
                                 == Some(&(pid as i32))
                             {
                                 g.background_bash_handles.remove(activity_id);
-                                // The last live handle settled: the completion notice for it is
-                                // already admitted, so owed continuations may resume.
                                 settled = g.background_bash_handles.is_empty();
                             }
                         }
@@ -92,7 +87,6 @@ impl Inner {
                         buffers.status = ExecuteStatus::Error;
                     }
                     (None, None) => {
-                        // A protocol-level error without a cell id is runtime noise.
                         self.append_diagnostic(&format!("protocol error: {evalue}"));
                     }
                     (None, Some(_)) => {}
@@ -103,16 +97,10 @@ impl Inner {
                     let _ = waiter.send(fields);
                     return;
                 }
-                // The factory bridge's lane shares the done routing: its
-                // ids are fresh UUIDs, never a cell request id.
                 if let Some(waiter) = lock(&self.guarded).factory_activity_waiters.remove(&id) {
                     let _ = waiter.send(fields);
                     return;
                 }
-                // The MCP status lane (the eager settle and the connections
-                // view) resolves the same way: its ids are fresh UUIDs, so
-                // the done event settles the listing without ever touching
-                // the active execution's slot.
                 if let Some(waiter) = lock(&self.guarded).mcp_status_waiters.remove(&id) {
                     let _ = waiter.send(fields);
                     return;
@@ -128,8 +116,6 @@ impl Inner {
                         buffers.done_fields = Some(fields.clone());
                         if status != "ok" && buffers.status == ExecuteStatus::Ok {
                             buffers.status = ExecuteStatus::Error;
-                            // State requests report failures as a done reason
-                            // without an error event.
                             if buffers.error.is_none() {
                                 if let Some(reason) = fields.get("reason").and_then(Value::as_str) {
                                     buffers.error = Some(KernelError {
@@ -144,7 +130,6 @@ impl Inner {
                     self.finish_active_execution(&execution);
                     return;
                 }
-                // A done outside the active execution settles its waiter.
                 let waiter = lock(&self.guarded).pending_done_waiters.remove(&id);
                 if let Some(tx) = waiter {
                     let _ = tx.send(());
@@ -153,13 +138,9 @@ impl Inner {
         }
     }
 
-    /// stdout/stderr events: attributed to the active execution when the id
-    /// matches, otherwise buffered as background output.
     fn route_stream(&self, id: Option<&str>, stream: StreamName, text: &str) {
         let execution = id.and_then(|id| lock(&self.guarded).active_execution(id));
         let Some(execution) = execution else {
-            // Unowned output (null id, or another cell's id): never merge it
-            // into the active cell's streams; buffer it as background output.
             self.append_background_output(text);
             return;
         };
@@ -175,10 +156,8 @@ impl Inner {
         }
     }
 
-    /// display events: diffs, attachments, sent agent messages, late or live.
     fn dispatch_display(&self, id: Option<&str>, data: &Value) {
         let execution = id.and_then(|id| lock(&self.guarded).active_execution(id));
-        // A settled cell keeps receiving late agent messages via its handler.
         let Some(execution) = execution else {
             self.dispatch_late_sent_agent_message(id, data);
             return;
@@ -246,8 +225,6 @@ impl Inner {
         }
     }
 
-    /// Unattributed stream text: attached to the newest running cell's
-    /// background buffer, or held for the next cell when the kernel is idle.
     fn append_background_output(&self, text: &str) {
         if text.is_empty() {
             return;
@@ -322,8 +299,6 @@ mod tests {
         assert!(!pending.pending_background_output_truncated);
     }
 
-    /// Deliver one bash-activity display event into the manager (the
-    /// kernel's activity track).
     fn deliver_activity(manager: &ReplKernelManager, activity: serde_json::Value) {
         let mut data = serde_json::Map::new();
         data.insert(BASH_ACTIVITY_DISPLAY_MIME.to_string(), activity);
@@ -333,8 +308,6 @@ mod tests {
         });
     }
 
-    /// One settlement counter wired as the manager's
-    /// `on_background_work_settled` callback.
     fn settlement_counter() -> (Arc<AtomicUsize>, BackgroundWorkSettledCallback) {
         let fired = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&fired);
@@ -357,8 +330,6 @@ mod tests {
         deliver_activity(&manager, activity);
         assert!(manager.has_background_work());
         assert_eq!(fired.load(Ordering::SeqCst), 0);
-        // Malformed or mismatched releases never settle the track: a zero/negative pid, a missing
-        // active flag, and an unknown id all leave the handle live.
         for release in [
             json!({ "id": "a".repeat(32), "pid": 0, "active": false }),
             json!({ "id": "a".repeat(32), "pid": -1, "active": false }),
@@ -375,14 +346,12 @@ mod tests {
             data: json!({ "application/vnd.prime-agent.diff+json": { "path": "p" } }),
         });
         assert!(manager.has_background_work());
-        // The matching release settles the track exactly once.
         deliver_activity(
             &manager,
             json!({ "id": "a".repeat(32), "pid": 42, "active": false }),
         );
         assert!(!manager.has_background_work());
         assert_eq!(fired.load(Ordering::SeqCst), 1);
-        // An already-empty track never re-fires, teardown included.
         deliver_activity(
             &manager,
             json!({ "id": "a".repeat(32), "pid": 42, "active": false }),
@@ -439,12 +408,9 @@ mod tests {
             );
         }
         assert!(manager.has_background_work());
-        // Teardown kills the handles with the kernel, so owed continuations
-        // waiting on them must hear the settlement once before it is lost.
         manager.inner.cleanup_resources(Signal::Term);
         assert!(!manager.has_background_work());
         assert_eq!(fired.load(Ordering::SeqCst), 1);
-        // A second teardown over the already-empty track fires nothing.
         manager.inner.cleanup_resources(Signal::Kill);
         assert_eq!(fired.load(Ordering::SeqCst), 1);
     }
@@ -460,8 +426,6 @@ mod tests {
             json!({ "id": "a".repeat(32), "pid": 42, "active": true }),
         );
         assert!(manager.has_background_work());
-        // The settlement is recorded on the map either way; the callback's panic lands in the
-        // diagnostics tail instead of unwinding.
         deliver_activity(
             &manager,
             json!({ "id": "a".repeat(32), "pid": 42, "active": false }),

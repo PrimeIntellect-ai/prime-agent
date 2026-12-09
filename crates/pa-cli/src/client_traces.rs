@@ -1,6 +1,3 @@
-//! The `/traces` state and engine: the settings flag, the resolved credential,
-//! the session preview, the one-shot upload, and the upload-all sweep.
-
 use std::path::{Path, PathBuf};
 
 use pa_core::agent_traces::{
@@ -33,9 +30,6 @@ impl ClientTraces {
         pa_core::settings::SettingsManager::create(&self.cwd, &self.agent_dir)
     }
 
-    /// TS `getPrimeAgentTraceCredential` precedence: the traces env key,
-    /// the stored `prime-agent-traces` credential, the Prime env key, and
-    /// the stored prime-inference credential.
     fn credential_inner(&self) -> Option<String> {
         trace_credential(&self.agent_dir).map(|credential| credential.label)
     }
@@ -63,7 +57,6 @@ impl ClientTraces {
     }
 }
 
-/// The engine result mapped to the TUI outcome.
 fn map_upload_result(result: TraceUploadResult) -> TraceUploadOutcome {
     match result {
         TraceUploadResult::Uploaded { bytes_stored, .. } => {
@@ -122,7 +115,6 @@ impl TracesCommands for ClientTraces {
 
     fn set_enabled(&self, enabled: bool) -> TracesFuture<anyhow::Result<()>> {
         let provider = self.clone();
-        // The settings write is file IO; keep it off the async workers.
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 let mut settings = provider.settings();
@@ -135,8 +127,6 @@ impl TracesCommands for ClientTraces {
 
     fn credential(&self) -> TracesFuture<Option<String>> {
         let provider = self.clone();
-        // The auth store's credential resolution locks (and may refresh an
-        // OAuth credential); keep it off the async workers.
         Box::pin(async move {
             tokio::task::spawn_blocking(move || provider.credential_inner())
                 .await
@@ -159,8 +149,6 @@ impl TracesCommands for ClientTraces {
         Box::pin(async move { provider.upload_once(session_file.as_deref()).await })
     }
 
-    /// The spawned sweep: progress through the note channel, cancellation through
-    /// the handle bridged into the engine's abort.
     fn upload_all(
         &self,
         session_dir: Option<&str>,
@@ -181,8 +169,6 @@ impl TracesCommands for ClientTraces {
                     engine_handle.cancel();
                 })
             };
-            // The engine's per-file progress (with the session files)
-            // folds into the note channel's live counter.
             let progress_sender = progress.clone();
             let (engine_progress_tx, mut engine_progress_rx) =
                 tokio::sync::mpsc::unbounded_channel::<TraceUploadAllProgress>();
@@ -225,8 +211,6 @@ impl TracesCommands for ClientTraces {
         })
     }
 
-    /// The login flow against the inline auth panel; the panel channel
-    /// carries the flow's surfaces and the settled outcome.
     fn login(&self, panel: pa_tui::auth_panel::AuthPanelHandle) -> TracesFuture<TraceLoginOutcome> {
         let agent_dir = self.agent_dir.clone();
         Box::pin(async move { crate::traces_login::run_traces_login(&agent_dir, panel).await })
@@ -244,8 +228,6 @@ mod tests {
         (dir, agent)
     }
 
-    /// The engine reads process env (the credential keys); the tests that
-    /// touch it serialize on one lock.
     fn env_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock()
@@ -256,21 +238,16 @@ mod tests {
     async fn the_setting_writes_and_reads_the_agent_traces_flag() {
         let (_dir, agent) = temp_agent_dir();
         let traces = ClientTraces::new("/tmp", agent.clone());
-        // Sharing defaults OFF (opt-in); nothing is written until a choice
-        // is made — the onboarding question or this command.
         assert!(!traces.enabled().await, "the default is off");
         traces
             .set_enabled(true)
             .await
             .expect("the opt-in write persists");
-        // A fresh manager over the same directories reads the write.
         let traces = ClientTraces::new("/tmp", agent.clone());
         assert!(traces.enabled().await);
     }
 
     #[tokio::test]
-    // The process env must stay stable across the flow's awaits:
-    // the sync env lock is held for the whole test by design.
     #[allow(clippy::await_holding_lock)]
     async fn the_credential_labels_follow_the_ts_precedence() {
         let _env = env_lock();
@@ -340,8 +317,6 @@ mod tests {
     }
 
     #[tokio::test]
-    // The process env must stay stable across the flow's awaits:
-    // the sync env lock is held for the whole test by design.
     #[allow(clippy::await_holding_lock)]
     async fn the_report_formats_the_engine_rows() {
         let _env = env_lock();
@@ -349,10 +324,8 @@ mod tests {
         std::env::remove_var("PRIME_API_KEY");
         let (_dir, agent) = temp_agent_dir();
         let traces = ClientTraces::new("/tmp", agent.clone());
-        // No session file: the engine's no-file row.
         let report = traces.upload_current(None).await;
         assert_eq!(report.text, "Current session has no persisted trace yet.");
-        // A session file without a credential: the TS login hint row.
         let session_dir = agent.join("sessions");
         std::fs::create_dir_all(&session_dir).expect("sessions dir");
         let session = session_dir.join("s.jsonl");

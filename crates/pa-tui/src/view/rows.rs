@@ -1,8 +1,3 @@
-//! The per-entry transcript row builders: the spacing classification
-//! (TS `getSpacingContent`), the leading-space scan (TS
-//! `shouldAddLeadingSpace`), and `render_entry` — the one producer of
-//! a chat entry's cached layout rows.
-
 use super::AgentView;
 use crate::chat::{
     render_assistant_with_style, render_text_rows, render_user_block_with_style, ChatEntry,
@@ -33,27 +28,21 @@ impl AgentView {
                 continue;
             }
             match &self.chat[idx] {
-                ChatEntry::Assistant(message) => {
-                    match self.assistant_spacing_content(message) {
-                        SpacingContent::Hidden => {}
-                        SpacingContent::ToolOnly => {
-                            tool_separator = true;
-                        }
-                        SpacingContent::Visible => {
-                            // TS `hasTrailingSpace` on the visible body (`precededByToolActivity`
-                            // is the full compact set).
-                            let preceded_by_tool = self.preceded_by_tool_activity(idx);
-                            if tool_separator
-                                || message.has_trailing_space(self.detail, preceded_by_tool)
-                            {
-                                return false;
-                            }
-                            // An assistant message is never a compact neighbor; both rules add
-                            // the leading blank here.
-                            return true;
-                        }
+                ChatEntry::Assistant(message) => match self.assistant_spacing_content(message) {
+                    SpacingContent::Hidden => {}
+                    SpacingContent::ToolOnly => {
+                        tool_separator = true;
                     }
-                }
+                    SpacingContent::Visible => {
+                        let preceded_by_tool = self.preceded_by_tool_activity(idx);
+                        if tool_separator
+                            || message.has_trailing_space(self.detail, preceded_by_tool)
+                        {
+                            return false;
+                        }
+                        return true;
+                    }
+                },
                 preceding => {
                     if tool_separator && !Self::is_compact_neighbor(preceding) {
                         return false;
@@ -120,8 +109,6 @@ impl AgentView {
                 md.code_block_indent.clone_from(&self.code_block_indent);
                 md.link_base_url = url::Url::from_directory_path(&self.chrome.cwd).ok();
                 let mut rows = Vec::new();
-                // TS `addMessageToChat`: a user submission leads with `Spacer(1)` EXCEPT the
-                // skill invocation's argument text, which joins the card below.
                 let follows_skill_card =
                     index > 0 && matches!(self.chat[index - 1], ChatEntry::SkillInvocation(_));
                 if !first && !follows_skill_card {
@@ -131,8 +118,6 @@ impl AgentView {
                 rows
             }
             ChatEntry::SlashCommand { text } => {
-                // The echo row leads with a spacer when the chat is not
-                // empty (TS `Spacer(1)`).
                 let mut rows = Vec::new();
                 if !first {
                     rows.push(Vec::new());
@@ -149,8 +134,6 @@ impl AgentView {
                 tokens_before,
                 custom_instructions,
             } => {
-                // TS `addMessageToChat`: the summary follows the previous
-                // component with `Spacer(1)` when not first.
                 let mut rows = Vec::new();
                 if !first {
                     rows.push(Vec::new());
@@ -159,9 +142,6 @@ impl AgentView {
                     summary,
                     *tokens_before,
                     custom_instructions.as_deref(),
-                    // TS `applyChatExpansion` fans `toolOutputExpanded` out to every
-                    // `ExpandableEventMessage`; the summary stays collapsed until the cycle
-                    // reaches `all`.
                     detail.tool_output_expanded(),
                     &self.theme,
                     width,
@@ -201,8 +181,6 @@ impl AgentView {
                 }
             }
             ChatEntry::Tool(card) => {
-                // TS `ToolExecutionComponent`: the leading spacer rides on `shouldAddLeadingSpace`
-                // (consecutive cards stay flush).
                 let card_rows = crate::tool_card::render_tool_card(
                     card,
                     self.pulse_frame,
@@ -213,7 +191,6 @@ impl AgentView {
                     width,
                     self.show_images,
                 );
-                // A card that renders nothing (a bare `rlm.end_turn()` cell) takes no spacer.
                 let mut rows: Vec<Line> = Vec::new();
                 if !card_rows.is_empty()
                     && self.conversation_leading(index, detail.tool_output_expanded())
@@ -224,14 +201,10 @@ impl AgentView {
                 rows
             }
             ChatEntry::BashExecution(card) => {
-                // TS `BashExecutionComponent` mounts with `Spacer(1)` unless it follows an
-                // agent-message component (`suppressLeadingSpace`).
                 let mut rows: Vec<Line> = Vec::new();
                 if !card.suppress_leading_space {
                     rows.push(Vec::new());
                 }
-                // TS `keyText("tui.select.cancel")`: every key of the
-                // binding joins the hint ("Esc/Ctrl+C").
                 let cancel_hint = self.editor.keybindings().key_text("tui.select.cancel");
                 rows.extend(crate::bash_card::render_bash_execution(
                     card,
@@ -250,8 +223,6 @@ impl AgentView {
                 width,
                 self.conversation_leading(index, detail.tool_output_expanded()),
             ),
-            // TS `addMessageToChat`'s user case: `Spacer(1)` when the chat is non-empty, then the
-            // card.
             ChatEntry::SkillInvocation(row) => {
                 crate::custom_message::skill_invocation::render_skill_invocation(
                     row,

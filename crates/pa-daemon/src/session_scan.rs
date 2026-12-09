@@ -1,8 +1,3 @@
-//! The saved-session roster scan (`list_sessions`), gated by a bounded
-//! first-line header read: a parseable non-`session` first record skips the
-//! file, while an unparseable or blank first line leaves the fold to decide
-//! (TS never invalidates on a parse failure).
-
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fs;
@@ -15,16 +10,9 @@ use crate::session_store::{
     read_session_info_from, SessionInfo, SESSION_LIST_HEADER_READ_MAX_BYTES,
 };
 
-/// The bounded header read's verdict for one roster file.
 enum HeaderGate {
-    /// The complete first line is a valid `session` header: the fold fills
-    /// the row.
     Header,
-    /// A parseable first record that is not the `session` header: TS marks
-    /// the file invalid (`acc.invalid`) — skip it without the fold.
     NotAHeader,
-    /// The first line does not end within the bound (an over-long header, an
-    /// unreadable file): the fold decides.
     Unjudged,
 }
 
@@ -33,21 +21,14 @@ fn bounded_header_gate(file: &mut fs::File) -> HeaderGate {
         return HeaderGate::Unjudged;
     };
     let Ok(text) = std::str::from_utf8(&line) else {
-        // A full read of the file would fail on the same bytes (`read_to_string`).
         return HeaderGate::NotAHeader;
     };
     if text.trim().is_empty() {
-        // A blank first line judges nothing: the fold skips blank lines and
-        // may find the header on a later one.
         return HeaderGate::Unjudged;
     }
-    // Parse failures never invalidate the file (TS `foldSessionScanLine`):
-    // a later `session` header may still produce the row, so the fold decides.
     if serde_json::from_str::<serde_json::Value>(text).is_err() {
         return HeaderGate::Unjudged;
     }
-    // A parseable first record that is not the `session` header marks the
-    // file invalid (TS `acc.invalid`): the gate skips it without the fold.
     if parse_session_header_line(text).is_some() {
         HeaderGate::Header
     } else {
@@ -55,10 +36,6 @@ fn bounded_header_gate(file: &mut fs::File) -> HeaderGate {
     }
 }
 
-/// One file's roster row: `None` when the file produces none. One open serves
-/// the gate and the fold, pinning both to the same inode (a rename racing two
-/// handles could judge one file and fold another). A fold the sidecar did not
-/// cover backfills it, so the next cold process loads this row cheaply.
 fn roster_session_info(path: &Path) -> Option<SessionInfo> {
     let mut file = fs::File::open(path).ok()?;
     match bounded_header_gate(&mut file) {
@@ -73,16 +50,12 @@ fn roster_session_info(path: &Path) -> Option<SessionInfo> {
     }
 }
 
-/// One walk over the store: the folded rows, the files after the walk, and
-/// the cursor that resumes after the last walked file (`None` at the end).
 pub struct SessionPage {
     pub infos: Vec<SessionInfo>,
     pub remaining: usize,
     pub next_cursor: Option<String>,
 }
 
-/// The walk order's key: newest mtime first, the file name breaking ties, so
-/// the initial snapshot order is total.
 type WalkKey = (Reverse<u128>, String);
 
 struct WalkSnapshot {
@@ -160,21 +133,11 @@ fn retain_snapshot(id: String, session_dir: &Path, files: Arc<Vec<PathBuf>>) {
     );
 }
 
-/// List every valid session file in a directory, most recently modified first.
-/// The rich-field fold runs sequentially: a measured parallel fold loses to
-/// cross-core cacheline/futex costs on a loaded box (425ms vs 137ms over 1412 files).
 #[must_use]
 pub fn list_sessions(session_dir: &Path) -> Vec<SessionInfo> {
     list_sessions_with(session_dir, None, None, |_, _, _| true).infos
 }
 
-/// [`list_sessions`] as a page with the saved-catalog stream's per-file
-/// callback. The first request snapshots the names in mtime order; continuations retain that
-/// file order even when sessions change. Expired cursors restart the walk; the TUI deduplicates
-/// repeated paths. At most 32 snapshots are kept, expiring after five idle minutes.
-/// The fold walks only the files after `cursor`, at most `limit` of
-/// them. `on_row` receives rows as each fold completes, so rows reach the
-/// client DURING the scan, newest first. `false` stops the scan.
 pub fn list_sessions_with(
     session_dir: &Path,
     cursor: Option<&str>,
@@ -189,8 +152,6 @@ pub fn list_sessions_with(
     for (index, path) in files[..walk].iter().enumerate() {
         walked = index + 1;
         if let Some(info) = roster_session_info(path) {
-            // `false` stops the scan: the consumer is gone, so the remaining
-            // folds serve nobody — the scan returns the rows it has.
             if !on_row(index, walk, &info) {
                 break;
             }
@@ -223,8 +184,6 @@ mod tests {
         dir
     }
 
-    /// Write one valid session file with `message_count` user/assistant turns
-    /// and return its path. The rewrite stamps the filesystem mtime.
     fn write_session(dir: &Path, cwd: &str, name: Option<&str>, message_count: usize) -> PathBuf {
         let mut session = SessionFile::create(cwd, None, 0);
         if let Some(name) = name {
@@ -245,8 +204,6 @@ mod tests {
         path
     }
 
-    /// The scan this module replaced: sequential folds in directory order, stable-sorted by
-    /// mtime. The scan's oracle.
     fn sequential_list_sessions(session_dir: &Path) -> Vec<SessionInfo> {
         let Ok(read) = fs::read_dir(session_dir) else {
             return Vec::new();
@@ -290,8 +247,6 @@ mod tests {
     #[test]
     fn skips_a_file_whose_first_parseable_line_is_not_the_session_header() {
         let dir = temp_dir();
-        // A session header preceded by a parseable non-session record: TS marks
-        // the file invalid (`acc.invalid`) — skipped even though a header follows.
         let mistyped = dir.join("mistyped.jsonl");
         let mut session = SessionFile::create("/repo/mistyped", None, 0);
         session.set_path(mistyped.clone());
@@ -302,8 +257,6 @@ mod tests {
             format!("{{\"type\":\"message\",\"id\":\"x1\"}}\n{header_line}"),
         )
         .unwrap();
-        // An unparseable first line with no header anywhere is no skip either: the fold decides
-        // and finds no row.
         let foreign = dir.join("foreign.jsonl");
         fs::write(&foreign, "not a session file at all\n").unwrap();
         assert!(list_sessions(&dir).is_empty());
@@ -312,8 +265,6 @@ mod tests {
     #[test]
     fn still_lists_a_file_with_an_unparseable_first_line_and_a_later_header() {
         let dir = temp_dir();
-        // TS never invalidates on a parse failure: a truncated or foreign
-        // first line must not hide a recoverable session.
         let path = write_session(&dir, "/repo/junk-first", None, 1);
         let content = fs::read_to_string(&path).unwrap();
         fs::write(&path, format!("not a session file at all\n{content}")).unwrap();
@@ -338,9 +289,6 @@ mod tests {
     #[test]
     fn still_lists_a_file_with_an_over_long_header_line() {
         let dir = temp_dir();
-        // A cwd long enough to push the serialized header past the 512-byte
-        // bound: the bounded read refuses to judge the line, and the row
-        // must still come out exactly as the fold produces it.
         let long_cwd = format!("/repo/{}", "x".repeat(600));
         write_session(&dir, &long_cwd, Some("wide"), 1);
         let scanned = list_sessions(&dir);
@@ -353,8 +301,6 @@ mod tests {
     }
 
     #[test]
-    // Runs on demand: `cargo test -p pa-daemon --release -- --ignored roster_scan_wall_clock
-    // --nocapture`.
     #[ignore = "wall-clock probe, not a correctness test: prints timings of a real sessions dir (PA_ROSTER_BENCH_DIR)"]
     fn roster_scan_wall_clock() {
         let dir = match std::env::var_os("PA_ROSTER_BENCH_DIR") {

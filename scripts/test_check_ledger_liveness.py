@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Guard the real-wire family receipt against duplicate or unrelated children."""
 import tempfile
 from unittest.mock import patch
 from pathlib import Path

@@ -1,8 +1,3 @@
-//! The xAI (Grok) OAuth flow: the device-code flow with strict response
-//! validation (https-only verification URI, typed fields, bounded
-//! `expires_in`), the `slow_down` backoff, and a refresh that keeps the
-//! prior refresh token when the endpoint omits one.
-
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
@@ -17,14 +12,9 @@ const SCOPE: &str = "openid profile email offline_access grok-cli:access api:acc
 const DEVICE_CODE_URL: &str = "https://auth.x.ai/oauth2/device/code";
 const TOKEN_URL: &str = "https://auth.x.ai/oauth2/token";
 pub const REQUEST_TIMEOUT_MS: u64 = 30_000;
-/// The credential's expiry skew, capped at half the token's lifetime.
 const REFRESH_SKEW_MS: i64 = 5 * 60 * 1000;
-/// The poll interval when the response carries none.
 const DEFAULT_POLL_INTERVAL_MS: u64 = 5000;
-/// The refresh runs under the auth store's file lock, which a peer declares stale after 10 seconds;
-/// the request must fit inside that window.
 pub const REFRESH_TIMEOUT_MS: u64 = 8_000;
-/// The cancel error the driving surface maps to the silent cancelled outcome.
 pub const LOGIN_CANCELLED: &str = "Login cancelled";
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -32,12 +22,9 @@ const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(250);
 pub struct XaiCredentials {
     pub access: String,
     pub refresh: String,
-    /// Wall-clock epoch milliseconds.
     pub expires: i64,
 }
 
-/// The status plus the parsed body (an empty object when the body is
-/// not one).
 struct XaiResponse {
     ok: bool,
     status: u16,
@@ -106,7 +93,6 @@ pub async fn login_xai(
             break;
         }
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        // The remaining deadline (u128 millis) fits u64 comfortably; u64 ms is the request timeout's unit.
         #[allow(clippy::cast_possible_truncation)]
         let token = post_form(
             http,
@@ -178,7 +164,6 @@ pub async fn refresh_xai_token(
     credentials_from_response(&response.body, Some(refresh_token))
 }
 
-/// The refresh runs detached from any interactive surface.
 struct NoCancel;
 
 impl OAuthLoginUi for NoCancel {
@@ -223,7 +208,6 @@ async fn post_form(
                     ),
                 ],
                 body: Some(body),
-                // TS `redirect: "error"`: a redirected request fails.
                 follow_redirects: false,
             },
             timeout_ms.min(REQUEST_TIMEOUT_MS),
@@ -317,7 +301,6 @@ fn positive_seconds(value: Option<&serde_json::Value>) -> Result<i64, String> {
     Ok(seconds as i64)
 }
 
-/// A parsed https URL without credentials or control characters.
 fn verification_uri(raw: &str) -> Result<String, String> {
     let url = Url::parse(raw)
         .map_err(|_| "Untrusted verification URI in xAI OAuth response".to_string())?;
@@ -335,7 +318,6 @@ fn verification_uri(raw: &str) -> Result<String, String> {
     Ok(url.to_string())
 }
 
-/// The cooperative cancel flag ends the wait mid-sleep.
 async fn cancel_aware_sleep(ui: &dyn OAuthLoginUi, total: Duration) -> Result<(), String> {
     let deadline = std::time::Instant::now() + total;
     loop {
@@ -367,7 +349,6 @@ mod tests {
 
     type ScriptedResponse = super::super::provider_http::ProviderHttpResponse;
 
-    /// Queued responses per url (popped in order).
     struct ScriptedHttp {
         queued: Mutex<HashMap<String, VecDeque<ScriptedResponse>>>,
         requests: Mutex<Vec<ProviderHttpRequest>>,
@@ -480,7 +461,6 @@ mod tests {
         }
     }
 
-    /// The device authorization response (a fast poll: interval 0).
     fn device_response(body: &str) -> ScriptedResponse {
         let json = serde_json::json!({
             "device_code": "dev-1",
@@ -514,8 +494,6 @@ mod tests {
         let credentials = login_xai(&http, &ui).await.unwrap();
         assert_eq!(credentials.access, "grok-access");
         assert_eq!(credentials.refresh, "grok-refresh");
-        // TS: expires = now + lifetime - min(5 minutes, lifetime / 2).
-        // Epoch millis fit i64; the assertion's tolerance covers the cast convention.
         #[allow(clippy::cast_possible_truncation)]
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -563,7 +541,6 @@ mod tests {
         let ui = ScriptedUi::new();
         let credentials = login_xai(&http, &ui).await.unwrap();
         // The absent expires_in defaults to one hour (TS 3600).
-        // Epoch millis fit i64; the assertion's tolerance covers the cast convention.
         #[allow(clippy::cast_possible_truncation)]
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -627,8 +604,6 @@ mod tests {
             let flow_ui = Arc::clone(&ui);
             tokio::spawn(async move { login_xai(flow_http.as_ref(), flow_ui.as_ref()).await })
         };
-        // Readiness-wait for the URL (bounded: a missing URL fails
-        // the test).
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while ui.auth_url.lock().unwrap().is_none() {
             assert!(
@@ -691,8 +666,6 @@ mod tests {
         assert_eq!(credentials.access, "grok-fresh");
         // The endpoint omitted a refresh token: the prior one stays.
         assert_eq!(credentials.refresh, "grok-old");
-        // The lifetime is capped: min(5 minutes, lifetime / 2) = 300s.
-        // Epoch millis fit i64; the assertion's tolerance covers the cast convention.
         #[allow(clippy::cast_possible_truncation)]
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

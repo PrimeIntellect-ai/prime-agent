@@ -21,14 +21,10 @@ fn extra_uv_args_match(a: Option<&[String]>, b: &[&str]) -> bool {
     }
 }
 
-/// Identity of one recorded skill: the install root is the package path, and
-/// the editable install follows that path.
 pub(super) fn bootstrap_skill_key(skill: &BootstrapPythonSkill) -> String {
     format!("{}\u{0}{}", skill.import_name, skill.package_path)
 }
 
-/// True when the recorded installs cover every current skill at the same path with the same
-/// pyproject hash. Extra recorded skills from other sessions are fine: the venv is a shared cache.
 pub(super) fn recorded_skills_cover(
     recorded: Option<&[BootstrapPythonSkill]>,
     current: &[BootstrapPythonSkill],
@@ -101,8 +97,6 @@ pub(crate) fn write_bootstrap_version(
     Ok(())
 }
 
-/// The parsed `.bootstrap-version` plus its raw text (the probe-memo key
-/// input), in one read.
 pub(super) fn read_bootstrap_version_raw(venv: &Path) -> (Option<BootstrapVersion>, String) {
     let raw = std::fs::read_to_string(venv.join(BOOTSTRAP_VERSION_FILE)).unwrap_or_default();
     let parsed: Option<BootstrapVersion> = serde_json::from_str(&raw).ok();

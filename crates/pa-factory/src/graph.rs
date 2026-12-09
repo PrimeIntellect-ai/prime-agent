@@ -1,10 +1,3 @@
-//! Checks on how a machine's states fit together.
-//!
-//! Every input names a real port, every route covers every value of the
-//! type it switches on, every join is waited for by its members, and every
-//! state is reachable from an entry state. A machine that passes cannot
-//! stall on an unrouted value or a port that does not exist.
-
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::load::{routed_slot, CONTEXT_FILE, MACHINE_FILE};
@@ -128,8 +121,6 @@ fn check_inputs(machine: &Machine, state: &State, report: &mut impl FnMut(String
 
 fn check_shape(machine: &Machine, state: &State, report: &mut impl FnMut(String, String)) {
     let at = format!("states.{}", state.id);
-    // The executor refuses a state budget past the run's (the run pauses
-    // first), so the loader does too.
     if let (Some(budget), Some(run)) = (state.budget_ms, machine.run.budget_ms) {
         if budget > run {
             report(
@@ -335,8 +326,6 @@ fn check_reachable(machine: &Machine, report: &mut impl FnMut(String, String)) {
     }
 }
 
-/// The `{{name}}` placeholders in a prompt, and any `{name}` written with
-/// single braces where `{{name}}` was meant.
 pub(crate) fn scan_placeholders(text: &str) -> (Vec<&str>, Vec<&str>) {
     let mut doubled = Vec::new();
     let mut single = Vec::new();

@@ -1,30 +1,20 @@
-//! Transport pinning — the security invariant of the catalog.
-//! Every remote model must match a compiled `(provider, api, baseUrl)`
-//! tuple; request headers come from the compiled transport templates,
-//! never from catalog data.
-
 use std::collections::HashMap;
 
 use crate::schema::{parse_model_catalog_with_report, InvalidEntries, SkippedCatalogEntries};
 use crate::Model;
 
-/// The compiled `(provider, api, baseUrl)` template tables for pinning.
 #[derive(Clone, Default)]
 pub struct PinnedTemplates {
-    /// `(provider, api, baseUrl)` -> transport template.
     transports: HashMap<(String, String, String), Model>,
-    /// `(provider, id)` -> exact model template.
     exact: HashMap<(String, String), Model>,
 }
 
 impl PinnedTemplates {
-    /// Index the compiled catalog (production use).
     #[must_use]
     pub fn from_compiled() -> Self {
         Self::from_models(crate::transports::compiled_models().iter().cloned())
     }
 
-    /// Index an arbitrary template list (tests).
     pub fn from_models<I: IntoIterator<Item = Model>>(models: I) -> Self {
         let mut pinned = PinnedTemplates::default();
         for model in models {
@@ -79,8 +69,6 @@ pub fn pin_catalog_models(
 ) -> Result<Vec<Model>, String> {
     let mut models = Vec::with_capacity(catalog_models.len());
     for model in catalog_models {
-        // Prime Inference is fetched live with credentials; the remote
-        // catalog never carries it.
         if model.provider == "prime-inference" {
             continue;
         }

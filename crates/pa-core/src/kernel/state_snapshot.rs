@@ -1,17 +1,10 @@
-//! Locations and result shapes for the kernel's persisted user namespace, revived on session
-//! resume. Snapshotting is best-effort and per-variable: a single unpicklable object is skipped and
-//! reported, never aborting the whole snapshot.
-
 use std::path::{Path, PathBuf};
 
-/// Default ceiling on a snapshot payload. Over-cap variables are skipped + reported.
 pub const DEFAULT_SNAPSHOT_MAX_BYTES: u64 = 256 * 1024 * 1024;
-/// Default ceiling for one serialized variable.
 pub const DEFAULT_SNAPSHOT_MAX_VARIABLE_BYTES: u64 = 16 * 1024 * 1024;
 
 const KERNEL_STATE_BASENAME: &str = "kernel-state";
 
-/// One name that could not be serialized, with a short reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotSkip {
     pub name: String,

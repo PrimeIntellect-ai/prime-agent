@@ -14,55 +14,26 @@ use tokio::sync::mpsc;
 
 mod collect_release;
 
-/// How the fake supervisor answers a child `kill`.
 enum FakeKill {
     Success,
-    /// The kill succeeds, but only after `ms` (the delete race window: the
-    /// watcher wakes and tries to settle while the kill is in flight).
     SuccessAfterMs(u64),
-    /// The child session is gone (the route failure a supervisor answers for a non-resident child).
     UnknownSession,
-    /// The kill fails for a real reason (a stuck worker).
     Failure,
-    /// The kill fails for a real reason, but only after `ms` (the delete
-    /// race window with a refused kill: the watcher wakes and settles while
-    /// the kill is still pending).
     FailureAfterMs(u64),
 }
 
-/// How the fake answers the child link: healthy, a failing `prompt`,
-/// or a failing `get_state` (unreachable).
 #[derive(Clone, Copy)]
 enum FakeChild {
     Healthy,
     PromptFails,
     Unreachable,
-    /// The first `get_last_assistant_text` reads no text (the settle raced
-    /// the worker's answer hand-off); later reads answer it.
     TextLate,
-    /// The worker leaves right after the settle answer is captured:
-    /// every later child read fails.
     LeavesAfterSettle,
-    /// The worker leaves after its final turn, before the settle's answer
-    /// capture: the capture fails and only the durable file holds the answer.
     LeavesBeforeAnswerCapture,
-    /// Unreachable; the watcher's give-up poll parks until the test
-    /// lands a reader's verdict.
     UnreachableUntilVerdict,
-    /// Every model call of the task run fails (#3366): the admitted
-    /// prompt's run leaves a failed assistant row and the retry
-    /// episode's failed outcome row in the child's session file.
     FinalTurnFails,
 }
 
-/// A scripted JSONL supervisor for the watcher tests: creates one child
-/// session, reports it idle with a final answer, and captures the
-/// `follow_up` commands routed to the parent (the terminal-notice
-/// deliveries). `idle_delay_ms` paces `wait_for_idle` so a test can act
-/// while the child is still "running". `child` scripts the child link
-/// (`FakeChild`).
-/// The fake supervisor's scripted answers: the kill and child behaviors
-/// plus the pushed worker roster `list_agent_peers` serves.
 struct FakeSupervisorScript {
     kill: FakeKill,
     child: FakeChild,
@@ -84,10 +55,6 @@ async fn spawn_fake_supervisor(
         peers,
     } = script;
     let kill_behavior = std::sync::Arc::new(kill_behavior);
-    // Per-fake child session file: a fixed path would let a leftover file
-    // from another test (or run) carry the prompt text, flip the
-    // prompt-retry arbitration to `landed`, and turn an expected failure
-    // row into a no-reply notice.
     let child_session_file = std::sync::Arc::new(
         std::env::temp_dir()
             .join(format!(
@@ -99,11 +66,7 @@ async fn spawn_fake_supervisor(
     );
     let listener = bind_transport(&socket).await.unwrap();
     tokio::spawn(async move {
-        // Shared across link connections: a left worker fails every child
-        // read on whichever connection carries it.
         let gone = Arc::new(AtomicBool::new(false));
-        // Shared across link connections: the give-up gate counts the
-        // child's state reads on whichever connection carries them.
         let state_reads = Arc::new(AtomicU32::new(0));
         loop {
             let Ok(stream) = listener.accept().await else {
@@ -155,11 +118,6 @@ async fn spawn_fake_supervisor(
                                 )
                         ) =>
                         {
-                            // Two get_state reads per watcher pass for the
-                            // parked variant (the refresh read, then the
-                            // liveness poll): the last one is the give-up
-                            // poll. Only that variant counts, so a plain
-                            // unreachable child keeps its instant refusal.
                             if matches!(child, FakeChild::UnreachableUntilVerdict)
                                 && state_reads.fetch_add(1, Ordering::SeqCst) + 1
                                     == 2 * WATCH_MAX_UNREACHABLE_POLLS
@@ -234,8 +192,6 @@ async fn spawn_fake_supervisor(
                                 .fetch_add(1, Ordering::SeqCst);
                             tokio::time::sleep(std::time::Duration::from_millis(idle_delay_ms))
                                 .await;
-                            // The quiescence arm also waits out the
-                            // child's own running subagents.
                             if command["waitForRlmQuiescence"] == true {
                                 child_subagents
                                     .quiescent_waits
@@ -298,15 +254,9 @@ async fn spawn_fake_supervisor(
                             )
                         }
                         "get_last_assistant_text" => {
-                            // The settle capture: with the knob set, the
-                            // worker leaves right after its final answer.
                             if matches!(child, FakeChild::LeavesAfterSettle) {
                                 gone.store(true, Ordering::SeqCst);
                             }
-                            // Every answer read counts; the late-text
-                            // variant's FIRST read races the worker's
-                            // answer hand-off and reads no text (a None
-                            // capture), later reads answer.
                             let reads = child_subagents.answer_reads.fetch_add(1, Ordering::SeqCst);
                             if matches!(child, FakeChild::TextLate) && reads == 0 {
                                 response_success(Some(&id), command_type, Some(json!({})))
@@ -400,11 +350,6 @@ async fn sessions_with_fake_supervisor(
     .await
 }
 
-/// The fake child's own subagents: whether one still runs (the child
-/// reports `hasRunningSubagents`, and a `waitForRlmQuiescence` idle wait
-/// holds until it finishes), how many such waits started, and how many
-/// `get_last_assistant_text` reads the child link answered (the
-/// late-text variant scripts its first read empty off the count).
 #[derive(Default)]
 struct FakeChildSubagents {
     running: AtomicBool,
@@ -412,14 +357,10 @@ struct FakeChildSubagents {
     wait_for_idle_requests: AtomicU32,
     answer_reads: AtomicU32,
     background_jobs: AtomicU32,
-    /// The fake answers `abort` with a real refusal (the cancel path's
-    /// failed-abort lane).
     abort_fails: AtomicBool,
     live_state: std::sync::Mutex<Option<Value>>,
-    /// One-shot `get_state` answers served in order before `live_state`.
     scripted_states: std::sync::Mutex<std::collections::VecDeque<Value>>,
     peer_gate: Option<Arc<FakePeerGate>>,
-    /// Holds the task `prompt` in flight: the worker has not accepted it yet.
     prompt_gate: Option<Arc<FakePeerGate>>,
     /// Holds one `get_state` answer: the worker has not answered yet.
     state_gate: Option<Arc<FakePeerGate>>,
@@ -434,8 +375,6 @@ struct FakePeerGate {
     release: tokio::sync::Notify,
 }
 
-/// [`sessions_with_fake_supervisor`] whose child reports its own running
-/// subagents from `child_subagents` (a grandchild still running).
 async fn sessions_with_fake_child_subagents(
     follow_up_tx: mpsc::UnboundedSender<Value>,
     idle_delay_ms: u64,
@@ -468,12 +407,10 @@ async fn sessions_with_fake_child_subagents(
         "parent-live".to_string(),
         std::sync::Arc::new(crate::model_allowlist::ModelRefusalTelemetry::new(
             std::env::temp_dir(),
-            /*telemetry_disabled*/ true,
+            true,
         )),
         String::new(),
     );
-    // A live parent carries its resolved model on the identity; the
-    // spawn path resolves the child's model from it.
     sessions.set_identity(ParentIdentity {
         model: Some("mock/mock-1".to_string()),
         cwd: Some(std::env::temp_dir().to_string_lossy().to_string()),
@@ -781,7 +718,6 @@ async fn a_factory_child_settles_without_a_parent_notice() {
         .expect("spawn must succeed against the fake supervisor");
     sessions.notify_turn_done();
 
-    // The factory's own signal still reports the settle.
     let results = sessions
         .collect(Vec::new(), 10_000, false)
         .await
@@ -795,9 +731,6 @@ async fn a_factory_child_settles_without_a_parent_notice() {
     );
 }
 
-/// [`sessions_with_fake_supervisor`] whose fake answers `list_agent_peers`
-/// from `peers`: the supervisor's pushed worker roster that the live roster
-/// read joins each child row onto.
 async fn sessions_with_roster_peers(
     peers: Arc<std::sync::Mutex<Vec<Value>>>,
     idle_delay_ms: u64,
@@ -827,7 +760,7 @@ async fn sessions_with_roster_peers(
         "parent-live".to_string(),
         std::sync::Arc::new(crate::model_allowlist::ModelRefusalTelemetry::new(
             std::env::temp_dir(),
-            /*telemetry_disabled*/ true,
+            true,
         )),
         String::new(),
     );
@@ -861,11 +794,6 @@ async fn roster_snapshot_does_not_wait_for_a_slow_child_worker() {
     assert_eq!(roster[0].status, "running");
 }
 
-/// #4 A1/A2: a running child's row carries its latest accepted note and its
-/// tool-call count within one roster read — the supervisor's pushed worker
-/// roster joined onto the registry row (the watcher's 60s slice is too
-/// coarse to be the source; TS bumps the child's counter per
-/// `tool_execution_start` and omits a zero count).
 #[tokio::test]
 async fn a_running_childs_roster_row_carries_its_live_note_and_tool_count() {
     let peers = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -891,9 +819,6 @@ async fn a_running_childs_roster_row_carries_its_live_note_and_tool_count() {
     );
 }
 
-/// #4: `collect` rows carry the same count: the refresh's `get_state`
-/// round trip (already in flight for the busy verdict) observes the child's
-/// live summary onto the record.
 #[tokio::test]
 async fn a_collect_row_counts_the_childs_tool_calls() {
     let peers = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -918,9 +843,6 @@ async fn a_collect_row_counts_the_childs_tool_calls() {
     );
 }
 
-/// The collect row carries the child's own usage fold (the live summary's
-/// `usage` object): token counts and cost land on the envelope, and a
-/// summary without usage keeps them absent.
 #[tokio::test]
 async fn a_collect_row_carries_the_childs_usage_telemetry() {
     let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
@@ -956,19 +878,13 @@ async fn a_collect_row_carries_the_childs_usage_telemetry() {
     assert_eq!(results[0].input_tokens, Some(1_200));
     assert_eq!(results[0].output_tokens, Some(340));
     assert_eq!(results[0].cost_usd, Some(0.42));
-    // No parent session file roots a board here, so the contribution
-    // count stays absent.
     assert_eq!(results[0].board_posts, None);
 }
 
-/// The collect row counts the child's swarm-board contributions (its posts
-/// plus votes) off the tree's board file, read once per collect call, and
-/// stays absent while the tree has no board.
 #[tokio::test]
 async fn a_collect_row_counts_the_childs_board_contributions() {
     let peers = Arc::new(std::sync::Mutex::new(Vec::new()));
     let (sessions, _kill_rx) = sessions_with_roster_peers(peers, 5_000).await;
-    // A durable parent session file roots the tree the board lives in.
     let dir = tempfile::TempDir::new().unwrap();
     let sessions_root = dir.path().join("agent").join("sessions");
     std::fs::create_dir_all(&sessions_root).unwrap();
@@ -991,7 +907,6 @@ async fn a_collect_row_counts_the_childs_board_contributions() {
             session_name: "board-child".to_string(),
         })
         .await;
-    // Before any board exists the count stays absent.
     let results = sessions
         .collect(Vec::new(), 0, false)
         .await
@@ -1051,8 +966,6 @@ async fn a_collect_row_counts_the_childs_board_contributions() {
     );
 }
 
-/// An old list reply must not undo a newer direct child observation, even
-/// when that direct read settled the child before the list reply arrived.
 #[tokio::test]
 async fn a_delayed_roster_reply_keeps_the_newer_settled_observation() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -1096,7 +1009,7 @@ async fn a_delayed_roster_reply_keeps_the_newer_settled_observation() {
         "parent-live".to_string(),
         Arc::new(crate::model_allowlist::ModelRefusalTelemetry::new(
             dir.path().to_path_buf(),
-            /*telemetry_disabled*/ true,
+            true,
         )),
         String::new(),
     );
@@ -1121,14 +1034,10 @@ async fn a_delayed_roster_reply_keeps_the_newer_settled_observation() {
         (roster[0].tool_use_count, roster[0].progress_note.as_deref()),
         (Some(4), Some("newer note")),
     );
-    // Completed rows do not read peers again: the accepted observation
-    // must survive even when no further direct refresh is requested.
     let roster = sessions.list_subagents().await.unwrap();
     assert_eq!(roster[0].tool_use_count, Some(4));
 }
 
-/// A later roster request may still read older pushed state. Sequence
-/// wins over request order; a replacement worker may legitimately reset.
 #[tokio::test]
 async fn child_observations_order_worker_sequences_and_allow_recovery_resets() {
     let peers = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1266,7 +1175,6 @@ async fn a_settled_child_without_a_reply_delivers_the_terminal_notice() {
     let (sessions, _kill_rx) =
         sessions_with_fake_supervisor(follow_up_tx, 0, FakeKill::Success, FakeChild::Healthy).await;
     let handle = spawn_child(&sessions).await;
-    // The worker releases the detached prompt at its turn boundary.
     sessions.notify_turn_done();
 
     let follow_up = tokio::time::timeout(std::time::Duration::from_secs(10), follow_up_rx.recv())
@@ -1288,15 +1196,11 @@ async fn a_settled_child_without_a_reply_delivers_the_terminal_notice() {
     );
     assert_eq!(custom["details"]["childId"], handle.rlm_child_id);
     assert_eq!(custom["details"]["sessionName"], "f20-worker");
-    // Exactly one notice lands: the watcher delivers once.
     let extra =
         tokio::time::timeout(std::time::Duration::from_millis(300), follow_up_rx.recv()).await;
     assert!(extra.is_err(), "no second notice may arrive");
 }
 
-/// A spawn admitted while the parent is idle (a background kernel task: a
-/// factory run resumed or advanced between turns) has no turn to wait
-/// for: the task prompt goes out at once and the run settles.
 #[tokio::test]
 async fn a_child_spawned_while_the_parent_is_idle_runs_without_a_turn_boundary() {
     let (follow_up_tx, mut follow_up_rx) = mpsc::unbounded_channel();
@@ -1350,14 +1254,6 @@ async fn a_child_spawned_mid_turn_prompts_after_the_parent_turn_completes() {
     gate.release.notify_one();
 }
 
-/// The recursion budget bounds subagents only: at a maxed-out depth (a
-/// depth-2 leaf under the default max of 2) an ordinary spawn refuses
-/// with the depth-limit error, while a refinement child (`refine_child`)
-/// still admits — refinement is its parent's one-shot
-/// refinement run, so refusing it at the limit would lock every depth-2
-/// session out of `refine.run()` and the compaction-triggered
-/// refinement. Red when the `!refine_child` skip is lost: the ordinary
-/// half fails on the admit, the refine half fails on the refusal.
 #[tokio::test]
 async fn a_refine_child_spawns_past_the_recursion_limit_while_an_ordinary_child_refuses() {
     let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
@@ -1369,7 +1265,6 @@ async fn a_refine_child_spawns_past_the_recursion_limit_while_an_ordinary_child_
         cwd: Some(std::env::temp_dir().to_string_lossy().to_string()),
         ..ParentIdentity::with_default_depth()
     });
-    // The ordinary spawn refuses at the limit.
     let error = sessions
         .spawn(RlmSpawnRequest {
             prompt: "depth-2 leaf task".to_string(),
@@ -1481,7 +1376,6 @@ async fn a_refine_child_settle_reaches_the_refine_hook_and_retires_the_record() 
         RefineChildOutcome::Answered("the child final answer".to_string()),
         "the finished run's final message is the proposal"
     );
-    // The settle retired the record: the roster empties on its own.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {
         let rows = sessions
@@ -1503,9 +1397,6 @@ async fn a_refine_child_settle_reaches_the_refine_hook_and_retires_the_record() 
     );
 }
 
-/// A refinement child whose worker dies mid-run (the unreachable give-up)
-/// hands the failure to the refine terminal hook, never the failure row.
-/// Red when `settle_failed` still delivers the generic child-failure notice.
 #[tokio::test(start_paused = true)]
 async fn an_unreachable_refine_child_hands_its_failure_to_the_refine_hook() {
     tokio::spawn(async {
@@ -1533,10 +1424,6 @@ async fn an_unreachable_refine_child_hands_its_failure_to_the_refine_hook() {
     );
 }
 
-/// A user cancel suppresses an ordinary child's terminal notice, but a
-/// refinement child's cancel still reaches the refine terminal hook, so its
-/// refinement fails instead of staying in flight. Red when the cancel path
-/// skips the hook.
 #[tokio::test]
 async fn a_cancelled_refine_child_reaches_the_refine_hook() {
     let (follow_up_tx, mut follow_up_rx) = mpsc::unbounded_channel();
@@ -1557,10 +1444,6 @@ async fn a_cancelled_refine_child_reaches_the_refine_hook() {
     );
 }
 
-/// A `collect` that lands while the task prompt is still in flight reads
-/// the child's pre-prompt idle worker: the child is still running, never a
-/// `done` settle with no answer (the factory settled its verifier before
-/// the verifier's turn ran).
 #[tokio::test]
 async fn a_collect_while_the_task_prompt_is_in_flight_does_not_settle_the_child() {
     let (follow_up_tx, mut follow_up_rx) = mpsc::unbounded_channel();
@@ -1609,9 +1492,6 @@ async fn a_collect_while_the_task_prompt_is_in_flight_does_not_settle_the_child(
     );
 }
 
-/// A `collect` that reads the one idle snapshot between the task prompt's
-/// admission and the turn pop (the worker reads idle once, then busy) keeps
-/// the child running: no `done` verdict lands before the settle grace.
 #[tokio::test]
 async fn a_collect_reading_the_admission_idle_window_keeps_the_child_running() {
     let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
@@ -1630,8 +1510,6 @@ async fn a_collect_reading_the_admission_idle_window_keeps_the_child_running() {
             "hasRunningSubagents": false,
             "sessionActions": { "queuedCount": 0 },
         }));
-    // A slow idle wait parks the watcher, so the collect makes the first
-    // state read after the admission.
     let (sessions, _kill_rx) = sessions_with_fake_child_subagents(
         follow_up_tx,
         10_000,
@@ -1668,9 +1546,6 @@ async fn a_collect_reading_the_admission_idle_window_keeps_the_child_running() {
     );
 }
 
-/// The settle grace holds back the verdict only for a BUSY child: a worker
-/// that leaves inside the grace (the idle passivation's stop, a crash) still
-/// settles, and the settle tail (notice, funnel) still runs.
 #[tokio::test]
 async fn a_worker_leaving_inside_the_settle_grace_keeps_the_verdict() {
     let (follow_up_tx, mut follow_up_rx) = mpsc::unbounded_channel();
@@ -1778,8 +1653,6 @@ async fn child_updates_surface_through_the_sink() {
     );
 }
 
-/// A cancelled run's watcher settle leaves the display `running`, so a
-/// restart relists the child as `error` instead of `completed`.
 #[tokio::test]
 async fn a_cancelled_child_keeps_its_display_running_through_the_watcher_settle() {
     let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
@@ -1801,7 +1674,6 @@ async fn a_cancelled_child_keeps_its_display_running_through_the_watcher_settle(
     .unwrap();
     sessions.notify_turn_done();
     assert!(sessions.cancel_child_run(&handle.rlm_child_id).await);
-    // One settle hook from the cancel, one from the watcher's settle tail.
     for _ in 0..2 {
         tokio::time::timeout(Duration::from_secs(10), hook_rx.recv())
             .await
@@ -1813,10 +1685,6 @@ async fn a_cancelled_child_keeps_its_display_running_through_the_watcher_settle(
     assert_eq!(display.status, "running");
 }
 
-/// The decision spawn resolves its model from the child's eventual cwd,
-/// never the parent's: project-scoped settings (`<cwd>/.prime/agent/settings.json`)
-/// can name a different `decisionModel` in the two directories, and the
-/// child's engine reads its own cwd — the admission must agree.
 #[tokio::test]
 async fn a_decision_spawn_resolves_the_model_from_the_child_cwd() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1868,7 +1736,7 @@ async fn a_decision_spawn_resolves_the_model_from_the_child_cwd() {
         agent_dir.clone(),
         "parent-live".to_string(),
         std::sync::Arc::new(crate::model_allowlist::ModelRefusalTelemetry::new(
-            agent_dir, /*telemetry_disabled*/ true,
+            agent_dir, true,
         )),
         String::new(),
     );
@@ -1897,10 +1765,6 @@ async fn a_decision_spawn_resolves_the_model_from_the_child_cwd() {
     let _ = sessions.delete_subagent(handle.rlm_child_id).await;
 }
 
-/// A decision child's spawn task is a readiness handshake, not its run:
-/// the watcher's settle tail withholds the ledger display's completed
-/// flip for it — a completed display would stop the update roster from
-/// reviving a child meant to serve decisions.
 #[tokio::test]
 async fn a_decision_child_keeps_its_display_running_through_the_watcher_settle() {
     let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
@@ -1982,7 +1846,6 @@ async fn a_decision_child_keeps_its_display_running_through_the_watcher_settle()
     );
 }
 
-/// The `follow_up` carries exactly the TS failure row (`createRlmChildFailureMessage`).
 fn assert_failure_row(follow_up: &Value, child_id: &str, error: &str) {
     let custom = &follow_up["customMessage"];
     let timestamp = custom["timestamp"].as_u64().expect("failure row timestamp");
@@ -1993,8 +1856,6 @@ fn assert_failure_row(follow_up: &Value, child_id: &str, error: &str) {
     );
 }
 
-/// A child whose task prompt cannot be routed settles `error`, delivers
-/// the TS failure row and releases the owed continuation.
 #[tokio::test]
 async fn a_child_whose_task_prompt_cannot_be_routed_delivers_the_failure_notice() {
     let (follow_up_tx, mut follow_up_rx) = mpsc::unbounded_channel();
@@ -2006,7 +1867,6 @@ async fn a_child_whose_task_prompt_cannot_be_routed_delivers_the_failure_notice(
         let _ = hook_tx.send(());
     }));
     let handle = spawn_child(&sessions).await;
-    // The worker releases the detached prompt at its turn boundary.
     sessions.notify_turn_done();
 
     let follow_up = tokio::time::timeout(Duration::from_secs(10), follow_up_rx.recv())
@@ -2030,15 +1890,10 @@ async fn a_child_whose_task_prompt_cannot_be_routed_delivers_the_failure_notice(
     );
     let kill = kill_rx.try_recv().expect("the unadmitted child is killed");
     assert_eq!(kill["activeSessionId"], "child-live");
-    // Exactly one failure row lands: the claim admits one writer.
     let extra = tokio::time::timeout(Duration::from_millis(300), follow_up_rx.recv()).await;
     assert!(extra.is_err(), "no second notice may arrive");
 }
 
-/// #3366: a child whose model calls all failed settles `error`, not
-/// `done`: the parent receives the failure row carrying the provider
-/// error (not the no-reply notice), and the roster and the collect
-/// envelope report the error with its text.
 #[tokio::test]
 async fn a_child_whose_final_turn_failed_settles_as_an_error() {
     let (follow_up_tx, mut follow_up_rx) = mpsc::unbounded_channel();
@@ -2068,14 +1923,10 @@ async fn a_child_whose_final_turn_failed_settles_as_an_error() {
         (results[0].status, results[0].error.as_deref()),
         ("error", Some(error))
     );
-    // Exactly one notice lands: the watcher delivers once.
     let extra = tokio::time::timeout(Duration::from_millis(300), follow_up_rx.recv()).await;
     assert!(extra.is_err(), "no second notice may arrive");
 }
 
-/// A child that replied before its final model call failed (the cleanup
-/// call after the reply, #3366) sends the parent no failure row on top of
-/// its answer; the roster still reports the error.
 #[tokio::test]
 async fn a_replied_child_whose_final_turn_failed_sends_no_failure_row() {
     let (follow_up_tx, mut follow_up_rx) = mpsc::unbounded_channel();
@@ -2096,8 +1947,6 @@ async fn a_replied_child_whose_final_turn_failed_sends_no_failure_row() {
     assert_eq!(entries[0].status, "error");
 }
 
-/// Route the registry's refinement-child terminal outcomes into a channel
-/// (the engine's refine terminal hook).
 fn refine_outcomes(
     sessions: &SupervisorChildSessions,
 ) -> mpsc::UnboundedReceiver<(String, RefineChildOutcome)> {
@@ -2138,9 +1987,6 @@ async fn next_refine_outcome(
         .expect("the outcome channel stays open")
 }
 
-/// An unreachable child delivers the failure row, not the no-reply notice.
-/// A short tick keeps the paused clock's auto-advance from firing link
-/// deadlines while the real-socket round trips are in flight.
 #[tokio::test(start_paused = true)]
 async fn an_unreachable_child_delivers_the_failure_notice_instead_of_no_reply() {
     tokio::spawn(async {
@@ -2161,20 +2007,13 @@ async fn an_unreachable_child_delivers_the_failure_notice_instead_of_no_reply() 
         .expect("the unreachable child must deliver its failure notice")
         .expect("follow_up channel open");
     assert_failure_row(&follow_up, &handle.rlm_child_id, "Child worker unreachable");
-    // Exactly one failure row lands: the give-up claims once.
     let extra = tokio::time::timeout(Duration::from_millis(300), follow_up_rx.recv()).await;
     assert!(extra.is_err(), "no second notice may arrive");
 }
 
-/// Hand-off into the unreachable give-up's poll: the fake parks the
-/// give-up poll, the test lands the reader's verdict, the fake releases
-/// the poll. Only the lost-claim test uses these.
 static GIVE_UP_POLL: tokio::sync::Notify = tokio::sync::Notify::const_new();
 static VERDICT_LANDED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
-/// A reader's refresh can settle the child between the watcher's settle
-/// read and its unreachable give-up claim: the claim keeps that verdict,
-/// and the watcher still runs its settle tail.
 #[tokio::test(start_paused = true)]
 async fn a_verdict_landing_inside_the_unreachable_give_up_still_runs_the_settle_tail() {
     tokio::spawn(async {
@@ -2197,8 +2036,6 @@ async fn a_verdict_landing_inside_the_unreachable_give_up_still_runs_the_settle_
 
     GIVE_UP_POLL.notified().await;
     {
-        // What a `collect`'s `refresh_record` writes when the worker
-        // answers idle.
         let record = Arc::clone(&sessions.inner.children.lock().await[0]);
         let mut record = record.lock().await;
         record.run.apply(RunEvent::IdleRead {
@@ -2220,9 +2057,6 @@ async fn a_verdict_landing_inside_the_unreachable_give_up_still_runs_the_settle_
     );
 }
 
-/// A child that already replied still delivers the failure row when its
-/// task prompt fails: TS sends the catch-arm row regardless of reply
-/// count (`agent-session.ts:13026-13045`).
 #[tokio::test]
 async fn a_replied_child_whose_prompt_fails_still_delivers_the_failure_row() {
     let (follow_up_tx, mut follow_up_rx) = mpsc::unbounded_channel();
@@ -2246,11 +2080,6 @@ async fn a_replied_child_whose_prompt_fails_still_delivers_the_failure_row() {
     assert!(extra.is_err(), "no second notice may arrive");
 }
 
-/// A parent counts as running while any descendant runs: the child's own
-/// turn is done, but while it reports a running grandchild the parent's
-/// row stays `running` and the registry keeps the parent's summary busy;
-/// once the grandchild finishes, the child settles and the parent is
-/// quiet again.
 #[tokio::test]
 async fn a_child_with_a_running_grandchild_keeps_the_parent_running() {
     let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
@@ -2274,8 +2103,6 @@ async fn a_child_with_a_running_grandchild_keeps_the_parent_running() {
     assert!(*running.borrow_and_update());
     sessions.notify_turn_done();
 
-    // The child is idle on its own, but its grandchild still runs: the
-    // watcher's idle wait holds for the child's whole subtree.
     wait_for_quiescent_wait(&grandchild).await;
     let roster = sessions.list_subagents().await.expect("child roster");
     assert_eq!(roster[0].status, "running");
@@ -2291,8 +2118,6 @@ async fn a_child_with_a_running_grandchild_keeps_the_parent_running() {
     assert!(running.has_changed().unwrap());
 }
 
-/// A `collect` with a timeout waits out a child whose own turn ended but
-/// whose grandchild still runs, instead of answering `running` at once.
 #[tokio::test]
 async fn collect_with_a_timeout_waits_for_a_running_grandchild() {
     let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
@@ -2325,11 +2150,6 @@ async fn collect_with_a_timeout_waits_for_a_running_grandchild() {
     assert!(!grandchild.running.load(Ordering::SeqCst));
 }
 
-/// A minimal supervisor for the `wait_any` collect tests: one independent
-/// running flag per child active-session id, so child A can settle while
-/// child B still runs. Only the commands a `collect` round trip uses are
-/// answered (`get_state`, `wait_for_idle`, `get_last_assistant_text`,
-/// `follow_up`).
 async fn sessions_with_independent_children(
     running: Vec<(&'static str, Arc<AtomicBool>)>,
     stalled: &'static [&'static str],
@@ -2342,10 +2162,6 @@ async fn sessions_with_independent_children(
         .into_iter()
         .map(|(id, flag)| (id.to_string(), flag))
         .collect();
-    // Bind before the accept loop spawns: a current-thread test runtime
-    // only runs the spawned task at a real yield, so a lazily bound
-    // listener would leave the first worker round trip connecting to a
-    // socket that does not exist yet.
     let listener = bind_transport(&socket).await.unwrap();
     let stall_reads = Arc::new(AtomicU32::new(0));
     let stall_reads_task = Arc::clone(&stall_reads);
@@ -2385,10 +2201,6 @@ async fn sessions_with_independent_children(
                     let response = match command_type {
                         "get_state" => {
                             if stalled.contains(&target.as_str()) {
-                                // A stalled worker: the round trip never
-                                // answers, so a caller that blocks behind it
-                                // hangs until its own timeout. The count
-                                // lets a test observe the stall is reached.
                                 stall_reads_task.fetch_add(1, Ordering::SeqCst);
                                 continue;
                             }
@@ -2439,7 +2251,7 @@ async fn sessions_with_independent_children(
         "parent-live".to_string(),
         std::sync::Arc::new(crate::model_allowlist::ModelRefusalTelemetry::new(
             std::env::temp_dir(),
-            /*telemetry_disabled*/ true,
+            true,
         )),
         String::new(),
     );
@@ -2451,7 +2263,6 @@ async fn sessions_with_independent_children(
     (sessions, stall_reads)
 }
 
-/// Push one admitted child whose worker reads running from its flag.
 async fn push_flagged_child(sessions: &SupervisorChildSessions, child_id: &str, active: &str) {
     sessions
         .push_test_child(RlmChildIdentity {
@@ -2463,8 +2274,6 @@ async fn push_flagged_child(sessions: &SupervisorChildSessions, child_id: &str, 
         .await;
 }
 
-/// `wait_any=true` returns as soon as the FIRST selected child settles:
-/// child A's settle wakes the parked collect while child B still runs.
 #[tokio::test]
 async fn collect_wait_any_returns_on_the_first_settlement() {
     let running_a = Arc::new(AtomicBool::new(true));
@@ -2489,8 +2298,6 @@ async fn collect_wait_any_returns_on_the_first_settlement() {
                 .expect("collect wait_any")
         })
     };
-    // Both children still run: the collect stays parked on the settle
-    // barrier instead of answering a snapshot.
     tokio::time::timeout(Duration::from_millis(500), &mut collect)
         .await
         .expect_err("the collect must wait while every selected child runs");
@@ -2519,8 +2326,6 @@ async fn collect_wait_any_returns_on_the_first_settlement() {
     assert!(running_b.load(Ordering::SeqCst));
 }
 
-/// The default `wait_any=false` keeps the wait-for-all behavior: settling
-/// child A alone does not answer the collect; child B's settle does.
 #[tokio::test]
 async fn collect_wait_any_false_waits_for_every_selected_child() {
     let running_a = Arc::new(AtomicBool::new(true));
@@ -2585,10 +2390,6 @@ async fn collect_wait_any_without_selected_targets_returns_before_the_timeout() 
     );
 }
 
-/// `wait_any=true` answers an already-settled child at once from its
-/// cached settlement: the wait loop checks the cached run state before
-/// it parks and never polls the workers, so a selected sibling whose
-/// worker never answers cannot hold the return.
 #[tokio::test]
 async fn collect_wait_any_answers_a_settled_child_behind_a_stalled_worker() {
     let running_a = Arc::new(AtomicBool::new(false));
@@ -2597,8 +2398,6 @@ async fn collect_wait_any_answers_a_settled_child_behind_a_stalled_worker() {
             .await;
     push_flagged_child(&sessions, "sub-a", "wait-a").await;
     push_flagged_child(&sessions, "sub-b", "stall-b").await;
-    // sub-a settled before the collect starts; sub-b's worker never
-    // answers a get_state round trip.
     sessions.settle_test_child("wait-a").await;
 
     let started = Instant::now();
@@ -2622,7 +2421,6 @@ async fn collect_wait_any_answers_a_settled_child_behind_a_stalled_worker() {
     assert_eq!(by_id("sub-b").status, "running");
 }
 
-/// Wait until the settle watcher parks in the child's subtree idle wait.
 async fn wait_for_quiescent_wait(child_subagents: &FakeChildSubagents) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while child_subagents.quiescent_waits.load(Ordering::SeqCst) == 0 {
@@ -2634,7 +2432,6 @@ async fn wait_for_quiescent_wait(child_subagents: &FakeChildSubagents) {
     }
 }
 
-/// One child row exists and is running before the close tests run.
 async fn one_running_child(sessions: &SupervisorChildSessions) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -2648,13 +2445,9 @@ async fn one_running_child(sessions: &SupervisorChildSessions) {
     }
 }
 
-/// `close_children`: every tracked child is stopped through the supervisor — a plain stop, no
-/// delete marker; the registry empties, and no terminal notice is owed.
 #[tokio::test]
 async fn close_children_stops_the_child_and_clears_the_roster() {
     let (follow_up_tx, mut follow_up_rx) = mpsc::unbounded_channel();
-    // A long idle keeps the child mid-run while the close fires, so the
-    // settle watcher is parked instead of raced.
     let (sessions, mut kill_rx) =
         sessions_with_fake_supervisor(follow_up_tx, 10_000, FakeKill::Success, FakeChild::Healthy)
             .await;
@@ -2667,9 +2460,6 @@ async fn close_children_stops_the_child_and_clears_the_roster() {
         .await
         .expect("close children");
 
-    // The stop carried no delete marker: the spawn edge survives (TS
-    // `closeSessionOnce` archives; only `recordRlmSubagentDeletion`
-    // tombstones).
     let kill = kill_rx
         .recv()
         .await
@@ -2737,11 +2527,6 @@ async fn close_children_keeps_a_failed_child_tracked() {
     assert_eq!(entries.len(), 1, "the failed child stays tracked for retry");
 }
 
-/// A failed close must not poison the cancel record (PR #3680 review
-/// finding): a real kill failure undoes the pre-kill settle, so the
-/// still-live child stays `running` on the roster and a later successful
-/// stop still records the parent -> child cancel edge (the failed attempt
-/// never reached the recorder's dedup).
 #[tokio::test]
 async fn a_failed_close_leaves_the_child_running_and_can_still_record_its_cancel() {
     let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
@@ -2763,8 +2548,6 @@ async fn a_failed_close_leaves_the_child_running_and_can_still_record_its_cancel
         "the close error must surface the kill failure: {error:#}"
     );
 
-    // The kill never landed, so the pre-kill settle is undone: the
-    // still-live child is not misreported cancelled.
     let entries = sessions.list_subagents().await.expect("child roster");
     assert_eq!(entries.len(), 1, "the failed child stays tracked for retry");
     assert_eq!(
@@ -2777,8 +2560,6 @@ async fn a_failed_close_leaves_the_child_running_and_can_still_record_its_cancel
         cancelled_lines(&ledger_path)
     );
 
-    // A later successful stop still records the edge: the failed attempt
-    // did not burn the at-most-once claim.
     assert!(sessions.cancel_child_run(&handle.rlm_child_id).await);
     assert_eq!(
         cancelled_lines(&ledger_path),
@@ -2792,18 +2573,10 @@ async fn a_failed_close_leaves_the_child_running_and_can_still_record_its_cancel
     );
 }
 
-/// A delete-killed live run never records a clean return beside its cancel
-/// line (PR #3680 review finding, the delete twin of the close case): the
-/// delete settles the row `cancelled` before its kill, so a settle watcher
-/// that wakes inside the delete's in-flight window cannot refresh the
-/// killed run back to `done` and append a `child_returned` after the cancel
-/// line.
 #[tokio::test]
 async fn a_deleted_live_child_never_records_a_clean_return() {
     let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
     let child_subagents = Arc::new(FakeChildSubagents::default());
-    // A live grandchild holds the watcher's wait slice open until the test
-    // releases it inside the delete's in-flight window.
     child_subagents.running.store(true, Ordering::SeqCst);
     let (sessions, mut kill_rx) = sessions_with_fake_child_subagents(
         follow_up_tx,
@@ -2820,8 +2593,6 @@ async fn a_deleted_live_child_never_records_a_clean_return() {
         let _ = hook_tx.send(());
     }));
     let handle = spawn_child(&sessions).await;
-    // The child committed one request before the delete cut it short (its
-    // own ledger carries the line the parent's return recording reads).
     std::fs::create_dir_all(&handle.session_dir).expect("child session dir");
     let mut child_ledger = String::new();
     child_ledger.push_str("{\"type\":\"session_registered\",\"session_id\":\"child-file\"}");
@@ -2834,8 +2605,6 @@ async fn a_deleted_live_child_never_records_a_clean_return() {
     )
     .expect("write the child ledger");
     sessions.notify_turn_done();
-    // Wait until the watcher is provably parked inside its held quiescence
-    // wait (the fake counts them), never on one still starting.
     let parked = Instant::now() + Duration::from_secs(10);
     while child_subagents.quiescent_waits.load(Ordering::SeqCst) == 0 {
         assert!(
@@ -2845,21 +2614,12 @@ async fn a_deleted_live_child_never_records_a_clean_return() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    // The delete reads the live row (and settles it `cancelled`) before it
-    // sends the kill; the kill answers only after its delay. Waiting for
-    // the kill therefore proves the pre-kill settle landed, and releasing
-    // the parked watcher now puts its refresh inside the delete's window.
     let delete_sessions = sessions.clone();
     let child_id = handle.rlm_child_id.clone();
     let delete = tokio::spawn(async move { delete_sessions.delete_subagent(child_id).await });
     let kill = kill_rx.recv().await.expect("the delete reaches the kill");
     assert_eq!(kill["type"], "kill");
     child_subagents.running.store(false, Ordering::SeqCst);
-    // The watcher parks while the delete owns the terminal edge (the kill
-    // window holds the `retiring` mark), so the hook fires exactly once:
-    // the delete's own `finish_retirement`. A watcher that ran its settle
-    // tail into the window would fire here too and deliver the terminal
-    // notice before the delete's cancel overwrites the verdict.
     tokio::time::timeout(Duration::from_secs(15), hook_rx.recv())
         .await
         .expect("the delete fires the settle hook")
@@ -2890,10 +2650,6 @@ async fn a_deleted_live_child_never_records_a_clean_return() {
     );
 }
 
-/// A failed delete must not poison the cancel record (PR #3680 review
-/// finding): the pre-kill settle is undone on a real kill failure, so the
-/// still-live child stays `running` and a later confirmed cancel still
-/// records the parent -> child edge.
 #[tokio::test]
 async fn a_failed_delete_leaves_the_child_running_and_can_still_record_its_cancel() {
     let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
@@ -2913,8 +2669,6 @@ async fn a_failed_delete_leaves_the_child_running_and_can_still_record_its_cance
         "the delete error must surface the kill failure: {error:#}"
     );
 
-    // The kill never landed, so the pre-kill settle is undone: the
-    // still-live child is not misreported cancelled.
     let entries = sessions.list_subagents().await.expect("child roster");
     assert_eq!(entries.len(), 1, "the failed child stays tracked for retry");
     assert_eq!(
@@ -2927,8 +2681,6 @@ async fn a_failed_delete_leaves_the_child_running_and_can_still_record_its_cance
         cancelled_lines(&ledger_path)
     );
 
-    // A later confirmed stop still records the edge: the failed attempt
-    // did not burn the at-most-once claim.
     assert!(sessions.cancel_child_run(&handle.rlm_child_id).await);
     assert_eq!(
         cancelled_lines(&ledger_path),
@@ -2942,15 +2694,10 @@ async fn a_failed_delete_leaves_the_child_running_and_can_still_record_its_cance
     );
 }
 
-/// A failed delete leaves the child watched (PR #3680 review finding): the
-/// delete mark is cleared, so the watcher survives and the still-live run's
-/// later natural settle still lands its return edge.
 #[tokio::test]
 async fn a_failed_delete_leaves_the_child_watched_and_its_later_return_able_to_land() {
     let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
     let child_subagents = Arc::new(FakeChildSubagents::default());
-    // A live grandchild keeps the run unsettled (and so its watcher alive)
-    // until the test releases it.
     child_subagents.running.store(true, Ordering::SeqCst);
     let (sessions, _kill_rx) = sessions_with_fake_child_subagents(
         follow_up_tx,
@@ -2963,8 +2710,6 @@ async fn a_failed_delete_leaves_the_child_watched_and_its_later_return_able_to_l
     let (recorder, ledger_path, _dir) = seeded_parent_recorder();
     sessions.set_semantic_edges(Some(recorder));
     let handle = spawn_child(&sessions).await;
-    // The child committed one request: the return recording reads it from
-    // the child's own ledger.
     std::fs::create_dir_all(&handle.session_dir).expect("child session dir");
     let mut child_ledger = String::new();
     child_ledger.push_str("{\"type\":\"session_registered\",\"session_id\":\"child-file\"}");
@@ -2988,8 +2733,6 @@ async fn a_failed_delete_leaves_the_child_watched_and_its_later_return_able_to_l
         "the delete error must surface the kill failure: {error:#}"
     );
 
-    // The child finishes naturally afterwards: its watcher is still live,
-    // so the return edge lands instead of being dropped by a stale mark.
     child_subagents.running.store(false, Ordering::SeqCst);
     let deadline = Instant::now() + Duration::from_secs(10);
     while returned_children(&ledger_path).is_empty() {
@@ -3007,18 +2750,10 @@ async fn a_failed_delete_leaves_the_child_watched_and_its_later_return_able_to_l
     );
 }
 
-/// A run that settles inside a failed delete's kill window must not lose
-/// its return edge (PR #3680 review finding): the watcher parks while the
-/// kill is pending, so the refused kill leaves it alive to settle the run
-/// normally once the mark clears. A watcher that ran its settle tail into
-/// the window would exit before the failure lands, stranding a settled row
-/// with no watcher and no ledger line.
 #[tokio::test]
 async fn a_child_settling_inside_a_failed_deletes_kill_window_still_lands_its_return() {
     let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
     let child_subagents = Arc::new(FakeChildSubagents::default());
-    // A live grandchild holds the watcher's wait slice open until the test
-    // releases it inside the delete's in-flight kill window.
     child_subagents.running.store(true, Ordering::SeqCst);
     let (sessions, mut kill_rx) = sessions_with_fake_child_subagents(
         follow_up_tx,
@@ -3031,8 +2766,6 @@ async fn a_child_settling_inside_a_failed_deletes_kill_window_still_lands_its_re
     let (recorder, ledger_path, _dir) = seeded_parent_recorder();
     sessions.set_semantic_edges(Some(recorder));
     let handle = spawn_child(&sessions).await;
-    // The child committed one request: the return recording reads it from
-    // the child's own ledger.
     std::fs::create_dir_all(&handle.session_dir).expect("child session dir");
     let mut child_ledger = String::new();
     child_ledger.push_str("{\"type\":\"session_registered\",\"session_id\":\"child-file\"}");
@@ -3045,8 +2778,6 @@ async fn a_child_settling_inside_a_failed_deletes_kill_window_still_lands_its_re
     )
     .expect("write the child ledger");
     sessions.notify_turn_done();
-    // Wait until the watcher is provably parked inside its held quiescence
-    // wait (the fake counts them), never on one still starting.
     let parked = Instant::now() + Duration::from_secs(10);
     while child_subagents.quiescent_waits.load(Ordering::SeqCst) == 0 {
         assert!(
@@ -3056,9 +2787,6 @@ async fn a_child_settling_inside_a_failed_deletes_kill_window_still_lands_its_re
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    // The delete sets `retiring` and sends the kill; the fake holds its
-    // refusal, so releasing the watcher now puts its refresh inside the
-    // delete's kill window: the run settles while the kill is pending.
     let delete_sessions = sessions.clone();
     let child_id = handle.rlm_child_id.clone();
     let delete = tokio::spawn(async move { delete_sessions.delete_subagent(child_id).await });
@@ -3080,10 +2808,6 @@ async fn a_child_settling_inside_a_failed_deletes_kill_window_still_lands_its_re
         cancelled_lines(&ledger_path)
     );
 
-    // The watcher survived the window (it parked instead of running its
-    // tail into it), so the run's natural settle still lands its return
-    // edge. A watcher that exited inside the window would leave this line
-    // forever absent.
     let deadline = Instant::now() + Duration::from_secs(10);
     while returned_children(&ledger_path).is_empty() {
         assert!(
@@ -3103,8 +2827,6 @@ async fn a_child_settling_inside_a_failed_deletes_kill_window_still_lands_its_re
 #[tokio::test]
 async fn a_replied_child_gets_no_terminal_notice() {
     let (follow_up_tx, mut follow_up_rx) = mpsc::unbounded_channel();
-    // A slow idle wait keeps the child "running" while the test marks
-    // the reply.
     let (sessions, _kill_rx) =
         sessions_with_fake_supervisor(follow_up_tx, 250, FakeKill::Success, FakeChild::Healthy)
             .await;
@@ -3117,10 +2839,6 @@ async fn a_replied_child_gets_no_terminal_notice() {
     assert!(extra.is_err(), "a replied child must not deliver a notice");
 }
 
-/// A parent recorder over a fresh ledger seeded with one started request:
-/// the replay restores the in-flight turn, so the registry's cancel sites
-/// anchor the `child_cancelled` line to it (the same wire a live parent
-/// session would carry mid-turn).
 fn seeded_parent_recorder() -> (
     std::sync::Arc<SemanticEdgeRecorder>,
     PathBuf,
@@ -3156,8 +2874,6 @@ fn seeded_parent_recorder() -> (
     (recorder, ledger_path, dir)
 }
 
-/// The `child_cancelled` lines of one parent ledger: (parent, child,
-/// cancelling request, which parent-side action cancelled the run).
 fn cancelled_lines(path: &Path) -> Vec<(String, String, String, ChildCancelledReason)> {
     std::fs::read_to_string(path)
         .unwrap_or_default()
@@ -3175,9 +2891,6 @@ fn cancelled_lines(path: &Path) -> Vec<(String, String, String, ChildCancelledRe
         .collect()
 }
 
-/// A user-cancelled run records the cancel edge (nano-rlm #202's
-/// `agent.cancel` gap): one parent -> child line anchored to the
-/// parent's in-flight request, never a clean disappearance.
 #[tokio::test]
 async fn a_cancelled_run_records_the_cancel_edge_on_the_parent_ledger() {
     let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
@@ -3202,9 +2915,6 @@ async fn a_cancelled_run_records_the_cancel_edge_on_the_parent_ledger() {
     );
 }
 
-/// A delete that kills a live run records the cancel edge (nano-rlm
-/// #202's delete gap): a deleted child leaves a cancel line, not a clean
-/// disappearance.
 #[tokio::test]
 async fn a_deleted_running_child_records_the_cancel_edge_on_the_parent_ledger() {
     let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
@@ -3233,10 +2943,6 @@ async fn a_deleted_running_child_records_the_cancel_edge_on_the_parent_ledger() 
     );
 }
 
-/// A settled child's delete leaves its return alone (PR #3680 review
-/// finding): the delete marks only a LIVE run, so a `done` child torn down
-/// inside its settle grace still records its `child_returned` edge, and no
-/// `child_cancelled` line is written for it.
 #[tokio::test]
 async fn a_deleted_settled_child_still_records_its_return() {
     let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
@@ -3245,7 +2951,6 @@ async fn a_deleted_settled_child_still_records_its_return() {
     let (recorder, ledger_path, _dir) = seeded_parent_recorder();
     sessions.set_semantic_edges(Some(recorder));
     let handle = spawn_child(&sessions).await;
-    // The child committed one request: the return recording reads it.
     std::fs::create_dir_all(&handle.session_dir).expect("child session dir");
     let mut child_ledger = String::new();
     child_ledger.push_str("{\"type\":\"session_registered\",\"session_id\":\"child-file\"}");
@@ -3258,8 +2963,6 @@ async fn a_deleted_settled_child_still_records_its_return() {
     )
     .expect("write the child ledger");
     sessions.notify_turn_done();
-    // The watcher's refresh settles the row `done`; the tail that records
-    // the return follows the settle grace.
     let settled = Instant::now() + Duration::from_secs(10);
     loop {
         let entries = sessions.list_subagents().await.expect("child roster");
@@ -3270,8 +2973,6 @@ async fn a_deleted_settled_child_still_records_its_return() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    // Delete inside the grace window: the run already settled, so no cancel
-    // is owed and the return must still land.
     sessions
         .delete_subagent(handle.rlm_child_id.clone())
         .await
@@ -3297,8 +2998,6 @@ async fn a_deleted_settled_child_still_records_its_return() {
     );
 }
 
-/// Only a cut-short run cancels: a delete of an already-settled child
-/// records no cancel line (its return line already stands).
 #[tokio::test]
 async fn a_deleted_settled_child_records_no_cancel_edge() {
     let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
@@ -3333,9 +3032,6 @@ async fn a_deleted_settled_child_records_no_cancel_edge() {
     );
 }
 
-/// A close that kills a live run records the cancel edge (nano-rlm
-/// #202's killed-child gap): a killed child leaves a cancel line on the
-/// parent's ledger, not a clean disappearance.
 #[tokio::test]
 async fn a_closed_running_child_records_the_cancel_edge_on_the_parent_ledger() {
     let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
@@ -3363,13 +3059,6 @@ async fn a_closed_running_child_records_the_cancel_edge_on_the_parent_ledger() {
     );
 }
 
-/// A daemon lifecycle close (Shutdown: the daemon stops; Replaced: an
-/// upgrade) kills running children but records NO `child_cancelled` line
-/// (PR #3680 review finding): the close walk is not a parent action, so a
-/// permanent cancel line anchored to the parent's stale last request would
-/// mislabel every restart or upgrade as a parent cancel — and the
-/// at-most-once dedup would make it permanent. Only the session-kill
-/// close (`Killed`) is the parent's cancel.
 #[tokio::test]
 async fn a_lifecycle_close_records_no_cancel_line() {
     for reason in [ChildCloseReason::Shutdown, ChildCloseReason::Replaced] {
@@ -3400,7 +3089,6 @@ async fn a_lifecycle_close_records_no_cancel_line() {
             "a lifecycle close records no return line either: {:?}",
             returned_children(&ledger_path)
         );
-        // The close still tore the live child down.
         let entries = sessions.list_subagents().await.expect("child roster");
         assert!(
             entries.is_empty() || entries.iter().all(|entry| entry.status == "cancelled"),
@@ -3409,7 +3097,6 @@ async fn a_lifecycle_close_records_no_cancel_line() {
     }
 }
 
-/// The `child_returned` lines of one parent ledger: the child session ids.
 fn returned_children(path: &Path) -> Vec<String> {
     std::fs::read_to_string(path)
         .unwrap_or_default()
@@ -3424,10 +3111,6 @@ fn returned_children(path: &Path) -> Vec<String> {
         .collect()
 }
 
-/// A refused abort leaves the child live and records no cancel edge (PR
-/// #3680 review finding): the ledger mirrors the confirmed effect only, and
-/// the row is left live so a later confirmed cancel can still record the
-/// parent -> child edge.
 #[tokio::test]
 async fn a_refused_abort_leaves_the_child_running_and_a_later_cancel_records_the_edge() {
     let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
@@ -3459,8 +3142,6 @@ async fn a_refused_abort_leaves_the_child_running_and_a_later_cancel_records_the
         "a refused abort answers the confirmed effect: the cancel did not happen"
     );
 
-    // The refused abort never reached the child: the row stays live, so a
-    // still-running child is not misreported cancelled.
     let entries = sessions.list_subagents().await.expect("child roster");
     assert_eq!(
         entries[0].status, "running",
@@ -3471,14 +3152,10 @@ async fn a_refused_abort_leaves_the_child_running_and_a_later_cancel_records_the
         Vec::new(),
         "a refused abort records no cancel line"
     );
-    // And nothing is released: the quiescence barrier still sees the live
-    // child, so no settle hook may fire.
     assert!(
         sessions.any_running().await,
         "a refused abort must leave the run unsettled"
     );
-    // The restored row is republished: subscribers must not keep showing a
-    // live child as cancelled.
     {
         let published = rows.lock().unwrap();
         assert_eq!(
@@ -3494,8 +3171,6 @@ async fn a_refused_abort_leaves_the_child_running_and_a_later_cancel_records_the
         "a refused abort must not fire the settle hook"
     );
 
-    // A later confirmed cancel records the edge the refused attempt could
-    // not: the settle undo left the row live for the retry.
     child_subagents.abort_fails.store(false, Ordering::SeqCst);
     assert!(
         sessions.cancel_child_run(&handle.rlm_child_id).await,
@@ -3517,28 +3192,10 @@ async fn a_refused_abort_leaves_the_child_running_and_a_later_cancel_records_the
         .expect("hook channel open");
 }
 
-/// A close-killed live run never records a clean return beside its cancel
-/// line (PR #3680 review finding): the settle watcher is parked inside
-/// its wait slice when the close kills the child, and its post-kill
-/// refresh used to re-mark the killed run `done` — appending a
-/// `child_returned` line after the cancel line. The close now settles
-/// the row `cancelled`, so the parked watcher's tail records nothing.
-/// A registry-set `cancelled` survives the watcher's grace re-check (PR
-/// #3680 review finding): the watcher parks mid-slice while a user cancel
-/// settles the row with its abort in flight; a busy child at the grace
-/// re-check used to wipe the registry's settle, refresh the still-live run
-/// back to `done`, and record a clean `child_returned` beside the cancel
-/// line. The grace re-check now runs before a verdict is written and never
-/// wipes one, so the registry's cancelled stands: the cut-short run never
-/// records a return, and the roster keeps reporting it cancelled.
 #[tokio::test]
 async fn a_cancelled_rows_settle_survives_the_watcher_grace_recheck() {
     let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
     let child_subagents = Arc::new(FakeChildSubagents::default());
-    // The child reads busy for the whole cancel window: the parked watcher
-    // provably hits its grace re-check with the row already settled
-    // `cancelled` by the registry and the child still busy — the exact
-    // wipe window.
     child_subagents.live_state.lock().unwrap().replace(json!({
         "isStreaming": true,
         "hasRunningSubagents": false,
@@ -3559,8 +3216,6 @@ async fn a_cancelled_rows_settle_survives_the_watcher_grace_recheck() {
         let _ = hook_tx.send(());
     }));
     let handle = spawn_child(&sessions).await;
-    // The child committed one request before the cancel cut it short (the
-    // wrongly-recorded return would read this line).
     std::fs::create_dir_all(&handle.session_dir).expect("child session dir");
     let mut child_ledger = String::new();
     child_ledger.push_str("{\"type\":\"session_registered\",\"session_id\":\"child-file\"}");
@@ -3579,11 +3234,6 @@ async fn a_cancelled_rows_settle_survives_the_watcher_grace_recheck() {
         "the confirmed cancel claims the running child"
     );
 
-    // Hold the busy state through at least two post-cancel watcher slices
-    // (each wait_for_idle is one slice): every post-cancel slice observes
-    // the registry-set `cancelled` while the child still reads busy — the
-    // exact grace re-check window — so the buggy unconditional wipe fires
-    // here deterministically. Only then let the run read idle.
     let slices_before_cancel = child_subagents.quiescent_waits.load(Ordering::SeqCst);
     let cancelled_and_busy = Instant::now() + Duration::from_secs(15);
     while child_subagents.quiescent_waits.load(Ordering::SeqCst) < slices_before_cancel + 2 {
@@ -3595,8 +3245,6 @@ async fn a_cancelled_rows_settle_survives_the_watcher_grace_recheck() {
     }
     child_subagents.live_state.lock().unwrap().take();
 
-    // The cancel path fires the hook, the watcher's settle tail fires it
-    // again once the child reads idle; the second fire bounds the tail.
     let mut hook_fires = 0;
     while hook_fires < 2 {
         tokio::time::timeout(Duration::from_secs(15), hook_rx.recv())
@@ -3628,10 +3276,6 @@ async fn a_cancelled_rows_settle_survives_the_watcher_grace_recheck() {
     );
 }
 
-/// A confirmed cancel does not always stop the run (an abort that reached the
-/// idle worker before its task turn started): a cancelled row whose child
-/// reads idle once and then busy keeps its watcher, so the settle tail waits
-/// for the run to stop.
 #[tokio::test]
 async fn a_cancelled_child_reading_idle_once_keeps_its_watcher() {
     let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
@@ -3677,7 +3321,6 @@ async fn a_cancelled_child_reading_idle_once_keeps_its_watcher() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    // The watcher's next idle-wait slice proves it kept watching.
     let slices = child_subagents.quiescent_waits.load(Ordering::SeqCst);
     while child_subagents.quiescent_waits.load(Ordering::SeqCst) == slices {
         assert!(
@@ -3696,8 +3339,6 @@ async fn a_cancelled_child_reading_idle_once_keeps_its_watcher() {
 async fn a_close_killed_child_never_records_a_clean_return() {
     let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
     let child_subagents = Arc::new(FakeChildSubagents::default());
-    // A live grandchild holds the watcher's wait slice open indefinitely,
-    // so the close provably lands on a watcher parked mid-wait.
     child_subagents.running.store(true, Ordering::SeqCst);
     let (sessions, _kill_rx) = sessions_with_fake_child_subagents(
         follow_up_tx,
@@ -3714,8 +3355,6 @@ async fn a_close_killed_child_never_records_a_clean_return() {
         let _ = hook_tx.send(());
     }));
     let handle = spawn_child(&sessions).await;
-    // The child committed one request before the close cut it short (its
-    // own ledger carries the line the parent's return recording reads).
     std::fs::create_dir_all(&handle.session_dir).expect("child session dir");
     let mut child_ledger = String::new();
     child_ledger.push_str("{\"type\":\"session_registered\",\"session_id\":\"child-file\"}");
@@ -3728,8 +3367,6 @@ async fn a_close_killed_child_never_records_a_clean_return() {
     )
     .expect("write the child ledger");
     sessions.notify_turn_done();
-    // Wait until the watcher is provably parked inside its held quiescence
-    // wait (the fake counts them), never on one still starting.
     let parked = Instant::now() + Duration::from_secs(10);
     while child_subagents.quiescent_waits.load(Ordering::SeqCst) == 0 {
         assert!(
@@ -3743,9 +3380,6 @@ async fn a_close_killed_child_never_records_a_clean_return() {
         .close_children(ChildCloseReason::Killed)
         .await
         .expect("close the running child");
-    // Release the parked watcher: its wait slice answers, its refresh runs,
-    // and its settle tail fires the hook — the return recording precedes
-    // the hook in that tail, so the hook bounds the assertion.
     child_subagents.running.store(false, Ordering::SeqCst);
     tokio::time::timeout(Duration::from_secs(15), hook_rx.recv())
         .await
@@ -3769,8 +3403,6 @@ async fn a_close_killed_child_never_records_a_clean_return() {
     );
 }
 
-/// A target whose delete receipt already returned resolves immediately to the settled cancelled
-/// envelope without spending the timeout budget; unknown selectors keep erroring.
 #[tokio::test]
 async fn collect_answers_a_just_deleted_target_with_the_cancelled_envelope() {
     let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
@@ -3778,7 +3410,6 @@ async fn collect_answers_a_just_deleted_target_with_the_cancelled_envelope() {
         sessions_with_fake_supervisor(follow_up_tx, 0, FakeKill::Success, FakeChild::Healthy).await;
     let handle = spawn_child(&sessions).await;
     sessions.notify_turn_done();
-    // The child settles with its final answer before the delete.
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let entries = sessions.list_subagents().await.expect("child roster");
@@ -3826,9 +3457,6 @@ async fn collect_answers_a_just_deleted_target_with_the_cancelled_envelope() {
         missing.to_string(),
         "No direct RLM child matches \"ghost\" in the current parent session"
     );
-    // Retirement is idempotent (the M5 class): a re-delete of the same
-    // selector answers from the tombstone with the row's status at its
-    // delete, never the old "no longer resolves" miss.
     let redeleted = sessions
         .delete_subagent("f20-worker".to_string())
         .await
@@ -3836,7 +3464,6 @@ async fn collect_answers_a_just_deleted_target_with_the_cancelled_envelope() {
     assert_eq!(redeleted.outcome, Some("deleted"));
     assert_eq!(redeleted.subagent.status, "completed");
     assert_eq!(redeleted.subagent.session_name, "f20-worker");
-    // A genuinely unknown selector keeps its miss.
     let gone = sessions
         .delete_subagent("ghost".to_string())
         .await
@@ -3847,9 +3474,6 @@ async fn collect_answers_a_just_deleted_target_with_the_cancelled_envelope() {
     );
 }
 
-/// The M5 pin: a settled (terminal) child's delete releases its name slot —
-/// a same-name spawn admits again — and the delete of a settled child
-/// returns the terminal row instead of erroring.
 #[tokio::test]
 async fn a_deleted_settled_child_releases_its_name_slot_and_deletes_idempotently() {
     let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
@@ -3857,7 +3481,6 @@ async fn a_deleted_settled_child_releases_its_name_slot_and_deletes_idempotently
         sessions_with_fake_supervisor(follow_up_tx, 0, FakeKill::Success, FakeChild::Healthy).await;
     let handle = spawn_child(&sessions).await;
     sessions.notify_turn_done();
-    // The child settles before the delete (a terminal-status row).
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let entries = sessions.list_subagents().await.expect("child roster");
@@ -3876,14 +3499,9 @@ async fn a_deleted_settled_child_releases_its_name_slot_and_deletes_idempotently
         .expect("delete the settled child");
     assert_eq!(deleted.subagent.status, "completed");
 
-    // The name slot is released: the supervisor admits a same-name spawn.
     let respawned = spawn_child(&sessions).await;
     assert_eq!(respawned.name, "f20-worker");
 
-    // Deleting a child whose run was cancelled (the factory's stop pass)
-    // reports the cancelled row, and a second delete of it is idempotent.
-    // The cancel lands before the turn-done notification, so the respawned
-    // child is provably still running when it is cut short.
     assert!(
         sessions.cancel_child_run(&respawned.rlm_child_id).await,
         "cancel the respawned child"
@@ -3900,11 +3518,6 @@ async fn a_deleted_settled_child_releases_its_name_slot_and_deletes_idempotently
     assert_eq!(again.subagent.status, "cancelled");
 }
 
-/// The exit capture (the M4 seam): an unreachable child settles `error`
-/// through the give-up, but its last assistant text still lands on the row —
-/// the live read first, the durable session file second — so the parent-side
-/// reader (the factory's provisional answer) sees the child's final say, not
-/// a bare failure row.
 #[tokio::test(start_paused = true)]
 async fn a_failed_settle_captures_the_childs_last_assistant_text() {
     tokio::spawn(async {
@@ -3940,12 +3553,6 @@ async fn a_failed_settle_captures_the_childs_last_assistant_text() {
     );
 }
 
-/// Review finding (PR #3462): a `None` first answer capture (the settle
-/// raced the worker's answer hand-off) FROZE the row empty — the capture fill
-/// only ran while the settle verdict was unset, so no later refresh could
-/// deliver the text and every re-collect answered the same empty envelope. The
-/// fill now runs on every refresh: it writes only when the fresh round trip
-/// produced a text AND the row has no answer yet.
 #[tokio::test]
 async fn a_none_first_answer_capture_recovers_on_a_later_collect() {
     let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
@@ -3954,8 +3561,6 @@ async fn a_none_first_answer_capture_recovers_on_a_later_collect() {
             .await;
     let handle = spawn_child(&sessions).await;
     sessions.notify_turn_done();
-    // The watcher's settle refresh consumed the empty first answer read and
-    // settled the child with no captured answer.
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let entries = sessions.list_subagents().await.expect("child roster");
@@ -3968,8 +3573,6 @@ async fn a_none_first_answer_capture_recovers_on_a_later_collect() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    // A later collect refreshes the row and the answer lands: the settle
-    // verdict is one-shot, the capture is not.
     let results = sessions
         .collect(vec![handle.rlm_child_id.clone()], 0, false)
         .await
@@ -3986,10 +3589,6 @@ async fn a_none_first_answer_capture_recovers_on_a_later_collect() {
     );
 }
 
-/// The collect envelope carries the settled child's full final answer as its
-/// binding lane (the factory's output capture binds the whole fenced JSON from
-/// it), while the roster preview stays the compact form; the deleted envelope's
-/// binding lane is empty (the tombstone only keeps the preview).
 #[tokio::test]
 async fn collect_carries_the_full_answer_text_of_a_settled_child() {
     let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
@@ -4040,8 +3639,6 @@ async fn collect_carries_the_full_answer_text_of_a_settled_child() {
     );
 }
 
-/// The inactive delete (a settled retained child) leaves the same tombstone as the live delete, so
-/// `collect` answers a just-deleted selector with the settled cancelled envelope.
 #[tokio::test]
 async fn collect_answers_the_cancelled_envelope_after_an_inactive_delete() {
     let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
@@ -4049,8 +3646,6 @@ async fn collect_answers_the_cancelled_envelope_after_an_inactive_delete() {
         sessions_with_fake_supervisor(follow_up_tx, 0, FakeKill::Success, FakeChild::Healthy).await;
     let handle = spawn_child(&sessions).await;
     sessions.notify_turn_done();
-    // The inactive delete requires a settled child (a running child
-    // answers "running").
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let entries = sessions.list_subagents().await.expect("child roster");
@@ -4083,8 +3678,6 @@ async fn collect_answers_the_cancelled_envelope_after_an_inactive_delete() {
     );
 }
 
-/// A child that already settled never re-scores as an error when its worker leaves afterward; a
-/// still-RUNNING child does (the crash class the error verdict exists for).
 #[test]
 fn an_already_settled_child_never_re_scores_as_an_unreachable_error() {
     let base = || ChildRecord {
@@ -4142,12 +3735,6 @@ fn an_already_settled_child_never_re_scores_as_an_unreachable_error() {
     assert!(!super::lifecycle::should_mark_error(&noticed));
 }
 
-/// The unreachable give-up's exit capture is a wasted round trip when a
-/// captured answer already stands (a child that settled, went busy again
-/// on a queued continuation, then lost its worker): the record keeps its
-/// capture, so the fetched text could never land. The give-up must skip
-/// the capture entirely — zero `get_last_assistant_text` reads, the
-/// standing capture unchanged.
 #[tokio::test]
 async fn the_unreachable_give_up_skips_the_exit_capture_when_a_capture_stands() {
     let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
@@ -4403,10 +3990,6 @@ async fn publish_child_outcome_retries_after_failure_and_serializes_concurrent_u
         rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
     }));
 
-    // 1. Seed a prior cached acknowledgement, then publish before any supervisor
-    //    listens: the failed RPC must clear `last_published_outcome` so a retry
-    //    or rollback to a prior state still delivers (and must not spawn any
-    //    background sleep-retry task).
     record.lock().await.last_published_outcome = Some(PublishedChildOutcome {
         epoch: 0,
         active_session_id: "a-order".to_string(),
@@ -4425,12 +4008,6 @@ async fn publish_child_outcome_retries_after_failure_and_serializes_concurrent_u
         "failed publish must clear cached acknowledgement for retry/rollback"
     );
 
-    // 2. Start a concurrent mock supervisor that spawns a handler per accepted
-    //    connection so a second connection is accepted immediately even while
-    //    the first RPC is held open on `release_first_rx`. Without
-    //    `outcome_publish_lock`, the concurrent `completed` publish connects
-    //    and is recorded immediately, driving `received.len()` and
-    //    `max_in_flight` to 2.
     let listener = UnixListener::bind(&socket_path).unwrap();
     let (first_seen_tx, first_seen_rx) = tokio::sync::oneshot::channel::<()>();
     let (release_first_tx, release_first_rx) = tokio::sync::oneshot::channel::<()>();
@@ -4501,7 +4078,6 @@ async fn publish_child_outcome_retries_after_failure_and_serializes_concurrent_u
         }
     });
 
-    // Launch first publish ("running"); it retries cleanly after the earlier failure.
     let p1 = tokio::spawn({
         let inner = Arc::clone(&sessions.inner);
         let record = Arc::clone(&record);
@@ -4511,9 +4087,6 @@ async fn publish_child_outcome_retries_after_failure_and_serializes_concurrent_u
     });
     first_seen_rx.await.unwrap();
 
-    // While the "running" RPC is held open (and the concurrent accept loop is
-    // free to accept connection #2), transition to "completed" and launch a
-    // concurrent publish.
     {
         let mut guard = record.lock().await;
         guard.run.apply(RunEvent::IdleRead {
@@ -4672,8 +4245,6 @@ async fn republish_outcomes_after_registration_replays_settled_child_via_backgro
         .await
         .push(Arc::clone(&record));
 
-    // `emit_child_update` enqueues onto the background consumer and returns
-    // immediately even while the supervisor holds the first RPC open.
     tokio::time::timeout(
         Duration::from_millis(200),
         sessions.inner.emit_child_update(&record),
@@ -4683,7 +4254,6 @@ async fn republish_outcomes_after_registration_replays_settled_child_via_backgro
     first_seen_rx.await.unwrap();
     let _ = release_first_tx.send(());
 
-    // Wait for the first delivery to commit its epoch-0 acknowledgement.
     for _ in 0..100 {
         if record.lock().await.last_published_outcome.is_some() {
             break;
@@ -4700,8 +4270,6 @@ async fn republish_outcomes_after_registration_replays_settled_child_via_backgro
         Some(0)
     );
 
-    // Simulating worker (re-)registration bumps the epoch and replays the
-    // settled outcome even though the child record itself did not change.
     sessions.republish_outcomes_after_registration();
 
     let received = tokio::time::timeout(Duration::from_secs(3), done_rx)

@@ -1,7 +1,3 @@
-//! Agent engine configuration: the create-command contract and the
-//! private handle/sink types.
-
-/// Configuration for the real engine.
 #[derive(Clone)]
 pub struct AgentEngineConfig {
     pub cwd: std::path::PathBuf,
@@ -67,13 +63,9 @@ pub(crate) struct GoalRuntimeHandles {
         std::sync::Arc<tokio::sync::Mutex<pa_core::session::manager::SessionManager>>,
 }
 
-/// The session-model restore decision for one session file: the pinned
-/// model computed once at the create/replace seam, or the on-record
-/// fallback. Scoped to `session_file`: a replacement recomputes its own.
 #[derive(Clone)]
 pub(super) struct RestoredSessionModel {
     pub(super) session_file: std::path::PathBuf,
-    /// `None` when the restore missed after the readiness window.
     pub(super) model: Option<(String, String)>,
     pub(super) fallback_message: Option<String>,
 }
@@ -87,7 +79,6 @@ pub(super) struct ModelResolutionWarning {
     pub(super) shown: Option<String>,
 }
 
-/// A create command's session flags, under the TS `AgentSessionRuntimeConfig` names.
 #[derive(Clone, Debug, Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct CreateSessionResources {
@@ -106,9 +97,6 @@ mod tests {
     use super::CreateSessionResources;
     use serde::Deserialize as _;
 
-    /// The create payload's `executionMode` reaches the session telemetry;
-    /// a create without one (an agent-spawned session) stays `None`
-    /// (reported as `unknown`, TS parity).
     #[test]
     fn create_resources_read_the_execution_mode() {
         let payload = serde_json::json!({ "cwd": "/tmp", "executionMode": "interactive" });

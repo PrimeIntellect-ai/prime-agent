@@ -1,7 +1,3 @@
-//! The registry-mutation concern: run cancellation, inactive-child
-//! deletes with their tombstone receipts, the close walk, the target
-//! lookup/resolution, and the ledger reseed; the close-failure no-op
-//! marker is registry-only.
 use std::path::{Path, PathBuf};
 
 use super::retirement::{FinishStep, Retirement, RetirementEvent, RetirementIntent};
@@ -13,8 +9,6 @@ use super::{
 
 use pa_core::session_engine::semantic_edges::ChildCancelledReason;
 
-/// The already-gone marker inside a close failure: a close walking a
-/// child that died earlier must not fail (a missing child session is a completed no-op).
 fn unknown_session(error: &anyhow::Error) -> Option<()> {
     error.chain().find_map(|cause| {
         cause
@@ -25,8 +19,6 @@ fn unknown_session(error: &anyhow::Error) -> Option<()> {
 }
 
 impl SupervisorChildSessionsInner {
-    /// Record a delete receipt's tombstone: keyed by child id, so two
-    /// deletes racing the same selector overwrite it instead of stacking a duplicate.
     pub(super) fn remember_deleted_child(&self, record: &ChildRecord) {
         let deleted = DeletedChild {
             rlm_child_id: record.rlm_child_id.clone(),
@@ -50,18 +42,6 @@ impl SupervisorChildSessionsInner {
             .insert(deleted.rlm_child_id.clone(), deleted);
     }
 
-    /// Abort one child's live run (see
-    /// [`SupervisorChildSessions::cancel_child_run`]): claim the notice,
-    /// settle the row as `cancelled` (so a parked watcher cannot append a
-    /// clean `child_returned` beside the cancel line), then abort the
-    /// worker's in-flight turn (best-effort; the registry is the
-    /// user-visible state). A refused abort is undone wholesale: the child
-    /// never got the command, so the row stays live and un-settled, the
-    /// terminal notice claim restores its pre-cancel value, a later
-    /// confirmed cancel can still record the edge — and the answer is
-    /// `false` (the `cancel_rlm_child` wire contract reports the
-    /// confirmed effect, so a user whose cancel never reached the child
-    /// can retry).
     pub(super) async fn cancel_child_run(&self, child_id: &str) -> bool {
         let children = self.children.lock().await.clone();
         for record in &children {
@@ -97,13 +77,6 @@ impl SupervisorChildSessionsInner {
                 .command(&abort, KILL_TIMEOUT_MS)
                 .await
                 .with_context(|| format!("abort RLM child session {active_session_id}"));
-            // The cancel line records the confirmed effect only (nano-rlm
-            // #202 records after its `terminate`): an abort that reached
-            // the child, or one whose session is already gone (a dead
-            // child is cancelled), leaves the line; a real abort failure
-            // keeps the edge absent, so a later successful cancel of the
-            // still-running child can still record it (the dedup never saw
-            // the failed attempt).
             let cancelled_confirmed = abort_result.is_ok()
                 || abort_result
                     .as_ref()
@@ -113,48 +86,21 @@ impl SupervisorChildSessionsInner {
                 self.record_child_cancelled(record, ChildCancelledReason::UserCancel)
                     .await;
             } else {
-                // The abort was refused for a real reason: the child never
-                // got the command, so undo the whole pre-abort claim — the
-                // row stays live, the terminal notice stays owed, and no
-                // settle hook fires (a still-running child must not open
-                // the quiescence barrier or release an owed continuation).
-                // A later confirmed cancel (a retry, a close, a delete) can
-                // then still record the parent -> child edge. The notice
-                // claim restores its PRE-cancel value: a watcher that had
-                // already claimed the terminal notice keeps the claim, and
-                // an unclaimed one stays owed exactly once.
                 let mut row = record.lock().await;
                 row.run.apply(RunEvent::CancelRefused);
                 row.notice_delivered = notice_was_delivered;
                 drop(row);
-                // The pre-abort update published `cancelled`; publish the
-                // restored live row so subscribers do not keep showing a
-                // child that is still running as cancelled.
                 self.emit_child_update(record).await;
-                // The wire contract answers the confirmed effect: the
-                // child never got the command, so the cancel did not
-                // happen — the user sees `cancelled: false` and can retry.
                 return false;
             }
-            // The cancel suppresses an ordinary child's terminal notice, but
-            // a refinement child's cancel is still its refinement's outcome.
             self.deliver_refine_outcome(record).await;
-            // The settled/cancelled child releases an owed goal continuation.
             self.fire_settle_hook(record).await;
-            // A cancelled refinement child is a settled one: retire it too.
             self.retire_refine_child_record(record).await;
             return true;
         }
         false
     }
 
-    /// Retire one settled refinement child's record: the registry
-    /// observed the settle, so it owns the one-shot child's teardown —
-    /// the delete on a settled record goes through at once, no polling
-    /// loop and no engine-side teardown. Non-refine records retire
-    /// nothing (an ordinary subagent's row stays for `rlm.collect`), and
-    /// an already-deleted child (the user's own delete raced it) answers
-    /// `not_found` as a no-op.
     pub(super) async fn retire_refine_child_record(&self, record: &Arc<Mutex<ChildRecord>>) {
         let rlm_child_id = {
             let record = record.lock().await;
@@ -163,17 +109,11 @@ impl SupervisorChildSessionsInner {
             }
             record.rlm_child_id.clone()
         };
-        // The delete on a settled record is one bounded kill round trip; it
-        // runs inline at the funnel's end, where the watcher has nothing
-        // left to do. A failure surfaces loudly and leaves the settled
-        // row visible for an operator's delete.
         if let Err(error) = self.delete_inactive_subagent(&rlm_child_id).await {
             eprintln!("pa-daemon: the refinement child {rlm_child_id} never retired: {error:#}");
         }
     }
 
-    /// Delete one inactive child by id: refresh the registry row first, refuse one still in flight,
-    /// and tear a settled one down with its ledger tombstone (same as `rlm.delete_subagent`).
     pub(super) async fn delete_inactive_subagent(&self, child_id: &str) -> Result<&'static str> {
         let children = self.children.lock().await.clone();
         for record in &children {
@@ -193,8 +133,6 @@ impl SupervisorChildSessionsInner {
             {
                 continue;
             }
-            // Freshness pass: a child that just went idle settles here
-            // and stays deletable.
             if !already_terminated {
                 self.refresh_record(record).await;
             }
@@ -240,8 +178,6 @@ impl SupervisorChildSessionsInner {
         }
     }
 
-    /// A child whose session is already gone is a completed no-op; every
-    /// other close failure is kept (walk all children, rethrow the first error).
     pub(super) async fn close_children_inner(&self, reason: ChildCloseReason) -> Result<()> {
         let children = self.children.lock().await.clone();
         let mut close_error = None;
@@ -265,21 +201,11 @@ impl SupervisorChildSessionsInner {
                 }
                 let (active_session_id, was_running) = {
                     let mut record = record.lock().await;
-                    // A close that kills a live run settles the row
-                    // `cancelled` (the same registry state
-                    // `cancel_child_run` leaves): a watcher parked inside
-                    // its wait slice can then never refresh the killed run
-                    // back to `done` and record a clean `child_returned`
-                    // beside the cancel line.
                     let was_running = record.run.apply(RunEvent::Cancel { reason: None });
                     (record.active_session_id.clone(), was_running)
                 };
                 if let Err(error) = self.kill_child(&active_session_id, reason).await {
                     if unknown_session(&error).is_none() {
-                        // The kill never landed: undo the pre-kill settle so
-                        // the still-live child is not reported cancelled, and
-                        // a later successful stop can still record its cancel
-                        // edge (the recorder's dedup never saw this attempt).
                         if was_running {
                             record.lock().await.run.apply(RunEvent::CancelRefused);
                         }
@@ -287,15 +213,6 @@ impl SupervisorChildSessionsInner {
                         continue;
                     }
                 }
-                // A session-kill close of a live run is the parent's
-                // cancel (nano-rlm #202's killed-child gap): a killed
-                // child leaves a cancel line, not a clean disappearance.
-                // Only the kill close records it — a daemon lifecycle
-                // close (Shutdown: the resume entry survives; Replaced:
-                // cron jobs survive) is NOT a parent action, so its line
-                // would mislabel every restart/upgrade with running
-                // children as a parent cancel anchored to a stale
-                // request (and the dedup would make it permanent).
                 if was_running && matches!(reason, ChildCloseReason::Killed) {
                     self.record_child_cancelled(record, ChildCancelledReason::CloseKilled)
                         .await;
@@ -308,8 +225,6 @@ impl SupervisorChildSessionsInner {
             }
             self.finish_retirement(record).await;
         }
-        // The walk changed the registry: wake a parked barrier (a closed
-        // child is settled work, settled here by its removal).
         self.refresh_running().await;
         self.settle_notify.notify_waiters();
         match close_error {
@@ -318,7 +233,6 @@ impl SupervisorChildSessionsInner {
         }
     }
 
-    /// Complete a confirmed retirement once, including an interrupted caller's bookkeeping.
     pub(super) async fn finish_retirement(&self, record: &Arc<Mutex<ChildRecord>>) {
         let intent = {
             let row = record.lock().await;
@@ -346,10 +260,6 @@ impl SupervisorChildSessionsInner {
             }
             row.rlm_child_id.clone()
         };
-        // A delete that killed a live run is the parent's cancel (nano-rlm
-        // #202's delete gap): the child's cancel line lands before the
-        // registry row is gone, so a deleted child never vanishes from the
-        // semantic graph.
         if cancelled_by_delete {
             self.record_child_cancelled(record, ChildCancelledReason::ParentDelete)
                 .await;
@@ -428,7 +338,6 @@ impl SupervisorChildSessionsInner {
                 .apply(RetirementEvent::Claim(FinishStep::Finished));
             deleted
         };
-        // No await follows the completion claim: cancellation cannot strand its notifications.
         self.settle_notify.notify_waiters();
         if notify_hook {
             let hook = self
@@ -442,8 +351,6 @@ impl SupervisorChildSessionsInner {
         }
     }
 
-    /// The one record matching a selector, or the TS selector errors
-    /// (`No direct RLM {kind} matches ...` / `... is ambiguous ...`).
     pub(super) async fn resolve_record(
         &self,
         target: &str,
@@ -490,7 +397,6 @@ impl SupervisorChildSessionsInner {
         .await
         .unwrap_or_default();
         let mut children = self.children.lock().await;
-        // A swap rebound the identity mid-read: its own reseed lists the new session's children.
         if self
             .identity
             .lock()
@@ -509,11 +415,6 @@ impl SupervisorChildSessionsInner {
     }
 }
 
-/// One parent file's non-deleted ledger edges as settled registry rows
-/// (TS `listPassiveRlmSubagents`), read from the ledger the supervisor
-/// writes (its persisted default sessions dir): the child file's stem
-/// addresses each row both ways - resolve for a resident child, wake
-/// for a passive one; an unreadable ledger reads as empty.
 fn ledger_child_records(
     agent_dir: &Path,
     supervisor_socket: &Path,
@@ -582,12 +483,6 @@ fn ledger_child_records(
                 |display| display.created_at,
             ),
             decision_child: edge.decision_child,
-            // A decision child's display legitimately stays `running`
-            // (its spawn task is a readiness handshake, never its whole
-            // run, so the settle tail withholds the completed flip): a
-            // running display after a restart is the healthy serving
-            // state, not a crashed run. An ordinary child's running
-            // display still reads as the crash it is.
             run: RunState::reseeded(
                 if display
                     .as_ref()
@@ -612,9 +507,6 @@ fn ledger_child_records(
             notice_delivered: true,
             factory: edge.factory.is_some(),
             factory_task_busy: None,
-            // A reseeded row is settled by construction (its watcher is
-            // gone with the old process), so the retire-at-settle funnel
-            // never runs for it — the flag is inert here either way.
             refine_child: false,
             retirement: Retirement::live(),
             session_file: Some(edge.child),

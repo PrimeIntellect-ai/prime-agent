@@ -1,5 +1,4 @@
 use pa_types::ai::Model;
-/// Match quality for the scored search (lower sorts first).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum MatchQuality {
     ExactShortId,
@@ -8,13 +7,11 @@ pub(super) enum MatchQuality {
     Fuzzy,
 }
 
-/// One scored search match.
 pub(super) struct SearchMatch {
     pub(super) quality: MatchQuality,
     pub(super) score: f64,
 }
 
-/// Lowercase, drop separator runs.
 fn normalize_search_text(value: &str) -> String {
     value
         .to_lowercase()
@@ -34,7 +31,6 @@ fn search_fields(model: &Model) -> (String, Vec<String>, Vec<String>) {
     (short_id, full_ids, all)
 }
 
-/// Every token must fuzzy-match some field; the score is the sum of each token's best field.
 fn best_fuzzy_score(query_tokens: &[String], fields: &[String]) -> Option<f64> {
     let mut total = 0.0;
     for token in query_tokens {

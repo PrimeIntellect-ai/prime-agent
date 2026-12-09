@@ -1,8 +1,3 @@
-//! Session JSONL entry format (TS `session-manager.ts` entries, `messages.ts` message roles):
-//! append-only JSONL - the first line is a [`FileEntry::Header`], every following line is one
-//! [`FileEntry`] entry. Entry timestamps are ISO-8601 strings; message timestamps are Unix
-//! milliseconds.
-
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -11,7 +6,6 @@ use crate::ai::{
 };
 use crate::JsonMap;
 
-/// Git repository identity captured alongside session headers and `git_state` entries.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitContext {
@@ -23,20 +17,13 @@ pub struct GitContext {
     pub branch: Option<String>,
 }
 
-/// First line of a session file (`type: "session"`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionHeader {
-    /// Session format version; v1 sessions have no `version` field. Field order must byte-match the
-    /// TS session file's first line (`preserve_order`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<u32>,
-    /// A single file name: the session's artifact dir joins it under
-    /// `session-artifacts/`, so a header id that names another path is a
-    /// malformed header.
     #[serde(deserialize_with = "deserialize_session_id")]
     pub id: String,
-    /// ISO-8601 creation timestamp.
     pub timestamp: String,
     pub cwd: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -62,31 +49,22 @@ fn deserialize_session_id<'de, D: serde::Deserializer<'de>>(
     Ok(id)
 }
 
-// ---------------------------------------------------------------------------
-// Coding-agent message roles (JSONL `message` entries)
-// ---------------------------------------------------------------------------
-
-/// `role: "bashExecution"`: a `!`-command execution, rendered as a user turn.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BashExecutionMessage {
     pub command: String,
     pub output: String,
-    /// Exit status; absent while the command is still running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i64>,
     pub cancelled: bool,
     pub truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_output_path: Option<String>,
-    /// Unix timestamp in milliseconds.
     pub timestamp: u64,
-    /// True excludes this message from LLM context (`!!` prefix).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exclude_from_context: Option<bool>,
 }
 
-/// The missing-clock fill for [`CustomMessage::timestamp`].
 #[allow(clippy::cast_possible_truncation)] // epoch millis fit u64 for ~584M years
 fn now_millis() -> u64 {
     std::time::SystemTime::now()
@@ -94,7 +72,6 @@ fn now_millis() -> u64 {
         .map_or(0, |duration| duration.as_millis() as u64)
 }
 
-/// `role: "custom"`: bookkeeping message with a `customType` tag.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CustomMessage {
@@ -103,51 +80,36 @@ pub struct CustomMessage {
     pub display: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<Value>,
-    /// Unix timestamp in milliseconds. An injected row from an external
-    /// client may omit it: the default fills the clock at parse. Field
-    /// defaults apply through the internally tagged enum and the
-    /// `flatten` catch-all.
     #[serde(default = "now_millis")]
     pub timestamp: u64,
     #[serde(flatten)]
     pub rest: JsonMap,
 }
 
-/// `role: "branchSummary"`: summary of a branch the conversation returned from.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BranchSummaryMessage {
     pub summary: String,
     pub from_id: String,
-    /// Unix timestamp in milliseconds.
     pub timestamp: u64,
 }
 
-/// `role: "compactionSummary"`: compaction result presented as a user turn.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompactionSummaryMessage {
     pub summary: String,
     pub tokens_before: u64,
-    /// Retained messages that precede this summary in transcript presentation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retained_message_count: Option<u64>,
-    /// User instructions that guided the summary (`/compact <instructions>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_instructions: Option<String>,
-    /// Harness digest snapshot attached mechanically at compaction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_digest: Option<String>,
-    /// Fingerprint of the harness state behind `harness_digest`; lets cold
-    /// boundaries skip re-delivery (TS #2400).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_state_fingerprint: Option<String>,
-    /// Unix timestamp in milliseconds.
     pub timestamp: u64,
 }
 
-/// Conversation message stored in `message` entries: the provider-facing
-/// messages from [`crate::ai`] plus the coding-agent-only roles.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "role", rename_all = "camelCase")]
 pub enum AgentMessage {
@@ -160,20 +122,17 @@ pub enum AgentMessage {
     CompactionSummary(CompactionSummaryMessage),
 }
 
-/// `type: "message"`: one conversation message.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionMessageEntry {
     pub message: AgentMessage,
 }
 
-/// `type: "thinking_level_change"`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThinkingLevelChangeEntry {
     pub thinking_level: String,
 }
 
-/// `type: "service_tier_change"`; `serviceTier` may be an explicit null.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceTierChangeEntry {
@@ -188,7 +147,6 @@ fn deserialize_nullable_service_tier<'de, D: serde::Deserializer<'de>>(
     Ok(value)
 }
 
-/// `type: "model_change"`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelChangeEntry {
@@ -196,7 +154,6 @@ pub struct ModelChangeEntry {
     pub model_id: String,
 }
 
-/// `type: "compaction"`: compaction performed at this point in the tree.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompactionEntry {
@@ -211,16 +168,12 @@ pub struct CompactionEntry {
     pub custom_instructions: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
-    /// Harness digest snapshot taken at compaction time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_digest: Option<String>,
-    /// Fingerprint of the harness state behind `harness_digest`; lets cold
-    /// boundaries skip re-delivery (TS #2400).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_state_fingerprint: Option<String>,
 }
 
-/// `type: "branch_summary"`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BranchSummaryEntry {
@@ -234,7 +187,6 @@ pub struct BranchSummaryEntry {
     pub usage: Option<Usage>,
 }
 
-/// `type: "custom"`: opaque custom data with a `customType` tag.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CustomEntry {
@@ -255,7 +207,6 @@ pub struct ChildUsageAttributionEntry {
     pub aggregate_usage: Usage,
 }
 
-/// `type: "label"`: a tree-node label set from the UI.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LabelEntry {
@@ -264,7 +215,6 @@ pub struct LabelEntry {
     pub label: Option<String>,
 }
 
-/// `type: "session_info"`: session display name.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionInfoEntry {
@@ -272,14 +222,12 @@ pub struct SessionInfoEntry {
     pub name: Option<String>,
 }
 
-/// `type: "session_state"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionState {
     pub status: SessionStateStatus,
 }
 
-/// Lifecycle status of a session file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SessionStateStatus {
@@ -294,16 +242,12 @@ pub struct SessionStateEntry {
     pub state: SessionState,
 }
 
-/// `type: "git_state"`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitStateEntry {
     pub git: GitContext,
 }
 
-/// `type: "tool_started"`: a tool call issued to a tool (call id, tool name,
-/// the call arguments) written when the call starts, so the trace shows an
-/// in-flight call before its result row exists.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolStartedEntry {
@@ -312,8 +256,6 @@ pub struct ToolStartedEntry {
     pub args: Value,
 }
 
-/// `type: "tool_progress"`: heartbeat row for a still-running tool call
-/// (`elapsedMs` since the call started); quiet for short calls.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolProgressEntry {
@@ -322,8 +264,6 @@ pub struct ToolProgressEntry {
     pub elapsed_ms: u64,
 }
 
-/// `type: "custom_message"`: a custom message preserved verbatim for replay
-/// (content/details/display round-trip through session restore).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CustomMessageEntry {
@@ -334,12 +274,6 @@ pub struct CustomMessageEntry {
     pub display: bool,
 }
 
-/// One line of a session JSONL file: the header on line one, then tree entries sharing `id`,
-/// `parentId` (null at the root), and an ISO-8601 `timestamp`; the `type` tag selects the payload.
-///
-/// Deserialization is catch-all like the TS loader: an unknown `type`, or a known kind whose
-/// payload fails validation, degrades verbatim to [`FileEntry::Unknown`] instead of failing the
-/// whole session load.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FileEntry {
     Header {
@@ -405,22 +339,11 @@ pub enum FileEntry {
         payload: CustomMessageEntry,
         base: EntryBase,
     },
-    /// An entry this version does not model (unknown `type` tag or failed
-    /// payload); preserved verbatim.
     Unknown {
         rest: JsonMap,
     },
 }
 
-/// Internally-tagged form of [`FileEntry`] over the known types;
-/// [`FileEntry`] falls back to [`FileEntry::Unknown`] for the rest.
-///
-/// The known variants serialize through this enum's derive as well: the
-/// payload and base structs flatten the same way on both sides, so a new
-/// field on any payload is picked up automatically. [`FileEntry`] itself
-/// cannot take the derive — the internally-tagged derive would prepend
-/// `type: "unknown"` to the catch-all row and duplicate the preserved
-/// `type` key that row already carries.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(
     tag = "type",
@@ -646,7 +569,6 @@ impl FileEntry {
         base.id.as_deref()
     }
 
-    /// Parent entry id (None for the header / roots with no parent).
     #[must_use]
     pub fn parent_id(&self) -> Option<&str> {
         let base = match self {
@@ -673,7 +595,6 @@ impl FileEntry {
         base?.parent_id.as_deref()
     }
 
-    /// ISO-8601 entry timestamp; empty string when absent (older v1 lines).
     #[must_use]
     pub fn timestamp(&self) -> &str {
         let base = match self {
@@ -704,15 +625,12 @@ impl FileEntry {
     }
 }
 
-/// Fields shared by every non-header entry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EntryBase {
     pub id: Option<String>,
-    /// Parent entry id; null at the root of the session tree.
     #[serde(default)]
     pub parent_id: Option<String>,
-    /// ISO-8601 timestamp.
     #[serde(default)]
     pub timestamp: Option<String>,
     #[serde(flatten)]
@@ -736,7 +654,6 @@ mod tests {
 
     #[test]
     fn unknown_entry_type_is_preserved_verbatim() {
-        // Live shape from a daemon semantic-edge stream: must not fail the load.
         let json = r#"{"type":"request_started","request_id":"r","session_id":"s"}"#;
         let FileEntry::Unknown { rest } = entry(json) else {
             panic!("expected an Unknown entry");
@@ -757,7 +674,6 @@ mod tests {
 
     #[test]
     fn malformed_known_entry_degrades_to_unknown_verbatim() {
-        // A known tag with an invalid payload must not fail the whole load.
         let json = r#"{"type":"model_change","id":"m1","provider":123,"modelId":null}"#;
         let FileEntry::Unknown { rest } = entry(json) else {
             panic!("expected an Unknown entry");
@@ -835,8 +751,6 @@ mod tests {
         );
     }
 
-    /// Recursive JSON deserializer that rejects any duplicate object key at any
-    /// nesting depth (unlike `serde_json::Value`, which silently overwrites).
     struct NoDuplicateKeys;
 
     impl<'de> serde::de::DeserializeSeed<'de> for NoDuplicateKeys {
@@ -938,11 +852,6 @@ mod tests {
 
     #[test]
     fn double_flatten_payloads_never_capture_each_others_keys() {
-        // The duplicate-key source was deserialization: a payload struct
-        // carrying its own `#[serde(flatten)] rest` next to `EntryBase.rest`
-        // claims no keys, so both maps captured each other's fields on load
-        // and the derived serialization wrote them twice. The payload `rest`
-        // fields are gone: unknown fields now live only in `EntryBase.rest`.
         let json = r#"{"type":"custom","id":"cu1","parentId":null,"timestamp":"2026-01-01T00:00:00Z","customType":"my_custom","data":{"k":"v"},"extraCustom":"kept"}"#;
         let FileEntry::Custom { payload, base } = entry(json) else {
             panic!("expected a custom entry");

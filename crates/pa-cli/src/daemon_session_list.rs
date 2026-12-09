@@ -1,12 +1,8 @@
-//! Session-list rendering for the `list` command: summary validation,
-//! display ids, and the fixed-column table.
-
 use serde_json::Value;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const DISPLAY_ID_LENGTH: usize = 12;
 
-/// Display order for the status column.
 const LIST_STATUS_ORDER: [&str; 3] = ["working", "idle", "archived"];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -24,7 +20,6 @@ pub(crate) struct SessionSummary {
 }
 
 impl SessionSummary {
-    /// The derived list status: `archived` by lifecycle, else working/idle.
     fn list_status(&self) -> &str {
         if self.lifecycle == "archived" {
             "archived"
@@ -43,8 +38,6 @@ impl SessionSummary {
     }
 }
 
-/// A structural guard so malformed daemon rows fall back to raw JSON
-/// output.
 fn is_session_summary(value: &Value) -> bool {
     if !value.is_object() {
         return false;
@@ -79,13 +72,11 @@ fn number_field(value: &Value, path: &str) -> Option<f64> {
     pointer(value, path).and_then(Value::as_f64)
 }
 
-/// JSON-pointer-lite lookup for the nested action fields.
 fn pointer<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
     path.split('.')
         .try_fold(value, |current, key| current.get(key))
 }
 
-/// A session summary with a routable active id.
 fn is_live_session_summary(value: &Value) -> bool {
     is_session_summary(value) && string_field(value, "activeSessionId").is_some()
 }
@@ -113,8 +104,6 @@ fn session_summary_from_value(value: &Value) -> Option<SessionSummary> {
     })
 }
 
-/// `Some(rows)` when every row validates, else `None` so the caller
-/// prints raw JSON (for surfaces that read the wire rows directly).
 pub(crate) fn validated_session_values(data: &Value) -> Option<Vec<&Value>> {
     let sessions = data.get("sessions")?.as_array()?;
     sessions
@@ -123,8 +112,6 @@ pub(crate) fn validated_session_values(data: &Value) -> Option<Vec<&Value>> {
         .collect()
 }
 
-/// `getSessionSummaries` for wire-row surfaces: `Some(rows)` when every
-/// row validates, else `None`.
 pub(crate) fn get_session_summaries(data: &Value) -> Option<Vec<SessionSummary>> {
     validated_session_values(data)?
         .iter()
@@ -132,13 +119,10 @@ pub(crate) fn get_session_summaries(data: &Value) -> Option<Vec<SessionSummary>>
         .collect()
 }
 
-/// A public guard for create/rename output paths.
 pub(crate) fn live_session_summary(data: &Value) -> Option<&Value> {
     is_live_session_summary(data).then_some(data)
 }
 
-/// The shared CLI table renderer (TS `formatTable`): every column pads to the widest
-/// cell's terminal display width, so a wide glyph cannot drift the columns after it.
 pub(crate) fn format_table<const N: usize>(headers: &[&str; N], rows: &[[String; N]]) -> String {
     let widths: [usize; N] = std::array::from_fn(|column| {
         rows.iter()
@@ -151,8 +135,6 @@ pub(crate) fn format_table<const N: usize>(headers: &[&str; N], rows: &[[String;
         row.iter()
             .zip(widths)
             .map(|(cell, width)| {
-                // Pad only, never truncate — a wider cell renders whole; its
-                // escape bytes are skipped by both measures.
                 let pad = width.saturating_sub(pa_tui::width::str_width(cell));
                 format!("{cell}{}", " ".repeat(pad))
             })
@@ -167,12 +149,10 @@ pub(crate) fn format_table<const N: usize>(headers: &[&str; N], rows: &[[String;
     lines.join("\n")
 }
 
-/// The `list` table's columns.
 const LIST_HEADERS: [&str; 7] = [
     "name", "id", "status", "age", "model", "messages", "clients",
 ];
 
-/// The fixed-column table; color-free like TS piped output.
 pub(crate) fn format_session_list_table(sessions: &[SessionSummary]) -> String {
     let now = now_ms();
     let mut sorted: Vec<&SessionSummary> = sessions.iter().collect();
@@ -198,7 +178,6 @@ pub(crate) fn format_session_list_table(sessions: &[SessionSummary]) -> String {
     format_table(&LIST_HEADERS, &rows)
 }
 
-/// The last 12 chars of a hex-normalized id.
 pub(crate) fn format_session_display_id(id: &str) -> String {
     let normalized = normalize_session_id(id);
     if is_hex(&normalized) {
@@ -207,7 +186,6 @@ pub(crate) fn format_session_display_id(id: &str) -> String {
     tail(id, DISPLAY_ID_LENGTH)
 }
 
-/// Hex-suffix matching for short selectors.
 pub(crate) fn matches_session_id_suffix(candidate: &str, suffix: &str) -> bool {
     let normalized_candidate = normalize_session_id(candidate);
     let normalized_suffix = normalize_session_id(suffix);
@@ -233,7 +211,6 @@ fn tail(value: &str, length: usize) -> String {
     }
 }
 
-/// `<n>s|m|h|d|w|y` bucketing from the modified timestamp.
 pub(crate) fn format_session_age(modified: Option<&str>, now_ms: u64) -> String {
     let Some(modified) = modified else {
         return String::new();
@@ -264,8 +241,6 @@ pub(crate) fn format_session_age(modified: Option<&str>, now_ms: u64) -> String 
     format!("{}y", age_weeks / 52)
 }
 
-/// RFC 3339 timestamp to epoch milliseconds, the subset `new Date(text)`
-/// accepts (UTC `Z`-suffixed ISO strings).
 pub(crate) fn parse_iso_ms(text: &str) -> Option<u64> {
     let text = text.trim();
     let (date, rest) = text.split_once('T')?;
@@ -324,8 +299,6 @@ fn parse_time_parts(time: &str) -> Option<(u32, u32, u32, u32)> {
     Some((hour, minute, second, millis))
 }
 
-/// Fractional seconds to milliseconds, scaled like `new Date` parsing
-/// (`.27` is 270ms, not 27ms).
 fn fraction_millis(digits: &str) -> Option<u32> {
     let value: u32 = digits.parse().ok()?;
     match digits.len() {
@@ -348,7 +321,6 @@ fn parse_offset(offset: &str) -> Option<i64> {
     Some(sign * (hours * 3_600_000 + minutes * 60_000))
 }
 
-/// Days since the epoch from a civil date (Howard Hinnant's algorithm).
 fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let y = if month <= 2 { year - 1 } else { year };
     let era = y.div_euclid(400);
@@ -457,7 +429,7 @@ mod tests {
 
     #[test]
     fn age_buckets_like_ts() {
-        let now = 1_789_583_426_272u64; // 2026-09-16T18:30:26.272Z
+        let now = 1_789_583_426_272u64;
         assert_eq!(
             format_session_age(Some("2026-09-16T18:30:26.272Z"), now),
             "0s"

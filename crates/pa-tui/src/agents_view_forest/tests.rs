@@ -37,7 +37,6 @@ fn child_summary(id: &str, parent: &str, name: &str) -> serde_json::Value {
     })
 }
 
-/// Rows for a roster with every `expanded` parent's subagents line open.
 fn rows_for(
     roster: &[serde_json::Value],
     scope: Option<&AgentsViewScope>,
@@ -153,7 +152,6 @@ fn session_model_reads_every_wire_shape() {
         "thinkingLevel": "high",
     });
     assert_eq!(session_model(&seeded), "glm-5.3-fast:high");
-    // "off" reads as noise: the bare model id, no suffix.
     let off = json!({
         "model": {"id": "internal/glm-5.3-fast"},
         "thinkingLevel": "off",
@@ -167,8 +165,6 @@ fn session_model_reads_every_wire_shape() {
     );
 }
 
-/// The ONE line under a parent (the operator's 2026-09-28 merge): `1 subagent · 1 running`,
-/// with the `subagents:` identity, expanding to the child at depth 1.
 #[test]
 fn parent_with_child_renders_the_summary_row_and_nested_child() {
     let roster = vec![
@@ -224,8 +220,6 @@ fn deeper_descendants_roll_up_and_nest_recursively() {
     );
     assert_eq!(rows[3].title, "1 subagent · 1 running");
     assert_eq!(rows[3].parent_identity, Some(rows[2].identity.clone()));
-    // Expanding the child's line reveals the grandchild at depth 2 (the expansion keys off
-    // the rendered row's parent-qualified `agent:` alias).
     let child_identity = rows
         .iter()
         .find(|row| row.title == "worker one")
@@ -274,8 +268,6 @@ fn a_decision_child_hides_but_its_spend_still_rolls_up() {
     assert!((parent.cost - 0.75).abs() < 1e-9, "cost {}", parent.cost);
 }
 
-/// The summary row's title is count-only (the operator's 2026-09-26 follow-up): `"{total}
-/// subagents · {running} running"`, no model mix.
 #[test]
 fn summary_rows_stay_count_only() {
     let mut glm_one = child_summary("c1", "p", "worker one");
@@ -310,8 +302,6 @@ fn summary_rows_stay_count_only() {
         .find(|row| row.kind == RowKind::SubagentSummary && row.depth == 2)
         .expect("nested summary row");
     assert_eq!(nested.title, "1 subagent · 0 running");
-    // A FOUR-level chain folds at every depth: the great-grandchild still reaches the root's
-    // count (the tally walk's dynamic bound).
     let mut gc = child_summary("gc", "c", "grandkid");
     gc["rlmChildId"] = json!("child-gc");
     gc["model"] = json!("anthropic/claude-opus-4-6");
@@ -366,8 +356,6 @@ fn running_descendants_aggregate_into_the_summary_row() {
     assert_eq!(rows[1].title, "2 subagents · 2 running");
 }
 
-/// The operator's 2026-09-28 one-dropdown contract: the ONE line expands to the FULL roster —
-/// `46 subagents · 6 running` expands to all forty-six rows, the runners FIRST.
 #[test]
 fn the_merged_line_expands_to_the_full_roster_running_first() {
     let mut roster = vec![roster_entry("p", "idle", &parent_summary("p"))];
@@ -414,8 +402,6 @@ fn the_merged_line_expands_to_the_full_roster_running_first() {
     );
 }
 
-/// Both levels expanded on a mixed tree: every agent renders exactly once — the in-place nesting
-/// is the one visible path to every descendant (the operator's no-duplicates safeguard).
 #[test]
 fn the_expanded_group_renders_each_agent_once() {
     let mut grandchild = child_summary("gc", "c2", "grandkid");
@@ -447,10 +433,6 @@ fn the_expanded_group_renders_each_agent_once() {
     );
 }
 
-/// A shells/factory activity identity pins the selection's fallbacks to the same-kind line:
-/// when the carried identity goes stale (the parent's identity flips on persist/re-attach),
-/// the session-key fallback must re-find the activity line, not the parent agent row that
-/// shares its summary.
 #[test]
 fn selection_pins_a_stale_activity_identity_to_its_kind() {
     let roster = vec![roster_entry("p", "idle", &parent_summary("p"))];
@@ -466,8 +448,6 @@ fn selection_pins_a_stale_activity_identity_to_its_kind() {
     assert_eq!(rows[index].kind, RowKind::FactoryRuns);
 }
 
-/// When the pinned activity line vanished (count back to zero), the session key still wins:
-/// the selection lands on that session's own row, never on whatever row holds the old index.
 #[test]
 fn a_vanished_activity_line_falls_back_to_its_sessions_row() {
     let roster = vec![
@@ -488,9 +468,6 @@ fn a_vanished_activity_line_falls_back_to_its_sessions_row() {
     assert_eq!(rows[index].title, "p name");
 }
 
-/// Summary-line identities pin the selection's fallbacks to the ONE summary row. A carried
-/// legacy `subagents-inactive:` identity (the 2026-09-25 two-line scheme) resolves by its session
-/// key onto the PARENT row.
 #[test]
 fn selection_pins_the_one_summary_line_identity() {
     let roster = vec![
@@ -515,8 +492,6 @@ fn selection_pins_the_one_summary_line_identity() {
     assert_eq!(collapsed[index].kind, RowKind::Agent);
 }
 
-/// The carried selection restores onto the merged group: the `subagents:` identity re-finds the
-/// ONE summary row across rebuilds, and a carried child key re-finds the child in the group.
 #[test]
 fn the_selection_restores_onto_the_merged_group() {
     let roster = vec![
@@ -635,10 +610,6 @@ fn a_decision_child_never_arms_the_expand_affordance() {
     );
 }
 
-/// A `--no-session` root's live summary publishes an empty `sessionFile`
-/// (the daemon's in-memory store maps its empty path unconditionally):
-/// the scope root reads it as absent, so ctrl+n falls back to a plain new
-/// root session instead of binding to an empty path.
 #[test]
 fn a_root_with_an_empty_session_file_binds_nothing() {
     let roster = vec![roster_entry("p", "idle", &{
@@ -745,12 +716,9 @@ fn selection_resolves_identity_then_keys_and_pins_summary_rows() {
         roster_entry("p", "idle", &parent_summary("p")),
         roster_entry("c", "running", &child_summary("c", "p", "worker one")),
     ];
-    // Identity wins (the parent's identity is its file alias).
     let collapsed = rows_for(&roster, None, &[]);
     let index = resolve_selection(&collapsed, 0, Some("file:/x/p.jsonl"), None);
     assert_eq!(index, 0);
-    // A `subagents:` identity pins the fallbacks to the summary row, which reuses its parent's
-    // session key.
     let index = resolve_selection(
         &collapsed,
         0,
@@ -761,7 +729,6 @@ fn selection_resolves_identity_then_keys_and_pins_summary_rows() {
         }),
     );
     assert_eq!(collapsed[index].kind, RowKind::SubagentSummary);
-    // Active-id fallback re-finds a re-attached session once its row renders (expand the parent).
     let expanded = rows_for(&roster, None, &["file:/x/p.jsonl"]);
     let index = resolve_selection(
         &expanded,
@@ -853,7 +820,6 @@ fn an_active_query_ranks_hits_globally_ancestors_sink_last() {
     assert!(by_name("siberian weeping pine").search_score.is_some());
     assert_eq!(by_name("zebra worker").search_score, None);
     let rollups: HashMap<String, Rollup> = HashMap::new();
-    // Expansion state must not reintroduce nesting under a query.
     let mut expanded = HashSet::new();
     expanded.insert("file:/x/orch.jsonl".to_string());
     let rows = build_rows(
@@ -898,8 +864,6 @@ fn an_active_query_ranks_hits_globally_ancestors_sink_last() {
 
 #[test]
 fn equal_scores_break_ties_by_recency_not_section() {
-    // Two scored hits with equal tier scores: the more recent one
-    // renders first even though it sits in a later section.
     let roster = vec![
         roster_entry(
             "old",
@@ -949,8 +913,6 @@ fn equal_scores_break_ties_by_recency_not_section() {
     assert_eq!(rows[1].title, "sweep alpha");
 }
 
-/// A tree that spends nothing bills its `$0.00` cell — the cost cell is part of the row — and a
-/// parent with no subagents renders no collapsed row to bill at all.
 #[test]
 fn the_summary_line_cost_is_zero_when_nothing_bills() {
     let mut grandchild = child_summary("gc", "r1", "grandkid");
@@ -1007,9 +969,6 @@ fn a_nested_line_counts_its_own_subtree() {
     assert_eq!(root.title, "3 subagents · 2 running");
 }
 
-/// The operator's acceptance line: a fleet-scale roster — 331 inactive children plus 2 running —
-/// renders ONE summary row reading `333 subagents · 2 running`, expanding to ALL 333,
-/// runners first.
 #[test]
 fn one_dropdown_renders_the_full_fleet_roster() {
     let mut roster = vec![roster_entry("p", "idle", &parent_summary("p"))];
@@ -1072,16 +1031,6 @@ fn one_dropdown_renders_the_full_fleet_roster() {
     }
 }
 
-/// The daemon publishes one session file in two string forms on Windows
-/// (the operator's 2026-10-08 report: all sessions and their subagents
-/// appeared grouped into one session): live worker summaries and the
-/// saved-catalog scan serve the raw `C:\...` form, while the spawn
-/// ledger's seeded roster rows and passive saved rows serve
-/// `Path::canonicalize`'s verbatim `\\?\C:\...` form. The ledger-derived
-/// row carries NO id-level parent keys, so the `file:` key is its only
-/// link - the forest must nest through the split (the daemon's own
-/// `same_session_file` converges the same two forms; the view's keys must
-/// too).
 #[test]
 fn a_ledger_child_nests_across_the_windows_path_forms() {
     let raw_parent = r"C:\Users\kevin\.prime\agent\sessions\0f1e2-parent.jsonl";
@@ -1091,8 +1040,6 @@ fn a_ledger_child_nests_across_the_windows_path_forms() {
     let mut parent = parent_summary("0f1e2-parent");
     parent["sessionFile"] = json!(raw_parent);
     let mut seeded = child_summary("c1", "0f1e2-parent", "worker one");
-    // The ledger-derived shape: verbatim forms, and the id-level parent
-    // keys absent (the ledger stores only paths).
     seeded["sessionFile"] = json!(verbatim_child);
     seeded["parentSessionPath"] = json!(verbatim_parent);
     seeded["parentActiveSessionId"] = serde_json::Value::Null;
@@ -1122,10 +1069,6 @@ fn a_ledger_child_nests_across_the_windows_path_forms() {
         &ActivityCounts::default(),
         None,
     );
-    // RED on main: the child's `file:\\?\...` parent key never matches the
-    // parent's raw `file:C:\...` alias, so the child degrades to a second
-    // top-level Agent row and the parent renders no subagent line - the
-    // grouping the operator saw.
     assert_eq!(
         rows.iter().filter(|row| row.kind == RowKind::Agent).count(),
         1,
@@ -1138,7 +1081,6 @@ fn a_ledger_child_nests_across_the_windows_path_forms() {
     );
 }
 
-/// Each entry is `(active session, shells, running factory runs, paused factory runs)`.
 fn activity(entries: &[(&str, usize, usize, usize)]) -> HashMap<String, SessionActivity> {
     entries
         .iter()
@@ -1160,9 +1102,6 @@ fn activity(entries: &[(&str, usize, usize, usize)]) -> HashMap<String, SessionA
         .collect()
 }
 
-/// A node's shells and factory-run lines follow its subagents block: a nested child's own lines
-/// sit after its own subtree and before the next sibling; the parent's lines come after its whole
-/// subtree. A zero count renders no line.
 #[test]
 fn activity_lines_follow_each_nodes_subagents_block() {
     let mut grandchild = child_summary("gc", "c1", "grandchild");
@@ -1218,8 +1157,6 @@ fn activity_lines_follow_each_nodes_subagents_block() {
     assert!(shells.selectable());
 }
 
-/// A node without subagents shows its lines directly under its row: stored factory specs show the
-/// factory line without a live run; a node with no counts shows none.
 #[test]
 fn activity_lines_without_subagents_and_without_counts() {
     let roster = vec![
@@ -1255,8 +1192,6 @@ fn shells_lines(rows: &[AgentsViewRow]) -> Vec<(&str, &str)> {
         .collect()
 }
 
-/// A live node's shells line breaks out its persistent shells; without any it keeps the plain
-/// count. The kernel lists its persistent shells too, so they count once.
 #[test]
 fn a_live_shells_line_counts_its_persistent_shells() {
     let roster = vec![
@@ -1303,8 +1238,6 @@ fn a_live_shells_line_counts_its_persistent_shells() {
     );
 }
 
-/// A node's persistent shells come from the poll's daemon list (by `sessionId`), with or without
-/// a live kernel: an idle live session still shows them.
 #[test]
 fn a_node_without_kernel_shells_shows_its_live_persistent_shells() {
     let roster = vec![roster_entry("live", "idle", &parent_summary("live"))];
@@ -1343,8 +1276,6 @@ fn a_node_without_kernel_shells_shows_its_live_persistent_shells() {
     );
 }
 
-/// A session without a live kernel shows its catalog row's stored factory specs with no runs; a live
-/// session's factory line comes from its own graph poll only, never the catalog's count too.
 #[test]
 fn an_inactive_node_shows_its_stored_factory_specs() {
     let roster = vec![roster_entry("live", "idle", &parent_summary("live"))];
@@ -1376,8 +1307,6 @@ fn an_inactive_node_shows_its_stored_factory_specs() {
     );
 }
 
-/// Paused factory runs never read as running: the line counts the running runs and names the
-/// paused ones apart, like the dock's paused cluster.
 #[test]
 fn the_factory_line_counts_paused_runs_apart_from_running_ones() {
     let roster = vec![roster_entry("a", "idle", &parent_summary("a"))];

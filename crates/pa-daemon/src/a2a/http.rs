@@ -1,7 +1,3 @@
-//! Every route but the agent card needs a client's bearer token. `Origin` is
-//! refused (no browser client, no CORS), and a loopback bind refuses a
-//! foreign `Host` (DNS rebinding).
-
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -24,7 +20,6 @@ const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 type Body = BoxBody<Bytes, std::io::Error>;
 
-/// Serve forever; a failed accept backs off and retries.
 pub(crate) async fn serve(
     listener: tokio::net::TcpListener,
     server: Arc<Server>,
@@ -48,8 +43,6 @@ pub(crate) async fn serve(
         let tcp = match listener.accept().await {
             Ok((tcp, _)) => tcp,
             Err(error) => {
-                // Out of descriptors and the like: back off instead of
-                // spinning, the server recovers when sockets free up.
                 eprintln!("a2a: accept failed: {error}");
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 continue;
@@ -61,8 +54,6 @@ pub(crate) async fn serve(
             let service = hyper::service::service_fn(move |request| {
                 handle(request, Arc::clone(&server), Arc::clone(&gate))
             });
-            // The timer enables hyper's header-read timeout, so a peer that
-            // never finishes its request head cannot hold the connection.
             if let Err(error) = hyper::server::conn::http1::Builder::new()
                 .timer(hyper_util::rt::TokioTimer::new())
                 .serve_connection(hyper_util::rt::TokioIo::new(tcp), service)
@@ -74,13 +65,9 @@ pub(crate) async fn serve(
     }
 }
 
-/// The accepted bearer tokens by SHA-256 digest, each naming its client:
-/// a lookup by digest leaks nothing about a token through timing.
 pub(crate) struct Clients(HashMap<[u8; 32], String>);
 
 impl Clients {
-    /// Refuses an empty set, an empty token, and a token two clients share
-    /// (it could not name one client).
     pub(crate) fn new(tokens: &BTreeMap<String, String>) -> anyhow::Result<Self> {
         anyhow::ensure!(!tokens.is_empty(), "no A2A clients are configured");
         let mut clients = HashMap::new();
@@ -96,7 +83,6 @@ impl Clients {
         Ok(Self(clients))
     }
 
-    /// The client an `Authorization` header authenticates.
     fn authenticate(&self, authorization: &str) -> Option<&str> {
         let (scheme, token) = authorization.split_once(' ')?;
         if !scheme.eq_ignore_ascii_case("bearer") {
@@ -110,8 +96,6 @@ struct Gate {
     clients: Clients,
     loopback: bool,
     product_version: String,
-    /// The public URL of a TLS front (`--a2a-public-url`), and its
-    /// authority: the one non-loopback `Host` a loopback bind accepts.
     public_url: Option<String>,
     public_authority: Option<String>,
 }
@@ -207,7 +191,6 @@ async fn handle(
             Some(json!({ "supported": "application/json" })),
         )));
     }
-    // A missing version means 0.3, which is not served.
     let mut parts = version.split('.');
     if (parts.next(), parts.next()) != (Some("1"), Some("0")) {
         return Ok(json_response(&jsonrpc::a2a_error(
@@ -226,9 +209,6 @@ async fn handle(
     })
 }
 
-/// The SSE body: the first frame, then the live frames until the terminal
-/// status. A subscriber that fell too far behind gets one error frame
-/// instead of a clean end, so a cut stream never reads as finished.
 fn sse_body(id: Value, first: &Task, frames: broadcast::Receiver<StreamResponse>) -> Body {
     let first = sse_line(&jsonrpc::response(&id, &json!({ "task": first })));
     let live = futures::stream::unfold(Some(frames), move |frames| {
@@ -270,8 +250,6 @@ fn to_json(frame: &StreamResponse) -> Value {
     serde_json::to_value(frame).expect("wire types serialize")
 }
 
-/// Whether a `Host` header names this machine: a loopback name or address,
-/// optionally with a numeric port.
 fn is_loopback_host(host: &str) -> bool {
     let (name, port) = match host.strip_prefix('[') {
         Some(rest) => match rest.split_once(']') {

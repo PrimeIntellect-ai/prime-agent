@@ -7,8 +7,6 @@ use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
-/// The gated fake supervisor: every `create` reports through `create_seen_tx` and parks until the
-/// shared verdict channel answers; everything else answers like the watcher tests' supervisor.
 async fn spawn_gated_supervisor(
     socket: std::path::PathBuf,
     create_seen_tx: mpsc::UnboundedSender<Value>,
@@ -52,9 +50,6 @@ async fn spawn_gated_supervisor(
                             let verdict = verdict_rx.lock().await.recv().await;
                             match verdict {
                                 Some(true) => {
-                                    // The real supervisor echoes the
-                                    // requested name; the record takes the
-                                    // supervisor's answer over the request.
                                     let session_name = command["name"].as_str().unwrap_or_default();
                                     response_success(
                                         Some(&id),
@@ -117,7 +112,6 @@ async fn spawn_gated_supervisor(
     });
 }
 
-/// Children registry against the gated fake supervisor.
 async fn sessions_with_gated_supervisor(
     create_seen_tx: mpsc::UnboundedSender<Value>,
     verdict_rx: mpsc::UnboundedReceiver<bool>,
@@ -143,7 +137,7 @@ async fn sessions_with_gated_supervisor(
         "parent-live".to_string(),
         std::sync::Arc::new(crate::model_allowlist::ModelRefusalTelemetry::new(
             std::env::temp_dir(),
-            /*telemetry_disabled*/ true,
+            true,
         )),
         String::new(),
     );
@@ -168,8 +162,6 @@ fn spawn_request(name: &str, prompt: &str) -> RlmSpawnRequest {
     }
 }
 
-/// The reservation lifecycle: the name is held across the parked admission — a racing same-name
-/// spawn fails closed — and freed at the settle, after which the live registry owns the name.
 #[tokio::test]
 async fn holds_a_spawn_name_reservation_until_admission_settles_then_frees_it() {
     let (create_seen_tx, mut create_seen_rx) = mpsc::unbounded_channel();
@@ -179,7 +171,6 @@ async fn holds_a_spawn_name_reservation_until_admission_settles_then_frees_it() 
         sessions_with_gated_supervisor(create_seen_tx, verdict_rx, rename_seen_tx, None).await;
     let unavailable = "Agent name \"slow-worker\" is unavailable: an agent of that name already exists at depth 1 under this parent";
 
-    // The first spawn parks inside its create admission.
     let spawned = tokio::spawn(sessions.spawn(spawn_request("slow-worker", "a slow admission")));
     create_seen_rx
         .recv()
@@ -187,23 +178,17 @@ async fn holds_a_spawn_name_reservation_until_admission_settles_then_frees_it() 
         .expect("the create must reach the gated supervisor");
     assert!(sessions.spawn_name_reserved("slow-worker"));
 
-    // A racing same-name spawn fails closed - the reservation, not the
-    // registry, rejects it before any create reaches the supervisor.
     let racing = sessions
         .spawn(spawn_request("slow-worker", "a racing spawn"))
         .await
         .expect_err("the racing same-name spawn must fail closed");
     assert_eq!(racing.to_string(), unavailable);
 
-    // The parked admission completes: the name transfers from the
-    // pending reservation to the live registry.
     verdict_tx.send(true).expect("admit the parked create");
     let handle = spawned.await.expect("spawn task").expect("spawn admission");
     assert_eq!(handle.name, "slow-worker");
     assert!(!sessions.spawn_name_reserved("slow-worker"));
 
-    // The admitted child owns the name: a respawn fails on the live
-    // registry check with the same TS error.
     let respawn = sessions
         .spawn(spawn_request("slow-worker", "respawn while retained"))
         .await
@@ -211,8 +196,6 @@ async fn holds_a_spawn_name_reservation_until_admission_settles_then_frees_it() 
     assert_eq!(respawn.to_string(), unavailable);
 }
 
-/// A cancelled admission frees the reserved name: the boxed
-/// `RlmHostFuture` is cancellable, so the reservation must release with it.
 #[tokio::test]
 async fn a_cancelled_spawn_admission_frees_the_reserved_name() {
     let (create_seen_tx, mut create_seen_rx) = mpsc::unbounded_channel();
@@ -221,7 +204,6 @@ async fn a_cancelled_spawn_admission_frees_the_reserved_name() {
     let sessions =
         sessions_with_gated_supervisor(create_seen_tx, verdict_rx, rename_seen_tx, None).await;
 
-    // The spawn parks inside its create admission.
     let parked = tokio::spawn(sessions.spawn(spawn_request("abandoned", "a parked admission")));
     create_seen_rx
         .recv()
@@ -229,15 +211,10 @@ async fn a_cancelled_spawn_admission_frees_the_reserved_name() {
         .expect("the create must reach the gated supervisor");
     assert!(sessions.spawn_name_reserved("abandoned"));
 
-    // The host future is cancelled mid-admission: the reservation
-    // must release with the future.
     parked.abort();
     let _ = parked.await;
     assert!(!sessions.spawn_name_reserved("abandoned"));
 
-    // The abandoned create's handler still holds the gated
-    // supervisor's verdict gate on its dead connection; hand it a
-    // failure to retire it, then queue the retry's admission.
     verdict_tx.send(false).expect("retire the abandoned create");
     verdict_tx.send(true).expect("admit the retry");
     let handle = sessions
@@ -248,8 +225,6 @@ async fn a_cancelled_spawn_admission_frees_the_reserved_name() {
     assert!(!sessions.spawn_name_reserved("abandoned"));
 }
 
-/// The failure path: a failed admission (the create errors after the
-/// reservation was held) frees the name, so the same name spawns again.
 #[tokio::test]
 async fn a_failed_admission_frees_the_reserved_name() {
     let (create_seen_tx, mut create_seen_rx) = mpsc::unbounded_channel();
@@ -280,10 +255,6 @@ async fn a_failed_admission_frees_the_reserved_name() {
     assert!(!sessions.spawn_name_reserved("doomed"));
 }
 
-/// The rename target resolution (TS `renameAgentFamilySession`): a child
-/// renames only by rlm child id, active id, or durable session id — a
-/// name never selects — and a miss outside the caller's own session and
-/// its direct children fails closed.
 #[tokio::test]
 async fn rename_resolves_child_targets_by_id_only() {
     let (create_seen_tx, mut create_seen_rx) = mpsc::unbounded_channel();
@@ -299,7 +270,6 @@ async fn rename_resolves_child_targets_by_id_only() {
     verdict_tx.send(true).expect("admit the create");
     let _handle = spawned.await.expect("spawn task").expect("spawn the child");
 
-    // The child's NAME never selects a rename target.
     let error = sessions
         .rename("bench-runner".to_string(), Some("worker-a".to_string()))
         .await
@@ -308,7 +278,6 @@ async fn rename_resolves_child_targets_by_id_only() {
         error.to_string(),
         "rlm.rename session_id \"worker-a\" must be the full session id or a child handle, not a session name or id suffix"
     );
-    // A selector outside the caller and its children fails closed.
     let error = sessions
         .rename("bench-runner".to_string(), Some("ghost".to_string()))
         .await
@@ -319,9 +288,6 @@ async fn rename_resolves_child_targets_by_id_only() {
     );
 }
 
-/// A parent-directed child rename rides the supervisor's live rename
-/// route (`renamedBy: parent`), and on success the parent-side record
-/// takes the new name — the old name stops matching, the new one hits.
 #[tokio::test]
 async fn parent_rename_forwards_and_reseeds_the_record_name() {
     let (create_seen_tx, mut create_seen_rx) = mpsc::unbounded_channel();
@@ -357,8 +323,6 @@ async fn parent_rename_forwards_and_reseeds_the_record_name() {
         "a child rename is parent-directed"
     );
 
-    // The record took the new name: the old selector misses, the new one
-    // hits (the collect-by-name and delete selectors read it).
     let error = sessions
         .collect(vec!["worker-a".to_string()], 0, false)
         .await
@@ -374,9 +338,6 @@ async fn parent_rename_forwards_and_reseeds_the_record_name() {
     assert_eq!(rows[0].rlm_child_id, handle.rlm_child_id);
 }
 
-/// A self rename (an absent session id, the caller's own active id, or
-/// its durable session id) routes to the caller's own worker through the
-/// supervisor with no `renamedBy` marker.
 #[tokio::test]
 async fn self_rename_targets_the_caller_without_the_parent_marker() {
     let (create_seen_tx, _create_seen_rx) = mpsc::unbounded_channel();
@@ -411,8 +372,6 @@ async fn self_rename_targets_the_caller_without_the_parent_marker() {
     }
 }
 
-/// A second rename must not overtake the first command and then let its
-/// earlier parent-side record write replace the final worker name.
 #[tokio::test]
 async fn concurrent_parent_renames_keep_the_last_applied_name() {
     let (create_seen_tx, mut create_seen_rx) = mpsc::unbounded_channel();
@@ -443,8 +402,6 @@ async fn concurrent_parent_renames_keep_the_last_applied_name() {
     assert_eq!(seen["name"], "first");
     let second =
         tokio::spawn(sessions.rename("second".to_string(), Some(handle.rlm_child_id.clone())));
-    // The second parent rename must wait before forwarding; the fake
-    // supervisor deliberately parks the first reply.
     assert!(
         tokio::time::timeout(std::time::Duration::from_millis(100), rename_seen_rx.recv())
             .await

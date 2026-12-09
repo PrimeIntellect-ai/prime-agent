@@ -1,6 +1,3 @@
-//! Ported TS resolve test cases (package-manager.test.ts): settings entries,
-//! auto-discovery, pattern filtering, dedupe, offline/missing-source policies.
-
 use std::path::{Path, PathBuf};
 
 use super::{MetadataSource, ResolvedResource, ResourceOrigin};
@@ -9,9 +6,6 @@ use crate::packages::source::SourceScope;
 use crate::packages::{PackageManager, PackageManagerOptions};
 use crate::settings::SettingsManager;
 
-/// Environment mutations (HOME, `PI_OFFLINE`) are process-wide: tests that
-/// touch them, and tests that read the env-sensitive update flows,
-/// serialize through the shared packages lock.
 use crate::packages::test_support::ENV_MUTEX;
 
 struct Fixture {
@@ -232,8 +226,6 @@ fn auto_discovers_project_prompts_with_overrides() {
         .any(|r| r.path == prompt_path && !r.enabled()));
 }
 
-/// Unix symlink layout; Windows needs `symlink_dir` and a privileged
-/// developer mode to create links, so the case runs on Unix only.
 #[cfg(unix)]
 #[test]
 fn resolves_symlinked_user_and_project_resources_once() {
@@ -394,7 +386,6 @@ fn home_agents_skills_stays_user_scoped_when_cwd_is_under_home() {
     }
 }
 
-/// Unix symlink layout (see `resolves_symlinked_user_and_project_resources_once`).
 #[cfg(unix)]
 #[test]
 fn user_skill_entries_dedupe_when_agent_skills_symlinks_agents_skills() {
@@ -936,8 +927,6 @@ fn bundled_skills_collect_with_websearch_excluded_until_enabled() {
         .iter()
         .find(|r| r.path.to_string_lossy().contains("websearch"))
         .expect("websearch collected");
-    // Unset settings ride with the credential: a keyless machine stays off,
-    // a machine carrying an ambient key rides with it.
     let ambient_key = std::env::var("SERPER_API_KEY").is_ok_and(|value| !value.trim().is_empty());
     assert_eq!(
         websearch.enabled(),
@@ -965,8 +954,6 @@ fn bundled_skills_collect_with_websearch_excluded_until_enabled() {
             "websearch is absent from the enabled skill list on a keyless install"
         );
 
-        // A stored Serper key enables the skill with no settings entry: the
-        // upgrade path for users who already have a key.
         std::fs::write(
             &auth_path,
             r#"{ "serper": { "type": "api_key", "key": "stored" } }"#,
@@ -1002,8 +989,6 @@ fn bundled_skills_collect_with_websearch_excluded_until_enabled() {
     );
     assert_eq!(websearch.metadata.source, MetadataSource::Builtin);
 
-    // The explicit override beats the credential: a stored key stays silent
-    // under `bundledSkills.websearch: false`.
     std::fs::write(
         &settings_path,
         serde_json::json!({"bundledSkills": {"websearch": false}}).to_string(),

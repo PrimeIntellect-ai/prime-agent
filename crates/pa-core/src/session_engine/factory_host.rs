@@ -34,33 +34,15 @@ use crate::models::registry::ModelRegistry;
 use crate::models::resolver::find_exact_model_reference_match;
 use pa_types::ai::Model as AiModel;
 
-/// The session facts the factory bridge resolves against, captured in
-/// `create_session` (the #3184 `SystemRouterHostConfig` capture shape).
 #[derive(Clone)]
 pub struct FactoryHostConfig {
-    /// The agent directory: the model registry and auth cache resolve
-    /// against it (the `run` preflight's model resolution).
     pub agent_dir: PathBuf,
-    /// The global harness state directory (factory spec lookup).
     pub global_harness_dir: PathBuf,
-    /// The session's local harness state directory, when it has one
-    /// (depth-0 daemon sessions; `None` for engines without artifacts).
     pub local_harness_dir: Option<PathBuf>,
-    /// The session model (the agent-side descriptor `create_session`
-    /// requires): the declared-selector preflight's stale-provider gate and
-    /// the equality fallback for a selector the catalog does not carry (the
-    /// spawn path owns the full resolution). The descriptor is lossy by
-    /// design, so the preflight crosses it back to the ai side field by
-    /// field for the auth check (the #3184 field mapping).
     pub session_model: Option<pa_agent::types::Model>,
-    /// The daemon `allowedModels` pin, enforced on every resolved model the
-    /// preflight accepts (the per-spawn enforcement stays on the
-    /// `rlm.spawn` host path).
     pub allowed_models: Option<Vec<String>>,
 }
 
-/// The factory host bridge built from [`FactoryHostConfig`]; held by the
-/// session engine, reached through [`SessionEngine::factory_activity`].
 #[derive(Clone)]
 pub struct FactoryHost {
     config: FactoryHostConfig,
@@ -72,7 +54,6 @@ impl FactoryHost {
         Self { config }
     }
 
-    /// The global harness state (factory spec lookup's fallback tier).
     fn global_harness_state(&self) -> crate::refinement::HarnessState {
         crate::refinement::load_harness_state(
             &self.config.global_harness_dir,
@@ -80,26 +61,12 @@ impl FactoryHost {
         )
     }
 
-    /// The local harness state, when the session has one (the lookup's
-    /// first tier, exactly like the kernel harness's unprefixed `get`).
     fn local_harness_state(&self) -> Option<crate::refinement::HarnessState> {
         self.config.local_harness_dir.as_ref().map(|dir| {
             crate::refinement::load_harness_state(dir, crate::refinement::HarnessScope::Local)
         })
     }
 
-    /// Every model selector a stored factory spec declares: an inline
-    /// subagent object's `model`, or a referenced harness subagent entry's
-    /// `metadata.model`. `None` when the spec is not readable here (the
-    /// kernel's `run()` remains the authority and reports unknown specs).
-    /// Ids carry the harness's scope prefixes (`local:`/`global:`) verbatim
-    /// — the kernel's harness `get` routes them to one store, so the
-    /// preflight resolves the exact entry the run will execute. An
-    /// unprefixed id resolves local state first, then global — broader
-    /// than the kernel's own unprefixed lookup, which reads one store
-    /// (a spec stored only globally is an unknown spec to the kernel),
-    /// so a global fall-through judges a run the kernel would refuse;
-    /// harmless, and the kernel's `run()` remains the authority.
     fn spec_model_selectors(&self, spec_id: &str) -> Option<Vec<String>> {
         let (spec_scope, spec_id) = split_harness_scope(spec_id);
         let global = self.global_harness_state();
@@ -129,13 +96,6 @@ impl FactoryHost {
                         .and_then(|entries| entries.get(spec_id))
                 }),
         }?;
-        // JSON null is absent, the read every settled seam makes
-        // (`refinement::planner`'s dag/machine reads, the kernel's Python
-        // writers): a stored `"machine": null` beside a `dag` is the dag
-        // form. `Value::Null` is `Some` here without the filter, so the
-        // fall-through never reached the `dag` and the preflight read "no
-        // declared models" — exempting the dag's selectors from the
-        // allowlist and auth checks.
         let arguments = entry
             .arguments
             .get("machine")
@@ -175,30 +135,6 @@ impl FactoryHost {
             let model = if let Some(inline) = subagent.as_object() {
                 inline.get("model").and_then(Value::as_str)
             } else {
-                // A harness subagent reference: the metadata carries the
-                // spawn settings (the kernel resolves the same way). An
-                // unreadable reference (a non-string value, or a name no
-                // harness entry carries) is the kernel's own `run()`
-                // error, not the preflight's (this read stays
-                // best-effort): skip the state, never the whole spec —
-                // one unresolved reference must not exempt the other
-                // states' declared models from the preflight. A scoped
-                // reference (`local:`/`global:`) resolves its own
-                // store's entry, exactly like the kernel's harness get.
-                //
-                // The match order is the kernel's own resolution, tier
-                // by tier: the id, then the title, within a tier before
-                // the next tier (its harness `get` answers the id before
-                // the title scan, and the local store is the
-                // unprefixed tier). A global id must not shadow a local
-                // title — the old id-first sweep matched the global id
-                // while the kernel spawned the local titled subagent,
-                // validating (and allowlisting) the wrong model. Among
-                // duplicate titles within a tier, the kernel's title
-                // scan reads `harness.list`, sorted by (kind, path,
-                // title, id), so it picks the (path, id)-least entry —
-                // the preflight must pick the same one, not whichever
-                // entry the store's map iteration happens to offer.
                 let Some(reference) = subagent.as_str() else {
                     continue;
                 };
@@ -237,15 +173,6 @@ impl FactoryHost {
         Some(selectors)
     }
 
-    /// Preflight one `factory run` from the daemon/TUI lane: every model
-    /// selector the spec declares must resolve through the credential-backed
-    /// catalog, sit inside the daemon allowlist pin, and carry request auth
-    /// — a doomed run fails before any child spawns (the #3184 auth
-    /// preflight's factory analogue). States without a declared model ride
-    /// the existing spawn-path default chain (resolved per spawn); a spec
-    /// this host cannot read passes through to the kernel's own `run()`
-    /// validation.
-    ///
     /// # Errors
     ///
     /// Returns an error when a declared selector is unavailable,
@@ -289,10 +216,6 @@ impl FactoryHost {
         Ok(())
     }
 
-    /// A declared selector naming the session's own model the catalog does
-    /// not carry (a scripted or in-memory model): the spawn path resolves
-    /// it, so the preflight gates only the stale/expired provider — the
-    /// #3184 session-model fallback gate.
     fn session_model_fallback(&self, registry: &ModelRegistry, selector: &str) -> Option<AiModel> {
         let session_model = self.config.session_model.as_ref()?;
         let session_selector = format!("{}/{}", session_model.provider, session_model.id);
@@ -389,10 +312,6 @@ enum Scope {
     Global,
 }
 
-/// Split the harness's scope prefix off an id, mirroring the kernel
-/// harness's `_strip_scope_prefix`: `local:x`/`global:x` route to one
-/// store (`x` must be non-empty, or the prefix stays part of the id),
-/// anything else is unprefixed.
 fn split_harness_scope(id: &str) -> (Scope, &str) {
     if let Some(rest) = id.strip_prefix("local:") {
         if !rest.is_empty() {
@@ -447,15 +366,6 @@ impl FactoryActivityRequest {
         if action == "run" && spec_id.is_none_or(|id| id.trim().is_empty()) {
             return Err(anyhow!("factory activity run requires specId"));
         }
-        // `library` is the target-free action pair: the list with no
-        // target, or one machine's graph payload when `specId` names it
-        // (`runId` names a run, which the library never reads).
-        // `graph` takes a target optionally; `peek` serves the
-        // unscoped list the overview reads and takes none: a targeted
-        // peek would answer one snapshot with no `armed` marker — a
-        // rehydrated run reading as executing — so the request refuses
-        // the target up front (the same rejection the supervisor's
-        // `overview` arm applies to its selectors).
         if action == "peek"
             && (run_id.is_some_and(|id| !id.trim().is_empty())
                 || spec_id.is_some_and(|id| !id.trim().is_empty()))
@@ -595,8 +505,6 @@ pub fn register_factory_compile_host_handler(handlers: &mut HostRequestHandlers,
     );
 }
 
-/// `factory.validate`: the errors of `spec`, then of `name` and
-/// `description`, each checked only when present.
 fn validate_factory(data: &Value) -> Value {
     let mut errors = data
         .get("spec")

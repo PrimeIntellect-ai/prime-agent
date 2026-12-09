@@ -1,16 +1,9 @@
-//! Saved-session catalog resolve (TS catalog `resolve`): the selector-to-session-file
-//! lookup the supervisor uses when a client command addresses a session that is not
-//! resident. Local (cwd-scoped) matches win over global ones; an ambiguous selector fails
-//! with the TS error so callers can tell it apart from an unknown-target miss.
-
 use std::path::Path;
 
 use anyhow::{anyhow, Context, Result};
 
 use crate::session_store::{list_sessions, session_file_name, SessionInfo};
 
-/// One selector match against saved sessions: the session id is addressable
-/// by prefix, the name only exactly; more than one match is ambiguous.
 fn catalog_session_match<'a>(
     sessions: impl IntoIterator<Item = &'a SessionInfo>,
     selector: &str,
@@ -26,10 +19,6 @@ fn catalog_session_match<'a>(
     }
 }
 
-/// Resolve one selector to a saved session: cwd-scoped sessions first, the
-/// whole live catalog second. A live miss lazily restores a match from
-/// `sessions-archive/` (written by older Rust releases) before waking its worker. Misses are `None` (the caller
-/// answers its unknown-target error, not a catalog one).
 pub(crate) fn resolve_saved_session(
     sessions_dir: &Path,
     archive_dir: &Path,
@@ -55,9 +44,6 @@ pub(crate) fn resolve_saved_session(
     };
     let destination = sessions_dir.join(session_file_name(&info.id));
     std::fs::create_dir_all(sessions_dir)?;
-    // Stage in the live directory so custom sessions dirs on another
-    // filesystem work too. Publish a complete file without replacing any
-    // live path, even one the catalog could not parse.
     let temp = sessions_dir.join(format!(".restore-{}.tmp", uuid::Uuid::new_v4()));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -128,12 +114,10 @@ mod tests {
     fn local_scope_wins_and_global_is_the_fallback() {
         let dir = temp_dir();
         let (id, _path) = write_session(&dir, "/work/a", Some("alpha"));
-        // A different cwd still resolves through the global pass.
         let found = resolve_saved_session(&dir, &dir.join("archive"), "alpha", "/work/other")
             .unwrap()
             .expect("global fallback");
         assert_eq!(found.id, id);
-        // The local pass serves the session's own cwd.
         let found = resolve_saved_session(&dir, &dir.join("archive"), &id[..8], "/work/a")
             .unwrap()
             .expect("local pass");
@@ -165,7 +149,6 @@ mod tests {
             let mut expected = crate::session_store::read_session_info(&path).unwrap();
             expected.path = sessions.join(session_file_name(&id));
             let selector = [id.as_str(), &id[..8], "alpha"][selector_index];
-            // A global lookup must still recover a root created before upgrade.
             let restored = resolve_saved_session(&sessions, &archive, selector, "/other")
                 .unwrap()
                 .expect("archived selector resolves");

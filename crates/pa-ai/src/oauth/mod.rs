@@ -1,8 +1,3 @@
-//! The subscription OAuth flows: Codex, Anthropic, GitHub Copilot, and
-//! xAI. Transport-agnostic: the Codex flow issues its token requests
-//! through [`CodexHttp`], the other three through [`ProviderHttp`];
-//! tests script the endpoints.
-
 mod anthropic;
 mod anthropic_callback;
 mod callback;
@@ -50,11 +45,7 @@ impl CodexHttpResponse {
     }
 }
 
-/// The HTTP transport for the Codex flow's token requests: one form-encoded POST per call.
-/// Dyn-dispatch on purpose: the product plugs in a reqwest client, tests script the responses.
 pub trait CodexHttp: Send + Sync {
-    /// One POST of a form-encoded body; the error string is the
-    /// transport's failure.
     fn post_form<'a>(
         &'a self,
         url: &'a str,
@@ -63,7 +54,6 @@ pub trait CodexHttp: Send + Sync {
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<CodexHttpResponse, String>> + Send + 'a>>;
 }
 
-/// The production transport: one reqwest client per request.
 pub struct ReqwestCodexHttp;
 
 impl Default for ReqwestCodexHttp {

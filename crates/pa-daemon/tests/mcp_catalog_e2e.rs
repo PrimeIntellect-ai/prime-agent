@@ -1,18 +1,11 @@
-//! MCP catalog e2e: the daemon surface serves the RESOLVED catalog, the
-//! paste flow installs a token service end-to-end, and the disconnect removes
-//! it. The disk-cache path feeds the catalog (the fetch lane's snapshot
-//! envelope; the compiled fallback is covered by the pa-core verifiers).
 #![allow(clippy::large_futures)]
-// 64-bit-only targets; the narrowing casts sit at bounded OS boundaries.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-// Fn length is a style gate, not correctness.
 #![allow(clippy::too_many_lines)]
-// API-shape opinions, not defects; the surfaces are deliberate.
 #![allow(
     clippy::unnecessary_wraps,
     clippy::zero_sized_map_values,
@@ -42,8 +35,6 @@ impl Drop for Daemon {
     }
 }
 
-/// The kernel Python with prime-agent-runtime installed; skipped (with a note) without a live
-/// install.
 fn kernel_python() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("PA_E2E_KERNEL_PYTHON") {
         let explicit = PathBuf::from(explicit);
@@ -68,8 +59,6 @@ fn kernel_python() -> Option<PathBuf> {
     None
 }
 
-/// The tests each supervise a daemon + a session worker; serializing them keeps the harness out of
-/// parallel-spawn races.
 static DAEMON_E2E: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[allow(clippy::zombie_processes)]
@@ -83,12 +72,7 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path, kernel_python: &Path) -> Da
         .arg(agent_dir)
         .env("PRIME_AGENT_KERNEL_PYTHON", kernel_python)
         .env("PRIME_AGENT_CODING_AGENT_DIR", agent_dir)
-        // The fetch lane is live in the supervisor (hourly refreshes of this very cache
-        // file): PI_OFFLINE keeps those off the network so a live fetch can never race
-        // the cache state arranged on disk.
         .env("PI_OFFLINE", "1")
-        // The tests own catalog availability through the agent dir alone; a stray
-        // package dir's bundled snapshot must never leak in.
         .env_remove("PI_PACKAGE_DIR")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -181,25 +165,17 @@ impl Client {
         }
     }
 
-    /// Graceful supervisor stop: routes `shutdown` to the worker, then exits (Drop SIGKILL is
-    /// the safety net).
     fn shutdown_daemon(&mut self) {
         self.send_command("shutdown", &json!({ "type": "shutdown" }));
         let _ = self.read_response("shutdown");
     }
 }
 
-/// TS parity (byte-exact, the daemon wire renders it on the card): the
-/// pinned-definition hint, gated on a provable catalog snapshot.
 const PINNED_FROM_RECORD_HINT: &str =
     "This service's catalog source is unavailable; its connection keeps the pinned definition.";
 
-/// The REAL shipped catalog payload projected to the v2 client contract (the
-/// same fixture the pa-core parity tests parse).
 const REAL_CATALOG: &str = include_str!("../../pa-core/tests/fixtures/mcp/plugins-catalog.v2.json");
 
-/// One pasteable service whose endpoint cannot resolve (`invalid` TLD): the install's
-/// verification fails closed with the network category.
 fn seeded_catalog_document() -> Value {
     let mut catalog: Value = serde_json::from_str(REAL_CATALOG).expect("fixture catalog parses");
     catalog["entries"]
@@ -226,9 +202,6 @@ fn seeded_catalog_document() -> Value {
     catalog
 }
 
-/// The fetch lane's disk form: the catalog wrapped in the snapshot envelope
-/// `{url, scope, fetchedAt, payload}` the cache reader validates (a bare catalog
-/// document at the cache path never serves).
 fn snapshot_envelope(payload: &Value) -> String {
     serde_json::to_string(&json!({
         "url": pa_models::fetch::MCP_SERVICE_CATALOG_URL,
@@ -250,8 +223,6 @@ fn catalog_surfaces_and_paste_installs_through_the_daemon() {
     std::fs::create_dir_all(&agent_dir).expect("agent dir");
     let sessions_dir = dir.path().join("sessions");
     std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
-    // The validated disk cache: the fetch lane's snapshot envelope, read by the
-    // daemon's catalog resolution.
     std::fs::write(
         agent_dir.join("mcp-service-catalog.v2.json"),
         snapshot_envelope(&seeded_catalog_document()),
@@ -333,9 +304,6 @@ fn catalog_surfaces_and_paste_installs_through_the_daemon() {
         github["pasteToken"], true,
         "github is pasteable (alias pair)"
     );
-    // The api-key credential section serves the stored-key rows the view
-    // manages alongside the connections: the web-search entry, honestly
-    // unconfigured in the fresh agent dir.
     let credentials = roster["data"]["credentials"]
         .as_array()
         .unwrap_or_else(|| panic!("credentials array: {roster}"));
@@ -349,8 +317,6 @@ fn catalog_surfaces_and_paste_installs_through_the_daemon() {
         "a fresh agent dir holds no serper key"
     );
 
-    // The paste flow installs end-to-end: the credential is stored bound to the endpoint;
-    // verification against the unreachable endpoint fails closed with the network category.
     client.send_command(
         "p1",
         &json!({
@@ -426,7 +392,6 @@ fn catalog_surfaces_and_paste_installs_through_the_daemon() {
         "the roster lists the installed connection: {connections:?}"
     );
 
-    // The disconnect: the credential and the record leave together.
     client.send_command(
         "r1",
         &json!({
@@ -472,8 +437,6 @@ fn catalog_surfaces_and_paste_installs_through_the_daemon() {
     client.shutdown_daemon();
 }
 
-/// The pinned-definition hint gating (Kevin's dogfood report, TS parity): a record whose
-/// service left the catalog shows the hint ONLY when a validated snapshot proves it.
 #[test]
 fn pinned_hint_needs_a_snapshot_to_claim_the_source_unavailable() {
     let Some(kernel_python) = kernel_python() else {
@@ -483,7 +446,6 @@ fn pinned_hint_needs_a_snapshot_to_claim_the_source_unavailable() {
     let dir = tempfile::tempdir().expect("tempdir");
     let agent_dir = dir.path().join("agent");
     std::fs::create_dir_all(&agent_dir).expect("agent dir");
-    // A fetched catalog that does NOT define the service, plus the durable record.
     let cache = json!({
         "version": 2,
         "counts": {},
@@ -520,7 +482,6 @@ fn pinned_hint_needs_a_snapshot_to_claim_the_source_unavailable() {
         .expect("write records");
     let cache_path = agent_dir.join("mcp-service-catalog.v2.json");
 
-    // Cache present: the snapshot proves the service is gone — the hint shows.
     {
         let socket = dir.path().join("cache-present.sock");
         let _daemon = spawn_supervisor(&socket, &agent_dir, &kernel_python);
@@ -543,7 +504,6 @@ fn pinned_hint_needs_a_snapshot_to_claim_the_source_unavailable() {
         client.shutdown_daemon();
     }
 
-    // Cache absent (and no packaged bundle): the row stays, the claim does not.
     std::fs::remove_file(&cache_path).expect("remove the cache");
     let socket = dir.path().join("cache-absent.sock");
     let _daemon = spawn_supervisor(&socket, &agent_dir, &kernel_python);
@@ -566,8 +526,6 @@ fn pinned_hint_needs_a_snapshot_to_claim_the_source_unavailable() {
     );
 }
 
-/// One pinned card off the daemon's `/mcp` roster: create a session, read
-/// the service catalog, find the pinned row.
 fn pinned_service_view(client: &mut Client, dir: &std::path::Path, id: &str) -> Value {
     client.send_command(
         &format!("c-{id}"),

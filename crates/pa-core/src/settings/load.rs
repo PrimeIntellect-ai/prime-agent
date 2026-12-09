@@ -1,12 +1,7 @@
-//! Lenient settings loading: wrong-typed fields load as `None` (TS
-//! access-time typecheck semantics), never a load error.
-
 use serde_json::Value;
 
 use super::types::Settings;
 
-/// Known settings keys (the TS Settings interface, camelCase wire form).
-/// Wrong-typed values for these load as unset; unknown keys are preserved.
 const KNOWN_FIELDS: &[&str] = &[
     "onboardingShown",
     "onboardingCompleted",
@@ -67,8 +62,6 @@ const KNOWN_FIELDS: &[&str] = &[
     "pythonCellTimeoutMs",
 ];
 
-/// Extract each known field independently; ignore fields whose JSON type does not match the Rust
-/// schema (the TS getters do the same check at access time). Unknown keys land in `extra`.
 pub fn from_value_lenient(value: &Value) -> Settings {
     if let Ok(settings) = serde_json::from_value::<Settings>(value.clone()) {
         return settings;
@@ -78,22 +71,16 @@ pub fn from_value_lenient(value: &Value) -> Settings {
     };
     let mut map = serde_json::Map::new();
     for (key, field) in obj {
-        // Re-parse per field: a bad-typed field drops out instead of failing the document.
         let mut single = serde_json::Map::new();
         single.insert(key.clone(), field.clone());
         let document = Value::Object(single);
         if let Ok(partial) = serde_json::from_value::<Settings>(document) {
-            // A wrong-typed known field survives as a raw value in `extra` (serde flatten falls
-            // back to the catch-all). Such a field must be dropped entirely: it behaves as unset.
-            // Genuine unknown keys keep flowing through `extra`.
             if KNOWN_FIELDS.contains(&key.as_str()) && partial.extra.contains_key(key) {
                 continue;
             }
             let merged = serde_json::to_value(partial).unwrap_or_default();
             if let Some(merged_obj) = merged.as_object() {
                 for (k, v) in merged_obj {
-                    // Partial serializations emit explicit nulls for every unset field; a null must
-                    // not erase a value collected from an earlier partial.
                     if v.is_null() {
                         continue;
                     }
@@ -132,9 +119,6 @@ mod tests {
 
     #[test]
     fn wrong_typed_python_cell_timeout_loads_as_unset() {
-        // A known field: a wrong-typed value must behave as unset (the
-        // getter's default), not survive raw in `extra` where a save
-        // would persist the bad key.
         let value: Value = serde_json::json!({
             "pythonCellTimeoutMs": "sixty seconds",
             "pythonCellTimeoutValid": 30_000
@@ -175,8 +159,6 @@ mod tests {
         );
     }
 
-    /// A wrong-typed `requestTiming` behaves as unset (the known-field
-    /// registry entry), never a surviving raw value.
     #[test]
     fn wrong_typed_request_timing_loads_as_none() {
         let value: Value = serde_json::json!({ "requestTiming": "yes" });

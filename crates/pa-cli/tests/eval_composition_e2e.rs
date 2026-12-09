@@ -1,5 +1,3 @@
-// large_futures: stack futures on hot paths by design. too_many_lines: style gate
-// only. Casts: 64-bit targets; narrowing sits at bounded OS/protocol boundaries.
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -8,13 +6,6 @@
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-
-//! End-to-end verifier for the eval/verifiers composition over the headless
-//! session: the CLI autonomous flags drive a print/json session with a
-//! verifier gate command (the composition is the `prime-agent` binary
-//! itself). The gate outcome must surface as durable session rows and
-//! structured json events, and the exit code follows the TS print-mode
-//! contract.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -31,9 +22,6 @@ fn run(home: &Path, args: &[&str], script: &Value) -> (String, String, i32) {
         .args(args)
         .env("HOME", home)
         .env("PRIME_AGENT_FAUX_SCRIPT", script.to_string())
-        // Keep the isolated HOME authoritative: ambient agent/session dir
-        // overrides and daemon sockets from the test environment must not
-        // leak in (fresh sessions never probe the daemon; keep it that way).
         .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
         .env_remove("PRIME_AGENT_SESSION_DIR")
         .env_remove("PRIME_AGENT_CODING_AGENT_SESSION_DIR")
@@ -57,9 +45,6 @@ fn make_executable(path: &Path) {
     std::fs::set_permissions(path, permissions).unwrap();
 }
 
-/// The fixture verifier: passes once the run has made at least one more
-/// attempt after the first failing check (the counter file records
-/// consults). Hermetic: only the fixture directory is touched.
 fn pass_on_second_consult_verifier(home: &Path) -> PathBuf {
     let script = home.join("verify.sh");
     let counter = home.join("verify-count").display().to_string();
@@ -83,8 +68,6 @@ fn pass_on_second_consult_verifier(home: &Path) -> PathBuf {
     script
 }
 
-/// The fixture verifier that never passes: a task the scripted model cannot
-/// complete.
 fn always_failing_verifier(home: &Path) -> PathBuf {
     let script = home.join("verify-fail.sh");
     std::fs::write(
@@ -123,7 +106,6 @@ fn read_entries(path: &Path) -> Vec<Value> {
         .collect()
 }
 
-/// The text of a message's content: a string or a text block list.
 fn text_of(message: &Value) -> String {
     match &message["content"] {
         Value::String(text) => text.clone(),
@@ -145,10 +127,6 @@ fn parse_events(stdout: &str) -> Vec<Value> {
         .collect()
 }
 
-/// The verifier-driven session completing: the first turn fails the fixture
-/// verifier, the gate-failure continuation drives a second turn IN-RUN (the TS
-/// shape: no run boundary between continuation turns), and the stop surfaces
-/// no row.
 #[test]
 fn verifier_gate_pass_stops_the_run_with_structured_events_in_run() {
     let home = isolated_home();
@@ -184,8 +162,6 @@ fn verifier_gate_pass_stops_the_run_with_structured_events_in_run() {
         "events: {events:?}"
     );
 
-    // The gate-failure continuation streamed as a user row, with the
-    // verifier's exit code and output.
     let continuations: Vec<&Value> = events
         .iter()
         .filter(|event| {
@@ -209,9 +185,6 @@ fn verifier_gate_pass_stops_the_run_with_structured_events_in_run() {
         "verifier output surfaced: {continuation}"
     );
 
-    // The stop surfaces no row (the TS shape, probed against the binary):
-    // no autonomous_status event on the stream, and the run's single
-    // `agent_end` closes it (the continuation churned inside the one run).
     assert!(
         !events
             .iter()
@@ -224,9 +197,6 @@ fn verifier_gate_pass_stops_the_run_with_structured_events_in_run() {
         .count();
     assert_eq!(agent_ends, 1, "one run for the whole loop: {events:?}");
     assert_eq!(events.last().unwrap()["type"], "agent_end");
-    // The in-run ordering (the TS frame order): the continuation's user row
-    // pair is preceded by the continuation turn's `turn_start`, which
-    // follows the settled turn's `turn_end`.
     let continuation_index = events
         .iter()
         .position(|event| {
@@ -245,8 +215,6 @@ fn verifier_gate_pass_stops_the_run_with_structured_events_in_run() {
         "turn_end -> turn_start -> the continuation row, events: {events:?}"
     );
 
-    // The durable session rows: the continuation is a user entry, the stop
-    // wrote no custom entry.
     let files = session_files(home.path());
     assert_eq!(files.len(), 1, "one session file, got {files:?}");
     let entries = read_entries(&files[0]);
@@ -268,8 +236,6 @@ fn verifier_gate_pass_stops_the_run_with_structured_events_in_run() {
     );
 }
 
-/// A verifier that never passes exhausts its retry window: the process exits
-/// one with the TS print-mode stderr line; the stop writes no row.
 #[test]
 fn verifier_gate_failure_exhausts_retries_and_exits_one() {
     let home = isolated_home();
@@ -297,7 +263,6 @@ fn verifier_gate_failure_exhausts_retries_and_exits_one() {
         ),
         "stderr: {stderr}"
     );
-    // No stdout text output in json mode: the terminal contract rides stderr.
     assert!(
         stdout
             .lines()
@@ -305,9 +270,6 @@ fn verifier_gate_failure_exhausts_retries_and_exits_one() {
         "stdout is all json events: {stdout}"
     );
     let events = parse_events(&stdout);
-    // The stop surfaces no row (the TS shape): the stream carries no
-    // autonomous_status event and the store no custom entry — the stderr
-    // line and the exit code carry the retry-exhausted stop.
     assert!(
         !events
             .iter()
@@ -325,8 +287,6 @@ fn verifier_gate_failure_exhausts_retries_and_exits_one() {
     );
 }
 
-/// Text mode prints the final answer on a passing verifier run, and stays
-/// quiet about the autonomous machinery (the stop writes nothing).
 #[test]
 fn text_mode_verifier_pass_prints_the_final_answer() {
     let home = isolated_home();
@@ -347,8 +307,6 @@ fn text_mode_verifier_pass_prints_the_final_answer() {
     assert_eq!(stdout, "fixed it\n");
     assert!(stderr.is_empty(), "stderr: {stderr}");
 
-    // The stop wrote no row (the TS shape); the continuation is the only
-    // autonomous surface in the store.
     let files = session_files(home.path());
     let entries = read_entries(&files[0]);
     assert!(
@@ -413,9 +371,6 @@ fn autonomous_limit_without_gates_exits_one_without_a_row() {
     );
 }
 
-/// Verifier observation without autonomous flags: nothing changes — the
-/// plain print contract holds (the gate flags, not their absence, enable the
-/// composition).
 #[test]
 fn plain_print_run_ignores_no_autonomous_flags() {
     let home = isolated_home();

@@ -1,10 +1,4 @@
-// too_many_lines: style gate only.
 #![allow(clippy::too_many_lines)]
-
-//! End-to-end verifier for print mode over a running daemon (T-0016): a
-//! `-r <id> -p` run drives a daemon session, so the daemon holds the
-//! session lease and a peer's `send_message` reaches the session while the
-//! print turn is in flight (TS main.ts `useDaemonClient`).
 #![cfg(unix)]
 
 use std::fmt::Write as _;
@@ -18,8 +12,6 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-/// The print turn's prompt marker: the mock holds a request carrying it
-/// until the test releases the gate.
 const HOLD_MARKER: &str = "HOLD-ME";
 
 /// The mock answers a request carrying this marker with an empty reply.
@@ -125,8 +117,6 @@ fn serve(
     )
 }
 
-// zombie_processes: the returned `Daemon` reaps the child on drop; only the
-// readiness panic abandons it, and that fails the test anyway.
 #[allow(clippy::zombie_processes)]
 fn spawn_daemon(socket: &Path, home: &Path, agent_dir: &Path) -> Daemon {
     let mut command = Command::new(env!("CARGO_BIN_EXE_prime-agent"));
@@ -150,15 +140,11 @@ fn spawn_daemon(socket: &Path, home: &Path, agent_dir: &Path) -> Daemon {
     ] {
         command.env_remove(var);
     }
-    // A supervisor killed at teardown must not leak its session workers into
-    // later test binaries.
     command.env(
         pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
         "15000",
     );
     let child = command.spawn().expect("spawn prime-agent --mode daemon");
-    // `bind(2)` creates the socket file before the supervisor listens, so
-    // readiness is a successful connect, not the file.
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         match UnixStream::connect(socket) {
@@ -208,7 +194,6 @@ impl Client {
         }
     }
 
-    /// Send one command and return its response (other frames skipped).
     fn request(&mut self, id: &str, command: &Value) -> Value {
         let envelope = json!({
             "type": "command",
@@ -248,8 +233,6 @@ impl Client {
     }
 }
 
-/// An isolated daemon over a loopback provider mock that holds the turn
-/// carrying [`HOLD_MARKER`] until the test opens `gate`.
 struct Fixture {
     home: PathBuf,
     agent_dir: PathBuf,
@@ -258,7 +241,6 @@ struct Fixture {
     socket: PathBuf,
     gate: Gate,
     held: mpsc::Receiver<()>,
-    // Dropped before the temp dir: the daemon stops before its files go.
     _daemon: Daemon,
     _dir: tempfile::TempDir,
 }
@@ -272,7 +254,6 @@ impl Fixture {
         let work = home.join("work");
         std::fs::create_dir_all(&sessions).expect("sessions dir");
         std::fs::create_dir_all(&work).expect("work dir");
-        // The direct delivery path keeps the delivered row in the transcript.
         std::fs::write(
             agent_dir.join("settings.json"),
             json!({ "agentInbox": { "enabled": false } }).to_string(),
@@ -326,8 +307,6 @@ impl Fixture {
         })
     }
 
-    /// One turn on a daemon session, then stopped, so its file is a saved
-    /// session. Returns its session id.
     fn saved_session(&self, client: &mut Client) -> String {
         let target = client.create("c-target", "target", &self.config());
         let target_active = target["activeSessionId"].as_str().expect("active id");
@@ -361,9 +340,6 @@ fn print_command(fixture: &Fixture, session_id: &str, prompt: &str) -> Command {
     command
 }
 
-/// A peer reaches a session driven by `-r <id> -p` while its turn runs:
-/// the print run is a daemon session, never a daemonless lease holder the
-/// daemon cannot wake.
 #[test]
 fn a_peer_message_reaches_a_resumed_print_session_mid_turn() {
     let fixture = Fixture::start();
@@ -417,8 +393,6 @@ fn a_peer_message_reaches_a_resumed_print_session_mid_turn() {
     );
 }
 
-/// The live rows that serve `session_file`, from a `list` that includes
-/// client-owned sessions.
 fn live_rows_for(client: &mut Client, id: &str, session_file: &Path) -> Vec<Value> {
     let listed = client.request(id, &json!({ "type": "list", "includeClientOwned": true }));
     assert_eq!(listed["success"], true, "list failed: {listed}");
@@ -498,7 +472,6 @@ fn a_session_opened_between_list_and_create_keeps_one_owner() {
     assert_eq!(rows[0]["activeSessionId"], resident_active.as_str());
     resident.prompt("p-resident", &resident_active, "still mine");
 
-    // Once the resident lets go, the runner's client-owned create claims it.
     let killed = resident.request(
         "k-resident",
         &json!({ "type": "kill", "activeSessionId": resident_active }),

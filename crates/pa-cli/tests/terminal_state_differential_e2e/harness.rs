@@ -1,6 +1,3 @@
-// large_futures: stack-resident futures on hot paths by design.
-// too_many_lines: style gate. Casts: 64-bit targets; narrowing sits at
-// bounded OS/protocol boundaries.
 #![allow(
     clippy::large_futures,
     clippy::cast_possible_truncation,
@@ -9,10 +6,6 @@
     clippy::cast_precision_loss,
     clippy::too_many_lines
 )]
-
-//! The pty harness: the recording mock terminal, the termios differential,
-//! the mock supervisor, and the child-mode plumbing (this binary
-//! re-executed under the pty as the product under test).
 
 use std::io::{BufRead, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -34,25 +27,16 @@ use crate::{
     PROGRAM_STATUS_ANSWER, PROGRAM_STATUS_QUERY,
 };
 
-// The pty harness.
-
-/// One pty-backed product child: a mock-supervisor socket, a raw pty, and a
-/// pre-spawn termios snapshot.
 pub(crate) struct DifferentialHarness {
     pub(crate) child: Child,
     pub(crate) master: PtyReader,
-    /// A route may shut it down to refuse later connections.
     listener: Option<std::os::unix::net::UnixListener>,
     _server: Option<std::thread::JoinHandle<()>>,
-    /// The mock socket's path (the refusal determinism polls it).
     socket_path: PathBuf,
-    /// The pty's termios before the child spawned.
     pub(crate) before: Termios,
 }
 
 impl DifferentialHarness {
-    /// Spawn a child (this binary re-executed in a child mode) on a fresh
-    /// pty against a mock supervisor that answers everything but the stall.
     pub(crate) fn start(spec: &ChildSpec) -> DifferentialHarness {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let socket = dir.path().join("tui.sock");
@@ -76,7 +60,6 @@ impl DifferentialHarness {
         .expect("open pty");
         let before = Termios::capture(pty.master.as_raw_fd());
         let child = spawn_child(spec, &socket, &pty.slave);
-        // The child needs the socket and the temp dir for its lifetime.
         std::mem::forget(dir);
         DifferentialHarness {
             child,
@@ -96,7 +79,6 @@ impl DifferentialHarness {
         self.master.write(payload);
     }
 
-    /// A write that tolerates the child being gone (the answer can race the process death).
     pub(crate) fn try_write(&mut self, payload: &[u8]) {
         self.master.try_write(payload);
     }
@@ -179,12 +161,9 @@ impl DifferentialHarness {
         }
     }
 
-    /// The whole-route assertion: the child exited, the ledger is empty,
-    /// and the termios equals the pre-spawn snapshot.
     pub(crate) fn assert_terminal_state_restored(&mut self, context: &str) {
         self.drain_until_quiet(10);
         let stream = self.output();
-        // Failure triage: keep the recorded tape next to the run.
         std::fs::write(
             std::env::temp_dir().join("terminal-state-differential-stream.bin"),
             &stream,
@@ -212,8 +191,6 @@ impl Drop for DifferentialHarness {
     }
 }
 
-/// The pty harnesses serialize: each drives process-group signals and a
-/// raw pty; concurrent byte-level waits flake on the shared sandbox CPUs.
 static HARNESS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub(crate) fn harness_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -223,7 +200,6 @@ pub(crate) fn harness_lock() -> std::sync::MutexGuard<'static, ()> {
     }
 }
 
-/// Non-blocking reader over the pty master (the mock terminal's tape).
 pub(crate) struct PtyReader {
     pub(crate) file: std::fs::File,
     pub(crate) output: Vec<u8>,
@@ -247,15 +223,11 @@ impl PtyReader {
         self.file.write_all(payload).expect("write to the pty");
     }
 
-    /// A write that tolerates the child being gone: a closed master fails
-    /// with EIO — no answer, not a failure.
     pub(crate) fn try_write(&mut self, payload: &[u8]) {
         let _ = self.file.write_all(payload);
         let _ = self.file.flush();
     }
 
-    /// Drain the master until it goes quiet for `quiet_polls` consecutive
-    /// polls: a settle window keeps every later byte.
     pub(crate) fn drain_until_quiet(&mut self, quiet_polls: usize) {
         let mut quiet = 0;
         while quiet < quiet_polls {
@@ -271,7 +243,6 @@ impl PtyReader {
         }
     }
 
-    /// Drain the master until the needle appears since the given mark.
     pub(crate) fn wait_from(&mut self, mark: usize, needle: &[u8], what: &str) {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -363,16 +334,9 @@ impl Termios {
     }
 }
 
-// The mock supervisor.
-
-/// One attached session behind a mock supervisor socket: `daemon_hello`, a
-/// `create` + `attach` pair with a small transcript, a catch-all, and
-/// stalls answered by silence (the force-quit wedge).
 pub(crate) struct MockSupervisor;
 
 impl MockSupervisor {
-    /// One listener, every connection on its own thread: the accept loop
-    /// must never block inside a connection.
     pub(crate) fn serve(
         listener: &std::os::unix::net::UnixListener,
         stall: &'static [&'static str],
@@ -435,7 +399,6 @@ impl MockSupervisor {
                 .unwrap_or_default()
                 .to_string();
             if stall.contains(&command_type.as_str()) {
-                // Answered by silence: the caller's bounded request hangs.
                 continue;
             }
             match command_type.as_str() {
@@ -887,8 +850,6 @@ fn push_event(writer: &mut std::os::unix::net::UnixStream, sequence: u64, event:
     );
 }
 
-/// The attach snapshot: a small transcript whose last row carries a
-/// URL (the OSC 8 hyperlink pairs).
 pub(crate) fn attach_data(id: &str, compacting: bool) -> Value {
     let messages: Vec<Value> = (0..4)
         .map(|index| {
@@ -976,9 +937,6 @@ impl ChildSpec {
     }
 }
 
-/// A child of this very binary, re-executed with the pty slave as its
-/// terminal AND controlling terminal (`setsid` + `TIOCSCTTY`): crossterm's
-/// raw-mode and event reads go through `/dev/tty`.
 pub(crate) fn spawn_child(spec: &ChildSpec, socket: &Path, slave: &OwnedFd) -> Child {
     // Runs between fork and exec in the child: become a session leader
     // and claim the pty slave as the controlling terminal.
@@ -1038,8 +996,6 @@ pub(crate) fn child_mode_test_name(mode: &str) -> &'static str {
     }
 }
 
-/// Silence the child-mode run's own epilogue: libtest's reporter writes SGR
-/// colors and `ESC(B` designations on the audited pty, after the product's bytes are done.
 pub(crate) fn quiet_child_epilogue() {
     let null = std::fs::OpenOptions::new()
         .write(true)

@@ -1,5 +1,3 @@
-//! The worker's client-visible surface: summaries, snapshots, the
-//! roster push, and the event emission family.
 use super::lifecycle::active_lifecycle;
 use super::{
     checkpoint_queue_recovery, create_daemon_event_meta, is_inbox_notice_item,
@@ -57,12 +55,7 @@ impl Worker {
         core: &SessionCore,
         inputs: SummaryInputs,
     ) -> SessionSummary {
-        // The one summary composer: the roster feed, `get_state`, and list rows
-        // all serve it, so the live flags never drift between surfaces.
         let mut summary = session_summary(core, inputs);
-        // The roster-delta counter at snapshot time: the pull gate orders the
-        // summary against its watermark, so a delta still in flight when the pull
-        // answered is dropped instead of overwriting the pull's fresher state.
         summary.roster_delta_sequence = Some(
             self.roster_delta_sequence
                 .load(std::sync::atomic::Ordering::SeqCst),
@@ -76,9 +69,6 @@ impl Worker {
         session_snapshot(core)
     }
 
-    /// Push one roster delta from a command arm (the model/thinking
-    /// switches), so a switch reaches the subscribed roster surfaces
-    /// without a turn.
     pub(crate) fn push_roster_delta(&self) {
         self.roster_pushes.push();
     }
@@ -96,15 +86,11 @@ impl Worker {
             cwd: core.cwd.clone(),
             model: inputs.model,
             thinking_level: inputs.thinking_level,
-            // The ACTIVE tier: the preference clamped to the model's tier support.
             service_tier: crate::setting_switches::service_tier_wire_name(
                 core.active_service_tier
                     .unwrap_or(pa_types::ai::ServiceTier::Auto),
             )
             .to_string(),
-            // The resolved model's supported levels (TS `getSupportedThinkingLevels`):
-            // a non-reasoning model reports ["off"], which the client treats as no
-            // thinking surface.
             available_thinking_levels: inputs.available_thinking_levels,
             is_bash_running: inputs.is_bash_running,
             retry_attempt: 0,
@@ -126,24 +112,12 @@ impl Worker {
             compaction_count: store.map_or(0, |store| store.compaction_count() as u32),
             goal: inputs.goal,
             active_tool_names: Vec::new(),
-            // TS `createAgentConnectionState` carries `contextUsage:
-            // session.getContextUsage()` in every attach snapshot, so
-            // the client's first frame reads the tray's context usage
-            // off the snapshot instead of blocking on a
-            // `get_session_stats` round-trip (TS fetches stats only
-            // after a turn or compaction settles). The same store walk
-            // `get_session_stats` serves, under the same core lock the
-            // attach already holds: `None` without a model context
-            // window, exactly like the stats response.
             context_usage: store.and_then(|store| {
                 crate::session_stats::store_context_usage(store, inputs.model_context_window)
             }),
         }
     }
 
-    /// Persist the queue lanes to the recovery journal. Call after
-    /// releasing the core lock: `record_recovery` takes the locks in
-    /// the opposite order.
     pub(crate) fn persist_queue_snapshot(
         &self,
         active_session_id: &str,
@@ -186,21 +160,16 @@ impl Worker {
         )
     }
 
-    /// Sequence and broadcast one `session_event` frame at the worker
-    /// level.
     pub(crate) fn emit_worker_event(&self, event: Value) {
         emit_worker_event_with(&self.core, &self.events, event);
     }
 
-    /// Record one durable custom row and broadcast its `message_start`/`message_end`
-    /// pair (rows the session appends outside a turn).
     pub(crate) fn emit_custom_row(&self, message: &Value) {
         let mut core = self.core.lock().unwrap();
         persist_custom_row(&mut core, message);
         broadcast_custom_row_locked(&mut core, &self.events, message);
     }
 
-    /// Sequence and broadcast one `session_event` for the queue projection.
     pub(crate) fn emit_action_update(&self, snapshot: &SessionActionSnapshot) -> Result<()> {
         emit_action_update_raw(&self.core, &self.events, snapshot)
     }
@@ -305,7 +274,6 @@ pub(crate) fn emit_worker_event_with(
     emit_worker_event_locked(&mut core, events, event);
 }
 
-/// Sequence and enqueue an event while its caller still owns the session store lock.
 pub(crate) fn emit_worker_event_locked(core: &mut SessionCore, events: &EventPump, event: Value) {
     let sequence = core.last_event_sequence + 1;
     core.last_event_sequence = sequence;
@@ -326,12 +294,6 @@ pub(crate) fn emit_worker_event_locked(core: &mut SessionCore, events: &EventPum
     events.send(OutboundFrame::session_event(payload));
 }
 
-/// The worker's roster-delta push: the fresh summary rides the supervisor
-/// link, awaited by the single roster consumer, so at most one push request
-/// is in flight at a time. Every delta still carries the worker's monotonic
-/// counter: an authoritative pull stamps the same counter, and the
-/// stale-delta gate drops a push that raced a fresher pull (the refresh
-/// backstops both).
 pub(crate) struct RosterPushContext {
     pub(crate) core: Arc<Mutex<SessionCore>>,
     pub(crate) engine: std::sync::Arc<dyn SessionEngine>,
@@ -349,14 +311,10 @@ pub(crate) async fn push_roster_delta(context: &RosterPushContext) {
     if context.worker_token.is_empty() || context.roster_link.socket_path().as_os_str().is_empty() {
         return;
     }
-    // A pull may race this push, but both read the counter with their core
-    // snapshot held: an equal-counter pull was captured after this push.
     let command = {
         let (core, inputs) =
             SummaryInputs::lock(&context.core, context.engine.as_ref(), &context.user_bash);
         let mut summary = session_summary(&core, inputs);
-        // The embedded counter is the pre-stamp value: every sequence
-        // stamped before the snapshot is at or below it.
         summary.roster_delta_sequence = Some(
             context
                 .roster_delta_sequence
@@ -382,9 +340,6 @@ pub(crate) async fn push_roster_delta(context: &RosterPushContext) {
         .await;
 }
 
-/// Registry-derived values are resolved before taking the core lock, then
-/// checked against the cheap live selection under that lock. A model switch
-/// between the resolve and lock makes the caller retry, not ship a torn row.
 #[derive(Clone, Copy)]
 enum ModelDetailScope {
     Summary,
@@ -410,8 +365,6 @@ impl ModelDetails {
                     engine.model_context_window(),
                 ),
             };
-            // Warm the engine's cached effective level while no core guard is
-            // held: an uncached level may also resolve the model registry.
             let _ = engine.effective_thinking_level();
             if engine.model_identity() == identity {
                 return Self {
@@ -544,8 +497,6 @@ pub(crate) fn session_summary(core: &SessionCore, inputs: SummaryInputs) -> Sess
     let streaming = core.busy;
     let compacting = core.compacting;
     let queued = core.steering.len() + core.follow_up.len();
-    // `modified` is the session file mtime; `lastActivityAt` prefers the
-    // newest message timestamp (port of `summaryForActiveSession`).
     let modified = store
         .and_then(|store| std::fs::metadata(&store.path).ok())
         .and_then(|metadata| metadata.modified().ok())
@@ -556,9 +507,6 @@ pub(crate) fn session_summary(core: &SessionCore, inputs: SummaryInputs) -> Sess
                     .unwrap_or_default(),
             )
         });
-    // The scalars derive from one borrowed walk of the same windowed
-    // sequence `SessionFile::messages` folds, so the summary never
-    // materializes the retained transcript.
     let scalars = store
         .map(crate::session_store::SessionFile::scan_message_scalars)
         .unwrap_or_default();
@@ -567,8 +515,6 @@ pub(crate) fn session_summary(core: &SessionCore, inputs: SummaryInputs) -> Sess
         .map(crate::util::iso_from_unix_ms)
         .or_else(|| modified.clone())
         .or_else(|| store.map(|store| store.header.timestamp.clone()));
-    // Usage: the whole-file own-usage fold (TS `getOwnUsageSummary`);
-    // a pathless store folds its in-memory entries.
     let usage = store
         .and_then(|store| {
             if store.path.as_os_str().is_empty() {
@@ -582,8 +528,6 @@ pub(crate) fn session_summary(core: &SessionCore, inputs: SummaryInputs) -> Sess
         id: core.active_session_id.clone(),
         lifecycle: active_lifecycle(&core.runtime_kind, scalars.message_count == 0, streaming)
             .to_string(),
-        // Running children keep the session working after its own turn
-        // ended: every status surface classifies this activity.
         activity: if streaming || compacting || inputs.subagents_running {
             "working"
         } else {
@@ -625,8 +569,6 @@ pub(crate) fn session_summary(core: &SessionCore, inputs: SummaryInputs) -> Sess
         usage,
         worker_state: Some("ready".to_string()),
         worker_pid: Some(std::process::id()),
-        // Set by the caller when the snapshot backs a roster push; authoritative
-        // pulls embed the live counter in `summary_locked` instead.
         roster_delta_sequence: None,
         worker_instance_id: None,
         model: inputs.model,
@@ -636,7 +578,6 @@ pub(crate) fn session_summary(core: &SessionCore, inputs: SummaryInputs) -> Sess
         unfinished_action_count: Some(0),
         anthropic_warning_shown: store
             .map(crate::session_store::SessionFile::anthropic_warning_shown),
-        // The recording site caps the string (LAST_ERROR_MAX_CHARS).
         last_error: inputs
             .last_turn_error
             .as_ref()
@@ -671,27 +612,17 @@ fn indices(
         .collect()
 }
 
-/// The queue snapshot for one core (TS `sessionActions`).
 pub(crate) fn session_snapshot(core: &SessionCore) -> SessionActionSnapshot {
-    // A parked row reads the labeled preview when it carries one,
-    // else the message text.
     let lane = |items: &std::collections::VecDeque<QueuedItem>| {
         items
             .iter()
             .map(|item| item.preview.clone().unwrap_or_else(|| item.message.clone()))
             .collect::<Vec<String>>()
     };
-    // The RLM child status notices fold by TYPED provenance: a user-typed message
-    // that merely looks like a notice preview never marks.
     let rlm_child_status =
         |items: &std::collections::VecDeque<QueuedItem>| indices(items, is_rlm_child_status_item);
-    // The engine-minted continuations fold by their own typed provenance: Rust
-    // keeps them visible as the strip's counted row (operator directive
-    // 2026-09-28), unlike TS's filtered-out projection.
     let injected_prompts =
         |items: &std::collections::VecDeque<QueuedItem>| indices(items, is_injected_prompt_item);
-    // The daemon inbox notices fold by their own typed provenance: the
-    // arrival/reminder rows never render as browsable steering previews.
     let inbox_notice =
         |items: &std::collections::VecDeque<QueuedItem>| indices(items, is_inbox_notice_item);
     SessionActionSnapshot {
@@ -742,8 +673,6 @@ pub(crate) fn emit_action_update_raw(
     snapshot: &SessionActionSnapshot,
 ) -> Result<()> {
     let mut core_guard = core.lock().unwrap();
-    // TS `_emitQueueUpdate`: an unchanged projection stays silent (an
-    // empty queue before and after a turn is not an update).
     if core_guard.last_action_snapshot.as_ref() == Some(snapshot) {
         return Ok(());
     }

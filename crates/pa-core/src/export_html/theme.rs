@@ -1,29 +1,17 @@
-//! Export theme resolution: a theme file to the CSS custom properties the
-//! export template consumes, over the bundled theme data
-//! ([`pa_types::themes`]) and custom files under `<agent-dir>/themes/`.
-//! Pure functions only; terminal-side rendering is pa-tui's.
-
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
 use serde_json::{Map, Value};
 
-/// The CSS variables plus the three background colors the export template
-/// substitutes.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ExportTheme {
-    /// The `:root` custom-property block (`--key: value;` per line).
     pub(crate) theme_vars: String,
     pub(crate) body_bg: String,
     pub(crate) container_bg: String,
     pub(crate) info_bg: String,
 }
 
-/// The export page/card/info backgrounds, either explicit in the theme's
-/// `export` section or derived from the user-message background.
-// The `_bg` postfix family mirrors the theme's export surface
-// (page/card/info): the names ARE the API shape.
 #[allow(clippy::struct_field_names)]
 #[derive(Debug, Clone, PartialEq)]
 struct ExportBackgrounds {
@@ -44,8 +32,6 @@ struct ExportThemeJson {
     export_info_bg: Option<Value>,
 }
 
-/// The refinement row colors every theme carries implicitly (TS
-/// `refinementColors`); the light theme gets the darker pair.
 fn refinement_colors(light: bool) -> [(&'static str, &'static str); 2] {
     if light {
         [
@@ -60,16 +46,12 @@ fn refinement_colors(light: bool) -> [(&'static str, &'static str); 2] {
     }
 }
 
-/// A color value after variable-reference resolution: a CSS color string
-/// (possibly empty, meaning the terminal default) or an ANSI-256 index.
 #[derive(Debug, Clone, PartialEq)]
 enum ResolvedColor {
     Ansi256(u64),
     Css(String),
 }
 
-/// Resolve one color value against the theme variables: numbers and hex colors pass through;
-/// anything else is a variable reference, resolved transitively with cycle detection.
 fn resolve_var_refs(value: &Value, vars: &Map<String, Value>) -> Result<ResolvedColor> {
     match value {
         Value::Number(index) => Ok(ResolvedColor::Ansi256(as_index(index)?)),
@@ -118,8 +100,6 @@ fn as_index(value: &serde_json::Number) -> Result<u64> {
         .ok_or_else(|| anyhow!("Invalid color value: {value}"))
 }
 
-/// Convert an ANSI-256 index to a hex color: the basic 16 (approximate
-/// terminal values), the 6x6x6 cube, and the grayscale ramp.
 fn ansi256_to_hex(index: u64) -> String {
     const BASIC_COLORS: [&str; 16] = [
         "#000000", "#800000", "#008000", "#808000", "#000080", "#800080", "#008080", "#c0c0c0",
@@ -142,15 +122,11 @@ fn ansi256_to_hex(index: u64) -> String {
     format!("#{gray:02x}{gray:02x}{gray:02x}")
 }
 
-/// A resolved color as a CSS color string: ANSI-256 indices become hex, and empty
-/// values (the terminal default) become the theme's default text color.
 fn css_color(color: ResolvedColor, light: bool) -> String {
     match color {
         ResolvedColor::Ansi256(index) => ansi256_to_hex(index),
         ResolvedColor::Css(value) => {
             if value.is_empty() {
-                // The terminal's default fg color falls back to plain
-                // black/white.
                 if light {
                     DEFAULT_LIGHT_TEXT.to_string()
                 } else {
@@ -163,8 +139,6 @@ fn css_color(color: ResolvedColor, light: bool) -> String {
     }
 }
 
-/// The theme file for `name`: a built-in, or a custom theme under
-/// `<agent-dir>/themes/<name>.json`.
 fn load_theme_json(name: &str, agent_dir: &Path) -> Result<ExportThemeJson> {
     let raw = if let Some(builtin) = pa_types::themes::builtin_theme_json(name) {
         builtin.to_string()
@@ -211,8 +185,6 @@ fn parse_theme_json(raw: &str) -> Result<ExportThemeJson> {
     })
 }
 
-/// The default theme when settings carry none: a light terminal background
-/// (`COLORFGBG`) selects the light theme, everything else gets Prime.
 pub(crate) fn default_theme_name() -> String {
     if detect_light_terminal_background(std::env::var("COLORFGBG").ok().as_deref()) {
         "light".to_string()
@@ -221,8 +193,6 @@ pub(crate) fn default_theme_name() -> String {
     }
 }
 
-/// `COLORFGBG` detection: the background palette slot is 8+ for light
-/// terminals.
 fn detect_light_terminal_background(value: Option<&str>) -> bool {
     let Some(value) = value else { return false };
     let mut parts = value.split(';');
@@ -233,7 +203,6 @@ fn detect_light_terminal_background(value: Option<&str>) -> bool {
     }
 }
 
-/// `parseColor`: `#RRGGBB` or `rgb(r, g, b)` to RGB, else `None`.
 fn parse_color(color: &str) -> Option<(u8, u8, u8)> {
     if let Some(hex) = color.strip_prefix('#') {
         if hex.len() == 6 {
@@ -256,7 +225,6 @@ fn parse_color(color: &str) -> Option<(u8, u8, u8)> {
     }
 }
 
-/// Relative luminance, 0-1 (WCAG).
 fn luminance(r: u8, g: u8, b: u8) -> f64 {
     let to_linear = |c: u8| {
         let s = f64::from(c) / 255.0;
@@ -269,15 +237,12 @@ fn luminance(r: u8, g: u8, b: u8) -> f64 {
     0.2126 * to_linear(r) + 0.7152 * to_linear(g) + 0.0722 * to_linear(b)
 }
 
-/// Brighten (`factor > 1`) or darken (`factor < 1`) a parsed color.
 fn adjust_brightness(color: (u8, u8, u8), factor: f64) -> String {
     let channel = |c: u8| ((f64::from(c) * factor).round().clamp(0.0, 255.0)) as u8;
     let (r, g, b) = color;
     format!("rgb({}, {}, {})", channel(r), channel(g), channel(b))
 }
 
-/// The export backgrounds: a light base darkens the page, a dark base lightens it; unparseable
-/// colors fall back to the TS exporter's dark neutrals.
 fn derive_export_colors(base_color: &str) -> ExportBackgrounds {
     let Some((r, g, b)) = parse_color(base_color) else {
         return ExportBackgrounds {
@@ -305,8 +270,6 @@ fn derive_export_colors(base_color: &str) -> ExportBackgrounds {
     }
 }
 
-/// Resolve the export theme: every theme color plus the refinement colors as `--key: value;` lines,
-/// then the export backgrounds.
 pub(crate) fn resolve_export_theme(
     theme_name: Option<&str>,
     agent_dir: &Path,
@@ -315,7 +278,6 @@ pub(crate) fn resolve_export_theme(
     let theme = load_theme_json(&name, agent_dir)?;
     let light = theme.name == "light";
 
-    // Refinement colors are the implicit base the file's colors override.
     let mut css_colors: BTreeMap<String, String> = refinement_colors(light)
         .into_iter()
         .map(|(key, value)| (key.to_string(), value.to_string()))
@@ -337,7 +299,6 @@ pub(crate) fn resolve_export_theme(
             None => Ok(fallback.to_string()),
             Some(value) => match resolve_var_refs(value, &theme.vars)? {
                 ResolvedColor::Ansi256(index) => Ok(ansi256_to_hex(index)),
-                // An explicit-but-empty override behaves like an absent one.
                 ResolvedColor::Css(css) if css.is_empty() => Ok(fallback.to_string()),
                 ResolvedColor::Css(css) => Ok(css),
             },
@@ -367,7 +328,6 @@ pub(crate) fn resolve_export_theme(
 mod tests {
     use super::*;
 
-    /// The bundled prime theme resolves like the TS exporter.
     #[test]
     fn prime_theme_resolves_like_the_ts_exporter() {
         let theme = resolve_export_theme(Some("prime"), Path::new("/nonexistent-agent-dir"))
@@ -385,15 +345,11 @@ mod tests {
         assert_eq!(ansi256_to_hex(203), "#ff5f5f");
         assert_eq!(ansi256_to_hex(244), "#808080");
         assert_eq!(ansi256_to_hex(9), "#ff0000");
-        // The `dark` theme's error color reaches the export through the
-        // `red` variable.
         let theme = resolve_export_theme(Some("dark"), Path::new("/nonexistent-agent-dir"))
             .expect("resolve dark");
         assert!(theme.theme_vars.contains("--error: #cc6666;"));
     }
 
-    /// A custom theme under `<agent-dir>/themes/<name>.json` loads (variables resolved, the
-    /// `export` override honored); an unknown name errors.
     #[test]
     fn custom_theme_discovery_and_not_found() {
         let dir = tempfile::TempDir::new().expect("temp dir");
@@ -438,8 +394,6 @@ mod tests {
         )
         .expect("write theme");
         let theme = resolve_export_theme(Some("noderived"), dir.path()).expect("resolve");
-        // TS Math.round semantics: 52/53/65 * 0.7 -> 36/37/46, * 0.85 ->
-        // 44/45/55; the info row shifts +20/+15/+0.
         assert_eq!(theme.body_bg, "rgb(36, 37, 46)");
         assert_eq!(theme.container_bg, "rgb(44, 45, 55)");
         assert_eq!(theme.info_bg, "rgb(72, 68, 65)");

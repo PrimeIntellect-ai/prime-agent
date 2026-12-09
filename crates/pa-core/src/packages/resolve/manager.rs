@@ -1,8 +1,3 @@
-//! The `resolve()` methods on the package manager: configured-source
-//! resolution (including missing-source install policy and temporary-git
-//! refresh), settings top-level arrays, and package resource collection
-//! (manifest, convention directories, and filter patterns).
-
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -20,7 +15,6 @@ use super::{
     ResourceAccumulator, ResourceOrigin, ResourceType, RESOURCE_TYPES,
 };
 
-/// Parse the object (filter) form of a `packages` settings entry.
 fn parse_package_filter(entry: &serde_json::Value) -> Option<PackageFilter> {
     let object = entry.as_object()?;
     let strings = |value: Option<&serde_json::Value>| -> Option<Vec<String>> {
@@ -42,9 +36,6 @@ fn parse_package_filter(entry: &serde_json::Value) -> Option<PackageFilter> {
     })
 }
 
-/// Dedupe configured sources by package identity (npm name, git host/path,
-/// or scope-resolved local path); a project entry replaces an equal user
-/// entry (project wins).
 fn dedupe_configured_sources(
     manager: &PackageManager,
     all_packages: Vec<(serde_json::Value, SourceScope)>,
@@ -88,8 +79,6 @@ fn dedupe_configured_sources(
     deduped
 }
 
-/// Files or directory trees behind a list of paths: files pass through,
-/// directories are collected per resource kind; missing paths are skipped.
 pub(crate) fn collect_files_from_paths(
     paths: &[PathBuf],
     resource_type: ResourceType,
@@ -120,9 +109,6 @@ fn installed_npm_matches_pinned_version(source: &NpmSource, installed_path: &Pat
 }
 
 impl PackageManager {
-    /// Resolve every session resource path, installing missing configured
-    /// package sources when not offline-skipped.
-    ///
     /// # Errors
     ///
     /// Error when a configured package source cannot be parsed, installed, or refreshed.
@@ -130,9 +116,6 @@ impl PackageManager {
         self.resolve_with_on_missing(None)
     }
 
-    /// [`PackageManager::resolve`] with a missing-source policy callback
-    /// (`None` installs missing sources directly).
-    ///
     /// # Errors
     ///
     /// Error when a package source cannot be parsed, installed, or refreshed,
@@ -270,8 +253,6 @@ impl PackageManager {
         Ok(())
     }
 
-    /// Install a missing configured source. False skips it (offline or the
-    /// `skip` action); `error` actions fail resolution.
     fn install_missing(
         &mut self,
         source: &str,
@@ -302,9 +283,6 @@ impl PackageManager {
         Ok(true)
     }
 
-    /// Resolve one configured local package source: a directory's
-    /// resources collect through the manifest/convention scanners; a
-    /// bare file yields nothing.
     fn resolve_local_source(
         path: &str,
         accumulator: &mut ResourceAccumulator,
@@ -325,8 +303,6 @@ impl PackageManager {
         }
     }
 
-    /// Settings top-level array entries: plain paths relative to the
-    /// settings base, pattern entries applied as filters.
     fn resolve_local_entries(
         entries: &[String],
         resource_type: ResourceType,
@@ -361,8 +337,6 @@ impl PackageManager {
         npm::npm_install_path(source, scope, self.cwd(), &global_root)
     }
 
-    /// Refresh an unpinned temporary git source (the cached checkout is kept
-    /// when the refresh fails).
     fn refresh_temporary_git_source(&mut self, source: &GitSource, source_str: &str) {
         let npm_command = self.settings_npm_command();
         let _ = self.with_progress(

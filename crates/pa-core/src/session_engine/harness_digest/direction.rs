@@ -1,12 +1,8 @@
-//! Digest window-direction oracles: the window is the NEWEST four
-//! user/assistant texts, newest first (TS `.slice(-4).reverse()`).
-
 use super::*;
 use crate::refinement::HarnessEntry;
 use crate::session::manager::SessionManager;
 use pa_types::ai::{AssistantContentBlock, AssistantMessage, StopReason, TextContent, Usage};
 
-/// One wire user row (the writer's shape).
 fn wire_user(text: &str) -> pa_types::session::AgentMessage {
     pa_types::session::AgentMessage::User(pa_types::ai::UserMessage {
         content: pa_types::ai::UserContent::Text(text.to_string()),
@@ -15,7 +11,6 @@ fn wire_user(text: &str) -> pa_types::session::AgentMessage {
     })
 }
 
-/// One wire assistant row (the writer's shape).
 fn wire_assistant(text: &str) -> pa_types::session::AgentMessage {
     pa_types::session::AgentMessage::Assistant(AssistantMessage {
         content: vec![AssistantContentBlock::Text(TextContent {
@@ -45,7 +40,6 @@ fn wire_assistant(text: &str) -> pa_types::session::AgentMessage {
     })
 }
 
-/// One keyword-bearing memory on the rig's global harness disk.
 fn direction_memory(id: &str, title: &str, content: &str) -> HarnessEntry {
     HarnessEntry {
         id: id.to_string(),
@@ -64,8 +58,6 @@ fn direction_memory(id: &str, title: &str, content: &str) -> HarnessEntry {
     }
 }
 
-/// Seed the rig's global harness dir with the given `(id, title, content)`
-/// memories in one save (each save rewrites the state file).
 fn seed_global_memories(dir: &std::path::Path, memories: &[(&str, &str, &str)]) {
     let mut state = crate::refinement::empty_harness_state();
     let records = state
@@ -78,9 +70,6 @@ fn seed_global_memories(dir: &std::path::Path, memories: &[(&str, &str, &str)]) 
     crate::refinement::save_harness_state(dir, &state).unwrap();
 }
 
-/// An `AgentSession` whose live context carries `texts` as chronological
-/// rows, with no persisted goal — the window's terms come from the texts
-/// alone.
 async fn direction_rig(
     tmp: &tempfile::TempDir,
     texts: &[&str],
@@ -130,8 +119,6 @@ async fn direction_rig(
     .unwrap()
 }
 
-/// The shipped (base) selection, kept as the differential's A-side only:
-/// the chronological `truncate(4)` - the oldest four - then reversed.
 fn base_selection_terms(texts: &[&str]) -> HarnessQueryTerms {
     let mut base: Vec<String> = texts.iter().map(ToString::to_string).collect();
     base.truncate(4);
@@ -148,8 +135,6 @@ const DISTINCT6: [&str; 6] = [
     "foxtrot frontier newest reply",
 ];
 
-/// A >=5-text window where the oldest-4 and newest-4 selections differ:
-/// the recency ladder (2.0, 1.5, 1.0, 1.0) walks the NEWEST four first.
 #[tokio::test]
 async fn digest_terms_rank_the_newest_four_texts() {
     let tmp = tempfile::tempdir().unwrap();
@@ -185,8 +170,6 @@ async fn digest_terms_rank_the_newest_four_texts() {
     assert_eq!(selected, expected_newest_first);
 }
 
-/// Where the two selections coincide the renders are byte-identical with
-/// identical fingerprints (the fingerprint never sees the query terms).
 #[tokio::test]
 async fn digest_direction_differential_across_window_shapes() {
     let identical6 = ["uniform repeated window text"; 6];
@@ -259,8 +242,6 @@ async fn digest_direction_differential_across_window_shapes() {
     let base_render = render_digest_with_fingerprint(&inputs.context, base_terms);
     let fixed_render = inputs.render_with_fingerprint();
     assert_ne!(base_render.digest, fixed_render.digest);
-    // The state fingerprint is direction-invariant: staleness and delivery
-    // triggers stay unchanged for unchanged harness state.
     assert_eq!(
         base_render.state_fingerprint,
         fixed_render.state_fingerprint
@@ -273,8 +254,6 @@ async fn digest_direction_differential_across_window_shapes() {
     assert_eq!(inputs.terms, digest_query_terms(None, &newest_four));
 }
 
-/// The digest's relevance ranking must rank the newest texts' memory
-/// first.
 #[tokio::test]
 async fn digest_ranks_the_newest_texts_memory_first() {
     let tmp = tempfile::tempdir().unwrap();

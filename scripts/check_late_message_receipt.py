@@ -30,9 +30,9 @@ def late_entries(root):
     for path in root.rglob('*.jsonl'):
         for line in path.read_text().splitlines(keepends=True):
             if not line.strip():
-                continue  # session readers also permit blank JSONL separators
+                continue
             if not line.endswith('\n'):
-                continue  # an in-progress append is not an observed complete entry
+                continue
             row = json.loads(line)
             if row.get('type') == 'custom' and row.get('customType') == 'ipython_sent_agent_message':
                 entries.append({'file': str(path), 'entry': row})
@@ -138,8 +138,6 @@ def validate(observed):
     assert isinstance(message['id'], str) and message['id'], message
     assert message['deliveryStatus'] in ('delivered', 'queued'), message
     assert message['target']['sessionId'] == observed['parent_session_id'], message
-    # The runtime activeSessionId may differ from the durable UUID. The durable
-    # target and child-parent edge below identify the recipient.
     active_id = message['target'].get('activeSessionId')
     assert isinstance(active_id, str) and active_id.strip(), message
     assert rows[0]['file'] != observed['parent_session_file'], 'receipt must belong to child'

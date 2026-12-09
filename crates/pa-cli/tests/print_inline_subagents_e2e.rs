@@ -1,6 +1,3 @@
-// large_futures: stack futures on hot paths by design.
-// too_many_lines: style gate, not correctness. Casts: 64-bit targets;
-// narrowing sits at bounded OS/OS-protocol boundaries.
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -10,17 +7,10 @@
     clippy::cast_precision_loss
 )]
 
-//! End-to-end inline (daemonless) RLM subagents in print mode: the real
-//! binary, a scripted faux provider, and a real Python kernel drive the
-//! full in-process tree — spawn, child reply turns, the #2270 quiescence
-//! wait, the depth gate, and the exit disposal.
-
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-/// One isolated print run: a hermetic HOME + agent dir, the faux script
-/// as the environment seam, and the kernel Python for the ipython lanes.
 struct PrintLane {
     home: tempfile::TempDir,
     agent_dir: PathBuf,
@@ -34,11 +24,6 @@ fn lane() -> PrintLane {
 }
 
 impl PrintLane {
-    /// The kernel Python with prime-agent-runtime installed; set
-    /// `PA_E2E_KERNEL_PYTHON` to point at an explicit interpreter. A
-    /// missing kernel FAILS the lane loudly (these e2es are the
-    /// subagent surface's proof — a skip would read green while
-    /// proving nothing).
     fn kernel_python() -> PathBuf {
         if let Some(explicit) = std::env::var_os("PA_E2E_KERNEL_PYTHON") {
             let explicit = PathBuf::from(explicit);
@@ -62,9 +47,6 @@ impl PrintLane {
         candidate
     }
 
-    /// The assembled print-run command (the wrapper interpreter, the
-    /// hermetic env, the faux script seam) plus its redirected output
-    /// files — the shared body of [`Self::run`] and the timed lanes.
     fn command(
         &self,
         args: &[&str],
@@ -73,8 +55,6 @@ impl PrintLane {
         env_extra: &[(&str, &str)],
     ) -> (std::process::Command, PathBuf, PathBuf) {
         let bin = env!("CARGO_BIN_EXE_prime-agent");
-        // This test explicitly selects its interpreter, which supplies the
-        // checkout's skills without relying on the product's inherited env.
         let skills = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills");
         let python_paths = [skills.join("agent-message/src"), skills.join("goal/src")];
         let python_path = std::env::join_paths(python_paths).expect("skill import paths");
@@ -123,8 +103,6 @@ impl PrintLane {
         for (key, value) in env_extra {
             command.env(key, value);
         }
-        // Bound a broken quiescence loop without waiting for the entire CI
-        // shard to expire. Files retain diagnostics even when the child hangs.
         let stdout_path = self.home.path().join("stdout.log");
         let stderr_path = self.home.path().join("stderr.log");
         command
@@ -171,10 +149,6 @@ impl PrintLane {
         (stdout, stderr, status.code().unwrap_or(-1))
     }
 
-    /// One print run whose exit lag is measured from the moment the final
-    /// answer lands in the session file (the quiescence wait and the exit
-    /// teardown — not the process startup). `None` when the answer never
-    /// landed before the exit.
     fn run_measuring_exit_lag(
         &self,
         args: &[&str],
@@ -214,7 +188,6 @@ impl PrintLane {
         panic!("print run exceeded 120s; the final answer landed: {answer_at:?}");
     }
 
-    /// The one persisted parent session file the print run wrote.
     fn parent_session_file(&self) -> PathBuf {
         let sessions = self.agent_dir.join("sessions");
         let listing = std::fs::read_dir(&sessions).unwrap_or_else(|error| {
@@ -239,7 +212,6 @@ impl PrintLane {
         files.into_iter().next().unwrap()
     }
 
-    /// The session entries of one jsonl file.
     fn entries(path: &Path) -> Vec<serde_json::Value> {
         std::fs::read_to_string(path)
             .expect("the session file is readable")
@@ -250,8 +222,6 @@ impl PrintLane {
     }
 }
 
-/// The parent's spawn cell (turn 1): two named children, then the turn
-/// ends while both still run — the #2270 scenario.
 fn spawn_cell() -> String {
     "a = await rlm.spawn(\"run the alpha task\", name=\"alpha\")\n\
      b = await rlm.spawn(\"run the beta task\", name=\"beta\")\n\
@@ -259,23 +229,14 @@ fn spawn_cell() -> String {
         .to_string()
 }
 
-/// One child's reply cell: the ipython lane sends the parent a message
-/// (the reply that must survive the print run staying open).
 fn reply_cell(child: &str) -> String {
     format!(
         "await agent_message.send(\"{child}-RESULT\", receiver_role=\"parent\")\nprint(\"{child} REPLIED\")"
     )
 }
 
-/// The parent script whose every later turn answers with the combined
-/// text: the replies may drain as one or two turns (the steering queue
-/// batches per delivery), so the terminal result must be the same
-/// either way (`repeatLastResponse` keeps the queue deterministic).
 fn combined_parent_script() -> serde_json::Value {
     serde_json::json!({
-        // Turn 2 answers the spawn turn itself ("WAITING"); the
-        // repeat-last turn only runs once the replies were processed —
-        // so the printed answer proves the parent turned AFTER them.
         "responses": [
             { "content": [
                 { "type": "toolCall", "name": "ipython",
@@ -304,10 +265,6 @@ fn combined_parent_script() -> serde_json::Value {
     })
 }
 
-/// The #2270 scenario: the parent spawns two children and ends its turn;
-/// both reply from their kernels; the print run waits for the replies,
-/// answers with the combined text, and disposes the child kernels (the
-/// final namespace snapshots land in the children's artifact dirs).
 #[test]
 fn print_inline_subagents_wait_for_replies_and_combine_them() {
     let lane = lane();
@@ -321,8 +278,6 @@ fn print_inline_subagents_wait_for_replies_and_combine_them() {
     assert_eq!(code, 0, "stderr: {stderr}\nstdout: {stdout}");
     assert_eq!(stdout.trim_end(), "COMBINED ALPHA-RESULT BETA-RESULT");
 
-    // The parent's durable transcript holds both replies as
-    // `agent_message` rows from the children.
     let parent_file = lane.parent_session_file();
     let parent_entries = PrintLane::entries(&parent_file);
     let messages: Vec<&serde_json::Value> = parent_entries
@@ -335,7 +290,6 @@ fn print_inline_subagents_wait_for_replies_and_combine_them() {
         .filter_map(|row| row.pointer("/details/message").and_then(|m| m.as_str()))
         .filter(|message| message.ends_with("-RESULT"))
         .collect();
-    // The two children run concurrently; the reply rows land in any order.
     reply_rows.sort_unstable();
     assert_eq!(
         reply_rows,
@@ -357,9 +311,6 @@ fn print_inline_subagents_wait_for_replies_and_combine_them() {
         }
     }
 
-    // Both child sessions live under the parent's artifacts tree, with
-    // the parent edge in their headers, their terminal assistant rows
-    // (never cancelled), and the disposed kernel's final snapshot.
     let parent_id = Path::new(&parent_file)
         .file_stem()
         .and_then(|stem| stem.to_str())
@@ -409,7 +360,6 @@ fn print_inline_subagents_wait_for_replies_and_combine_them() {
             Some(parent_file.display().to_string().as_str()),
             "the child header names the parent session file: {header}"
         );
-        // The child ran to its scripted terminal answer (never cancelled).
         let last_assistant = entries
             .iter()
             .rev()
@@ -427,12 +377,6 @@ fn print_inline_subagents_wait_for_replies_and_combine_them() {
             text.contains("finished"),
             "the child finished its task: {text}"
         );
-        // The exit disposal proof: the child's kernel was disposed with
-        // its final namespace snapshot BEFORE the process exited. The
-        // child's artifact dir follows the shared
-        // `dirname(sessionDir)/session-artifacts/<session id>` layout, so
-        // it lands beside the child's session dir (under the parent's
-        // artifacts tree), not inside it.
         let child_id = child_files[0]
             .file_stem()
             .and_then(|stem| stem.to_str())
@@ -450,9 +394,6 @@ fn print_inline_subagents_wait_for_replies_and_combine_them() {
     }
 }
 
-/// The depth gate: with `RLM_MAX_DEPTH=1`, a depth-1 child's own spawn
-/// fails with the shared depth-limit error in its tool result, and the
-/// print run still completes.
 #[test]
 fn print_inline_subagents_enforce_the_depth_limit() {
     let lane = lane();
@@ -486,7 +427,6 @@ fn print_inline_subagents_enforce_the_depth_limit() {
     assert_eq!(code, 0, "stderr: {stderr}\nstdout: {stdout}");
     assert_eq!(stdout.trim_end(), "PARENT DONE");
 
-    // The child's transcript carries the refused spawn in its tool result.
     let parent_file = lane.parent_session_file();
     let parent_id = Path::new(&parent_file)
         .file_stem()
@@ -517,8 +457,6 @@ fn print_inline_subagents_enforce_the_depth_limit() {
         kid_text.contains("RLM recursion depth limit reached (RLM_DEPTH=1, RLM_MAX_DEPTH=1)"),
         "the depth-1 child's spawn carried the shared depth-limit error"
     );
-    // The kid never replied: the parent's transcript holds the no-reply
-    // terminal notice (drained as a turn by the quiescence drive).
     let parent_text = serde_json::to_string(&PrintLane::entries(&parent_file)).unwrap();
     assert!(
         parent_text.contains("[child-exited: no-reply child:kid]"),
@@ -591,9 +529,6 @@ fn print_inline_factory_child_emits_through_its_contract() {
     assert_eq!(outputs, serde_json::json!({"line": "about tides"}));
 }
 
-/// A `--no-session` print run has no session files, so the factory child's
-/// accepted outputs land in the child's own directory, the spawn handle's
-/// `session_dir` the executor reads.
 #[test]
 fn print_no_session_factory_child_emits_into_its_session_dir() {
     let lane = lane();
@@ -718,12 +653,6 @@ fn print_factory_resume_refuses_a_run_this_process_did_not_start() {
     );
 }
 
-/// A settled child re-tasked by its parent must keep the run open: the
-/// parent sends the follow-up, ends its turn, and the print run waits
-/// for the re-tasked child's second reply before the terminal answer.
-/// The quiescence predicate reads the child's live session state (the
-/// queued follow-up row), so the run cannot exit while the row sits in
-/// the settled child's steering lane.
 #[test]
 fn print_inline_subagents_wait_for_a_retasked_child() {
     let lane = lane();
@@ -766,7 +695,6 @@ fn print_inline_subagents_wait_for_a_retasked_child() {
         "the terminal answer ran after the second reply, not the pre-replies \"WAITING\" turn"
     );
 
-    // Both replies landed in the parent's transcript.
     let parent_file = lane.parent_session_file();
     let parent_entries = PrintLane::entries(&parent_file);
     let mut reply_rows: Vec<&str> = parent_entries
@@ -783,9 +711,6 @@ fn print_inline_subagents_wait_for_a_retasked_child() {
         "the re-tasked child processed the follow-up and replied again"
     );
 
-    // The in-turn collects: the follow-up's collect waits past the
-    // re-tasked run and returns the SECOND task's answer — never the
-    // settled child's stale first answer.
     let parent_text = serde_json::to_string(&parent_entries).unwrap();
     assert!(
         parent_text.contains("FIRST-TASK done True kid finished the first task"),
@@ -797,26 +722,14 @@ fn print_inline_subagents_wait_for_a_retasked_child() {
     );
 }
 
-/// A child whose task turn dies on a provider error settles FAILED, not
-/// done: the parent reads the failure row (never a completed-without-
-/// reply notice), and a re-tasked child that succeeds collects `done`
-/// with no stale error from the failed run. The child's error response is
-/// delayed past the parent's spawn turn, so its failure row drains through
-/// the quiescence drive, not the spawn turn's steering poll.
 #[test]
 fn print_inline_subagents_report_a_failed_child_then_a_clean_retry() {
     let lane = lane();
     let kernel = PrintLane::kernel_python();
-    // The turn over the failure row: read the failed verdict, then
-    // re-task the child from the parent.
     let retask_cell = "collected = await rlm.collect([\"flaky\"], timeout_ms=60000)\nprint(\"FIRST-COLLECT\", collected[0].status, collected[0].error)\nawait agent_message.send(\"retry the task\", receiver_role=\"child\", receiver_name=\"flaky\")".to_string();
-    // The turn over the second reply: collect the clean retry.
     let second_collect_cell =
         "collected = await rlm.collect([\"flaky\"], timeout_ms=60000)\nprint(\"SECOND-COLLECT\", collected[0].status, collected[0].error)".to_string();
     let script = serde_json::json!({
-        // Turn 1 spawns and ends ("WAITING"); the failed task's failure
-        // row drains as turn 2 (the re-task), the second reply drains as
-        // turn 3, and its collect reads the clean retry.
         "responses": [
             { "content": [
                 { "type": "toolCall", "name": "ipython",
@@ -837,9 +750,6 @@ fn print_inline_subagents_report_a_failed_child_then_a_clean_retry() {
         "repeatLastResponse": true,
         "children": {
             "flaky": { "responses": [
-                // The task turn dies on a provider error; the run path
-                // itself returns `Ok` for the row, so only its stop
-                // reason marks the failure.
                 { "text": "the provider exploded mid-task", "stopReason": "error",
                   "errorMessage": "faux provider exploded", "delayMs": 3000 },
                 { "content": [
@@ -858,8 +768,6 @@ fn print_inline_subagents_report_a_failed_child_then_a_clean_retry() {
     let parent_file = lane.parent_session_file();
     let entries = PrintLane::entries(&parent_file);
     let parent_text = serde_json::to_string(&entries).unwrap();
-    // The failed task surfaces as the failure row — never as a
-    // completed-without-reply notice.
     let failure_at = entries
         .iter()
         .position(|entry| {
@@ -879,8 +787,6 @@ fn print_inline_subagents_report_a_failed_child_then_a_clean_retry() {
         !parent_text.contains("no-reply child:"),
         "the failed run never read as a completed-without-reply notice: {parent_text}"
     );
-    // The re-task turn read the failed verdict before re-tasking, and the
-    // retry collected done with NO stale error.
     assert!(
         parent_text.contains("FIRST-COLLECT error faux provider exploded"),
         "the collect after the failure read the error status: {parent_text}"
@@ -897,9 +803,6 @@ fn print_inline_subagents_report_a_failed_child_then_a_clean_retry() {
     );
 }
 
-/// The position of the first custom row of one type carrying a message
-/// detail (`goal_context` continuations, the child's `agent_message`
-/// reply) — the landing order of these rows is the deferral proof.
 fn custom_row_at(
     entries: &[serde_json::Value],
     custom_type: &str,
@@ -914,10 +817,6 @@ fn custom_row_at(
     })
 }
 
-/// The positions of every `goal_context` row: the seeded continuation
-/// rides the first prompt, so the row after the first one is the owed
-/// delivery's (the LAST row is not a proof — goal rows keep minting
-/// after the reply either way).
 fn goal_context_positions(entries: &[serde_json::Value]) -> Vec<usize> {
     entries
         .iter()
@@ -930,8 +829,6 @@ fn goal_context_positions(entries: &[serde_json::Value]) -> Vec<usize> {
         .collect()
 }
 
-/// The position of the first persisted user row whose text starts with
-/// the autonomous continuation marker.
 fn autonomous_continuation_row_at(entries: &[serde_json::Value]) -> Option<usize> {
     entries.iter().position(|entry| {
         if entry.get("type").and_then(|t| t.as_str()) != Some("message")
@@ -945,22 +842,12 @@ fn autonomous_continuation_row_at(entries: &[serde_json::Value]) -> Option<usize
     })
 }
 
-/// The goal continuation defers while an inline child is unsettled and
-/// delivers after its reply drains: the parent spawns `kid` and ends its
-/// turn mid-child-run; the owed continuation turn — the FIRST
-/// `goal_context` row after the seeded one — lands only AFTER the
-/// child's reply row, and its turn completes the goal, so the printed
-/// answer is the post-reply turn. No backoff sleeps: the continuation
-/// turn produces output and calls `goal.complete()`.
 #[test]
 fn print_inline_goal_continuation_waits_for_the_child_reply() {
     let lane = lane();
     let kernel = PrintLane::kernel_python();
     let complete_cell = "done = await goal.complete()\nprint(\"GOAL COMPLETED\")".to_string();
     let script = serde_json::json!({
-        // Turn 1 spawns and ends ("WAITING"); the reply drains as turn 2;
-        // the owed goal continuation runs as the post-reply turn, calls
-        // `goal.complete()`, and ends deterministically.
         "responses": [
             { "content": [
                 { "type": "toolCall", "name": "ipython",
@@ -977,8 +864,6 @@ fn print_inline_goal_continuation_waits_for_the_child_reply() {
         "repeatLastResponse": true,
         "children": {
             "kid": { "responses": [
-                // The delayed reply holds the child open: the parent's
-                // goal gate sees it unsettled at the spawn turn's end.
                 { "content": [
                     { "type": "toolCall", "name": "ipython",
                       "arguments": { "code": reply_cell("KID") } },
@@ -1005,9 +890,6 @@ fn print_inline_goal_continuation_waits_for_the_child_reply() {
         "the terminal answer is the post-reply goal continuation turn"
     );
 
-    // The deferral proof: the first goal continuation row after the
-    // seeded one lands AFTER the child's reply row — no continuation
-    // turn interleaved before the reply.
     let parent_file = lane.parent_session_file();
     let entries = PrintLane::entries(&parent_file);
     let goal_rows = goal_context_positions(&entries);
@@ -1025,21 +907,12 @@ fn print_inline_goal_continuation_waits_for_the_child_reply() {
     );
 }
 
-/// The autonomous continuation holds behind unsettled inline-subagent
-/// work and delivers after the child's reply (no goal): the spawn turn's
-/// end holds a FLAG — nothing is spent on the pre-settle turn — and the
-/// continuation turn only runs once the reply drained: its user row
-/// lands after the reply row, and the printed answer is the post-reply
-/// turn. A passing gate ends the run deterministically.
 #[test]
 fn print_inline_autonomous_continuation_waits_for_the_child_reply() {
     let lane = lane();
     let kernel = PrintLane::kernel_python();
     let marker_cell = "open(\"gate-marker\", \"w\").write(\"done\")\nprint(\"MARKED\")".to_string();
     let script = serde_json::json!({
-        // Turn 1 spawns and ends ("WAITING"); the reply drains as turn 2;
-        // the held continuation runs as the post-reply turn, writes the
-        // gate marker, and the now-passing gate stops the run.
         "responses": [
             { "content": [
                 { "type": "toolCall", "name": "ipython",
@@ -1083,8 +956,6 @@ fn print_inline_autonomous_continuation_waits_for_the_child_reply() {
         "the terminal answer is the post-reply autonomous continuation turn"
     );
 
-    // The hold proof: the autonomous continuation's user row lands AFTER
-    // the child's reply row — no continuation turn interleaved before it.
     let parent_file = lane.parent_session_file();
     let entries = PrintLane::entries(&parent_file);
     let reply_at = custom_row_at(&entries, "agent_message", Some("KID-RESULT"))
@@ -1097,24 +968,12 @@ fn print_inline_autonomous_continuation_waits_for_the_child_reply() {
     );
 }
 
-/// The R1 regression (via the goal token budget, no compaction needed):
-/// the reply turn crosses the budget, the accounting arms the budget
-/// steer, and the drive loop must run it AFTER the reply drained —
-/// before the fix the post-prompt loop broke with the armed steer
-/// unrun. The budget self-calibrates: pass 1 runs the same script with
-/// a huge budget and reads the persisted faux usage of the spawn turn
-/// and the reply turn; the real run uses spawn + half the reply turn
-/// (thousands of tokens of margin, so the crossing lands mid-reply-turn
-/// and nowhere else).
 #[test]
 fn print_inline_budget_steer_from_a_drained_reply_runs_after_it() {
     let warm_lane = lane();
     let kernel = PrintLane::kernel_python();
     let complete_cell = "done = await goal.complete()\nprint(\"GOAL COMPLETED\")".to_string();
     let script = serde_json::json!({
-        // Turn 1 spawns and ends; the reply drains as turn 2 (crossing
-        // the budget); the wrap-up steer runs as turn 3 and completes the
-        // goal, so the run ends deterministically.
         "responses": [
             { "content": [
                 { "type": "toolCall", "name": "ipython",
@@ -1140,9 +999,6 @@ fn print_inline_budget_steer_from_a_drained_reply_runs_after_it() {
         },
     });
 
-    // Pass 1: the same script with a budget no turn can cross; the goal
-    // completes at the same slot, so the usage rows of the first three
-    // assistant messages match the real run's.
     let (_, _, warm) = warm_lane.run(
         &[
             "--goal",
@@ -1180,7 +1036,6 @@ fn print_inline_budget_steer_from_a_drained_reply_runs_after_it() {
             input + output
         })
         .collect();
-    // The two spawn-turn assistant rows, then the reply-turn row.
     assert!(usage.len() >= 3, "the warm run's assistant rows: {usage:?}");
     let spawn_turn: u64 = usage[0] + usage[1];
     let reply_turn: u64 = usage[2];
@@ -1190,8 +1045,6 @@ fn print_inline_budget_steer_from_a_drained_reply_runs_after_it() {
     );
     let budget = spawn_turn + reply_turn / 2;
 
-    // The real run: the crossing lands mid-reply-turn (the spawn turn
-    // stays under budget).
     let lane = lane();
     let (stdout, stderr, code) = lane.run(
         &[
@@ -1213,7 +1066,6 @@ fn print_inline_budget_steer_from_a_drained_reply_runs_after_it() {
         "the budget steer's wrap-up turn ran after the reply drained"
     );
 
-    // The steer's budget-limit row lands AFTER the child's reply row.
     let parent_file = lane.parent_session_file();
     let entries = PrintLane::entries(&parent_file);
     let reply_at = custom_row_at(&entries, "agent_message", Some("KID-RESULT"))
@@ -1382,8 +1234,6 @@ Path("cancel-child-finished").write_text("unexpected")
     );
 }
 
-/// The injected `[bash-done]` row in one session file's entries (the
-/// `async_bash_completion` custom row the completion handler steers).
 fn bash_done_row(entries: &[serde_json::Value]) -> serde_json::Value {
     entries
         .iter()
@@ -1395,12 +1245,6 @@ fn bash_done_row(entries: &[serde_json::Value]) -> serde_json::Value {
         .unwrap_or_else(|| panic!("the [bash-done] completion row: {entries:?}"))
 }
 
-/// A background `bash()` completion that lands while unsettled work
-/// holds the print run still steers a turn on the root (TS registers
-/// `bash.completed` in every mode): turn 1 starts a detached command
-/// and an inline child, the child keeps the run open (a lingering
-/// background command alone no longer does — T-0327), and the
-/// completion row runs as the root's second turn while the child runs.
 #[test]
 fn print_root_wakes_on_a_background_bash_completion() {
     let lane = lane();
@@ -1442,8 +1286,6 @@ fn print_root_wakes_on_a_background_bash_completion() {
         "the completion row ran as the second turn, not the pre-completion \"WAITING\" answer"
     );
 
-    // The injected row is durable in the session transcript, and the
-    // wake turn read the finished output before the child settled.
     let entries = PrintLane::entries(&lane.parent_session_file());
     let row = bash_done_row(&entries);
     assert_eq!(
@@ -1458,11 +1300,6 @@ fn print_root_wakes_on_a_background_bash_completion() {
         "the wake turn read the completed output: {transcript}"
     );
 }
-/// T-0327: a headless `-p` run that leaves a long-lived background
-/// `bash()` process behind exits promptly after its final answer — the
-/// quiescence drive no longer waits out a lingering detached command
-/// (zero subagents, zero running background cells), and the exit
-/// teardown reaps the process group instead of leaking it.
 #[test]
 fn print_mode_exits_promptly_when_a_lingering_background_bash_outlives_the_answer() {
     let lane = lane();
@@ -1497,15 +1334,12 @@ fn print_mode_exits_promptly_when_a_lingering_background_bash_outlives_the_answe
          (took {exit_lag:?}): {stderr}"
     );
 
-    // The started pid is durable in the session transcript.
     let entries = PrintLane::entries(&lane.parent_session_file());
     let transcript = serde_json::to_string(&entries).unwrap();
     let marker = transcript
         .find("BG_PID ")
         .and_then(|at| transcript[at + "BG_PID ".len()..].parse::<u32>().ok())
         .or_else(|| {
-            // The number may be followed by a JSON escape (a quoted
-            // newline), so stop at the first non-digit.
             let tail = &transcript[transcript.find("BG_PID ")? + "BG_PID ".len()..];
             let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
             digits.parse().ok()
@@ -1518,9 +1352,6 @@ fn print_mode_exits_promptly_when_a_lingering_background_bash_outlives_the_answe
     // The exit teardown killed the lingering process group: poll for the
     // pid to leave the live set (a zombie counts as gone — its group was
     // reaped, only the reparented corpse awaits the init sweep). Linux
-    // carries the zombie state in /proc; a Unix without /proc (macOS/BSD)
-    // falls back to a signal-0 liveness probe, so a missing mount never
-    // reads as gone, and a transient read error is a poll miss, not a pass.
     #[cfg(unix)]
     {
         let gone = |pid: u32| match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
@@ -1551,12 +1382,6 @@ fn print_mode_exits_promptly_when_a_lingering_background_bash_outlives_the_answe
     }
 }
 
-/// A spawned child's own background `bash()` completion steers a turn on
-/// the child while its run is still held (a lingering background command
-/// alone no longer holds it — T-0327): the child's first cell starts the
-/// detached command and keeps running, the completion row queues behind
-/// the busy turn, the reply turn runs once the cell settles, and the
-/// parent answers with the combined text before it exits.
 #[test]
 fn print_inline_child_wakes_on_a_background_bash_completion() {
     let lane = lane();
@@ -1599,9 +1424,6 @@ fn print_inline_child_wakes_on_a_background_bash_completion() {
         "the child's completion woke its driver and the reply drained before the exit"
     );
 
-    // The reply the woken child sent is durable in the parent's
-    // transcript (on a base tree the parent's "combined" turn runs over
-    // the no-reply notice instead).
     let parent_file = lane.parent_session_file();
     let parent_text = serde_json::to_string(&PrintLane::entries(&parent_file)).unwrap();
     assert!(
@@ -1640,9 +1462,6 @@ fn print_inline_child_wakes_on_a_background_bash_completion() {
     );
 }
 
-/// The parent and child board cells for the inline-subagent board e2e: the
-/// parent claims and votes, the child posts/votes/tries to steal, and the
-/// parent reads the shared board back.
 fn board_parent_script() -> serde_json::Value {
     serde_json::json!({
         "responses": [
@@ -1691,11 +1510,6 @@ fn board_parent_script() -> serde_json::Value {
     })
 }
 
-/// `rlm.board` in print mode: the inline child and its parent — one
-/// process, two session trees' worth of kernels — share the same durable
-/// board: the child's post and vote reach the parent, the child cannot
-/// steal the parent's claim, and the board file lands in the parent's
-/// artifact dir.
 #[test]
 fn print_inline_subagents_share_the_swarm_board() {
     let lane = lane();
@@ -1716,7 +1530,6 @@ fn print_inline_subagents_share_the_swarm_board() {
         .expect("the parent session id")
         .to_string();
 
-    // The child's cell ran and recorded its receipts in the run's cwd.
     let home = lane.home.path();
     let child: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(home.join("board-child.json")).expect("child receipt"),
@@ -1732,7 +1545,6 @@ fn print_inline_subagents_share_the_swarm_board() {
     .expect("parent receipt json");
     assert_eq!(parent["claim"]["acquired"], true);
 
-    // The parent's read turn saw the child's post and both votes.
     let read: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(home.join("board-parent-read.json")).expect("parent read receipt"),
     )
@@ -1748,8 +1560,6 @@ fn print_inline_subagents_share_the_swarm_board() {
     assert_eq!(read["tally"]["quorum_met"], true);
     assert_eq!(read["release"]["released"], true);
 
-    // The board file is the one durable document in the parent's artifact
-    // dir — the same path the daemon tree layout resolves.
     let board_path = lane
         .agent_dir
         .join("session-artifacts")

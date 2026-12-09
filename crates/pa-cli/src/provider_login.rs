@@ -1,8 +1,3 @@
-//! The provider auth flows behind the TUI's `/login` and `/logout` (TS
-//! `ProviderAuthFlows`): the provider catalog rows, the API-key store, the
-//! MCP device flow, the Prime Inference login, and the subscription logins;
-//! the Prime browser logins are not ported yet.
-
 use std::path::{Path, PathBuf};
 
 use pa_core::auth::{AuthCredential, AuthSource, AuthStatus};
@@ -13,7 +8,6 @@ use pa_tui::provider_auth::{
     ProviderWarningFuture,
 };
 
-/// The subscription login providers (every flow ported).
 const SUBSCRIPTION_PROVIDERS: [(&str, &str); 4] = [
     ("anthropic", "Anthropic (Claude Pro/Max)"),
     ("github-copilot", "GitHub Copilot"),
@@ -21,7 +15,6 @@ const SUBSCRIPTION_PROVIDERS: [(&str, &str); 4] = [
     ("xai", "xAI (Grok)"),
 ];
 
-/// Provider id -> display name; a known display name marks an API-key login provider.
 const BUILT_IN_PROVIDER_DISPLAY_NAMES: &[(&str, &str)] = &[
     ("anthropic", "Anthropic"),
     ("amazon-bedrock", "Amazon Bedrock"),
@@ -64,7 +57,6 @@ const BUILT_IN_PROVIDER_DISPLAY_NAMES: &[(&str, &str)] = &[
 
 const PRIME_INFERENCE_PROVIDER_ID: &str = "prime-inference";
 
-/// The display name of a provider id (else the id itself).
 fn display_name(provider_id: &str) -> String {
     BUILT_IN_PROVIDER_DISPLAY_NAMES
         .iter()
@@ -72,8 +64,6 @@ fn display_name(provider_id: &str) -> String {
         .map_or_else(|| provider_id.to_string(), |(_, name)| name.to_string())
 }
 
-/// The display-name map, or a provider the built-in model provider set does not know (custom
-/// models.json entries).
 fn is_api_key_login_provider(
     provider_id: &str,
     built_in_provider_ids: &std::collections::HashSet<String>,
@@ -87,14 +77,11 @@ fn is_api_key_login_provider(
     !built_in_provider_ids.contains(provider_id)
 }
 
-/// The provider's status indicator: the stored credential's match, the env key, or the unconfigured
-/// hidden meta.
 fn status_indicator(
     credential: Option<&AuthCredential>,
     status: &AuthStatus,
     auth_type: AuthType,
 ) -> Option<AuthStatusIndicator> {
-    // A stale credential shows its warning label.
     if status.source == Some(AuthSource::Stale) {
         return Some(AuthStatusIndicator {
             style: AuthStatusStyle::Warning,
@@ -104,8 +91,6 @@ fn status_indicator(
                 .unwrap_or_else(|| "expired".to_string()),
         });
     }
-    // A non-stored source: env keys and config mark api-key providers configured; subscription rows
-    // stay "unconfigured".
     if let Some(source) = status.source {
         if source != AuthSource::Stored {
             return match auth_type {
@@ -148,7 +133,6 @@ fn status_indicator(
             label: "unconfigured".to_string(),
         });
     }
-    // An unconfigured api-key row hides its meta (TS inline rule).
     None
 }
 
@@ -166,7 +150,6 @@ fn api_key_source_label(source: AuthSource, label: Option<&str>) -> String {
     }
 }
 
-/// Oauth before api key, then by name.
 fn ts_row_order(a: &ProviderRow, b: &ProviderRow) -> std::cmp::Ordering {
     if a.auth_type != b.auth_type {
         return if a.auth_type == AuthType::Oauth {
@@ -178,11 +161,8 @@ fn ts_row_order(a: &ProviderRow, b: &ProviderRow) -> std::cmp::Ordering {
     a.name.cmp(&b.name)
 }
 
-/// Subscription requests identify as Claude Code, which may violate Anthropic's terms; an API key
-/// avoids the risk (#2645).
 const ANTHROPIC_SUBSCRIPTION_AUTH_WARNING: &str = "Anthropic subscription auth is active. Usage draws from your plan limits, but Prime Agent identifies as Claude Code and this may violate Anthropic's terms — your account can be restricted or banned. An Anthropic API key avoids the risk. Manage usage at https://claude.ai/settings/usage.";
 
-/// The provider auth surface against one daemon's shared directories.
 #[derive(Clone)]
 pub struct ProviderAuth {
     cwd: PathBuf,
@@ -201,7 +181,6 @@ impl ProviderAuth {
         pa_core::auth::AuthStorage::create(&self.agent_dir)
     }
 
-    /// The stored credential + auth status of one provider id.
     fn credential_status(&self, provider_id: &str) -> (Option<AuthCredential>, AuthStatus) {
         let auth = self.auth_storage();
         let credential = auth.get_all().credential(provider_id);
@@ -209,8 +188,6 @@ impl ProviderAuth {
         (credential, status)
     }
 
-    /// The ban-risk warning (#2645) applies when the stored Anthropic credential
-    /// is an OAuth login or a subscription token (`sk-ant-oat...`). `None` = not one.
     fn anthropic_subscription_warning_blocking(&self) -> Option<&'static str> {
         let mut auth = self.auth_storage();
         if let Some(credential) = auth.get_all().credential("anthropic") {
@@ -225,23 +202,15 @@ impl ProviderAuth {
 }
 
 impl ProviderAuthCommands for ProviderAuth {
-    /// TS `getLoginProviderOptions`: the subscription rows and the
-    /// API-key model providers, sorted TS-style with prime-inference
-    /// first. The service rows (the MCP OAuth integrations, the
-    /// web-search credential) live on the `/mcp` view (the operator's
-    /// 2026-09-24 `/login`-is-providers-only directive).
     fn login_options(&self) -> ProviderRowsFuture {
         let provider = self.clone();
         Box::pin(async move {
-            // The row build locks the auth store and the MCP manager (blocking mutexes); keep them
-            // off the async workers.
             tokio::task::spawn_blocking(move || provider.login_rows_blocking())
                 .await
                 .expect("the row build task ran")
         })
     }
 
-    /// TS `getLogoutProviderOptions`: one row per stored credential, sorted by name.
     fn logout_options(&self) -> ProviderRowsFuture {
         let provider = self.clone();
         Box::pin(async move {
@@ -251,8 +220,6 @@ impl ProviderAuthCommands for ProviderAuth {
         })
     }
 
-    /// The API-key store for prompted keys; the panel-driven flows route through
-    /// [`ProviderAuth::login_on_panel`].
     fn login(&self, provider: &ProviderRow, api_key: Option<&str>) -> ProviderAuthFuture {
         let provider_row = provider.clone();
         let agent_dir = self.agent_dir.clone();
@@ -264,8 +231,6 @@ impl ProviderAuthCommands for ProviderAuth {
         })
     }
 
-    /// The panel-driven flows (the MCP OAuth login, the Prime Inference login):
-    /// the flow drives the inline auth panel and never touches the terminal.
     fn login_on_panel(
         &self,
         provider: &ProviderRow,
@@ -275,8 +240,6 @@ impl ProviderAuthCommands for ProviderAuth {
         let cwd = self.cwd.clone();
         let agent_dir = self.agent_dir.clone();
         Box::pin(async move {
-            // The panel round-trips stay off the async workers (a prompt's answer arrives from the
-            // TUI loop's thread).
             tokio::task::spawn_blocking(move || {
                 login_blocking_on_panel(&provider_row, cwd, agent_dir, panel)
             })
@@ -285,13 +248,9 @@ impl ProviderAuthCommands for ProviderAuth {
         })
     }
 
-    /// The ban-risk warning (#2645) for an active Anthropic subscription auth, for the session
-    /// surface to show once per run.
     fn anthropic_subscription_warning(&self) -> ProviderWarningFuture {
         let provider = self.clone();
         Box::pin(async move {
-            // The lookup is warning-only, so a hung `!command` credential must not
-            // pin the session surface: TS caps command execution at 10s.
             let lookup = tokio::task::spawn_blocking(move || {
                 provider.anthropic_subscription_warning_blocking()
             });
@@ -302,7 +261,6 @@ impl ProviderAuthCommands for ProviderAuth {
         })
     }
 
-    /// The message matches the credential's type; a missing credential is a no-op notice.
     fn logout(&self, provider: &ProviderRow) -> ProviderAuthFuture {
         let provider_row = provider.clone();
         let agent_dir = self.agent_dir.clone();
@@ -315,18 +273,11 @@ impl ProviderAuthCommands for ProviderAuth {
 }
 
 impl ProviderAuth {
-    /// The login row build (blocking: the auth store and MCP manager
-    /// locks must stay off the async workers). The operator's 2026-09-24
-    /// directive keeps `/login` providers only: the service rows (the MCP
-    /// OAuth integrations, the web-search credential) live on the `/mcp`
-    /// view instead.
     fn login_rows_blocking(self) -> Vec<ProviderRow> {
         let provider = self;
         {
             let mut rows: Vec<ProviderRow> = Vec::new();
 
-            // The subscription OAuth rows: every flow is ported, and the logins run through the
-            // panel.
             for (id, name) in SUBSCRIPTION_PROVIDERS {
                 let (credential, status) = provider.credential_status(id);
                 rows.push(ProviderRow {
@@ -340,7 +291,6 @@ impl ProviderAuth {
                 });
             }
 
-            // The API-key model providers.
             let registry = ModelRegistry::create(
                 provider.auth_storage(),
                 provider.agent_dir.join("models.json"),
@@ -362,7 +312,6 @@ impl ProviderAuth {
                     continue;
                 }
                 let (credential, status) = provider.credential_status(&provider_id);
-                // Prime Inference logs in through the Prime flow, not a pasted key.
                 let flow = if provider_id == PRIME_INFERENCE_PROVIDER_ID {
                     AuthFlow::TerminalFlow
                 } else {
@@ -379,8 +328,6 @@ impl ProviderAuth {
                 });
             }
 
-            // Configured first, prime-inference first among them, then oauth before api key by
-            // name.
             rows.sort_by(|a, b| {
                 let configured = |row: &ProviderRow| {
                     matches!(
@@ -403,7 +350,6 @@ impl ProviderAuth {
         }
     }
 
-    /// The logout row build.
     fn logout_rows_blocking(self) -> Vec<ProviderRow> {
         let auth = self.auth_storage();
         let mut rows: Vec<ProviderRow> = Vec::new();
@@ -440,8 +386,6 @@ impl ProviderAuth {
                     label: "configured".to_string(),
                 }),
                 flow: AuthFlow::TerminalFlow,
-                // The stored-credential rows exist because the credential is there; credential
-                // removal always runs.
                 configured: true,
                 available: true,
             });
@@ -451,8 +395,6 @@ impl ProviderAuth {
     }
 }
 
-/// The login flow body for the panel-prompted key store; panel-driven rows route
-/// to [`login_blocking_on_panel`], and an OAuth row reaching it cancels silently.
 fn login_blocking(
     provider_row: &ProviderRow,
     agent_dir: &Path,
@@ -485,8 +427,6 @@ fn login_blocking(
     ))
 }
 
-/// The login flow body for the panel-driven rows: the flow awaits its transport
-/// AND the panel's prompt/picker replies.
 fn login_blocking_on_panel(
     provider_row: &ProviderRow,
     cwd: PathBuf,
@@ -514,7 +454,6 @@ fn login_blocking_on_panel(
             ProviderAuthOutcome::Status(outcome)
         };
     }
-    // The Prime Inference login.
     if provider_row.id == PRIME_INFERENCE_PROVIDER_ID {
         return tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -544,7 +483,6 @@ fn login_blocking_on_panel(
                 },
             );
     }
-    // The Codex Subscription login.
     if provider_row.id == pa_core::auth::OPENAI_CODEX_PROVIDER_ID {
         return tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -568,7 +506,6 @@ fn login_blocking_on_panel(
                 },
             );
     }
-    // The Anthropic (Claude Pro/Max) login.
     if provider_row.id == pa_core::auth::ANTHROPIC_PROVIDER_ID {
         return tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -593,7 +530,6 @@ fn login_blocking_on_panel(
                 },
             );
     }
-    // The GitHub Copilot login.
     if provider_row.id == pa_core::auth::GITHUB_COPILOT_PROVIDER_ID {
         return tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -618,7 +554,6 @@ fn login_blocking_on_panel(
                 },
             );
     }
-    // The xAI (Grok) login.
     if provider_row.id == pa_core::auth::XAI_PROVIDER_ID {
         return tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -643,7 +578,6 @@ fn login_blocking_on_panel(
                 },
             );
     }
-    // Any other row answers the silent cancel.
     ProviderAuthOutcome::Cancelled
 }
 

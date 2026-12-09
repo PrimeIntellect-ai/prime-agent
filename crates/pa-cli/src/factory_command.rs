@@ -12,7 +12,6 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 
-/// The parsed `prime-agent factory` invocation.
 #[derive(Debug, PartialEq, Eq)]
 enum FactoryCommand {
     List {
@@ -42,7 +41,6 @@ enum FactoryCommand {
     },
 }
 
-/// Parse the subcommand and its flags; `Err` carries a usage hint.
 fn parse_factory_command(args: &[String]) -> Result<FactoryCommand, String> {
     let children: Vec<&str> = crate::command_registry::get_child_command_specs(&["factory"])
         .into_iter()
@@ -148,7 +146,6 @@ fn parse_factory_command(args: &[String]) -> Result<FactoryCommand, String> {
     }
 }
 
-/// Run the `factory` command; returns the process exit code.
 pub fn run_factory_command(args: &[String]) -> i32 {
     let command = match parse_factory_command(args) {
         Ok(command) => command,
@@ -214,7 +211,6 @@ fn run_convert(source: &str, out: &str, json: bool) -> i32 {
     }
 }
 
-/// `factory list`: library contents with descriptions.
 fn run_list(json: bool) -> i32 {
     let library = library();
     for warning in &library.warnings {

@@ -1,11 +1,5 @@
-//! The selection under roster churn: session-following spawns, no-op
-//! re-pushes, and the list window that keeps the selection visible.
-
 use super::*;
 
-/// A multi-session roster for the selection-persistence probes: six
-/// idle top-level sessions with distinct activity stamps (newest
-/// first, matching the Idle section's recency sort).
 fn churn_roster() -> Vec<serde_json::Value> {
     (1..=6)
         .map(|n| {
@@ -27,9 +21,6 @@ fn churn_roster() -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// Kevin's dogfood symptom (2026-09-21): arrowing down while the roster churns must keep the
-/// selection on the same SESSION, and the window showing it. The selection is session-keyed,
-/// so the render window follows the session instead of snapping back to the top.
 #[test]
 fn selection_follows_the_session_through_spawn_churn() {
     let roster = churn_roster();
@@ -68,8 +59,6 @@ fn selection_follows_the_session_through_spawn_churn() {
     assert_eq!(mode.rows[mode.selected].title, "session 4");
 }
 
-/// An idle roster re-push (same sessions, same states) is a no-op — the rebuild must not
-/// touch the selection at all (same row, same index, same identity).
 #[test]
 fn selection_untouched_by_noop_roster_updates() {
     let roster = churn_roster();
@@ -88,8 +77,6 @@ fn selection_untouched_by_noop_roster_updates() {
     assert_eq!(mode.selected_key, key);
 }
 
-/// The selected session left the roster (archived away, no saved row): it keeps the bounded
-/// current index — never a reset to the top of the list.
 #[test]
 fn selected_session_gone_keeps_the_bounded_position() {
     let roster = churn_roster();
@@ -108,8 +95,6 @@ fn selected_session_gone_keeps_the_bounded_position() {
     assert_eq!(mode.rows[mode.selected].title, "session 5");
 }
 
-/// Viewport parity: the list window centers on the selected row and clips the overflow behind
-/// ellipses, so arrowing below the fold keeps the selection visible.
 #[test]
 fn list_window_follows_the_selection_below_the_fold() {
     let roster: Vec<serde_json::Value> = (1..=12)
@@ -157,8 +142,6 @@ fn list_window_follows_the_selection_below_the_fold() {
     );
     assert!(!texts.iter().any(|t| t.contains("session 7")));
     assert_ne!(texts.last().map(|t| t.trim()), Some("..."));
-    // The selected row carries the ONE shared selection style (the operator's 2026-09-29
-    // one-color ruling: `Theme::selection_row_style`, one constant).
     let selected_line = mode.render_list(120, 8, 0);
     let band = mode.theme.selection_row_style();
     let painted = selected_line

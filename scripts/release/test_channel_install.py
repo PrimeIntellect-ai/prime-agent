@@ -1,9 +1,4 @@
 #!/usr/bin/env python3
-"""Exercise the current curl installer and reinstall against a local channel.
-
-Uses the real candidate executable and installer; no provider requests are made.
-The installer's normal Python/kernel bootstrap may access package registries.
-"""
 from __future__ import annotations
 
 import argparse

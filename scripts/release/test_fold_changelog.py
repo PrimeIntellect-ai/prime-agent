@@ -1,16 +1,4 @@
 #!/usr/bin/env python3
-"""Test battery for the changelog fold (RELEASE-FLOW-PROPOSAL.md §8).
-
-The fold is the release-PR's changelog half: it merges the workspace-level
-`.changes/*.md` fragments into the root CHANGELOG.md section for a version
-and consumes the fragments it folded. This battery pins the fold's
-contracts on synthetic git repositories, with the security case first: a
-fragment NAME is data, never a git pathspec - a file literally named
-`:(top,glob)*.md` must fold its content without ever making a root-level
-markdown file (README.md, CHANGELOG.md itself) a deletion candidate.
-
-Run: python3 scripts/release/test_fold_changelog.py  (or: make fold-gates)
-"""
 
 from __future__ import annotations
 
@@ -29,8 +17,6 @@ FOLD = SCRIPTS_DIR / "fold_changelog.py"
 
 
 class FoldTestCase(unittest.TestCase):
-    """A synthetic repository per test (the fold reads fragment add-dates
-    and consumes fragments through git, so the fixtures must be real)."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -61,8 +47,6 @@ class FoldTestCase(unittest.TestCase):
         return result
 
     def fragment(self, name, content, commit=True):
-        # The fold's git rm prunes an emptied .changes directory; recreating
-        # it keeps multi-fold fixtures working.
         self.changes.mkdir(exist_ok=True)
         path = self.changes / name
         path.write_text(content)
@@ -72,14 +56,8 @@ class FoldTestCase(unittest.TestCase):
 
 
 class ThePathspecSecurityCase(FoldTestCase):
-    """A fragment name is data: root markdown files are never deletion
-    candidates, whatever a fragment is called."""
 
     def test_a_pathspec_magic_named_fragment_never_touches_root_markdown(self):
-        # The adversarial name: git parses it as pathspec magic that would
-        # glob-match every ROOT *.md (README.md, CHANGELOG.md itself) and
-        # stage their deletion. The fold must consume the file by its
-        # literal name only.
         readme = self.root / "README.md"
         readme.write_text("# the project readme\n")
         note = self.root / "NOTES.md"
@@ -103,8 +81,6 @@ class ThePathspecSecurityCase(FoldTestCase):
         self.assertFalse((self.changes / ":(top,glob)*.md").exists())
 
     def test_a_glob_named_fragment_does_not_consume_its_siblings(self):
-        # A file literally named `*.md` must not glob its directory either:
-        # the empty (skipped, never consumed) sibling survives it.
         self.fragment("*.md", "- the glob-named fragment\n")
         self.fragment("skipped.md", "", commit=False)
         self.commit("all fragments")

@@ -1,6 +1,3 @@
-// large_futures: stack futures on hot paths by design. too_many_lines:
-// style gate only. Casts: 64-bit targets; narrowing sits at bounded
-// OS/protocol boundaries.
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -10,12 +7,6 @@
     clippy::cast_precision_loss
 )]
 
-//! End-to-end ACP-mode verification: the real binary serves the ACP
-//! JSON-RPC surface over stdio on the daemon-attached transport (a
-//! sandboxed supervisor hosting a scripted faux worker), and the emitted
-//! frames are checked against the TS capture corpus
-//! (`crates/pa-daemon/testdata/acp`).
-
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
@@ -23,29 +14,17 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-/// The child plus the tempdir it runs in.
 struct AcpChild {
     child: Child,
-    /// `None` once [`AcpChild::close_stdin`] sent EOF.
     stdin: Option<std::process::ChildStdin>,
     lines: Receiver<String>,
     next_id: u64,
-    /// Held (never read) so the child's cwd directory outlives the process:
-    /// dropping the tempdir deletes it and the child's `current_dir` fails.
-    /// `None` for a second child sharing another child's home.
     _home: Option<tempfile::TempDir>,
     spawn_stderr: Option<std::process::ChildStderr>,
-    /// The sandboxed supervisor socket the child spawned: the drop shuts
-    /// the supervisor down with it (a killed child must not leak the
-    /// supervisor into later test binaries).
     socket: std::path::PathBuf,
 }
 
 impl AcpChild {
-    /// Wire one spawned process into the reader thread and the handle:
-    /// the tempdir is held on the struct so the child's cwd directory
-    /// outlives the process, and the supervisor socket is the one the
-    /// drop shuts down.
     fn wrap(
         mut child: std::process::Child,
         home: Option<tempfile::TempDir>,
@@ -79,11 +58,6 @@ impl AcpChild {
         }
     }
 
-    /// The daemon-attached transport: the child spawns its own sandboxed
-    /// supervisor on `<home>/daemon.sock` and hosts the scripted worker
-    /// through the `PRIME_AGENT_FAUX_SCRIPT` create-config seam;
-    /// the drop shuts the supervisor down. The socket sits on the struct
-    /// for tests that speak raw daemon commands alongside the ACP frames.
     fn spawn(args: &[&str], script: &serde_json::Value) -> AcpChild {
         let home = tempfile::TempDir::new().unwrap();
         let socket = home.path().join("daemon.sock");
@@ -94,8 +68,6 @@ impl AcpChild {
         Self::wrap(child, Some(home), socket)
     }
 
-    /// The daemon-attached lane whose worker's kernel runs the given
-    /// interpreter (the env flows ACP -> supervisor -> worker).
     fn spawn_with_kernel(
         args: &[&str],
         script: &serde_json::Value,
@@ -111,11 +83,6 @@ impl AcpChild {
         Self::wrap(child, Some(home), socket)
     }
 
-    /// The daemon-attached lane whose `rlm.spawn` children are scripted:
-    /// `<home>/child-script.json` rides the `PRIME_AGENT_FAUX_CHILD_SCRIPT`
-    /// create-config seam (the worker already consumes the key), and the
-    /// parent worker's kernel runs the given interpreter (the env flows
-    /// ACP -> supervisor -> worker).
     fn spawn_with_child_script(
         args: &[&str],
         script: &serde_json::Value,
@@ -143,7 +110,6 @@ impl AcpChild {
         stdin.flush().unwrap();
     }
 
-    /// Send EOF: the client disconnects.
     fn close_stdin(&mut self) {
         self.stdin = None;
     }
@@ -159,8 +125,6 @@ impl AcpChild {
         self.send(&json!({ "jsonrpc": "2.0", "method": method, "params": params }));
     }
 
-    /// Read frames until the request `id` answers; returns the answer with the notifications seen
-    /// before it, in order.
     fn wait_response(&mut self, id: u64, timeout: Duration) -> (Value, Vec<Value>) {
         let deadline = Instant::now() + timeout;
         let mut notifications = Vec::new();
@@ -190,8 +154,6 @@ impl AcpChild {
         }
     }
 
-    /// Read frames until one matches — the predicate readiness signal,
-    /// never a timer. The frames before it are dropped.
     fn wait_frame(
         &mut self,
         timeout: Duration,
@@ -215,9 +177,6 @@ impl AcpChild {
         }
     }
 
-    /// Read frames until one `sessionUpdate` of `kind` arrives — the
-    /// observed-event readiness signal, never a timer. The frames
-    /// before it are dropped.
     fn wait_update(&mut self, kind: &str, timeout: Duration) {
         self.wait_frame(timeout, |frame| {
             frame["params"]["update"]["sessionUpdate"] == kind
@@ -225,11 +184,6 @@ impl AcpChild {
     }
 }
 
-/// The daemon-attached child's command on `home` and `socket`: the
-/// supervisor-lost exit (TS `exitIfSupervisorOrphanedForTooLong`) runs on
-/// a short window (the env flows child -> supervisor -> worker) instead
-/// of the 5-minute default, and the worker script is
-/// `<home>/worker-script.json`.
 fn daemon_attached_command(
     home: &std::path::Path,
     socket: &std::path::Path,
@@ -253,7 +207,6 @@ fn daemon_attached_command(
     command
 }
 
-/// The sandbox's single worker descriptor.
 fn worker_descriptor(home: &std::path::Path) -> Value {
     std::fs::read_dir(home.join(".prime/agent/daemon-workers"))
         .expect("descriptor instances")
@@ -296,10 +249,6 @@ fn initialize_params() -> Value {
 
 const TIMEOUT: Duration = Duration::from_mins(1);
 
-/// Assert a settled turn's stop reason, printing the whole response
-/// envelope on mismatch: an `internal_error`'s failure text (the
-/// `prime-agent turn failed: <failure>` message) is otherwise lost — the
-/// `stopReason: null` arms of `assert_eq!` show only the null.
 fn assert_end_turn(response: &Value) {
     assert_eq!(
         response["result"]["stopReason"], "end_turn",
@@ -307,8 +256,6 @@ fn assert_end_turn(response: &Value) {
     );
 }
 
-/// The TS initialize response shape (capture `ts-happy_path.jsonl`), with the
-/// version and sessionId-class fields normalized as volatile.
 #[test]
 fn acp_initialize_matches_the_ts_golden() {
     let script = json!({ "responses": ["unused"] });
@@ -369,7 +316,6 @@ fn acp_prompt_stream_completion_envelope_and_stop_reason_match_ts() {
     );
     let (prompt_response, updates) = client.wait_response(prompt, TIMEOUT);
 
-    // Frame shape sequence from ts-happy_path.jsonl; the faux provider emits its text in one chunk.
     let mut shapes = Vec::new();
     for update in &updates {
         let body = &update["params"]["update"];
@@ -483,8 +429,6 @@ fn acp_cwd_mismatch_is_reported_not_adopted() {
     let (new_response, _) = client.wait_response(new, TIMEOUT);
     let meta = &new_response["result"]["_meta"]["ai.primeintellect.prime-agent"]["cwd"];
     assert_eq!(meta["requested"], "/tmp");
-    // The actual cwd is the temp dir the client runs in; only the mismatch shape is asserted here
-    // (the value is tempdir-random).
     assert!(meta["actual"]
         .as_str()
         .is_some_and(|actual| actual.starts_with(std::path::MAIN_SEPARATOR)));
@@ -497,7 +441,6 @@ fn acp_error_shapes_match_the_ts_goldens() {
     let init = client.request("initialize", &initialize_params());
     let _ = client.wait_response(init, TIMEOUT);
 
-    // Unknown session (ts-errors.jsonl).
     let prompt = client.request(
         "session/prompt",
         &json!({ "sessionId": "bogus-session", "prompt": [{ "type": "text", "text": "hi" }] }),
@@ -524,7 +467,6 @@ fn acp_error_shapes_match_the_ts_goldens() {
         .unwrap()
         .to_string();
 
-    // A second session/new on a live connection (ts-errors.jsonl).
     let again = client.request("session/new", &json!({ "mcpServers": [] }));
     let (response, _) = client.wait_response(again, TIMEOUT);
     assert_eq!(response["error"]["code"], -32603);
@@ -533,7 +475,6 @@ fn acp_error_shapes_match_the_ts_goldens() {
         "prime-agent ACP mode hosts one session per connection; start another prime-agent process for a second session"
     );
 
-    // Unknown method (ts-errors.jsonl).
     let unknown = client.request("unknown/method", &json!({}));
     let (response, _) = client.wait_response(unknown, TIMEOUT);
     assert_eq!(response["error"]["code"], -32601);
@@ -734,15 +675,12 @@ fn acp_mcp_admission_rejects_invalid_params_with_the_ts_reasons() {
 
 #[test]
 fn acp_mcp_schema_invalid_entries_are_dropped_like_the_sdk() {
-    // The SDK zod filter (`vecSkipError(zMcpServer)`) silently drops entries
-    // that miss required fields; admission succeeds with the surviving list.
     let script = json!({ "responses": ["unused"] });
     let mut client = AcpChild::spawn(&["--mode", "acp", "--no-session"], &script);
     let init = client.request("initialize", &initialize_params());
     let _ = client.wait_response(init, TIMEOUT);
     let new = client.request(
         "session/new",
-        // No `env` (required), invalid env item, http without headers.
         &json!({ "mcpServers": [
             { "name": "no-env", "type": "stdio", "command": "cat", "args": [] },
             { "name": "bad-item", "type": "stdio", "command": "cat", "args": [], "env": [{"name": 1, "value": "x"}] },
@@ -891,9 +829,6 @@ fn acp_mode_daemon_unreachable_exits_1_without_fallback() {
 
 #[test]
 fn acp_daemon_attached_cancels_mid_turn() {
-    // A scripted worker with a slow turn: the cancel lands while the
-    // turn runs, and the prompt resolves `{stopReason: "cancelled"}`
-    // with no boundary frames — the TS daemon-attached cancel shape.
     let mut client = AcpChild::spawn(
         &["--mode", "acp", "--no-session"],
         &json!({ "responses": [{ "text": "a slow answer", "delayMs": 8000 }] }),
@@ -925,8 +860,6 @@ fn acp_daemon_attached_cancels_mid_turn() {
 
 #[test]
 fn acp_daemon_attached_overlapping_prompt_is_refused() {
-    // A second prompt while the first runs is refused; the running turn
-    // is untouched and the next prompt after its settle runs.
     let mut client = AcpChild::spawn(
         &["--mode", "acp", "--no-session"],
         &json!({ "engine": "faux", "tokensPerSecond": 2, "responses": [
@@ -946,7 +879,6 @@ fn acp_daemon_attached_overlapping_prompt_is_refused() {
         "session/prompt",
         &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "a slow question" }] }),
     );
-    // Readiness is the turn's own first streamed chunk, not a timer.
     client.wait_update("agent_message_chunk", TIMEOUT);
     let second = client.request(
         "session/prompt",
@@ -1022,7 +954,6 @@ fn acp_daemon_attached_close_mid_turn_answers_cancelled() {
     assert_eq!(close_response["result"], json!({}));
 }
 
-/// `initialize` + `session/new` on a daemon-attached child; the ACP session id.
 fn initialize_and_new_session(client: &mut AcpChild) -> String {
     let init = client.request("initialize", &initialize_params());
     let _ = client.wait_response(init, TIMEOUT);
@@ -1051,7 +982,6 @@ fn assert_prompt_ends_turn(client: &mut AcpChild, session_id: &str, text: &str) 
     updates
 }
 
-/// The supervisor's live sessions (`list`).
 fn live_sessions(socket: &std::path::Path) -> Vec<Value> {
     let list = daemon_request(
         socket,
@@ -1101,8 +1031,6 @@ fn wait_live_session(socket: &std::path::Path) -> Value {
 
 #[test]
 fn acp_daemon_attached_default_session_persists_and_resumes() {
-    // Without --no-session the daemon session is saved and resident: it
-    // survives the client's EOF, and --resume binds the same live worker.
     let home = tempfile::TempDir::new().unwrap();
     let home_path = home.path().to_path_buf();
     let socket = home_path.join("daemon.sock");
@@ -1152,8 +1080,6 @@ fn acp_daemon_attached_default_session_persists_and_resumes() {
     );
     assert_eq!(sessions[0]["activeSessionId"], active_session_id);
 
-    // A relative `--resume` selector resolves against the CLI's working
-    // directory: the agent dir here, not the stored session cwd.
     let file_name = std::path::Path::new(&session_file)
         .file_name()
         .and_then(std::ffi::OsStr::to_str)
@@ -1190,9 +1116,6 @@ fn acp_daemon_attached_default_session_persists_and_resumes() {
 
 #[test]
 fn acp_session_load_refused_by_a_busy_worker_keeps_the_startup_binding() {
-    // Loading a session another client is mid-turn on, with an MCP server,
-    // fails at the worker's busy MCP replace; the connection keeps its own
-    // startup session instead of rebinding to the loaded one.
     let home = tempfile::TempDir::new().unwrap();
     let home_path = home.path().to_path_buf();
     let socket = home_path.join("daemon.sock");
@@ -1239,10 +1162,6 @@ fn acp_session_load_refused_by_a_busy_worker_keeps_the_startup_binding() {
 
 #[test]
 fn acp_session_list_and_load_restore_a_saved_session_in_a_new_process() {
-    // The first process's resident session is listed by its prime-agent
-    // session id and loads in a second process: the conversation replays
-    // before the load response, and the next prompt runs on the same live
-    // worker (the script's second answer).
     let home = tempfile::TempDir::new().unwrap();
     let home_path = home.path().to_path_buf();
     let socket = home_path.join("daemon.sock");
@@ -1284,8 +1203,6 @@ fn acp_session_list_and_load_restore_a_saved_session_in_a_new_process() {
     );
     assert_eq!(row["title"], "Name a river.");
 
-    // A load that fails (an invalid MCP server) keeps the startup binding:
-    // the next session/new hosts the startup session, not the saved one.
     let bad_load = second.request(
         "session/load",
         &json!({ "sessionId": session_id, "cwd": cwd, "mcpServers": [
@@ -1394,9 +1311,6 @@ fn acp_daemon_attached_resident_eof_mid_turn_cancels_the_prompt() {
     );
 }
 
-/// EOF while `session/new` is still running: the reader awaits the
-/// handler before it reads further, so the teardown at EOF releases the
-/// session it installs and the process exits.
 #[test]
 fn acp_daemon_attached_eof_during_session_new_exits() {
     let mut client = AcpChild::spawn(
@@ -1443,14 +1357,12 @@ fn acp_daemon_attached_close_keeps_the_worker_and_new_rebinds_it() {
     assert_eq!(sessions[0]["activeSessionId"], active_session_id);
 
     let second = new_session(&mut client);
-    // The ACP session id is the daemon session's prime-agent session id.
     assert_eq!(second, first);
     let updates = assert_prompt_ends_turn(&mut client, &second, "Name a mountain.");
     let chunk = updates
         .iter()
         .find(|update| update["params"]["update"]["sessionUpdate"] == "agent_message_chunk")
         .expect("a message chunk");
-    // The event mapping restarts with the session, like TS.
     assert_eq!(
         chunk["params"]["update"]["messageId"],
         "prime-agent-assistant-1"
@@ -1465,9 +1377,6 @@ fn acp_daemon_attached_close_keeps_the_worker_and_new_rebinds_it() {
 
 #[test]
 fn acp_daemon_attached_prompt_and_steering_during_cancel_are_refused() {
-    // A prompt behind a cancel is refused while the stop runs, and the
-    // cancelled response comes after the stop, so a resend right after it
-    // runs.
     let mut client = AcpChild::spawn(
         &["--mode", "acp", "--no-session"],
         &json!({ "engine": "faux", "tokensPerSecond": 2, "responses": [
@@ -1525,8 +1434,6 @@ fn acp_daemon_attached_prompt_and_steering_during_cancel_are_refused() {
         first_response["result"]["stopReason"], "cancelled",
         "the cancel settles the running turn: {first_response}"
     );
-    // The resend also resumes the queued-input admission the cancel
-    // suspended (TS sends `followUp` + `queueIfBusy: true`).
     let third = client.request(
         "session/prompt",
         &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "the resend" }] }),
@@ -1548,8 +1455,6 @@ fn acp_daemon_attached_prompt_and_steering_during_cancel_are_refused() {
 
 #[test]
 fn acp_daemon_attached_failed_turn_publishes_only_the_error_boundary() {
-    // A failed turn (here: the empty-prompt rejection) publishes one
-    // error boundary and no terminal-quiescence update (TS settle catch).
     let mut client = AcpChild::spawn(
         &["--mode", "acp", "--no-session"],
         &json!({ "engine": "faux", "responses": [] }),
@@ -1611,14 +1516,6 @@ fn acp_daemon_attached_failed_turn_publishes_only_the_error_boundary() {
 
 #[test]
 fn acp_failed_prompt_error_data_classifies_the_transport_failure() {
-    // A provider connection failure fails the turn: the ACP error data
-    // carries the nano-rlm #200 contract — `kind: "model_transport"` (the
-    // one retryable class), the fine #2117 `category` alongside — so a
-    // host separates retryable model transport from harness bugs without
-    // parsing the details text. `repeatLastResponse` keeps every
-    // auto-retry attempt failing with the same connection-reset
-    // disclosure, so the settled turn error is the scripted transport
-    // failure.
     let mut client = AcpChild::spawn(
         &["--mode", "acp", "--no-session"],
         &json!({
@@ -1669,11 +1566,6 @@ fn acp_failed_prompt_error_data_classifies_the_transport_failure() {
 
 #[test]
 fn acp_failed_prompt_error_data_marks_provider_failures_not_retryable() {
-    // The other half of the #200 contract: a 401 classifies as
-    // `authentication` and is never marked retryable — the boundary's
-    // `retryable` covers only the model connection family, not the
-    // auto-retry policy's verdicts (a host retry is a fresh prompt, not
-    // an idempotent replay).
     let mut client = AcpChild::spawn(
         &["--mode", "acp", "--no-session"],
         &json!({
@@ -1725,10 +1617,6 @@ fn acp_failed_prompt_error_data_marks_provider_failures_not_retryable() {
 #[cfg(unix)]
 #[test]
 fn acp_daemon_attached_supervisor_loss_fails_the_prompt() {
-    // The supervisor dies while a prompt is in flight: the pending
-    // request must fail fast with an error response, never hang, because
-    // the link close is the turn's liveness bound (turn-long requests
-    // carry no timer).
     let mut client = AcpChild::spawn(
         &["--mode", "acp", "--no-session"],
         &json!({ "engine": "faux", "tokensPerSecond": 2, "responses": [
@@ -1748,12 +1636,7 @@ fn acp_daemon_attached_supervisor_loss_fails_the_prompt() {
         "session/prompt",
         &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "a slow question" }] }),
     );
-    // Readiness is the turn's own first streamed chunk: the prompt is
-    // provably in flight before the supervisor goes away.
     client.wait_update("agent_message_chunk", TIMEOUT);
-    // Crash the supervisor (no graceful drain, so the in-flight response
-    // can never arrive). Its pid comes from the hello frame every new
-    // connection receives.
     let probe = pa_types::platform::transport::connect_blocking(&socket).expect("daemon socket");
     let reader = probe.try_clone_box().expect("daemon socket clone");
     let _ = reader.set_read_timeout(Duration::from_mins(2));
@@ -1779,11 +1662,6 @@ fn acp_daemon_attached_supervisor_loss_fails_the_prompt() {
             "message": "Internal error",
             "data": {
                 "details": "the daemon connection closed mid-request",
-                // The lost supervisor link is classified like every other
-                // failed-prompt arm: typed data a host can distinguish
-                // from an untyped error, and never retryable — the turn's
-                // outcome is unknown, so a host retry may re-run
-                // side-effecting tools.
                 "kind": "other",
                 "category": "other",
                 "retryable": false,
@@ -1808,7 +1686,6 @@ fn acp_daemon_attached_image_only_prompt_reaches_the_session() {
         .as_str()
         .unwrap()
         .to_string();
-    // 1x1 PNG
     let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
     let prompt = client.request(
         "session/prompt",
@@ -1824,8 +1701,6 @@ fn acp_daemon_attached_image_only_prompt_reaches_the_session() {
         prompt_response["result"]["stopReason"], "end_turn",
         "an image-only prompt runs a turn: {prompt_response}"
     );
-    // The stored user row carries the image: an empty text block first,
-    // then the images (TS `_buildPromptContent`).
     let list = daemon_request(&socket, "img-list", &json!({ "type": "list" }));
     let active_session_id = &list["data"]["sessions"][0]["activeSessionId"];
     let messages = daemon_request(
@@ -1951,8 +1826,6 @@ fn acp_steering_reaches_the_running_turn_before_the_prompt_answers() {
     );
 }
 
-/// Stop the sandboxed supervisor a test spawned (the shared-daemon
-/// product behavior leaves it running; a test owns its sandbox).
 fn shutdown_sandboxed_daemon(socket: &std::path::Path) {
     use std::io::Write as _;
     let Ok(mut stream) = pa_types::platform::transport::connect_blocking(socket) else {
@@ -1964,15 +1837,11 @@ fn shutdown_sandboxed_daemon(socket: &std::path::Path) {
         );
     let _ = stream.write_all(frame.as_bytes());
     let _ = stream.flush();
-    // The supervisor exits after the shutdown response.
     std::thread::sleep(Duration::from_millis(300));
 }
 
 #[test]
 fn acp_compact_command_publishes_the_compaction_meta_and_end_turn() {
-    // The faux session is short, so `/compact` skips (TS
-    // `CompactionSkippedError`): the observable parity is the
-    // `compaction: {}` namespaced update and the normal end_turn response.
     let script = json!({ "engine": "faux", "responses": ["one answer"] });
     let mut client = AcpChild::spawn(&["--mode", "acp", "--no-session"], &script);
     let init = client.request("initialize", &initialize_params());
@@ -2015,14 +1884,6 @@ fn acp_compact_command_publishes_the_compaction_meta_and_end_turn() {
 
 #[test]
 fn acp_goal_command_publishes_goal_meta_and_runs_the_continuation() {
-    // `/goal` start schedules its continuation as the turn's model segment:
-    // the goal meta frame precedes the streamed answer, and the usage
-    // accounting publishes a second goal frame after the message settles.
-    // The tiny budget bounds the goal loop the worker turn loop
-    // hosts (TS parity: the continuation loop runs inside the same
-    // session/prompt request): the crossing turn's budget-limit steer is
-    // the second model segment, and the budget_limited goal settles the
-    // prompt with end_turn instead of looping forever.
     let script = json!({ "engine": "faux", "responses": ["GOAL-PROGRESS", "WRAP-UP"] });
     let mut client = AcpChild::spawn(&["--mode", "acp", "--no-session"], &script);
     let init = client.request("initialize", &initialize_params());
@@ -2054,15 +1915,11 @@ fn acp_goal_command_publishes_goal_meta_and_runs_the_continuation() {
     assert_eq!(first["objective"], "reply with exactly: GOAL-PROGRESS");
     assert_eq!(first["tokenBudget"], 5);
     assert_eq!(first["tokensUsed"], 0);
-    // The tiny budget crosses at the first turn, so the goal is budget_limited before the wrap-up
-    // steer segment runs.
     assert!(goal_frames.len() >= 2, "goal frames: {goal_frames:?}");
     let second =
         &goal_frames[1]["params"]["update"]["_meta"]["ai.primeintellect.prime-agent"]["goal"];
     assert_eq!(second["status"], "budget_limited");
     assert!(second["tokensUsed"].as_u64().unwrap_or(0) > 0);
-    // The steer's streamed answer is the second scripted response; the faux
-    // pacing may split it into chunks, so the joined text carries the contract.
     let streamed: String = updates
         .iter()
         .filter_map(|update| update["params"]["update"]["content"]["text"].as_str())
@@ -2127,8 +1984,6 @@ fn acp_autonomous_token_limit_maps_to_max_tokens_stop_reason() {
 
 #[test]
 fn acp_autonomous_disabled_reports_end_turn_without_accounting() {
-    // Without autonomous flags the completion envelope carries no autonomous
-    // meta and the stop reason is end_turn.
     let script = json!({ "engine": "faux", "responses": ["an answer"] });
     let mut client = AcpChild::spawn(&["--mode", "acp", "--no-session"], &script);
     let init = client.request("initialize", &initialize_params());
@@ -2158,12 +2013,6 @@ fn acp_autonomous_disabled_reports_end_turn_without_accounting() {
 
 #[test]
 fn acp_truncated_final_response_maps_to_max_tokens_stop_reason() {
-    // Issue #3363: a turn whose final assistant message stopped at the
-    // provider's output-token cap settles in one model call (no retry, no
-    // -32603 error) and resolves with max_tokens, not end_turn; and the
-    // stop reason is per-turn — the following /compact prompt runs no model
-    // call (the faux session is short, so it skips), so it must not inherit
-    // the truncated turn's length.
     let script = json!({
         "engine": "faux",
         "responses": [
@@ -2211,7 +2060,6 @@ fn acp_truncated_final_response_maps_to_max_tokens_stop_reason() {
 
 #[test]
 fn acp_silent_final_response_is_retried_before_the_turn_ends() {
-    // A thinking-only clean stop is not an answer: the retry's reply is.
     let script = json!({
         "engine": "faux",
         "responses": [
@@ -2245,10 +2093,6 @@ fn acp_silent_final_response_is_retried_before_the_turn_ends() {
 
 #[test]
 fn acp_daemon_attached_reports_autonomous_accounting_and_limit_stop_reason() {
-    // An autonomous run with --max-turns 1: the completion envelope carries
-    // the _meta.autonomous accounting (TS waitForHeadlessCompletion), the
-    // quiescence observation counts the remaining continuations, and the
-    // turn limit surfaces as max_turn_requests (TS acpStopReason).
     let mut client = AcpChild::spawn(
         &["--mode", "acp", "--no-session"],
         &json!({ "engine": "faux", "responses": [
@@ -2277,7 +2121,6 @@ fn acp_daemon_attached_reports_autonomous_accounting_and_limit_stop_reason() {
     );
     let (enable_response, updates) = client.wait_response(enable, Duration::from_mins(2));
     assert_eq!(enable_response["result"]["stopReason"], "end_turn");
-    // The enabled accounting is already visible on the command turn's completion envelope.
     let enabled_meta = updates.iter().find_map(|update| {
         let meta =
             &update["params"]["update"]["_meta"]["ai.primeintellect.prime-agent"]["autonomous"];
@@ -2325,7 +2168,6 @@ fn acp_daemon_attached_reports_autonomous_accounting_and_limit_stop_reason() {
     drop(client);
 }
 
-/// One raw daemon command on a fresh connection (the hello frame is skipped by the id match).
 fn daemon_request(socket: &std::path::Path, id: &str, command: &Value) -> Value {
     use std::io::{BufRead as _, BufReader, Write as _};
     let mut writer =
@@ -2347,7 +2189,6 @@ fn daemon_request(socket: &std::path::Path, id: &str, command: &Value) -> Value 
 
 #[test]
 fn acp_daemon_attached_forwards_cli_session_options() {
-    // Outside the agent dir: only --skill loads it.
     let skill_home = tempfile::TempDir::new().unwrap();
     let skill_dir = skill_home.path().join("argv-skill");
     std::fs::create_dir_all(&skill_dir).unwrap();
@@ -2404,8 +2245,6 @@ fn acp_daemon_attached_forwards_cli_session_options() {
     drop(client);
 }
 
-/// Spawn with compaction settings written into the worker's agent dir
-/// (`<home>/.prime/agent`: the worker inherits the child's HOME).
 fn spawn_with_compaction_settings(
     args: &[&str],
     script: &serde_json::Value,
@@ -2434,8 +2273,6 @@ fn spawn_with_compaction_settings(
     AcpChild::wrap(child, Some(home), socket)
 }
 
-/// The compaction metas among a turn's updates (a ran compaction carries
-/// `tokensBefore`/`summary`, the others the empty payload).
 fn compaction_metas(updates: &[Value]) -> Vec<Value> {
     updates
         .iter()
@@ -2446,8 +2283,6 @@ fn compaction_metas(updates: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-/// A settled turn crossing the reserve headroom compacts at the boundary and publishes the
-/// `compaction` meta (a single-turn skip publishes the empty payload).
 #[test]
 fn acp_threshold_auto_compaction_publishes_the_compaction_meta() {
     let script = json!({
@@ -2514,11 +2349,6 @@ fn acp_threshold_auto_compaction_publishes_the_compaction_meta() {
     assert!(ran["tokensBefore"].as_u64().unwrap() > 0);
 }
 
-/// A settled turn's response implies the next prompt is admissible: the
-/// turn releases the session's single-prompt slot before its reply
-/// leaves, so a client that prompts again the instant it reads the
-/// response is admitted. Twenty back-to-back prompts keep every
-/// settle-to-next-admission window covered.
 #[test]
 fn acp_settled_prompt_immediately_admits_the_next_prompt() {
     let script = json!({
@@ -2553,10 +2383,6 @@ fn acp_settled_prompt_immediately_admits_the_next_prompt() {
     }
 }
 
-/// The overflow arm on the ACP turn path: a provider context-overflow
-/// error runs one compact-and-retry at the boundary and the retried turn
-/// settles the prompt with `end_turn` instead of the error (TS
-/// `_checkCompaction` Case 1, binary level).
 #[test]
 fn acp_overflow_recovery_compacts_and_retries_the_turn() {
     let script = json!({
@@ -2598,10 +2424,6 @@ fn acp_overflow_recovery_compacts_and_retries_the_turn() {
         "nothing fires below the headroom"
     );
 
-    // The overflow probe: the arm compacts once (the summarizer consumed
-    // the third scripted response) and the retried turn recovers. The
-    // daemon path releases the prompt slot before it answers the seed
-    // turn, so the probe cannot bounce off the running-turn guard.
     let prompt = client.request(
         "session/prompt",
         &json!({
@@ -2617,12 +2439,6 @@ fn acp_overflow_recovery_compacts_and_retries_the_turn() {
     assert!(metas[0]["tokensBefore"].as_u64().unwrap() > 0);
 }
 
-/// The byte-size overflow class through the arm end to end: a 413 whose
-/// live body carries `error.type: "invalid_request_error"` (the gateway's
-/// shape for a request over the body-size cap) must run the same
-/// compact-and-retry as a token overflow — the unrecognized shape is the
-/// wedged image-heavy session: a permanent invalid request that replays the
-/// same oversized body forever.
 #[test]
 fn acp_overflow_recovery_recovers_from_the_live_413_body() {
     let script = json!({
@@ -2660,10 +2476,6 @@ fn acp_overflow_recovery_recovers_from_the_live_413_body() {
     let (prompt_response, _) = client.wait_response(prompt, TIMEOUT);
     assert_end_turn(&prompt_response);
 
-    // The live 413 body settles as the overflow arm's input, not a
-    // permanent invalid request: one compaction, the retried turn recovers.
-    // (The seed turn carries mass so the compaction cut leaves history to
-    // summarize; the live body's wording is the only variable.)
     let prompt = client.request(
         "session/prompt",
         &json!({
@@ -2678,9 +2490,6 @@ fn acp_overflow_recovery_recovers_from_the_live_413_body() {
     assert_eq!(metas[0]["summary"], "the summary");
 }
 
-/// The kernel Python with prime-agent-runtime installed; set
-/// `PA_E2E_KERNEL_PYTHON` to point at an explicit interpreter instead.
-/// Without one, the live RLM quiescence lanes below skip (with a note).
 fn kernel_python() -> Option<std::path::PathBuf> {
     if let Some(explicit) = std::env::var_os("PA_E2E_KERNEL_PYTHON") {
         let explicit = std::path::PathBuf::from(explicit);
@@ -2705,21 +2514,14 @@ fn kernel_python() -> Option<std::path::PathBuf> {
     None
 }
 
-/// The namespaced prime-agent payload of one session/update frame.
 fn update_meta(frame: &Value) -> &Value {
     &frame["params"]["update"]["_meta"]["ai.primeintellect.prime-agent"]
 }
 
-/// The kernel cell of the spawn turn (the worker's
-/// `rlm_quiescence_barrier_e2e` lane): spawn one RLM child through the
-/// product `rlm.spawn` surface and record its child id.
 fn spawn_cell() -> &'static str {
     "handle = await rlm.spawn(\"run the lane task\", name=\"kid\")\nprint(handle.rlm_child_id)"
 }
 
-/// The parent faux script whose turns run the spawn cell; the third
-/// response answers the settled child's terminal-notice turn (the no-reply
-/// notice the watcher queues on the parent).
 fn spawn_parent_script(spawn_cell: &str) -> Value {
     json!({
         "engine": "faux",
@@ -2733,11 +2535,6 @@ fn spawn_parent_script(spawn_cell: &str) -> Value {
     })
 }
 
-/// One scripted-children lane: a daemon-attached resident session whose
-/// parent turns spawn a held scripted child (resident because the RLM spawn
-/// ledger needs the parent's session file — a `--no-session` parent cannot
-/// spawn children). The parent's active session id is read at setup, before
-/// the spawn: once a child runs, `live_sessions` lists both workers.
 fn spawn_lane(
     args: &[&str],
     child_hold_ms: u64,
@@ -2757,10 +2554,6 @@ fn spawn_lane(
     (client, session_id, active_session_id)
 }
 
-/// The ACP settle waits for RLM quiescence (TS #1612): the completion
-/// update reports the live outstanding-subagent count, the terminal update
-/// reports zero, and the settled child's terminal-notice turn ("notice
-/// seen") drains inside the barrier, between the two.
 #[test]
 fn acp_prompt_settles_after_rlm_quiescence() {
     let Some(kernel_python) = kernel_python() else {
@@ -2771,8 +2564,6 @@ fn acp_prompt_settles_after_rlm_quiescence() {
         "session/prompt",
         &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "spawn the kid" }] }),
     );
-    // Readiness is the completion update itself: the parent turn settled,
-    // the held child turn is still in flight.
     let completion = client.wait_frame(TIMEOUT, |frame| {
         let meta = update_meta(frame);
         meta["phase"] == "event" && !meta["quiescence"].is_null()
@@ -2782,8 +2573,6 @@ fn acp_prompt_settles_after_rlm_quiescence() {
         1,
         "the completion reports the live child: {completion}"
     );
-    // The settled child's terminal-notice turn drains inside the barrier:
-    // its streamed answer lands between the completion and the terminal.
     let mut notice_seen = false;
     let terminal = client.wait_frame(TIMEOUT, |frame| {
         let meta = update_meta(frame);
@@ -2812,12 +2601,6 @@ fn acp_prompt_settles_after_rlm_quiescence() {
     assert_end_turn(&prompt_response);
 }
 
-/// The bash quiescence observation (the eval harness's `terminalQuiescence`
-/// meta): a turn that launches a detached `bash()` job settles clean while
-/// the job still runs, and the completion and terminal quiescence frames
-/// report the outstanding background job — never the subagent count — so a
-/// host that closes on quiescence holds the episode. After the job's
-/// `[bash-done]` wake is consumed, a quiet turn reports zero.
 #[test]
 fn acp_prompt_reports_outstanding_background_bash_jobs() {
     let Some(kernel_python) = kernel_python() else {
@@ -2840,8 +2623,6 @@ fn acp_prompt_reports_outstanding_background_bash_jobs() {
     let _ = client.wait_response(init, TIMEOUT);
     let session_id = new_session(&mut client);
 
-    // THE TURN: the tool call launches the detached job, the model ends the
-    // turn clean, and the ACP settle observes quiescence while the job runs.
     let prompt = client.request(
         "session/prompt",
         &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "run the detached job" }] }),
@@ -2871,16 +2652,12 @@ fn acp_prompt_reports_outstanding_background_bash_jobs() {
     let (prompt_response, _) = client.wait_response(prompt, TIMEOUT);
     assert_end_turn(&prompt_response);
 
-    // The job finishes and its `[bash-done]` wake is consumed by the session
-    // (the "notice seen" turn can only follow the notice).
     client.wait_frame(TIMEOUT, |frame| {
         frame["params"]["update"]["content"]["text"]
             .as_str()
             .is_some_and(|text| text.contains("notice seen"))
     });
 
-    // THE QUIET TURN: nothing will wake the session from the bash lane —
-    // both quiescence frames report zero.
     let quiet = client.request(
         "session/prompt",
         &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "are we quiet now" }] }),
@@ -3004,7 +2781,6 @@ fn run_split_turn_bash_await_lane(settings: Option<Value>, wake_custom_type: &st
     );
     let (r2, updates) = client.wait_response(p2, TIMEOUT);
     assert_end_turn(&r2);
-    // The await's result must land under this prompt's stream.
     let awaited_result = updates.iter().any(|frame| {
         update_meta(frame)["promptTurnId"] == 2
             && frame["params"]["update"]["sessionUpdate"] == "tool_call_update"
@@ -3097,11 +2873,6 @@ fn acp_prompt_survives_a_split_turn_bash_await_inbox_off() {
     );
 }
 
-/// A cancel during the settle cancels the outstanding subagents (TS
-/// `cancelOutstandingRlmChildren` inside `stopSessionWork`): the prompt
-/// answers cancelled once the stop sequence cancelled the held child, and
-/// the roster reports the child cancelled. Close goes through the same
-/// stop sequence, so it is not retested here.
 #[test]
 fn acp_cancel_during_settle_cancels_the_subagents() {
     let Some(kernel_python) = kernel_python() else {
@@ -3114,8 +2885,6 @@ fn acp_cancel_during_settle_cancels_the_subagents() {
         "session/prompt",
         &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "spawn the kid" }] }),
     );
-    // Readiness is the completion update with the held child outstanding:
-    // the settle is provably waiting on it.
     client.wait_frame(TIMEOUT, |frame| {
         let meta = update_meta(frame);
         meta["phase"] == "event" && meta["quiescence"]["outstandingSubagents"] == 1
@@ -3127,7 +2896,6 @@ fn acp_cancel_during_settle_cancels_the_subagents() {
         json!({ "stopReason": "cancelled" }),
         "the cancel settles the prompt: {prompt_response}"
     );
-    // The roster shows the child the stop sequence cancelled.
     let roster = daemon_request(
         &socket,
         "children",
@@ -3144,10 +2912,6 @@ fn acp_cancel_during_settle_cancels_the_subagents() {
     );
 }
 
-/// EOF during the settle exits without waiting for the outstanding
-/// subagents (TS aborts the controller and exits): the process is gone
-/// while the resident session's held child still runs — EOF does not
-/// cancel a resident session's children.
 #[test]
 fn acp_eof_during_settle_exits_and_leaves_resident_subagents() {
     let Some(kernel_python) = kernel_python() else {
@@ -3166,7 +2930,6 @@ fn acp_eof_during_settle_exits_and_leaves_resident_subagents() {
     });
     client.close_stdin();
     assert!(client.child.wait().expect("the ACP child exits").success());
-    // The resident session survives with the held child still running.
     let roster = daemon_request(
         &socket,
         "children",
@@ -3183,10 +2946,6 @@ fn acp_eof_during_settle_exits_and_leaves_resident_subagents() {
     );
 }
 
-/// A heartbeat change on the bound session broadcasts
-/// `heartbeats_changed` to every client; the ACP link publishes the
-/// change at origin turn 0 (connection-scoped like TS, never the active
-/// prompt turn).
 #[test]
 fn acp_heartbeat_change_publishes_turn_zero_meta() {
     let mut client = AcpChild::spawn(
@@ -3214,9 +2973,6 @@ fn acp_heartbeat_change_publishes_turn_zero_meta() {
     assert_eq!(update_meta(&change)["phase"], "event", "{change}");
 }
 
-/// A bash run another client started on the bound session (the daemon's
-/// `execute_bash`) surfaces as one synthetic tool call keyed by run id:
-/// the started run, the streamed chunk, and the settled status.
 #[test]
 fn acp_user_bash_maps_to_a_synthetic_tool_call() {
     let mut client = AcpChild::spawn(
@@ -3411,12 +3167,6 @@ fn acp_rapid_thinking_text_toolcall_burst_preserves_all_streamed_bytes() {
             reader.read_exact(&mut body)?;
         }
 
-        // Request 0 fires an immediate burst (0ms between SSE events, all within
-        // the 50ms TurnStreamCoalescer window):
-        //   reasoning_summary_text.delta (without reasoning_summary_part.added)
-        //   -> output_item.added(message) [thinking_delta -> text_start]
-        //   -> output_text.delta
-        //   -> output_item.added(function_call) [text_delta -> toolcall_start]
         let events: Vec<Value> = if req_index == 0 {
             vec![
                 json!({
@@ -3688,10 +3438,6 @@ fn acp_rapid_thinking_text_toolcall_burst_preserves_all_streamed_bytes() {
     drop(client);
 }
 
-/// Validate a `_meta["ai.prime.acp/semantic-edges-v1"]` payload strictly
-/// against `verifiers/v1/semantic.py` (`SemanticEdgeSet` + `SemanticEdge` with
-/// `extra="forbid"`, `ACP_REQUEST_ID_PATTERN`, `EDGE_TYPE_PATTERN`, no self
-/// edges, no duplicate `(source_request_id, target_request_id, type)`).
 fn assert_verifiers_semantic_edges_schema(edge_set: &Value) -> Vec<(String, String, String)> {
     let obj = edge_set
         .as_object()
@@ -3770,7 +3516,6 @@ fn acp_usage_update_prompt_usage_and_semantic_edges_in_no_session_mode() {
     let mut client = AcpChild::spawn(&["--mode", "acp", "--no-session"], &script);
     let session_id = initialize_and_new_session(&mut client);
 
-    // Turn 1: emits `usage_update` and attaches `usage` on `session/prompt`.
     let prompt1 = client.request(
         "session/prompt",
         &json!({
@@ -3806,8 +3551,6 @@ fn acp_usage_update_prompt_usage_and_semantic_edges_in_no_session_mode() {
                 + prompt_usage1["outputTokens"].as_u64().unwrap_or(0)
     );
 
-    // Turn 2: emits another `usage_update`, attaches `usage`, and exports a
-    // `continuation` semantic edge even in `--no-session` mode.
     let prompt2 = client.request(
         "session/prompt",
         &json!({
@@ -3827,7 +3570,6 @@ fn acp_usage_update_prompt_usage_and_semantic_edges_in_no_session_mode() {
     assert_eq!(edges2.len(), 1, "one continuation edge: {edges2:?}");
     assert_eq!(edges2[0].2, "continuation");
 
-    // `session/close` also exports `_meta["ai.prime.acp/semantic-edges-v1"]`.
     let close = client.request("session/close", &json!({ "sessionId": session_id }));
     let (close_resp, _) = client.wait_response(close, TIMEOUT);
     let close_edge_set = &close_resp["result"]["_meta"]["ai.prime.acp/semantic-edges-v1"];
@@ -3839,12 +3581,6 @@ fn acp_usage_update_prompt_usage_and_semantic_edges_in_no_session_mode() {
     drop(client);
 }
 
-/// Real HTTP provider interception test (no faux script): verifies that
-/// `X-ACP-Model-Request-ID` and `X-ACP-Agent-Session-ID` headers ride the wire
-/// on every provider request in ACP `--no-session` mode, that `usage_update`
-/// and `session/prompt.usage` report exact provider token/cost counts, and
-/// that `_meta["ai.prime.acp/semantic-edges-v1"]` correlates directly to the
-/// intercepted HTTP request IDs.
 #[test]
 fn acp_http_interception_headers_usage_and_semantic_edges_correlate() {
     use std::io::Read as _;
@@ -3858,7 +3594,6 @@ fn acp_http_interception_headers_usage_and_semantic_edges_correlate() {
     let captured_bg = Arc::clone(&captured_headers);
 
     let server_thread = std::thread::spawn(move || {
-        // Serve two chat-completions SSE turns with distinct usage & cached tokens.
         let turns = [
             ("HTTP-TURN-1", 120u64, 30u64, 40u64, 150u64),
             ("HTTP-TURN-2", 240u64, 60u64, 80u64, 300u64),
@@ -4004,7 +3739,6 @@ fn acp_http_interception_headers_usage_and_semantic_edges_correlate() {
     let mut client = AcpChild::wrap(cmd.spawn().expect("binary present"), Some(home), socket);
     let session_id = initialize_and_new_session(&mut client);
 
-    // Turn 1
     let p1 = client.request(
         "session/prompt",
         &json!({
@@ -4028,7 +3762,6 @@ fn acp_http_interception_headers_usage_and_semantic_edges_correlate() {
     assert_eq!(r1["result"]["usage"]["cachedReadTokens"], 40);
     assert_eq!(r1["result"]["usage"]["totalTokens"], 150);
 
-    // Turn 2
     let p2 = client.request(
         "session/prompt",
         &json!({
@@ -4054,11 +3787,9 @@ fn acp_http_interception_headers_usage_and_semantic_edges_correlate() {
     assert_eq!(r2["result"]["usage"]["cachedReadTokens"], 80);
     assert_eq!(r2["result"]["usage"]["totalTokens"], 300);
 
-    // Close
     let close = client.request("session/close", &json!({ "sessionId": session_id }));
     let (close_resp, _) = client.wait_response(close, TIMEOUT);
 
-    // Verify intercepted HTTP headers match exported semantic edges!
     let headers = captured_headers.lock().unwrap().clone();
     assert_eq!(headers.len(), 2, "two intercepted HTTP requests");
     let req1_id = headers[0]

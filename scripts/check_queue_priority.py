@@ -79,8 +79,6 @@ def observe(binary, root, observed):
         after = receiver.call('get_queue', activeSessionId=target)
         observed['after'] = after
         check_order(after, agent_preview)
-        # Reverse direction retains existing users; internal target-lane admission
-        # in BOTH directions remains covered by the worker integration regression.
         receiver.call('follow_up', activeSessionId=target, message='QUEUE_REVERSE_EARLIER')
         index = after['steering'].index(EDITED)
         reverse = {'lane': 'steering', 'index': index, 'expectedText': EDITED,

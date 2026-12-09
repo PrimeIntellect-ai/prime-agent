@@ -1,9 +1,3 @@
-//! npm package operations: install/uninstall/version probes through the
-//! configured npm command (`settings.npmCommand`, default `npm`), install
-//! root/path layout per scope, and the project-root bootstrap files:
-//! user-scope installs go through `npm install -g` and `npm root -g`,
-//! project-scope into `<cwd>/.prime/agent/npm/node_modules` via `--prefix`.
-
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
@@ -11,7 +5,6 @@ use anyhow::{bail, Result};
 use super::process::run_command_capture;
 use super::source::{NpmSource, SourceScope};
 
-/// The configured npm command (argv form) or plain `npm`.
 pub fn npm_command(configured: Option<&Vec<String>>) -> (String, Vec<String>) {
     match configured {
         Some(command) if !command.is_empty() => {
@@ -22,8 +15,6 @@ pub fn npm_command(configured: Option<&Vec<String>>) -> (String, Vec<String>) {
     }
 }
 
-/// Dependency-install args for git packages: plain `install` when a custom
-/// npm command is configured, `install --omit=dev` otherwise.
 pub fn git_dependency_install_args(configured: Option<&Vec<String>>) -> Vec<String> {
     if configured.is_some_and(|command| !command.is_empty()) {
         vec!["install".to_string()]
@@ -32,8 +23,6 @@ pub fn git_dependency_install_args(configured: Option<&Vec<String>>) -> Vec<Stri
     }
 }
 
-/// Ask npm for the global module root (`npm root -g`; bun uses its own
-/// layout). The caller caches per npm-command identity.
 pub fn discover_global_npm_root(command: &str, args: &[String]) -> Result<PathBuf> {
     let mut full_args = args.to_vec();
     if command == "bun" {
@@ -65,7 +54,6 @@ pub fn discover_global_npm_root(command: &str, args: &[String]) -> Result<PathBu
     }
 }
 
-/// `npm view <name> version --json` (network probe).
 pub fn latest_npm_version(command: &str, args: &[String], name: &str) -> Result<String> {
     let mut full_args = args.to_vec();
     full_args.extend([
@@ -91,22 +79,18 @@ pub fn latest_npm_version(command: &str, args: &[String], name: &str) -> Result<
         .map_or_else(|| stdout.trim().to_string(), str::to_string))
 }
 
-/// Version recorded in an installed package's `package.json`.
 pub fn installed_npm_version(installed_path: &Path) -> Option<String> {
     let content = std::fs::read_to_string(installed_path.join("package.json")).ok()?;
     let package: serde_json::Value = serde_json::from_str(&content).ok()?;
     package.get("version")?.as_str().map(str::to_string)
 }
 
-/// The 10s timeout used for npm/git network probes.
 pub const NETWORK_TIMEOUT_MS: u64 = 10_000;
 
 pub fn project_npm_root(cwd: &Path) -> PathBuf {
     cwd.join(super::CONFIG_DIR_NAME).join("npm")
 }
 
-/// Install root for npm packages in a scope (`temporary` uses the hash-stable
-/// tmp layout; user installs target the global root's parent).
 pub fn npm_install_root(scope: SourceScope, cwd: &Path, global_root: &Path) -> PathBuf {
     match scope {
         SourceScope::Temporary => super::temporary_dir("npm", None),
@@ -132,8 +116,6 @@ pub fn npm_install_path(
     }
 }
 
-/// Create the project npm root: directories, the self-excluding
-/// `.gitignore`, and a minimal `package.json` when absent.
 pub fn ensure_npm_project(install_root: &Path) -> Result<()> {
     std::fs::create_dir_all(install_root)?;
     ensure_gitignore(install_root)?;
@@ -145,7 +127,6 @@ pub fn ensure_npm_project(install_root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Write the self-excluding `.gitignore` when missing.
 pub fn ensure_gitignore(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let ignore_path = dir.join(".gitignore");

@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Packaging regressions; real old-installer execution lives in test_legacy_upgrade."""
 
 import argparse
 import json

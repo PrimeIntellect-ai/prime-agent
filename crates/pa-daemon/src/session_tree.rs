@@ -1,8 +1,3 @@
-//! Session-tree operations over the worker's session store: leaf moves
-//! (`branch`/`resetLeaf`), the `branch_summary` and `label` entries, the flat
-//! tree the `/tree` view reads, and the branched-file creation behind `fork`.
-//! Typed-entry queries round-trip through `pa_types::session::FileEntry`.
-
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -12,7 +7,6 @@ use serde_json::{json, Value};
 use crate::session_store::{new_entry_id, session_file_name, SessionEntry, SessionFile};
 use pa_types::session::FileEntry;
 
-/// The active label state: latest `label` entry per target (TS `labelsById`/`labelTimestampsById`).
 #[derive(Debug, Default)]
 pub struct LabelState {
     pub labels: HashMap<String, String>,
@@ -20,8 +14,6 @@ pub struct LabelState {
 }
 
 impl LabelState {
-    /// Scan the entries in file order; the last label entry for a target
-    /// wins, and a null label clears it.
     pub fn from_entries(entries: &[SessionEntry]) -> Self {
         let mut state = LabelState::default();
         for entry in entries {
@@ -46,8 +38,6 @@ impl LabelState {
     }
 }
 
-/// The full entry list as typed pa-types entries (wire-identical JSON
-/// round-trip; unknown kinds degrade to `FileEntry::Unknown`).
 #[must_use]
 pub fn file_entries(store: &SessionFile) -> Vec<FileEntry> {
     store
@@ -58,8 +48,6 @@ pub fn file_entries(store: &SessionFile) -> Vec<FileEntry> {
         .collect()
 }
 
-/// `get_session_tree`: every entry in file order with its active label, the
-/// wire `flatNodes` shape.
 #[must_use]
 pub fn flat_tree(store: &SessionFile) -> Vec<Value> {
     let labels = LabelState::from_entries(store.entries());
@@ -84,7 +72,6 @@ pub fn flat_tree(store: &SessionFile) -> Vec<Value> {
         .collect()
 }
 
-/// `get_user_messages_for_forking`: user messages with their text, in file order.
 #[must_use]
 pub fn user_messages_for_forking(store: &SessionFile) -> Vec<Value> {
     store
@@ -101,8 +88,6 @@ pub fn user_messages_for_forking(store: &SessionFile) -> Vec<Value> {
         .collect()
 }
 
-/// The durable entry id of one message value: messages persist as the only
-/// entry kind carrying a `message` field, so the owning entry matches by identity.
 fn entry_id_of(store: &SessionFile, message: &Value) -> String {
     store
         .entries()
@@ -116,7 +101,6 @@ fn message_role(message: &Value) -> Option<&str> {
     message.get("role").and_then(Value::as_str)
 }
 
-/// Concatenated text of a message's string or text-block content.
 fn message_text(message: &Value) -> String {
     match message.get("content") {
         Some(Value::String(text)) => text.clone(),
@@ -131,12 +115,7 @@ fn message_text(message: &Value) -> String {
 }
 
 impl SessionFile {
-    /// `branch`: move the leaf onto an existing entry; the next append
-    /// parents from there.
-    ///
     /// # Errors
-    ///
-    /// Returns an error when the target entry does not exist; a `None` id clears the leaf.
     pub fn branch_to(&mut self, id: Option<&str>) -> Result<()> {
         match id {
             Some(id) => {
@@ -150,13 +129,7 @@ impl SessionFile {
         Ok(())
     }
 
-    /// `branchWithSummary`: move the leaf, then append the
-    /// `branch_summary` entry describing the abandoned branch. Returns the
-    /// summary entry id.
-    ///
     /// # Errors
-    ///
-    /// Returns an error when the target does not exist or the summary cannot be persisted.
     pub fn append_branch_summary(
         &mut self,
         from_id: Option<&str>,
@@ -179,20 +152,13 @@ impl SessionFile {
             fields["usage"] = usage;
         }
         if let Some((provider, model_id)) = model {
-            // The serving model of the summary call: the per-model cost fold
-            // bills the row on the model that billed it.
             fields["provider"] = json!(provider);
             fields["modelId"] = json!(model_id);
         }
         self.persist_entry("branch_summary", fields)
     }
 
-    /// `appendLabelChange`: persist the `label` entry for a target and
-    /// keep the label state consistent (a null label clears it).
-    ///
     /// # Errors
-    ///
-    /// Returns an error when the target does not exist or the label entry cannot be persisted.
     pub fn append_label_change(&mut self, target_id: &str, label: Option<&str>) -> Result<String> {
         if self.entry(target_id).is_none() {
             return Err(anyhow!("Entry {target_id} not found"));
@@ -205,7 +171,6 @@ impl SessionFile {
         self.persist_entry("label", fields)
     }
 
-    /// The root-to-leaf path of the (new) current leaf as typed entries.
     #[must_use]
     pub fn branch_file_entries(&self) -> Vec<FileEntry> {
         self.branch()
@@ -215,14 +180,7 @@ impl SessionFile {
             .collect()
     }
 
-    /// `createBranchedSession`: write a new session file holding the
-    /// root-to-`leaf_id` path, with a new header whose `parentSession` is
-    /// this file. The caller re-points the worker at the returned store.
-    ///
     /// # Errors
-    ///
-    /// Returns an error when the leaf does not exist, the lease cannot be acquired, or
-    /// the forked file cannot be written.
     pub fn create_branched_file(&self, leaf_id: &str, session_dir: &Path) -> Result<SessionFile> {
         let path = self
             .branch_path_entries(leaf_id)
@@ -242,7 +200,6 @@ impl SessionFile {
         );
         forked.header.git =
             pa_core::session::manager::capture_git_context(Path::new(&self.header.cwd));
-        // Same directory as the source session, like TS `createUniqueSessionFileTarget`.
         let file = session_dir.join(session_file_name(forked.session_id()));
         forked.set_path(file);
         forked.trace_upload = self
@@ -256,8 +213,6 @@ impl SessionFile {
         for entry in &path_without_labels {
             forked.index_entry((*entry).clone());
         }
-        // Re-record the carried labels after the path (TS appends them
-        // parented onto the path tail, keeping their original timestamps).
         let mut parent = path_without_labels.last().map(|entry| entry.id.clone());
         for id in &path_ids {
             if let Some(label) = labels.labels.get(*id) {
@@ -281,8 +236,6 @@ impl SessionFile {
         Ok(forked)
     }
 
-    /// The root-to-`leaf_id` entry path (None when the leaf is unknown),
-    /// guarded against a corrupt parent cycle.
     fn branch_path_entries(&self, leaf_id: &str) -> Option<Vec<SessionEntry>> {
         let mut path = Vec::new();
         let mut visited = std::collections::HashSet::new();
@@ -301,12 +254,7 @@ impl SessionFile {
         (!path.is_empty()).then_some(path)
     }
 
-    /// In-memory fork: replace this store's entries with the root-to-`leaf_id`
-    /// path, carrying the labels of the kept entries.
-    ///
     /// # Errors
-    ///
-    /// Returns an error when the leaf does not exist (a `None` id clears and never errors).
     pub fn replace_with_branch(&mut self, leaf_id: Option<&str>) -> Result<()> {
         let path: Vec<SessionEntry> = match leaf_id {
             Some(leaf_id) => self
@@ -345,22 +293,17 @@ impl SessionFile {
                 self.index_entry(entry);
             }
         }
-        // The kept path decides the gate from here on (the in-memory fork
-        // IS the new session; its entries are the new session's rows).
         self.hydrate_anthropic_warning_flag();
         Ok(())
     }
 }
 
-/// The `parentSession` of a forked header: the source file's path; empty
-/// for an in-memory session.
 fn parent_session_of(store: &SessionFile) -> Option<&str> {
     (!store.path.as_os_str().is_empty())
         .then(|| store.path.to_str())
         .flatten()
 }
 
-/// Extract the plain text of a user-message entry (string or text-block content).
 #[must_use]
 pub fn user_entry_text(entry: &SessionEntry) -> Option<String> {
     if entry.type_ != "message" {
@@ -373,8 +316,6 @@ pub fn user_entry_text(entry: &SessionEntry) -> Option<String> {
     Some(message_text(message))
 }
 
-/// The typed-entry form of one store entry (None when it does not
-/// round-trip; unknown kinds still parse as `FileEntry::Unknown`).
 #[must_use]
 pub fn entry_as_file_entry(entry: &SessionEntry) -> Option<FileEntry> {
     serde_json::to_value(entry)
@@ -382,8 +323,6 @@ pub fn entry_as_file_entry(entry: &SessionEntry) -> Option<FileEntry> {
         .and_then(|value| serde_json::from_value(value).ok())
 }
 
-/// The serialized wire form of one store entry (`set_session_entry_label`
-/// responses and the flat-tree node `entry` field).
 #[must_use]
 pub fn entry_json(entry: &SessionEntry) -> Value {
     serde_json::to_value(entry).unwrap_or(Value::Null)
@@ -485,12 +424,9 @@ mod tests {
         assert_eq!(entry.parent_id.as_deref(), Some(a.as_str()));
         assert_eq!(entry.fields["fromId"], json!(a));
         assert_eq!(entry.fields["summary"], json!("explored"));
-        // The summary is the new leaf.
         assert_eq!(store.leaf_id(), Some(summary.as_str()));
     }
 
-    /// A summary served by an auxiliary model persists its serving identity on
-    /// the entry: the per-model cost fold bills the row on the model that billed it.
     #[test]
     fn branch_summary_entry_records_the_serving_model() {
         let (_dir, mut store) = temp_store();
@@ -522,7 +458,6 @@ mod tests {
         let _b = message_entry(&mut store, "assistant", "answer");
         let c = message_entry(&mut store, "user", "second");
         store.append_label_change(&a, Some("mark")).unwrap();
-        // Fork from b: the file keeps [a, b] plus the carried label.
         let b = store.branch()[1].id.clone();
         let forked = store.create_branched_file(&b, dir.path()).unwrap();
         assert_ne!(forked.session_id(), store.session_id());
@@ -533,8 +468,6 @@ mod tests {
         let types: Vec<&str> = forked.entries().iter().map(|e| e.type_.as_str()).collect();
         assert_eq!(types, vec!["message", "message", "label"]);
         assert_eq!(forked.entries()[2].fields["targetId"], json!(a));
-        // Like the TS `_buildIndex`, the leaf is the last entry, including
-        // the carried label entry.
         assert_eq!(forked.leaf_id(), Some(forked.entries()[2].id.as_str()));
         assert!(forked.path.exists());
         let _ = c;
@@ -552,18 +485,11 @@ mod tests {
         let _ = a;
     }
 
-    /// The Anthropic subscription warning's gate on the fork arms
-    /// (operator directive 2026-09-29): a fork builds its store by
-    /// ADOPTING the copied rows, so its live gate must agree with its own
-    /// file — a fork whose kept path carries the marker answers open (its
-    /// first open draws no second warning), and a fork cut ABOVE the
-    /// marker (the genuinely-new-session case) answers closed.
     #[test]
     fn forked_stores_hydrate_the_warning_gate_from_their_own_rows() {
         let (dir, mut store) = temp_store();
         let a = message_entry(&mut store, "user", "first");
         let _ = a;
-        // The marker row, on the session's chain.
         store.mark_anthropic_warning_shown().expect("mark the gate");
         let b = message_entry(&mut store, "assistant", "after the marker");
         assert!(
@@ -571,8 +497,6 @@ mod tests {
             "the live store serves its marked gate"
         );
 
-        // The file-backed fork BELOW the marker: the marker rides the kept
-        // path, so the fork's own file answers open.
         let forked = store.create_branched_file(&b, dir.path()).unwrap();
         assert!(
             forked.anthropic_warning_shown(),
@@ -584,13 +508,10 @@ mod tests {
             "the forked file carries the marker row: {text}"
         );
 
-        // The in-memory fork below the marker serves the same answer.
         let mut in_memory = store.clone();
         in_memory.replace_with_branch(Some(&b)).unwrap();
         assert!(in_memory.anthropic_warning_shown());
 
-        // The fork cut ABOVE the marker is a genuinely new session: the
-        // kept path carries no marker row, and the gate closes.
         let a = store.entries()[0].id.clone();
         let forked_above = store.create_branched_file(&a, dir.path()).unwrap();
         assert!(

@@ -1,6 +1,3 @@
-//! The id + timestamp mint: the session id minters, the session file path, and the ISO-8601
-//! timestamps.
-
 use super::{HashMap, Path, PathBuf};
 
 pub(super) fn generate_id(existing: &HashMap<String, usize>) -> String {
@@ -17,7 +14,6 @@ pub(super) fn create_session_id() -> String {
     create_uuid_v7()
 }
 
-/// `UUIDv7` (timestamp-ordered, like the TS `createSessionId`).
 fn create_uuid_v7() -> String {
     uuid::Uuid::now_v7().to_string()
 }
@@ -29,7 +25,6 @@ pub fn get_session_file_path(session_dir: &Path, session_id: &str) -> PathBuf {
 
 #[must_use]
 pub fn format_iso_now() -> String {
-    // ISO-8601 with millisecond precision, like `new Date().toISOString()`.
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();

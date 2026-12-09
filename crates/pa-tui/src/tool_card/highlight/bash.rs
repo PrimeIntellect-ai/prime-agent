@@ -27,8 +27,6 @@ const BUILT_INS: [&str; 68] = [
     "uname", "uniq", "unset", "wc", "whoami",
 ];
 
-/// Highlight bash `code` into per-line spans. The whole block is one
-/// pass, so multi-line strings and heredoc bodies carry across lines.
 pub(crate) fn highlight_bash(code: &str, palette: &SyntaxPalette) -> Vec<Line> {
     scoped_lines(code, tokenize(code), palette)
 }
@@ -79,8 +77,6 @@ fn tokenize(code: &str) -> Vec<(String, Scope)> {
                 continue;
             }
             '\n' => (1, Scope::Plain),
-            // A comment starts a word: after whitespace or an operator
-            // character (`ok;# note`); `a#b` and `$#` stay code.
             '#' if prev.is_none_or(|c| {
                 c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '<' | '>')
             }) =>
@@ -160,13 +156,10 @@ fn double_quoted(rest: &str, plain: &mut String, tokens: &mut Vec<(String, Scope
                 j += 1;
             }
             '\'' if substitution > 0 => {
-                // A single-quoted string inside the substitution: its parens
-                // and quotes are literal, so skip it whole.
                 j += 1;
                 j += rest[j..].find('\'').map_or(rest.len() - j, |end| end + 1);
             }
             '"' if substitution > 0 => {
-                // A string inside the substitution: skip it whole.
                 j += 1;
                 while let Some(c) = rest[j..].chars().next() {
                     j += c.len_utf8();
@@ -197,8 +190,6 @@ fn double_quoted(rest: &str, plain: &mut String, tokens: &mut Vec<(String, Scope
     rest.len()
 }
 
-/// `$NAME`, `$1`, a special parameter (`$?`, `$#`, ...), or a braced
-/// `${...}` (nested braces included; unterminated runs to the end).
 fn variable_len(rest: &str) -> Option<usize> {
     let after = &rest[1..];
     if after.starts_with('{') {
@@ -266,8 +257,6 @@ fn heredoc_start(rest: &str) -> Option<(usize, usize, String, bool)> {
     Some((op, end, delimiter, strip_tabs))
 }
 
-/// The heredoc body through its terminator line (the line break after the
-/// terminator stays outside); an unterminated body runs to the end.
 fn heredoc_body_len(body: &str, delimiter: &str, strip_tabs: bool) -> usize {
     let mut end = 0usize;
     for line in body.split_inclusive('\n') {
@@ -285,7 +274,6 @@ fn heredoc_body_len(body: &str, delimiter: &str, strip_tabs: bool) -> usize {
     body.len()
 }
 
-/// The grammar's path mode `(/[a-z._-]+)+`: a path stays plain.
 fn path_len(rest: &str) -> Option<usize> {
     let mut end = 0usize;
     while rest[end..].starts_with('/') {
@@ -301,7 +289,6 @@ fn path_len(rest: &str) -> Option<usize> {
     (end > 0).then_some(end)
 }
 
-/// `\d+(\.\d+)?` as a whole word; digits glued to a word stay plain.
 fn number(rest: &str) -> (usize, Scope) {
     let bytes = rest.as_bytes();
     let digits = |from: usize| {
@@ -321,8 +308,6 @@ fn number(rest: &str) -> (usize, Scope) {
     (len, Scope::Number)
 }
 
-/// The grammar's keyword pattern `\b[a-z][a-z0-9._-]+\b`: a word glued to
-/// further word characters (`lsX`) stays plain.
 fn word(rest: &str) -> (usize, Scope) {
     let run = rest
         .bytes()
@@ -383,7 +368,6 @@ mod tests {
             vec!["$f", "${SIZE:-0}", "$1", "$?"]
         );
         assert_eq!(scoped(code, Scope::Number), vec!["2"]);
-        // Paths, escaped quotes, and glued words stay plain.
         let plain = "cat /tmp/test \\\"x lsX file2 && true";
         assert_eq!(scoped(plain, Scope::BuiltIn), vec!["cat"]);
         assert_eq!(scoped(plain, Scope::Literal), vec!["true"]);
@@ -403,7 +387,6 @@ mod tests {
             scoped("cat <<END-X\nbody\nEND-X\nls", Scope::BuiltIn),
             vec!["cat", "ls"]
         );
-        // Arithmetic and subshell parens close back out of arithmetic.
         assert_eq!(
             scoped(
                 "echo $(( (a) )) $( (cd b) )\ncat <<EOF\nx\nEOF",
@@ -423,7 +406,6 @@ mod tests {
             );
             assert_eq!(scoped(code, Scope::BuiltIn), vec!["cat", "echo"], "{code}");
         }
-        // Neither a here-string nor an arithmetic shift is a heredoc.
         for code in [
             "cat <<<word\nls",
             "echo $(( (1 + x) << 2 ))\nls",

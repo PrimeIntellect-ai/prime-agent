@@ -1,13 +1,7 @@
-//! Compaction phase tracing (debug seam, off by default): one line per
-//! phase boundary, so a post-summary stall can be attributed to its phase.
-//! `PA_COMPACTION_TRACE=1` (or `stderr`) writes stderr; `=<path>` appends
-//! one JSON line per boundary to a regular file (a FIFO would block).
-
 use std::io::Write;
 use std::sync::OnceLock;
 use std::time::Instant;
 
-/// Where the trace lines go (resolved once from `PA_COMPACTION_TRACE`).
 enum Sink {
     Off,
     Stderr,
@@ -29,8 +23,6 @@ fn sink() -> &'static Sink {
     })
 }
 
-/// One phase boundary: `phase` names it (dotted `surface.stage[.what]`);
-/// `detail` carries phase-specific numbers.
 pub fn trace(phase: &str, detail: &serde_json::Value) {
     let sink = sink();
     if matches!(sink, Sink::Off) {

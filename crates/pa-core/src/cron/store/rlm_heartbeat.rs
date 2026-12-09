@@ -1,7 +1,3 @@
-//! RLM heartbeat operations: the agent-owned heartbeat jobs created and
-//! managed through the rlm-heartbeat kernel skill (list/create/update/delete
-//! plus session-teardown cancellation).
-
 use uuid::Uuid;
 
 use super::state::{compare_optional_iso, normalize_optional_label};
@@ -40,8 +36,6 @@ impl AgentCronJobStore {
         jobs
     }
 
-    /// List RLM heartbeat jobs for a session, failing closed on I/O or JSON errors.
-    ///
     /// # Errors
     ///
     /// Returns an error when the cron jobs state cannot be read or parsed.
@@ -65,8 +59,6 @@ impl AgentCronJobStore {
         Self::filter_and_sort_rlm_heartbeats(self.read_jobs(), active_session_id, include_inactive)
     }
 
-    /// Create an RLM heartbeat job for a session.
-    ///
     /// # Errors
     ///
     /// Returns an error when the schedule is invalid or not recurring.
@@ -115,8 +107,6 @@ impl AgentCronJobStore {
         Ok(job)
     }
 
-    /// Applyupdates to an RLM heartbeat job. `Ok(None)` when no matching job exists.
-    ///
     /// # Errors
     ///
     /// Returns an error when a matching job exists but the update was rejected.
@@ -155,7 +145,7 @@ impl AgentCronJobStore {
                 if let Some(prompt) = &update.prompt {
                     let prompt = prompt.trim();
                     if prompt.is_empty() {
-                        return job; // caller surfaces the error via !updated
+                        return job;
                     }
                     next.prompt = prompt.to_string();
                 }
@@ -331,8 +321,6 @@ mod tests {
         assert_eq!(cancelled[0].status, JobStatus::Cancelled);
     }
 
-    /// A fire rolls `nextRunAt` (claim) and bumps the run count (record): both are catalog
-    /// changes, so the listeners that push `heartbeats_changed` to clients hear each one.
     #[test]
     fn a_fire_notifies_the_heartbeat_change_listeners() {
         use std::sync::atomic::{AtomicUsize, Ordering};

@@ -1,8 +1,3 @@
-//! Owns agent state, the steering/follow-up message queues, event listeners,
-//! and the active-run lifecycle. The low-level loop comes from
-//! [`crate::agent_loop`]; every event the loop emits is reduced into state here
-//! and then awaited by listeners in subscription order.
-
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
@@ -35,16 +30,12 @@ pub enum AgentContinueErrorCode {
     NothingToContinue,
 }
 
-/// Model that serves the LLM requests of a routed run, with per-request
-/// fields clamped for it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentModelOverride {
     pub model: Model,
     pub thinking_level: ThinkingLevel,
 }
 
-/// Typed precondition failure from [`Agent::continue_run`], so callers
-/// classify by code instead of message text.
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
 pub struct AgentContinueError {
@@ -60,9 +51,6 @@ impl AgentContinueError {
         }
     }
 
-    /// The busy refusal with the caller's message: the shared typed form
-    /// every slot-refusal bail uses (callers classify the refusal instead
-    /// of matching text).
     #[must_use]
     pub fn busy(message: impl Into<String>) -> Self {
         Self::new(AgentContinueErrorCode::Busy, message)
@@ -91,9 +79,6 @@ pub struct AgentInitialState {
     pub messages: Option<Vec<AgentMessage>>,
 }
 
-/// Options for constructing an [`Agent`]. The loop's request surface
-/// (temperature, max tokens, reasoning, session id, API key) is carried by
-/// [`crate::agent_loop::AgentLoopConfig`] / [`crate::stream::StreamRequestOptions`].
 #[derive(Default)]
 pub struct AgentOptions {
     pub initial_state: AgentInitialState,
@@ -109,11 +94,8 @@ pub struct AgentOptions {
     pub steering_mode: Option<QueueMode>,
     pub follow_up_mode: Option<QueueMode>,
     pub session_id: Option<String>,
-    /// The transport every request of this agent asks for (TS `AgentOptions.transport`).
     pub transport: Option<crate::types::Transport>,
     pub tool_execution: Option<ToolExecutionMode>,
-    /// Heartbeat cadence for in-flight tool calls; `None` keeps the 60s
-    /// default tick.
     pub tool_progress: Option<ToolProgressCadence>,
 }
 
@@ -204,8 +186,6 @@ impl PendingMessageQueue {
     }
 }
 
-/// One queued batch's text preview: the text of the batch's user
-/// messages (text parts concatenated).
 fn batch_preview(batch: &[AgentMessage]) -> String {
     batch
         .iter()
@@ -233,8 +213,6 @@ fn batch_preview(batch: &[AgentMessage]) -> String {
         .join(" ")
 }
 
-/// One or a batch of messages queued through `steer`/`followUp`.
-// Boxing both arms would complicate every call site for no memory benefit.
 #[allow(clippy::large_enum_variant)]
 pub enum AgentMessageBatch {
     Single(AgentMessage),
@@ -292,23 +270,15 @@ type AgentEventListener = Arc<
     dyn Fn(AgentEvent, AbortSignal) -> crate::BoxFut<'static, anyhow::Result<()>> + Send + Sync,
 >;
 
-/// Rewrites one `MessageEnd` row just before it lands in agent state and
-/// before listeners see the event: the session engine installs it to
-/// apply rows parked ahead of their landing message (late
-/// `agent_message.send` receipts), so live state and the persistence
-/// listener's row both carry the rewrite.
 pub type MessageEndTransformFn =
     Arc<dyn Fn(AgentMessage) -> crate::BoxFut<'static, AgentMessage> + Send + Sync>;
 
-/// Unsubscribe handle: dropping it does NOT unsubscribe; call
-/// [`Subscription::unsubscribe`] explicitly to remove the listener.
 pub struct Subscription {
     agent: Option<Arc<AgentInner>>,
     id: u64,
 }
 
 impl Subscription {
-    /// Remove the listener this handle owns.
     pub async fn unsubscribe(mut self) {
         if let Some(agent) = self.agent.take() {
             agent.remove_listener(self.id).await;
@@ -325,11 +295,9 @@ struct Shared {
 struct ActiveRun {
     controller: AbortController,
     idle_tx: watch::Sender<bool>,
-    /// Model serving the run when it started; failures stay attributed to it.
     model: Model,
 }
 
-/// An owned run slot: the claimed run's abort signal and model-override snapshot.
 struct RunClaim {
     signal: AbortSignal,
     model_override: Option<AgentModelOverride>,
@@ -434,9 +402,6 @@ impl AgentInner {
         let _delivery = self.event_delivery.lock().await;
         let message_end_transform = self.message_end_transform.lock().unwrap().clone();
         let mut shared = self.shared.lock().await;
-        // The landing transform rewrites a `MessageEnd` row under the same
-        // shared lock as the state push: the row lands in state and reaches
-        // every listener exactly once, already rewritten.
         let event = match (event, message_end_transform) {
             (AgentEvent::MessageEnd { message }, Some(transform)) => AgentEvent::MessageEnd {
                 message: transform(message).await,
@@ -497,9 +462,6 @@ impl AgentInner {
     async fn handle_run_failure(self: &Arc<Self>, error: &anyhow::Error, aborted: bool) {
         let failure_message = {
             let shared = self.shared.lock().await;
-            // The model that served the run when it started tags its
-            // failures; a mid-run override change cannot re-attribute an
-            // in-flight request to a model that never saw it.
             let model = self
                 .run
                 .lock()
@@ -553,7 +515,6 @@ impl AgentInner {
                 .error_message
                 .clone_from(&failure_message.error_message);
         }
-        // TS swallows listener errors on the failure path (`.catch(() => undefined)`).
         let _ = self
             .process_events(AgentEvent::MessageStart {
                 message: AgentMessage::Standard(crate::types::Message::Assistant(
@@ -645,12 +606,8 @@ impl AgentInner {
         config
     }
 
-    /// Claims the run slot with the run's model snapshot, or fails when a run is active.
     async fn claim_run(&self) -> anyhow::Result<RunClaim> {
         let admission = self.admission.lock().await;
-        // The run's model-override snapshot, read once: a concurrent
-        // `set_model_override` cannot split the run's model from its request fields.
-        // Read before the run lock: the shared lock awaits, a std guard must never ride it.
         let run_override: Option<AgentModelOverride> = self.model_override.lock().unwrap().clone();
         let run_model = {
             let shared = self.shared.lock().await;
@@ -660,9 +617,6 @@ impl AgentInner {
         };
         let mut run = self.run.lock().unwrap();
         if run.is_some() {
-            // Typed as the busy refusal (the same message): callers that
-            // lost the run slot between their own check and this one
-            // classify the refusal instead of matching text.
             return Err(anyhow::Error::new(AgentContinueError::new(
                 AgentContinueErrorCode::Busy,
                 "Agent is already processing.",
@@ -733,8 +687,6 @@ impl AgentInner {
         .await
     }
 
-    /// The same run, firing `started` once the run registers; the caller
-    /// returns while this run settles on its own.
     async fn run_prompt_messages_with_start_signal(
         self: &Arc<Self>,
         claim: RunClaim,
@@ -806,11 +758,7 @@ impl AgentInner {
         .await
     }
 
-    /// Drains queued steering/follow-up messages as a run. Returns whether
-    /// a run was started.
     async fn run_queued_messages(self: &Arc<Self>) -> anyhow::Result<bool> {
-        // Claim before draining: a caller that loses the run slot to a
-        // concurrent run must leave the queues for that run to deliver.
         let claim = self.claim_run().await?;
         let queued_steering = self.steering_queue.lock().unwrap().drain();
         let (messages, skip_initial_steering_poll) = if queued_steering.is_empty() {
@@ -906,10 +854,6 @@ impl Agent {
         Agent { inner }
     }
 
-    /// Subscribe to agent lifecycle events.
-    ///
-    /// Listener futures are awaited in subscription order; a failing listener
-    /// fails the run. The agent becomes idle only after all listeners finish.
     pub async fn subscribe<F>(&self, listener: F) -> Subscription
     where
         F: Fn(AgentEvent, AbortSignal) -> crate::BoxFut<'static, anyhow::Result<()>>
@@ -928,8 +872,6 @@ impl Agent {
         }
     }
 
-    /// Unsubscribe by the id returned from [`Agent::subscribe`] (for callers
-    /// not holding a [`Subscription`] guard).
     pub async fn unsubscribe(&self, id: u64) {
         let mut shared = self.inner.shared.lock().await;
         shared
@@ -937,7 +879,6 @@ impl Agent {
             .retain(|(listener_id, _)| *listener_id != id);
     }
 
-    /// The session identity every request of this agent carries.
     #[must_use]
     pub fn session_id(&self) -> Option<&str> {
         self.inner.session_id.as_deref()
@@ -974,16 +915,12 @@ impl Agent {
         self.inner.shared.lock().await.state.thinking_level = level;
     }
 
-    /// Set the model and the requested reasoning level in ONE state-lock
-    /// acquisition: the loop snapshots both fields together, so a turn
-    /// admitted mid-switch can never observe the new model with the old level.
     pub async fn set_model_and_thinking_level(&self, model: Model, thinking_level: ThinkingLevel) {
         let mut shared = self.inner.shared.lock().await;
         shared.state.model = model;
         shared.state.thinking_level = thinking_level;
     }
 
-    /// Per-run model override: `None` returns to the session model.
     pub fn set_model_override(&self, model_override: Option<AgentModelOverride>) {
         *self
             .inner
@@ -1008,8 +945,6 @@ impl Agent {
         self.inner.shared.lock().await.state.messages = messages;
     }
 
-    /// Append rows to the transcript under ONE state lock (the atomic
-    /// form of the `state()` + `set_messages` read-modify-write).
     pub async fn append_messages(&self, messages: Vec<AgentMessage>) {
         self.inner
             .shared
@@ -1020,8 +955,6 @@ impl Agent {
             .extend(messages);
     }
 
-    /// Mutate the transcript under ONE state lock (the atomic form of the
-    /// `state()` + `set_messages` read-modify-write).
     pub async fn mutate_messages(&self, mutate: impl FnOnce(&mut Vec<AgentMessage>)) {
         mutate(&mut self.inner.shared.lock().await.state.messages);
     }
@@ -1183,8 +1116,6 @@ impl Agent {
             || self.inner.follow_up_queue.lock().unwrap().has_items()
     }
 
-    /// The loop's provider stream function (the side-thread clone passes the
-    /// same function to its own loop).
     #[must_use]
     pub fn stream_fn(&self) -> Option<&StreamFn> {
         self.inner.stream_fn.as_ref()
@@ -1256,8 +1187,6 @@ impl Agent {
                 return;
             }
             if idle_rx.changed().await.is_err() {
-                // The active run slot was taken (finished) without a final
-                // notification; treat as idle.
                 return;
             }
         }
@@ -1287,9 +1216,6 @@ impl Agent {
     /// Panics if the `run` mutex is poisoned.
     pub async fn prompt(&self, input: impl Into<AgentPromptInput>) -> anyhow::Result<()> {
         if self.inner.run.lock().unwrap().is_some() {
-            // The busy refusal is TYPED (the same message text): a caller
-            // that lost the run slot between its own check and this one
-            // classifies it instead of matching text.
             return Err(anyhow::Error::new(AgentContinueError::new(
                 AgentContinueErrorCode::Busy,
                 "Agent is already processing a prompt. Use steer() or followUp() to queue messages, or wait for completion.",
@@ -1315,9 +1241,6 @@ impl Agent {
         input: impl Into<AgentPromptInput>,
     ) -> anyhow::Result<()> {
         if self.inner.run.lock().unwrap().is_some() {
-            // The busy refusal is TYPED (the same message text): a caller
-            // that lost the run slot between its own check and this one
-            // classifies it instead of matching text.
             return Err(anyhow::Error::new(AgentContinueError::new(
                 AgentContinueErrorCode::Busy,
                 "Agent is already processing a prompt. Use steer() or followUp() to queue messages, or wait for completion.",
@@ -1339,8 +1262,6 @@ impl Agent {
                 let _ = failed_tx.send(error);
             }
         });
-        // A dropped start signal means the run refused to start before its
-        // executor ran; the failure channel carries the refusal.
         if started_rx.await.is_ok() {
             return Ok(());
         }
@@ -1402,8 +1323,6 @@ impl Agent {
         self.inner.run_continuation().await
     }
 
-    /// The loop's event sink for external embedding: forwards events through
-    /// this agent's listener processing (the TS class keeps this private).
     #[must_use]
     pub fn event_sink(self: &Arc<Self>) -> AgentEventSink {
         let inner = Arc::clone(&self.inner);
@@ -1688,9 +1607,6 @@ mod tests {
             }
         }
 
-        // The initial pair matches the writer's first target pair, so a
-        // reader that samples before the writer's first update observes
-        // a consistent state, not the boot default.
         let agent = Arc::new(Agent::new(AgentOptions {
             initial_state: AgentInitialState {
                 model: Some(model("model-a")),

@@ -1,4 +1,3 @@
-//! The kill9 restart regression: the session re-registers and survives
 use super::*;
 
 #[test]
@@ -15,8 +14,6 @@ fn supervisor_kill9_restart_sessions_re_register_and_survive() {
     let (mut client, hello) = Client::connect(&socket);
     assert_eq!(hello["type"], "daemon_hello");
 
-    // Each session has a slow first turn (streaming while the supervisor
-    // dies) and a second turn for the post-restart attach.
     let mut sessions = Vec::new();
     for index in 0..3 {
         let script_path = dir.path().join(format!("script-{index}.json"));
@@ -89,7 +86,6 @@ fn supervisor_kill9_restart_sessions_re_register_and_survive() {
     }
     assert_eq!(started_streams, 3, "all three sessions stream");
 
-    // kill -9 the supervisor; sessions must keep running.
     daemon.child.kill().expect("kill -9 supervisor");
     let _ = daemon.child.wait();
 
@@ -98,8 +94,6 @@ fn supervisor_kill9_restart_sessions_re_register_and_survive() {
         descriptors.push(load_worker_descriptor(&agent_dir, &socket, session_id));
     }
 
-    // The in-flight turns complete while no supervisor exists (direct
-    // worker connections).
     std::thread::sleep(Duration::from_millis(1600));
     for (descriptor, index) in descriptors.iter().zip(0..3) {
         assert!(
@@ -195,8 +189,6 @@ fn supervisor_kill9_restart_sessions_re_register_and_survive() {
     assert_eq!(done["success"], true, "post-restart prompt failed: {done}");
     let answer = loop {
         let line = client2.next_line_of_type(&mut second_turn_lines, "session_event");
-        // The user row arrives as its own message_end pair first; the
-        // answer is the assistant's final message_end.
         if line["event"]["type"].as_str() == Some("message_end")
             && line["event"]["message"]["role"] == "assistant"
         {

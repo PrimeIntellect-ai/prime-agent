@@ -1,6 +1,3 @@
-//! `AuthStorage`: credential resolution with runtime overrides, environment
-//! keys, stored credentials, fallback resolvers, and stale-marking.
-
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -41,7 +38,6 @@ fn now_epoch_ms() -> i64 {
         .map_or(i64::MAX, |d| d.as_millis() as i64)
 }
 
-/// Provider gate for the whole refresh, including credential commit and reload.
 fn refresh_flight_lock(provider: &str) -> &'static std::sync::Mutex<()> {
     static FLIGHTS: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<String, &'static std::sync::Mutex<()>>>,
@@ -68,7 +64,6 @@ struct AuthSourceCandidate {
     label: Option<String>,
     identity_fingerprint: String,
     value_fingerprint: Option<String>,
-    /// Deferred value material (commands that must run at read time).
     resolve_value_fingerprint: Option<ValueFingerprintResolver>,
 }
 
@@ -155,24 +150,15 @@ impl OAuthIntegration for NoOAuth {
     }
 }
 
-/// The seam through which auth resolution reads ambient credentials.
-/// Production reads the real environment; tests inject a fixed mapping.
 pub(crate) trait EnvCredentialSource: Send + Sync {
-    /// Env var names (priority order) currently set to non-empty values that
-    /// would supply the provider's API key, if any.
     fn key_names(&self, provider: &str) -> Option<Vec<String>>;
     fn api_key(&self, provider: &str) -> Option<String>;
-    /// Raw `PRIME_TEAM_ID` value if set; the caller trims and rejects empty.
     fn prime_team_id(&self) -> Option<String>;
-    /// Identity material for ambient multi-variable credential sources
-    /// (AWS profiles, container credentials, Google ADC projects).
     fn ambient_identity_material(&self, provider: &str) -> String;
 }
 
 struct ProcessEnvCredentials;
 
-/// No-op environment source: no ambient variable supplies a key or team
-/// id; the hermetic seam behind [`AuthStorage::in_memory_without_env`].
 struct NoEnvCredentials;
 
 impl EnvCredentialSource for NoEnvCredentials {
@@ -254,10 +240,8 @@ impl EnvCredentialSource for ProcessEnvCredentials {
     }
 }
 
-/// Fallback key resolver (custom provider configs).
 pub type FallbackResolver = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
-/// Deferred value-fingerprint resolver (command keys).
 type ValueFingerprintResolver = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
 pub struct AuthStorage {
@@ -276,8 +260,6 @@ pub struct AuthStorage {
     /// failing auth file would otherwise grow the list for the session
     /// lifetime.
     errors: Vec<String>,
-    /// Memoized candidates (TS `authCandidateMemos`), keyed by `source:provider`,
-    /// superseded when the hashed material changes.
     candidate_memos: std::sync::Mutex<HashMap<String, (String, AuthSourceCandidate)>>,
 }
 
@@ -306,18 +288,13 @@ impl AuthStorage {
         auth
     }
 
-    /// File-backed storage at `agentDir/auth.json`.
     pub fn create(agent_dir: impl AsRef<std::path::Path>) -> Self {
-        // Matches TS delegating to the oauth registry on every instance;
-        // only token refresh gains (api_key_for is the passthrough).
         Self::create_with_oauth(
             agent_dir,
             Arc::new(super::provider_oauth::ProviderOAuth::new()),
         )
     }
 
-    /// File-backed storage with an explicit OAuth integration (the MCP
-    /// manager uses this so stored `mcp:*` tokens refresh on expiry).
     pub fn create_with_oauth(
         agent_dir: impl AsRef<std::path::Path>,
         oauth: Arc<dyn OAuthIntegration>,
@@ -332,13 +309,10 @@ impl AuthStorage {
         Self::in_memory_with_env_source(data, oauth, Arc::new(ProcessEnvCredentials))
     }
 
-    /// In-memory storage with no ambient environment source: hermetic for hosts
-    /// and harnesses that must pin the model catalog scope.
     pub fn in_memory_without_env(data: &AuthStorageData, oauth: Arc<dyn OAuthIntegration>) -> Self {
         Self::in_memory_with_env_source(data, oauth, Arc::new(NoEnvCredentials))
     }
 
-    /// In-memory storage with an injected environment source (hermetic tests).
     #[cfg(test)]
     pub(crate) fn in_memory_with_env(
         data: &AuthStorageData,
@@ -387,8 +361,6 @@ impl AuthStorage {
     }
 
     pub fn reload(&mut self) {
-        // A locked protocol read on any cache miss; the process-cached
-        // copy on a hit.
         let result = self.storage.read();
         match result.and_then(|content| parse_storage_data(content.as_deref())) {
             Ok(data) => {
@@ -410,7 +382,6 @@ impl AuthStorage {
         self.errors.push(error.to_string());
     }
 
-    /// Runtime API-key override (CLI `--api-key`); not persisted.
     pub fn set_runtime_api_key(&mut self, provider: &str, api_key: String) {
         self.clear_stale_auth_source(provider, AuthSource::Runtime);
         self.runtime_overrides.insert(provider.to_string(), api_key);
@@ -421,7 +392,6 @@ impl AuthStorage {
         self.runtime_overrides.remove(provider);
     }
 
-    /// Fallback resolver for keys from custom provider configs (models.json).
     pub fn set_fallback_resolver(&mut self, resolver: FallbackResolver) {
         self.fallback_resolver = Some(resolver);
     }
@@ -460,14 +430,10 @@ impl AuthStorage {
         }
     }
 
-    /// Memo marker for candidates whose value material could not be resolved into a
-    /// key: the entry is keyed by everything else the candidate hashes.
     fn auth_source_lazy_value_key() -> &'static str {
         "value-lazy"
     }
 
-    /// The memo key is the hashed material itself, so the memo is
-    /// superseded exactly when the material is.
     fn reuse_auth_source_candidate(
         &self,
         source: AuthSource,
@@ -588,8 +554,6 @@ impl AuthStorage {
         let identity_material = env_keys
             .and_then(|keys| keys.first().cloned())
             .unwrap_or_else(|| self.env_credentials.ambient_identity_material(provider));
-        // Env values are deliberately re-read on every call; the memo
-        // only skips re-fingerprinting unchanged material.
         let key = format!("{identity_material} {api_key}");
         Some(
             self.reuse_auth_source_candidate(AuthSource::Environment, provider, key, || {
@@ -721,12 +685,10 @@ impl AuthStorage {
         self.data.get(provider).is_some()
     }
 
-    /// Any form of auth configured (never refreshes tokens).
     pub fn has_auth(&self, provider: &str) -> bool {
         self.available_candidate(provider, true).is_some()
     }
 
-    /// Status without credential values.
     pub fn get_auth_status(&self, provider: &str) -> AuthStatus {
         let candidates = self.auth_source_candidates(provider, true);
         let mut has_stale = false;
@@ -756,7 +718,6 @@ impl AuthStorage {
         self.data.clone()
     }
 
-    /// Mark the current credential stale (e.g. the server rejected it).
     pub fn mark_auth_stale(&mut self, provider: &str) -> bool {
         let Some(candidate) = self.available_candidate(provider, true) else {
             return false;
@@ -824,11 +785,9 @@ impl AuthStorage {
             self.record_error(&error);
             return;
         }
-        // Reload from what we wrote.
         self.reload();
     }
 
-    /// Provider-scoped request headers (prime-inference team header only).
     pub fn get_provider_headers(
         &self,
         provider_id: &str,

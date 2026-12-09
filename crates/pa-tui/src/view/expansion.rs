@@ -82,10 +82,6 @@ impl AgentView {
         }
     }
 
-    /// The Ctrl+O cycle (`app.tools.expand`, TS `toggleToolOutputExpansion` +
-    /// `applyChatExpansion`): step the conversation level and reset every card to it — the
-    /// flips are XOR-ed against the level. The stale-mark is required: a toggled entry's cache
-    /// slot holds its flipped rows.
     pub(crate) fn cycle_detail(&mut self) {
         let toggled = std::mem::take(&mut self.toggled_cards);
         for index in toggled
@@ -106,8 +102,6 @@ pub(super) mod tests {
     use crate::tool_card::ToolCallCard;
     use serde_json::json;
 
-    /// A settled `bash` card whose output out-talls the collapsed preview, so expansion is the
-    /// only way its first output lines render.
     pub(in crate::view) fn finished_tool_card(id: &str, line: &str) -> ChatEntry {
         let output = (1..=8)
             .map(|number| format!("{line} {number}"))
@@ -138,16 +132,12 @@ pub(super) mod tests {
             .join("\n")
     }
 
-    /// The Ctrl+O cycle resets a toggled card (TS `applyChatExpansion` overwrites every
-    /// component's `expanded`): the cleared flip re-renders.
     #[test]
     fn the_detail_cycle_resets_a_toggled_card() {
         let mut view = AgentView::new(Theme::builtin("prime", ColorMode::TrueColor));
         view.push_entry(finished_tool_card("c0", "alpha"));
         view.push_entry(finished_tool_card("c1", "beta"));
         assert_eq!(view.detail, Detail::Overview);
-        // The click toggles card 0 alone: its first output lines render,
-        // card 1's stay folded.
         view.toggle_card_expansion(0);
         let toggled = transcript_text(&mut view);
         assert!(
@@ -158,8 +148,6 @@ pub(super) mod tests {
             !toggled.contains("beta 1"),
             "the other card stays collapsed: {toggled}"
         );
-        // The cycle resets every card to each new level: `details` keeps
-        // the output collapsed, `all` expands every card.
         view.cycle_detail();
         let at_details = transcript_text(&mut view);
         assert_eq!(view.detail, Detail::Details);

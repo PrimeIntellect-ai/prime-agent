@@ -1,21 +1,12 @@
-//! Slash-command chat rows: the durable echo row session commands append
-//! (`session_slash_command`): the `/name` token in `accent` and `@path` / `--flag` tokens
-//! in `success` / `mdLink`. The outcome rows render in the status-row class instead
-//! (operator ruling 2026-09-25: command output is system output, never user text).
-
 use crate::theme::{Theme, ThemeBg};
 use crate::width::str_width;
 use crate::{Line, Span};
 use ratatui::style::Style;
 
-/// `Box(2,1)` content width: 2 columns of padding on each side, matching
-/// the user-message block.
 fn content_width(width: usize) -> usize {
     width.saturating_sub(4).max(1)
 }
 
-/// Every content span carries the block background, so a fg-only styled token cannot
-/// open a transparent gap in the block.
 fn block_row(spans: Line, bg: Style, width: usize) -> Line {
     let mut row: Line = vec![Span::styled("  ".to_string(), bg)];
     for mut span in spans {
@@ -29,10 +20,6 @@ fn block_row(spans: Line, bg: Style, width: usize) -> Line {
     row
 }
 
-/// The command echo row: the full typed command, laid out like a user message. The
-/// `/name` segment renders in `accent` (the whole text when the row is not a slash
-/// command); `@path` and `--flag` tokens highlight in `success` and `mdLink`, a bare
-/// `--` only for argument-taking commands; a wrapped token keeps its color on both halves.
 #[must_use]
 pub fn render_slash_command(text: &str, theme: &Theme, width: usize) -> Vec<Line> {
     let bg = theme.bg_style(ThemeBg::UserMessageBg);
@@ -49,7 +36,6 @@ pub fn render_slash_command(text: &str, theme: &Theme, width: usize) -> Vec<Line
         rows.push(block_row(Vec::new(), bg, width));
     }
     rows.push(vec![Span::styled(" ".repeat(width), bg)]);
-    // Zone markers on the echo block; result rows render unmarked.
     if let Some(first) = rows.first_mut() {
         crate::osc133::mark_start(first);
     }
@@ -59,10 +45,7 @@ pub fn render_slash_command(text: &str, theme: &Theme, width: usize) -> Vec<Line
     rows
 }
 
-/// Styled source paragraphs shared by rendering and exact row measurement.
 fn source_paragraphs(text: &str, theme: &Theme) -> Vec<Line> {
-    // The accent and token spans over the typed text, default foreground
-    // between them.
     let mut styled: Line = Vec::new();
     let mut offset = 0usize;
     for span in crate::prompt_highlight::slash_command_source_spans(text) {
@@ -83,7 +66,6 @@ fn source_paragraphs(text: &str, theme: &Theme) -> Vec<Line> {
             text, offset, total,
         )));
     }
-    // Wrap the styled line, splitting on the source newlines.
     let mut paragraphs: Vec<Line> = vec![Vec::new()];
     for span in &styled {
         for (index, part) in span.content.split('\n').enumerate() {
@@ -153,8 +135,6 @@ mod tests {
         row.iter().map(|s| (s.content.clone(), s.style)).collect()
     }
 
-    /// The styled spans of one render at `Style` level: token colors on the block
-    /// background (the block paints the whole row) and the default foreground between.
     fn echo_styles() -> (Style, Style, Style, Style, Style) {
         let theme = theme();
         let bg = theme
@@ -173,8 +153,6 @@ mod tests {
 
     #[test]
     fn echo_row_styles_command_and_tokens_like_ts() {
-        // Accent on the leading `/name`, default foreground between,
-        // `success`/`mdLink` on the tokens.
         let (accent, success, md_link, plain, pad) = echo_styles();
         let rows = render_slash_command("/compact fix @Cargo.toml --quiet", &theme(), 60);
         let styled = spans_of(&rows[1]);
@@ -190,7 +168,6 @@ mod tests {
                 (" ".repeat(26), pad),
             ]
         );
-        // The whole text accents when the row is not a slash command.
         let rows = render_slash_command("plain echo text", &theme(), 60);
         let styled = spans_of(&rows[1]);
         assert_eq!(
@@ -201,8 +178,6 @@ mod tests {
                 (" ".repeat(43), pad),
             ]
         );
-        // An unrecognized leading `/name` still accents (the typed
-        // command, not the registry); its bare `--` does not.
         let rows = render_slash_command("/nope x -- y", &theme(), 60);
         let styled = spans_of(&rows[1]);
         assert!(
@@ -218,7 +193,6 @@ mod tests {
     #[test]
     fn echo_row_token_forms_follow_the_engine_pattern() {
         let (_, success, md_link, _, _) = echo_styles();
-        // Quoted @-paths keep their spaces.
         let rows = render_slash_command(r#"/new @"my file" --draft"#, &theme(), 60);
         let styled = spans_of(&rows[1]);
         assert!(
@@ -228,7 +202,6 @@ mod tests {
             "quoted @path keeps its spaces: {styled:?}"
         );
         assert!(styled.iter().any(|(t, s)| t == "--draft" && *s == md_link));
-        // A bare `--` highlights for argument-taking commands.
         let rows = render_slash_command("/new x -- y", &theme(), 60);
         let styled = spans_of(&rows[1]);
         assert!(styled.iter().any(|(t, s)| t == "--" && *s == md_link));
@@ -236,8 +209,6 @@ mod tests {
 
     #[test]
     fn echo_row_keeps_token_color_across_the_wrap() {
-        // A long token split by the wrap keeps its color on both halves (TS wraps the
-        // styled string, not the plain text).
         let rows = render_slash_command("/new @01234567890123456789012 tail", &theme(), 20);
         let (_, success, _, _, _) = echo_styles();
         let styled: Vec<Vec<(String, Style)>> = rows.iter().map(spans_of).collect();

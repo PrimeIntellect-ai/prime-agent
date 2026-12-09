@@ -1,9 +1,4 @@
 #!/usr/bin/env python3
-"""Real-daemon #3602 half-close check, with an owned blocked provider.
-
-Only fixture-created daemon trees are stopped. Provider arrival, not elapsed
-sleep, proves the initial turn is busy and the queued prompt actually drains.
-"""
 import argparse
 import json
 import os
@@ -81,7 +76,6 @@ class WireClient(Client):
 
 
 def owned_processes(root):
-    """Linux hosted receipt: exact unique fixture agent-dir environment ownership."""
     expected = ('PRIME_AGENT_CODING_AGENT_DIR=' + str(root / 'agent')).encode()
     owned = []
     for directory in Path('/proc').iterdir():
@@ -101,8 +95,6 @@ def settle_owned_processes(root, observed):
     remaining = owned_processes(root)
     observed['remaining_owned_processes'] = remaining
     if remaining:
-        # Failed cleanup never becomes a green receipt. Best-effort signals
-        # recheck exact fixture ownership before touching each detached process.
         for sig in (signal.SIGTERM, signal.SIGKILL):
             for pid in owned_processes(root):
                 try:
@@ -120,7 +112,6 @@ def validate_rename_trigger(data, active):
 
 
 def pause_released(client, active, pause_id):
-    """A non-owner cannot release this lease; success means cleanup removed it."""
     try:
         client.call('release_session_input_pause', activeSessionId=active, pauseId=pause_id)
         return True
@@ -177,9 +168,6 @@ def run_case(binary, root, observed):
         before = b.call('get_state', activeSessionId=active)
         assert before['attachedClients'] == 1, before
         assert not pause_released(b, active, pause_id), 'pause was not held before disconnect'
-        # A rename is a legal non-input action while a pause is held; it publishes
-        # the attached event that must fail its write to A. A keeps its write half
-        # open, so no read EOF can clean up.
         a.sock.shutdown(socket.SHUT_RD)
         trigger = observed['rename_trigger_response'] = b.call('set_session_name',
             activeSessionId=active, name='Write cleanup fixture')
@@ -201,8 +189,6 @@ def run_case(binary, root, observed):
         queued = observed['before_provider_release']
         assert SECOND in queued['steering'] + queued['followUp'], queued
         provider.release.set()
-        # This marker can only arrive if the dead client's held pause released;
-        # a passing wait_for_idle alone could overlook a paused queued prompt.
         provider.wait_for(SECOND)
         responses['settle_second_client'] = b.call('wait_for_idle', activeSessionId=active)
         responses['queue_after_drain'] = b.call('get_queue', activeSessionId=active)
@@ -220,8 +206,6 @@ def run_case(binary, root, observed):
         if process and process.poll() is None and clients:
             try:
                 clients[0].call('shutdown', force=True)
-                # The daemon's close waits for every fixture peer to close.
-                # The SECOND provider-arrival proof already finished above.
                 for client in clients:
                     client.close()
                 process.wait(timeout=15)

@@ -1,8 +1,3 @@
-//! First-run onboarding surface: the brand mark over its animated lab field, the welcome line, and
-//! the flow panels the first-run flow mounts inside the block. [`OnboardingChoice`] is the reusable
-//! question panel. A startup model that is ready skips to the question (TS `immediate: true`); no
-//! usable model runs the full flow (TS `runOnboardingFlow`).
-
 use crate::keybindings::KeybindingsManager;
 use crate::keys::KeyId;
 use crate::onboarding_choice::{OnboardingChoice, OnboardingChoiceOption, OnboardingChoiceOptions};
@@ -14,7 +9,6 @@ use ratatui::style::{Color, Modifier, Style};
 pub const TRACE_OPT_IN_PROMPT: &str = "Share agent traces with Prime Intellect?";
 const TRACE_OPT_IN_DESCRIPTION: &str = "Trace sharing helps us train better open-source models and improve the open agent ecosystem for everyone.";
 const TRACE_OPT_IN_NOTE: &str = "You can change this anytime with /traces.";
-/// Choice rows: `Share` opts in (index 0), `Not now` keeps traces off.
 const CHOICES: [&str; 2] = ["Share", "Not now"];
 
 pub(crate) fn trace_question_options() -> Vec<OnboardingChoiceOption> {
@@ -39,8 +33,6 @@ pub(crate) fn trace_question_config() -> OnboardingChoiceOptions {
 pub const TEAM_QUESTION_PROMPT: &str = "Which account should Prime Agent use?";
 pub const PERSONAL_ACCOUNT_LABEL: &str = "Personal account";
 
-/// The team question's rows: the personal account first, then one row per
-/// team with its slug as the dim `@detail` identifier.
 pub(crate) fn team_question_options(
     teams: &[crate::auth_panel::PrimeTeamOption],
 ) -> Vec<OnboardingChoiceOption> {
@@ -50,7 +42,6 @@ pub(crate) fn team_question_options(
     }];
     options.extend(teams.iter().map(|team| {
         OnboardingChoiceOption {
-            // Provider-supplied rows get the control-character scrub.
             label: crate::menu_panel::scrub_controls(&team.name),
             detail: team
                 .slug
@@ -98,28 +89,18 @@ fn cell(character: char, tone: ThemeColor, priority: u8) -> SplashCell {
     }
 }
 
-/// The outcome of one onboarding key press.
 pub enum OnboardingDecision {
-    /// Enter on a choice row: the index of the selected option.
     Selected(usize),
-    /// Cancel: the flow completed without an answer.
     Cancelled,
-    /// Exit keys while onboarding owns the pane: quit the app.
     Exit,
-    /// Enter on the welcome screen's login action: the full flow starts.
     Begin,
-    /// The connect-more-providers picker's answer.
     Pick(crate::onboarding_flow::ProviderPick),
 }
 
-/// The onboarding pane state: the animation frame, the started flag (the welcome text never returns
-/// once a flow owns the block), and the mounted flow panel.
 #[derive(Debug)]
 pub struct OnboardingScreen {
     frame: u64,
     flow_started: bool,
-    /// The mounted flow panel (the flow never nests its panels, so one slot
-    /// covers the sequence).
     panel: Option<OnboardingPanel>,
 }
 
@@ -138,15 +119,11 @@ impl Default for OnboardingScreen {
 }
 
 impl OnboardingScreen {
-    /// The model-ready branch's splash (TS `immediate: true`): the trace
-    /// question mounts directly under the brand mark.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// The full flow's splash: the welcome text and the single login action, until Enter starts the
-    /// flow.
     #[must_use]
     pub fn welcome() -> Self {
         Self {
@@ -156,7 +133,6 @@ impl OnboardingScreen {
         }
     }
 
-    /// Mount one flow panel — the flow has started, and the welcome text never comes back.
     pub fn mount_panel(&mut self, panel: OnboardingPanel) {
         self.flow_started = true;
         self.panel = Some(panel);
@@ -166,44 +142,33 @@ impl OnboardingScreen {
         self.frame = self.frame.wrapping_add(1);
     }
 
-    /// Handle one key id. `None` keeps the pane waiting. `osc_sink` carries a
-    /// copy's OSC 52 fallback (the login dialog's URL copy).
     pub(crate) fn handle_key(
         &mut self,
         key: &KeyId,
         kb: &KeybindingsManager,
         osc_sink: &mut crate::clipboard::OscSink,
     ) -> Option<OnboardingDecision> {
-        // Onboarding owns the pane before the editor exists, so its panels answer the exit keys
-        // themselves.
         if kb.matches(key, "app.clear") || kb.matches(key, "app.exit") {
             return Some(OnboardingDecision::Exit);
         }
         if let Some(panel) = self.panel.as_mut() {
             return panel.handle_key(key, kb, osc_sink);
         }
-        // The welcome screen binds one key: Enter starts the flow (cancel is
-        // deliberately unbound — signing in is the only way forward).
         if !self.flow_started && kb.matches(key, "tui.select.confirm") {
             return Some(OnboardingDecision::Begin);
         }
         None
     }
 
-    /// One paste payload: the login dialog's field or the picker's search.
     pub fn handle_paste(&mut self, text: &str) {
         if let Some(panel) = self.panel.as_mut() {
             panel.handle_paste(text);
         }
     }
 
-    /// Fold one auth-panel request into the mounted login dialog: render requests mount into the
-    /// panel; a request with no mounted dialog cancels its flow.
     pub fn apply_auth_request(&mut self, request: crate::auth_panel::AuthPanelRequest) {
         use crate::auth_panel::AuthPanelRequest;
         match request {
-            // The guarded arm: step chatter never renders on this surface ("onboarding narrates
-            // itself"), while a direct showProgress line (the browser-sign-in fallback) does.
             AuthPanelRequest::Progress { message, chatter } => {
                 let Some(OnboardingPanel::Auth { panel, .. }) = self.panel.as_mut() else {
                     return;
@@ -237,8 +202,6 @@ impl OnboardingScreen {
                 };
                 panel.mount_paste(&prompt, tone, style, allow_empty, reply);
             }
-            // The team selection is a question in the onboarding selection language (no heading —
-            // the brand line returns), not the `/login` surface's team picker.
             AuthPanelRequest::SelectTeam {
                 teams,
                 current,
@@ -264,7 +227,6 @@ impl OnboardingScreen {
         }
     }
 
-    /// The full pane frame; the keybindings manager feeds the mounted panel's hint row.
     pub(crate) fn render(
         &mut self,
         theme: &Theme,
@@ -278,20 +240,14 @@ impl OnboardingScreen {
         lines.extend(self.mark_rows(theme, width));
         lines.push(Vec::new());
         lines.push(self.heading_line(theme));
-        // The welcome text and action render only before the flow starts; once a panel owns the
-        // block, its rows mount directly under the heading.
         match self.panel.as_mut() {
             None if !self.flow_started => {
                 lines.extend(welcome_rows(theme, width));
                 lines.push(welcome_action_row(theme, width));
             }
-            // A started flow with no mounted panel keeps one blank row in the gap.
             None => lines.push(Vec::new()),
             Some(panel) => lines.extend(panel.render(theme, width, kb)),
         }
-        // A long sign-in link can wrap through the splash's fixed logo rows. Yield the logo
-        // first so the full auth block fits whenever the pane can hold it. On a shorter terminal,
-        // keep the block's final input and action rows visible like the session dock does.
         if auth_panel_open && lines.len() > height {
             lines.drain(..(LOGO_LINES.len() + 2));
             if lines.len() > height {
@@ -305,7 +261,6 @@ impl OnboardingScreen {
         lines
     }
 
-    /// The block's heading: the mounted panel that names itself replaces the brand line.
     fn heading_line(&self, theme: &Theme) -> Line {
         let heading = self.panel.as_ref().and_then(|panel| panel.heading());
         if let Some(heading) = heading {
@@ -339,8 +294,6 @@ impl OnboardingScreen {
     fn mark_rows(&self, theme: &Theme, width: usize) -> Vec<Line> {
         let rows = LOGO_LINES.len();
         let mut canvas = vec![vec![cell(' ', ThemeColor::Dim, 0); width]; rows];
-        // The mark keeps a quiet zone on the field: ambient dots and contours still drift across
-        // the full width, scan columns only trail to the right of the zone.
         let quiet = (LOGO_INDENT, LOGO_INDENT + LOGO_WIDTH - 1, 0, rows - 1);
         self.draw_field(&mut canvas, width, rows, quiet);
         for (y, line) in LOGO_LINES.iter().enumerate() {
@@ -363,8 +316,6 @@ impl OnboardingScreen {
             .collect()
     }
 
-    /// The lab field of the old full-screen splash, scaled to the mark's band: drifting ambient
-    /// dots, a contour wave, a horizon of dashes, scan columns, and three particle traces.
     fn draw_field(
         &self,
         canvas: &mut [Vec<SplashCell>],
@@ -423,8 +374,6 @@ impl OnboardingScreen {
                 if wave > 7 {
                     wave = 15 - wave;
                 }
-                // `Math.trunc((wave - 3) / 2)`: negative waves pull the trace one
-                // row up, so keep the signed division.
                 let trace_y = (base as i64 + (wave as i64 - 3) / 2).max(0) as usize;
                 if (x + frame as usize + trace_index * 13).is_multiple_of(41) {
                     put(canvas, x, trace_y, '◆', ThemeColor::Warning, 6);
@@ -438,7 +387,6 @@ impl OnboardingScreen {
     }
 }
 
-/// Overwrite one cell when the new priority is at least the current one.
 fn put(
     canvas: &mut [Vec<SplashCell>],
     x: usize,
@@ -484,12 +432,8 @@ fn render_cells(theme: &Theme, cells: Vec<SplashCell>) -> Line {
     row
 }
 
-/// The selected-row wash: the canvas lifted a few percent toward the text colour — the theme
-/// record's `background`, else the hardcoded dark/light canvas by the text luma.
 pub(crate) fn highlight_wash(theme: &Theme) -> Color {
     let text = theme.fg_style(ThemeColor::Text).fg;
-    // `onDark = !text || isLightColor(text)` — empty or light text both mean
-    // light text over a dark canvas.
     let on_dark = match text {
         Some(Color::Rgb(r, g, b)) => {
             0.299 * f64::from(r) + 0.587 * f64::from(g) + 0.114 * f64::from(b) > 128.0
@@ -501,7 +445,6 @@ pub(crate) fn highlight_wash(theme: &Theme) -> Color {
     } else {
         (0u16, 0, 0)
     };
-    // `canvas = parseHexColor(colors.background) ?? (onDark ? DARK_CANVAS : LIGHT_CANVAS)`.
     let canvas = theme.background_rgb().map_or(
         if on_dark {
             (16u16, 16, 16)
@@ -525,7 +468,6 @@ pub(crate) fn highlight_wash(theme: &Theme) -> Color {
     }
 }
 
-/// Greedy word wrap at `width` columns.
 pub(crate) fn wrap_words(text: &str, width: usize) -> Vec<String> {
     let mut rows = Vec::new();
     let mut row = String::new();
@@ -568,9 +510,6 @@ mod tests {
         Theme::from_json(&json, mode)
     }
 
-    /// The trace-question pane at 80x24, byte-identical to the pre-PR-C render: the golden was
-    /// captured from the base commit's `OnboardingScreen::render` Debug output in the CI VM, so the
-    /// parameterized choice panel must not move a single styled cell.
     #[test]
     fn trace_question_render_is_unchanged() {
         const GOLDEN: &str = r#"[[], [Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "·   " }, Span { style: Style::new().fg(Color::Rgb(82, 82, 91)), content: "·" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "                 " }, Span { style: Style::new().fg(Color::Reset), content: "▗▄▄█▀" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "              ·   " }, Span { style: Style::new().fg(Color::Rgb(82, 82, 91)), content: "╌" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "                         ·        " }], [Span { style: Style::new().fg(Color::Rgb(245, 158, 11)), content: "◆" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "      " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·" }, Span { style: Style::new().fg(Color::Reset), content: "███▄" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "   " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "  " }, Span { style: Style::new().fg(Color::Reset), content: "▗▄███▀" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "   " }, Span { style: Style::new().fg(Color::Rgb(82, 82, 91)), content: "·" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "· " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "   " }, Span { style: Style::new().fg(Color::Rgb(56, 189, 248)), content: "▎" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "  " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "      " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·•" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "      " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "   " }, Span { style: Style::new().fg(Color::Rgb(56, 189, 248)), content: "┃" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "  " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "      " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·•" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "    · " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·" }], [Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "···" }, Span { style: Style::new().fg(Color::Reset), content: "▗█▛▐█▙" }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }, Span { style: Style::new().fg(Color::Reset), content: "▗▄█▀▗█▀" }, Span { style: Style::new().fg(Color::Rgb(82, 82, 91)), content: "╌·" }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }, Span { style: Style::new().fg(Color::Rgb(245, 158, 11)), content: "◆" }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(82, 82, 91)), content: "·" }, Span { style: Style::new().fg(Color::Rgb(56, 189, 248)), content: "▎" }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "•··" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "  " }, Span { style: Style::new().fg(Color::Rgb(245, 158, 11)), content: "◆" }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }, Span { style: Style::new().fg(Color::Rgb(56, 189, 248)), content: "▎" }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "  " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "···" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }, Span { style: Style::new().fg(Color::Rgb(56, 189, 248)), content: "┃" }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "•··" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "  " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }, Span { style: Style::new().fg(Color::Rgb(56, 189, 248)), content: "▎" }, Span { style: Style::new().fg(Color::Rgb(245, 158, 11)), content: "◆" }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "  " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "···" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }], [Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "  " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·" }, Span { style: Style::new().fg(Color::Reset), content: "▗█▛" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }, Span { style: Style::new().fg(Color::Reset), content: "▟██▙▄██▛" }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·" }, Span { style: Style::new().fg(Color::Reset), content: "▟▛" }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "   " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }, Span { style: Style::new().fg(Color::Rgb(56, 189, 248)), content: "▎" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "   " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(56, 189, 248)), content: "▎" }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "   " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(82, 82, 91)), content: "·" }, Span { style: Style::new().fg(Color::Rgb(56, 189, 248)), content: "▎" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "   " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(56, 189, 248)), content: "┃" }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "   " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }], [Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "•·" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "  " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }, Span { style: Style::new().fg(Color::Reset), content: "▗▟▌" }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·" }, Span { style: Style::new().fg(Color::Reset), content: "▐███▛▘▗▄█▖" }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "  " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·•·" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "─ " }, Span { style: Style::new().fg(Color::Rgb(56, 189, 248)), content: "▎" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "  " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "···" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "  " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "•" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "  " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·" }, Span { style: Style::new().fg(Color::Rgb(56, 189, 248)), content: "▎" }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "  " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "  " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·•·" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "  " }, Span { style: Style::new().fg(Color::Rgb(56, 189, 248)), content: "▎" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "  " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·" }, Span { style: Style::new().fg(Color::Rgb(245, 158, 11)), content: "◆" }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "  " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "•" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "  " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·" }, Span { style: Style::new().fg(Color::Rgb(56, 189, 248)), content: "┃" }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·─" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "  " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·•·" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "· " }, Span { style: Style::new().fg(Color::Rgb(56, 189, 248)), content: "▎" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "─·" }], [Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "•" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }, Span { style: Style::new().fg(Color::Reset), content: "▟███▄" }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Reset), content: "▄▄▟███▀" }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "   " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·•" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(56, 189, 248)), content: "┃" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "  " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "   " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·" }, Span { style: Style::new().fg(Color::Rgb(56, 189, 248)), content: "▎" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "   " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·•" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(56, 189, 248)), content: "▎" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "  " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "   " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·" }, Span { style: Style::new().fg(Color::Rgb(56, 189, 248)), content: "▎" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "   " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·•" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "··" }, Span { style: Style::new().fg(Color::Rgb(56, 189, 248)), content: "┃" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "  " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·" }], [Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "    " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·" }, Span { style: Style::new().fg(Color::Reset), content: "▜█▛▀▘" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "  " }, Span { style: Style::new().fg(Color::Reset), content: "▜█▛▀▘" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "   " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "     " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "     " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "•" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "   · " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·" }, Span { style: Style::new().fg(Color::Rgb(82, 82, 91)), content: "·" }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "     " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "·" }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "     " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "•" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " ·   " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "     " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }, Span { style: Style::new().fg(Color::Rgb(124, 111, 175)), content: "·" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " " }], [], [Span { style: Style::new(), content: " " }, Span { style: Style::new().fg(Color::Reset), content: "Welcome to " }, Span { style: Style::new().fg(Color::Reset).bold(), content: "PRIME" }, Span { style: Style::new().fg(Color::Reset).italic(), content: " Agent" }], [], [Span { style: Style::new().fg(Color::Reset), content: " Share agent traces with Prime Intellect?" }], [], [Span { style: Style::new().fg(Color::Rgb(161, 161, 170)), content: " Trace sharing helps us train better open-source" }], [Span { style: Style::new().fg(Color::Rgb(161, 161, 170)), content: " models and improve the open agent ecosystem for" }], [Span { style: Style::new().fg(Color::Rgb(161, 161, 170)), content: " everyone." }], [], [Span { style: Style::new(), content: " " }, Span { style: Style::new().fg(Color::Reset).bg(Color::Rgb(35, 35, 35)).bold(), content: "> Share" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)).bg(Color::Rgb(35, 35, 35)), content: "                       " }], [Span { style: Style::new(), content: " " }, Span { style: Style::new().fg(Color::Rgb(161, 161, 170)), content: "  Not now" }, Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: "                     " }], [], [Span { style: Style::new().fg(Color::Rgb(113, 113, 122)), content: " You can change this anytime with /traces." }], [], [], []]"#;
@@ -586,14 +525,11 @@ mod tests {
             r##"{ "name": "custom", "colors": { "text": "#f4f4f5", "background": "#050506" } }"##,
             ColorMode::TrueColor,
         );
-        // Light text lifts white over the canvas (TS `HIGHLIGHT_LIFT` 0.08):
-        // blend(255, 5) = 25, blend(255, 6) = 26.
         assert_eq!(highlight_wash(&theme), Color::Rgb(25, 25, 26));
         let theme = custom_theme(
             r##"{ "name": "custom", "colors": { "text": "#f4f4f5", "background": "#050506" } }"##,
             ColorMode::Color256,
         );
-        // The 256-color mode quantizes the washed colour, not the canvas.
         assert_eq!(
             highlight_wash(&theme),
             Color::Indexed(crate::theme::rgb_to_256((25, 25, 26)))
@@ -603,14 +539,11 @@ mod tests {
             r##"{ "name": "custom", "colors": { "text": "#000000", "background": "#f0f0f0" } }"##,
             ColorMode::TrueColor,
         );
-        // Dark text lifts black over the light canvas: blend(0, 240) = 221.
         assert_eq!(highlight_wash(&theme), Color::Rgb(221, 221, 221));
     }
 
     #[test]
     fn wash_falls_back_to_the_hardcoded_canvas() {
-        // The built-in themes carry no background key: dark canvas (16,16,16)
-        // lifted toward white — blend(255, 16) = 35.
         let theme = Theme::builtin("prime", ColorMode::TrueColor);
         assert_eq!(highlight_wash(&theme), Color::Rgb(35, 35, 35));
         let theme = Theme::builtin("prime", ColorMode::Color256);
@@ -618,14 +551,11 @@ mod tests {
             highlight_wash(&theme),
             Color::Indexed(crate::theme::rgb_to_256((35, 35, 35)))
         );
-        // A 3-hex background is not the TS `parseHexColor` shape: fallback.
         let theme = custom_theme(
             r##"{ "name": "custom", "colors": { "text": "#f4f4f5", "background": "#abc" } }"##,
             ColorMode::TrueColor,
         );
         assert_eq!(highlight_wash(&theme), Color::Rgb(35, 35, 35));
-        // Dark text without a background washes over the light canvas:
-        // blend(0, 255) = 235.
         let theme = custom_theme(
             r##"{ "name": "custom", "colors": { "text": "#000000" } }"##,
             ColorMode::TrueColor,
@@ -633,8 +563,6 @@ mod tests {
         assert_eq!(highlight_wash(&theme), Color::Rgb(235, 235, 235));
     }
 
-    /// The guarded arm: `onProgress` step chatter never renders on the onboarding block, the
-    /// browser-fallback's direct line does.
     #[test]
     fn the_onboarding_fold_drops_step_chatter_keeps_direct_lines() {
         let mut screen = OnboardingScreen::welcome();
@@ -690,8 +618,6 @@ mod tests {
         );
     }
 
-    /// `showWaiting` carries no onboarding guard, so the waiting line renders here too — below the
-    /// browser URL block.
     #[test]
     fn the_onboarding_fold_renders_the_device_flow_waiting_line() {
         let mut screen = OnboardingScreen::welcome();
@@ -732,8 +658,6 @@ mod tests {
         );
     }
 
-    /// When the link wraps, the decorative mark yields its rows to the complete link and the
-    /// action row. A 24-row terminal has room for both once the mark is omitted.
     #[test]
     fn wrapped_onboarding_auth_url_keeps_the_link_and_actions_visible() {
         let mut screen = OnboardingScreen::welcome();
@@ -786,8 +710,6 @@ mod tests {
         );
     }
 
-    /// The `SelectTeam` request mounts the onboarding choice question (the brand line returns — no
-    /// heading) with the personal account first and the teams' slugs as identifiers.
     #[test]
     fn the_team_selection_mounts_the_onboarding_choice_question() {
         use crate::auth_panel::{AuthPanelRequest, PrimeTeamOption, PrimeTeamPick};
@@ -829,7 +751,6 @@ mod tests {
                     .collect::<String>()
             })
             .collect::<Vec<_>>();
-        // The heading reverted to the brand line.
         assert!(
             text.iter().any(|row| row.contains("Welcome to ")),
             "the brand line returns over the team question: {text:?}"
@@ -869,9 +790,6 @@ mod tests {
         }
     }
 
-    /// The installer's banner (install-rust.sh's awk port of this splash)
-    /// draws the same canvas as `mark_rows` — every character and tone —
-    /// for the same frame and width, so the two cannot drift.
     #[test]
     #[cfg(unix)]
     fn the_installer_banner_matches_the_splash() {

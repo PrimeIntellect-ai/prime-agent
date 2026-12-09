@@ -1,5 +1,3 @@
-//! Public command routing.
-
 use crate::daemon_discovery;
 use std::collections::HashSet;
 
@@ -14,24 +12,19 @@ use crate::global_flags::{extract_help_command_path, rotate_global_flags_before_
 use crate::mcp_command::run_mcp_management_command;
 use crate::package_command::handle_package_command;
 
-/// Environment flag marking an interactive self-update child process.
 pub const SELF_UPDATE_INTERACTIVE_CHILD_ENV: &str = "PRIME_AGENT_INTERACTIVE_SELF_UPDATE";
 
-/// Internal update-restart coordinator flags.
 pub const DAEMON_UPDATE_RESTART_COORDINATOR_FLAG: &str = "--internal-update-restart-coordinator";
 pub const DAEMON_UPDATE_RESTART_STATUS_FLAG: &str = "--internal-update-restart-status";
 pub const DAEMON_UPDATE_RESTART_ORIGIN_FLAG: &str = "--internal-update-restart-origin";
-/// The installer's daemon restart: `update --internal-update-restart-daemon --daemon-socket <path>`.
 pub const DAEMON_UPDATE_RESTART_DAEMON_FLAG: &str = "--internal-update-restart-daemon";
 
-/// The outcome of routing the argv through the public command layer.
 #[derive(Debug, Clone)]
 pub struct PublicCommandResult {
     pub handled: bool,
     pub args: Vec<String>,
     pub explicit_agents_view: bool,
     pub attach_agent: Option<String>,
-    /// The process exit code to use once handled.
     pub exit_code: Option<i32>,
 }
 
@@ -54,8 +47,6 @@ fn continue_with(args: Vec<String>) -> PublicCommandResult {
 }
 use std::io::IsTerminal as _;
 
-/// The error message used when a routed command needs a runtime subsystem that is not linked into
-/// this build yet.
 fn fail(message: impl AsRef<str>, hint: Option<String>) -> PublicCommandResult {
     eprintln!("Error: {}", message.as_ref());
     if let Some(hint) = hint {
@@ -74,8 +65,6 @@ fn handled() -> PublicCommandResult {
     HANDLED()
 }
 
-/// A handled invocation whose driver already printed everything, with its own exit code (shutdown
-/// failures exit 1).
 fn handled_with_exit(exit_code: i32) -> PublicCommandResult {
     PublicCommandResult {
         handled: true,
@@ -86,8 +75,6 @@ fn handled_with_exit(exit_code: i32) -> PublicCommandResult {
     }
 }
 
-/// A handled invocation whose `fail()` branch already printed an error: exit code 1, matching the
-/// TS `fail` helper.
 fn handled_failed() -> PublicCommandResult {
     PublicCommandResult {
         handled: true,
@@ -98,8 +85,6 @@ fn handled_failed() -> PublicCommandResult {
     }
 }
 
-/// Route the argv through the public command layer. All errors are printed
-/// directly; the result reports whether the invocation was handled, and the code.
 pub fn handle_public_command(args: &[String]) -> PublicCommandResult {
     let public: HashSet<&str> = public_command_names().into_iter().collect();
     let removed: HashSet<&str> = REMOVED_COMMAND_NAMES.iter().copied().collect();
@@ -228,7 +213,6 @@ fn print_requested_help(path: &[String]) -> PublicCommandResult {
         format!("Did you mean \"{APP_NAME} help {}\"?", full.join(" "))
     });
     if suggestion.is_none() {
-        // The exact TS message includes no hint when there is no suggestion.
         message = format!("Unknown command: {}", path.join(" "));
     }
     fail(message, hint)
@@ -275,8 +259,6 @@ fn reject_removed_command(args: &[String]) -> PublicCommandResult {
     )
 }
 
-/// The internal daemon client command behind a public command: `list` stays
-/// `list`, `stop` becomes `kill`, and nested `schedule` becomes `cron`.
 fn run_internal_agent_command(command: &str, args: &[String]) -> PublicCommandResult {
     match crate::daemon_command::run_daemon_command(command, args) {
         Ok(()) => handled(),
@@ -353,11 +335,6 @@ fn validate_schedule_args(args: &[String]) -> bool {
     true
 }
 
-/// Parse `update`'s options into the shared [`crate::self_update::SelfUpdateOptions`]:
-/// the TS booleans plus the direct-install pair (`--archive <path>` with
-/// `--source <https-url>`, which only a managed install takes and requires).
-/// Returns `None` on a usage failure
-/// (already reported).
 fn parse_update_options(args: &[String]) -> Option<crate::self_update::SelfUpdateOptions> {
     let mut invocation = crate::self_update::SelfUpdateOptions::default();
     let mut index = 0;
@@ -480,7 +457,6 @@ fn run_doctor(args: &[String]) -> PublicCommandResult {
     let Some(options) = parse_boolean_options(args, &["--fix", "--json"], "doctor") else {
         return handled_failed();
     };
-    // `doctor` inspects; `doctor --fix` reaps clearly-safe services.
     if options.contains("--fix") {
         daemon_discovery::run_reap(
             options.contains("--json"),
@@ -495,9 +471,6 @@ fn run_doctor(args: &[String]) -> PublicCommandResult {
     handled()
 }
 
-/// `prime-agent telemetry [status|on|off]`: the same report and settings
-/// switch as the `/telemetry` slash command, for the current directory's
-/// settings scope.
 fn run_telemetry(args: &[String]) -> PublicCommandResult {
     let usage = || fail(format!("Usage: {APP_NAME} telemetry [status|on|off]"), None);
     if args.len() > 1 {
@@ -528,8 +501,6 @@ fn run_telemetry(args: &[String]) -> PublicCommandResult {
     }
 }
 
-/// `prime-agent incident` (TS `runIncidentCommand`): parse the options,
-/// resolve the window once, and print the timeline.
 fn run_incident_command(args: &[String]) -> PublicCommandResult {
     let options = match crate::incident::parse_incident_options(args) {
         Ok(options) => options,
@@ -567,8 +538,6 @@ fn run_shutdown(args: &[String]) -> PublicCommandResult {
     };
     let force = options.contains("--force");
     let json = options.contains("--json");
-    // The confirmation decision (including the non-TTY failure) lives with the discovery driver,
-    // which knows the daemon count.
     let exit_code =
         daemon_discovery::run_shutdown_all(json, force, &daemon_discovery::current_state_root());
     handled_with_exit(exit_code)
@@ -663,8 +632,6 @@ fn is_self_update_source(source: &str) -> bool {
     source == "self" || source == "pi" || source == APP_NAME
 }
 
-/// A `--check` invocation: `--check` (or `--version`) with at most one
-/// `--nightly` / `--stable`. `None` when the arguments are not a check.
 fn check_invocation(args: &[String]) -> Option<crate::installer_update::UpdateOptions> {
     use pa_core::update::version::UpdateChannel;
     let mut check = false;
@@ -684,17 +651,12 @@ fn check_invocation(args: &[String]) -> Option<crate::installer_update::UpdateOp
 }
 
 fn run_update(args: &[String]) -> PublicCommandResult {
-    // `--check` (alias `--version`) reports without installing, optionally
-    // for one channel flag; mixed with anything else the parse below
-    // rejects it.
     if let Some(options) = check_invocation(args) {
         return handled_with_exit(crate::installer_update::run(&options));
     }
     let Some(options) = parse_update_options(args) else {
         return handled_failed();
     };
-    // `--rollback` and `--archive` on an installer install run the bundled
-    // installer; any other binary stays on the managed-install flow.
     if options.rollback || options.archive.is_some() {
         if let Some(prefix) = pa_core::update::installer::running_installer_prefix() {
             if options.source.is_some() {
@@ -713,10 +675,6 @@ fn run_update(args: &[String]) -> PublicCommandResult {
                     )),
                 );
             }
-            // The CLI's --force is the nightly-switch confirmation skip;
-            // the installer's own forced daemon stop is a different flag
-            // the funnel never forwards either — so the local modes refuse
-            // it instead of silently dropping it.
             if options.force {
                 return fail(
                     "--force does not apply to --rollback or --archive.",
@@ -747,9 +705,6 @@ fn run_update(args: &[String]) -> PublicCommandResult {
     ) {
         return handled_with_exit(abort_code);
     }
-    // A Rust archive activated by a historical TS installer still belongs
-    // to that managed root. Keep using its atomic launcher activation so a
-    // custom root/public-bin pair is not silently replaced by ~/.local.
     let managed_install = std::env::current_exe()
         .ok()
         .and_then(|exe| pa_core::update::install::install_root_of(&exe))
@@ -922,8 +877,6 @@ fn require_operand_count(
     false
 }
 
-/// The incident command's dispatch contract: parsed options and a once-resolved
-/// window reach `run_incident`; usage errors fail with exit 1 and the hint.
 #[cfg(test)]
 mod incident_dispatch_tests {
     use super::*;
@@ -937,8 +890,6 @@ mod incident_dispatch_tests {
 
     #[test]
     fn routes_the_incident_command_with_parsed_window_options() {
-        // The routed dispatch parses the options, resolves the window once, and
-        // runs the command; a routed run never fails with a usage error.
         let result = handle_public_command(&args(&[
             "incident",
             "--since",
@@ -1011,17 +962,14 @@ mod update_options_tests {
         parse_update_options(&args)
     }
 
-    /// The staged parse keeps its TS shape exactly.
     #[test]
     fn the_bare_and_check_invocations_short_circuit_the_staged_parse() {
         let check = ["--check"];
         let version = ["--version"];
         for args in [&check, &version] {
             let args: Vec<String> = args.iter().map(std::string::ToString::to_string).collect();
-            // The staged parse rejects the new flag: only the dispatch accepts it.
             assert!(parse_update_options(&args).is_none(), "{args:?}");
         }
-        // The staged flags still parse (the managed-install flow keeps its surface).
         assert!(parse(&["--force"]).is_some());
     }
 
@@ -1108,7 +1056,6 @@ mod update_options_tests {
         ])
         .is_none());
         assert!(parse(&["--source", "https://example.com"]).is_none());
-        // The direct install is exclusive with the channel and rollback.
         assert!(parse(&[
             "--archive",
             "/tmp/payload",
@@ -1125,7 +1072,6 @@ mod update_options_tests {
             "--rollback"
         ])
         .is_none());
-        // A missing value fails.
         assert!(parse(&["--archive"]).is_none());
         assert!(parse(&["--archive", "--source"]).is_none());
     }

@@ -1,11 +1,5 @@
-//! Tool-result entries (session-file parity): a real-engine turn whose
-//! scripted response requests an unknown tool persists a `role: "toolResult"`
-//! message entry, streams it, and counts in `get_session_stats`.
-
 use super::*;
 
-// TS `_processAgentEvent` session-file parity: a `role: "toolResult"`
-// entry persists, streams, and counts.
 #[test]
 fn tool_result_entries_persisted_and_streamed() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -78,8 +72,6 @@ fn tool_result_entries_persisted_and_streamed() {
                     tool_result_message = event["message"].clone();
                 }
             }
-            // The first turn ends after the tool result; the scripted final
-            // assistant response is persisted only before agent_end.
             Some("agent_end") => break,
             _ => {}
         }
@@ -111,7 +103,6 @@ fn tool_result_entries_persisted_and_streamed() {
     assert_eq!(stats["data"]["toolResults"], 1, "stats: {stats}");
     assert_eq!(stats["data"]["totalMessages"], 4, "stats: {stats}");
 
-    // The TS envelope shape on disk.
     let session_file = std::path::PathBuf::from(
         stats["data"]["sessionFile"]
             .as_str()

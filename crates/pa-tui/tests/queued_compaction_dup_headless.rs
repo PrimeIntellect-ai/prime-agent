@@ -27,7 +27,6 @@ fn session_event(event: &Value, sequence: u64) -> Value {
     })
 }
 
-/// The compaction summary message the store walk synthesizes.
 fn compaction_summary_message() -> Value {
     json!({
         "role": "compactionSummary",
@@ -38,8 +37,6 @@ fn compaction_summary_message() -> Value {
     })
 }
 
-/// The manual compaction's settled pair, then the queued prompt's delivery
-/// frames — one burst, in wire order.
 fn compaction_and_queued_frames() -> Vec<Value> {
     let user_message = json!({
         "role": "user",
@@ -78,8 +75,6 @@ fn compaction_and_queued_frames() -> Vec<Value> {
     ]
 }
 
-/// A compaction pair with no turn frames around it: the settled-compaction
-/// refresh must fire on the transition alone.
 fn compaction_only_frames() -> Vec<Value> {
     vec![
         session_event(
@@ -248,9 +243,6 @@ fn a_row_racing_the_post_compaction_collapse_renders_once() {
     );
 }
 
-/// A compaction with no turn frames around it still refreshes the tray's
-/// context usage: the mock must see the stats command land after the
-/// collapse.
 #[test]
 fn a_settled_compaction_refreshes_the_tray_stats() {
     std::env::remove_var("TMUX");

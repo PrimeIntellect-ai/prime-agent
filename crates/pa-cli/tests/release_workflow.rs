@@ -1,6 +1,3 @@
-// large_futures: stack-resident futures on hot paths by design.
-// too_many_lines: style gate, not correctness. Casts: 64-bit targets;
-// narrowing sits at bounded OS/protocol boundaries.
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -10,29 +7,6 @@
     clippy::cast_precision_loss
 )]
 
-//! Release workflow assertion gates - the port of the TS repo's
-//! `packages/coding-agent/test/release-workflow.test.ts` (TS PR #2319 for
-//! bug #2265): the promote job's artifact-download layout must stay
-//! deterministic no matter how many artifacts the build matrix uploaded.
-//!
-//! `actions/download-artifact@v8` (the pinned revision) places a single
-//! artifact's files directly in `path` and only nests one directory per
-//! artifact when the run uploaded more than one (`src/download-artifact.ts`:
-//! the `artifacts.length === 1` branch of the download-path ternary). A
-//! one-target release run would therefore land flat in `incoming/`, where the
-//! promote gates iterate one directory per artifact - hash continuity would
-//! silently verify zero archives and the merge would emit an empty manifest.
-//! That is the release-side form of the TS bug: beta-only or stable-only
-//! releases validating against a layout their validation step did not expect.
-//!
-//! The structural gates run everywhere. The behavior gates execute the
-//! workflow's own step scripts against simulated downloads for both layout
-//! modes (the port of the TS test's per-channel triad: production-only,
-//! beta-only, both - here one target, five targets, none) and skip with a
-//! logged reason where the box's python3 is below the floor the step
-//! scripts need (python 3.12: the merge step unpacks with
-//! `extractall(filter=)`; the promote runner's ubuntu-24.04 provides it).
-
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -41,16 +15,10 @@ use std::process::{Command, Output};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-/// The fixture version the assembled artifacts carry.
 const VERSION: &str = "0.9.9";
 
-/// The promote step that validates the archive contract of shipped TS updaters.
 const NATIVE_COMPAT_STEP: &str = "Verify historical native updater compatibility";
 
-/// The current build matrix (release.yml's `build-gnu` + `build-darwin` +
-/// `build-windows` jobs): the five standalone targets. The single-artifact
-/// case stands in for a trimmed matrix; the five-target case is today's
-/// full release.
 const TARGETS: [&str; 5] = [
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",
@@ -59,7 +27,6 @@ const TARGETS: [&str; 5] = [
     "x86_64-pc-windows-msvc",
 ];
 
-/// The release-platform alias (`assemble_artifacts.py` `TARGET_ALIASES`).
 fn platform_alias(target: &str) -> &'static str {
     match target {
         "x86_64-unknown-linux-gnu" => "linux-x64",
@@ -71,9 +38,6 @@ fn platform_alias(target: &str) -> &'static str {
     }
 }
 
-/// The staged payload binary name for one target
-/// (`assemble_artifacts.py` `binary_name_for_target`): the MSVC build
-/// ships `prime-agent.exe`.
 fn binary_name(target: &str) -> &'static str {
     match target {
         "x86_64-pc-windows-msvc" => "prime-agent.exe",
@@ -81,7 +45,6 @@ fn binary_name(target: &str) -> &'static str {
     }
 }
 
-/// The repo root (crates/pa-cli -> crates -> root): the workflows live there.
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
@@ -112,7 +75,6 @@ struct Step {
     env: Option<serde_yaml::Value>,
 }
 
-/// The promote job's steps from the committed `.github/workflows/release.yml`.
 fn promote_steps() -> Vec<Step> {
     let text = fs::read_to_string(repo_root().join(".github/workflows/release.yml"))
         .expect("read .github/workflows/release.yml");
@@ -125,7 +87,6 @@ fn promote_steps() -> Vec<Step> {
         .clone()
 }
 
-/// A step's position by its exact name.
 fn step_position(steps: &[Step], name: &str) -> usize {
     steps
         .iter()
@@ -133,9 +94,6 @@ fn step_position(steps: &[Step], name: &str) -> usize {
         .unwrap_or_else(|| panic!("release.yml promote is missing the step {name:?}"))
 }
 
-/// The python3 interpreter when it is at least `min_version`, or None
-/// otherwise (the behavior gates skip with a logged reason). The merge step
-/// unpacks with `tar.extractall(..., filter="data")`, a python 3.12 API.
 fn python3_binary(min_version: (u8, u8)) -> Option<PathBuf> {
     let output = Command::new("python3").arg("--version").output();
     let Ok(status) = output else {
@@ -165,7 +123,6 @@ fn python3_binary(min_version: (u8, u8)) -> Option<PathBuf> {
     }
 }
 
-/// Run one workflow step script (its committed `run:` text) in `cwd`.
 fn run_step(cwd: &Path, step: &Step) -> Output {
     if step.name.as_deref() == Some(NATIVE_COMPAT_STEP) {
         let scripts = cwd.join("verification-source/scripts/release");
@@ -211,8 +168,6 @@ fn sha256_file(path: &Path) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// An extractable release archive with authentic historical installer assets.
-/// `omitted_members` allows a regression case to remove a required file.
 fn write_fixture_tarball(
     out_path: &Path,
     payload_name: &str,
@@ -280,15 +235,10 @@ fn write_fixture_tarball(
         .expect("finish the gzip stream");
 }
 
-/// One build-job artifact in `dir` (the `assemble_artifacts.py` schema):
-/// the tarball, checksum line, and per-target manifest. Returns the row the merge must carry back.
 fn write_artifact(dir: &Path, target: &str) -> serde_json::Value {
     write_artifact_with(dir, target, &[])
 }
 
-/// Run one workflow step script in `cwd` with extra environment variables
-/// (the promote steps read the workflow's `env`; the emission step reads
-/// `RELEASE_VERSION`, the tag the release cut runs under).
 fn run_step_with_env(cwd: &Path, step: &Step, env: &[(&str, &str)]) -> Output {
     let script = step.run.as_deref().expect("the step carries a run script");
     let mut command = Command::new("bash");
@@ -301,8 +251,6 @@ fn run_step_with_env(cwd: &Path, step: &Step, env: &[(&str, &str)]) -> Output {
 
 fn write_artifact_with(dir: &Path, target: &str, omitted_members: &[&str]) -> serde_json::Value {
     fs::create_dir_all(dir).expect("create the artifact directory");
-    // The archive name the channel contract requires: the PLATFORM ALIAS,
-    // never the target triple (the update reader drops a triple-named row).
     let archive_name = format!("prime-agent-{VERSION}-{}.tar.gz", platform_alias(target));
     write_fixture_tarball(
         &dir.join(&archive_name),
@@ -336,13 +284,8 @@ fn write_artifact_with(dir: &Path, target: &str, omitted_members: &[&str]) -> se
     row
 }
 
-/// One build-job artifact in `dir`, pinned to `version` (the consume route
-/// restamps the continuous artifacts to the beta tag's version, so a
-/// fixture tree must be able to carry any tag-shaped version).
 fn write_artifact_version(dir: &Path, target: &str, version: &str) -> serde_json::Value {
     fs::create_dir_all(dir).expect("create the artifact directory");
-    // The archive name the channel contract requires: the PLATFORM ALIAS,
-    // never the target triple (the update reader drops a triple-named row).
     let archive_name = format!("prime-agent-{version}-{}.tar.gz", platform_alias(target));
     write_fixture_tarball(&dir.join(&archive_name), binary_name(target), version, &[]);
     let sha256 = sha256_file(&dir.join(&archive_name));
@@ -371,15 +314,12 @@ fn write_artifact_version(dir: &Path, target: &str, version: &str) -> serde_json
     row
 }
 
-/// The merged manifest the merge step must produce for `rows`, with the
-/// merge script's own ordering (binaries sorted by `file`).
 fn expected_merged_manifest(rows: &[serde_json::Value]) -> serde_json::Value {
     let mut rows: Vec<serde_json::Value> = rows.to_vec();
     rows.sort_by(|a, b| a["file"].as_str().cmp(&b["file"].as_str()));
     serde_json::json!({"version": format!("v{VERSION}"), "binaries": rows})
 }
 
-/// The merged SHA256SUMS text the merge step must produce for `rows`.
 fn expected_merged_sums(rows: &[serde_json::Value]) -> String {
     let mut rows: Vec<&serde_json::Value> = rows.iter().collect();
     rows.sort_by(|a, b| a["file"].as_str().cmp(&b["file"].as_str()));
@@ -395,8 +335,6 @@ fn expected_merged_sums(rows: &[serde_json::Value]) -> String {
     sums
 }
 
-/// Execute the normalize -> verify -> merge chain in `cwd` and return the
-/// normalize step's stdout plus the merged manifest the workflow would attach.
 fn run_promote_gates(cwd: &Path, steps: &[Step]) -> (String, serde_json::Value) {
     let normalize = &steps[step_position(
         steps,
@@ -426,8 +364,6 @@ fn run_promote_gates(cwd: &Path, steps: &[Step]) -> (String, serde_json::Value) 
     (normalize_stdout, merged)
 }
 
-/// Native release jobs must exercise the current channel installer as well
-/// as the retained TypeScript updater before their artifacts reach promotion.
 #[test]
 fn native_release_jobs_gate_fresh_and_legacy_installation() {
     let text = fs::read_to_string(repo_root().join(".github/workflows/release.yml"))
@@ -459,10 +395,6 @@ fn native_release_jobs_gate_fresh_and_legacy_installation() {
     }
 }
 
-/// The Windows build job's structural contract: the MSVC target builds on
-/// its own runner (never inside build-gnu's linux container), the livecheck
-/// names the `.exe` binary, promote needs the job, and the channel
-/// completeness gate refuses a manifest that dropped a platform row.
 #[test]
 fn windows_build_job_contract() {
     let text = fs::read_to_string(repo_root().join(".github/workflows/release.yml"))
@@ -492,10 +424,6 @@ fn windows_build_job_contract() {
             })),
         "the Windows build compiles the MSVC target (the split-debug step is linux-only)"
     );
-    // promote's needs list and route gate must include build-windows (it
-    // builds on both routes): the YAML schema of this test reads jobs'
-    // steps; needs/if are asserted through the raw text (the Workflow
-    // struct does not model them).
     assert!(
         text.contains("needs: [build-gnu, build-darwin, build-windows, reuse-continuous]")
             && text.contains("needs.build-windows.result == 'success'"),
@@ -505,8 +433,6 @@ fn windows_build_job_contract() {
         .jobs
         .get("promote")
         .expect("the promote job exists");
-    // The completeness gate: the emission refuses a missing platform row
-    // (the platform list the installer reads must match the built set).
     let emit = promote
         .steps
         .iter()
@@ -522,7 +448,6 @@ fn windows_build_job_contract() {
         emit.contains("missing artifact rows"),
         "the emission must refuse a manifest missing a known platform's row"
     );
-    // The R2 publish renders + serves the PowerShell installer pair.
     let publish = promote
         .steps
         .iter()
@@ -540,14 +465,6 @@ fn windows_build_job_contract() {
     );
 }
 
-/// The shipped Windows binary must link the STATIC VC runtime: the
-/// MSVC target links vcruntime dynamically by default, the windows-2022
-/// runner image carries vcruntime140.dll, and a stock Windows machine does
-/// not - the dynamically linked launcher dies at process start
-/// (0xC0000135, `STATUS_DLL_NOT_FOUND`, exit -1073741515) before main runs.
-/// The operator hit exactly that on a real box (2026-10-06), so the
-/// crt-static pin is the build step's own env: only the SHIPPED binary is
-/// static, and never through Cargo.toml, whose dev builds stay dynamic.
 #[test]
 fn the_windows_build_links_the_static_vc_runtime() {
     let text = fs::read_to_string(repo_root().join(".github/workflows/release.yml"))
@@ -578,9 +495,6 @@ fn the_windows_build_links_the_static_vc_runtime() {
         rustflags.contains("target-feature=+crt-static"),
         "the Windows build must link the static VC runtime (RUSTFLAGS carries target-feature=+crt-static), got: {rustflags}"
     );
-    // The pin is the Windows build step's alone: the gnu and darwin release
-    // builds stay exactly as they are (crt-static would trade their libc
-    // contract for nothing a shipped binary needs).
     for job in ["build-gnu", "build-darwin"] {
         for step in &workflow.jobs.get(job).expect("job exists").steps {
             if let Some(run) = step.run.as_deref() {
@@ -598,8 +512,6 @@ fn the_windows_build_links_the_static_vc_runtime() {
             }
         }
     }
-    // Dev builds stay dynamic: the pin lives in the release workflow alone,
-    // never in Cargo.toml (whose every target and profile would go static).
     let cargo_toml = fs::read_to_string(repo_root().join("Cargo.toml")).expect("read Cargo.toml");
     assert!(
         !cargo_toml.contains("crt-static"),
@@ -607,8 +519,6 @@ fn the_windows_build_links_the_static_vc_runtime() {
     );
 }
 
-/// The structural gate: one count-independent download-all step, pinned to
-/// `incoming`, followed by the normalize step before the per-artifact gates.
 #[test]
 fn promote_download_layout_contract() {
     let steps = promote_steps();
@@ -676,8 +586,6 @@ fn promote_download_layout_contract() {
     );
 }
 
-/// The promote gate accepts a usable historical installer layout and rejects
-/// an archive missing a required asset before any release is published.
 #[test]
 fn historical_native_updater_gate_requires_the_compatibility_assets() {
     let Some(_python3) = python3_binary((3, 9)) else {
@@ -708,8 +616,6 @@ fn historical_native_updater_gate_requires_the_compatibility_assets() {
     );
 }
 
-/// A one-target release: the single artifact lands flat in `incoming/` and
-/// the gates must still verify its hashes and attach a manifest.
 #[test]
 fn single_artifact_release_finds_the_downloaded_manifest() {
     let Some(_python3) = python3_binary((3, 12)) else {
@@ -720,7 +626,6 @@ fn single_artifact_release_finds_the_downloaded_manifest() {
     let incoming = cwd.path().join("incoming");
     fs::create_dir_all(&incoming).expect("create incoming");
 
-    // The pinned action's single-artifact layout: the files land flat.
     let row = write_artifact(&incoming, TARGETS[0]);
     assert!(
         incoming.join("manifest.json").is_file(),
@@ -751,11 +656,6 @@ fn single_artifact_release_finds_the_downloaded_manifest() {
         .is_file());
 }
 
-/// The full five-target release (the TS test's both-channels case): every
-/// artifact arrives in its own named directory, the merged manifest must
-/// carry all five binaries (the Windows row included), and every
-/// platform's payload unpacks under its target triple with the staged
-/// binary name (`prime-agent.exe` on the MSVC target).
 #[test]
 fn five_target_release_finds_all_downloaded_manifests() {
     let Some(_python3) = python3_binary((3, 12)) else {
@@ -766,7 +666,6 @@ fn five_target_release_finds_all_downloaded_manifests() {
     let incoming = cwd.path().join("incoming");
     fs::create_dir_all(&incoming).expect("create incoming");
 
-    // The pinned action's multi-artifact layout: one directory per artifact.
     let rows: Vec<serde_json::Value> = TARGETS
         .iter()
         .map(|target| {
@@ -803,7 +702,6 @@ fn five_target_release_finds_all_downloaded_manifests() {
     }
 }
 
-/// A release whose artifacts never arrived must fail loudly at the normalize gate.
 #[test]
 fn zero_artifacts_fail_loudly_instead_of_verifying_nothing() {
     let Some(_python3) = python3_binary((3, 0)) else {
@@ -827,8 +725,6 @@ fn zero_artifacts_fail_loudly_instead_of_verifying_nothing() {
     );
 }
 
-/// Production installer updates require a stable release on both platforms;
-/// beta releases publish only the explicitly selected beta installer pair.
 #[test]
 fn production_installers_are_published_only_by_stable_releases() {
     let text = fs::read_to_string(repo_root().join(".github/workflows/release.yml"))
@@ -848,8 +744,6 @@ fn production_installers_are_published_only_by_stable_releases() {
         .run
         .as_deref()
         .expect("the publish runs a script");
-    // The route halves are delimited by their channel markers; each marker
-    // names its block exactly once in the publish script.
     let beta_marker = "# THE BETA CHANNEL";
     let stable_marker = "# THE STABLE CHANNEL";
     let beta_start = publish
@@ -880,14 +774,6 @@ fn production_installers_are_published_only_by_stable_releases() {
     );
 }
 
-/// The channel-manifest emission, executed against a real merged fixture
-/// tree (the python-in-workflow step): the win32-x64 row the build-windows
-/// job contributed rides `binaries_v2` on BOTH channels, while the v1
-/// `binaries` list keeps the TS-parity four (the platforms the TS
-/// installer served). The live stable channel stays TS-only until the
-/// first Rust stable cut re-publishes latest.json; this pins the
-/// emission's half of that contract — when that cut lands, the stable
-/// manifest carries the Windows row under `binaries_v2`.
 #[test]
 fn the_channel_manifest_carries_the_windows_row_on_both_channels() {
     let Some(_python3) = python3_binary((3, 12)) else {
@@ -899,8 +785,6 @@ fn the_channel_manifest_carries_the_windows_row_on_both_channels() {
         "Emit the channel manifest (latest.json stable / beta.json nightly)",
     )];
 
-    // The beta cut (the consume route's restamped shape: the artifacts
-    // carry the beta tag's version): beta.json carries the Windows row.
     let beta_tag = "v0.9.9-beta.7";
     let cwd = tempfile::tempdir().expect("scratch dir");
     let incoming = cwd.path().join("incoming");
@@ -973,8 +857,6 @@ fn the_channel_manifest_carries_the_windows_row_on_both_channels() {
         "the v1 binaries list never carries the Windows row"
     );
 
-    // The stable cut (the build route's shape: the artifacts carry the
-    // stable tag's version): latest.json carries the Windows row too.
     let stable_tag = format!("v{VERSION}");
     let cwd = tempfile::tempdir().expect("scratch dir");
     let incoming = cwd.path().join("incoming");
@@ -1034,11 +916,6 @@ fn the_channel_manifest_carries_the_windows_row_on_both_channels() {
     );
 }
 
-/// A tree that dropped the windows artifact (a skipped build-windows leg, a
-/// build-job regression) must never publish a shrunken channel manifest:
-/// the completeness gate refuses the release and names the missing
-/// platform — a Windows install stranded on the old channel version is
-/// worse than a failed cut.
 #[test]
 fn the_channel_manifest_refuses_a_release_missing_the_windows_row() {
     let Some(_python3) = python3_binary((3, 12)) else {
@@ -1052,7 +929,6 @@ fn the_channel_manifest_refuses_a_release_missing_the_windows_row() {
     let cwd = tempfile::tempdir().expect("scratch dir");
     let incoming = cwd.path().join("incoming");
     fs::create_dir_all(&incoming).expect("create incoming");
-    // Four targets: the windows leg never uploaded its artifact.
     for target in TARGETS.iter().take(4) {
         write_artifact(&incoming.join(format!("artifacts-{target}")), target);
     }

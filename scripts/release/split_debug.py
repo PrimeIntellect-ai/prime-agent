@@ -43,8 +43,6 @@ import sys
 import tempfile
 from pathlib import Path
 
-# Same platform alias map the assembler uses, so the decoder file name
-# matches the release naming convention exactly.
 from assemble_artifacts import TARGET_ALIASES, debug_sections
 
 

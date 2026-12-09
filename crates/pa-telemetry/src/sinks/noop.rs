@@ -1,12 +1,8 @@
-//! The opt-out fast-path sink: consumes batches without emitting anything.
-
 use std::pin::Pin;
 
 use crate::event::TelemetryEvent;
 use crate::sink::{SinkOutcome, TelemetrySink};
 
-/// Consumes every batch without side effects. Used when telemetry is disabled
-/// so callers keep a uniform [`crate::TelemetryClient`] surface.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoopSink;
 

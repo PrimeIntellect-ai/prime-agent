@@ -1,6 +1,3 @@
-//! The render surface: the frame composer (splash, search prompt, sectioned list, hints), the
-//! row builders, the notice/list/row renderers, the cell/truncate helpers, and the terminal/
-//! headless renderer.
 use super::{
     build_layout, mpsc, pad_line, section_title, str_width, truncate_text, AgentsStep,
     AgentsViewMode, AgentsViewRow, AgentsViewUiMode, Composer, Duration, Line, Result, RowKind,
@@ -13,7 +10,6 @@ impl AgentsViewMode {
         width: usize,
         height: usize,
     ) -> (Vec<Line>, Option<(usize, usize)>) {
-        // The frame height feeds the page step (TS reads `ui.terminal.rows` live at key time).
         self.last_height = height;
         if let Some(view) = self.shell_view.as_mut() {
             view.set_viewport_rows(height);
@@ -24,8 +20,6 @@ impl AgentsViewMode {
             return (lines, None);
         }
         let mut lines: Vec<Line> = Vec::new();
-        // The splash counts agent-kind rows only — nested subagent and summary rows never
-        // inflate the header.
         let count_agents = |section: Section| {
             self.rows
                 .iter()
@@ -52,11 +46,8 @@ impl AgentsViewMode {
             splash_hide_cwd: self.scope_active,
             ..Default::default()
         };
-        // `render_splash` already trails one blank row, so the incident notice rides directly
-        // under it: the warning line and its pointer stay above the scope label and the prompt.
         lines.extend(crate::chrome::render_splash(&chrome, theme, width));
         lines.extend(self.render_incident_notice(width));
-        // The scoped view's back label, dim, over the full width under the splash.
         if self.scope_active {
             if let Some(scope) = &self.options.scope {
                 let title = scope
@@ -75,8 +66,6 @@ impl AgentsViewMode {
             }
         }
 
-        // The prompt's editor mutates its own scroll state, so the theme borrow
-        // above ends here and the frame re-borrows it for the list below.
         let (header, prompt_rows, box_cursor) = self.render_prompt(width);
         lines.extend(header);
         let prompt_start = lines.len();
@@ -84,10 +73,7 @@ impl AgentsViewMode {
         let cursor = box_cursor.map(|(row, col)| (prompt_start + row, col));
         lines.push(vec![]);
 
-        // The notice panel takes its rows between the list and the hint line. A budget that
-        // cannot hold the borders and one content row falls back to the hint-line status.
         let budget = height.saturating_sub(lines.len() + 1);
-        // The notice's borrow ends here (render_list below takes the mode mutably).
         let notice_panel = self
             .notice
             .as_deref()
@@ -103,8 +89,6 @@ impl AgentsViewMode {
             .flatten()
             .map(str::to_string);
         let notice_height = notice_panel.as_ref().map_or(0, Vec::len);
-        // The catalog never truncates silently: while store files are still unfolded, the list
-        // ends with their count.
         let unloaded = self.saved_more.as_ref().map(|more| {
             let text = if self.query.trim().is_empty() {
                 format!(
@@ -137,9 +121,6 @@ impl AgentsViewMode {
         (lines, cursor)
     }
 
-    /// The prompt block: the search composer renders the transparent editor shape
-    /// (muted `> ` prefix, dim placeholder); the rename composer renders the real
-    /// editor box — the warning header inside it, the draft, the dim placeholder.
     fn render_prompt(&mut self, width: usize) -> (Vec<Line>, Vec<Line>, Option<(usize, usize)>) {
         let theme = &self.theme;
         match &mut self.composer {
@@ -168,16 +149,9 @@ impl AgentsViewMode {
                 (
                     Vec::new(),
                     vec![prompt],
-                    // The cursor caps at the same width the query displays
-                    // (`truncate_text` keeps width - 5): a longer query would park the
-                    // caret past the last rendered cell, where the frame skips it.
                     Some((0, 4 + str_width(&self.query).min(width.saturating_sub(5)))),
                 )
             }
-            // The reply composer's real editor box (the rename box's shape): the
-            // target's header rides INSIDE the box, the placeholder names the action
-            // by the target's state, and an open completion renders its overlay
-            // above the box (the chat's stacking).
             Composer::Reply(reply) => {
                 let overlay = crate::view::editor_surface::overlay(&reply.editor, theme, width);
                 let header = reply.header_line(theme);
@@ -192,8 +166,6 @@ impl AgentsViewMode {
                 );
                 (overlay, surface.rows, surface.cursor)
             }
-            // The rename composer's real editor box: the warning header rides INSIDE
-            // the box, the draft renders through the editor's own surface.
             Composer::Rename(rename) => {
                 let header =
                     vec![theme.fg(ThemeColor::Warning, "Rename agent session".to_string())];
@@ -210,8 +182,6 @@ impl AgentsViewMode {
         }
     }
 
-    /// The notice panel: the notice's lines wrapped to the pane's inner width inside a bordered
-    /// box, with the dismissal row last. An overflow names the cap instead of cutting silently.
     pub(super) fn render_notice(&self, notice: &str, width: usize, budget: usize) -> Vec<Line> {
         let theme = &self.theme;
         let inner = width.saturating_sub(4).max(1);
@@ -223,12 +193,8 @@ impl AgentsViewMode {
             }
             content.extend(crate::width::wrap_text(line, inner));
         }
-        // The fixed rows are the borders and the dismissal row; an overflow names the cap (the
-        // marker wraps, so a narrow pane never overflows the border).
         let cap = budget.saturating_sub(3).max(1);
         if content.len() > cap {
-            // One row of room carries the marker alone: a truncated refusal never renders without
-            // the indication.
             if cap == 1 {
                 content.clear();
             } else {
@@ -275,27 +241,19 @@ impl AgentsViewMode {
         panel
     }
 
-    /// The sectioned session list: the viewport centers the slice on the selected row, so a
-    /// roster rebuild never scrolls the user's position off-screen.
     pub(super) fn render_list(
         &mut self,
         width: usize,
         max_rows: usize,
         frame_row: usize,
     ) -> Vec<Line> {
-        /// One rendered display entry: the spacer between section blocks, a section heading,
-        /// or one row (carrying its `self.rows` index — the click surface's row identity).
         enum DisplayItem<'a> {
             Spacer,
             Heading(Section),
             ShellsHeading(usize),
             Row(usize, &'a AgentsViewRow),
-            /// One note line of the selected row's expansion; one item per
-            /// line so the viewport clips at line granularity.
             Detail(Line),
         }
-        // The click surface records this render's visible rows; the early exits below leave it
-        // empty.
         self.click_rows.clear();
         if max_rows == 0 {
             return Vec::new();
@@ -321,7 +279,6 @@ impl AgentsViewMode {
             .get(self.selected)
             .map(|row| self.render_note_details(row, width))
             .filter(|details| !details.is_empty());
-        // Each non-empty section contributes a spacer (when not first), its heading, then its rows.
         let counts: Vec<(Section, usize)> = [Section::Running, Section::Idle, Section::Inactive]
             .into_iter()
             .map(|section| {
@@ -337,8 +294,6 @@ impl AgentsViewMode {
             })
             .collect();
         let mut display: Vec<DisplayItem> = Vec::new();
-        // While a query is active the list is a ranked picker: one flat, relevance-ordered run
-        // of hits (per-row icons carry the status), not status section blocks.
         if self.query.trim().is_empty() {
             let shells: Vec<(usize, &AgentsViewRow)> = self
                 .rows
@@ -387,8 +342,6 @@ impl AgentsViewMode {
                 }
             }
         }
-        // The viewport: reserve the column header and its spacer, center the slice on the
-        // selected row, clip the overflow — a re-sorting rebuild keeps the selection on-screen.
         let header_rows = max_rows.saturating_sub(1).min(2);
         let visible_rows = max_rows - header_rows;
         let selected_identity = self
@@ -409,13 +362,6 @@ impl AgentsViewMode {
         let anchor = selected_display_index - (visible_rows / 2) as isize;
         let upper = display.len() as isize - visible_rows as isize;
         let start = anchor.min(upper).max(0) as usize;
-        // The clip markers read the FINAL slice: the shift below can move
-        // the slice past the section heading of a top selection, and a
-        // hidden side must always paint its `...`. The markers' rows fold
-        // out of the row budget before the slice is placed, so the reserved
-        // rows and the painted `...` agree with what the slice actually
-        // hides — the markers only turn on as the budget shrinks, so the
-        // fold settles in a pass or two.
         let mut show_leading = start > 0 && visible_rows > 1;
         let mut show_trailing = start + visible_rows < display.len() && visible_rows > 2;
         let mut content_rows =
@@ -423,9 +369,6 @@ impl AgentsViewMode {
         let mut slice_start;
         let mut slice_end;
         loop {
-            // Shift the window forward when the selected row's note block
-            // is taller than the anchored window: pin the block's tail to
-            // the window's bottom edge, never past the selected row.
             slice_start = if block_end >= start as isize + content_rows as isize {
                 (block_end + 1 - content_rows as isize).min(selected_display_index) as usize
             } else {
@@ -441,8 +384,6 @@ impl AgentsViewMode {
             show_trailing = trailing;
             content_rows = visible_rows - usize::from(leading) - usize::from(trailing);
         }
-        // The viewport's front rows shift the session rows down — the click rows and the hover
-        // band carry the shift.
         let shift = header_rows + usize::from(show_leading);
         let mut lines: Vec<Line> = Vec::with_capacity(content_rows);
         let mut click_rows: Vec<(usize, usize)> = Vec::new();
@@ -467,13 +408,9 @@ impl AgentsViewMode {
                     )]);
                 }
                 DisplayItem::Row(index, row) => {
-                    // The row's frame position carries the hover (operator directive
-                    // 2026-09-29): the light band rides the row the mouse rests on.
                     let frame_position = frame_row + local + shift;
                     let hovered = self.hover_row == Some(frame_position);
                     lines.push(self.render_row(row, &layout, width, hovered));
-                    // Only selectable rows open on a click (a program
-                    // row is read-only context).
                     if row.selectable() {
                         click_rows.push((local, *index));
                     }
@@ -507,8 +444,6 @@ impl AgentsViewMode {
             .into_iter()
             .map(|(local, index)| (frame_row + local + shift, index))
             .collect();
-        // The hover revalidates against THIS frame's rows: a rebuild that moved the rows re-aims
-        // the band, and a row that scrolled out clears it.
         if self.hover_row.is_some_and(|row| {
             !self
                 .click_rows
@@ -520,8 +455,6 @@ impl AgentsViewMode {
         lines
     }
 
-    /// One session row: summary rows render their `▸/▾ title` cell over the full width; agent
-    /// rows render icon, title (nested rows indented), model, cost/age.
     pub(super) fn render_row(
         &self,
         row: &AgentsViewRow,
@@ -530,7 +463,6 @@ impl AgentsViewMode {
         hovered: bool,
     ) -> Line {
         let theme = &self.theme;
-        // A muted, truncated program line on the tool-panel background; never selection-painted.
         if row.kind == RowKind::Code {
             let text = format!("{}  {}", depth_indent(row.depth), row.title);
             let line = pad_line(
@@ -541,7 +473,6 @@ impl AgentsViewMode {
         }
         let selected = Some(row.identity.as_str())
             == self.rows.get(self.selected).map(|r| r.identity.as_str());
-        // The activity lines' glyph sits in the summary line's marker slot; no cost cell.
         if matches!(row.kind, RowKind::Shells | RowKind::FactoryRuns) {
             let text = format!("{}{}", depth_indent(row.depth), row.title);
             let line = pad_line(vec![crate::Span::raw(truncate_text(&text, width))], width);
@@ -551,9 +482,6 @@ impl AgentsViewMode {
             let indent = depth_indent(row.depth);
             let marker = if row.expanded { "\u{25be}" } else { "\u{25b8}" };
             let text = format!("{indent}{marker} {}", row.title);
-            // BOTH summary lines bill the descendant tree in the Cost column (operator directive
-            // 2026-09-26: an all-done tree renders no running line, so the inactive line carries
-            // the same aggregate; deliberate divergence from TS, which renders no cost there).
             if row
                 .identity
                 .starts_with(crate::agents_view_forest::SUMMARY_ROW_PREFIX)
@@ -574,7 +502,6 @@ impl AgentsViewMode {
                             .unwrap_or_default(),
                     ),
                 ];
-                // The summary rows always pad to the full width; the finish adds the bands.
                 let line = pad_line(line, width);
                 return finish_session_row(theme, line, selected, hovered, width);
             }
@@ -606,8 +533,6 @@ impl AgentsViewMode {
         let icon_style = theme
             .fg_style(icon_color)
             .add_modifier(ratatui::style::Modifier::BOLD);
-        // The indent clips to the name column after the icon prefix, so a deep row keeps the
-        // model and cost/age columns in place.
         let indent = truncate_text(
             &depth_indent(row.depth),
             layout.name_width.saturating_sub(2),
@@ -622,12 +547,6 @@ impl AgentsViewMode {
             " ".to_string(),
             ratatui::style::Style::default(),
         ));
-        // Operator directive (2026-09-29, a sanctioned TS divergence): the
-        // row carries its own session's heartbeat count in the dock's `◷`
-        // vocabulary — TS renders `♥ N·<countdown>` (error/dim) and rolls
-        // descendants' jobs into ancestors; here the count is per-session
-        // (the dock's operator scoping), green while any job is active,
-        // amber when all are paused.
         let session_id = row
             .summary
             .get("sessionId")
@@ -640,10 +559,6 @@ impl AgentsViewMode {
             .map(|entry| &entry.job)
             .filter(|job| job.in_session(active_session_id, session_id))
             .collect();
-        // The badge rides only a name column with room for the row's
-        // fixed prefix plus it: a too-narrow column would push the model
-        // and cost/age cells right, so the row renders exactly as a
-        // badge-less one instead.
         let badge = (!jobs.is_empty())
             .then(|| format!("\u{25f7} {}", jobs.len()))
             .filter(|badge| layout.name_width > 2 + indent_width + str_width(badge));
@@ -660,10 +575,6 @@ impl AgentsViewMode {
                 ratatui::style::Style::default(),
             ));
         }
-        // The M1 machine-child chip: a session spawned by a run node
-        // carries `⚙` in the badge slot (the heartbeat badge's
-        // precedent); the selected row's note spells `in factory:
-        // <run>/<state>`.
         let machine_child = row
             .summary
             .get("rlmChildId")
@@ -681,11 +592,6 @@ impl AgentsViewMode {
                 ratatui::style::Style::default(),
             ));
         }
-        // TS `formatTableCell(title, nameWidth)`: the name cell (indent +
-        // icon + badge + title) clips to the column width, so a long
-        // session name can never push the model and cost/age columns
-        // off-screen. The icon, its space, and the badge take the
-        // leading cells.
         let name_budget = layout
             .name_width
             .saturating_sub(2 + indent_width + badge_width + machine_width);
@@ -712,8 +618,6 @@ impl AgentsViewMode {
             (None, None, 0)
         };
         let title = truncate_text(&row.title, name_budget.saturating_sub(tag_width));
-        // Session titles render uniformly (no bold for named sessions): deliberate divergence
-        // from TS `styleRowTitle`, which bolds explicit session names.
         let pad = name_budget.saturating_sub(str_width(&title) + tag_width);
         line.push(crate::Span::styled(title, theme.fg_style(ThemeColor::Text)));
         if let Some((label, color)) = outcome_chip {
@@ -778,7 +682,6 @@ impl AgentsViewMode {
             .and_then(Value::as_str)
             .and_then(|child| self.machine_children_label(child));
         let child_state = super::child_state::classify_child_state(row);
-        // The machine child's note (M1): `in factory: <run>/<state>`.
         if child_state.is_none() {
             if let Some(label) = machine_label.as_deref() {
                 let dim = self.theme.fg_style(ThemeColor::Dim);
@@ -830,28 +733,20 @@ impl AgentsViewMode {
         lines
     }
 
-    /// The bottom hint/status line. `status_override` carries the
-    /// notice's first line when the degenerate pane skipped the panel.
     pub(super) fn render_hints(&self, width: usize, status_override: Option<&str>) -> Line {
         let theme = &self.theme;
-        // Every slot's effective binding label, hoisted so the branches and the bar slots share
-        // one definition.
         let first = |id: &str| {
             self.keybindings
                 .first_key(id)
                 .map(|key| crate::keybindings::format_key_text(&key))
         };
         if self.exit_armed {
-            // The exit hint renders the effective `app.clear` key; a disabled binding falls back
-            // to the plain hint.
             let hint = first("app.clear").map_or_else(
                 || "Press again to exit".to_string(),
                 |key| format!("Press {key} again to exit"),
             );
             return truncate_line(&vec![theme.fg(ThemeColor::Muted, hint)], width);
         }
-        // The armed stop-or-delete confirm, keyed by the armed row's CURRENT live work (a row
-        // that settles between the presses shows the word the confirm now carries).
         if let Some(pending) = &self.pending_delete {
             let stop = self
                 .rows
@@ -865,19 +760,12 @@ impl AgentsViewMode {
             );
             return truncate_line(&vec![theme.fg(ThemeColor::Muted, hint)], width);
         }
-        // The status renders in its own tone. `truncate_text` keeps the style:
-        // `truncate_line` re-wraps plain text and would strip the span — the tone
-        // is the row's whole point (deliberate divergence).
         if let Some(status) = self.status.as_ref() {
             return vec![theme.fg(status.tone().color(), truncate_text(status.text(), width))];
         }
-        // The notice fallback (the degenerate pane's refusal line) stays Error.
         if let Some(status) = status_override {
             return vec![theme.fg(ThemeColor::Error, truncate_text(status, width))];
         }
-        // The reply composer's hints: the confirm key's word by the target's CURRENT
-        // state (steer while it streams, send live, resume & send saved), the queue
-        // hint while the draft has text, and cancel over the cancel binding's keys.
         if let Composer::Reply(reply) = &self.composer {
             let current = self.current_reply_summary(&reply.target);
             let live = current
@@ -913,7 +801,6 @@ impl AgentsViewMode {
             let hint = hints.join("   ");
             return truncate_line(&vec![theme.fg(ThemeColor::Muted, hint)], width);
         }
-        // The rename composer's hint: save/cancel over the confirm/cancel bindings' every key.
         if let Composer::Rename(_) = &self.composer {
             let hint = format!(
                 "{} save   {} cancel",
@@ -922,8 +809,6 @@ impl AgentsViewMode {
             );
             return truncate_line(&vec![theme.fg(ThemeColor::Muted, hint)], width);
         }
-        // Every hint slot renders the effective binding, so a user override moves the hint with
-        // the handler.
         let right_action = match self.rows.get(self.selected) {
             Some(row) if row.kind == RowKind::SubagentSummary => {
                 if row.expanded {
@@ -934,9 +819,6 @@ impl AgentsViewMode {
             }
             _ => "open",
         };
-        // The bar lists every effective action key, so a merged binding can never ship without
-        // its slot (the operator's completeness directive); a two-key segment keeps whichever
-        // is bound.
         let pair = |a: &str, b: &str| match (first(a), first(b)) {
             (Some(a), Some(b)) => Some(format!("{a}/{b}")),
             (Some(only), None) | (None, Some(only)) => Some(only),
@@ -946,28 +828,19 @@ impl AgentsViewMode {
         if let Some(keys) = pair("tui.select.up", "tui.select.down") {
             segments.push(format!("{keys} navigate"));
         }
-        // The jump slot shows the first effective key of each edge binding (the full key sets
-        // would overflow the hint).
         if let (Some(top), Some(bottom)) = (first("tui.select.top"), first("tui.select.bottom")) {
             segments.push(format!("{top}/{bottom} first/last"));
         }
         if let Some(keys) = pair("tui.select.confirm", "app.agents.open") {
             segments.push(format!("{keys} {right_action}"));
         }
-        // The rename, stop-or-delete, program, and parent hints only show with an empty search
-        // and a target.
         if self.query.is_empty() {
-            // The multi-key slots render every configured key (dispatch
-            // takes the whole set).
             let all =
                 |id: &str| Some(self.keybindings.key_text(id)).filter(|keys| !keys.is_empty());
             if let Some(keys) = all("app.agents.rename").filter(|_| self.rename_target().is_some())
             {
                 segments.push(format!("{keys} rename"));
             }
-            // The reply slot (the operator's completeness directive: TS shows none,
-            // so the space arm would be undiscoverable): only while the selected row
-            // is replyable.
             if let Some(keys) = all("app.agents.reply").filter(|_| self.reply_target().is_some()) {
                 segments.push(format!("{keys} reply"));
             }
@@ -1014,9 +887,6 @@ impl AgentsViewMode {
     }
 }
 
-/// One session row's affordance finish (operator directive 2026-09-29): the selected row keeps
-/// the ONE selection band; a hovered unselected row gains the ONE light hover band — the same
-/// color the selection paints (distinguish by cue, never by color).
 pub(super) fn finish_session_row(
     theme: &Theme,
     mut line: Line,
@@ -1034,8 +904,6 @@ pub(super) fn finish_session_row(
     line
 }
 
-/// Every row's leading indent: one step per nesting level, so a row's child lines sit a full
-/// step past its `• ` prefix.
 fn depth_indent(depth: usize) -> String {
     " ".repeat(4 * depth)
 }
@@ -1083,34 +951,15 @@ impl Renderer {
                 // The raw-mode bracket's `cfmakeraw` write clears IXON, the kernel's one
                 // trigger for lifting a pending Ctrl+S stop (see the flow e2e's launch route).
                 crossterm::terminal::enable_raw_mode()?;
-                // The terminal state changed: every later setup step is fallible and still owns
-                // the release — the flag arms here, not at the end of setup.
                 surface_mounted.store(true, std::sync::atomic::Ordering::SeqCst);
-                // Adopt the alternate screen the previous surface left in place: only the first
-                // surface of the process enters it, so a view switch never flashes the primary
-                // screen.
                 crate::altscreen::enter()?;
-                // The enhanced-key modes come up with the raw-mode bracket: pastes arrive as one
-                // chunk, the kitty probe runs before the reader starts polling.
                 crate::enhanced_keys::enable(&mut std::io::stdout())?;
-                // SGR button tracking while the view owns the terminal, released on every exit
-                // path.
                 crate::mouse_tracking::enable(&mut std::io::stdout())?;
-                // One reader thread feeds the view; the registry joins the previous surface's
-                // reader before this one starts polling. The reader also observes Ctrl+C pairs:
-                // it stays alive when the view loop is wedged in a daemon request, so the
-                // force-quit contract holds.
-                // The paste-aware variant (the session surface's reader):
-                // a marker-less multi-line keystroke burst coalesces into
-                // one paste — Enter submits in the composers, so a burst
-                // typed line by line would submit per line.
                 crate::input::spawn_paste_aware_reader(move |input| match input {
                     crate::input::ReaderInput::BurstPaste(text) => {
                         ui_tx.send(UiInput::Paste(text)).is_ok()
                     }
                     crate::input::ReaderInput::ChunkEnd => true,
-                    // A guard-reassembled report: consumed unless tracking is active,
-                    // the same contract as the terminal's own mouse events below.
                     crate::input::ReaderInput::Mouse(report) => {
                         if crate::mouse_tracking::active() {
                             ui_tx.send(UiInput::Mouse(report)).is_ok()
@@ -1121,9 +970,6 @@ impl Renderer {
                     crate::input::ReaderInput::Event(event) => match event {
                         crossterm::event::Event::Key(key) => {
                             exit_guard.observe_key(&key);
-                            // The id door filters as every session handler does: a forwarded
-                            // empty id would run handle_key's "any other key" arm — clearing
-                            // the armed exit hint between the presses of a double Ctrl+C.
                             let Some(id) = crate::keys::key_event_to_id(&key) else {
                                 return true;
                             };
@@ -1133,8 +979,6 @@ impl Renderer {
                             ui_tx.send(UiInput::Paste(text)).is_ok()
                         }
                         crossterm::event::Event::Mouse(mouse) => {
-                            // Mouse reports are consumed even when tracking is off; an active
-                            // surface decodes and dispatches them.
                             let report = crate::mouse_tracking::active()
                                 .then(|| crate::mouse::from_crossterm(mouse))
                                 .flatten();
@@ -1148,10 +992,6 @@ impl Renderer {
                     },
                 });
                 let terminal = ratatui::Terminal::new(crate::hyperlinks::stdout_backend())?;
-                // The adopted buffer still holds the previous view's frame: queue the clear escape
-                // with the cursor hide so the first draw's single flush carries clear + frame
-                // together (a separate clear-and-flush shows a blank pane for the whole
-                // render gap).
                 crossterm::queue!(
                     std::io::stdout(),
                     crossterm::terminal::Clear(crossterm::terminal::ClearType::All),
@@ -1163,8 +1003,6 @@ impl Renderer {
                 })
             }
             AgentsViewUiMode::Headless(plan) => {
-                // The click grammar's dispatch gate: a headless run's Click steps drive the same
-                // active-tracking branch a terminal's reports take.
                 let _ = crate::mouse_tracking::enable(&mut std::io::stdout());
                 let steps = plan.steps;
                 tokio::spawn(async move {
@@ -1195,8 +1033,6 @@ impl Renderer {
                                 }
                             }
                             AgentsStep::Click { row, col } => {
-                                // The SGR press/release pair a click sends (one-based report
-                                // cells), decoded by the same parser the terminal path feeds.
                                 for sequence in [
                                     format!("\x1b[<0;{};{}M", col + 1, row + 1),
                                     format!("\x1b[<0;{};{}m", col + 1, row + 1),
@@ -1245,8 +1081,6 @@ impl Renderer {
                 let area = term.size().expect("terminal size");
                 let (lines, cursor) = mode.render_frame(area.width as usize, area.height as usize);
                 crate::hyperlinks::install_frame(&lines);
-                // ratatui's `set_cursor_position` shows unconditionally, so only the show case may
-                // hand it the caret; the hidden case queues the bare MoveTo after the paint.
                 let show = *show_hardware_cursor;
                 term.draw(|f| {
                     let area = ratatui::layout::Rect::new(0, 0, area.width, area.height);
@@ -1267,9 +1101,6 @@ impl Renderer {
                 if !show {
                     if let Some((row, col)) = cursor {
                         if row < area.height as usize && col < area.width as usize {
-                            // execute! (not queue!): the paint's flush already ran inside `draw`,
-                            // so a queued write would sit in the stdout buffer until the next
-                            // frame.
                             let _ = crossterm::execute!(
                                 std::io::stdout(),
                                 crossterm::cursor::MoveTo(col as u16, row as u16)
@@ -1298,8 +1129,6 @@ impl Renderer {
         }
     }
 
-    /// The headless capture's frames (None on a terminal renderer): the
-    /// headless plan's render barrier waits on these.
     pub(super) fn headless_frames(&self) -> Option<&[String]> {
         match self {
             Renderer::Headless { frames, .. } => Some(frames),
@@ -1307,31 +1136,19 @@ impl Renderer {
         }
     }
 
-    /// Teardown. `preserve_alt_screen` mirrors TS `ui.stop({ preserveAltScreen })`: a handoff to
-    /// the chat keeps the alternate screen (and raw mode), hiding the cursor; a real exit
-    /// releases the screen. The frame never flushes onto the main screen (TS
-    /// `flushFullscreen: false`).
     pub(super) fn finish(self, preserve_alt_screen: bool) -> Vec<String> {
         match self {
             Renderer::Terminal { term, .. } => {
-                // ratatui's `Terminal` drop restores the cursor its last frame hid: run the drop
-                // before the handoff's hide so the hide is the final word.
                 drop(term);
                 // The input reader stands down before the pane is handed on: a parked reader would
                 // hold crossterm's global event-reader lock indefinitely — the wake exits it now.
                 crate::input::request_reader_stop();
                 if preserve_alt_screen {
-                    // The enhanced-key modes release with the raw-mode bracket on every exit,
-                    // handoffs included.
                     let mut out = std::io::stdout();
                     let _ = crate::enhanced_keys::disable(&mut out);
-                    // The adopting surface re-enables tracking through its own setting; the view
-                    // never leaves it on.
                     let _ = crate::mouse_tracking::disable(&mut out);
                     let _ = crossterm::execute!(std::io::stdout(), crossterm::cursor::Hide);
                 } else {
-                    // The one exit restore ends the view's real exit — the same whole-terminal
-                    // contract every exit path guarantees (the frame never flushes).
                     crate::exit_restore::restore_terminal();
                 }
                 Vec::new()

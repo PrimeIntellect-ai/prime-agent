@@ -1,13 +1,5 @@
-//! The external-editor handoff (TS `openExternalEditor`):
-//! `app.editor.external` (default ctrl+g) hands the terminal to the
-//! `$VISUAL`/`$EDITOR` child on a temp file and takes the saved text back
-//! into the editor.
-
 use anyhow::{Context, Result};
 
-/// The editor command (TS `process.env.VISUAL || process.env.EDITOR`):
-/// `$VISUAL` falls through to `$EDITOR` when unset or empty; `None` when
-/// no non-empty command is configured at all.
 pub(crate) fn editor_command() -> Option<String> {
     let configured = |name: &str| {
         std::env::var(name)
@@ -17,25 +9,14 @@ pub(crate) fn editor_command() -> Option<String> {
     configured("VISUAL").or_else(|| configured("EDITOR"))
 }
 
-/// Run `command` on a temp file seeded with `text` and return the saved
-/// text (TS: the editor writes the file, the parent re-reads it).
-/// `Ok(None)` is a non-zero editor exit — TS keeps the editor text and
-/// stays silent; the IO/spawn failure TS swallows is surfaced instead.
-/// The temp file is removed on every path past a successful create: we
-/// created it, we remove it.
 pub(crate) async fn edit(command: &str, text: &str) -> Result<Option<String>> {
     let millis = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|since| since.as_millis())
         .unwrap_or_default();
-    // The name shows in the user's editor buffer; the TS `pi-editor-*`
-    // form is scrubbed per the branding rule (a deliberate deviation).
     let path = std::env::temp_dir().join(format!("prime-agent-editor-{millis}.md"));
     // O_EXCL (`create_new`): the draft never follows or truncates a
     // pre-planted path or symlink, and 0600 keeps the prompt draft
-    // owner-only in the shared temp dir. A pre-existing path fails the create
-    // and this ctrl+g surfaces the error row — the path is not ours to
-    // overwrite or remove.
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -51,10 +32,8 @@ pub(crate) async fn edit(command: &str, text: &str) -> Result<Option<String>> {
     let outcome = if let Err(error) = written {
         Err(error).with_context(|| format!("write the editor draft to {}", path.display()))
     } else {
-        // TS splits the command on spaces (`editorCmd.split(" ")`): the
-        // first token is the program, the rest its arguments, and the
-        // temp path rides last; win32 shells out instead (`shell:
-        // process.platform === "win32"`).
+        // On win32 the editor child runs through the shell; elsewhere the program
+        // runs directly with the temp path last.
         #[cfg(not(windows))]
         let mut editor = {
             let mut tokens = command.split(' ');
@@ -77,8 +56,6 @@ pub(crate) async fn edit(command: &str, text: &str) -> Result<Option<String>> {
             Ok(_) => match std::fs::read_to_string(&path) {
                 Err(error) => Err(error)
                     .with_context(|| format!("read the edited draft back from {}", path.display())),
-                // TS strips exactly one trailing newline
-                // (`readFileSync(tmp).replace(/\n$/, "")`).
                 Ok(saved) => Ok(Some(saved.strip_suffix('\n').unwrap_or(&saved).to_string())),
             },
         }

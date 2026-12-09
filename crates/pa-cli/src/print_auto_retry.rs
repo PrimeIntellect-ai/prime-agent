@@ -1,14 +1,3 @@
-//! The print-mode provider auto-retry: the headless `-p` turn driver over
-//! pa-core's shared retry loop
-//! ([`pa_core::session_engine::auto_retry::run_turn_with_auto_retry`]), so
-//! a transient provider failure (an HTTP 429 with `Retry-After`, a 5xx)
-//! backs off and re-issues the turn instead of failing the run — the same
-//! loop the daemon's engine wraps every turn in. This module owns only the
-//! print wiring: the admission seam (the prompt vs the retry
-//! continuation), the retry event surface (json wire events / stderr
-//! lines plus the durable outcome row), and the Ctrl-C-aware backoff
-//! wait. There is deliberately no second retry loop here.
-
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -21,9 +10,6 @@ use pa_core::session_engine::provider_retry::{ProviderRetryPolicy, DEFAULT_PROVI
 use pa_core::session_engine::{PromptOptions, TrailingAssistantFilter};
 use pa_types::ai::Model;
 
-/// The retry wiring one print run shares across its turns: the policy from
-/// settings (`retry.*`), the active model's context window, and the output
-/// mode the retry events print in.
 #[derive(Debug, Clone)]
 pub(crate) struct PrintAutoRetry {
     policy: ProviderRetryPolicy,
@@ -32,8 +18,6 @@ pub(crate) struct PrintAutoRetry {
 }
 
 impl PrintAutoRetry {
-    /// The settings-resolved wiring (the same read the daemon's engine
-    /// makes per turn).
     pub(crate) fn from_settings(
         cwd: &std::path::Path,
         agent_dir: &std::path::Path,
@@ -48,9 +32,6 @@ impl PrintAutoRetry {
         }
     }
 
-    /// The no-retry wiring: boundaries built without a settings context
-    /// (verification beds, the inline-children driver) keep the
-    /// single-shot contract.
     pub(crate) fn disabled(json_mode: bool) -> Self {
         Self {
             policy: ProviderRetryPolicy {
@@ -62,11 +43,6 @@ impl PrintAutoRetry {
         }
     }
 
-    /// Admit one turn and drive it under the shared retry loop. The first
-    /// attempt admits the prompt; a retry drops the failed trailing
-    /// assistant row and continues the run (the daemon's re-issue seam).
-    /// Returns the turn's settled assistant message.
-    ///
     /// # Errors
     ///
     /// Returns the admission error when the prompt cannot be admitted or
@@ -79,15 +55,9 @@ impl PrintAutoRetry {
         options: PromptOptions,
         cancel: &PrintRetryCancel,
     ) -> anyhow::Result<AssistantMessage> {
-        // Remember whether the prompt carried images so retries re-arm the
-        // image route cleared by the failed attempt's `AgentEnd` listener.
         let carries_images =
             !images.is_empty() || options.batch.iter().any(|row| !row.images.is_empty());
-        // The admission rides only the first attempt: a retry re-issues
-        // the already-admitted turn (the images and options with it).
         let mut pending_admission = Some((prompt.to_string(), images, options));
-        // The episode's last error, shared with the emit closure (a
-        // success End carries no error of its own).
         let last_error = std::cell::RefCell::new(None);
         run_turn_with_auto_retry(
             &self.policy,
@@ -102,10 +72,6 @@ impl PrintAutoRetry {
                             .prompt_with_images(&prompt, images, options)
                             .await?;
                     } else {
-                        // A retry re-issues the failed turn: the failed
-                        // assistant row leaves the loop context first (TS
-                        // `messages.slice(0, -1)`), then the image route
-                        // (if any) re-arms before continuing the run.
                         engine
                             .session
                             .drop_trailing_assistant(TrailingAssistantFilter::ErrorOnly)
@@ -128,9 +94,6 @@ impl PrintAutoRetry {
                 }
             },
             |delay| async move { cancel.wait(delay).await },
-            // The quota-park seam is a daemon surface (a parked session
-            // outlives the prompt); a daemonless print run gives up on a
-            // server-requested wait beyond the cap.
             None,
             // Credential-rejection recovery is a daemon surface too: a
             // daemonless print run lets the loop's default arm handle it.
@@ -140,9 +103,6 @@ impl PrintAutoRetry {
     }
 }
 
-/// The turn's settled reply: the last assistant row of the live loop
-/// context (the daemon's harvest), refusing a row that cannot
-/// round-trip.
 async fn last_assistant_message(engine: &SessionEngine) -> anyhow::Result<AssistantMessage> {
     let state = engine.session.agent().state().await;
     for message in state.messages.iter().rev() {
@@ -156,9 +116,6 @@ async fn last_assistant_message(engine: &SessionEngine) -> anyhow::Result<Assist
     anyhow::bail!("No response produced.");
 }
 
-/// One retry event on the print surfaces: the json wire event (the
-/// daemon client's `auto_retry_start` / `auto_retry_end` shapes), or the
-/// text-mode stderr line, plus the episode's ONE durable outcome row.
 async fn emit_retry_event(
     engine: &SessionEngine,
     event: AutoRetryEvent,
@@ -199,8 +156,6 @@ async fn emit_retry_event(
             final_error,
             restored_model,
         } => {
-            // The daemon worker's contract: the episode's ONE durable
-            // outcome row, so a resumed session shows the disclosure.
             let error = final_error
                 .clone()
                 .or_else(|| last_error.borrow_mut().take())
@@ -234,8 +189,6 @@ async fn emit_retry_event(
     }
 }
 
-/// Build the `auto_retry_end` JSON wire frame matching the daemon worker's
-/// shape (`crates/pa-daemon/src/worker/turn.rs`).
 fn auto_retry_end_json(
     aborted: bool,
     success: bool,
@@ -260,9 +213,6 @@ fn auto_retry_end_json(
     event
 }
 
-/// The print run's retry-cancel state: the abort signal the retry loop
-/// consults after every failed attempt and the in-wait flag the Ctrl-C
-/// watcher reads.
 pub(crate) struct PrintRetryCancel {
     controller: AbortController,
     in_retry_wait: AtomicBool,
@@ -280,8 +230,6 @@ impl PrintRetryCancel {
         self.controller.signal()
     }
 
-    /// Whether the run's cancel signal tripped (a Ctrl-C during a retry
-    /// backoff): the prompt loop and the quiescence drive stop on it.
     pub(crate) fn is_cancelled(&self) -> bool {
         self.signal().is_aborted()
     }
@@ -291,9 +239,6 @@ impl PrintRetryCancel {
         self.controller.abort();
     }
 
-    /// One backoff wait: sleeps `delay`, ending early (returning `false`)
-    /// when the cancel signal trips, so a Ctrl-C cancels the wait
-    /// immediately.
     async fn wait(&self, delay: std::time::Duration) -> bool {
         if self.is_cancelled() {
             return false;
@@ -304,9 +249,6 @@ impl PrintRetryCancel {
             () = tokio::time::sleep(delay) => true,
             () = signal.aborted() => false,
         };
-        // Claim back `in_retry_wait` atomically: if the Ctrl-C watcher already
-        // swapped it to `false` between timer expiry and here, treat the wait
-        // as cancelled and ensure the abort signal is tripped so no retry starts.
         let still_owned = self.in_retry_wait.swap(false, Ordering::SeqCst);
         if !still_owned {
             self.controller.abort();
@@ -315,11 +257,6 @@ impl PrintRetryCancel {
         completed && !self.is_cancelled()
     }
 
-    /// Arm the process-wide Ctrl-C watcher for the print run. Outside a
-    /// retry backoff the ordinary contract is preserved (the watcher
-    /// exits 130 exactly as the default SIGINT disposition would); inside
-    /// one, the first Ctrl-C cancels the wait and aborts the running
-    /// turn, and any later Ctrl-C exits immediately.
     pub(crate) fn arm_ctrl_c(self: &Arc<Self>, agent: &Arc<pa_agent::agent::Agent>) {
         let cancel = Arc::clone(self);
         let agent = Arc::clone(agent);
@@ -586,9 +523,6 @@ mod tests {
         let watcher = Arc::clone(&cancel);
         let waiter =
             tokio::spawn(async move { watcher.wait(std::time::Duration::from_millis(60)).await });
-        // Wait until `in_retry_wait` is armed, then claim it the way `arm_ctrl_c`
-        // does WITHOUT aborting the controller yet — simulating the race where
-        // Ctrl-C claims the flag right around timer completion.
         for _ in 0..50 {
             if cancel.in_retry_wait.load(Ordering::SeqCst) {
                 break;

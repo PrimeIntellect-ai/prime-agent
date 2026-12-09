@@ -1,7 +1,3 @@
-//! The delete of an RLM child whose worker process is gone: the resident
-//! delete completes without a worker handshake, and a retry after the
-//! ledger boundary already stands succeeds only once the worker is gone.
-
 use super::*;
 
 struct Fixture {
@@ -56,7 +52,6 @@ async fn fixture() -> Fixture {
     }
 }
 
-/// The child worker's descriptor, persisted under the supervisor's descriptor dir.
 fn child_descriptor(
     supervisor: &Supervisor,
     child_file: &str,
@@ -86,7 +81,6 @@ fn child_descriptor(
     (descriptor, path)
 }
 
-/// A pid that provably belonged to a process which has exited and been reaped.
 fn reaped_pid() -> (u32, Option<String>) {
     let mut child = std::process::Command::new("true")
         .spawn()
@@ -120,9 +114,6 @@ async fn route_delete(supervisor: &Arc<Supervisor>) -> Value {
     lines.into_iter().next().expect("one response line")
 }
 
-/// A reaped worker awaiting its relaunch can never answer the kill: the delete
-/// succeeds from the ledger boundary alone instead of answering the route's
-/// not-connected failure after the stop already ran.
 #[tokio::test]
 async fn a_delete_of_a_dead_workers_child_completes_without_a_handshake() {
     let Fixture {
@@ -149,8 +140,6 @@ async fn a_delete_of_a_dead_workers_child_completes_without_a_handshake() {
     assert!(ledger.live_edges().expect("edges").is_empty());
 }
 
-/// Liveness, not route state, gates the short-circuit: a live worker still
-/// receives the kill.
 #[tokio::test]
 async fn a_delete_of_a_live_workers_child_still_routes_the_kill() {
     let Fixture {
@@ -210,8 +199,6 @@ async fn a_delete_of_a_live_workers_child_still_routes_the_kill() {
     assert_eq!(seen.first().map(String::as_str), Some("kill"), "{seen:?}");
 }
 
-/// A retry after the boundary already stands is idempotent once the worker is
-/// gone, and refused while its process still runs.
 #[tokio::test]
 async fn a_retried_delete_after_the_tombstone_is_gated_on_the_worker_process() {
     let Fixture {
@@ -235,8 +222,6 @@ async fn a_retried_delete_after_the_tombstone_is_gated_on_the_worker_process() {
         )
     };
 
-    // The first attempt stopped after the tombstone, before archiving or
-    // sweeping artifacts. A successful retry must finish that cleanup.
     let artifacts = crate::scheduled_jobs::session_artifact_dir(
         std::path::Path::new(&child_file),
         "child-dead",
@@ -286,11 +271,6 @@ async fn a_retried_delete_after_the_tombstone_is_gated_on_the_worker_process() {
     assert_eq!(std::fs::read(ledger.ledger_path()).unwrap(), ledger_before);
 }
 
-/// A worker that disconnects right as the delete `kill` routes (after `Abort`,
-/// past the pre-route gone check): `route_command_ready` returns `Err`,
-/// `finish_plain_kill_stop` stops and finalizes the worker cleanly, and the
-/// supervisor answers success instead of stranding the delete caller on a
-/// route-failure error.
 #[tokio::test]
 async fn a_delete_whose_worker_disconnects_mid_route_succeeds_after_finish_plain_kill_stop() {
     let Fixture {
@@ -316,8 +296,6 @@ async fn a_delete_whose_worker_disconnects_mid_route_succeeds_after_finish_plain
         .install_command_channel(resident.begin_connection(), cmd_tx)
         .await;
     let pump_resident = Arc::clone(&resident);
-    // Simulate the worker disconnecting/exiting mid-kill: drop the pending reply
-    // without answering and terminate the worker process before closing `cmd_rx`.
     let pump = tokio::spawn(async move {
         if let Some(request) = cmd_rx.recv().await {
             assert_eq!(request.command_type, "kill");

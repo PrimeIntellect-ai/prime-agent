@@ -1,7 +1,3 @@
-//! Kernel harness-env e2e: a persisted session's kernel must carry the session's RLM
-//! session + local-harness dirs in its env (TS `_rlmKernelEnv`), so kernel-side
-//! `rlm.harness` writes land in the session-local store. Skips (with a note)
-//! without a live kernel install.
 #![cfg(unix)]
 
 use std::io::{BufRead, BufReader, Write};
@@ -12,8 +8,6 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-/// The kernel Python with prime-agent-runtime installed; set
-/// `PA_E2E_KERNEL_PYTHON` to point at an explicit interpreter instead.
 fn kernel_python() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("PA_E2E_KERNEL_PYTHON") {
         let explicit = PathBuf::from(explicit);
@@ -59,10 +53,7 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path, kernel_python: &Path) -> Da
         .arg("--agent-dir")
         .arg(agent_dir)
         .env("PRIME_AGENT_KERNEL_PYTHON", kernel_python)
-        // Hermetic agent dir: point every fallback at the test sandbox.
         .env("PRIME_AGENT_CODING_AGENT_DIR", agent_dir)
-        // Hermetic harness resolution: ambient session/harness dirs would
-        // mask a missing kernel-env export (the regression this test guards).
         .env_remove("RLM_SESSION_DIR")
         .env_remove("RLM_HARNESS_STATE_DIR")
         .env_remove("RLM_GLOBAL_HARNESS_STATE_DIR")
@@ -88,7 +79,6 @@ fn wait_socket_ready(socket: &Path) {
     }
 }
 
-/// JSONL supervisor client (command envelopes, id-matched responses).
 struct Client {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
@@ -156,8 +146,6 @@ impl Client {
     }
 }
 
-/// The one scripted cell: create + read back a session-local memory and a global
-/// one, recording success or the failure traceback in a receipt.
 fn harness_cell(receipt: &Path) -> String {
     format!(
         "import json, traceback\nreceipt = {{\"ok\": False, \"error\": \"\"}}\ntry:\n    rlm.harness.create_memory(title=\"kernel session-local memory\", content=\"persisted from the session kernel\", id=\"kernel-local-memory\")\n    rlm.get_harness_state().entries[\"memory\"][\"kernel-local-memory\"]\n    rlm.harness.create_memory(title=\"kernel global memory\", content=\"persisted from the session kernel\", id=\"kernel-global-memory\", global_=True)\n    receipt = {{\"ok\": True, \"error\": \"\"}}\nexcept Exception:\n    receipt = {{\"ok\": False, \"error\": traceback.format_exc()}}\nopen({receipt_path:?}, \"w\").write(json.dumps(receipt))\n",
@@ -186,7 +174,6 @@ fn write_faux_script(dir: &Path, cell: &str) -> PathBuf {
     script
 }
 
-/// The stored entry equals the one the cell created, apart from its timestamps.
 fn assert_stored_memory(state: &Value, id: &str, title: &str, content: &str, scope: &str) {
     let mut entry = state["entries"]["memory"][id].clone();
     assert!(entry.is_object(), "memory entry {id} missing: {state}");
@@ -236,8 +223,6 @@ fn persistent_session_kernel_writes_the_session_local_harness_store() {
     let (mut client, hello) = Client::connect(&socket);
     assert_eq!(hello["type"], "daemon_hello");
 
-    // A persisted session: its artifact dir is `dirname(sessionDir)/session-artifacts/<id>`
-    // (the same rule the session manager applies).
     let sessions_dir = dir.path().join("sessions");
     std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
     client.send_command(
@@ -268,8 +253,6 @@ fn persistent_session_kernel_writes_the_session_local_harness_store() {
     let idle = client.read_response("t1-idle");
     assert_eq!(idle["success"], true, "wait_for_idle failed: {idle}");
 
-    // The turn ended, so the cell's receipt is written: a `false` ok carries the
-    // kernel-side failure (the instructive error when the env vars are missing).
     let cell_receipt = std::fs::read_to_string(&receipt)
         .unwrap_or_else(|error| panic!("kernel cell receipt missing: {error}"));
     let cell_receipt: Value =
@@ -281,7 +264,6 @@ fn persistent_session_kernel_writes_the_session_local_harness_store() {
         cell_receipt["error"].as_str().unwrap_or_default()
     );
 
-    // The session-local store is the artifact dir's harness file.
     let artifact_dir = dir.path().join("session-artifacts").join(session_id);
     let local_state_file = artifact_dir.join("harness").join("harness_state.json");
     assert_stored_memory(
@@ -292,7 +274,6 @@ fn persistent_session_kernel_writes_the_session_local_harness_store() {
         "local",
     );
 
-    // The global store stays the agent dir's harness file.
     let global_state_file = agent_dir.join("harness").join("harness_state.json");
     assert_stored_memory(
         &read_state(&global_state_file),

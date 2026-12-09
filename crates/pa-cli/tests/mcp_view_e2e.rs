@@ -1,6 +1,3 @@
-// large_futures: stack-resident futures on hot paths by design.
-// too_many_lines: style gate, not correctness. Casts: 64-bit targets;
-// narrowing sits at bounded OS/protocol boundaries.
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -9,11 +6,6 @@
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-
-//! End-to-end verifier for the `/mcp` service catalog view: a
-//! settings-declared stdio MCP server (the committed echo fixture) must
-//! appear in the daemon's roster and service cards, answered from local
-//! state (no kernel round-trip), and the headless TUI must render it.
 #![cfg(unix)]
 
 #[path = "../../pa-daemon/tests/support/daemon_socket.rs"]
@@ -27,7 +19,6 @@ use std::time::{Duration, Instant};
 use pa_types::daemon::DaemonCommand;
 use serde_json::{json, Value};
 
-/// The committed stdio echo fixture (pure stdlib; any Python 3 runs it).
 fn echo_fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../pa-daemon/tests/fixtures/mcp_echo_server.py")
@@ -35,8 +26,6 @@ fn echo_fixture() -> PathBuf {
         .expect("echo fixture")
 }
 
-/// The `{"engine": "faux"}` script drives the real agent engine,
-/// with a real MCP manager and kernel.
 fn scripted_engine(dir: &Path) -> PathBuf {
     let script = dir.join("script.json");
     std::fs::write(
@@ -47,8 +36,6 @@ fn scripted_engine(dir: &Path) -> PathBuf {
     script
 }
 
-/// The held-turn script: `delayMs` holds the stream closed well past the
-/// probe window, so the turn holds the session slot.
 fn held_engine(dir: &Path) -> PathBuf {
     let script = dir.join("script.json");
     std::fs::write(
@@ -189,8 +176,6 @@ fn graceful_shutdown(socket: &Path) {
     let _ = reader.read_line(&mut response);
 }
 
-/// Spawn the real supervisor over a hermetic agent dir declaring the echo
-/// fixture, with no ambient credentials.
 #[allow(clippy::zombie_processes)]
 fn spawn_supervisor(dir: &Path) -> Supervisor {
     let socket = dir.join("daemon.sock");
@@ -250,8 +235,6 @@ fn spawn_supervisor(dir: &Path) -> Supervisor {
     Supervisor { child, socket }
 }
 
-/// The headless run's interactive options (`client_auth` stays `None` so
-/// the login/logout arms answer through the client path).
 fn headless_options(socket: &Path, dir: &Path) -> pa_tui::interactive::InteractiveOptions {
     pa_tui::interactive::InteractiveOptions {
         socket_path: socket.to_path_buf(),
@@ -289,7 +272,6 @@ fn headless_options(socket: &Path, dir: &Path) -> pa_tui::interactive::Interacti
     }
 }
 
-/// The empty `PromptInput` (the struct carries no `Default`).
 fn empty_prompt_input() -> pa_types::daemon::PromptInput {
     pa_types::daemon::PromptInput {
         content: None,
@@ -307,12 +289,10 @@ fn empty_prompt_input() -> pa_types::daemon::PromptInput {
     }
 }
 
-/// Create a live session through the daemon protocol, returning its id.
 async fn create_session(socket: &Path, dir: &Path) -> String {
     create_session_with(socket, dir, &scripted_engine(dir)).await
 }
 
-/// Create a live session driven by the given script.
 async fn create_session_with(socket: &Path, dir: &Path, script: &Path) -> String {
     let (client, _events) = pa_tui::daemon_client::DaemonClient::connect(socket)
         .await
@@ -346,16 +326,11 @@ async fn create_session_with(socket: &Path, dir: &Path, script: &Path) -> String
         .to_string()
 }
 
-/// The daemon seam: `get_mcp_connections` answers from local state (never
-/// a kernel round-trip), so the FIRST request after create returns within
-/// the interactive deadline (the old handler froze `/mcp` for seconds).
 async fn assert_roster_answers_fast(socket: &Path, dir: &Path) {
     let session = create_session(socket, dir).await;
     let (client, _events) = pa_tui::daemon_client::DaemonClient::connect(socket)
         .await
         .expect("connect supervisor");
-    // A fresh supervisor can still be settling: retry within the
-    // deadline, and every request must answer fast.
     let deadline = Instant::now() + Duration::from_mins(2);
     let mut last_error = String::new();
     let data = loop {
@@ -395,7 +370,6 @@ async fn assert_roster_answers_fast(socket: &Path, dir: &Path) {
         .expect("fixture-echo entry");
     assert_eq!(fixture.get("connected"), Some(&json!(true)));
     assert_eq!(fixture.get("authKind"), Some(&json!("stdio")));
-    // No live tool listing rides the roster (the kernel stays untouched).
     assert_eq!(fixture.get("tools"), None, "no tools overlay: {fixture}");
     assert_eq!(fixture.get("error"), None, "no error overlay: {fixture}");
     let linear = connections
@@ -404,7 +378,6 @@ async fn assert_roster_answers_fast(socket: &Path, dir: &Path) {
         .expect("linear entry");
     assert_eq!(linear.get("connected"), Some(&json!(false)));
     assert_eq!(linear.get("authKind"), Some(&json!("subscription")));
-    // The fixture's user-declared card ranks connected-first (TS `buildPluginViews`).
     let services = data
         .get("services")
         .and_then(Value::as_array)
@@ -431,19 +404,14 @@ async fn assert_roster_answers_fast(socket: &Path, dir: &Path) {
     );
 }
 
-/// The TUI surface: the headless client opens `/mcp`, the inline view
-/// renders the catalog, Esc closes it, and Enter dispatches the login.
 #[tokio::test]
 async fn mcp_view_lists_the_configured_mock_connection() {
     let dir = tempfile::TempDir::new().expect("temp dir");
     std::fs::create_dir_all(dir.path().join("agent").join("sessions")).expect("session dir");
     let supervisor = spawn_supervisor(dir.path());
 
-    // Part A: the daemon seam answers from local state, instantly.
     assert_roster_answers_fast(&supervisor.socket, dir.path()).await;
 
-    // Part B: the rendered surface. Esc closes; a second open plus Enter
-    // resolves to the login command (no auth hook wired, so it lands in the not-available note).
     let plan = pa_tui::interactive::HeadlessPlan {
         steps: vec![
             pa_tui::interactive::HeadlessStep::Submit("/mcp".to_string()),
@@ -485,12 +453,10 @@ async fn mcp_view_lists_the_configured_mock_connection() {
         rendered.contains("Enter manage accounts \u{b7} Esc close"),
         "key hint rendered:\n{rendered}"
     );
-    // The live tool listing is gone: no kernel ever boots for the view.
     assert!(
         !rendered.contains("Echoes the message argument back."),
         "no live tool detail: {rendered}"
     );
-    // Esc closed the view: a later frame shows the editor dock again.
     let last_open = outcome
         .frames
         .iter()
@@ -508,9 +474,6 @@ async fn mcp_view_lists_the_configured_mock_connection() {
     );
 }
 
-/// The mid-turn open (the operator's freeze): the old handler waited out
-/// the session-build window, so `/mcp` froze mid-turn. The TS picker builds
-/// rows from local state, so the mid-turn open is instant.
 #[tokio::test]
 async fn get_mcp_connections_answers_instantly_mid_turn() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -531,8 +494,6 @@ async fn get_mcp_connections_answers_instantly_mid_turn() {
         })
         .await
         .expect("start the held turn");
-    // The held turn's admission settles before the probe: the stream stays
-    // closed for the whole assertion window.
     tokio::time::sleep(Duration::from_millis(1_000)).await;
     let started = Instant::now();
     let data = client
@@ -548,7 +509,6 @@ async fn get_mcp_connections_answers_instantly_mid_turn() {
         elapsed < Duration::from_secs(5),
         "mid-turn get_mcp_connections took {elapsed:?}: the catalog open must be instant (the TS picker reads local state; the old handler waited out the session-build bound and froze the open mid-turn)"
     );
-    // The roster answered with the connected fixture (local state).
     let connections = data
         .get("connections")
         .and_then(Value::as_array)

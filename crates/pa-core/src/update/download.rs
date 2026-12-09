@@ -1,7 +1,3 @@
-//! Candidate staging (spec §4 `Downloading`/`Staged`): stream the release archive with a
-//! live sha256 digest, extract it into `releases/<version>-<platform>-<sha256>/`, and
-//! write the installer metadata (`install.rs` validates it on every later read).
-
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -11,18 +7,12 @@ use sha2::{Digest, Sha256};
 
 use super::install::{current_platform_alias, RELEASE_ASSETS};
 
-/// The download + staging budget (spec §9 `Downloading`): one wall-clock
-/// budget shared by all attempts (default 300 s, 3 attempts).
 #[derive(Debug, Clone, Copy)]
 pub struct DownloadBudget {
     pub total_ms: u64,
     pub attempts: u32,
 }
 
-/// Stream `url` to `destination` verifying the archive digest while bytes
-/// arrive (a digest mismatch is caught without a second pass). Retries the
-/// whole download while the budget remains.
-///
 /// # Errors
 ///
 /// Returns the last attempt's error when every download attempt fails.
@@ -58,8 +48,6 @@ async fn download_once(
     user_agent: &str,
 ) -> Result<()> {
     use futures::StreamExt;
-    // Belt and braces behind the manifest guard: an archive URL is never
-    // fetched over plaintext, whatever document named it.
     anyhow::ensure!(
         super::is_secure_update_url(url),
         "{}",
@@ -105,11 +93,8 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
-/// The staging scratch prefix under `releases/`: renamed into the final release name
-/// only after the payload validates, so a crash never leaves a partial release.
 const STAGING_PREFIX: &str = ".stage-";
 
-/// Remove leftover staging scratch from interrupted installs.
 fn sweep_staging(releases: &Path) {
     let Ok(entries) = std::fs::read_dir(releases) else {
         return;
@@ -122,11 +107,6 @@ fn sweep_staging(releases: &Path) {
     }
 }
 
-/// The `--version` probe of a release binary: the binary's own report is
-/// the version the release layout must carry, and the probe is
-/// resource-bounded (a hung child is killed; stdout is read to a bounded
-/// length) so a payload binary cannot exhaust the updater.
-///
 /// # Errors
 ///
 /// Returns an error when the probe fails or exits without success; empty
@@ -140,7 +120,6 @@ pub async fn binary_reported_version(exe: &Path) -> Result<String> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        // A dropped timeout future must never leave the probe running.
         .kill_on_drop(true)
         .spawn()
         .with_context(|| format!("run {} --version", exe.display()))?;
@@ -170,8 +149,6 @@ pub async fn binary_reported_version(exe: &Path) -> Result<String> {
     .await
     .map_err(|_| anyhow!("{} --version timed out", exe.display()))?;
     read.with_context(|| format!("read the {} --version output", exe.display()))?;
-    // A well-behaved binary has exited by now; a hung or over-writing one
-    // is killed only when the overall probe budget expires.
     let status = (if let Ok(status) = tokio::time::timeout_at(deadline, child.wait()).await {
         status
     } else {
@@ -185,12 +162,6 @@ pub async fn binary_reported_version(exe: &Path) -> Result<String> {
     Ok(String::from_utf8_lossy(&output).trim().to_string())
 }
 
-/// Extract the verified archive into
-/// Extract the verified archive into
-/// `releases/<version>-<platform>-<sha256>/` and write the installer
-/// metadata. An existing release with the same name is re-validated before
-/// reuse: a damaged or foreign staging is never silently reactivated.
-///
 /// # Errors
 ///
 /// Returns an error when re-validation, digest re-verification, or the rename into place fails.
@@ -211,8 +182,6 @@ pub fn stage_archive(
     }
     let staging = fresh_staging(root)?;
     let staged = unpack_archive_into(archive, &staging).and_then(|()| {
-        // The archive could change on disk between the download's verification and the
-        // extract; re-verify the digest of the file that was actually unpacked.
         let observed = file_digest(archive)?;
         if observed != archive_sha256 {
             anyhow::bail!(
@@ -227,7 +196,6 @@ pub fn stage_archive(
     result.map(|()| release_dir)
 }
 
-/// The streaming sha256 of one file (bounded memory for large payloads).
 fn file_digest(path: &Path) -> Result<String> {
     let mut file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mut digest = Sha256::new();
@@ -242,12 +210,6 @@ fn file_digest(path: &Path) -> Result<String> {
     Ok(hex(&digest.finalize()))
 }
 
-/// The manual/direct install (`prime-agent update --archive`): stage a
-/// The manual/direct install (`prime-agent update --archive`): stage a
-/// locally-built payload (directory or archive) into
-/// `releases/<version>-<platform>-<sha256>/`, its name the digest of the
-/// STAGED tree; a manual install can never write over a running binary.
-///
 /// # Errors
 ///
 /// Returns an error for a bad payload, a failed version probe, or a rename failure.
@@ -259,8 +221,6 @@ pub async fn stage_local_payload(
     let payload = payload
         .canonicalize()
         .with_context(|| format!("read the release payload at {}", payload.display()))?;
-    // Only a directory or a regular file is a payload: a device or FIFO
-    // would block or exhaust the updater during staging.
     let payload_kind = std::fs::symlink_metadata(&payload)
         .map(|metadata| metadata.file_type())
         .with_context(|| format!("read the release payload at {}", payload.display()))?;
@@ -278,8 +238,6 @@ pub async fn stage_local_payload(
             return Err(error);
         }
     };
-    // The digest names the staged bytes (not the source path, which can
-    // change underneath a concurrent writer).
     let digest = release_tree_digest(&staging)?;
     let candidate = root.join("releases").join(format!(
         "{version}-{platform}-{digest}",
@@ -304,8 +262,6 @@ pub async fn stage_local_payload(
     Ok((candidate, version))
 }
 
-/// The recorded install origin of a reused release follows the operator's
-/// current `--source` (future channel updates resolve from it).
 fn update_install_source(release_dir: &Path, install_source: &str) -> Result<()> {
     if !super::install::install_source_is_valid(install_source) {
         anyhow::bail!("the install source {install_source:?} is not an http(s) URL");
@@ -320,8 +276,6 @@ fn update_install_source(release_dir: &Path, install_source: &str) -> Result<()>
     Ok(super::install::sync_directory(release_dir)?)
 }
 
-/// Copy or extract the payload into staging scratch, check the release
-/// assets, and probe the binary's `--version`.
 async fn stage_payload_version(payload: &Path, staging: &Path) -> Result<String> {
     if payload.is_dir() {
         copy_payload_tree(payload, staging)?;
@@ -334,8 +288,6 @@ async fn stage_payload_version(payload: &Path, staging: &Path) -> Result<String>
     }
     make_executable(&binary)?;
     let version = binary_reported_version(&binary).await?;
-    // The release name embeds the version; a binary that does not report a
-    // parseable version cannot be staged under the managed layout.
     if version.is_empty()
         || version.contains('/')
         || super::version::parse_package_version(&version).is_none()
@@ -347,8 +299,6 @@ async fn stage_payload_version(payload: &Path, staging: &Path) -> Result<String>
     Ok(version)
 }
 
-/// A previously staged release with this name, re-validated: a damaged
-/// staging must never be reused.
 fn existing_release(release_dir: &Path, archive_sha256: &str) -> Result<Option<PathBuf>> {
     if !release_dir.exists() {
         return Ok(None);
@@ -371,8 +321,6 @@ fn fresh_staging(root: &Path) -> Result<PathBuf> {
     Ok(staging)
 }
 
-/// Unpack a release archive at the staging root (the tar crate rejects absolute
-/// paths and `..` components by default; entries unpack at the archive root).
 fn unpack_archive_into(archive: &Path, staging: &Path) -> Result<()> {
     let file =
         std::fs::File::open(archive).with_context(|| format!("open {}", archive.display()))?;
@@ -382,8 +330,6 @@ fn unpack_archive_into(archive: &Path, staging: &Path) -> Result<()> {
         .with_context(|| format!("extract the release into {}", staging.display()))
 }
 
-/// fsync a staged payload tree (files, then directories deepest-first) so the
-/// rename into place can never expose a release whose data did not survive a crash.
 fn sync_release_tree(root: &Path) -> Result<()> {
     fn walk(directory: &Path, directories: &mut Vec<PathBuf>) -> Result<()> {
         for entry in
@@ -409,8 +355,6 @@ fn sync_release_tree(root: &Path) -> Result<()> {
     Ok(super::install::sync_directory(root)?)
 }
 
-/// Validate a staged payload, write the installer metadata, and rename it into
-/// its release name (the atomic staging boundary).
 fn finish_staging(
     staging: &Path,
     release_dir: &Path,
@@ -438,8 +382,6 @@ fn finish_staging(
     Ok(())
 }
 
-/// The canonical digest of a staged payload tree — identical bytes under different
-/// names or permission bits never reuse a release.
 fn release_tree_digest(dir: &Path) -> Result<String> {
     let mut entries: Vec<(Vec<u8>, PathBuf)> = Vec::new();
     collect_payload_entries(dir, &[], &mut entries)?;
@@ -501,8 +443,6 @@ fn collect_payload_entries(
         } else if file_type.is_file() || file_type.is_symlink() {
             files.push((relative, path));
         } else {
-            // FIFOs, devices, and sockets are not payload content: reading
-            // one would block or never end.
             anyhow::bail!(
                 "{} is a special file, not release payload content",
                 path.display()
@@ -512,8 +452,6 @@ fn collect_payload_entries(
     Ok(())
 }
 
-/// Copy a payload directory into staging scratch (never over a release): regular
-/// files copy with their mode, symlinks re-link; the source stays untouched.
 fn copy_payload_tree(from: &Path, to: &Path) -> Result<()> {
     for entry in std::fs::read_dir(from).with_context(|| format!("read {}", from.display()))? {
         let entry = entry?;
@@ -552,8 +490,6 @@ fn make_executable(path: &Path) -> Result<()> {
     Ok(())
 }
 
-// The signature stays Result for the shared unix callers; the non-unix
-// arm has nothing to chmod (the ACLs carry the executable bit).
 #[cfg(not(unix))]
 #[allow(clippy::unnecessary_wraps)]
 fn make_executable(_path: &Path) -> Result<()> {
@@ -565,7 +501,6 @@ mod tests {
     use super::*;
     use crate::update::release::sha256_hex;
 
-    /// A fixture archive with the exact release payload, deterministically packed.
     fn fixture_archive(dir: &Path, name: &str) -> (PathBuf, String) {
         let staging = dir.join("staging");
         std::fs::create_dir_all(staging.join("prime-agent-runtime")).unwrap();
@@ -645,8 +580,6 @@ mod tests {
         assert!(stage_archive(&archive, &sha, &root, "0.2.0", "https://example.com").is_err());
     }
 
-    /// A payload directory whose `prime-agent` is a script binary reporting
-    /// a fixed version — the probe path is the same as a real binary's.
     fn fixture_payload(dir: &Path, name: &str, version: &str) -> PathBuf {
         let payload = dir.join(name);
         std::fs::create_dir_all(payload.join("prime-agent-runtime")).unwrap();
@@ -733,8 +666,6 @@ mod tests {
         assert_ne!(second, first);
     }
 
-    /// A release archive whose `prime-agent` is an executable script reporting a fixed
-    /// version. Unix only: its callers are the unix symlink/exec probe tests.
     #[cfg(unix)]
     fn fixture_versioned_archive(dir: &Path, name: &str, version: &str) -> (PathBuf, String) {
         let payload = fixture_payload(dir, "archive-staging", version);
@@ -762,8 +693,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (archive, _archive_file_sha) =
             fixture_versioned_archive(dir.path(), "candidate.tar.gz", "1.2.3");
-        // The release name's digest is the STAGED tree's canonical digest, not the archive
-        // file's sha256 — the fixtures carry the same content, so their tree digests are equal.
         let extracted = fixture_payload(dir.path(), "extracted", "1.2.3");
         let expected_digest = release_tree_digest(&extracted).unwrap();
         let root = dir.path().join("install-root");
@@ -810,8 +739,6 @@ mod tests {
         );
     }
 
-    /// Serve one archive download from a fake local release endpoint and return the
-    /// endpoint's base URL plus a channel carrying the request head.
     async fn fake_release_endpoint(
         body: Vec<u8>,
     ) -> (String, tokio::sync::oneshot::Receiver<String>) {
@@ -854,9 +781,6 @@ mod tests {
 
     #[tokio::test]
     async fn an_insecure_archive_url_is_refused_before_any_request() {
-        // Which URLs are insecure is pinned by `update::tests`; this pins that
-        // the fetch site asks (a non-http scheme keeps the literal out of
-        // CodeQL's plaintext-URL flow into the request).
         let dir = tempfile::tempdir().unwrap();
         let error = download_archive(
             "ftp://example.com/prime-agent-1.2.3.tar.gz",

@@ -1,8 +1,3 @@
-//! The resumed-session kernel-state notice (`ipython_state_restored`): a resumed session
-//! spawns a fresh kernel and the namespace snapshot revives the variables; the
-//! provisioner's `on_restore` seam reports the outcome so the model is told BEFORE
-//! the first turn. The fresh kernel owns nothing, so this notice never prunes.
-
 use pa_types::session::CustomMessage;
 
 use crate::kernel::state_snapshot::RestoreResult;
@@ -21,9 +16,6 @@ fn pluralized_count(count: usize, singular: &str, plural: &str) -> String {
     format!("{count} {noun}")
 }
 
-/// The notice text: the `[python-state-restored]` header, the lead summary with
-/// counts and the cwd/env reset disclosure, and a second section listing
-/// revived/failed names plus a recovery hint when anything could not be restored.
 #[must_use]
 pub fn notice_content(result: &RestoreResult) -> String {
     let summary = format!(
@@ -74,9 +66,6 @@ pub fn notice_content(result: &RestoreResult) -> String {
     lines.join("\n")
 }
 
-/// The next-turn notice row: display true, structured restore facts in `details`
-/// (preserving `details.restored` for existing consumers); the row rides the next
-/// admitted turn ahead of its prompt.
 #[must_use]
 pub fn notice_message(result: &RestoreResult) -> CustomMessage {
     let failed_names: Vec<&str> = result

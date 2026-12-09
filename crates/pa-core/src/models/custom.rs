@@ -1,5 +1,3 @@
-//! models.json: custom providers/models, provider and per-model overrides.
-
 use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
@@ -7,7 +5,6 @@ use serde::{Deserialize, Serialize};
 use pa_types::ai::{Model, ModelCompat, ModelCost, ModelInput};
 use pa_types::JsNumber;
 
-/// Strip `//` line comments and trailing commas, leaving strings intact.
 #[must_use]
 pub fn strip_json_comments(input: &str) -> String {
     // Pass 1: remove // comments. Pass 2: remove trailing commas before } or ].
@@ -45,7 +42,6 @@ pub fn strip_json_comments(input: &str) -> String {
         out.push(c);
         i += 1;
     }
-    // Trailing commas: `,(\s*[}\]])` outside strings.
     let mut cleaned = String::with_capacity(out.len());
     let mut in_string = false;
     let mut escaped = false;
@@ -72,7 +68,6 @@ pub fn strip_json_comments(input: &str) -> String {
             continue;
         }
         if c == ',' {
-            // Look ahead past whitespace: a closer means drop the comma.
             let mut j = i + 1;
             while j < chars.len() && chars[j].is_whitespace() {
                 j += 1;
@@ -152,10 +147,6 @@ pub struct ModelsConfig {
     pub providers: BTreeMap<String, ProviderConfig>,
 }
 
-/// Which optional limit/mapping fields a `models.json` model entry set
-/// explicitly, so [`crate::models::ModelRegistry`] can inherit omitted fields
-/// from a matching built-in catalog entry instead of clobbering them with the
-/// standalone 128K/16K defaults.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CustomModelExplicitFields {
     pub context_window: bool,
@@ -172,15 +163,12 @@ pub struct CustomModelsResult {
     pub error: Option<String>,
 }
 
-/// Provider override config (baseUrl, compat) without request auth.
 #[derive(Debug, Clone, Default)]
 pub struct ProviderOverride {
     pub base_url: Option<String>,
     pub compat: Option<ModelCompat>,
 }
 
-/// Parse the models.json document (comment/trailing-comma tolerant).
-///
 /// # Errors
 ///
 /// Human-readable error when the document is not valid JSON after stripping.
@@ -189,8 +177,6 @@ pub fn parse_models_config(content: &str) -> Result<ModelsConfig, String> {
     serde_json::from_str(&stripped).map_err(|error| format!("Invalid models.json: {error}"))
 }
 
-/// Semantic checks beyond the schema.
-///
 /// # Errors
 ///
 /// Error when a provider lacks its base URL, API key, or API kind, or a
@@ -290,7 +276,6 @@ fn compat_from_value(value: Option<&serde_json::Value>) -> Option<ModelCompat> {
     serde_json::from_value(value.clone()).ok()
 }
 
-/// Compat merge: override fields win; nested routing objects merge.
 #[must_use]
 pub fn merge_compat(base: Option<&ModelCompat>, over: Option<ModelCompat>) -> Option<ModelCompat> {
     let Some(over) = over else {
@@ -298,7 +283,6 @@ pub fn merge_compat(base: Option<&ModelCompat>, over: Option<ModelCompat>) -> Op
     };
     let mut merged = base.map(|compat| compat.raw.clone()).unwrap_or_default();
     for (key, value) in over.raw {
-        // Routing sub-objects merge instead of replacing.
         if matches!(key.as_str(), "openRouterRouting" | "vercelGatewayRouting") {
             if let (Some(existing), Some(incoming)) = (
                 merged.get(&key).and_then(|v| v.as_object()).cloned(),
@@ -350,8 +334,6 @@ pub fn apply_model_override(model: &Model, over: &ModelOverride) -> Model {
     }
     if let Some(max_tokens) = over.max_tokens {
         result.max_tokens = max_tokens;
-        // An override-supplied `maxTokens` is configuration: it bypasses
-        // the default output ceiling.
         result.max_tokens_explicit = true;
     }
     if let Some(cost) = &over.cost {
@@ -458,8 +440,6 @@ pub fn load_custom_models(
                 provider: provider_name.clone(),
                 base_url,
                 reasoning: model_def.reasoning.unwrap_or(false),
-                // The definition's `thinkingLevelMap` is the model's,
-                // parsed from the same wire names the override merge uses.
                 thinking_level_map: model_def.thinking_level_map.as_ref().and_then(|map| {
                     serde_json::from_value::<pa_types::ai::ThinkingLevelMap>(
                         serde_json::to_value(map).ok()?,
@@ -473,8 +453,6 @@ pub fn load_custom_models(
                 ),
                 context_window: model_def.context_window.unwrap_or(128_000),
                 max_tokens: model_def.max_tokens.unwrap_or(16_384),
-                // A configured `maxTokens` is explicit; the 16_384
-                // default is not, so a defaulted model stays capped.
                 max_tokens_explicit: model_def.max_tokens.is_some(),
                 featured: None,
                 serving: None,
@@ -561,9 +539,6 @@ mod tests {
         );
     }
 
-    /// TS `755-configured-max-tokens.test.ts`: a models.json `maxTokens`
-    /// is explicit — the configured value reaches the provider unchanged
-    /// instead of being clamped to the 32000 default ceiling.
     #[test]
     fn a_models_json_max_tokens_is_explicit() {
         let result = load_custom_models(
@@ -602,8 +577,6 @@ mod tests {
         );
     }
 
-    /// A custom model that omits `maxTokens` defaults to 16384 and stays
-    /// catalog-like (capped): the flag marks a CONFIGURED value only.
     #[test]
     fn a_custom_model_without_max_tokens_stays_unmarked() {
         let result = load_custom_models(
@@ -622,10 +595,6 @@ mod tests {
         assert!(!model.max_tokens_explicit);
     }
 
-    /// TS `applyModelOverride`: an override-supplied `maxTokens` is
-    /// configuration too — the flag flips true so the value bypasses the
-    /// ceiling (a per-model override of a built-in model is the #755
-    /// shape with no custom provider involved).
     #[test]
     fn a_per_model_override_marks_max_tokens_explicit() {
         let base: Model = serde_json::from_value(serde_json::json!({
@@ -644,7 +613,6 @@ mod tests {
         let merged = apply_model_override(&base, &over);
         assert_eq!(merged.max_tokens, 200_000);
         assert!(merged.max_tokens_explicit);
-        // An override that does not touch maxTokens leaves the flag alone.
         let untouched = apply_model_override(&base, &ModelOverride::default());
         assert!(!untouched.max_tokens_explicit);
     }

@@ -1,6 +1,3 @@
-//! The activity dock and its group views, the roster-driven subagent
-//! summary, the goal and info panels, and the retry-episode collapse.
-
 use super::{
     key_event_to_id, mpsc, paused_heartbeat_count, picker_viewport_rows, tray_goal_label,
     AgentView, BashActivityUpdate, CommandCatalogUpdate, DaemonCommand, DockFocusSource,
@@ -17,8 +14,6 @@ pub(crate) struct ActivityUpdates {
 }
 
 impl SessionUi {
-    /// Subscribe this client to the live agent roster: the snapshot seeds the subagent summary
-    /// counts, `roster_update` pushes keep them live. A failed subscription degrades to no counts.
     pub(super) async fn subscribe_roster(&mut self) {
         let snapshot = self
             .client
@@ -40,8 +35,6 @@ impl SessionUi {
         }
     }
 
-    /// Apply one roster push: `changed` upserts by agent id, `removed` deletes,
-    /// `resync` replaces the whole roster.
     pub(super) fn apply_roster_update(
         &mut self,
         changed: Vec<Value>,
@@ -72,8 +65,6 @@ impl SessionUi {
         }
     }
 
-    /// This session's family-addressing identity: the keys its roster
-    /// children reference it by.
     pub(super) fn session_identity(&self) -> crate::subagents::SessionIdentity {
         crate::subagents::SessionIdentity::new(
             (!self.active_session_id.is_empty()).then(|| self.active_session_id.clone()),
@@ -82,17 +73,11 @@ impl SessionUi {
         )
     }
 
-    /// Refresh the activity dock and the title's cost (the only writer
-    /// of `chrome.cost_usd`).
     pub(super) fn update_subagent_summary(&mut self, view: &mut AgentView) {
         let identity = self.session_identity();
         self.subagent_counts = crate::subagents::count_descendants(&self.roster, &identity);
-        // The title's spend is the family rollup the agents view bills the
-        // session's row.
         view.chrome.cost_usd = crate::subagents::family_cost(&self.roster, &identity);
         let dock = self.activity_dock_state();
-        // A focused selection must stay on a rendered group: only the goal group can leave the dock
-        // (its goal ended), and the selection steps back to the group that is now last.
         if self.subagents_focused && !dock.groups().contains(&self.activity_group) {
             self.activity_group =
                 dock.step(self.activity_group, crate::chrome::ActivityDirection::Prev);
@@ -109,28 +94,12 @@ impl SessionUi {
         }
     }
 
-    /// The dock's feed state: the live counts and each group's details, the goal row's label, and
-    /// the selection/focus the caller owns. A group renders exactly when it stays traversable.
     pub(super) fn activity_dock_state(&self) -> crate::chrome::ActivityDock {
-        // The dock is the goal's one chrome surface (the operator's 2026-09-24 directive): every
-        // live state renders its row — pursuing reads the elapsed time, the paused and
-        // budget-limited states keep their label here.
         let goal_label = tray_goal_label(&self.goal_view.goal);
-        // The dock's shells group lists only runs actively running right now (operator scoping):
-        // finished runs stay in the bash view.
         let shell_rows = crate::bash_view::parse_bash_activities(&self.bash_activities);
         let shells = crate::bash_view::dock_shell_items(&shell_rows);
-        // The dock's machines group lists live runs only — the view's one liveness rule
-        // (`FactoryRunSnapshot::is_live`: a live state, or children still in flight — a `done`
-        // run whose resident children still run keeps its entry like its panel and its stop
-        // control). Fully terminal runs stay as panels inside the run page, never in the
-        // dock — the shells group's running-only scoping, one lane over.
         let runs = crate::factory_view::parse_factory_runs(&self.factory_graph);
         let factory_runs = crate::factory_view::dock_factory_items(&runs);
-        // The dock's subagent count is the live running count only:
-        // idle and dead registry rows (passivated children the ledger
-        // still seeds) never bloat the collapsed indicator — the expanded
-        // row breaks them out.
         crate::chrome::ActivityDock {
             subagents_running_direct: self.subagent_counts.running_direct,
             subagents_running_nested: self.subagent_counts.running_nested,
@@ -156,25 +125,16 @@ impl SessionUi {
         }
     }
 
-    /// The editor's Down and Alt+A hand focus to the dock, which expands it.
     pub(super) fn focus_subagents_summary(
         &mut self,
         source: &DockFocusSource,
         view: &mut AgentView,
     ) -> bool {
-        // The tray override label blocks the hand-off (the exit hint or the
-        // streaming follow-up hint over a non-empty draft).
         if self.tray_override(view).is_some() {
             return false;
         }
         match source {
             DockFocusSource::PromptDown => {
-                // The prompt's Down always enters the dock, whatever its
-                // counts (the operator's 2026-10-01 consistency ruling: an
-                // all-zero dock, or one with only shells running, must stay
-                // reachable — TS `SubagentSummaryLine.isSelectable()` gated
-                // this on existing subagents, a sanctioned divergence). The
-                // grab lands on the top row; Up/Down walk the rest.
                 self.activity_group = crate::chrome::ActivityGroup::Subagents;
             }
             DockFocusSource::Shortcut => {}
@@ -184,12 +144,9 @@ impl SessionUi {
         true
     }
 
-    /// Open the scoped agents view from the focused summary line: the session
-    /// detaches and the agents view reopens scoped to this session's subtree.
     pub(super) fn open_scoped_agents_view(&mut self, view: &mut AgentView) {
         self.subagents_focused = false;
         self.update_subagent_summary(view);
-        // `tui subagents open`: fire-and-forget.
         if let Some(telemetry) = self.telemetry.clone() {
             let children_total = self.subagent_counts.total as u64;
             tokio::spawn(async move {
@@ -214,8 +171,6 @@ impl SessionUi {
         }
     }
 
-    /// The dock group a plain click opens (operator directive 2026-09-29): a click moves the dock's
-    /// selection to the clicked group, takes the focus, and opens the group's own view.
     pub(crate) fn open_dock_group_from_click(
         &mut self,
         group: crate::chrome::ActivityGroup,
@@ -227,9 +182,6 @@ impl SessionUi {
         self.open_dock_group_view(view);
     }
 
-    /// The tray's `← manage` hint click performs the hinted action (operator directive 2026-09-29):
-    /// the left arrow's agents-back handoff, gated the same way as `app.agents.back` (a
-    /// `--no-session` run reports that like the key).
     pub(crate) fn open_agents_view_from_hint(&mut self, view: &mut AgentView) {
         if self.return_to_agents_view {
             self.open_agents_view = true;
@@ -243,9 +195,6 @@ impl SessionUi {
         self.dirty = true;
     }
 
-    /// Mount the panel an agents-view activity line (or a return to the page that requested the
-    /// session just left) asked for; with `closes_to_agents_view`, its close returns to the agents
-    /// view.
     pub(crate) fn open_agents_view_panel(
         &mut self,
         panel: crate::interactive::SessionPanel,
@@ -261,17 +210,11 @@ impl SessionUi {
                     bash_view.select(&id);
                 }
             }
-            // The machines page; a return from a state's child session
-            // reopens the run page on its row, over the machines page —
-            // the agents-view line opens the page alone, and only that
-            // open counts as a new adoption.
             crate::interactive::SessionPanel::FactoryRuns { row, node } => {
-                self.open_factory_page(view, /*user_initiated*/ row.is_none());
+                self.open_factory_page(view, row.is_none());
                 if row.is_some() {
                     self.open_factory_runs(view, row);
                 }
-                // A return from a node's child session remounts the node
-                // view it jumped from, on the instance it had selected.
                 if let Some(node) = node {
                     self.open_factory_node(view, &node.run_id, &node.state_id, node.instance);
                 }
@@ -284,8 +227,6 @@ impl SessionUi {
             );
     }
 
-    /// The close of a panel the agents view requested hands the pane back to it; returns whether
-    /// it did.
     pub(super) fn close_panel_to_agents_view(&mut self) -> bool {
         if !std::mem::take(&mut self.panel_returns_to_agents_view) {
             return false;
@@ -295,14 +236,10 @@ impl SessionUi {
         true
     }
 
-    /// The dock's Enter hand-off (the operator's direct-navigation redesign):
-    /// the focused group opens its own view directly, no intermediate list.
     pub(super) fn open_dock_group_view(&mut self, view: &mut AgentView) {
         match self.activity_group {
             crate::chrome::ActivityGroup::Subagents => {
                 self.emit_activity_opened("subagents");
-                // A run that cannot open the scoped agents view shows the note instead of
-                // leaving the session view.
                 if self.return_to_agents_view {
                     self.open_scoped_agents_view(view);
                 } else {
@@ -324,7 +261,7 @@ impl SessionUi {
             }
             crate::chrome::ActivityGroup::Factory => {
                 self.emit_activity_opened("factory");
-                self.open_factory_page(view, /*user_initiated*/ true);
+                self.open_factory_page(view, true);
             }
             crate::chrome::ActivityGroup::Goal => {
                 self.emit_activity_opened("goal");
@@ -348,9 +285,6 @@ impl SessionUi {
         self.dirty = true;
     }
 
-    /// Open the read-only info panel over the editor dock (the operator's 2026-09-26 directive: the
-    /// client info displays render as the docked popup panel instead of flooding the transcript).
-    /// ESC closes with the transcript untouched.
     pub(super) fn open_info_panel(
         &mut self,
         view: &mut AgentView,
@@ -363,8 +297,6 @@ impl SessionUi {
         self.dirty = true;
     }
 
-    /// The goal panel owns the frame while open: the close and back
-    /// keys dismiss it; every other key is consumed (a read-only view).
     pub(super) fn handle_goal_panel_key(
         &mut self,
         key: KeyEvent,
@@ -386,8 +318,6 @@ impl SessionUi {
         Ok(())
     }
 
-    /// The info panel owns the frame while open: the navigation keys scroll its
-    /// window, the close keys dismiss it, every other key is consumed.
     pub(super) fn handle_info_panel_key(
         &mut self,
         key: KeyEvent,
@@ -405,9 +335,6 @@ impl SessionUi {
         Ok(())
     }
 
-    /// The heartbeat countdowns ride the run loop's 2s bash-activity poll: the expanded dock
-    /// recounts, and the open `/heartbeats` view repaints its next-run column (the collapsed line
-    /// carries no time label, so it skips both).
     pub(crate) fn refresh_heartbeat_countdowns(&mut self, view: &mut AgentView) {
         if self.subagents_focused {
             self.sync_activity_dock(view);
@@ -417,8 +344,6 @@ impl SessionUi {
         }
     }
 
-    /// The activity dock follows the scoped heartbeat catalog (the tray no
-    /// longer carries a heartbeat count beside the model name).
     pub(crate) fn sync_activity_dock(&mut self, view: &mut AgentView) {
         let previous = view.chrome.activity.clone();
         self.update_subagent_summary(view);
@@ -428,9 +353,6 @@ impl SessionUi {
     }
 }
 
-/// The retry-episode collapse (SANCTIONED DIVERGENCE from TS, operator ruling 2026-09-23): pop the
-/// trailing failed-attempt error row the retry supersedes, leaving the transient loader while the
-/// episode runs and the durable outcome row at the settle. No-op on anything else.
 pub(crate) fn pop_superseded_attempt_row(view: &mut AgentView) -> bool {
     if view
         .chat
@@ -482,13 +404,9 @@ mod activity_dock_counts_tests {
         assert_eq!(paused_heartbeat_count(&active), 0);
     }
 
-    /// Operator scoping divergence (TS `scopeHeartbeatsToSession` kept the
-    /// children's jobs — the divergence lives in the caller).
     #[test]
     fn dock_heartbeats_scope_to_the_current_session_only() {
         let own = entry(&job("own", "active"));
-        // The child's durable session differs: with an empty child-id
-        // list it must drop even though its active id also differs.
         let mut child = job("child", "active");
         child["activeSessionId"] = json!("child-live");
         child["sessionId"] = json!("sess-child");
@@ -564,14 +482,11 @@ mod retry_collapse_tests {
         ]);
         assert!(pop_superseded_attempt_row(&mut view));
         assert_eq!(view.chat_len(), 1, "only the user row remains");
-        // A second pop finds nothing: exactly one row per attempt.
         assert!(!pop_superseded_attempt_row(&mut view));
 
-        // An abort row never pops (aborts are not retried).
         let mut view = view_with(vec![aborted_attempt()]);
         assert!(!pop_superseded_attempt_row(&mut view));
 
-        // A tool-carrying failure never pops (the cards carry the failure).
         let mut view = view_with(vec![ChatEntry::Assistant(Box::new(
             crate::chat::AssistantMessage {
                 blocks: Vec::new(),
@@ -583,7 +498,6 @@ mod retry_collapse_tests {
         ))]);
         assert!(!pop_superseded_attempt_row(&mut view));
 
-        // A status row (the episode outcome) never pops.
         let mut view = view_with(vec![ChatEntry::Status {
             text: "Recovered after 2 retries: provider down".to_string(),
             kind: StatusKind::Info,

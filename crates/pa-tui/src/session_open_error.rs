@@ -1,14 +1,7 @@
-//! Descriptive session-open failures (operator-directed product improvement): when a session
-//! refuses to open because another holder owns it, the error names the holder and suggests what to
-//! do next. The TS refusal (`SessionAlreadyActiveError`) stops at the holder id; the Rust client
-//! keeps that first line byte-identical and appends the holder's identity and next steps — a
-//! sanctioned divergence.
-
 use serde_json::Value;
 use std::fmt::Write;
 use std::path::Path;
 
-/// The live session holding a session file (one roster row's fields).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionHolder {
     pub id: String,
@@ -17,8 +10,6 @@ pub struct SessionHolder {
     pub model: Option<String>,
 }
 
-/// Find the roster row currently hosting `session_path`: the first row whose
-/// `sessionFile` canonicalizes to the same file; rows without a matching file are skipped.
 #[must_use]
 pub fn holder_from_roster(rows: &[Value], session_path: &Path) -> Option<SessionHolder> {
     let target = canonical_form(session_path);
@@ -40,8 +31,6 @@ pub fn holder_from_roster(rows: &[Value], session_path: &Path) -> Option<Session
                 .filter(|name| !name.is_empty())
                 .map(single_line),
             cwd: row.get("cwd").and_then(Value::as_str).map(single_line),
-            // Live roster rows carry `model` as `{id, provider}` (the worker's
-            // `get_state` summary); a display string is accepted for the mock/older shapes.
             model: row
                 .get("model")
                 .and_then(model_label)
@@ -51,19 +40,13 @@ pub fn holder_from_roster(rows: &[Value], session_path: &Path) -> Option<Session
     })
 }
 
-/// One roster-controlled field flattened to a single line: line breaks collapse to
-/// spaces so a roster-controlled value cannot inject lines into the refusal text.
 fn single_line(value: &str) -> String {
-    // Every control character flattens (not only line breaks): a roster-controlled
-    // value cannot smuggle ANSI/OSC sequences into the refusal text.
     value
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
 }
 
-/// The model label of a `model` roster field: a display string, or the `{id, provider}`
-/// object's id (the provider only when no id rides).
 fn model_label(model: &Value) -> Option<String> {
     match model {
         Value::String(label) => Some(label.clone()),
@@ -76,9 +59,6 @@ fn model_label(model: &Value) -> Option<String> {
     }
 }
 
-/// The roster row for a known holder id (the daemon refusal already names it): a live row whose
-/// active session id matches. The path-keyed lookup alone can miss when the caller's resume path
-/// does not canonicalize against the process cwd (a relative path).
 #[must_use]
 pub fn holder_by_id(rows: &[Value], holder_id: &str) -> Option<SessionHolder> {
     rows.iter().find_map(|row| {
@@ -113,7 +93,6 @@ pub fn roster_rows(data: &Value) -> &[Value] {
         .map_or(&[], Vec::as_slice)
 }
 
-/// The first line of the refusal: the TS `SessionAlreadyActiveError` message, byte-identical.
 pub(crate) fn already_active_line(holder: &str, session_path: &Path) -> String {
     format!(
         "Session is already active in {holder}: {}",
@@ -121,10 +100,6 @@ pub(crate) fn already_active_line(holder: &str, session_path: &Path) -> String {
     )
 }
 
-/// The suggested `--resume <holder>` argument, shell-quoted so a holder id the daemon or a roster
-/// row controls can never break the suggested command. Unix: POSIX single quotes with the
-/// embedded-quote escape. Windows: the CRT parser's backslash/quote rules plus cmd.exe's own
-/// metacharacters (both documented in the arm below).
 pub(crate) fn quoted_resume_arg(id: &str) -> String {
     #[cfg(windows)]
     {
@@ -149,8 +124,6 @@ pub(crate) fn quoted_resume_arg(id: &str) -> String {
     }
 }
 
-/// The descriptive refusal for a holder the live roster identifies: the TS first line, then the
-/// holder's identity and the next steps (attach to the live session instead of reopening the file).
 #[must_use]
 pub fn already_active_error(holder: &SessionHolder, session_path: &Path) -> String {
     let mut lines = vec![already_active_line(&holder.id, session_path)];
@@ -173,9 +146,6 @@ pub fn already_active_error(holder: &SessionHolder, session_path: &Path) -> Stri
     lines.join("\n")
 }
 
-/// Decorate the daemon's ORIGINAL refusal for the interactive create path: the original message
-/// stays verbatim (never reconstructed from a possibly-relative caller path), and the holder
-/// guidance rides the SAME line.
 #[must_use]
 pub fn decorate_interactive_refusal(
     original: &str,
@@ -203,9 +173,6 @@ pub fn decorate_interactive_refusal(
         None if owner.starts_with("another process") => format!(
             "The holder is {owner} \u{b7} It unlocks when that process exits \u{b7} Browse live sessions: prime-agent agents"
         ),
-        // A session-id holder the roster cannot see: "retry shortly" would be a false promise — no
-        // worker on THIS daemon will ever answer that id — so the guidance names what the holder
-        // can be and the two real ways around it.
         None => format!(
             "Holder: session {owner} (no worker on this daemon serves it - another daemon's worker or a leftover process holds the file) \u{b7} Restarting this daemon reaps same-socket leftovers \u{b7} The file unlocks when that process exits"
         ),
@@ -213,8 +180,6 @@ pub fn decorate_interactive_refusal(
     format!("{first} \u{b7} {guidance}")
 }
 
-/// The canonical form of a session path matching `pa_daemon::lease::canonical_session_path`
-/// without pa-tui depending on pa-daemon.
 fn canonical_form(path: &Path) -> std::path::PathBuf {
     if let Ok(canonical) = path.canonicalize() {
         return canonical;
@@ -340,8 +305,6 @@ mod tests {
         std::fs::create_dir(&real).unwrap();
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        // The roster names the daemon's resolved identity of a session whose dir does not exist
-        // yet; the refused path names the same file through the symlink.
         let resolved = real.canonicalize().unwrap().join("sessions/s.jsonl");
         let rows = vec![row(&resolved.display().to_string(), "holder-1", None, None)];
         let holder = holder_from_roster(&rows, &link.join("sessions/s.jsonl"))
@@ -359,7 +322,6 @@ mod tests {
         let holder =
             holder_from_roster(std::slice::from_ref(&row), &file).expect("the row answers");
         let text = already_active_error(&holder, &file);
-        // The identity stays ONE line: every break flattened to a space.
         let identity = text
             .lines()
             .find(|line| line.starts_with("Holder:"))
@@ -369,8 +331,6 @@ mod tests {
     }
 }
 
-/// The owner id named in a "Session is already active in {owner}: ..." refusal
-/// (the lease error's first line); `None` for any other text.
 #[must_use]
 pub fn owner_from_refusal(message: &str) -> Option<String> {
     const PREFIX: &str = "Session is already active in ";
@@ -412,8 +372,6 @@ mod decorate_tests {
         );
     }
 
-    /// A session-id holder the roster cannot see gets guidance that never
-    /// promises a retry this daemon cannot deliver.
     #[test]
     fn an_unseen_session_holder_gets_session_guidance() {
         let original = "Session is already active in 4be64bca6a0a: /tmp/s.jsonl";
@@ -435,12 +393,8 @@ mod decorate_tests {
         assert!(!text.contains("not a session on this daemon"), "{text}");
     }
 
-    /// The suggested command quotes the holder id so a controlled id can never
-    /// break the suggestion (or smuggle a second argument into it).
     #[test]
     fn the_resume_suggestion_quotes_a_hostile_holder_id() {
-        // The Some arm names the roster-identified id in the suggested command: the
-        // hostile id must ride single-quoted.
         let holder = SessionHolder {
             id: "245ddb974b6d; rm -rf /".to_string(),
             name: None,
@@ -458,14 +412,11 @@ mod decorate_tests {
             !text.contains("--resume 245ddb974b6d;"),
             "no unquoted splice survives: {text}"
         );
-        // The print-mode refusal quotes the same way.
         let printed = already_active_error(&holder, Path::new("/tmp/s.jsonl"));
         assert!(
             printed.contains("--resume '245ddb974b6d; rm -rf /'"),
             "the print-mode line quotes too: {printed}"
         );
-        // The embedded-quote escape: an id carrying a single quote still round-trips as ONE
-        // argument.
         assert_eq!(
             quoted_resume_arg("it's"),
             "--resume 'it'\\''s'",
@@ -473,8 +424,6 @@ mod decorate_tests {
         );
         #[cfg(windows)]
         {
-            // The cmd separator stays ^-escaped with a SINGLE caret (the caret
-            // pass runs first; the `^^&` un-escape regression).
             let quoted = quoted_resume_arg("a & b");
             assert!(
                 quoted.contains("^&"),
@@ -484,14 +433,12 @@ mod decorate_tests {
                 !quoted.contains("^^&"),
                 "no doubled caret un-escapes the separator: {quoted}"
             );
-            // An id's OWN caret doubles (cmd's literal-caret escape).
             let caret = quoted_resume_arg("a^b");
             assert!(
                 caret.contains("a^^b"),
                 "the id's own caret doubles: {caret}"
             );
         }
-        // The unseen-holder arm never interpolates the id into a command.
         let unseen = decorate_interactive_refusal(original, None, "245ddb974b6d; rm -rf /");
         assert!(
             !unseen.contains("--resume"),
@@ -499,7 +446,6 @@ mod decorate_tests {
         );
     }
 
-    /// A process holder keeps the process-shaped guidance.
     #[test]
     fn a_process_holder_keeps_process_guidance() {
         let original = "Session is already active in another process (pid 42): /tmp/s.jsonl";

@@ -1,9 +1,3 @@
-//! Offline mode (`PI_OFFLINE`): no network at all, serve cache/bundled/compiled.
-
-/// Whether a raw `PI_OFFLINE` value enables offline mode.
-///
-/// Accepts `1`, `true`, `yes`, and `on` (trimmed, ASCII case-insensitive).
-/// Unset, empty, `0`, `false`, `no`, `off`, and unrecognized values return `false`.
 fn is_offline_env_value(value: Option<&str>) -> bool {
     value.is_some_and(|raw| {
         let normalized = raw.trim();
@@ -14,7 +8,6 @@ fn is_offline_env_value(value: Option<&str>) -> bool {
     })
 }
 
-/// Whether `PI_OFFLINE` disables network requests.
 #[must_use]
 pub fn is_catalog_offline() -> bool {
     is_offline_env_value(std::env::var("PI_OFFLINE").ok().as_deref())

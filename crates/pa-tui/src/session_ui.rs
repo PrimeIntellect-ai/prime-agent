@@ -1,8 +1,3 @@
-//! Live per-session UI state for the interactive loop: the daemon-client
-//! side of one attached session — prompt submission, slash commands, streamed
-//! event application, and session switching. Rendering itself lives in the
-//! view crate modules; this module only decides what the view shows.
-
 mod apply;
 mod auth;
 mod bash;
@@ -31,9 +26,6 @@ use bash::{ResyncBash, SideBashRun};
 pub(crate) use factory::FactoryUpdate;
 use heartbeats::paused_heartbeat_count;
 pub(crate) use heartbeats::HeartbeatsUpdate;
-/// The opening phase's echo gate (run.rs): the fresh-state projection of
-/// `handle_key`'s keymap-aware ladder — a claimed key queues behind the
-/// session open instead of echoing into the editor.
 pub(crate) use keys::opening_echo_key_claimed;
 use keys::SelectionAutoScroll;
 pub(crate) use library::LibraryUpdate;
@@ -104,23 +96,13 @@ use crossterm::event::KeyEvent;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-/// Cap on any daemon request awaited on the key-handling path: the UI
-/// loop must stay responsive to Ctrl+C while a submission travels.
 const UI_REQUEST_TIMEOUT_MS: u64 = 10_000;
 
-/// Cap on the detach request during the exit path: the client must exit
-/// promptly even when the worker socket is wedged.
 const EXIT_DETACH_TIMEOUT_MS: u64 = 600;
-/// Cap on the exit-path session-stats fetch: best-effort like the detach,
-/// never able to hold the exit open.
 const EXIT_STATS_TIMEOUT_MS: u64 = 500;
 
-/// Ban-risk warning a completed Anthropic subscription login shows once
-/// per session; the settings toggle `warnings.anthropicExtraUsage` gates it.
 const ANTHROPIC_SUBSCRIPTION_AUTH_WARNING: &str = "Anthropic subscription auth is active. Usage draws from your plan limits, but Prime Agent identifies as Claude Code and this may violate Anthropic's terms — your account can be restricted or banned. An Anthropic API key avoids the risk. Manage usage at https://claude.ai/settings/usage.";
 
-/// A landed `get_commands` refresh: the session's `skill:` commands for
-/// the autocomplete provider; an older refresh never applies.
 pub(crate) struct CommandCatalogUpdate {
     pub epoch: u64,
     pub skill_commands: Vec<crate::autocomplete::SlashCommandEntry>,
@@ -184,47 +166,21 @@ pub(crate) struct SessionUi {
     code_block_indent: String,
     tree_filter_mode: crate::tree_list::FilterMode,
     branch_summary_skip_prompt: bool,
-    /// The transcript index of the last `note` status row: consecutive
-    /// notes rewrite it in place; any later entry invalidates it.
     last_status_index: Option<usize>,
-    /// True once `/settings` committed a theme change or `/reload` applied a
-    /// theme so a delayed startup theme resolution never overwrites the user's
-    /// choice.
     pub(crate) theme_override_applied: bool,
-    /// True while `/settings` is actively previewing a candidate theme in the
-    /// submenu (cleared on `RestoreTheme`, `Cancel`, or committed `Change`).
     pub(crate) theme_preview_active: bool,
-    /// Startup custom theme that landed while the user was previewing another
-    /// theme in `/settings`: applied if they cancel/restore without committing,
-    /// discarded if they commit a new theme.
     pub(crate) pending_startup_theme: Option<crate::theme::LoadedTheme>,
     show_images: bool,
     fullscreen_mouse: bool,
     speed_display_enabled: bool,
-    /// Per-session output tok/sec accumulation over completed responses;
-    /// `None` until the first sample, a rebind restarts it.
     speed_stats: Option<SpeedStats>,
     service_tier: Option<String>,
     pending_model_fallback_message: Option<String>,
     client_settings: Option<std::sync::Arc<dyn crate::client_settings::ClientSettings>>,
-    /// The ban-risk warning's view-local dedup (TS
-    /// `anthropicSubscriptionWarningShown`): this VIEW's own
-    /// once-per-instance gate. The once-per-SESSION-lifecycle gate (the
-    /// operator 2026-09-29 fix for the every-open re-warn) is the
-    /// daemon-side marker read through `get_state` — see
-    /// [`Self::anthropic_warning_already_shown`] and
-    /// [`Self::mark_anthropic_warning_shown`].
     anthropic_subscription_warning_shown: bool,
-    /// The in-flight `mark_anthropic_warning_shown` fire-and-forget: set
-    /// when the mark task is spawned, cleared by the task itself at its
-    /// end (ack, error, or bound) — the headless exit gate reads it so a
-    /// scripted run never ends with the durable write still in flight.
     anthropic_warning_mark_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// The side-question run currently streaming (TS `activeSideQuestionId`):
-    /// at most one run per client, exactly like the daemon enforces.
     active_side_question_id: Option<String>,
     side_question_counter: u64,
-    /// A `/share` gist upload in flight: aborting kills `gh` (kill-on-drop).
     share: Option<ShareRun>,
     share_notes: mpsc::UnboundedSender<ShareNote>,
     reload: Option<tokio::task::JoinHandle<()>>,
@@ -232,17 +188,11 @@ pub(crate) struct SessionUi {
     trace_upload: Option<TraceUploadAllRun>,
     traces_upload_notes: mpsc::UnboundedSender<crate::traces::TraceUploadAllNote>,
     pending_traces_login: Option<TracesLoginIntent>,
-    /// The in-flight traces login's enable intent: taken from the park
-    /// when the flow spawns, consumed by the settle.
     traces_login_run: Option<TracesLoginIntent>,
-    /// The generation of the in-flight traces login: a late settle from a
-    /// superseded run never clears the newer login's panel.
     traces_login_gen: u64,
     catalog_updates: mpsc::UnboundedSender<ModelCatalogUpdate>,
     heartbeat_updates: mpsc::UnboundedSender<HeartbeatsUpdate>,
     pending_snapshot: Option<Vec<ChatEntry>>,
-    /// One-shot: free the heap of the first frame rendered after an attach fold — the
-    /// frame's visible-window materialization is its own, bigger transient.
     trim_after_frame: bool,
     pending_model: Option<String>,
     pending_model_provider: Option<String>,
@@ -266,35 +216,20 @@ pub(crate) struct SessionUi {
     /// done/error input), set at the run's end and cleared at the next
     /// turn's start, at attach, and when the session closes.
     pub(crate) settled: Option<crate::program_status::Status>,
-    /// Completed turns observed on this connection. A prompt ACK may arrive
-    /// after its entire streamed turn; it must not restart the loader then.
     turn_ends_seen: u64,
     last_prompt_turn_end: u64,
-    /// The session's queue delivery mode: `all` delivers the queued steering prefix as one batched
-    /// turn at the boundary; `one-at-a-time` one per turn (product default `all`).
     pub(crate) steering_mode: String,
     streaming_index: Option<usize>,
     working_tokens: LoaderTokenTracker,
-    /// The turn already surfaced its error (a failed assistant message or
-    /// a retry-exhausted banner); the `turn_end` error stays silent then.
     turn_error_shown: bool,
-    /// Tool cards awaiting their final result: registered at their `message_update` or
-    /// `tool_execution_start` frame, unregistered by the final result; a failed final frame settles
-    /// every pending card.
     pending_tools: std::collections::HashSet<String>,
-    /// Tool calls settled by a failed final frame, card or not: late tool
-    /// frames land on nothing (a new assistant message re-arms a reused id).
     aborted_tools: std::collections::HashSet<String>,
     pub(crate) last_assistant_text: Option<String>,
     pub(crate) osc_sink: crate::clipboard::OscSink,
     traces: Option<crate::traces::TracesCommandsHandle>,
     provider_auth: Option<crate::provider_auth::ProviderAuthCommandsHandle>,
-    /// A model selection parked on the provider's sign-in: the picker applied a model whose
-    /// provider is not signed in, and a successful login retries the switch automatically.
     pending_model_sign_in: Option<PendingModelSignIn>,
     auth_panel_notes: mpsc::UnboundedSender<crate::auth_panel::AuthPanelRequest>,
-    /// The running panel login's cooperative cancel signal: armed only by flows that
-    /// check it between poll steps; a cancelled flow never writes its credential.
     auth_panel_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     update_commands: Option<crate::update_command::UpdateCommandsHandle>,
     update_notes: mpsc::UnboundedSender<UpdateNote>,
@@ -565,8 +500,6 @@ impl SessionUi {
         if view.editor.is_showing_autocomplete() != was_showing {
             self.dirty = true;
         }
-        // A background `@` search resolving repaints even when the menu was already open:
-        // its rows are replaced in place, so the showing-state check above cannot see it.
         if was_pending && !view.editor.has_pending_autocomplete() {
             self.dirty = true;
         }
@@ -608,8 +541,6 @@ impl SessionUi {
             })?
     }
 
-    /// Recompute the model-eligibility autocomplete state (`/fast` hidden when the model is not
-    /// fast-mode-eligible): call after every point the model id or tier can move.
     fn update_model_eligibility_filters(&self, view: &mut AgentView) {
         let eligible = self
             .current_model_entry(view)
@@ -623,8 +554,6 @@ impl SessionUi {
             .set_autocomplete_argument_completions("tier", self.tier_completion_items(view));
     }
 
-    /// The `/tier` choices (`scale` is not a user-facing choice): `default` plus
-    /// the tiers the current model supports, in the TS order.
     fn available_service_tiers(&self, view: &AgentView) -> Vec<&'static str> {
         let Some(model) = self.current_model_entry(view) else {
             return vec!["default"];
@@ -652,8 +581,6 @@ impl SessionUi {
         self.available_service_tiers(view)
             .into_iter()
             .map(|tier| {
-                // The one descriptions owner: the settings row's submenu
-                // exports the TS `SERVICE_TIER_OPTIONS` table.
                 let description = crate::settings_menu::service_tier_description(tier);
                 let description = if tier == current {
                     format!("{description} (current)")
@@ -671,9 +598,6 @@ impl SessionUi {
             .collect()
     }
 
-    /// `/tier [tier]`: without an argument report the current tier and the available ones; an
-    /// unsupported tier errors with the available list; a supported one applies through the same
-    /// daemon switch as `/fast`.
     async fn handle_tier_command(&mut self, view: &mut AgentView, args: &str) {
         let tiers = self.available_service_tiers(view);
         let requested = args.trim().to_lowercase();
@@ -716,9 +640,6 @@ impl SessionUi {
             self.error_row(&format!("{error:#}"), view);
             return;
         }
-        // The status row reports what the session actually applied; a state read that fails or
-        // omits the tier shows no success row — the stale local tier must not report an apply that
-        // did not confirm.
         let Some(state) = self.connection_state(view).await else {
             return;
         };
@@ -735,9 +656,6 @@ impl SessionUi {
         self.note(&format!("Service tier: {applied}"), view);
     }
 
-    /// The images whose markers are present in `text`, or `None` when there are none: attachments
-    /// always reach the session — a text-only session model is routed to `settings.imageModel` at
-    /// dispatch or the turn fails there, so nothing is silently downgraded.
     fn collect_images_for(&self, text: &str, _view: &AgentView) -> Option<serde_json::Value> {
         let images: Vec<&LoadedImage> = collect_marked_images(&self.pasted_images, text)
             .into_iter()
@@ -770,8 +688,6 @@ impl SessionUi {
         self.reload.is_some()
     }
 
-    /// The settled external-editor round trip: a saved text replaces the editor draft; a non-zero
-    /// exit keeps it (TS is silent); an IO/spawn failure surfaces the error row TS swallows.
     pub(crate) fn apply_external_editor_outcome(
         &mut self,
         outcome: anyhow::Result<Option<String>>,
@@ -780,8 +696,6 @@ impl SessionUi {
         let settled = match outcome {
             Ok(Some(text)) => {
                 view.editor.set_text(&text);
-                // The saved draft no longer carries the markers the registry describes; clear it
-                // the way submit does (TS keeps the stale registry: the same latent bug).
                 view.editor
                     .restore_paste_snapshot(crate::editor::EditorPasteSnapshot::default());
                 "applied"
@@ -800,12 +714,10 @@ impl SessionUi {
         self.dirty = true;
     }
 
-    /// Whether the `/mcp` view parked an auth request for the loop to spawn.
     pub(crate) fn pending_mcp_auth(&self) -> bool {
         self.pending_mcp_auth.is_some()
     }
 
-    /// The `tui exit` reason recorded at the point the loop stopped.
     pub(crate) fn exit_reason(&self) -> &'static str {
         self.exit_reason
     }
@@ -815,8 +727,6 @@ impl SessionUi {
 mod loader_anchor_tests {
     use super::SessionUi;
 
-    /// The anchor clock (Macroscope 2026-09-28: a prompt's age must not be
-    /// capped — the retired 24-hour cutoff reset old prompts to a zero loader).
     #[test]
     fn prompts_anchor_at_their_wall_time_and_future_ones_fall_back() {
         let now_ms = std::time::SystemTime::now()
@@ -836,8 +746,6 @@ mod loader_anchor_tests {
             "a 25h-old prompt keeps its anchor: {rewound}ms"
         );
         assert!(SessionUi::loader_anchor_instant(now_ms + 10_000).is_none());
-        // A placeholder-era timestamp anchors at its own wall time (the
-        // elapsed reads the wire's garbage, as in TS).
         let placeholder = SessionUi::loader_anchor_instant(1).expect("placeholder anchors");
         let rewound = std::time::Instant::now()
             .duration_since(placeholder)

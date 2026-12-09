@@ -1,10 +1,5 @@
-//! The heartbeat badge: the row's `◷ N` count between the status icon and
-//! the title, in the dock's active/paused colors.
-
 use super::*;
 
-/// One catalog row wrapping a parsed job (the daemon's session-name and
-/// first-message enrichment stay out of the badge's way).
 fn entry(job_json: &serde_json::Value) -> crate::heartbeats_picker::HeartbeatEntry {
     crate::heartbeats_picker::HeartbeatEntry {
         job: crate::heartbeats_picker::parse_heartbeat_job(job_json).expect("job parses"),
@@ -24,11 +19,6 @@ fn job(id: &str, status: &str, session_id: &str, active_session_id: &str) -> ser
     })
 }
 
-/// The row's own session's jobs count before its title: the passivated
-/// stale-active-id match lands via the durable session id, another
-/// session's job stays out, and the count is active plus paused — green
-/// while any job is active (the dock's `running_color`), amber when all
-/// are paused (the dock's `◐ N paused`).
 #[test]
 fn a_rows_heartbeat_count_renders_before_its_title() {
     for (jobs_json, badge, color) in [
@@ -82,8 +72,6 @@ fn a_rows_heartbeat_count_renders_before_its_title() {
         ];
         assert_eq!(line, expected);
     }
-    // An id-less row never counts an id-less job: the empty id is no
-    // session identity (the same truth the dock's scoping holds).
     let (mut mode, index) = mode_with_row("worker", "mock-1");
     mode.heartbeats = vec![entry(&job("hb-none", "active", "", ""))];
     let layout = build_layout(&mode.rows, 120);
@@ -92,10 +80,6 @@ fn a_rows_heartbeat_count_renders_before_its_title() {
         !flat(&line).contains('\u{25f7}'),
         "the id-less row renders no badge for the id-less job: {line:?}"
     );
-    // A name column too narrow for the row's fixed prefix plus the badge
-    // renders exactly as a badge-less row: the model and cost/age cells
-    // never move right (width 23 squeezes `name_width` to 5, one cell
-    // short of the badge's 6-cell prefix).
     let (mut mode, index) = mode_with_row("worker", "mock-1");
     mode.rows[index].summary = serde_json::json!({
         "sessionName": "worker",

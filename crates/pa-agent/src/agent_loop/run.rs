@@ -1,7 +1,3 @@
-//! The agent turn loop: assistant turns, tool-call batches,
-//! steering/follow-up/continuation message polling, and stop-hook
-//! evaluation.
-
 use crate::abort::AbortSignal;
 use crate::stream::StreamFn;
 use crate::types::{
@@ -180,8 +176,6 @@ pub(crate) async fn run_loop(
                 }
                 PostTurnResult::Completed(messages) => {
                     pending_messages = messages;
-                    // Steering drained by this poll owns the turn boundary;
-                    // stop only when it was empty.
                     if pending_messages.is_empty() && should_stop_before_turn!() {
                         emit(AgentEvent::AgentEnd {
                             aborted: false,

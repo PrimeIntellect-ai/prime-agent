@@ -1,17 +1,3 @@
-//! Process identity, shared by pa-core and pa-daemon (session leases, wire auth).
-//!
-//! `process_start_id` is the pid-reuse identity: a match proves the pid still names the same
-//! process; `None` means owners trust liveness checks alone.
-
-/// The pid-reuse identity: `/proc/<pid>/stat` field 22 (starttime) as
-/// `proc:<starttime>`, else the portable `ps:<lstart>` identity (TS
-/// `getPsProcessStartId`) - rendered in-process from the kernel process
-/// record on macOS, by running `ps -o lstart=` on other unixes when the
-/// pid still exists. A recycled pid has a different start time, so a
-/// recorded identity that still matches proves the pid still names the
-/// same process. `None` only when the platform exposes neither - owners
-/// then trust liveness checks alone, exactly like TS records with
-/// `processStartId: undefined`.
 #[cfg(unix)]
 #[must_use]
 pub fn process_start_id(pid: u32) -> Option<String> {
@@ -28,11 +14,6 @@ pub fn process_start_id(pid: u32) -> Option<String> {
     ps_process_start_id(pid)
 }
 
-/// The `ps -p <pid> -o lstart=` fallback (TS `getPsProcessStartId`): `lstart`
-/// renders in the subprocess timezone and locale, so both are pinned for a
-/// durable identity. Formatted `ps:<lstart>` - the exact value the TS
-/// product records on macOS and BSD. A pid that `kill(0)` reports gone
-/// answers `None` without spawning `ps`.
 #[cfg(all(unix, not(target_vendor = "apple")))]
 fn ps_process_start_id(pid: u32) -> Option<String> {
     if matches!(pid_exists(pid), Ok(false)) {
@@ -50,13 +31,6 @@ fn ps_process_start_id(pid: u32) -> Option<String> {
     (!start_time.is_empty()).then(|| format!("ps:{start_time}"))
 }
 
-/// macOS: the `ps:<lstart>` identity (TS `getPsProcessStartId`) rendered
-/// in-process, byte-identical to `ps -p <pid> -o lstart=` under the pinned
-/// `LC_ALL=C TZ=UTC` env: the same kernel record and field `ps` reads
-/// (`kp_proc.p_starttime.tv_sec`), formatted with ps's own `strftime("%c")`
-/// (with `gmtime_r` for `localtime` under `TZ=UTC`, and the null locale as
-/// the C locale per xlocale(3)). The value is persisted by earlier builds
-/// and the TS product, so any drift would read as a recycled pid.
 #[cfg(target_vendor = "apple")]
 fn ps_process_start_id(pid: u32) -> Option<String> {
     let start = darwin::kinfo_proc(pid).ok().flatten()?.p_starttime.tv_sec;
@@ -82,11 +56,6 @@ fn ps_process_start_id(pid: u32) -> Option<String> {
     (written > 0).then(|| format!("ps:{lstart}"))
 }
 
-/// Windows: the process creation time in 100ns ticks since 1601-01-01 UTC
-/// (`GetProcessTimes`), formatted `win:<ticks>` - the same value the TS
-/// product records via PowerShell `StartTime.ToUniversalTime().Ticks`
-/// (TS `getWindowsProcessStartId`); a recycled pid has a different
-/// creation time, so the identity check is exact.
 #[cfg(windows)]
 #[must_use]
 pub fn process_start_id(pid: u32) -> Option<String> {
@@ -104,8 +73,6 @@ pub fn process_start_id(_pid: u32) -> Option<String> {
     None
 }
 
-/// The executable a live pid runs, best-effort (`None` when the platform cannot answer). Names the
-/// lease holder in the session-hold refusal; an unresolvable holder stays anonymous, never a guess.
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn process_executable_path(pid: u32) -> Option<std::path::PathBuf> {
@@ -115,7 +82,6 @@ pub fn process_executable_path(pid: u32) -> Option<std::path::PathBuf> {
     std::fs::read_link(format!("/proc/{pid}/exe")).ok()
 }
 
-/// macOS: `proc_pidpath` (libproc), same best-effort contract as Linux.
 #[cfg(all(unix, target_vendor = "apple"))]
 #[must_use]
 pub fn process_executable_path(pid: u32) -> Option<std::path::PathBuf> {
@@ -136,7 +102,6 @@ pub fn process_executable_path(pid: u32) -> Option<std::path::PathBuf> {
     if written <= 0 {
         return None;
     }
-    // Positive by the check above, so widening to usize loses no sign.
     #[allow(clippy::cast_sign_loss)]
     let written = (written as usize).min(buffer.len());
     let end = buffer[..written]
@@ -148,13 +113,11 @@ pub fn process_executable_path(pid: u32) -> Option<std::path::PathBuf> {
     ))
 }
 
-/// Other unixes expose neither `/proc/<pid>/exe` nor `proc_pidpath`.
 #[cfg(all(unix, not(any(target_os = "linux", target_vendor = "apple"))))]
 pub fn process_executable_path(_pid: u32) -> Option<std::path::PathBuf> {
     None
 }
 
-/// Windows: `QueryFullProcessImageNameW` under the identity ladder's query access.
 #[cfg(windows)]
 #[must_use]
 pub fn process_executable_path(pid: u32) -> Option<std::path::PathBuf> {
@@ -192,8 +155,6 @@ pub fn process_executable_path(_pid: u32) -> Option<std::path::PathBuf> {
     None
 }
 
-// Suspend-to-background signal control. Lives here because pa-tui depends on pa-types alone.
-
 /// Stop the caller's whole process group with SIGTSTP; execution continues after SIGCONT.
 ///
 /// # Errors
@@ -213,9 +174,6 @@ pub fn stop_own_process_group() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// No-op SIGINT handler for the suspended window: a real handler, not `SIG_IGN`, because the kernel
-/// evaluates the disposition at delivery, so an ignored signal still pends and would kill the
-/// process after the default is restored.
 #[cfg(unix)]
 extern "C" fn swallow_sigint(_signal: libc::c_int) {}
 
@@ -257,8 +215,6 @@ pub fn restore_default_sigint() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Suspend-to-background is a POSIX process-group surface.
-///
 /// # Errors
 ///
 /// Always errors on non-unix platforms: no POSIX process group to stop.
@@ -267,8 +223,6 @@ pub fn stop_own_process_group() -> anyhow::Result<()> {
     anyhow::bail!("suspend to background requires a POSIX process group")
 }
 
-/// The suspended-window SIGINT shield is POSIX-only.
-///
 /// # Errors
 ///
 /// Always errors on non-unix platforms: no SIGINT disposition to set.
@@ -277,8 +231,6 @@ pub fn ignore_sigint_for_suspend() -> anyhow::Result<()> {
     anyhow::bail!("suspend to background requires a POSIX process group")
 }
 
-/// The resume-side SIGINT restore is POSIX-only.
-///
 /// # Errors
 ///
 /// Always errors on non-unix platforms: no SIGINT disposition to restore.
@@ -287,10 +239,6 @@ pub fn restore_default_sigint() -> anyhow::Result<()> {
     anyhow::bail!("suspend to background requires a POSIX process group")
 }
 
-/// TS `processIdExists`: `kill(pid, 0)` checks existence only. ESRCH and a
-/// pid beyond `pid_t`'s range (which must not wrap into kill's negative
-/// "every process" argument) do not exist; EPERM does - the pid is just
-/// not ours to signal.
 #[cfg(unix)]
 fn pid_exists(pid: u32) -> std::io::Result<bool> {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
@@ -337,7 +285,6 @@ pub fn is_process_alive(pid: u32) -> anyhow::Result<bool> {
         }
         return Ok(true);
     }
-    // No /proc entry: either the platform has no /proc or the pid is gone.
     if !pid_exists(pid)
         .map_err(|error| anyhow::anyhow!("kill(0) liveness probe failed: {error}"))?
     {
@@ -359,9 +306,6 @@ pub fn is_process_alive(pid: u32) -> anyhow::Result<bool> {
     Ok(!zombie)
 }
 
-/// Windows: handle-existence probe with the `STILL_ACTIVE` exit-code check. An access-denied probe
-/// reads alive: lease owners must not treat it as a dead owner.
-///
 /// # Errors
 ///
 /// This arm does not fail: every query outcome maps to alive or dead.
@@ -421,22 +365,14 @@ impl RecordedProcess {
     }
 }
 
-/// XNU's process record (`struct kinfo_proc`, <sys/sysctl.h>), which the
-/// libc crate does not bind: the leading `kp_proc` (`struct extern_proc`,
-/// <sys/proc.h>) fields the probes read, padded to the full record. 648
-/// bytes with `p_stat` at offset 36 on both 64-bit Darwin ABIs (`arm64`,
-/// `x86_64`) - pinned at compile time below.
 #[cfg(target_vendor = "apple")]
 mod darwin {
     #[repr(C)]
     pub(super) struct KinfoProc {
-        /// `kp_proc.p_starttime` (the `p_un` union's timeval arm): the
-        /// start time `ps -o lstart` renders.
         pub(super) p_starttime: libc::timeval,
         _p_vmspace: *mut libc::c_void,
         _p_sigacts: *mut libc::c_void,
         _p_flag: libc::c_int,
-        /// `kp_proc.p_stat`: `SZOMB` for an unreaped zombie.
         pub(super) p_stat: u8,
         _rest: [u8; 611],
     }
@@ -445,13 +381,6 @@ mod darwin {
         std::mem::size_of::<KinfoProc>() == 648 && std::mem::offset_of!(KinfoProc, p_stat) == 36
     );
 
-    /// `sysctl(CTL_KERN, KERN_PROC, KERN_PROC_PID, pid)`: the record
-    /// `ps -p <pid>` itself reads. Needs no privilege and answers zombies
-    /// too; `Ok(None)` when no process has the pid.
-    ///
-    /// Not `proc_pidinfo(PROC_PIDTBSDINFO)`: it fails `EPERM` for
-    /// other-uid (root-owned) pids, where `ps`/sysctl answer - turning
-    /// `Some` identities into lease staleness's owner-alive `None`.
     pub(super) fn kinfo_proc(pid: u32) -> std::io::Result<Option<KinfoProc>> {
         let Ok(pid) = libc::pid_t::try_from(pid) else {
             return Ok(None);
@@ -479,23 +408,16 @@ mod darwin {
     }
 }
 
-/// The kernel32 surface the Windows identity/liveness queries need, as a
-/// hand-declared extern wall (repo policy: pinned constants and externs,
-/// no windows-sys dependency - same policy as the named-pipe transport).
 #[cfg(windows)]
 mod winapi {
     #![allow(non_snake_case)]
 
     use std::ffi::c_void;
 
-    /// `winnt.h`: query the process without operating on it.
     pub(crate) const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    /// `winerror.h` `STILL_ACTIVE`: the exit code a running process reports.
     pub(crate) const STILL_ACTIVE: u32 = 259;
-    /// `winerror.h` `ERROR_ACCESS_DENIED`: the pid exists but is not ours to query.
     const ERROR_ACCESS_DENIED: u32 = 5;
 
-    /// A Win32 `FILETIME`: 100ns ticks since 1601-01-01 UTC, split 32/32.
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
     struct FileTime {
@@ -531,7 +453,6 @@ mod winapi {
         fn GetLastError() -> u32;
     }
 
-    /// Open a query handle, `None` when the pid does not resolve.
     pub(crate) fn open_process(access: u32, pid: u32) -> Option<Handle> {
         let handle = unsafe { OpenProcess(access, 0, pid as usize) };
         (!handle.is_null()).then_some(handle)
@@ -541,7 +462,6 @@ mod winapi {
         unsafe { CloseHandle(handle) };
     }
 
-    /// The full process image path (`QueryFullProcessImageNameW`), `0` on failure.
     pub(crate) fn query_full_process_image_name(
         handle: Handle,
         buffer: *mut u16,
@@ -551,7 +471,6 @@ mod winapi {
         unsafe { QueryFullProcessImageNameW(handle, 0, buffer, size) }
     }
 
-    /// The creation-time ticks of the process, `None` when the query fails.
     pub(crate) fn process_creation_ticks(handle: Handle) -> Option<u64> {
         let mut creation = FileTime::default();
         let mut exit = FileTime::default();
@@ -569,8 +488,6 @@ mod winapi {
         (ok != 0).then(|| creation.ticks())
     }
 
-    /// True when the pid names a running process; an access-denied probe reads alive: a lease owner
-    /// must never look dead because the probe was denied.
     pub(crate) fn is_still_active(pid: u32) -> bool {
         let Some(handle) = open_process(PROCESS_QUERY_LIMITED_INFORMATION, pid) else {
             return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
@@ -606,16 +523,10 @@ mod windows_tests {
     }
 }
 
-/// Both probe families are reachable on Linux: a pid without a /proc entry
-/// takes the kill(0) fallback.
 #[cfg(all(test, unix))]
 mod liveness_tests {
     use super::*;
 
-    /// This very process reads alive wherever the probe lands: /proc's
-    /// state line on Linux, kill(0) + the process record where /proc is
-    /// not mounted. A pid beyond the `pid_t` range must not wrap into
-    /// kill's negative "every process" argument.
     #[test]
     fn only_a_live_process_reads_alive() {
         assert!(is_process_alive(std::process::id()).expect("liveness probe"));
@@ -623,9 +534,6 @@ mod liveness_tests {
         assert!(!is_process_alive(100_000_000).expect("liveness probe"));
     }
 
-    /// A dead pid answers `None` without spawning `ps`: the parent re-runs
-    /// this test with a `PATH` whose only `ps` is a fake that would turn
-    /// any spawn into `Some("ps:...")`.
     #[test]
     fn a_dead_pid_has_no_identity_and_spawns_no_ps() {
         use std::os::unix::fs::PermissionsExt;
@@ -654,7 +562,6 @@ mod liveness_tests {
             );
             return;
         }
-        // A spawned `ps` resolves to the fake and would answer `Some("ps:...")`.
         assert!(!std::process::Command::new("ps")
             .output()
             .unwrap()
@@ -665,18 +572,11 @@ mod liveness_tests {
     }
 }
 
-/// The Apple process record vs the `ps` ground truth it replaces: the
-/// identity and zombie state must match byte-for-byte, with `ps`
-/// unresolvable on `PATH` (the test re-execs itself without one).
 #[cfg(all(test, target_vendor = "apple"))]
 mod darwin_process_record_tests {
     use super::*;
     use std::process::{Command, Stdio};
 
-    /// The identity earlier builds and the TS product recorded: `ps -o
-    /// lstart=` under the pinned env - the removed production path, kept
-    /// as test-side ground truth. `/bin/ps` by absolute path, so it still
-    /// runs when the test hides `ps` from `PATH`.
     fn ps_lstart_identity(pid: u32) -> Option<String> {
         let output = Command::new("/bin/ps")
             .args(["-p", &pid.to_string(), "-o", "lstart="])
@@ -694,8 +594,6 @@ mod darwin_process_record_tests {
     fn identity_and_zombie_state_match_ps_with_no_ps_on_path() {
         const CHILD: &str = "PA_TYPES_PROCESS_RECORD_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            // Re-run this very test where `ps` does not resolve: a probe
-            // that spawns `ps` answers None/Err there.
             let output = Command::new(std::env::current_exe().expect("test binary"))
                 .args([
                     "--exact",
@@ -713,8 +611,6 @@ mod darwin_process_record_tests {
             );
             return;
         }
-        // Detached stdio: a sleep leaked by an assert failure cannot hold
-        // the parent's output pipes open.
         let mut child = Command::new("/bin/sleep")
             .arg("600")
             .stdout(Stdio::null())
@@ -722,12 +618,10 @@ mod darwin_process_record_tests {
             .spawn()
             .unwrap();
         let pid = child.id();
-        // pid 1 is root-owned launchd: readable without privilege, like ps.
         let live = [pid, 1];
         assert_eq!(live.map(process_start_id), live.map(ps_lstart_identity));
         assert!(is_process_alive(pid).unwrap());
         child.kill().unwrap();
-        // Block until the child has exited, but leave it unreaped (a zombie).
         // SAFETY: all-zero is valid for `siginfo_t` (integers and pointers).
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         // SAFETY: writes only `info`; blocks until the child exits without
@@ -753,16 +647,10 @@ mod darwin_process_record_tests {
     }
 }
 
-/// The suspended window's SIGINT shield: the dispositions are really
-/// installed (a caught handler while suspended — the kernel evaluates
-/// the disposition at delivery, so a shield must be a handler, not
-/// `SIG_IGN` — and the default restored on resume).
 #[cfg(all(test, unix))]
 mod suspend_shield_tests {
     use super::*;
 
-    /// SIGINT's current disposition: default, ignored, or caught (queried
-    /// through `sigaction`; /proc's signal-mask lines are not surfaced).
     fn sigint_disposition() -> &'static str {
         let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
         // SAFETY: queries SIGINT's disposition into `action`.
@@ -779,7 +667,6 @@ mod suspend_shield_tests {
 
     #[test]
     fn shield_installs_a_handler_and_restore_returns_the_default() {
-        // Some other lib test leaves SIGINT ignored; record and restore the starting disposition.
         let before = sigint_disposition();
         ignore_sigint_for_suspend().expect("shield");
         assert_eq!(
@@ -807,7 +694,6 @@ mod suspend_shield_tests {
     }
 }
 
-/// The executable-path probe: the own pid resolves to the running binary, pid 0 never does.
 #[cfg(test)]
 mod executable_path_tests {
     use super::*;

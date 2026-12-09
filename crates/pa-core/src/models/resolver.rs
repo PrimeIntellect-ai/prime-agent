@@ -1,5 +1,3 @@
-//! Model resolution, scoping, and CLI selection.
-
 use pa_agent::types::ThinkingLevel;
 use pa_types::ai::Model;
 
@@ -48,8 +46,6 @@ fn is_alias(id: &str) -> bool {
         || id[id.len() - 8..].parse::<u32>().is_err()
 }
 
-/// Exact reference match: canonical provider/id, provider/id split, or an
-/// unambiguous bare id.
 #[must_use]
 pub fn find_exact_model_reference_match<'a>(
     model_reference: &str,
@@ -118,7 +114,6 @@ fn fuzzy_match_model<'a>(pattern: &str, available_models: &'a [Model]) -> Option
     pool.into_iter().max_by(|a, b| a.id.cmp(&b.id))
 }
 
-/// Rebuild an unknown id on a provider template (custom/unlisted models).
 #[must_use]
 pub fn build_fallback_model(
     provider: &str,
@@ -194,9 +189,6 @@ pub fn first_fallback_model(models: &[Model]) -> Option<Model> {
         .cloned()
 }
 
-/// Preferred default: prime-inference glm-5.3 first, then live prime-inference
-/// models present in `available_models` (excluding `claude-fable-*`), then
-/// per-provider defaults.
 #[must_use]
 pub fn find_preferred_default_model(
     available_models: &[Model],
@@ -258,8 +250,6 @@ struct ParsedModelResult<'a> {
     warning: Option<String>,
 }
 
-/// `model:level` parsing; colon-suffixed ids (`OpenRouter` `:exacto`) fall
-/// through when the suffix is not a valid level.
 fn parse_model_pattern<'a>(
     pattern: &str,
     available_models: &'a [Model],
@@ -326,8 +316,6 @@ pub struct ResolveCliModelResult {
     pub error: Option<String>,
 }
 
-/// Resolve one model from `--provider`/`--model` flags against the full
-/// catalog (not just auth-configured models).
 #[must_use]
 pub fn resolve_cli_model(
     cli_provider: Option<&str>,
@@ -375,7 +363,6 @@ pub fn resolve_cli_model(
         }
     }
 
-    // Exact matches without provider inference (ids that contain slashes).
     if provider.is_none() {
         let lower = cli_model.to_lowercase();
         let exact = all_models
@@ -407,7 +394,6 @@ pub fn resolve_cli_model(
             .collect(),
         None => all_models.iter().collect(),
     };
-    // Scope to the candidate slice for pattern parsing.
     let candidate_refs: Vec<Model> = candidates.into_iter().cloned().collect();
     let parsed = parse_model_pattern(&pattern, &candidate_refs, true);
     if let Some(model) = parsed.model {
@@ -472,13 +458,8 @@ pub fn resolve_cli_model(
     result
 }
 
-/// Provider-failover candidates for `current`: the other providers serving
-/// the same model id, in catalog order starting after `current`'s provider,
-/// one per provider. The caller passes the auth-configured catalog so
-/// unconfigured providers never surprise the user with a switch.
 #[must_use]
 pub fn failover_candidates(current: &Model, available: &[Model]) -> Vec<Model> {
-    // Same model id, other providers: first catalog entry wins per provider.
     let mut candidates: Vec<&Model> = Vec::new();
     for model in available
         .iter()
@@ -491,7 +472,6 @@ pub fn failover_candidates(current: &Model, available: &[Model]) -> Vec<Model> {
             candidates.push(model);
         }
     }
-    // Rotate so the provider after `current` (by catalog position) leads.
     let current_position = available
         .iter()
         .position(|model| model.provider == current.provider);
@@ -623,9 +603,6 @@ fn first_live_served_model<'a>(
         .or_else(|| served.first().copied())
 }
 
-/// Startup model resolution: the initial-model chain (`find_initial_model`),
-/// then the preferred default across `all_models` when no provider has auth
-/// yet, then the first fallback-eligible model in `all_models`.
 #[must_use]
 pub fn find_startup_model(options: &InitialModelOptions<'_>) -> Option<Model> {
     find_initial_model(options)
@@ -633,8 +610,6 @@ pub fn find_startup_model(options: &InitialModelOptions<'_>) -> Option<Model> {
         .or_else(|| first_fallback_model(options.all_models))
 }
 
-/// The private-model predicate without a full `Model` value (TS
-/// `isPrivatePrimeInferenceModel({ provider, id })`).
 #[must_use]
 fn is_private_prime_inference_reference(provider: &str, model_id: &str) -> bool {
     provider == "prime-inference"
@@ -670,8 +645,6 @@ mod tests {
         let mut catalog = catalog();
         catalog.push(model("zai", "z-ai/glm-5.3", "GLM via zai"));
         catalog.push(model("openrouter", "z-ai/glm-5.3", "GLM via openrouter"));
-        // The prime-inference entry (catalog position 2) fails over to the
-        // providers after it (openrouter first at position 3, zai at 4).
         let current = model("prime-inference", "z-ai/glm-5.3", "GLM");
         let candidates = failover_candidates(&current, &catalog);
         assert_eq!(
@@ -692,8 +665,6 @@ mod tests {
         );
         let current = model("anthropic", "claude-sonnet-4-5", "Sonnet");
         assert!(failover_candidates(&current, &catalog).is_empty());
-        // The current provider itself is never a candidate, even when the
-        // catalog carries a second entry for it.
         let current = model("zai", "z-ai/glm-5.3", "GLM");
         let candidates = failover_candidates(&current, &catalog);
         assert!(candidates.iter().all(|model| model.provider != "zai"));
@@ -708,7 +679,6 @@ mod tests {
             fuzzy_exact("claude-sonnet", &catalog).map(|m| m.id.as_str()),
             Some("claude-sonnet-4-5")
         );
-        // Aliases beat dated versions in fuzzy matching.
         let fuzzy = fuzzy_match_model("claude-sonnet", &catalog);
         assert_eq!(fuzzy.map(|m| m.id.as_str()), Some("claude-sonnet-4-5"));
     }
@@ -760,17 +730,11 @@ mod tests {
         let fallback = build_fallback_model("prime-inference", "internal/glm-5.9-turbo", &catalog);
         let fallback = fallback.expect("private template exists");
         assert_eq!(fallback.id, "internal/glm-5.9-turbo");
-        // Inherited the private template's compat (max_tokens field).
         assert!(fallback.compat.is_some());
-        // Inherited the private template's ZERO pricing: an unknown
-        // internal id must never bill the public provider default's rate.
         assert_eq!(fallback.cost.input.0, 0.0);
         assert_eq!(fallback.cost.output.0, 0.0);
     }
 
-    /// TS regression (#2459): Prime Inference rejects `enable_thinking`
-    /// with a 400, so a fallback model — public or private — must never
-    /// inherit the zai thinking format from its template.
     #[test]
     fn fallback_models_never_inherit_the_zai_thinking_format() {
         use pa_ai::types::ModelExt;
@@ -882,8 +846,6 @@ mod tests {
     }
     #[test]
     fn a_default_the_live_catalog_lacks_falls_back_to_the_first_served_model() {
-        // The saved default names a model the endpoint does not serve; the
-        // first live-served model of the same provider substitutes.
         let live = vec![model(
             "prime-inference",
             "internal/glm-5.3-fast",
@@ -907,11 +869,6 @@ mod tests {
 
     #[test]
     fn no_default_with_glm_53_unserved_prefers_a_live_prime_inference_model() {
-        // The compiled default is absent from the live endpoint (a serving
-        // gap); with no saved default, a fallback-eligible live Prime Inference
-        // model wins over another provider's default — never route an install
-        // to a provider it may have no credentials for, and never silently pick
-        // `claude-fable-*` even when it sorts first.
         let live = vec![
             model(
                 "prime-inference",
@@ -951,9 +908,6 @@ mod tests {
 
     #[test]
     fn provider_scoped_chain_never_overrides_with_live_prime_inference_model() {
-        // When `available_models` is scoped to a specific provider (e.g.
-        // `--provider anthropic`), live Prime Inference models outside that
-        // scope must never override the scoped provider's default.
         let live = vec![model("prime-inference", "anthropic/claude-fable-5", "Live")];
         let available = vec![
             model("anthropic", "claude-sonnet-4-5", "Sonnet"),
@@ -980,9 +934,6 @@ mod tests {
 
     #[test]
     fn a_private_default_the_team_no_longer_entitles_skips_the_live_fallback() {
-        // A private default that lost its entitlement is a team miss, not an
-        // endpoint miss: the chain falls to the preferred default (or the
-        // first available), never an arbitrary live entry.
         let live = vec![
             model("prime-inference", "anthropic/claude-something", "Live"),
             model("prime-inference", "z-ai/glm-5.3", "Compiled Default"),

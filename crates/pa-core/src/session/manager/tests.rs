@@ -1,5 +1,3 @@
-//! Manager unit battery: persistence bootstrap, crash repair, ISO round-trip, fork contract.
-
 use super::*;
 
 #[test]
@@ -19,9 +17,6 @@ fn generated_entry_ids_are_unique_and_link_to_previous_entry() {
     assert_eq!(manager.get_leaf_id(), previous.as_deref());
 }
 
-/// The durable compaction line is the full TS `CompactionEntry` record:
-/// `fromHook: false` is present (never a missing key), and the details
-/// and usage ride along.
 #[test]
 fn append_compaction_serializes_the_full_ts_record() {
     let tmp = tempfile::tempdir().unwrap();
@@ -67,7 +62,6 @@ fn persist_appends_after_first_assistant() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("sessions");
     let mut manager = SessionManager::persisted(tmp.path(), &dir);
-    // Pre-model entries are not flushed until an assistant message exists.
     let first = manager.append_thinking_level_change("high");
     assert!(!manager.get_session_file().unwrap().exists());
     manager
@@ -89,7 +83,6 @@ fn persist_appends_after_first_assistant() {
         .unwrap();
     let file = manager.get_session_file().unwrap().to_path_buf();
     assert!(file.exists());
-    // The assistant append rewrote the whole file, including the earlier entry.
     let content = std::fs::read_to_string(&file).unwrap();
     assert!(content.contains("thinking_level_change"));
     assert!(content.contains("claude-x"));
@@ -126,7 +119,7 @@ fn open_repairs_and_resumes() {
     let content = std::fs::read_to_string(&file).unwrap();
     std::fs::write(&file, content.trim_end()).unwrap();
     let reopened = SessionManager::open(tmp.path(), &dir, &file);
-    assert_eq!(reopened.get_entries().len(), 1); // assistant (header excluded)
+    assert_eq!(reopened.get_entries().len(), 1);
     assert_eq!(reopened.get_session_id(), manager.get_session_id());
 }
 
@@ -281,8 +274,6 @@ fn fork_from_terminates_on_cyclic_git_state_parents() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("sessions");
     std::fs::create_dir_all(&dir).unwrap();
-    // A hand-written source: a valid header, two git_state rows that
-    // parent at each other, and a surviving custom row under one of them.
     let file = dir.join("cyclic.jsonl");
     let header = "{\"type\":\"session\",\"version\":3,\"id\":\"cyc-head\",\"timestamp\":\"2024-01-01T00:00:00.000Z\",\"cwd\":\"/tmp\"}";
     let git_a = "{\"type\":\"git_state\",\"git\":{},\"id\":\"cyc01\",\"parentId\":\"cyc02\",\"timestamp\":\"2024-01-01T00:00:00.000Z\"}";
@@ -304,14 +295,9 @@ fn fork_from_terminates_on_cyclic_git_state_parents() {
         .iter()
         .find(|entry| entry.id() == Some("cyc03"))
         .expect("the surviving custom row copied");
-    // The walk stopped at the first repeated id (cyc01), so the survivor
-    // keeps its (dropped) parent instead of spinning on the cycle.
     assert_eq!(survivor.parent_id(), Some("cyc01"));
 }
 
-/// The loader returns no entries for a missing file, an empty file, AND a
-/// file without a valid leading header (the no-header error stays as
-/// TS-faithful defense-in-depth).
 #[test]
 fn fork_from_rejects_empty_and_headerless_sources() {
     let tmp = tempfile::tempdir().unwrap();

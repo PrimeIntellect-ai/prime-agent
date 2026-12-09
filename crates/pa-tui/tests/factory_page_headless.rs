@@ -166,8 +166,6 @@ fn serve(listener: &UnixListener, plan: &MockPlan, requests: &Mutex<Vec<String>>
     });
 }
 
-/// The harness entry with a configured mock daemon: the hello's
-/// advertised capabilities and the `factory_activity` library replies.
 fn run_plan(server_capabilities: Vec<String>, steps: Vec<HeadlessStep>) -> Vec<String> {
     run_plan_overview(
         server_capabilities,
@@ -178,10 +176,6 @@ fn run_plan(server_capabilities: Vec<String>, steps: Vec<HeadlessStep>) -> Vec<S
     .0
 }
 
-/// The harness entry with the mock daemon's overview replies configured:
-/// the first fetch answers `overview_first`, every later fetch answers
-/// `overview_later`. Returns the captured frames and the recorded
-/// `factory_activity`/child-control requests.
 fn run_plan_overview(
     server_capabilities: Vec<String>,
     overview_first: Value,
@@ -239,22 +233,15 @@ fn run_plan_overview_full(mut plan: MockPlan) -> (Vec<String>, Vec<String>) {
     (outcome.frames, requests)
 }
 
-/// The scoped `graph` reply the dock polls: the attached session's own
-/// live `nightly-pr` run — the row the mount seed and the version-skew
-/// fallback paint.
 fn scoped_graph_reply() -> Value {
     json!({"runs": [{
         "runId": "run-1", "specId": "pr-manager", "name": "nightly-pr",
         "state": "running", "elapsedMs": 100,
-        // A minimal valid one-state machine: the run page renders the
-        // run's diagram, and a zero-state machine is loader-invalid.
         "machine": {"states": [ { "id": "entry", "entry": true } ], "transitions": []},
         "nodes": [], "usage": {"running": 0},
     }]})
 }
 
-/// The scoped `graph` reply's refreshed form: the same run with new
-/// progress counters, so a later poll's repaint is an observable.
 fn scoped_graph_reply_later() -> Value {
     json!({"runs": [{
         "runId": "run-1", "specId": "pr-manager", "name": "nightly-pr",
@@ -264,10 +251,6 @@ fn scoped_graph_reply_later() -> Value {
     }]})
 }
 
-/// The dock-count pin's scoped `graph` reply: two stored factory specs
-/// ride the reply (they prove the bar never numbers them), with one
-/// running run and one paused run — the bar's ONE number is the running
-/// count.
 fn scoped_graph_with_specs_and_a_paused_run() -> Value {
     let mut reply = scoped_graph_reply();
     reply["factorySpecs"] = json!(2);
@@ -278,8 +261,6 @@ fn scoped_graph_with_specs_and_a_paused_run() -> Value {
     reply
 }
 
-/// The dock-count pin's refreshed scoped `graph` reply: a second running
-/// run joins, so the bar's one number reads the plural.
 fn scoped_graph_with_specs_and_two_running() -> Value {
     let mut reply = scoped_graph_with_specs_and_a_paused_run();
     reply["runs"].as_array_mut().expect("runs").push(json!({
@@ -291,8 +272,6 @@ fn scoped_graph_with_specs_and_two_running() -> Value {
     reply
 }
 
-/// The dock-count pin's paused run: the attached session's own paused
-/// run — a state-labeled item that never numbers the bar.
 fn paused_scoped_run() -> Value {
     json!({
         "runId": "run-2", "specId": "builder", "name": "doc-sweep",
@@ -302,9 +281,6 @@ fn paused_scoped_run() -> Value {
     })
 }
 
-/// The dock-count pin's overview reply: the same two runs, owned by the
-/// attached session, so the machines page paints the paused run's state
-/// while the bar keeps its one number.
 fn two_run_overview_reply() -> Value {
     json!({
         "runs": [
@@ -329,32 +305,20 @@ fn two_run_overview_reply() -> Value {
     })
 }
 
-/// The session's own rows in the overview's wire shape: the attached
-/// session (`sess-1`) owns the live `nightly-pr` run, so the existing
-/// battery's Enter-on-run opens the run page exactly as before.
 fn owned_overview_reply() -> Value {
     json!({
         "runs": [{
             "runId": "run-1", "specId": "pr-manager", "name": "nightly-pr",
             "state": "running", "elapsedMs": 100,
-            // The same minimal valid one-state machine the scoped graph
-            // reply carries for this run: the row's snapshot must stay
-            // renderable wherever a fold carries it (a zero-state machine
-            // is loader-invalid).
             "machine": {"states": [ { "id": "entry", "entry": true } ], "transitions": []},
             "nodes": [], "usage": {"running": 0},
             "ownerId": "sess-1", "ownerName": "library session", "saved": false,
-            // The daemon's live-cache rows carry the peek lane's
-            // `armed` marker (null for an executing run): the page routes
-            // an owned row's Enter by it.
             "armed": null,
         }],
         "warnings": [],
     })
 }
 
-/// The frames wrap notes to the frame width, so an assertion reads the
-/// rendered text with the wraps collapsed.
 fn flat_text(frames: &[String]) -> String {
     frames
         .join("\n")
@@ -363,9 +327,6 @@ fn flat_text(frames: &[String]) -> String {
         .join(" ")
 }
 
-/// The `library` list reply (the kernel lane's own rows): the bundled
-/// seeds, sorted as the library resolves them, with the file's
-/// description and the source level.
 fn library_machines_reply() -> Value {
     json!({
         "machines": [
@@ -388,11 +349,6 @@ fn library_machines_reply() -> Value {
     })
 }
 
-/// The `library` graph reply for `pr-manager`: the kernel's spec-graph
-/// snapshot shape (the same shape the active-run graph lane answers,
-/// camelCase on the wire) plus the machine file's fields and the
-/// mermaid rendering — the seed's own `spec_to_mermaid` text, guarded
-/// edges verbatim.
 fn library_graph_reply() -> Value {
     let mermaid = "stateDiagram-v2\n    state \"entry\" as entry\n    state \"reviewing\" as reviewing\n    state \"fixing\" as fixing\n    state \"monitoring\" as monitoring\n    [*] --> entry\n    entry --> reviewing\n    reviewing --> fixing: verdict.approved eq false\n    reviewing --> monitoring: verdict.approved eq true\n    fixing --> reviewing\n";
     json!({
@@ -489,10 +445,6 @@ fn factory_page_lists_machines_with_runs_drills_in_and_escs_back() {
             needle: "builder [repo]".to_string(),
             timeout_ms: 15_000,
         },
-        // The anchored cursor opens on pr-manager — the first live
-        // machine — whatever order the machine list and the live rows
-        // arrive in (the needle is the barrier: the machine is live
-        // AND selected), so Enter drills into it directly.
         HeadlessStep::WaitRender {
             needle: "\u{25b8} \u{25c8} pr-manager".to_string(),
             timeout_ms: 15_000,
@@ -511,14 +463,11 @@ fn factory_page_lists_machines_with_runs_drills_in_and_escs_back() {
             timeout_ms: 15_000,
         },
         HeadlessStep::Key(escape()),
-        // Esc backs out of the drill-in to the list.
         HeadlessStep::Key(escape()),
         HeadlessStep::WaitRender {
             needle: "machines \u{b7} 3 \u{b7} 1 live run".to_string(),
             timeout_ms: 15_000,
         },
-        // Down to the nested run; Enter opens the run page on it; Esc
-        // returns to the factory page; the next Esc closes it.
         HeadlessStep::Key(down()),
         HeadlessStep::Key(enter()),
         HeadlessStep::WaitRender {
@@ -566,14 +515,6 @@ fn factory_page_lists_machines_with_runs_drills_in_and_escs_back() {
     );
 }
 
-/// The cross-session battery: this client's scoped `graph` carries only
-/// its own live run, and only the supervisor's `overview` carries
-/// another session's run — the
-/// page renders it under its machine with the owner, state, and progress
-/// named; the page-only cadence updates the row without losing its
-/// selection; Enter on the foreign row reports the owner instead of
-/// opening the local run page; and no watch/stop/resume or child-control
-/// request ever leaves this session.
 #[test]
 fn a_foreign_run_renders_reads_and_reports_its_owner() {
     let owner_row = |spawns: u64, running: u64, transitions: u64| {
@@ -594,17 +535,11 @@ fn a_foreign_run_renders_reads_and_reports_its_owner() {
         })
     };
     let steps = vec![
-        // A bare `/factory` opens the page; the anchored cursor opens
-        // on the first live machine — pr-manager — whatever order the
-        // machine list and the run rows arrive in (the needle is the
-        // barrier the walk needs: the machine is live AND selected).
         HeadlessStep::Submit("/factory".to_string()),
         HeadlessStep::WaitRender {
             needle: "▸ ◈ pr-manager".to_string(),
             timeout_ms: 15_000,
         },
-        // A's run renders from the overview alone: machine, owner, state,
-        // active state, and progress.
         HeadlessStep::WaitRender {
             needle: "↳ a-run · nightly builder · running · 0s · entry".to_string(),
             timeout_ms: 15_000,
@@ -613,18 +548,12 @@ fn a_foreign_run_renders_reads_and_reports_its_owner() {
             needle: "1 spawns · 1 running · 0 transitions".to_string(),
             timeout_ms: 15_000,
         },
-        // Walk to the foreign run row — the cursor sits on pr-manager,
-        // the anchored first live machine, so one Down reaches the
-        // foreign row nested under it — and press Enter: the report
-        // names the owner, the row stays read-only.
         HeadlessStep::Key(down()),
         HeadlessStep::Key(enter()),
         HeadlessStep::WaitRender {
             needle: "run belongs to session nightly builder".to_string(),
             timeout_ms: 15_000,
         },
-        // The page-only cadence refreshes the overview: the row's progress
-        // updates without losing its selection.
         HeadlessStep::WaitRender {
             needle: "▸ ↳ a-run · nightly builder · running · 0s · entry · 2 spawns · 2 running · 1 transitions".to_string(),
             timeout_ms: 15_000,
@@ -644,9 +573,6 @@ fn a_foreign_run_renders_reads_and_reports_its_owner() {
     assert!(!frames.is_empty(), "frames were captured");
     let all = flat_text(&frames);
     for needle in [
-        // The badge counts the foreign run beside the attached
-        // session's own live row, which the overview fold's retention
-        // merge keeps on the page: both stay listed under the machine.
         "pr-manager [repo] ● 2 live",
         "↳ a-run · nightly builder · running · 0s · entry",
         "2 spawns · 2 running · 1 transitions",
@@ -654,15 +580,10 @@ fn a_foreign_run_renders_reads_and_reports_its_owner() {
     ] {
         assert!(all.contains(needle), "the frames carry {needle:?}:\n{all}");
     }
-    // No local run page ever mounted for the foreign run (its header is
-    // `run: <name>`).
     assert!(
         !all.contains("run: a-run"),
         "a foreign row must not open the local run page:\n{all}"
     );
-    // No control request ever left this session for the foreign run: the
-    // scoped `graph` poll and the `overview`/`library` reads are all the
-    // mock saw — no watch, no stop, no resume, no child control.
     let control_requests: Vec<&String> = requests
         .iter()
         .filter(|request| {
@@ -685,15 +606,6 @@ fn a_foreign_run_renders_reads_and_reports_its_owner() {
     );
 }
 
-/// The version-skew contract: a daemon older than the page forwards
-/// `overview` to the attached session's worker, which refuses the
-/// unknown action. The page falls back to the attached session's
-/// scoped graph cache's rows — live and finished alike — instead of an
-/// erroring empty page, and the refusal never paints. Every LATER
-/// refusal re-applies the refreshed fallback rows: the finished row
-/// and the refreshed counter must paint together on ONE factory-page
-/// frame — a fallback frozen after its first refusal, or one that
-/// drops finished rows, cannot produce that frame.
 #[test]
 fn an_older_daemons_overview_refusal_falls_back_to_the_scoped_graph() {
     let finished_run = || {
@@ -721,15 +633,11 @@ fn an_older_daemons_overview_refusal_falls_back_to_the_scoped_graph() {
         reply
     };
     let steps = vec![
-        // A bare `/factory` opens the page; the machines list lands.
         HeadlessStep::Submit("/factory".to_string()),
         HeadlessStep::WaitRender {
             needle: "builder [repo]".to_string(),
             timeout_ms: 15_000,
         },
-        // The scoped graph's own runs render from the fallback (the
-        // dock's graph cache) — the live row AND the finished one —
-        // even though every overview request refuses.
         HeadlessStep::WaitRender {
             needle: "\u{21b3} nightly-pr".to_string(),
             timeout_ms: 15_000,
@@ -738,12 +646,6 @@ fn an_older_daemons_overview_refusal_falls_back_to_the_scoped_graph() {
             needle: "\u{21b3} nightly-done".to_string(),
             timeout_ms: 15_000,
         },
-        // The end is observable, not a fixed sleep: the mock serves the
-        // refreshed graph (new progress counters) only once the cadence
-        // asked the overview TWICE, so the frame asserted below can
-        // paint only through a LATER refusal fold that re-applied the
-        // fallback rows from the refreshed cache — a first fold racing
-        // the dock's refresh cannot fake it.
         HeadlessStep::WaitRender {
             needle: "2 spawns \u{b7} 2 running \u{b7} 1 transitions".to_string(),
             timeout_ms: 15_000,
@@ -765,9 +667,6 @@ fn an_older_daemons_overview_refusal_falls_back_to_the_scoped_graph() {
         all.contains("\u{21b3} nightly-pr"),
         "the fallback row renders:\n{all}"
     );
-    // One factory-page frame carries the refreshed counter AND the
-    // finished row together: a later refusal re-applied the refreshed
-    // scoped rows — live and finished alike.
     assert!(
         frames.iter().any(|frame| {
             let flat = flat_text(std::slice::from_ref(frame));
@@ -790,34 +689,15 @@ fn an_older_daemons_overview_refusal_falls_back_to_the_scoped_graph() {
     );
 }
 
-/// The held overview replies' fold marker: the page paints an overview
-/// warning only when a reply folds, never from the seed, so a frame
-/// carrying the seeded row WITHOUT the warning predates every fold.
 const FOLD_WARNING: &str = "the held reply's fold marker";
 
-/// The mount seed: a first open's overview cache is empty and the fetch
-/// is in flight — the supervisor's catalog scan can hold the reply for
-/// seconds (the reply never waits on a kernel read) — so the page
-/// mounts the scoped graph cache's own rows at once (this pin's cache
-/// carries the live one; the finished ones ride the same seed) and the
-/// first overview reply folds over them through the uncarried-row fill,
-/// live rows included — so the row's PRESENCE alone no longer proves
-/// the seed painted it. The pin holds the first reply back, answers
-/// ZERO runs, and stamps every overview reply with a warning the seed
-/// cannot paint: a frame carrying the seeded row without the warning
-/// predates every fold, so the open's own paint — the seed, never a
-/// reply — painted the row.
 #[test]
 fn a_first_open_paints_the_scoped_graph_rows_while_the_overview_is_held() {
     let steps = vec![
-        // The dock's factory count proves the scoped graph landed before
-        // the page opens (the seed reads that cache).
         HeadlessStep::WaitRender {
             needle: "\u{2699} 1 machine".to_string(),
             timeout_ms: 15_000,
         },
-        // Open. The held overview answers zero runs seconds later, so the
-        // page's own fetch cannot paint anything yet — the seed does.
         HeadlessStep::Submit("/factory".to_string()),
         HeadlessStep::WaitRender {
             needle: "\u{21b3} nightly-pr".to_string(),
@@ -826,9 +706,6 @@ fn a_first_open_paints_the_scoped_graph_rows_while_the_overview_is_held() {
     ];
     let (frames, _requests) = run_plan_overview_full(MockPlan {
         server_capabilities: vec!["factory_activity".to_string()],
-        // Every reply carries the fold marker: the page paints the
-        // warning the moment a reply folds, so no fold's frame can
-        // pass for a seed-painted one.
         overview_first: json!({"runs": [], "warnings": [FOLD_WARNING]}),
         overview_later: json!({"runs": [], "warnings": [FOLD_WARNING]}),
         overview_delay_first_ms: 3_000,
@@ -855,20 +732,9 @@ fn a_first_open_paints_the_scoped_graph_rows_while_the_overview_is_held() {
     );
 }
 
-/// The dock's machines item shows ONE number — the running count,
-/// pluralized — and nothing else numbers the bar (the operator's
-/// dock-count directive): two stored factory specs ride the scoped graph
-/// reply, one running run and one paused run, and the collapsed bar
-/// renders exactly `\u{2699} 1 machine` with no paused cluster; the
-/// expanded breakdown item is the same one number, followed by the two
-/// state-labeled run items; a refreshed graph's second running run
-/// reads `\u{2699} 2 machines`; and the paused run's state keeps
-/// painting on the machines page exactly as before.
 #[test]
 fn the_docks_machines_item_shows_one_number_the_running_count() {
     let steps = vec![
-        // Collapsed: one running run reads the singular, and the paused
-        // run never clusters on the bar.
         HeadlessStep::WaitRender {
             needle: "\u{2699} 1 machine".to_string(),
             timeout_ms: 15_000,
@@ -877,9 +743,6 @@ fn the_docks_machines_item_shows_one_number_the_running_count() {
             needle: "\u{25d0} 1 paused".to_string(),
             timeout_ms: 5_000,
         },
-        // Expanded: the breakdown item is the same one number, then the
-        // two state-labeled run items — never the stored specs, a
-        // running segment, or a paused segment.
         HeadlessStep::Key(alt_a()),
         HeadlessStep::WaitRender {
             needle: "1 machine  \u{b7}  doc-sweep paused  \u{b7}  nightly-pr running".to_string(),
@@ -889,8 +752,6 @@ fn the_docks_machines_item_shows_one_number_the_running_count() {
             needle: "machines \u{b7}".to_string(),
             timeout_ms: 5_000,
         },
-        // Back to the editor; the machines page keeps painting the
-        // paused run's state (the state lives on the page, not the bar).
         HeadlessStep::Key(escape()),
         // The expanded breakdown's run item leaves with the collapse, so the
         // submit goes to the editor.
@@ -903,20 +764,10 @@ fn the_docks_machines_item_shows_one_number_the_running_count() {
             needle: "doc-sweep \u{b7} library session \u{b7} paused".to_string(),
             timeout_ms: 15_000,
         },
-        // The refreshed scoped graph (the mock serves it once the page's
-        // own cadence re-asked the overview twice) reaches the page
-        // through the overview fold's uncarried-row fill — the second
-        // running run painting on the page proves the refreshed cache
-        // landed while the page stayed open.
         HeadlessStep::WaitRender {
             needle: "lint \u{b7} library session \u{b7} running".to_string(),
             timeout_ms: 15_000,
         },
-        // Back to the editor: the dock paints only on the editor's own
-        // frame (the page replaces the bar), so the bar's plural is
-        // observable only after the close — the refreshed cache already
-        // holds two running runs, so the first editor frame after Esc
-        // reads the plural.
         HeadlessStep::Key(escape()),
         HeadlessStep::WaitRender {
             needle: "\u{2699} 2 machines".to_string(),
@@ -960,17 +811,9 @@ fn the_docks_machines_item_shows_one_number_the_running_count() {
     );
 }
 
-/// A reopen mounts the cached overview rows SAVED: the cache is the last
-/// reply of the page's PREVIOUS lifetime, so its live claims are as old
-/// as the closed-page gap — the daemon itself would no longer serve them
-/// unqualified. The pin reopens with a malformed later reply, so the
-/// mounted rows stay on screen (the malformed report lands on the
-/// overview's own error slot instead of replacing the rows) and the
-/// saved marker is the reopen's own paint.
 #[test]
 fn a_reopen_mounts_the_cached_overview_rows_saved() {
     let steps = vec![
-        // The first open: the live row lands and warms the cache.
         HeadlessStep::Submit("/factory".to_string()),
         HeadlessStep::WaitRender {
             needle: "builder [repo]".to_string(),
@@ -981,8 +824,6 @@ fn a_reopen_mounts_the_cached_overview_rows_saved() {
             timeout_ms: 15_000,
         },
         HeadlessStep::Key(escape()),
-        // The reopen: the cached rows mount saved while the malformed
-        // later reply keeps them on screen.
         HeadlessStep::Submit("/factory".to_string()),
         HeadlessStep::WaitRender {
             needle: "running \u{b7} saved".to_string(),
@@ -1006,24 +847,10 @@ fn a_reopen_mounts_the_cached_overview_rows_saved() {
     );
 }
 
-/// The mount seed carries the scoped graph's finished runs too — the
-/// retention: the dock's graph cache keeps a window of recent terminal
-/// runs for its own counts, and the attached session's own finished row
-/// must stay inspectable instead of vanishing until the active-only
-/// overview answers (its reply never lists it). The pin lands the
-/// finished run in the dock's FIRST graph reply — the dock's own count
-/// filters it already, so the dock needle proves the cache holds it —
-/// then opens with the overview held: the finished run paints from the
-/// seed carrying the session's own name, the walk reaches it, Enter
-/// opens ITS run page (the selected header names it — the page lists
-/// every run, so a bare `run:` needle would not tell which one
-/// opened), and the dock and title counts do not gain it.
 #[test]
 fn the_mount_seed_keeps_the_scoped_graphs_finished_runs() {
     let scoped_with_done_run = || {
         let mut reply = scoped_graph_reply();
-        // The finished run drills into its own run page below: a minimal
-        // valid one-state machine (a zero-state machine is loader-invalid).
         reply["runs"].as_array_mut().expect("runs").push(json!({
             "runId": "run-done", "specId": "pr-manager", "name": "nightly-done",
             "state": "done", "elapsedMs": 100,
@@ -1033,17 +860,10 @@ fn the_mount_seed_keeps_the_scoped_graphs_finished_runs() {
         reply
     };
     let steps = vec![
-        // The dock's poll proves the scoped graph — live and finished
-        // rows both — landed before the page opens: the dock's count
-        // already filters the finished run, so it stays "1 machine".
         HeadlessStep::WaitRender {
             needle: "\u{2699} 1 machine".to_string(),
             timeout_ms: 15_000,
         },
-        // Open with the overview held: the seed paints the live row AND
-        // the finished one — the attached session's own rows, the
-        // finished one carrying the session's own name (the label the
-        // overview gives this session's live rows, never the raw id).
         HeadlessStep::Submit("/factory".to_string()),
         HeadlessStep::WaitRender {
             needle: "\u{21b3} nightly-pr".to_string(),
@@ -1053,21 +873,10 @@ fn the_mount_seed_keeps_the_scoped_graphs_finished_runs() {
             needle: "\u{21b3} nightly-done \u{b7} library session".to_string(),
             timeout_ms: 15_000,
         },
-        // The machines land (the walk needs the loaded list; the
-        // title's live count is asserted below on the mount-era paint —
-        // the zero-run folds keep the live row too through the
-        // retention merge, so the count never gains the finished one
-        // either way).
         HeadlessStep::WaitRender {
             needle: "machines \u{b7} 3".to_string(),
             timeout_ms: 15_000,
         },
-        // Walk to the finished row and press Enter: the seed's live
-        // rows mean the page opens on pr-manager itself (the first live
-        // machine), so one Down reaches the finished row nested under
-        // it. The owned, live-backed row opens the finished run's own
-        // run page — SELECTED, so the run page's selected header names
-        // the finished run.
         HeadlessStep::Key(down()),
         HeadlessStep::WaitRender {
             needle: "\u{25b8} \u{21b3} nightly-done".to_string(),
@@ -1134,18 +943,6 @@ fn the_mount_seed_keeps_the_scoped_graphs_finished_runs() {
     );
 }
 
-/// The mount seed's warm-cache half: a reopen over a WARM overview
-/// cache keeps its saved rows and gains the scoped graph's finished
-/// rows at once — the merge, never an emptiness gate. The pin opens
-/// the page once and waits for the FIRST overview fold's own marker
-/// (the reply's unique 7-transition delta, held back 500 ms so the
-/// wait is real) — the cold scoped seed already paints the owner
-/// label the fold repaints, so the label alone cannot barrier the
-/// fold — then closes and reopens while every LATER overview reply
-/// is held: a finished row painting beside the SAVED warm row can
-/// only come from the reopen's own mount seed — the held reply has
-/// not folded anything in, and an emptiness gate would mount the
-/// cached row alone, so the cold-cache pins cannot see this seam.
 #[test]
 fn a_warm_reopen_keeps_the_saved_rows_and_gains_the_scoped_graphs_finished_run() {
     let scoped_with_done_run = || {
@@ -1159,17 +956,10 @@ fn a_warm_reopen_keeps_the_saved_rows_and_gains_the_scoped_graphs_finished_run()
         reply
     };
     let steps = vec![
-        // The dock's poll proves the scoped graph — the finished run
-        // included — landed before the first open.
         HeadlessStep::WaitRender {
             needle: "\u{2699} 1 machine".to_string(),
             timeout_ms: 15_000,
         },
-        // The first open: wait for the FIRST OVERVIEW FOLD's own
-        // marker — the reply's unique 7-transition delta — before
-        // closing, so the reopen's cache is provably warm (the cold
-        // scoped seed paints the same owner label the fold repaints,
-        // so the label alone cannot barrier the fold).
         HeadlessStep::Submit("/factory".to_string()),
         HeadlessStep::WaitRender {
             needle: "7 transitions".to_string(),
@@ -1184,9 +974,6 @@ fn a_warm_reopen_keeps_the_saved_rows_and_gains_the_scoped_graphs_finished_run()
             needle: "machines \u{b7} 3".to_string(),
             timeout_ms: 15_000,
         },
-        // The reopen: every LATER overview reply is held, so the
-        // reopen's saved-era frames stay on screen — the finished row
-        // beside the SAVED warm row is the mount seed's merge alone.
         HeadlessStep::Submit("/factory".to_string()),
         HeadlessStep::WaitRender {
             needle: "running \u{b7} saved".to_string(),
@@ -1195,9 +982,6 @@ fn a_warm_reopen_keeps_the_saved_rows_and_gains_the_scoped_graphs_finished_run()
     ];
     let (frames, _requests) = run_plan_overview_full(MockPlan {
         server_capabilities: vec!["factory_activity".to_string()],
-        // The first reply carries the 7-transition delta, and its
-        // 500 ms hold makes the barrier's wait real: the fold, not a
-        // race past it, warms the cache.
         overview_first: {
             let mut reply = owned_overview_reply();
             reply["runs"][0]["usage"]["transitionsFired"] = json!(7);
@@ -1231,15 +1015,6 @@ fn a_warm_reopen_keeps_the_saved_rows_and_gains_the_scoped_graphs_finished_run()
     );
 }
 
-/// The retained row's owner name is the session's own attach name,
-/// scrubbed the way the overview scrubs the same name: a hostile
-/// session name carries an OSC 8 hyperlink pair (an open with a URL
-/// and a close) — raw, the pair rides the frame scanner as a hidden
-/// clickable target; scrubbed, only printable text paints. The
-/// headless capture EATS a raw OSC 8 pair (its sequences collapse to
-/// their label text), so the proof is the residue: the scrubbed row
-/// paints the URL text with the escapes gone, while an unscrubbed row
-/// collapses to `beforeownerafter` with the URL swallowed.
 #[test]
 fn the_retained_row_scrubs_the_session_names_control_bytes() {
     let scoped_with_done_run = || {
@@ -1261,16 +1036,12 @@ fn the_retained_row_scrubs_the_session_names_control_bytes() {
     );
     let (frames, _requests) = run_plan_overview_full(MockPlan {
         server_capabilities: vec!["factory_activity".to_string()],
-        // The overview answers nothing: the retained row is the scoped
-        // graph's seed alone, the seam this pin guards.
         overview_first: json!({"runs": [], "warnings": []}),
         overview_later: json!({"runs": [], "warnings": []}),
         graph_first: scoped_with_done_run(),
         graph_later: scoped_with_done_run(),
         session_name: Some(hostile.to_string()),
         steps: vec![
-            // The dock's poll proves the scoped graph — the finished
-            // run included — landed before the open.
             HeadlessStep::WaitRender {
                 needle: "\u{2699} 1 machine".to_string(),
                 timeout_ms: 15_000,
@@ -1293,32 +1064,16 @@ fn the_retained_row_scrubs_the_session_names_control_bytes() {
         .flat_map(|frame| frame.lines())
         .find(|line| line.contains("\u{21b3} nightly-done"))
         .expect("the retained row paints");
-    // The scrub's residue: the URL text paints as plain characters
-    // (every control byte became a space), never as a live sequence.
     assert!(
         row.contains("]8;;https://example.test/retained"),
         "the scrubbed session name's printable residue rides the retained row:\n{all}"
     );
-    // Raw, the capture eats both OSC 8 sequences and the label
-    // collapses to the link text alone — the URL vanishes with them.
     assert!(
         !row.contains("beforeownerafter"),
         "a raw OSC 8 pair in the session name must never reach the retained row:\n{all}"
     );
 }
 
-/// The unnamed-owner fallback: a run whose owner has no display name
-/// paints the owner's IDENTITY as its label — and a session header id
-/// may carry control bytes (its validator rejects path separators
-/// alone), so the label seam scrubs the fallback before width
-/// measurement and paint, exactly as the parse scrubs every name and
-/// the retained row scrubs the attached session's own name. The
-/// headless capture strips OSC 8 sequences but keeps every other
-/// escape, so the id carries an SGR color change beside the OSC 8
-/// pair: raw, the SGR rides the captured line verbatim and the
-/// control-byte assert fires on it (the pair collapses to its label
-/// text), while scrubbed, both sequences leave only printable residue
-/// on the row.
 #[test]
 fn an_unnamed_owner_row_scrubs_the_ids_control_bytes() {
     let hostile_id = concat!(
@@ -1379,21 +1134,6 @@ fn an_unnamed_owner_row_scrubs_the_ids_control_bytes() {
     );
 }
 
-/// The overview fold's retention through a REAL finish: the page
-/// opens on the run LIVE — the overview lists it live, the scoped
-/// graph cache reads it live — then the run finishes on the open
-/// page: the next overview answers ZERO runs (its active-only
-/// contract) while the dock's scoped graph still reads the run live
-/// (the two caches' freshness skew, the moment the retention exists
-/// for), and only the refreshed `graph_later` reply turns it done
-/// with a fresh counter. The row must stay on the page through every
-/// fold — cursor and all — and the done state with its fresh counter
-/// must paint on the FACTORY PAGE's own row line: the mock serves the
-/// refreshed graph only once the cadence asked the overview twice,
-/// and the scoped fold never repaints the page, so the delta can
-/// never be a seed-era paint. The final asserts read ONE frame's own
-/// row line, never the joined frames (`flat_text` keeps every frame,
-/// and a later page repaints the same counters).
 #[test]
 fn an_active_only_overview_fold_retains_the_scoped_graphs_finished_run() {
     let scoped_run = |state: &str, transitions: u64| {
@@ -1405,14 +1145,10 @@ fn an_active_only_overview_fold_retains_the_scoped_graphs_finished_run() {
         }]})
     };
     let steps = vec![
-        // The dock's count proves the scoped graph — the run LIVE —
-        // landed before the page opens.
         HeadlessStep::WaitRender {
             needle: "\u{2699} 1 machine".to_string(),
             timeout_ms: 15_000,
         },
-        // Open: the seed paints the live row, the first overview reply
-        // lists it live too, and the machines land for the walk.
         HeadlessStep::Submit("/factory".to_string()),
         HeadlessStep::WaitRender {
             needle: "\u{21b3} nightly-pr".to_string(),
@@ -1422,18 +1158,11 @@ fn an_active_only_overview_fold_retains_the_scoped_graphs_finished_run() {
             needle: "builder [repo]".to_string(),
             timeout_ms: 15_000,
         },
-        // Walk the cursor onto the run's row: the finish below must
-        // hold the row under the cursor.
         HeadlessStep::Key(down()),
         HeadlessStep::WaitRender {
             needle: "\u{25b8} \u{21b3} nightly-pr".to_string(),
             timeout_ms: 15_000,
         },
-        // The run finishes on the open page: the overviews answer zero
-        // runs while the scoped graph still reads it live, then the
-        // refreshed graph turns it done with a fresh counter — the
-        // fold's retention must carry the row through, done and
-        // refreshed, still under the cursor.
         HeadlessStep::WaitRender {
             needle: "\u{25b8} \u{21b3} nightly-pr \u{b7} library session \u{b7} done".to_string(),
             timeout_ms: 15_000,
@@ -1450,11 +1179,6 @@ fn an_active_only_overview_fold_retains_the_scoped_graphs_finished_run() {
     });
     assert!(!frames.is_empty(), "frames were captured");
     let all = flat_text(&frames);
-    // The finishing run paints on the factory page's own row line —
-    // cursor glyph, run, done state, and the fresh counter together on
-    // ONE line of ONE frame: a fold that drops the row (and moves the
-    // cursor off it) can never produce this line, and the joined
-    // frames would let a later page fake it.
     let row = frames
         .iter()
         .flat_map(|frame| frame.lines())
@@ -1480,12 +1204,6 @@ fn an_active_only_overview_fold_retains_the_scoped_graphs_finished_run() {
     );
 }
 
-/// Enter on this session's own row that no live read backs reports the
-/// read-only state instead of opening the run page: only a durable
-/// record lists the row (no kernel read confirms the run), so the local
-/// run page would mount from an empty scoped graph and report a run the
-/// list just showed as nonexistent. The report paints and no run page
-/// mounts.
 #[test]
 fn enter_on_an_owned_saved_row_reports_the_state_not_a_dead_end() {
     let owned_saved_row = || {
@@ -1500,8 +1218,6 @@ fn enter_on_an_owned_saved_row_reports_the_state_not_a_dead_end() {
     };
     let steps = vec![
         HeadlessStep::Submit("/factory".to_string()),
-        // The machines list and the owned saved row nest under
-        // pr-manager.
         HeadlessStep::WaitRender {
             needle: "builder [repo]".to_string(),
             timeout_ms: 15_000,
@@ -1510,11 +1226,6 @@ fn enter_on_an_owned_saved_row_reports_the_state_not_a_dead_end() {
             needle: "\u{21b3} nightly-hold".to_string(),
             timeout_ms: 15_000,
         },
-        // Walk to the saved row and press Enter: the anchored cursor
-        // opens on pr-manager (the first live machine — the scoped
-        // graph's live run rides beside the saved row), so one Down
-        // reaches the saved row nested under it. The report paints;
-        // the run page never mounts.
         HeadlessStep::WaitRender {
             needle: "▸ ◈ pr-manager".to_string(),
             timeout_ms: 15_000,
@@ -1534,9 +1245,6 @@ fn enter_on_an_owned_saved_row_reports_the_state_not_a_dead_end() {
     );
     assert!(!frames.is_empty(), "frames were captured");
     let all = flat_text(&frames);
-    // The report names what the marker means (no live read behind the
-    // row) and the one action that resumes a paused run — the executor
-    // never resumes it by starting or arming a kernel.
     assert!(
         all.contains("no live read backs it"),
         "the saved-row report paints:\n{all}"
@@ -1551,11 +1259,6 @@ fn enter_on_an_owned_saved_row_reports_the_state_not_a_dead_end() {
     );
 }
 
-/// Enter on this session's own row whose kernel read listed it but
-/// marked it still awaiting its re-arm (the peek lane's `armed: false`)
-/// reports the RE-ARM, not a missing read: the kernel listed the run,
-/// only its loop has not picked it up yet — and never promises an
-/// automatic resume.
 #[test]
 fn enter_on_an_owned_unarmed_row_reports_the_re_arm() {
     let unarmed_row = || {
@@ -1579,10 +1282,6 @@ fn enter_on_an_owned_unarmed_row_reports_the_re_arm() {
             needle: "\u{21b3} nightly-hold".to_string(),
             timeout_ms: 15_000,
         },
-        // Walk to the unarmed row (the anchored cursor opens on
-        // pr-manager, the first live machine, so one Down reaches the
-        // unarmed row nested under it) and press Enter: the re-arm
-        // report paints; the run page never mounts.
         HeadlessStep::WaitRender {
             needle: "▸ ◈ pr-manager".to_string(),
             timeout_ms: 15_000,

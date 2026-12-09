@@ -1,12 +1,3 @@
-//! The kernel's persistent `bash()` shells (prime-agent-runtime `rlm/bash.py`,
-//! `bash(..., persistent=True)`): every session's shells live in one home,
-//! `<agent dir>/persistent-shells/`, as a `<id>.json` record assigned to the
-//! session that started it, plus the shell's `<id>.out` and `<id>.rc`. The
-//! daemon reads the records to list each saved session's live shells and every
-//! shell machine-wide, reads a shell's output, and kills one on request.
-//! Nothing in the session lifecycle kills them: a deleted session's shells keep
-//! running as orphans, still assigned to it.
-
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -19,11 +10,8 @@ use serde_json::{json, Value};
 use crate::protocol::{response_failure, response_line, response_success};
 
 const HOME_DIR: &str = "persistent-shells";
-/// How long a shell may exit on its own after SIGTERM before its group gets SIGKILL.
 const TERM_GRACE: Duration = Duration::from_secs(2);
-/// The kernel activity rows cap the command at the same length.
 const COMMAND_CAP: usize = 512;
-/// The output read serves its lines from at most this many trailing bytes.
 const TAIL_BYTES: u64 = 64 * 1024;
 
 #[derive(Deserialize)]
@@ -62,18 +50,15 @@ fn find_shell(agent_dir: &Path, id: &str) -> Option<Shell> {
         .find(|shell| shell.id == id)
 }
 
-/// Whether the shell's pid still runs under the recorded start identity.
 fn runs_as_registered(shell: &Shell) -> bool {
     matches!(crate::lease::is_process_alive(shell.pid), Ok(true))
         && crate::lease::get_process_start_id(shell.pid).as_deref() == Some(shell.start_id.as_str())
 }
 
-/// An extant group with no verified leader is not safely attributable to this record.
 fn group_unverified(shell: &Shell) -> bool {
     !runs_as_registered(shell) && process_group_exists(shell.pid as i32).unwrap_or(true)
 }
 
-/// One shell as a row with the kernel bash activity row field names.
 fn activity_row(shell: &Shell, status: &str) -> Value {
     json!({
         "id": shell.id,
@@ -85,8 +70,6 @@ fn activity_row(shell: &Shell, status: &str) -> Value {
     })
 }
 
-/// The live persistent shells by assigned session id: a recycled pid or an
-/// unreadable identity never counts as live.
 pub(crate) fn live_shell_rows_by_session(agent_dir: &Path) -> HashMap<String, Vec<Value>> {
     let mut rows: HashMap<String, Vec<Value>> = HashMap::new();
     for shell in registered_shells(agent_dir)
@@ -99,11 +82,6 @@ pub(crate) fn live_shell_rows_by_session(agent_dir: &Path) -> HashMap<String, Ve
     rows
 }
 
-/// Every registered shell with its assigned `sessionId`: running while its
-/// leader runs as registered, unverified when a group remains without that
-/// proof, otherwise finished with its recorded exit code (if any). Its
-/// `durationMs` runs from `startedAt` to now, or to the exit code's write
-/// once finished.
 pub(crate) fn shell_rows(agent_dir: &Path) -> Vec<Value> {
     registered_shells(agent_dir)
         .iter()
@@ -139,9 +117,6 @@ pub(crate) fn shell_rows(agent_dir: &Path) -> Vec<Value> {
         .collect()
 }
 
-/// The newest `lines` lines of the shell's output (read from its last
-/// [`TAIL_BYTES`]); `None` for an unknown shell. The kernel creates the `.out`
-/// before it writes the record, so a failed read is an error, never an empty tail.
 pub(crate) fn output_tail(
     agent_dir: &Path,
     id: &str,
@@ -166,8 +141,6 @@ fn read_tail(path: &Path) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Kill a shell only while the recorded leader identity still proves ownership.
-/// A durable leaderless group may belong to a reused PGID: refuse and retain it.
 pub(crate) fn kill_shell(agent_dir: &Path, id: &str) -> Result<bool, String> {
     let Some(shell) = find_shell(agent_dir, id) else {
         return Ok(false);
@@ -182,8 +155,6 @@ pub(crate) fn kill_shell(agent_dir: &Path, id: &str) -> Result<bool, String> {
     if !signal_process_group(shell.pid as i32, Signal::Term) {
         return Err("Could not signal persistent shell group".to_string());
     }
-    // The grace belongs to the whole group: a leader that exits on TERM must not cut short
-    // its members' own TERM handling.
     let deadline = Instant::now() + TERM_GRACE;
     while Instant::now() < deadline {
         if !process_group_exists(shell.pid as i32).unwrap_or(true) {
@@ -195,9 +166,6 @@ pub(crate) fn kill_shell(agent_dir: &Path, id: &str) -> Result<bool, String> {
     Ok(true)
 }
 
-/// The KILL after a verified TERM. A leader that exited during the grace still names the group
-/// verified before the TERM: a PGID is not reused while its group has members. A leader pid
-/// that runs again under another start identity was recycled, so its group is refused.
 fn kill_group(shell: &Shell) -> Result<(), String> {
     let leader_exited = matches!(crate::lease::is_process_alive(shell.pid), Ok(false));
     if !runs_as_registered(shell) && !leader_exited {
@@ -219,8 +187,6 @@ fn kill_group(shell: &Shell) -> Result<(), String> {
     }
 }
 
-/// One persistent-shell supervisor arm, run off the runtime (file reads and
-/// the kill's grace block): `None` answers an unknown shell.
 pub(crate) async fn respond(
     command_id: &str,
     type_name: &str,
@@ -245,8 +211,6 @@ mod test_support {
     use std::path::Path;
     use std::process::{Child, Command};
 
-    /// A setsid'd `sleep` registered in `agent_dir`'s persistent-shell home,
-    /// assigned to `session_id`, under `start_id` (`None`: its real start identity).
     pub(super) fn registered_sleeper(
         agent_dir: &Path,
         session_id: &str,
@@ -264,8 +228,6 @@ mod test_support {
         child
     }
 
-    /// Write one record for shell `pid` under `start_id`, assigned to
-    /// `session_id`; returns its id.
     pub(super) fn register(agent_dir: &Path, pid: u32, start_id: &str, session_id: &str) -> String {
         let home = agent_dir.join(super::HOME_DIR);
         std::fs::create_dir_all(&home).expect("persistent-shell home");
@@ -294,15 +256,11 @@ mod tests {
     use super::test_support::{register, registered_sleeper};
     use super::*;
 
-    /// Send `child` our own SIGTERM and return the signal it died by: an
-    /// earlier SIGKILL is already pending and wins.
     fn fatal_signal_after_own_term(mut child: Child) -> Option<i32> {
         let _ = kill(Pid::from_raw(child.id() as i32), NixSignal::SIGTERM);
         child.wait().unwrap().signal()
     }
 
-    /// A registered `sleep` leading its own process group, plus one member in
-    /// that group.
     fn registered_group(agent_dir: &std::path::Path) -> (Child, Child, String) {
         let mut leader_command = Command::new("sleep");
         leader_command.arg("60");
@@ -405,7 +363,6 @@ mod tests {
         std::io::BufReader::new(cleanup.stdout.take().unwrap())
             .read_line(&mut ready)
             .unwrap();
-        // Reaped as the kernel reaps them: only live members keep the group.
         let reapers: Vec<_> = [leader, member, cleanup]
             .into_iter()
             .map(|mut child| std::thread::spawn(move || child.wait().unwrap()))
@@ -426,8 +383,6 @@ mod tests {
         let (mut leader, member, id) = registered_group(root.path());
         leader.kill().unwrap();
         leader.wait().unwrap();
-        // The same observable state also describes an unrelated group after
-        // durable PID/PGID reuse. No old leader start-id can distinguish them.
         let record = shell_file(root.path(), &id, "json");
         let mut stale: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
         stale["startId"] = json!("proc:old-unrelated-leader");

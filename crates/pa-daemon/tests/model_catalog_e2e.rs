@@ -1,7 +1,3 @@
-//! `/model` picker catalog e2e: `get_model_catalog` must serve the registry
-//! snapshot (full catalog plus the providers with configured auth), and an
-//! offline daemon (no network, no live catalog) falls back to the bundled
-//! catalog with the disk cache untouched.
 #![cfg(unix)]
 
 #[path = "support/daemon_socket.rs"]
@@ -41,8 +37,6 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path) -> Supervisor {
         .stderr(Stdio::null())
         .env_remove("PRIME_API_KEY")
         .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
-        // Offline mode: the refresh stays on the bundled fallback and never writes the disk cache
-        // (TS `PI_OFFLINE`).
         .env("PI_OFFLINE", "1")
         .spawn()
         .expect("spawn pa-daemon supervisor");
@@ -157,7 +151,6 @@ fn offline_daemon_serves_the_bundled_catalog_fallback() {
     std::fs::create_dir_all(&dir).expect("temp dir");
     let agent_dir = dir.join("agent");
     let socket = dir.join("daemon.sock");
-    // No auth beyond the models.json key: no provider credentials, no private-model entitlements.
     write_models_json(&agent_dir, "http://127.0.0.1:9/v1");
     let supervisor = spawn_supervisor(&socket, &agent_dir);
     let mut client = Client::connect(&socket);
@@ -205,8 +198,6 @@ fn offline_daemon_serves_the_bundled_catalog_fallback() {
     assert_eq!(fable["name"], "Claude Fable 5");
     assert_eq!(fable["cost"]["input"], 10);
     assert_eq!(fable["contextWindow"], 1_000_000);
-    // The configured providers: prime-inference (the models.json key) and nothing
-    // else — no ambient credentials authorize other providers.
     let providers: Vec<&str> = data["configuredProviders"]
         .as_array()
         .expect("configuredProviders array")

@@ -1,27 +1,13 @@
-//! The skill-invocation block format (TS `skill-blocks.ts`): the `<skill name="..."
-//! location="...">...</skill>` wrapper the session engine expands `/skill:<name>` submissions into,
-//! and the parse the renderers use to pull it back out of a persisted user message.
-
-/// A parsed skill block from a user message.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedSkillBlock {
-    /// The invoked skill's name (`<skill name="...">`).
     pub name: String,
-    /// The skill file path (`<skill location="...">`).
     pub location: String,
-    /// The block body (the skill content, frontmatter stripped).
     pub content: String,
-    /// The user text that followed the block (`None` without arguments).
     pub user_message: Option<String>,
 }
 
-/// The block opener both sides emit byte-identically (TS `AgentSession._expandSkillCommand`).
 const BLOCK_OPEN: &str = "<skill name=\"";
 
-/// Parse a skill block from message text. Mirrors the TS `parseSkillBlock` anchored match: the text
-/// must BE one block, with an optional `\n\n`-separated user message after it. Like the TS
-/// non-greedy body group, the body closes at the FIRST `\n</skill>` whose tail can still satisfy
-/// the match; a body containing earlier close tags keeps them.
 #[must_use]
 pub fn parse_skill_block(text: &str) -> Option<ParsedSkillBlock> {
     let rest = text.strip_prefix(BLOCK_OPEN)?;
@@ -34,16 +20,12 @@ pub fn parse_skill_block(text: &str) -> Option<ParsedSkillBlock> {
     loop {
         let end = body[search_from..].find(close)? + search_from;
         let tail = &body[end + close.len()..];
-        // The TS match after the close tag: end of text, or a `\n\n`-
-        // separated user message (must be non-empty to win).
         let user_message = match tail.strip_prefix("\n\n") {
             Some(trailing) if !trailing.is_empty() => {
                 let trimmed = trailing.trim();
                 (!trimmed.is_empty()).then(|| trimmed.to_string())
             }
             _ if tail.is_empty() => None,
-            // This close tag cannot satisfy the anchored match; the TS
-            // regex extends its non-greedy body past it.
             _ => {
                 search_from = end + 1;
                 continue;
@@ -58,15 +40,8 @@ pub fn parse_skill_block(text: &str) -> Option<ParsedSkillBlock> {
     }
 }
 
-/// The prefix of a skill reference in user text.
 pub const SKILL_REFERENCE_PREFIX: &str = "/skill:";
 
-/// The skill names a message references as `/skill:<name>`, in first-use
-/// order, each once. A reference stands as its own word (start or
-/// whitespace before, end or whitespace after) and its name holds only
-/// skill-name characters, so an attached path (`/skill:x/SKILL.md`) or
-/// trailing punctuation is no reference; text inside triple-backtick fences
-/// or inline code spans never references.
 #[must_use]
 pub fn skill_references(text: &str) -> Vec<&str> {
     let mut names: Vec<&str> = Vec::new();
@@ -78,7 +53,6 @@ pub fn skill_references(text: &str) -> Vec<&str> {
         let rest = &text[index..];
         if rest.starts_with("```") {
             in_fence = !in_fence;
-            // The fence's other two backticks.
             chars.nth(1);
             at_word_start = false;
             continue;
@@ -116,7 +90,6 @@ mod tests {
             parsed.user_message.as_deref(),
             Some("fix the bug in src/main.rs")
         );
-        // TS: `match[4]?.trim() || undefined`.
         let whitespace_only =
             parse_skill_block(&text.replace("fix the bug in src/main.rs", "   ")).expect("parses");
         assert_eq!(whitespace_only.user_message, None);
@@ -124,7 +97,6 @@ mod tests {
 
     #[test]
     fn rejects_non_block_text() {
-        // The TS match is anchored to the whole text.
         for text in [
             "",
             "hello world",
@@ -133,8 +105,6 @@ mod tests {
             "prefix <skill name=\"x\" location=\"/x\">\nb\n</skill>",
             "<skill name=\"x\" location=\"/x\">\nb\n</skill> trailing",
             "<skill name=\"x\" location=\"/x\">\nb\n</skill>\nsingle-newline tail",
-            // The trailing user-message group needs content: a block
-            // ending with exactly the separator does not match.
             "<skill name=\"x\" location=\"/x\">\nb\n</skill>\n\n",
         ] {
             assert!(parse_skill_block(text).is_none(), "parsed {text:?}");
@@ -143,8 +113,6 @@ mod tests {
 
     #[test]
     fn the_body_keeps_close_tags_the_tail_cannot_absorb() {
-        // The non-greedy body extends past a close tag whose tail cannot
-        // satisfy the match; a LATER close tag with a valid tail wins.
         let nested = "<skill name=\"x\" location=\"/x\">\nkeep \n</skill> inner\n</skill>";
         let parsed = parse_skill_block(nested).expect("parses");
         assert_eq!(parsed.content, "keep \n</skill> inner");

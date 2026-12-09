@@ -1,9 +1,3 @@
-//! The `ipython` tool-call card: a fixed collapsed summary line (marker,
-//! language, preview, line counts, duration, error name), per-file edit
-//! summaries (with diff rows when edit diffs expand), plus in expanded
-//! mode the full cell source and output. The top line never changes with
-//! expansion, so toggling detail never shifts the layout.
-
 mod diffs;
 mod output;
 
@@ -28,10 +22,8 @@ use crate::theme::{Theme, ThemeColor};
 use crate::width::{str_width, truncate_line, wrap_line};
 use crate::{Line, Span};
 
-/// The output continuation indent (TS `OUTPUT_INDENT`).
 const OUTPUT_INDENT: &str = "   ";
 
-/// The card status (TS `statusKind`).
 enum CardStatus {
     Queued,
     Running,
@@ -42,10 +34,6 @@ enum CardStatus {
 
 impl CardStatus {
     fn of(card: &ToolCallCard, details: &IpythonDetails) -> CardStatus {
-        // An interrupted cell never renders as a success: a settled
-        // straggler's kept partial can still carry a background shell
-        // whose exit code reads Done, and the aborted stamp is the
-        // truth the exit code never saw.
         if card.aborted {
             return CardStatus::Aborted;
         }
@@ -89,9 +77,6 @@ impl CardStatus {
     }
 }
 
-/// Whether the cell's final result carries a still-running background
-/// shell: the summary line keeps animating — the card's rows must not
-/// cache.
 pub(crate) fn background_shell_running(card: &ToolCallCard) -> bool {
     if card.result_partial {
         return false;
@@ -109,8 +94,6 @@ fn cell_code(card: &ToolCallCard) -> &str {
         .unwrap_or_default()
 }
 
-/// Whether the card is a bare `rlm.end_turn()` cell: turn bookkeeping that
-/// renders no rows (and so takes no spacing) unless it failed.
 pub(crate) fn renders_nothing(card: &ToolCallCard) -> bool {
     let details = card.result.as_ref().map_or_else(
         || IpythonDetails::parse(&Value::Null),
@@ -259,9 +242,6 @@ fn layout(
             code,
         )
     });
-    // Edit summaries and transcript reads show even when the cell is
-    // collapsed; code and output open up only when expanded. Sent agent
-    // messages render no receipt rows: messaging stays out of the terminal.
     let expanded = detail.tool_output_expanded();
     let has_code = expanded && render_code(lines, code, theme, width);
     let diff_rows = render_diffs(lines, &details.diffs, has_code, edit_diffs, theme, width);
@@ -377,12 +357,6 @@ fn collapsed_line(
         }
     }
 
-    // The live timer is only useful on screen, but the summary clips
-    // from the right and the duration slot clips first: while the cell
-    // runs, the code preview gives the ticking duration room by
-    // shortening (or, if it cannot fit at all, dropping) itself. The
-    // settled card keeps its established layout — `durationMs` lands
-    // in the same slot, clipped exactly as before.
     if live_timer {
         let separator_width = str_width(" \u{00b7} ");
         let used = parts
@@ -419,11 +393,6 @@ fn collapsed_line(
     truncate_line(&row, width, "")
 }
 
-/// A cell renders as bash when its executed `bash()` lines are at least
-/// `1/BASH_DOMINANCE_DIVISOR` of the cell's non-blank lines. 2 means the bash
-/// lines are at least as many as the remaining Python lines (B >= P - B):
-/// literal commands also appear in the cell source, so P - B estimates
-/// the non-bash Python.
 const BASH_DOMINANCE_DIVISOR: usize = 2;
 
 fn input_line_count(code: &str) -> usize {
@@ -445,7 +414,6 @@ pub(crate) struct BashCellStats {
     pub(crate) count: usize,
 }
 
-/// The bash stats of a settled ipython card that renders as bash.
 pub(crate) fn bash_dominated_stats(card: &ToolCallCard) -> Option<BashCellStats> {
     let code = cell_code(card).trim_end();
     let details = IpythonDetails::parse(&card.result.as_ref()?.details);
@@ -457,9 +425,6 @@ pub(crate) fn bash_dominated_stats(card: &ToolCallCard) -> Option<BashCellStats>
     })
 }
 
-/// `\u{2191}in \u{2193}out lines` (TS `lineCounts`): non-empty input
-/// lines; output from the structured fields (edits show the diff, so
-/// count zero).
 fn line_counts(card: &ToolCallCard, details: &IpythonDetails, code: &str) -> Option<String> {
     let input = input_line_count(code);
     let has_diffs = !details.diffs.is_empty();
@@ -513,7 +478,6 @@ fn line_counts(card: &ToolCallCard, details: &IpythonDetails, code: &str) -> Opt
     }
 }
 
-/// The text of the result's text blocks (TS `textFromBlocks`).
 fn text_from_blocks(card: &ToolCallCard) -> String {
     card.result
         .as_ref()
@@ -534,14 +498,10 @@ fn text_from_blocks(card: &ToolCallCard) -> String {
         .unwrap_or_default()
 }
 
-/// `True` when the line is a magic `!command` line (TS `MAGIC_LINE_PATTERN`).
 fn is_magic_line(statement: &str) -> bool {
     statement.trim_start().starts_with('!')
 }
 
-/// The expanded source rows (TS `renderCode`): the first line guttered
-/// `\u{2570}\u{2500}`, continuation lines indented; bash cells and magic
-/// lines render in bashMode, python lines syntax highlighted.
 fn render_code(lines: &mut RowOutput, code: &str, theme: &Theme, width: usize) -> bool {
     if code.is_empty() {
         add_wrapped(
@@ -636,8 +596,6 @@ fn render_inbox_messages(
     }
 }
 
-/// One summary row for the cell's `rlm.session.messages` reads; the expanded
-/// view sets it off from the code.
 fn render_transcript_reads(
     lines: &mut RowOutput,
     details: &IpythonDetails,
@@ -664,9 +622,6 @@ fn render_transcript_reads(
     }
 }
 
-/// One indented card row (TS `addWrapped`): the first wrapped row carries
-/// `prefix`, continuation rows the matching indent; each row truncates
-/// to the width.
 fn add_wrapped(lines: &mut RowOutput, prefix: &Line, body: &Line, width: usize) {
     let prefix_width: usize = prefix.iter().map(|s| str_width(&s.content)).sum();
     let available = width.saturating_sub(1 + prefix_width).max(1);

@@ -1,5 +1,3 @@
-//! The input handlers behind dispatch: prompt delivery, queue
-//! operations, and agent-message delivery.
 use super::{
     admit_inbox_notice, enqueue_priority, json, oneshot, parse_custom_message, parse_prompt_images,
     response_success, sender_is_child_of, AgentFamilyRelationship, AgentMessagePromptPayload, Lane,
@@ -20,7 +18,6 @@ impl Worker {
             .get("message")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        // TS has no empty check; this port still rejects a prompt with neither text nor images.
         let images = parse_prompt_images(payload);
         if message.is_empty() && images.is_empty() {
             return response_failure(None, "prompt", "Prompt cannot be empty", None);
@@ -30,10 +27,6 @@ impl Worker {
             Ok(custom_message) => custom_message,
             Err(error) => return response_failure(None, "prompt", &error, None),
         };
-        // The reserved child-status kinds are daemon provenance: a prompt row
-        // claiming one is always a spoof — answered loudly, never parked. The
-        // inbox notice kind is the same provenance (the daemon's admission
-        // paths own it), so it refuses identically.
         if let Some(row) = custom_message.as_ref() {
             if crate::child_status_notices::is_reserved_child_status_custom_type(row) {
                 return response_failure(
@@ -52,13 +45,6 @@ impl Worker {
                 );
             }
         }
-        // TS daemon prompts map `resumeIfIdle` to
-        // `command.streamingBehavior !== undefined`: while the queued-input
-        // suspension is set (post `abort`/manual `compact`), a plain prompt
-        // on an idle session is rejected with the TS admission error and a
-        // prompt carrying `streamingBehavior` resumes the suspension
-        // (TS `_prompt`'s `_resumeSessionInputAdmission()` +
-        // `_assertSessionActionAdmissionAvailable()` pair).
         {
             let mut core = self.core.lock().unwrap();
             if core.queued_input_suspended && !core.busy {
@@ -74,9 +60,6 @@ impl Worker {
                 core.queued_input_suspended = false;
             }
         }
-        // The prompt-admission bookkeeping (wave b9): a prompt carrying an
-        // admission id registers it worker-side; the queued item carries
-        // it so the turn runner clears the admission at settle.
         let admission_id = payload
             .get("admissionId")
             .and_then(Value::as_str)
@@ -92,9 +75,6 @@ impl Worker {
         let done = if wait { Some(done_tx) } else { None };
         let (snapshot, queued_behind_work) = {
             let mut core = self.core.lock().unwrap();
-            // TS commits before accepting the prompt into its action queue.
-            // Hold the queue lock across this transition and enqueue so a
-            // cancellation cannot mistake an accepted prompt for waiting.
             if let Some(id) = &admission_id {
                 if !self.prompt_admissions.commit(id) {
                     return response_failure(
@@ -105,15 +85,9 @@ impl Worker {
                     );
                 }
             }
-            // An idle session runs the prompt immediately: the lane is the
-            // work hand-off, not a queue, so the projection did not change
-            // (TS prompt admission with queueIfBusy=false never queues).
             let queued_behind_work = core.busy;
             let lane = match streaming_behavior {
                 Some("steer") => Lane::Steering,
-                // An idle session's prompt IS the next run, so it takes the steering
-                // lane — otherwise a steering delivery arriving in the same window would
-                // jump the prompt's turn.
                 Some(_) | None => {
                     if core.busy {
                         Lane::FollowUp
@@ -122,8 +96,6 @@ impl Worker {
                     }
                 }
             };
-            // This RPC command is human-origin only for a plain user row.
-            // Caller-supplied custom rows never gain human priority.
             let item = QueuedItem {
                 priority: if custom_message.is_some() {
                     QueuePriority::Background
@@ -186,8 +158,6 @@ impl Worker {
         } else {
             "follow_up"
         };
-        // These commands are resume sites: an admitted turn with
-        // `wake: "immediate"` resumes the suspension.
         if !require_busy {
             self.resume_queued_input();
         }
@@ -199,11 +169,6 @@ impl Worker {
             Ok(custom_message) => custom_message,
             Err(error) => return response_failure(None, lane.as_str(), &error, None),
         };
-        // The reserved child-status kinds are daemon provenance: a caller-supplied
-        // row claiming one is answered loudly, never parked. The daemon's own
-        // notice injection rides this command with the one-shot capability.
-        // The inbox notice kind carries the same provenance with NO client
-        // route (the daemon's inbox paths admit it), so it refuses outright.
         if let Some(row) = custom_message.as_ref() {
             if crate::child_status_notices::is_reserved_child_status_custom_type(row) {
                 let minted = crate::child_status_notices::consume(
@@ -335,9 +300,6 @@ impl Worker {
         }
     }
 
-    /// Agent-to-agent delivery: render the `[agent-message from ...]` prompt and queue
-    /// it on the requested lane with the `agent_message` custom row (the turn renders
-    /// the collapsed card). Answers `queued` when running, else `delivered`.
     pub(crate) fn handle_worker_deliver_message(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("worker_deliver_message") {
             return response;
@@ -351,14 +313,9 @@ impl Worker {
         {
             return response_failure(None, "worker_deliver_message", &error.to_string(), None);
         }
-        // The paused gate (TS `sendAgentSessionMessage` refuses with the
-        // same error while `agent_messages_pause` holds the flag).
         if let Err(response) = self.refuse_delivery_if_paused() {
             return response;
         }
-        // On a suspended idle session the delivery is rejected with the same
-        // admission error as a plain prompt; only the busy carve-out queues it
-        // parked.
         {
             let core = self.core.lock().unwrap();
             if core.queued_input_suspended && !core.busy && !core.compacting {
@@ -372,8 +329,6 @@ impl Worker {
             }
         }
         let sender = payload.get("sender").cloned().unwrap_or(Value::Null);
-        // A delivery from one of this session's RLM children counts as the
-        // child's reply: the settle watcher withholds the no-reply notice.
         if let Some(child) = sender
             .get("activeSessionId")
             .and_then(Value::as_str)
@@ -381,16 +336,11 @@ impl Worker {
         {
             self.engine.mark_child_reply(child);
         }
-        // Sender label precedence (TS `createAgentSessionMessagePrompt`):
-        // session name, session id, active session id, client id.
         let sender_name = ["sessionName", "sessionId", "activeSessionId", "clientId"]
             .iter()
             .find_map(|key| sender.get(*key).and_then(Value::as_str))
             .unwrap_or("unknown")
             .to_string();
-        // The relationship label derives from the sender's durable parent edge,
-        // never the runtime kind alone: a subagent spawned by a DIFFERENT parent
-        // is not this session's child.
         let from_relationship = {
             let core = self
                 .core
@@ -524,9 +474,6 @@ impl Worker {
             let id = pa_core::session_engine::agent_messaging::create_agent_session_message_id();
             let queued = core.busy;
             let summary = self.summary_locked(&core, inputs);
-            // The receiving session's endpoint: the receipt's `target`
-            // and the delivered row's `details.target` share the one
-            // shape.
             let mut target = json!({
                 "activeSessionId": summary.active_session_id.clone().unwrap_or_default(),
                 "sessionId": summary.session_id,
@@ -555,16 +502,12 @@ impl Worker {
                 );
             let item = QueuedItem {
                 priority: QueuePriority::Background,
-                // The labeled queue-strip row: "Agent message
-                // received: <details.message>".
                 preview: Some(format!(
                     "{}: {message}",
                     pa_core::session_engine::agent_messaging::AGENT_MESSAGE_RECEIVED_PREVIEW_LABEL
                 )),
                 message: prompt,
                 custom_message: Some(custom_message),
-                // The agent-message marker: `agent_messages_clear` /
-                // `agent_messages_pause` remove exactly these items.
                 agent_message: Some(message.to_string()),
                 queue_key: None,
                 admission_id: None,

@@ -1,4 +1,3 @@
-//! Assert the actual provider context, without inference or a Python kernel.
 use super::*;
 use pa_agent::scripted::ScriptedProvider;
 
@@ -11,7 +10,6 @@ struct PromptCase {
 }
 
 async fn assert_prompt_case(case: PromptCase) {
-    // Both daemon workers and print sessions enter through create_session.
     for daemonless in [false, true] {
         let tmp = tempfile::tempdir().unwrap();
         let cwd = tmp.path().join("project");

@@ -1,8 +1,3 @@
-//! The stop/delete lifecycle cleanup: stopping or deleting a session must cancel its
-//! scheduled jobs so no schedule fire, wake pass, or goal continuation can revive it.
-//! Deliberate divergence from TS: the Rust port never wakes at all — a schedule fires
-//! only while its session is live; due jobs on not-running sessions report dormant.
-
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,14 +13,11 @@ use crate::scheduled_jobs::session_artifact_dir;
 use crate::session_store::{read_session_info, SessionFile};
 use crate::supervisor::Supervisor;
 
-/// One tree member of a stopped root: its durable session id and file.
 struct TreeMember {
     session_id: String,
     session_file: PathBuf,
 }
 
-/// The stopped root's session tree: the root file plus every descendant the ledger
-/// reaches from it (the ledger is the only topology store).
 fn session_tree(ledger: &RlmSpawnLedger, root_session_file: &Path) -> Vec<TreeMember> {
     let mut members = Vec::new();
     let root = canonical_session_path(root_session_file);
@@ -60,9 +52,6 @@ fn session_tree(ledger: &RlmSpawnLedger, root_session_file: &Path) -> Vec<TreeMe
     members
 }
 
-/// Cancel the stopped session tree's scheduled jobs: a member cancels by session file.
-/// A live worker covering any tree member owns its stores again, so the walk aborts on
-/// a coverage hit (`live_files`, collected before the walk).
 pub(crate) fn cancel_scheduled_jobs_for_tree(
     ledger: &RlmSpawnLedger,
     root_session_file: &Path,
@@ -119,8 +108,6 @@ fn cancel_scheduled_jobs_for_members(
     Ok(cancelled)
 }
 
-/// The killed session's `archived` state belt: when the worker died before its close
-/// wrote the state, the supervisor appends it here.
 pub(crate) fn ensure_archived_state(root_session_file: &Path) -> Result<()> {
     let path = canonical_session_path(root_session_file);
     if !path.is_file() {
@@ -138,9 +125,6 @@ pub(crate) fn ensure_archived_state(root_session_file: &Path) -> Result<()> {
     session.rewrite()
 }
 
-/// The finalize of a root-kill stop: the tree's scheduled jobs cancel durably
-/// and the root file carries the `archived` state. `live_files` is collected
-/// after the stopped worker left the registry.
 pub(crate) fn finalize_archived_stop(
     ledger: &RlmSpawnLedger,
     root_session_file: &Path,
@@ -152,8 +136,6 @@ pub(crate) fn finalize_archived_stop(
         Ok(count) => (count, None),
         Err(error) => (0, Some(error)),
     };
-    // A live worker covering the tree owns its stores again — including the session
-    // file's state — so the belt skips covered trees like the cancel does.
     let covered = members.iter().any(|member| {
         live_files.contains(
             &canonical_session_path(&member.session_file)
@@ -174,8 +156,6 @@ pub(crate) fn finalize_archived_stop(
 pub(crate) struct DeletedChild;
 
 impl Supervisor {
-    /// The registry's live coverage set: every resident worker's session file,
-    /// canonical, collected after the stopped worker left the registry.
     pub(crate) async fn live_session_files(self: &Arc<Self>) -> HashSet<String> {
         let mut live: HashSet<String> = HashSet::new();
         for resident in self.registry.list().await {
@@ -198,9 +178,6 @@ impl Supervisor {
         live
     }
 
-    /// TS `persistWorkerStopTombstone(worker, true)`: the root-kill stop's durable intent,
-    /// persisted BEFORE the worker is told — a mid-stop death adopts the tombstone
-    /// instead of relaunching the killed worker.
     pub(crate) async fn persist_stop_tombstone(
         self: &Arc<Self>,
         resident: &Arc<ResidentWorker>,
@@ -216,11 +193,6 @@ impl Supervisor {
         Ok(())
     }
 
-    /// TS `persistWorkerStopTombstone(worker, false)`: the per-session stop's durable
-    /// intent (the stopped session stays resumable); `archive_on_stop = false` routes boot
-    /// adoption to the graceful shutdown + schedule-cancel half, never the kill's cascade.
-    /// EXCEPT when the durable intent already exists: a re-write failure must not abort
-    /// the stop (the worker would run on its lease until the next boot).
     pub(crate) async fn persist_stop_tombstone_stop(
         self: &Arc<Self>,
         resident: &Arc<ResidentWorker>,
@@ -238,9 +210,6 @@ impl Supervisor {
             crate::descriptor::persist_worker(&resident.descriptor_path, &descriptor)
         {
             if old_stop_requested_at.is_none() {
-                // No durable intent anywhere: roll the in-memory mutation back (a later
-                // descriptor write must not carry a tombstone the rejected stop never
-                // durably set) and fail the stop.
                 descriptor.stop_requested_at = old_stop_requested_at;
                 descriptor.archive_on_stop = old_archive_on_stop;
                 return Err(error);
@@ -309,9 +278,6 @@ impl Supervisor {
         settled
     }
 
-    /// The tombstoned edges' child id at one session path (the adoption
-    /// finalize's ledger consult): `None` when nothing is tombstoned
-    /// there - a plain kill, an untouched subagent, a top-level session.
     async fn tombstoned_child_at(self: &Arc<Self>, session_file: &str) -> Option<String> {
         let ledger = self.rlm_spawn_ledger_for(None).await.ok()?;
         let path = crate::lease::canonical_session_path(Path::new(session_file));
@@ -325,9 +291,6 @@ impl Supervisor {
             .map(|edge| edge.child_id.clone())
     }
 
-    /// The ephemeral stop's schedule cancel: a client-owned worker's schedules die with
-    /// the registration. The stopping worker's own file is excluded from the live
-    /// coverage set (it is still in the registry at this point of the stop).
     pub(crate) async fn finalize_owned_stop(self: &Arc<Self>, resident: &Arc<ResidentWorker>) {
         let root_session_file = resident
             .descriptor
@@ -390,8 +353,6 @@ mod tests {
         }));
         let path = dir.join(session_file_name(session.session_id()));
         session.set_path(path.clone());
-        // The live state a fresh session carries (the worker's create
-        // appends it): the wake-scan gate requires it.
         let _ = session.append_session_state("active");
         session.rewrite().unwrap();
         (session.session_id().to_string(), path)

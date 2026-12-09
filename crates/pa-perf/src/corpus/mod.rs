@@ -1,7 +1,3 @@
-//! The deterministic corpus generator: one `generate` pass writes the full
-//! agent-state layout under an isolated `--out` dir and returns the manifest
-//! the bench harness needles read.
-
 pub(crate) mod artifacts;
 pub(crate) mod rows;
 
@@ -18,7 +14,6 @@ use crate::rng::Rng;
 use artifacts::SubagentTree;
 use rows::SessionSpec;
 
-/// The named corpus profiles (sizes overridable knob by knob).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Profile {
@@ -29,7 +24,6 @@ pub enum Profile {
 }
 
 impl Profile {
-    /// The profile's knob defaults.
     #[must_use]
     pub fn defaults(self) -> CorpusOptions {
         let (sessions, rows, child_rows, fanout, depth, tree_parents, wide, archive, cwd_files) =
@@ -59,8 +53,6 @@ impl Profile {
     }
 }
 
-/// Whether the warm-up pass runs the product's window-store open over the
-/// generated session files (writing their window-cache sidecars).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum CacheMode {
@@ -68,40 +60,25 @@ pub enum CacheMode {
     Warm,
 }
 
-/// Every corpus knob; all overridable from the CLI (README.md documents each).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CorpusOptions {
     pub profile: Profile,
     pub out: PathBuf,
     pub seed: u64,
-    /// Top-level sessions in the sessions dir.
     pub sessions: usize,
-    /// Rows per session (the huge session gets `huge_rows`).
     pub rows: usize,
-    /// Rows per subagent child session.
     pub child_rows: usize,
-    /// Rows of the one huge session (the open-session scenario's target).
     pub huge_rows: usize,
-    /// Subagent children per parent per level.
     pub fanout: usize,
-    /// Subagent tree depth (levels below the parent session).
     pub depth: u32,
-    /// How many sessions grow a subagent tree.
     pub tree_parents: usize,
-    /// One parent grows this many direct children (the operator's ~110-wide
-    /// real parent); 0 disables.
     pub wide_children: usize,
-    /// Sessions in sessions-archive/.
     pub archive: usize,
-    /// Files in the generated project dir (the sessions' cwd, the
-    /// @-completion walk's tree).
     pub cwd_files: usize,
-    /// Write the per-session artifact partitions.
     pub artifacts: bool,
     pub cache: CacheMode,
 }
 
-/// The session-name task bank (roster rows carry these as `session_info`).
 const TASKS: [&str; 16] = [
     "ship the bench harness",
     "review the corpus generator",
@@ -121,19 +98,10 @@ const TASKS: [&str; 16] = [
     "close the perf budget",
 ];
 
-/// A fixed generation base (unix ms): sessions spread back from it, so the
-/// tree is seed-deterministic — never wall-clock dependent. (The RLM ledger's
-/// own `at` stamps come from the product writer; see README's determinism
-/// note.)
 const BASE_MS: u64 = 1_790_000_000_000;
-/// The mtime step between sessions (roster order is mtime-desc; the
-/// spread is realism only).
 const MTIME_STEP_MS: u64 = 720_000;
-/// The header-timestamp hour step (a session's rows spread over an hour).
 const HOUR_MS: u64 = 3_600_000;
 
-/// The corpus manifest: what the bench reads (needles are DATA, never
-/// layout-position), and the file-set baseline the per-run restore uses.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Manifest {
     pub schema: u32,
@@ -141,13 +109,10 @@ pub struct Manifest {
     pub seed: u64,
     pub paths: ManifestPaths,
     pub counts: ManifestCounts,
-    /// Every generated file under the corpus root (the restore baseline:
-    /// the bench deletes anything else the product wrote between runs).
     pub files: Vec<String>,
     pub markers: ManifestMarkers,
 }
 
-/// The corpus's on-disk anchor paths (absolute, canonical).
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ManifestPaths {
     pub agent_dir: PathBuf,
@@ -167,22 +132,14 @@ pub struct ManifestCounts {
     pub cwd_files: usize,
 }
 
-/// The bench needles: marker strings and expected rendered counts, all
-/// recorded by the generator.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ManifestMarkers {
     pub huge: MarkerSession,
     pub switch_a: MarkerSession,
     pub switch_b: MarkerSession,
-    /// The corpus sessions the agents view lists as inactive (loaded under
-    /// the `Inactive (N)` heading or counted in its not-yet-loaded footer).
     pub roster_inactive: usize,
-    /// The session-switch search query (uniquely matches the switch-b row).
     pub switch_query: String,
-    /// The switch-b row's rendered name (the picker paints it fully on the
-    /// empty-picker -> hit transition; the echoed query does not contain it).
     pub switch_row: String,
-    /// The @-completion target file name under the project dir.
     pub at_file: String,
 }
 
@@ -193,7 +150,6 @@ pub struct MarkerSession {
     pub needle: String,
 }
 
-/// One marker session captured during generation.
 struct Marker {
     id: String,
     file: PathBuf,
@@ -209,9 +165,6 @@ impl Marker {
     }
 }
 
-/// Generate the corpus: the full agent-state tree under `options.out`,
-/// then the manifest at `corpus.json`.
-///
 /// # Errors
 ///
 /// Propagates filesystem, serialization, and ledger failures.
@@ -267,9 +220,6 @@ pub fn generate(options: &CorpusOptions) -> anyhow::Result<Manifest> {
                 Some("switch target a".to_string()),
                 Some(format!("corpus switch marker a {:x}", options.seed)),
             ),
-            // The `zq` token makes switch-b the agents-view search's ONLY
-            // possible hit: no generated text (names or messages) contains
-            // the letter z, so the query can never rank another row first.
             2 => (
                 options.rows,
                 Some("switch target zqmark".to_string()),
@@ -295,7 +245,6 @@ pub fn generate(options: &CorpusOptions) -> anyhow::Result<Manifest> {
                 marker: marker.clone(),
                 parent_session: None,
                 rlm_depth: Some(0),
-                // The huge session is the transcript-paging target.
                 ordinals: index == 0,
             },
             &mut rng,
@@ -326,8 +275,6 @@ pub fn generate(options: &CorpusOptions) -> anyhow::Result<Manifest> {
             artifacts::write_artifact_dir(&artifacts_root.join(&id), &id, &id, &mut rng)?;
         }
 
-        // Subagent trees: the first `tree_parents` sessions grow one; the
-        // first of those also grows the wide-children set.
         if index > 2 && index <= 2 + options.tree_parents {
             let tree = SubagentTree {
                 fanout: options.fanout,
@@ -366,7 +313,6 @@ pub fn generate(options: &CorpusOptions) -> anyhow::Result<Manifest> {
         }
     }
 
-    // Archived sessions: plain files in the archive dir (older mtimes).
     for index in 0..options.archive {
         let start = BASE_MS / 2 - index as u64 * HOUR_MS;
         let id = rows::session_id(&mut rng, start);
@@ -390,10 +336,6 @@ pub fn generate(options: &CorpusOptions) -> anyhow::Result<Manifest> {
         set_mtime(&file, start + HOUR_MS)?;
     }
 
-    // The warm-up pass: the product's own window-store open writes the
-    // window-cache sidecars (the info-cache sidecar has no product writer
-    // outside a worker lease release; the bench measures that warmth via
-    // the daemon's own process cache — see README).
     if options.cache == CacheMode::Warm {
         warm_sidecars(&sessions_dir, &archive_dir)?;
     }
@@ -441,8 +383,6 @@ pub fn generate(options: &CorpusOptions) -> anyhow::Result<Manifest> {
     Ok(manifest)
 }
 
-/// Replace only a prior corpus owned by this suite; arbitrary populated output
-/// remains an error. remove_dir_all does not follow nested directory symlinks.
 #[cfg(any(unix, test))]
 pub(crate) fn regenerate_for_suite(options: &CorpusOptions) -> anyhow::Result<Manifest> {
     anyhow::ensure!(
@@ -474,9 +414,7 @@ pub(crate) fn regenerate_for_suite(options: &CorpusOptions) -> anyhow::Result<Ma
     generate(options)
 }
 
-/// A one-child spawn through the product's ledger, then the recursion's row
-/// accounting.
-#[allow(clippy::too_many_arguments)] // the spawn inputs are the tree site's own facts
+#[allow(clippy::too_many_arguments)]
 fn spawn_and_count(
     ledger: &RlmSpawnLedger,
     artifacts_root: &Path,
@@ -501,8 +439,6 @@ fn marker_session(marker: Option<Marker>, needle: &str) -> anyhow::Result<Marker
     )
 }
 
-/// Deterministic project tree: five dirs, plain content files, plus the
-/// @-completion marker file the bench needles on.
 fn write_project(project: &Path, files: usize) -> anyhow::Result<String> {
     let dirs = ["src", "src/kernel", "tests", "docs", "scripts"];
     for dir in dirs {

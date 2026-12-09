@@ -1,6 +1,3 @@
-//! Codex WebSocket session state: connection cache, SSE-fallback pinning, debug stats, continuation
-//! bookkeeping, and idle expiry.
-
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -17,13 +14,10 @@ use crate::providers::openai_codex_responses::websocket::{
 pub use crate::providers::openai_codex_responses::websocket::WebSocketDebugStats;
 
 pub struct CachedConnection {
-    /// Command channel to the connection's worker task.
     pub worker: mpsc::Sender<WorkerCommand>,
     pub busy: bool,
     pub continuation: Option<ContinuationState>,
-    /// Generation counter for pending idle-expiry tasks.
     pub expiry_generation: u64,
-    /// Unique id of this connection (monotonic).
     pub connection_id: u64,
 }
 
@@ -61,7 +55,6 @@ pub fn record_websocket_sse_fallback(session_id: Option<&str>) {
     session_stats.websocket_fallback_active = Some(active);
 }
 
-/// Pins the session to SSE fallback and records the failure in the debug stats.
 pub fn record_websocket_failure(session_id: Option<&str>, error: &CodexStreamError) {
     let Some(session_id) = session_id else {
         return;
@@ -94,8 +87,6 @@ pub fn reset_debug_stats(session_id: Option<&str>) {
     }
 }
 
-/// Close the cached connection for one session or all of them; the agent layer calls it when a
-/// session ends (the TS registers a session resource cleanup).
 pub fn close_websocket_sessions(session_id: Option<&str>) {
     let Ok(mut state) = session_state().lock() else {
         return;
@@ -117,7 +108,6 @@ pub fn close_websocket_sessions(session_id: Option<&str>) {
     }
 }
 
-/// Record debug stats for a request (mirrors the stats block in `processWebSocketStream`).
 pub fn record_request_stats(
     session_id: &str,
     reused: bool,
@@ -159,7 +149,6 @@ pub fn record_request_stats(
     }
 }
 
-/// Close the cached connection after the TTL if it stayed idle.
 pub fn schedule_session_websocket_expiry(session_id: &str) {
     let Ok(mut state) = session_state().lock() else {
         return;
@@ -189,8 +178,6 @@ pub fn schedule_session_websocket_expiry(session_id: &str) {
     });
 }
 
-/// Take the continuation for `connection_id`, if one is anchored to it (part of
-/// `buildCachedWebSocketRequestBody` in the TS).
 pub fn take_continuation_for(session_id: &str, connection_id: u64) -> Option<ContinuationState> {
     session_state()
         .lock()
@@ -201,7 +188,6 @@ pub fn take_continuation_for(session_id: &str, connection_id: u64) -> Option<Con
         .and_then(|entry| entry.continuation.take())
 }
 
-/// Restore (or clear) the continuation after a failed continuation attempt.
 pub fn clear_continuation(session_id: &str, connection_id: u64) {
     let Ok(mut state) = session_state().lock() else {
         return;
@@ -223,8 +209,7 @@ mod tests {
         let session = format!("test-session-{}", std::process::id());
         reset_debug_stats(Some(&session));
         assert!(!is_websocket_sse_fallback_active(Some(&session)));
-        // Recording a fallback bump does not pin the session (only a transport failure does,
-        // matching the TS semantics).
+        // Recording a fallback bump does not pin the session (only a transport failure does).
         record_websocket_sse_fallback(Some(&session));
         assert!(!is_websocket_sse_fallback_active(Some(&session)));
         let stats = get_debug_stats(&session).expect("stats recorded");

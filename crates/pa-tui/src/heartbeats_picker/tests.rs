@@ -1,5 +1,3 @@
-//! The `/heartbeats` view's unit battery.
-
 use super::*;
 use crate::theme::{ColorMode, Theme};
 
@@ -118,7 +116,6 @@ fn the_list_renders_columned_rows_and_one_hint() {
         .expect("a column header row");
     assert!(header.contains("Label"));
     assert!(header.contains("Status"));
-    // The fixture's next run is long past, so the one-second floor renders ("1s").
     let row = text
         .iter()
         .find(|row| row.contains("every 10m"))
@@ -169,9 +166,6 @@ fn the_list_hint_drops_unbound_keys() {
     );
 }
 
-/// The table fills the full width of the TUI (the operator's 2026-09-24
-/// ruling): the selected row's wash spans the terminal width, the columns
-/// keep their content-hug geometry.
 #[test]
 fn the_table_fills_the_full_width() {
     let picker = HeartbeatsPicker::new(entries(), None, None, 24);
@@ -199,10 +193,6 @@ fn the_table_fills_the_full_width() {
     assert!(plain.iter().all(|span| span.style.bg.is_none()));
 }
 
-/// The selected row paints the ONE shared selection style (the operator's
-/// 2026-09-28 consistency rule): the same background as the agents view's
-/// and the shell view's selected rows — `Theme::selection_row_style`, not
-/// a per-surface copy.
 #[test]
 fn the_selected_row_paints_the_shared_selection_style() {
     let theme = theme();
@@ -223,9 +213,6 @@ fn the_selected_row_paints_the_shared_selection_style() {
     );
 }
 
-/// The shortcuts ride the pane's last rows with no rule below them (the
-/// operator's 2026-09-24 /model ruling): one blank line under the hint,
-/// never a `─` divider.
 #[test]
 fn the_footer_is_a_blank_below_the_shortcuts_never_a_rule() {
     let picker = HeartbeatsPicker::new(entries(), None, None, 24);
@@ -258,8 +245,6 @@ fn the_footer_is_a_blank_below_the_shortcuts_never_a_rule() {
     );
 }
 
-/// The next-run label is natural language, anchored on one fixed clock (the label's `now` comes
-/// from the same clock the wire timestamps parse with).
 #[test]
 fn the_next_run_label_is_natural_language() {
     let now = crate::agents_view_state::iso_to_unix_ms("2026-06-01T12:00:00.000Z")
@@ -268,7 +253,6 @@ fn the_next_run_label_is_natural_language() {
     assert_eq!(label("2026-06-01T12:00:45.000Z"), "45s");
     assert_eq!(label("2026-06-01T12:05:00.000Z"), "5m");
     assert_eq!(label("2026-06-01T22:00:00.000Z"), "10h");
-    // Unit boundaries round up into the next unit.
     assert_eq!(label("2026-06-01T12:00:59.500Z"), "1m");
     assert_eq!(label("2026-06-01T12:01:00.000Z"), "1m");
     assert_eq!(label("2026-06-01T13:00:00.000Z"), "1h");
@@ -279,9 +263,6 @@ fn the_next_run_label_is_natural_language() {
     assert_eq!(label("soon-ish"), "soon-ish");
 }
 
-/// The interval column renders the human-readable form (the operator's
-/// 2026-09-24 ruling: "cron format is not human readable"); the drill-in's
-/// pairs keep the raw cron reachable beside it.
 #[test]
 fn the_interval_column_is_human_readable() {
     assert_eq!(human_schedule("*/2 * * * *"), "every 2 minutes");
@@ -296,8 +277,6 @@ fn the_interval_column_is_human_readable() {
     assert_eq!(human_schedule("*/2 9-17 * * 1-5"), "*/2 9-17 * * 1-5");
     assert_eq!(human_schedule("every 10m"), "every 10m");
     assert_eq!(human_schedule("0 9 * * 8"), "0 9 * * 8");
-    // Star-only fields read as every-minute; whitespace-padded passthroughs trim (never render
-    // twice).
     assert_eq!(human_schedule("* * * * *"), "every minute");
     assert_eq!(human_schedule(" every 10m "), "every 10m");
 
@@ -522,8 +501,6 @@ fn short_viewports_never_clip_the_panes() {
             "the hint survives a {viewport_rows}-row viewport"
         );
     }
-    // The fixed rows (name, schedule, the two action rows, the hint) always render; the prompt and
-    // pairs give way.
     let mut picker = HeartbeatsPicker::new(entries(), None, None, 12);
     picker.handle_key("enter", &kb());
     let frame = picker.render(&theme(), 70, &kb());
@@ -539,8 +516,6 @@ fn a_long_prompt_clips_with_a_marker() {
         .map(|n| format!("word-{n:02}"))
         .collect::<Vec<_>>()
         .join(" ");
-    // The schedule pair (item 3) rides the block too, so the prompt needs one more row than the
-    // fixture budgeted.
     let mut picker = HeartbeatsPicker::new(catalog, None, None, 23);
     picker.handle_key("enter", &kb());
     let frame = picker.render(&theme(), 70, &kb());
@@ -570,8 +545,6 @@ fn a_missing_next_run_keeps_the_columns_aligned() {
         .iter()
         .find(|row| row.contains("Interval") && row.contains("Next run"))
         .expect("the header");
-    // The display column is a CHAR offset (the glyphs before the status cell are multi-byte UTF-8;
-    // a byte offset would misalign).
     let column_of =
         |text: &str, needle: &str| text.find(needle).map(|byte| text[..byte].chars().count());
     let (Some(h), Some(r)) = (column_of(header, "Status"), column_of(row, "\u{25d0}")) else {
@@ -635,8 +608,6 @@ fn a_one_row_prompt_budget_renders_the_first_line() {
         .map(|n| format!("word-{n:02}"))
         .collect::<Vec<_>>()
         .join(" ");
-    // The schedule pair (item 3) rides the block too, so the one-row prompt budget needs one more
-    // viewport row.
     let mut picker = HeartbeatsPicker::new(catalog, None, None, 20);
     picker.handle_key("enter", &kb());
     let frame = picker.render(&theme(), 70, &kb());
@@ -649,9 +620,6 @@ fn a_one_row_prompt_budget_renders_the_first_line() {
     );
 }
 
-/// The scroll-indicator row is reserved exactly once: a scrolling viewport
-/// uses every row it can hold (the frame constant excludes the conditional
-/// indicator; `menu_list_layout` reserves it).
 #[test]
 fn a_scrolling_viewport_uses_every_row() {
     let mut catalog = entries();
@@ -728,8 +696,6 @@ fn an_escape_sequence_in_the_prompt_never_reaches_the_terminal() {
     assert!(joined.contains("red"), "the visible text stays");
 }
 
-/// Daemon-supplied catalog fields render inert: an ANSI/OSC sequence in a schedule, status, or
-/// session label never reaches the terminal.
 #[test]
 fn catalog_control_sequences_scrub_at_the_parse_boundary() {
     let data = serde_json::json!({
@@ -792,8 +758,6 @@ fn timestamps_cut_to_minutes_and_whitespace_collapses() {
     assert_eq!(single_line("a  \n b\t c "), "a b c");
 }
 
-/// The dock's heartbeats row: paused heartbeats never list, and the active ones read
-/// `<countdown> <label>`, soonest next fire first.
 #[test]
 fn the_dock_heartbeat_items_list_active_heartbeats_by_next_fire() {
     let now = crate::agents_view_state::iso_to_unix_ms("2026-01-01T00:00:00.000Z").unwrap() as u64;

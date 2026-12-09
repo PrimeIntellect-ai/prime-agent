@@ -1,6 +1,3 @@
-//! Supervisor wire-shape tests for the protocol-breadth waves b6-b9 (roadmap
-//! item 7): every new command rides the real supervisor + worker over the
-//! socket and answers the exact TS wire shape (success and error paths).
 #![cfg(unix)]
 
 #[path = "support/daemon_socket.rs"]
@@ -28,7 +25,6 @@ impl Drop for Daemon {
     }
 }
 
-// The timeout panic path cannot wait on the child; the test process exits and reaps it.
 #[allow(clippy::zombie_processes)]
 fn spawn_daemon(socket: &std::path::Path, agent_dir: &std::path::Path) -> Daemon {
     let binary = env!("CARGO_BIN_EXE_pa-daemon");
@@ -40,9 +36,6 @@ fn spawn_daemon(socket: &std::path::Path, agent_dir: &std::path::Path) -> Daemon
         .arg(agent_dir)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        // A supervisor killed at teardown must not leak its session workers: the worker's
-        // supervisor-lost exit (TS `exitIfSupervisorOrphanedForTooLong`) runs on this short
-        // window, not the 5-minute default.
         .env(
             pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
             "15000",
@@ -134,8 +127,6 @@ impl Client {
         }
     }
 
-    /// Read until the response for `id`, buffering the outbound lines seen first:
-    /// the daemon emits events before the command reply (TS order).
     fn read_response_and_lines(
         &mut self,
         id: &str,
@@ -155,8 +146,6 @@ impl Client {
         }
     }
 
-    /// The first buffered-or-live outbound line of `line_type`; other types stay buffered or are
-    /// skipped.
     fn next_line_of_type(
         &mut self,
         lines: &mut std::collections::VecDeque<serde_json::Value>,
@@ -191,8 +180,6 @@ impl Client {
     }
 }
 
-/// The wave tests spawn real process trees; one daemon tree runs at a time
-/// (a binary's tests otherwise race each other's startup windows).
 static SERIAL: Mutex<()> = Mutex::new(());
 
 fn serial_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -202,7 +189,6 @@ fn serial_lock() -> std::sync::MutexGuard<'static, ()> {
     }
 }
 
-/// Create one scripted session; returns (daemon, client, session id, socket path).
 fn scripted_session(
     dir: &std::path::Path,
     agent_dir: &std::path::Path,
@@ -349,8 +335,6 @@ fn wave_b7_agent_messages_wire_shapes() {
         );
         let response = client.read_response("c1");
         assert_eq!(response["success"], true, "{response}");
-        // The delivered message already started its turn (the session was idle), so
-        // nothing is queued to clear — TS clears queued agent messages only.
         assert_eq!(response["data"], json!({ "steering": [], "followUp": [] }));
     }
 }
@@ -404,7 +388,6 @@ fn wave_b8_session_input_pause_wire_shapes() {
     assert_eq!(response["success"], false, "{response}");
     assert_eq!(response["error"], "Unknown active session: bogus-1");
 
-    // Acquire answers `{ pauseId }`; the identical lease deduplicates to the same pause id.
     client.send_command(
         "pa-1",
         &json!({ "type": "acquire_session_input_pause", "activeSessionId": session_id, "leaseKey": "lease-a" }),
@@ -458,8 +441,6 @@ fn wave_b8_held_pause_gates_queued_input() {
     let agent_dir = dir.path().join("agent");
     std::fs::create_dir_all(&agent_dir).expect("agent dir");
 
-    // A scripted session with one slow reply: the first turn stays busy so a queued steer stays
-    // queued.
     let socket = dir.path().join("daemon2.sock");
     let daemon = spawn_daemon(&socket, &agent_dir);
     let _ = &daemon;
@@ -505,8 +486,6 @@ fn wave_b8_held_pause_gates_queued_input() {
     let response = client.read_response("s-1");
     assert_eq!(response["success"], true, "{response}");
 
-    // Acquire the pause while the turn runs; the queued steer must not start:
-    // after the first turn settles, the queue keeps one item.
     client.send_command(
         "pa-1",
         &json!({ "type": "acquire_session_input_pause", "activeSessionId": session_id, "leaseKey": "gate" }),
@@ -518,8 +497,6 @@ fn wave_b8_held_pause_gates_queued_input() {
         .expect("pause id")
         .to_string();
 
-    // Wait out the first turn (`wait_for_idle` would block by design on a
-    // paused queue), then check the queue still holds the item.
     std::thread::sleep(Duration::from_millis(700));
     client.send_command(
         "q-1",
@@ -563,8 +540,6 @@ fn disconnect_mid_write_releases_the_held_input_pause() {
     let agent_dir = dir.path().join("agent");
     std::fs::create_dir_all(&agent_dir).expect("agent dir");
 
-    // A scripted session whose first reply is slow: the turn stays busy while
-    // client A queues a prompt, holds the input pause, and half-closes.
     let socket = dir.path().join("gate.sock");
     let _daemon = spawn_daemon(&socket, &agent_dir);
     let (mut client, _hello) = Client::connect(&socket);
@@ -598,8 +573,6 @@ fn disconnect_mid_write_releases_the_held_input_pause() {
         .expect("session id")
         .to_string();
 
-    // Client A subscribes (attach), starts the slow turn, queues an admitted
-    // prompt_and_wait behind it, and holds the input-pause lease.
     let (mut a, _hello) = Client::connect(&socket);
     a.send_command(
         "at-1",
@@ -622,16 +595,10 @@ fn disconnect_mid_write_releases_the_held_input_pause() {
     let response = a.read_response("pa-1");
     assert_eq!(response["success"], true, "{response}");
 
-    // A half-closes its read side but keeps the write half open: the
-    // supervisor's read arm never sees EOF, while every later write to A
-    // fails (EPIPE).
     a.writer
         .shutdown(std::net::Shutdown::Read)
         .expect("half-close the read side");
 
-    // Client B's prompt queues behind the busy turn; its enqueue publishes a
-    // session action update to the attached A, and that write fails - the
-    // disconnect-under-write path whose cleanup must release A's pause.
     let (mut b, _hello) = Client::connect(&socket);
     b.send_command(
         "p-3",
@@ -640,9 +607,6 @@ fn disconnect_mid_write_releases_the_held_input_pause() {
     let response = b.read_response("p-3");
     assert_eq!(response["success"], true, "{response}");
 
-    // The idle wait returns once the session is quiescent; the pause-held
-    // queue admits again only if A's disconnect ran its cleanup. The queue
-    // read then proves B's queued prompt ran instead of staying held.
     b.send_command(
         "w-1",
         &json!({ "type": "wait_for_idle", "activeSessionId": session_id }),
@@ -762,8 +726,6 @@ fn wave_b9_prompt_admission_wire_shapes() {
     let agent_dir = dir.path().join("agent");
     std::fs::create_dir_all(&agent_dir).expect("agent dir");
 
-    // A slow scripted session: the first turn stays busy so an admitted prompt queues behind it
-    // (the deterministic cancel window).
     let socket = dir.path().join("adm.sock");
     let _daemon = spawn_daemon(&socket, &agent_dir);
     let (mut client, _hello) = Client::connect(&socket);
@@ -817,30 +779,19 @@ fn wave_b9_prompt_admission_wire_shapes() {
         &json!({ "type": "prompt", "activeSessionId": session_id, "message": "go" }),
     );
     let _ = client.read_response("p-1");
-    // `prompt_and_wait` keeps its admission open for the whole turn (the route deletes
-    // it when the turn settles), so the queued admitted prompt is in its cancel window.
     client.send_command(
         "p-2",
         &json!({ "type": "prompt_and_wait", "activeSessionId": session_id, "message": "queued behind", "admissionId": "adm-1" }),
     );
-    // Wait deterministically until the worker commits `p-2` into its queue so
-    // `cancel_prompt_admission` neither races before worker admission nor runs
-    // after `p-1` + `p-2` already settled under CI load.
     wait_for_queued_prompt(&mut client, &session_id);
 
-    // The queued prompt committed at admission: cancelOwned withdraws
-    // that item without aborting the unrelated slow turn.
     client.send_command(
         "c-1",
         &json!({ "type": "cancel_prompt_admission", "activeSessionId": session_id, "admissionId": "adm-1", "cancelOwned": true }),
     );
-    // The cancelled wait's failure response may land before the cancel's own response
-    // (the dropped queue item settles the wait), so the read buffers instead of dropping.
     let (response, mut lines) = client.read_response_and_lines("c-1");
     assert_eq!(response["success"], true, "{response}");
     assert_eq!(response["data"], json!({ "status": "owned" }));
-    // The cancelled prompt_and_wait fails its wait (the dropped queue item
-    // never completes).
     let response = match lines
         .iter()
         .position(|line| line.get("id").and_then(|v| v.as_str()) == Some("p-2"))
@@ -864,8 +815,6 @@ fn wave_b9_prompt_admission_wire_shapes() {
     assert_eq!(response["data"]["steering"], json!([]), "{response}");
     assert_eq!(response["data"]["followUp"], json!([]), "{response}");
 
-    // A non-wait prompt's public admission ends when its success response
-    // lands, even if its queued turn has not run yet (TS prompt lifetime).
     client.send_command(
         "p-3",
         &json!({ "type": "prompt", "activeSessionId": session_id, "message": "non-wait", "admissionId": "adm-3" }),
@@ -879,7 +828,6 @@ fn wave_b9_prompt_admission_wire_shapes() {
     let response = client.read_response("c-3");
     assert_eq!(response["data"], json!({ "status": "unknown" }));
 
-    // A cancel for a fresh id answers `unknown` (nothing registered).
     client.send_command(
         "c-2",
         &json!({ "type": "cancel_prompt_admission", "activeSessionId": session_id, "admissionId": "adm-2" }),
@@ -948,8 +896,6 @@ fn wave_b9_owned_session_lifecycle_wire_shapes() {
     assert_eq!(response["success"], true, "{response}");
     assert!(response["data"]["id"].is_string(), "{response}");
 
-    // retry_worker on the live session answers the summary (the audit's fix: the supervisor arm,
-    // not the worker route).
     client.send_command(
         "rt-1",
         &json!({ "type": "retry_worker", "activeSessionId": session_id }),

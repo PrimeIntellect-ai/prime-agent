@@ -1,11 +1,5 @@
-// Pedantic-gate dispositions: the flow is intentionally linear and its async test future is
-// stack-resident by shape.
 #![allow(clippy::large_futures, clippy::too_many_lines)]
 #![cfg(unix)]
-
-//! E2E verifier for the dock after a session stop: a chat attached to a live session whose kernel
-//! runs a shell drops the shell from its dock when the daemon stops the session, instead of
-//! keeping the dead kernel's last list.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -32,8 +26,6 @@ impl Drop for Supervisor {
     }
 }
 
-/// The kernel Python with prime-agent-runtime installed (`PA_E2E_KERNEL_PYTHON`, else the
-/// product's kernel-venv layout). A missing kernel fails loudly: the shell needs a real kernel.
 fn kernel_python() -> PathBuf {
     let python = std::env::var_os("PA_E2E_KERNEL_PYTHON").map_or_else(
         || {
@@ -86,7 +78,6 @@ fn spawn_supervisor(dir: &Path) -> Supervisor {
     Supervisor { child, socket }
 }
 
-/// One command over a fresh connection; the answer is the response carrying the command's id.
 fn ask(socket: &Path, command: &Value) -> Option<Value> {
     let stream = UnixStream::connect(socket).ok()?;
     let mut writer = stream.try_clone().ok()?;
@@ -125,8 +116,6 @@ fn ask_ok(socket: &Path, command: &Value) -> Value {
     response
 }
 
-/// A live session whose kernel runs `cell` on its second turn (the first turn persists the
-/// session); returns its active session id.
 fn session_running(socket: &Path, dir: &Path, cell: &str) -> String {
     let script = dir.join("faux.json");
     std::fs::write(

@@ -1,8 +1,3 @@
-//! Compat regressions (spec §5.2) over the generic `CatalogCache` and a
-//! scripted local HTTP server: fake future versions keep last-good
-//! silently, malformed entries skip, failures keep state unchanged,
-//! hourly gating + coalescing hold, and scopes isolate accounts.
-
 mod common;
 
 use std::path::PathBuf;
@@ -14,8 +9,6 @@ use pa_models::pinning::{parse_provider_model_catalog, PinnedTemplates};
 use pa_models::prime_inference::{PrimeInferenceCatalog, PrimeInferenceCredentials};
 use serde_json::{json, Value};
 
-/// A cache over the models catalog parse pipeline (the same closure
-/// `ModelCatalog` installs in production), aimed at the mock server.
 fn models_cache(
     dir: &std::path::Path,
     url: impl AsRef<str>,
@@ -589,8 +582,6 @@ async fn mid_session_refresh_never_retargets() {
     assert_eq!(active.api, "anthropic-messages");
 }
 
-/// Fire-and-forget safety: a caller that drops its `refresh` mid-fetch
-/// must not poison the coalescing gate.
 #[tokio::test]
 async fn a_dropped_refresh_resolves_the_gate_and_the_next_refresh_starts_fresh() {
     let dir = tempfile::tempdir().unwrap();
@@ -604,10 +595,6 @@ async fn a_dropped_refresh_resolves_the_gate_and_the_next_refresh_starts_fresh()
     .await;
     let cache = Arc::new(models_cache(dir.path(), server.url("/catalog")));
 
-    // A coalesced waiter joins the dropped driver: it must wake with a
-    // failed refresh (None), never hang on the abandoned gate. The driver
-    // drops once the server holds its fetch; the 2s bound fails the test
-    // instead of wedging it.
     let dropped = async {
         tokio::select! {
             _ = cache.refresh(
@@ -658,9 +645,6 @@ async fn a_dropped_refresh_resolves_the_gate_and_the_next_refresh_starts_fresh()
     );
 }
 
-/// The first tokio tick fires immediately (a supervisor boot warms the
-/// caches without waiting an hour) and the tick's fetch arms the hourly
-/// gate, so an immediate second attempt stays inside the window.
 #[tokio::test]
 async fn the_hourly_loop_refreshes_through_the_credentials_closure() {
     let dir = tempfile::tempdir().unwrap();
@@ -722,9 +706,6 @@ async fn the_hourly_loop_refreshes_through_the_credentials_closure() {
         pi_fetch.contains("x-prime-team-id: team-hourly"),
         "{pi_fetch}"
     );
-    // The hourly gate: an immediate second attempt serves the cached
-    // snapshot with no fetch (the awaited call is the gate's own path, so
-    // the count is settled at the assert, not raced).
     let gated = catalog.refresh(false).await;
     assert!(gated.is_some_and(|models| { models.iter().any(|model| model.id == "hourly-model") }));
     assert_eq!(server.request_count(), 2, "one fetch per layer per window");
@@ -1068,13 +1049,10 @@ async fn force_refresh_report_bypasses_ttl_and_reports_offline_fallback() {
     let pi_with = pi_reload_payload;
 
     let server = common::MockServer::start(vec![
-        // Initial warm-up
         common::ok_json(catalog_json(&["provider-v1"]), None),
         common::ok_json(pi_with(Some("live/initial-marker")), None),
-        // Forced refresh within TTL publishes new models on both layers
         common::ok_json(catalog_json(&["provider-v2"]), None),
         common::ok_json(pi_with(Some("z-ai/glm-5.4")), None),
-        // Offline / server error on subsequent forced refresh
         common::status(503, "Service Unavailable"),
         common::status(503, "Service Unavailable"),
     ])
@@ -1091,7 +1069,6 @@ async fn force_refresh_report_bypasses_ttl_and_reports_offline_fallback() {
         team_id: Some("team-reload".into()),
     };
 
-    // Initial warm-up
     let warm = catalog
         .refresh_with_credentials_report(pa_models::RefreshTrigger::Startup, Some(&credentials))
         .await;
@@ -1099,14 +1076,12 @@ async fn force_refresh_report_bypasses_ttl_and_reports_offline_fallback() {
     assert!(warm.warning_note().is_none());
     assert_eq!(server.request_count(), 2);
 
-    // Non-forced refresh inside the 1-hour TTL is gated (no network requests).
     let gated = catalog
         .refresh_with_credentials_report(pa_models::RefreshTrigger::PickerOpen, Some(&credentials))
         .await;
     assert!(gated.is_ok());
     assert_eq!(server.request_count(), 2, "gated refresh must not fetch");
 
-    // Forced refresh bypasses the 1-hour TTL and picks up newly published models.
     let forced = catalog
         .refresh_with_credentials_report(pa_models::RefreshTrigger::Reload, Some(&credentials))
         .await;
@@ -1117,7 +1092,6 @@ async fn force_refresh_report_bypasses_ttl_and_reports_offline_fallback() {
     assert!(resolved.iter().any(|m| m.id == "provider-v2"));
     assert!(resolved.iter().any(|m| m.id == "z-ai/glm-5.4"));
 
-    // Forced refresh when upstream fails keeps last-good snapshots and reports a warning.
     let failed = catalog
         .refresh_with_credentials_report(pa_models::RefreshTrigger::Reload, Some(&credentials))
         .await;
@@ -1178,7 +1152,6 @@ async fn reload_401_clears_cached_prime_inference_and_warns_accurately() {
         .iter()
         .any(|m| m.id == "internal/revoked-route"));
 
-    // 401 clears the credential-scoped Prime Inference cache and must not claim it was kept.
     let revoked = catalog
         .refresh_with_credentials_report(pa_models::RefreshTrigger::Reload, Some(&credentials))
         .await;
@@ -1204,7 +1177,6 @@ async fn reload_401_clears_cached_prime_inference_and_warns_accurately() {
         .iter()
         .any(|m| m.id == "internal/revoked-route"));
 
-    // Repeating reload while still 401 has no cached PI snapshot left to clear.
     let still_revoked = catalog
         .refresh_with_credentials_report(pa_models::RefreshTrigger::Reload, Some(&credentials))
         .await;

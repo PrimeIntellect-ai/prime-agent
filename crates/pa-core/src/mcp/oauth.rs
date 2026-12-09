@@ -1,9 +1,3 @@
-//! The interactive MCP OAuth login flow and its refresh path.
-//!
-//! One login: discover the server's OAuth metadata, register (or take) a
-//! client, run the PKCE flow against a local callback server while racing a
-//! manual paste, and hand back endpoint-bound credentials.
-
 use std::future::Future;
 use std::pin::Pin;
 
@@ -21,54 +15,34 @@ use super::oauth_discovery::{
 use super::oauth_http::OAuthHttp;
 use url::Url;
 
-/// One MCP server's OAuth setup: builtin catalog entries and `--oauth`
-/// user servers both reduce to this.
 #[derive(Debug, Clone, PartialEq)]
 pub struct McpOAuthConfig {
-    /// MCP server name; the credential lands under `mcp:<server>`.
     pub server: String,
-    /// Human-readable label for progress and error messages.
     pub label: String,
-    /// The MCP resource URL discovery starts from.
     pub url: String,
-    /// Pre-registered client id (servers without dynamic registration).
     pub client_id: Option<String>,
-    /// Fixed loopback port registered for a public client; otherwise use the DCR port range.
     pub callback_port: Option<u16>,
-    /// Secret of a pre-registered confidential client, sent as `client_secret_post`.
     pub client_secret: Option<String>,
-    /// Requested scopes; defaults to the server's advertised scopes.
     pub scopes: Option<String>,
 }
 
-/// The interactive surface a login drives (the TS `OAuthLoginCallbacks`).
 pub trait McpLoginUi: Send + Sync {
-    /// Narration for slow steps (discovery, registration, exchange).
     fn on_progress(&self, message: &str);
-    /// The authorization URL to open in a browser, plus instructions.
     fn on_auth(&self, url: &str, instructions: &str);
-    /// Ask the user for one line of input (the callback fallback when no
-    /// manual-paste surface exists). An error means the login was cancelled.
     fn on_prompt(
         &self,
         message: &str,
         placeholder: &str,
     ) -> Pin<Box<dyn Future<Output = Result<String>> + Send>>;
-    /// The manual-paste channel racing the browser callback: `None` when
-    /// the surface offers none. Resolving `None` cancels the paste.
     fn on_manual_code_input(&self) -> Option<Pin<Box<dyn Future<Output = Option<String>> + Send>>>;
 }
 
-/// Wall-clock milliseconds since the epoch (the `expires` convention).
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(i64::MAX, |elapsed| elapsed.as_millis() as i64)
 }
 
-/// The audience binding a login persists with the credential (the TS
-/// `Discovery` trio): the declared resource, the PRM-selected issuer, and
-/// how the resource associates with the configured endpoint.
 #[derive(Debug, Clone, Default)]
 struct ResourceBinding {
     resource: Option<String>,
@@ -76,8 +50,7 @@ struct ResourceBinding {
     audience_mode: Option<String>,
 }
 
-/// Build the credential the flow persists. A missing `expires_in` defaults to one hour; some
-/// servers omit `refresh_token`, so the prior one is kept.
+// Some servers omit `refresh_token`; the prior one is kept. A missing `expires_in` defaults to one hour.
 fn to_credentials(
     token: TokenResponse,
     token_endpoint: &str,
@@ -116,8 +89,6 @@ fn to_credentials(
     }
 }
 
-/// The authorization URL a login opens: the PKCE challenge, the CSRF state,
-/// the callback redirect, the scopes, and the resource indicator.
 fn authorization_url(endpoint: &str, params: &[(String, String)]) -> Result<String> {
     let mut url = Url::parse(endpoint).map_err(|_| anyhow!("Authorization endpoint is invalid"))?;
     for (name, value) in params {
@@ -126,18 +97,12 @@ fn authorization_url(endpoint: &str, params: &[(String, String)]) -> Result<Stri
     Ok(url.to_string())
 }
 
-/// What one manual paste settled into.
 enum ManualOutcome {
-    /// A valid pasted redirect.
     Code(CallbackCode),
-    /// The paste surface cancelled without usable input.
     Cancelled,
-    /// A real paste failed validation (bad state, no code).
     Failed(anyhow::Error),
 }
 
-/// Run one interactive login; the returned credential is ready to persist under `mcp:<server>`.
-///
 /// # Errors
 ///
 /// Returns an error when discovery, registration, the callback server, the
@@ -157,8 +122,6 @@ pub async fn mcp_login(
             .unwrap_or(discovery.metadata.issuer.as_str())
     ));
 
-    // SEP-835: configured scopes, then the protected-resource metadata's
-    // scopes; never a blind AS-wide join.
     let scope = config
         .scopes
         .clone()
@@ -193,8 +156,6 @@ pub async fn mcp_login(
     };
 
     let (verifier, challenge) = generate_pkce();
-    // `state` is independent of the PKCE verifier: the verifier is the
-    // token-exchange secret, `state` is echoed on the redirect URL.
     let state = random_state();
     let callback = CallbackServer::start(&config.label, config.callback_port).await?;
     let redirect_uri = callback.redirect_uri();
@@ -224,12 +185,7 @@ pub async fn mcp_login(
          final redirect URL here.",
     );
 
-    // Race the local callback server against a manual paste. A real paste cancels the callback
-    // waiter; manual cancellation settles it after a short grace so an in-flight browser redirect
-    // can win first.
     let mut manual_input = ui.on_manual_code_input().map(|manual| {
-        // Keep this future inside the login: a detached task could retain the callback
-        // server after the user cancelled the parent login.
         let callback = &callback;
         let state = state.clone();
         Box::pin(async move {
@@ -244,8 +200,6 @@ pub async fn mcp_login(
                     ManualOutcome::Code(CallbackCode { code, state })
                 }
                 Err(error) => {
-                    // A validation error on a real paste is a genuine failure the caller surfaces;
-                    // a cancelled surface is not.
                     let genuine = error.to_string().contains("state mismatch")
                         || error.to_string().contains("authorization code");
                     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -278,8 +232,6 @@ pub async fn mcp_login(
                 ManualOutcome::Failed(error) => manual_error = Some(error),
             }
         } else {
-            // No paste surface: a blocking prompt is the fallback once the
-            // callback has settled without a redirect.
             let input = ui
                 .on_prompt(
                     "Paste the authorization code or full redirect URL:",
@@ -331,9 +283,6 @@ pub async fn mcp_login(
     ))
 }
 
-/// Refresh stored credentials. Every binding the login established must
-/// still hold; anything drifted requires a fresh login.
-///
 /// # Errors
 ///
 /// Returns an error when the stored credential is not OAuth, is no longer
@@ -378,10 +327,6 @@ pub async fn mcp_refresh_token(
     let endpoint_url = validated_https_url(&config.url, "MCP endpoint")?;
     let configured_resource = canonical_resource(&endpoint_url);
     if let Some(stored_resource) = resource {
-        // Audience-aware binding (TS parity): exact grants (and legacy
-        // grants, which were only ever issued under exact matching) pin to
-        // the canonical endpoint; origin-mode grants pin to the endpoint's
-        // exact origin. Anything else fails closed.
         let stored_audience = canonical_resource(&validated_https_url(
             stored_resource,
             "Stored resource audience",
@@ -408,8 +353,6 @@ pub async fn mcp_refresh_token(
             config.server
         ),
     }
-    // Stored audience modes are JSON-sourced; unknown values require
-    // re-login.
     if resource.is_some()
         && audience_mode.is_some()
         && audience_mode.as_deref() != Some("exact")
@@ -422,9 +365,6 @@ pub async fn mcp_refresh_token(
             config.server
         );
     }
-    // Legacy credentials predate audience modes: they were only ever
-    // issued under exact resource matching, so only "exact" re-discovery
-    // may serve them.
     let legacy_audience = resource.is_some() && audience_mode.is_none();
     if let Some(issuer) = issuer {
         validated_https_url(issuer, "Stored authorization server issuer")?;
@@ -534,8 +474,6 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Mutex;
 
-    /// A scripted transport: url -> response. Unknown urls fail the
-    /// request (the TS suite throws on unexpected fetches).
     struct ScriptedHttp {
         responses: HashMap<String, OAuthHttpResponse>,
         seen: Mutex<Vec<(String, Option<String>)>>,
@@ -590,8 +528,6 @@ mod tests {
         body.to_string()
     }
 
-    /// A login UI with a manual-paste surface: the paste is derived from the authorization URL the
-    /// way a user would, or a fixed input when set.
     struct TestUi {
         auth_url: Mutex<String>,
         manual: Mutex<Option<String>>,
@@ -632,8 +568,6 @@ mod tests {
         fn on_manual_code_input(
             &self,
         ) -> Option<Pin<Box<dyn Future<Output = Option<String>> + Send>>> {
-            // The paste surface exists once a login is live (the surface
-            // resolves from the authorization URL like a user would).
             let ui = std::sync::Arc::clone(self);
             Some(Box::pin(async move {
                 if let Some(input) = ui.manual.lock().unwrap().take() {
@@ -800,8 +734,6 @@ mod tests {
             None,
             Some("http://localhost/callback?code=paste&state=wrong".to_string()),
         ] {
-            // Every schedule must succeed; repetition exercises select's fair branch ordering,
-            // rather than retrying a failed login until it happens to succeed.
             for _ in 0..32 {
                 let reservation = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
                 let port = reservation.local_addr().unwrap().port();
@@ -829,8 +761,6 @@ mod tests {
                     .await
                     .unwrap();
                 assert_eq!(response.status(), reqwest::StatusCode::OK);
-                // Both the browser result and the expired paste grace are now ready before
-                // the login future is polled again; no wall-clock sleeps or timing guesses.
                 tokio::time::advance(Duration::from_secs(1)).await;
                 login
                     .await
@@ -843,8 +773,6 @@ mod tests {
         }
     }
 
-    /// The full Plane-style login through a manual paste: PRM, issuer
-    /// metadata, DCR, and the token endpoint.
     #[tokio::test]
     async fn discovers_protected_resource_metadata_and_external_issuer() {
         let http = ScriptedHttp::new(vec![
@@ -904,7 +832,6 @@ mod tests {
             }
             other => panic!("oauth credential expected, got {other:?}"),
         }
-        // The registration request carried the resolved scope.
         let registration_request = http
             .seen
             .lock()
@@ -919,8 +846,6 @@ mod tests {
             registration_body.get("scope").and_then(|v| v.as_str()),
             Some("read write")
         );
-        // The authorization URL carries the client, the resource, and the
-        // server's advertised scopes.
         let auth_url = Url::parse(&ui.auth_url.lock().unwrap()).unwrap();
         let param = |name: &str| {
             auth_url
@@ -932,7 +857,6 @@ mod tests {
         assert_eq!(param("resource").as_deref(), Some(RESOURCE));
         assert_eq!(param("scope").as_deref(), Some("read write"));
         assert_eq!(param("code_challenge_method").as_deref(), Some("S256"));
-        // The token request carried the resource indicator.
         let token_request = http
             .seen
             .lock()
@@ -992,10 +916,8 @@ mod tests {
             }
             other => panic!("oauth credential expected, got {other:?}"),
         }
-        // No resource parameter on the authorization URL.
         let auth_url = Url::parse(&ui.auth_url.lock().unwrap()).unwrap();
         assert!(!auth_url.query_pairs().any(|(key, _)| key == "resource"));
-        // The root PRM location is never probed for a pathful resource.
         let urls: Vec<String> = http
             .seen
             .lock()
@@ -1060,7 +982,6 @@ mod tests {
             }
             other => panic!("oauth credential expected, got {other:?}"),
         }
-        // The derived PRM URL was never fetched.
         let urls: Vec<String> = http
             .seen
             .lock()
@@ -1132,7 +1053,6 @@ mod tests {
         assert!(error.contains("issuer does not exactly match"), "{error}");
     }
 
-    /// Pathful OIDC metadata when RFC 8414 serves a non-metadata document.
     #[tokio::test]
     async fn pathful_oidc_fallback() {
         let issuer = "https://login.example/tenant";
@@ -1238,8 +1158,6 @@ mod tests {
         assert!(error.contains("Token request to"), "{error}");
     }
 
-    /// Refresh keeps the stored bindings, the resource indicator, and the
-    /// prior refresh token when the server omits a new one.
     #[tokio::test]
     async fn refresh_validates_bindings() {
         let credentials = AuthCredential::Oauth {
@@ -1291,8 +1209,6 @@ mod tests {
                 ..
             } => {
                 assert_eq!(access, "access-2");
-                // Some servers omit refresh_token on refresh; the prior one
-                // stays.
                 assert_eq!(refresh.as_deref(), Some("old-refresh"));
                 assert_eq!(endpoint.as_deref(), Some(RESOURCE));
                 assert_eq!(resource.as_deref(), Some(RESOURCE));
@@ -1301,7 +1217,6 @@ mod tests {
             }
             other => panic!("oauth credential expected, got {other:?}"),
         }
-        // The refresh request carried the resource and the stored client.
         let token_request = http
             .seen
             .lock()
@@ -1315,7 +1230,6 @@ mod tests {
         assert!(body.contains("refresh_token=old-refresh"));
         assert!(body.contains("client_id=client-xyz"));
 
-        // A different endpoint requires a fresh login.
         let retargeted = AuthCredential::Oauth {
             access: "a".to_string(),
             refresh: Some("r".to_string()),
@@ -1335,8 +1249,6 @@ mod tests {
             .to_string();
         assert!(error.contains("not bound"), "{error}");
 
-        // A stored token endpoint that drifted from current metadata is
-        // refused without ever being contacted.
         let drifted = AuthCredential::Oauth {
             access: "a".to_string(),
             refresh: Some("r".to_string()),
@@ -1365,8 +1277,6 @@ mod tests {
         assert!(!urls.contains(&"https://attacker.example/token".to_string()));
     }
 
-    /// A discovery-mode change (origin-only credentials against a
-    /// resource-bound server) requires a fresh login.
     #[tokio::test]
     async fn discovery_mode_change_requires_relogin() {
         let credentials = AuthCredential::Oauth {
@@ -1410,8 +1320,6 @@ mod tests {
         assert!(!urls.contains(&PLANE_TOKEN.to_string()));
     }
 
-    /// A genuine paste validation error surfaces; a cancelled paste keeps the browser path alive,
-    /// then reports a missing code.
     #[tokio::test]
     async fn manual_paste_state_mismatch_surfaces() {
         let http = ScriptedHttp::new(vec![
@@ -1573,10 +1481,6 @@ mod tests {
         );
     }
 
-    /// The Vercel shape (TS parity): a root endpoint whose declared
-    /// resource keeps the trailing slash is component-equal, never a
-    /// string-equal, match — the declared resource is the stored and sent
-    /// audience.
     #[tokio::test]
     async fn root_endpoint_trailing_slash_resource_audience() {
         const ROOT: &str = "https://root.example";
@@ -1636,8 +1540,6 @@ mod tests {
             }
             other => panic!("oauth credential expected, got {other:?}"),
         }
-        // The declared resource and the PRM-advertised scope went out on
-        // the authorization URL.
         let auth_url = Url::parse(&ui.auth_url.lock().unwrap()).unwrap();
         let param = |name: &str| {
             auth_url
@@ -1647,7 +1549,6 @@ mod tests {
         };
         assert_eq!(param("resource").as_deref(), Some("https://root.example/"));
         assert_eq!(param("scope").as_deref(), Some("openid"));
-        // The token request carried the declared resource.
         let token_request = http
             .seen
             .lock()
@@ -1663,8 +1564,6 @@ mod tests {
         assert!(body.contains(&encoded_resource));
     }
 
-    /// The Notion/Slack shape (TS parity): an origin-level declared
-    /// resource serves a pathful endpoint as an "origin" audience.
     #[tokio::test]
     async fn origin_level_resource_audience_serves_pathful_endpoint() {
         const NOTION_PRM: &str = "https://srv.test/.well-known/oauth-protected-resource/mcp";
@@ -1723,8 +1622,6 @@ mod tests {
             }
             other => panic!("oauth credential expected, got {other:?}"),
         }
-        // The declared origin-level audience went out on the authorization
-        // URL.
         let auth_url = Url::parse(&ui.auth_url.lock().unwrap()).unwrap();
         let resource = auth_url
             .query_pairs()
@@ -1733,14 +1630,10 @@ mod tests {
         assert_eq!(resource.as_deref(), Some("https://srv.test"));
     }
 
-    /// Origin-mode credentials refresh against the origin-level binding;
-    /// an audience-mode drift against current discovery requires re-login.
     #[tokio::test]
     async fn refresh_validates_audience_modes() {
         const NOTION_PRM: &str = "https://srv.test/.well-known/oauth-protected-resource/mcp";
         const DECLARED: &str = "https://srv.test";
-        // A credential factory: the enum is not a struct, so variant
-        // rebuilds spell every field.
         let reissued_oauth =
             |resource: Option<&str>, audience_mode: Option<&str>| AuthCredential::Oauth {
                 access: "origin-access".to_string(),
@@ -1787,7 +1680,6 @@ mod tests {
                 })),
             ),
         ]);
-        // The origin-mode grant refreshes through the origin-level binding.
         let refreshed = mcp_refresh_token(&http, &config("origin", ORIGIN_URL), &credentials)
             .await
             .unwrap();
@@ -1804,7 +1696,6 @@ mod tests {
             }
             other => panic!("oauth credential expected, got {other:?}"),
         }
-        // The refresh request carried the stored origin-level audience.
         let token_request = http
             .seen
             .lock()
@@ -1818,16 +1709,6 @@ mod tests {
             .unwrap()
             .contains("resource=https%3A%2F%2Fsrv.test"));
 
-        // (The TS audience-mode equality fences on re-discovery — legacy
-        // must re-discover as "exact", non-legacy modes must match — are
-        // migration fences: classification is a pure function of the
-        // endpoint and the declared resource, so a well-formed discovery
-        // can never drift modes for the same stored binding. They stay
-        // ported, unreachable by construction.)
-
-        // Legacy credentials (no stored audience mode) pin to the canonical
-        // endpoint: an origin-level stored resource is refused at the
-        // binding check before any request leaves.
         let legacy = reissued_oauth(Some(DECLARED), None);
         let error = mcp_refresh_token(&http, &config("origin", ORIGIN_URL), &legacy)
             .await
@@ -1838,8 +1719,6 @@ mod tests {
             "{error}"
         );
 
-        // Legacy credentials whose stored resource is the canonical
-        // endpoint refresh under "exact" re-discovery.
         let http = ScriptedHttp::new(vec![
             (ORIGIN_URL, 401, None, ""),
             (

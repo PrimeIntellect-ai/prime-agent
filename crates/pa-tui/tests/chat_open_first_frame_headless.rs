@@ -1,7 +1,3 @@
-//! Headless e2e for the chat-open first frame (operator 2026-09-26
-//! layout-shift report): opening a chat must paint its final geometry in
-//! the FIRST frame — the dock folds synchronously with the attach even
-//! when the catalog responses lag; no captured frame repaints the dock.
 #![cfg(unix)]
 #![warn(clippy::allow_attributes_without_reason)]
 
@@ -17,14 +13,9 @@ use support::{
     Request,
 };
 
-/// The loaded-daemon stand-in: the dock's data requests answer this late, far past the first
-/// frame's render — late enough that a fire-and-forget open-time fetch (the layout-shift bug)
-/// always paints a first frame without the dock, short enough to sit inside the attach's waits.
 const DOCK_DATA_DELAY_MS: u64 = 300;
 
 impl MockSupervisor {
-    /// Serve one connection: attach, subscribe the roster, and answer the dock data requests after
-    /// the delay.
     fn serve(self, with_content: bool) {
         let (stream, _) = self.listener.accept().expect("accept");
         serve_connection(
@@ -95,8 +86,6 @@ impl MockSupervisor {
     }
 }
 
-/// The attach result: one live session whose transcript either carries a settled exchange or is
-/// empty.
 fn attach_data(id: &str, with_content: bool) -> Value {
     let messages = if with_content {
         json!([
@@ -112,11 +101,8 @@ fn attach_data(id: &str, with_content: bool) -> Value {
     response
 }
 
-/// The attach snapshot's transcript shape the open drives.
 enum OpeningTranscript {
-    /// No messages: the chat opens empty (the splash's parity case).
     Empty,
-    /// A settled user/assistant exchange: a direct open into content.
     Content,
 }
 
@@ -154,13 +140,10 @@ fn run_open(transcript: &OpeningTranscript) -> Vec<String> {
     outcome.frames
 }
 
-/// The dock's divider rule: one full-width row of box-drawing heavies.
 fn is_divider_row(line: &str, width: usize) -> bool {
     !line.is_empty() && line.chars().count() == width && line.chars().all(|c| c == '\u{2500}')
 }
 
-/// The dock's counts are first-frame state: every captured frame carries both rows with the final
-/// count, so the delayed dock data never repaints the row in late.
 #[test]
 fn the_activity_dock_is_in_every_frame_from_the_first() {
     let frames = run_open(&OpeningTranscript::Empty);
@@ -183,9 +166,6 @@ fn the_activity_dock_is_in_every_frame_from_the_first() {
     );
 }
 
-/// A chat that opens directly into content paints its first frame from the snapshot: the
-/// transcript, the pinned title row, and the dock all ride that same frame, and the brand splash
-/// (the new chat's header) never renders — no splash flash above the title, no one-row shift.
 #[test]
 fn a_direct_open_into_content_never_renders_the_splash() {
     let frames = run_open(&OpeningTranscript::Content);
@@ -206,8 +186,6 @@ fn a_direct_open_into_content_never_renders_the_splash() {
     );
 }
 
-/// The counter-pin: an empty chat keeps its brand splash — TS `BrandSplashHeader` is the new chat's
-/// header, and the suppression is scoped to opens into content.
 #[test]
 fn an_empty_open_keeps_the_brand_splash() {
     let frames = run_open(&OpeningTranscript::Empty);

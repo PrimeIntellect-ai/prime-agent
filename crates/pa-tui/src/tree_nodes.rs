@@ -1,13 +1,8 @@
-//! Session-tree node model: the flat `get_session_tree` wire nodes parsed
-//! into typed entries, and the parent/child tree the `/tree` view
-//! navigates.
-
 use std::collections::HashMap;
 
 use pa_types::session::FileEntry;
 use serde_json::Value;
 
-/// One wire flat node: the full entry plus its active label.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TreeNodeData {
     pub entry: FileEntry,
@@ -15,7 +10,6 @@ pub struct TreeNodeData {
     pub label_timestamp: Option<String>,
 }
 
-/// Parse the `get_session_tree` response data into flat nodes.
 pub fn parse_flat_nodes(data: &Value) -> Vec<TreeNodeData> {
     data.get("flatNodes")
         .and_then(Value::as_array)
@@ -41,10 +35,6 @@ pub fn parse_flat_nodes(data: &Value) -> Vec<TreeNodeData> {
         .unwrap_or_default()
 }
 
-/// A tree node: its data plus its children (siblings sorted by timestamp,
-/// oldest first). Deliberately carries no `Clone`/`Debug`: their generated
-/// per-level recursion overflows the stack on a linear session tens of
-/// thousands deep.
 pub struct TreeNode {
     pub data: TreeNodeData,
     pub children: Vec<TreeNode>,
@@ -52,8 +42,6 @@ pub struct TreeNode {
 
 impl Drop for TreeNode {
     fn drop(&mut self) {
-        // Teardown drains descendants through a worklist, never the call
-        // stack: dropping a deep chain must not recurse per level.
         let mut rest: Vec<TreeNode> = std::mem::take(&mut self.children);
         while let Some(mut node) = rest.pop() {
             rest.append(&mut node.children);
@@ -78,18 +66,11 @@ impl TreeNode {
     }
 }
 
-/// One worklist step of [`build_tree`]'s post-order walk: `Enter` pushes
-/// the node's `Leave` step plus its children; `Leave` assembles the node
-/// from its slot and the children built below it.
 enum BuildStep {
     Enter(usize),
     Leave(usize),
 }
 
-/// Build the nested tree from flat nodes: parentless entries (or
-/// entries whose parent is missing) become roots; sibling order is by
-/// timestamp, oldest first. The construction walks an explicit
-/// worklist, never the call stack.
 pub fn build_tree(flat: Vec<TreeNodeData>) -> Vec<TreeNode> {
     let by_id: HashMap<String, usize> = flat
         .iter()
@@ -105,8 +86,6 @@ pub fn build_tree(flat: Vec<TreeNodeData>) -> Vec<TreeNode> {
             })
         })
         .collect();
-    // One child-index list per node, resolved before any node leaves its
-    // slot (a child attaches to the LAST parent occurrence, TS order).
     let child_indices: Vec<Vec<usize>> = {
         let mut lists = vec![Vec::new(); slots.len()];
         for (index, slot) in slots.iter().enumerate() {
@@ -133,8 +112,6 @@ pub fn build_tree(flat: Vec<TreeNodeData>) -> Vec<TreeNode> {
                 == index
         })
         .collect();
-    // A node enters the worklist once, so the walk terminates on any
-    // input, parent cycles included (cycle members are never roots).
     let mut built: Vec<Option<TreeNode>> = (0..slots.len()).map(|_| None).collect();
     let mut work: Vec<BuildStep> = roots.iter().rev().copied().map(BuildStep::Enter).collect();
     while let Some(step) = work.pop() {
@@ -210,9 +187,6 @@ mod tests {
 
     #[test]
     fn deep_chain_builds_and_tears_down_iteratively() {
-        // The operator's tree ran tens of thousands deep; a per-level
-        // build (or teardown) overflows the stack, so a size far past
-        // any thread stack makes the regression deterministic.
         let depth = 50_000;
         let mut flat: Vec<TreeNodeData> = Vec::with_capacity(depth);
         let mut parent: Option<String> = None;
@@ -223,8 +197,6 @@ mod tests {
         }
         let tree = build_tree(flat);
         assert_eq!(tree.len(), 1);
-        // The count walks a worklist: the test must not recurse per
-        // level either.
         let mut seen = 0usize;
         let mut rest: Vec<&TreeNode> = tree.iter().collect();
         while let Some(current) = rest.pop() {
@@ -249,7 +221,6 @@ mod tests {
 
     #[test]
     fn self_parent_entry_is_a_root() {
-        // TS treats `parentId === entry.id` as no parent.
         let flat = vec![
             node("s", Some("s"), "2024-01-01T00:00:00.000Z"),
             node("c", Some("s"), "2024-01-01T00:00:01.000Z"),

@@ -1,14 +1,8 @@
-//! Connection-status computation for MCP services: ONE shared state machine over the credential
-//! binding and the connection record. Token presence alone never yields "connected"; expiry,
-//! retargeting, and missing grants surface as reconnect-required.
-
 use std::collections::HashMap;
 
 use super::connection_store::{McpConnectionRecord, McpConnectionStatus as RecordStatus};
 use crate::auth::types::AuthCredential;
 
-/// Connection status vocabulary shared with the kernel host-request contract. "connected" requires
-/// a verified handshake (connection record).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum McpConnectionStatus {
@@ -33,7 +27,6 @@ impl McpConnectionStatus {
     }
 }
 
-/// The computed state of one connection at one endpoint.
 #[derive(Debug, Clone)]
 pub(crate) struct HttpStatusResult {
     pub status: McpConnectionStatus,
@@ -42,7 +35,6 @@ pub(crate) struct HttpStatusResult {
     pub record: Option<McpConnectionRecord>,
 }
 
-/// Credentials resolved from the on-disk auth store, keyed by provider id.
 pub struct SnapshotCredentials {
     pub(crate) credentials: HashMap<String, AuthCredential>,
 }
@@ -63,22 +55,16 @@ fn bearer_token_present(bearer_token_env_var: &str) -> bool {
     std::env::var(bearer_token_env_var).is_ok_and(|value| !value.trim().is_empty())
 }
 
-/// Options for [`http_connection_status`].
 #[derive(Debug, Clone, Default)]
 pub(crate) struct HttpStatusOptions<'a> {
     pub connection_id: &'a str,
     pub endpoint: &'a str,
     pub uses_oauth: bool,
     pub bearer_token_env_var: Option<&'a str>,
-    /// The connection authenticates with a pasted static token credential.
     pub static_token: bool,
-    /// Declared no-auth endpoint: dispatchable without credentials (the
-    /// kernel handshakes).
     pub declared_no_auth: bool,
 }
 
-/// Status for an HTTP connection with an optional OAuth credential or
-/// static bearer token.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn http_connection_status(
     options: &HttpStatusOptions<'_>,
@@ -102,8 +88,6 @@ pub(crate) fn http_connection_status(
     }
     let credential_key = super::catalog_views::mcp_credential_key(connection_id);
     if options.uses_oauth && options.bearer_token_env_var.is_none() {
-        // ONE shared grant-usability rule: wrong-type, empty-access, unbound,
-        // cross-endpoint, and expired-no-refresh grants are all unusable.
         match super::catalog_views::oauth_grant_usable(
             credentials.get(&credential_key),
             options.endpoint,
@@ -130,8 +114,6 @@ pub(crate) fn http_connection_status(
                         record,
                     }
                 }
-                // A usable, endpoint-bound OAuth grant (with no active login attempt
-                // and no recorded verification error) is ready for dispatch across restarts.
                 Some(RecordStatus::Connected | RecordStatus::Pending) | None => {
                     return HttpStatusResult {
                         status: McpConnectionStatus::Connected,
@@ -145,7 +127,6 @@ pub(crate) fn http_connection_status(
                 super::catalog_views::OAuthGrantUsabilityReason::Unbound
                 | super::catalog_views::OAuthGrantUsabilityReason::CrossEndpoint,
             ) => {
-                // Endpoint binding: a token must prove where it belongs.
                 return HttpStatusResult {
                     status: McpConnectionStatus::Error,
                     login_pending: false,
@@ -168,8 +149,6 @@ pub(crate) fn http_connection_status(
                 };
             }
             Err(_) => {
-                // No usable grant (missing, wrong-type, or empty access): a
-                // record without one is a stale connection, not a fresh one.
                 let pending_stale = record.as_ref().is_some_and(|record| {
                     record.status == RecordStatus::Pending && record.attempt_id.is_none()
                 });
@@ -227,8 +206,6 @@ pub(crate) fn http_connection_status(
         return record_driven(record);
     }
     if options.static_token {
-        // A pasted static token: the ONE shared usability rule, then the SAME record-driven states
-        // as the env-var path. No expiry: usable until removed or replaced.
         match super::catalog_views::mcp_static_token_usable(
             credentials.get(&credential_key),
             options.endpoint,
@@ -314,7 +291,6 @@ fn record_driven(record: Option<McpConnectionRecord>) -> HttpStatusResult {
     }
 }
 
-/// One account's honestly-computed state.
 #[derive(Debug, Clone, PartialEq)]
 pub struct McpAccountState {
     pub connection_id: String,
@@ -357,7 +333,6 @@ fn account_state_for(
     }
 }
 
-/// Every account of a service (primary first), each with its computed state.
 pub(crate) fn account_states_for(
     service: &super::service_catalog::McpServiceDescriptor,
     credentials: &SnapshotCredentials,
@@ -383,8 +358,6 @@ pub(crate) fn account_states_for(
     ids.extend(aliases);
     ids.into_iter()
         .map(|connection_id| {
-            // The repair endpoint: an installed record/credential endpoint
-            // the account is bound to wins over the catalog URL.
             let endpoint = repair_endpoint(&connection_id, service, credentials, records)
                 .unwrap_or_else(|| url.to_string());
             account_state_for(
@@ -403,8 +376,6 @@ pub(crate) fn account_states_for(
         .collect()
 }
 
-/// The endpoint an installed account is pinned to, when a record or bound
-/// credential proves it (endpoint pinning: the catalog URL may have moved).
 fn repair_endpoint(
     connection_id: &str,
     service: &super::service_catalog::McpServiceDescriptor,

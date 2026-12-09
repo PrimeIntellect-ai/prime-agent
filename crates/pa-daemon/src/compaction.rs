@@ -1,8 +1,3 @@
-//! The worker's compaction runs: the `compact`/`abort_compaction`
-//! handlers, the `compaction_start`/`compaction_end` event frames with
-//! their exact TS shapes, the `isCompacting` state flag, and the durable
-//! compaction entry the worker appends to the session store.
-
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Map, Value};
@@ -13,8 +8,6 @@ use crate::worker::{EventPump, OutboundFrame, SessionCore};
 use pa_agent::abort::AbortController;
 use pa_core::session_engine::messages::{CompactionOutcomeKind, CompactionOutcomeReason};
 
-/// The worker's compaction machinery: the live-run abort slot plus the
-/// compaction flow. One slot per session, replaced by each new run.
 pub(crate) struct CompactionManager {
     engine: Arc<dyn SessionEngine>,
     events: Arc<EventPump>,
@@ -42,8 +35,6 @@ impl CompactionManager {
         }
     }
 
-    /// `abort_compaction`: abort the manual run's controller and the automatic run.
-    /// Succeeds whether or not a run is in flight (the TS handler always replies success).
     pub(crate) fn abort(&self) {
         let controller = self.abort.lock().unwrap().clone();
         if let Some(controller) = controller {
@@ -52,21 +43,16 @@ impl CompactionManager {
         self.engine.abort_auto_compaction();
     }
 
-    /// Run one compaction (`compact` command): emits the TS event pair,
-    /// keeps `isCompacting` set for the run, appends the durable entry.
     pub(crate) async fn run(
         &self,
         custom_instructions: Option<String>,
         idle_notify: &tokio::sync::Notify,
     ) -> CompactionOutcome {
-        // A compaction interrupts the running turn first (TS `compact()` aborts the agent).
         self.wait_for_turn_end(idle_notify).await;
 
         let controller = Arc::new(AbortController::new());
         let signal = controller.signal();
         {
-            // Each run replaces the live slot; aborts hit the newest run, and only its own
-            // run clears the slot.
             *self.abort.lock().unwrap() = Some(Arc::clone(&controller));
         }
         {
@@ -107,8 +93,6 @@ impl CompactionManager {
                     "micros": persist_started.elapsed().as_micros(),
                 }),
             );
-            // The post-compaction kernel notice's `message_start`/`message_end` pair precedes
-            // `compaction_end` on the wire (TS `_performCompaction` order).
             if let Some(message) = &run.ipython_state {
                 self.persist_and_emit_ipython_state(message);
             }
@@ -119,15 +103,10 @@ impl CompactionManager {
             "manual.end_emitted",
             &serde_json::Value::Null,
         );
-        // `isCompacting` spans the durable entry and the `compaction_end` emit
-        // (the TS `finally` clear): clearing earlier would admit a racing
-        // turn, interleaving the file (a user row before its compaction entry).
         {
             let mut core = self.core.lock().unwrap();
             core.compacting = false;
         }
-        // Every settle-waiting flag clear must wake the waits parked on it: the waits
-        // register their `idle_notify` permit BEFORE checking the flags, or a clear parks them.
         idle_notify.notify_waiters();
         {
             let mut slot = self.abort.lock().unwrap();
@@ -141,9 +120,6 @@ impl CompactionManager {
         outcome
     }
 
-    /// `set_auto_compaction`: update the connection-state flag and the built
-    /// session's live toggle (the persistent write lives in the
-    /// `set_auto_compaction` handler).
     pub(crate) async fn set_auto_compaction(&self, enabled: bool) {
         self.core.lock().unwrap().auto_compaction_enabled = enabled;
         let engine = Arc::clone(&self.engine);
@@ -151,7 +127,6 @@ impl CompactionManager {
             tokio::task::spawn_blocking(move || engine.set_auto_compaction_enabled(enabled)).await;
     }
 
-    /// Wait until the running turn (if any) has settled.
     async fn wait_for_turn_end(&self, idle_notify: &tokio::sync::Notify) {
         loop {
             let busy = {
@@ -159,8 +134,6 @@ impl CompactionManager {
                 if core.busy {
                     core.abort_requested = true;
                     core.turn_cancelled = true;
-                    // TS `compact()` detaches from agent events before the abort, so the
-                    // interrupted turn's aborted row never reaches the wire or the session file.
                     core.suppress_aborted_row = true;
                     true
                 } else {
@@ -170,23 +143,14 @@ impl CompactionManager {
             if !busy {
                 break;
             }
-            // The parked flag gates the turn's events; the engine abort cancels the in-flight
-            // fetch immediately, so the interrupt never waits out a pending response.
             self.engine.abort_in_flight_turn();
-            // The turn runner notifies when the queue drains; the timeout backstops a missed
-            // notification.
             let _ =
                 tokio::time::timeout(std::time::Duration::from_millis(50), idle_notify.notified())
                     .await;
         }
-        // The interrupted turn settled (its row swallowed exactly like the
-        // TS compact path); the suppression owns only that drain window.
         self.core.lock().unwrap().suppress_aborted_row = false;
     }
 
-    /// Append the durable compaction entry (TS `appendCompaction`). A real
-    /// engine hands over its full durable record; a scripted engine (a test
-    /// seam) builds it from the wire result.
     fn persist_compaction(
         &self,
         run: &crate::engine::CompactionRun,
@@ -203,8 +167,6 @@ impl CompactionManager {
         } else {
             let mut fields = json!({
                 "summary": result.get("summary").cloned().unwrap_or_default(),
-                // The TS `CompactionEntry` field order (the JSON map preserves
-                // insertion order; the value is re-pinned in place below).
                 "firstKeptEntryId": "",
                 "tokensBefore": result.get("tokensBefore").cloned().unwrap_or(json!(0)),
                 "details": result.get("details").cloned().unwrap_or_else(|| json!({
@@ -220,8 +182,6 @@ impl CompactionManager {
             }
             fields
         };
-        // The engine's id references its in-memory entry list: re-pin the boundary to the
-        // durable cut.
         let first_kept_entry_id = fields
             .get("firstKeptEntryId")
             .and_then(Value::as_str)
@@ -250,15 +210,12 @@ impl CompactionManager {
         let _ = store.persist_entry("compaction", fields);
     }
 
-    /// Persist the post-compaction `ipython_state` row and broadcast its `message_start`/
-    /// `message_end` pair (TS `appendCustomMessageEntry`).
     fn persist_and_emit_ipython_state(&self, message: &Value) {
         let mut core = self.core.lock().unwrap();
         crate::worker::persist_custom_row(&mut core, message);
         crate::worker::broadcast_custom_row_locked(&mut core, &self.events, message);
     }
 
-    /// Sequence and broadcast one compaction `session_event` frame.
     fn emit_session_event(&self, event: Value) -> serde_json::Result<()> {
         let mut core = self.core.lock().unwrap();
         let sequence = core.last_event_sequence + 1;
@@ -282,8 +239,6 @@ impl CompactionManager {
     }
 }
 
-/// The `compaction_start` event payload (TS `AgentSessionEvent`). Shared by
-/// every compaction surface, each with its own `reason`.
 pub(crate) fn compaction_start_event(reason: &str, custom_instructions: Option<&str>) -> Value {
     let mut event = json!({ "type": "compaction_start", "reason": reason });
     if let Some(custom_instructions) = custom_instructions {
@@ -292,15 +247,10 @@ pub(crate) fn compaction_start_event(reason: &str, custom_instructions: Option<&
     event
 }
 
-/// The `compaction_summary_delta` event payload: one frame per summarizer text delta. The
-/// frames are ephemeral — never persisted, never replayed.
 pub(crate) fn compaction_summary_delta_event(delta: &str) -> Value {
     json!({ "type": "compaction_summary_delta", "delta": delta })
 }
 
-/// The client-facing `CompactionResult` of a successful compaction (TS `_performCompaction`'s
-/// return): summary, firstKeptEntryId, tokensBefore, and the entry's file-op `details` verbatim.
-/// `usage` never rides the wire result.
 pub(crate) fn compaction_result_value(
     result: &pa_core::session_engine::compaction_exec::CompactionResult,
     entry: &pa_types::session::CompactionEntry,
@@ -316,8 +266,6 @@ pub(crate) fn compaction_result_value(
     value
 }
 
-/// The `compaction_end` payload of a successful compaction (TS `AgentSessionEvent`): the
-/// client-facing `CompactionResult` plus the failed-turn retry flag.
 pub(crate) fn compaction_end_success(
     reason: &str,
     result: &Value,
@@ -337,8 +285,6 @@ pub(crate) fn compaction_end_success(
     event
 }
 
-/// The `compaction_end` payload of an unsuccessful compaction: `aborted` marks a cancelled
-/// run; a skip or failure carries `errorMessage` with the matching `errorSeverity`.
 pub(crate) fn compaction_end_unsuccessful(
     reason: &str,
     aborted: bool,
@@ -364,16 +310,11 @@ pub(crate) fn compaction_end_unsuccessful(
     event
 }
 
-/// The durable disclosure of a compaction the supervisor declared aborted: the same
-/// `compaction_outcome` row the worker's own auto-abort arms persist, plus the declaration's
-/// timestamp — so the create handler recognizes its own row. A manual run has no row.
 pub(crate) struct InterruptedCompactionDisclosure {
     pub(crate) row: Value,
     pub(crate) declared_at: String,
 }
 
-/// Rebuild the [`InterruptedCompactionDisclosure`] from the create payload's
-/// `interruptedCompaction` record, or `None` for a run that persists no row.
 pub(crate) fn interrupted_compaction_disclosure(
     payload: &Value,
 ) -> Option<InterruptedCompactionDisclosure> {
@@ -404,8 +345,6 @@ pub(crate) fn interrupted_compaction_disclosure(
     Some(InterruptedCompactionDisclosure { row, declared_at })
 }
 
-/// The `compaction_end` event payload (TS `AgentSessionEvent`), per outcome:
-/// success carries `result`; the rest carry `errorMessage`/`errorSeverity`.
 fn compaction_end_event(outcome: &CompactionOutcome, custom_instructions: Option<&str>) -> Value {
     match outcome {
         CompactionOutcome::Compacted { run } => {
@@ -524,10 +463,6 @@ mod tests {
             harness_digest: None,
             harness_state_fingerprint: None,
         };
-        // The TS `compact` response dataKeys (the live golden,
-        // `tests/goldens/compaction-live-ts.json`): summary,
-        // firstKeptEntryId, tokensBefore, details — with the entry's
-        // `details` verbatim and the summarizer usage never on the wire.
         assert_eq!(
             compaction_result_value(&result, &entry),
             json!({
@@ -537,14 +472,10 @@ mod tests {
                 "details": { "readFiles": ["a.rs"], "modifiedFiles": ["b.rs"] },
             })
         );
-        // Byte order: the JSON map preserves the TS dataKeys' insertion
-        // order (readFiles first inside `details`).
         assert_eq!(
             serde_json::to_string(&compaction_result_value(&result, &entry)).unwrap(),
             "{\"summary\":\"the story so far\",\"firstKeptEntryId\":\"abcd1234\",\"tokensBefore\":1234,\"details\":{\"readFiles\":[\"a.rs\"],\"modifiedFiles\":[\"b.rs\"]}}"
         );
-        // A run whose entry carries no details drops the key, like TS's
-        // `undefined` under JSON serialization.
         let bare = pa_types::session::CompactionEntry {
             details: None,
             ..entry

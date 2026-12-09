@@ -1,10 +1,3 @@
-//! End-to-end verifier for the agents-view round trip's layout handoff:
-//! a chat run that exits through the agents-back handoff holds its
-//! visible-window entry packs, the agents view's Enter opens the same
-//! session, and the re-entry adopts the handoff and renders the same rows.
-// Pedantic-gate dispositions: the round-trip flows are intentionally
-// linear (fn-length is style, not correctness), and their async test
-// futures are stack-resident by shape.
 #![allow(clippy::large_futures, clippy::too_many_lines)]
 #![cfg(unix)]
 
@@ -24,10 +17,6 @@ use pa_tui::interactive::{
     HeadlessPlan, HeadlessStep, InteractiveOptions, ModelSelection, SessionSelection, UiMode,
 };
 
-/// The layout handoff store is process-wide: the two round-trip tests
-/// serialize through this lock so one test's stash is never adopted by
-/// the other's (the slot lives inside pa-tui and cannot be reset from
-/// this crate).
 static HANDOFF_E2E_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct Supervisor {
@@ -44,7 +33,6 @@ impl Drop for Supervisor {
     }
 }
 
-/// Stop the daemon on `socket` by protocol; kill the child when it fails.
 fn graceful_shutdown(socket: &Path) {
     let Ok(stream) = UnixStream::connect(socket) else {
         return;
@@ -55,7 +43,7 @@ fn graceful_shutdown(socket: &Path) {
     let mut reader = BufReader::new(stream);
     let mut writer = write_half;
     let mut hello = String::new();
-    let _ = reader.read_line(&mut hello); // daemon_hello
+    let _ = reader.read_line(&mut hello);
     let command = serde_json::json!({
         "type": "command",
         "id": "test-shutdown",
@@ -105,7 +93,6 @@ fn spawn_supervisor(dir: &Path) -> Supervisor {
     Supervisor { child, socket }
 }
 
-/// One saved-session fixture: header, display name, and a user/assistant exchange.
 fn write_fixture(dir: &Path, id: &str, name: &str, turns: &[(&str, &str)]) -> PathBuf {
     let path = dir.join(format!("{id}.jsonl"));
     let mut content = format!(
@@ -128,10 +115,6 @@ fn write_fixture(dir: &Path, id: &str, name: &str, turns: &[(&str, &str)]) -> Pa
     path
 }
 
-/// The scripted faux provider's script file: one scripted reply drives a
-/// REAL turn through the worker, so the transcript grows and the event
-/// sequence advances — the class the layout handoff's live-sequence key
-/// serves.
 fn write_faux_script(dir: &Path, replies: &[&str]) -> PathBuf {
     let responses: Vec<serde_json::Value> = replies
         .iter()
@@ -180,8 +163,6 @@ fn chat_options(socket: PathBuf, cwd: PathBuf) -> InteractiveOptions {
     }
 }
 
-/// The real round trip over one daemon: chat (agents-back) -> view -> the re-entry adopts
-/// the held handoff and renders the same rows.
 #[tokio::test]
 async fn the_roundtrip_reentry_renders_the_same_transcript() {
     let _handoff_guard = HANDOFF_E2E_LOCK.lock().await;
@@ -200,7 +181,6 @@ async fn the_roundtrip_reentry_renders_the_same_transcript() {
         ],
     );
 
-    // The first chat run exits through the agents-back LEFT handoff.
     let mut first = chat_options(supervisor.socket.clone(), dir.path().to_path_buf());
     first.session = SessionSelection::Resume(fixture.clone());
     let first_outcome = pa_tui::interactive::run_interactive(
@@ -236,7 +216,6 @@ async fn the_roundtrip_reentry_renders_the_same_transcript() {
         "the FIRST run holds no handoff to serve (nothing stashed for it)"
     );
 
-    // The agents view anchored on the session just left: Enter opens it.
     let view_options = AgentsViewOptions {
         socket_path: supervisor.socket.clone(),
         cwd: dir.path().to_path_buf(),
@@ -281,10 +260,6 @@ async fn the_roundtrip_reentry_renders_the_same_transcript() {
         .selection
         .expect("Enter selected a session");
 
-    // The re-entry: the held handoff's key matches this attach (the
-    // worker, the generation, the event sequence, and the entry count all
-    // unchanged), and the re-entry renders the same transcript rows over
-    // the adopted packs.
     let mut reentry = chat_options(supervisor.socket.clone(), dir.path().to_path_buf());
     reentry.session = selection;
     let reentry_outcome = pa_tui::interactive::run_interactive(
@@ -314,23 +289,12 @@ async fn the_roundtrip_reentry_renders_the_same_transcript() {
             .any(|frame| frame.contains("flow audit clean")),
         "the re-entry rendered the same transcript rows over the adopted handoff"
     );
-    // The served-path assertion (the frames are byte-identical either way, so
-    // the reuse needs its own observable): the re-entry SERVED the held packs.
     assert!(
         reentry_outcome.handoff_seeds > 0,
         "the idle round trip's re-entry served its first draw from the held packs"
     );
 }
 
-/// The post-turn sojourn class (the live-sequence key, `view::handoff`):
-/// a turn run DURING the chat run advances the worker's event sequence
-/// past the run's own attach value, the exit stashes under the LATEST
-/// sequence, and the transcript-unchanged sojourn's re-entry still
-/// adopts — the re-entry's first draw serves the held packs (the
-/// observable the byte-identical frames cannot prove on their own).
-/// The turn is submitted through the settle barrier, so the exit stashes
-/// under the worker's final sequence (the settle update after
-/// `agent_end`).
 #[tokio::test]
 async fn a_post_turn_sojourn_reentry_still_serves_the_held_packs() {
     let _handoff_guard = HANDOFF_E2E_LOCK.lock().await;
@@ -350,8 +314,6 @@ async fn a_post_turn_sojourn_reentry_still_serves_the_held_packs() {
     );
     let script_path = write_faux_script(dir.path(), &["the live turn reply"]);
 
-    // The first chat run runs a REAL scripted turn (the event sequence advances
-    // past this run's attach value), then exits through the agents-back handoff.
     let mut first = chat_options(supervisor.socket.clone(), dir.path().to_path_buf());
     first.session = SessionSelection::Resume(fixture.clone());
     first.script_path = Some(script_path.clone());
@@ -396,7 +358,6 @@ async fn a_post_turn_sojourn_reentry_still_serves_the_held_packs() {
         "the FIRST run holds no handoff to serve (nothing stashed for it)"
     );
 
-    // The agents view anchored on the session just left: Enter opens it.
     let view_options = AgentsViewOptions {
         socket_path: supervisor.socket.clone(),
         cwd: dir.path().to_path_buf(),
@@ -441,11 +402,6 @@ async fn a_post_turn_sojourn_reentry_still_serves_the_held_packs() {
         .selection
         .expect("Enter selected a session");
 
-    // The re-entry over the transcript-unchanged sojourn: the stash was
-    // keyed under the LATEST event sequence, so this attach — reporting
-    // the same post-turn value — adopts, and the re-entry's first draw
-    // serves the held packs (the post-turn class the stale
-    // attach-sequence key always missed).
     let mut reentry = chat_options(supervisor.socket.clone(), dir.path().to_path_buf());
     reentry.session = selection;
     reentry.script_path = Some(script_path);

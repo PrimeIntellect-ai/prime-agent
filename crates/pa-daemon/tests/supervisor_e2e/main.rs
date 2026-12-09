@@ -1,19 +1,11 @@
-//! End-to-end supervisor tests against the real `pa-daemon` binary: spawn the
-//! supervisor on a temp socket, drive it with a JSONL socket client, verify
-//! session lifecycle and streamed events with the scripted engine.
-// Stack-resident futures by design on the daemon's hot paths.
 #![allow(clippy::large_futures)]
-// Narrowing casts sit at OS boundaries (pid/fd/time/size) where the kernel
-// bounds the values.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-// Style gate only, not correctness.
 #![allow(clippy::too_many_lines)]
-// API-shape opinions, not defects; the surfaces are deliberate.
 #![allow(
     clippy::unnecessary_wraps,
     clippy::zero_sized_map_values,
@@ -54,8 +46,6 @@ impl Drop for Daemon {
     }
 }
 
-// The timeout panic path cannot wait on the child; the test process exits
-// immediately afterwards, reaping it.
 #[allow(clippy::zombie_processes)]
 fn spawn_daemon(socket: &std::path::Path, agent_dir: &std::path::Path) -> Daemon {
     spawn_daemon_in(socket, agent_dir, &std::env::current_dir().unwrap())
@@ -69,7 +59,7 @@ fn spawn_daemon_in(
     spawn_daemon_with_env(socket, agent_dir, cwd, &[], &[])
 }
 
-#[allow(clippy::zombie_processes)] // the timeout path exits the test process
+#[allow(clippy::zombie_processes)]
 fn spawn_daemon_with_env(
     socket: &std::path::Path,
     agent_dir: &std::path::Path,
@@ -88,9 +78,6 @@ fn spawn_daemon_with_env(
         .arg(agent_dir)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        // A supervisor killed at teardown must not leak its session workers
-        // into later test binaries: the worker's supervisor-lost exit runs
-        // on this short window instead of the 5-minute default.
         .env(
             pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
             "15000",
@@ -186,9 +173,6 @@ impl Client {
         }
     }
 
-    /// Read until the response for `id`, buffering the outbound lines seen
-    /// first: the daemon emits events before the command reply (TS order),
-    /// so a bare `read_response` would discard them.
     fn read_response_and_lines(
         &mut self,
         id: &str,

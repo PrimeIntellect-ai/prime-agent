@@ -1,8 +1,3 @@
-//! The per-session kernel provisioner: owns one kernel manager, guards its
-//! startup, revives the saved namespace before the runtime bootstrap, and
-//! disposes/kills on demand. Reader tasks hold only weak references, so no
-//! kernel outlives its provisioner; `dispose()` flushes the snapshot first.
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -26,8 +21,6 @@ use crate::kernel::state_snapshot::{manifest_path_in, snapshot_path_in};
 
 mod owner;
 
-/// Above core count because boots are IO-bound, capped so a fan-out can't
-/// thrash the FS past the ready-handshake window.
 fn default_kernel_boot_concurrency() -> usize {
     let cores = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
     16.min((cores * 2).max(4))
@@ -47,8 +40,6 @@ fn resolve_kernel_boot_concurrency() -> usize {
     parsed.min(64)
 }
 
-/// Semaphore bounding concurrent kernel boots. Resolved lazily on first boot so
-/// an env override set before the first kernel starts is honored.
 static BOOT_PERMITS: Mutex<Option<Arc<tokio::sync::Semaphore>>> = Mutex::new(None);
 
 async fn with_kernel_boot_permit<F, Fut>(boot: F) -> Fut::Output
@@ -184,9 +175,6 @@ struct ProvisionerInner {
     /// dispose while they invalidate a generation: a notice is either suppressed
     /// or published before the invalidation. A callback must not re-enter kill.
     notices: Mutex<()>,
-    /// The session's count of detached cells awaiting their terminal
-    /// admission: shared with every manager this provisioner creates, so a
-    /// replacement manager cannot hide an older pending notice.
     pending_detached_completions: Arc<crate::kernel::shared::PendingDetachedCompletions>,
     /// The previous manager was retired because its cell ignored a stop
     /// interrupt: the next foreground result must carry the kernel-restart
@@ -294,14 +282,11 @@ impl IpythonKernelProvisioner {
         owner::lock(&self.inner.state).last_restore()
     }
 
-    /// Whether a kernel has finished starting and is currently running.
     #[must_use]
     pub fn has_running_kernel(&self) -> bool {
         self.manager().is_some_and(|m| m.is_running())
     }
 
-    /// Start the kernel in the background. Failures are swallowed here and
-    /// surface on the next `ensure()`.
     pub fn prewarm(&self) {
         let provisioner = self.clone();
         tokio::spawn(async move {
@@ -309,8 +294,6 @@ impl IpythonKernelProvisioner {
         });
     }
 
-    /// The kernel manager, starting it first when necessary. Concurrent callers join one startup.
-    ///
     /// # Errors
     ///
     /// Returns an error when the abort signal is already cancelled or fires
@@ -342,8 +325,6 @@ impl IpythonKernelProvisioner {
             }
             settled.await
         };
-        // Aborting one waiter leaves the shared startup alive for other
-        // callers, like TS raceWithAbort(managerPromise, signal).
         let settled = match &signal {
             Some(signal) => tokio::select! {
                 settled = wait => settled,
@@ -359,7 +340,6 @@ impl IpythonKernelProvisioner {
         settled.map_err(|error| anyhow!("kernel startup task closed: {error}"))?
     }
 
-    /// Remove live variables above the snapshot's per-variable size limit.
     pub async fn prune_oversized_variables(&self) -> Option<Vec<String>> {
         let manager = self.manager()?;
         manager
@@ -423,8 +403,6 @@ impl IpythonKernelProvisioner {
     }
 }
 
-/// Extra startup attempts beyond the first. The promise here is resilience against a wedged boot,
-/// not masking a broken setup.
 const DEFAULT_STARTUP_RETRIES: u32 = 1;
 const DEFAULT_STARTUP_BUDGET_MS: u64 = 90_000;
 const RETRY_BACKOFF_MS: [u64; 4] = [250, 1_000, 2_500, 5_000];
@@ -451,8 +429,6 @@ fn resolve_startup_budget_ms() -> u64 {
     }
 }
 
-/// A failed boot the provisioner may retry on its own: transient spawn or
-/// ready-handshake problems. Structural failures never auto-retry.
 fn startup_failure_is_retryable(error: &anyhow::Error) -> bool {
     const FATAL_MARKERS: [&str; 9] = [
         "provisioner disposed",
@@ -469,10 +445,6 @@ fn startup_failure_is_retryable(error: &anyhow::Error) -> bool {
     !FATAL_MARKERS.iter().any(|marker| chain.contains(marker))
 }
 
-/// Boot the kernel, retrying transient failures with backoff until the
-/// retry allowance or the hard startup budget runs out. Returns the booted
-/// manager with the boot's duration, or the failure; the publisher task's
-/// atomic settle decides whether the manager may park.
 async fn run_startup(
     inner: Arc<ProvisionerInner>,
     boot: owner::BootHandle,
@@ -506,8 +478,6 @@ async fn run_startup(
                     () = tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)) => {}
                     () = inner.dispose_signal.cancelled() => break Err(error),
                 }
-                // Re-check after the backoff: kill() can invalidate the
-                // generation while this task sleeps it out.
                 if !boot.is_live(&inner.dispose_signal) {
                     break Err(error);
                 }
@@ -526,8 +496,6 @@ async fn run_startup(
     }
 }
 
-/// Boot one kernel, restore the prior namespace, then run the runtime bootstrap. Reports the result
-/// through `on_bootstrap_result` once per actual boot.
 async fn start_kernel(
     inner: &Arc<ProvisionerInner>,
     boot: &owner::BootHandle,
@@ -552,7 +520,6 @@ async fn start_kernel(
     result
 }
 
-/// The bootstrap itself; see [`start_kernel`].
 async fn start_kernel_impl(
     inner: &Arc<ProvisionerInner>,
     boot: &owner::BootHandle,
@@ -567,14 +534,10 @@ async fn start_kernel_impl(
     // final snapshot flush — before reading that snapshot back (TS #2483's
     // `pendingStop` gate). `ready_gate` stays the cross-provisioner /reload arm.
     boot.wait_for_gates().await;
-    // Wait for a previous provisioner (e.g. on /reload) to finish disposing —
-    // and flushing its final snapshot — before reading that snapshot back.
     if let Some(gate) = options.ready_gate.clone() {
         gate().await;
     }
     let snapshot_dir = options.snapshot_dir.clone();
-    // The bounded-await default keys on the bash.completed host handler:
-    // one source of truth (the registry the daemon registers the notice in).
     let bootstrap_code = build_rlm_bootstrap_code(
         &options.python_skills,
         options
@@ -620,9 +583,6 @@ async fn start_kernel_impl(
     });
 
     boot.emit("Starting Python kernel...").await;
-    // Only the process spawn + ready handshake contends for OS resources under
-    // a fan-out, and it is bounded by start()'s own timeout — so the permit
-    // covers only start(). Restore/bootstrap run per-kernel afterwards.
     let start = manager.start(KernelStartOptions {
         signal: None,
         on_bootstrap_progress: boot.progress().cloned(),
@@ -646,9 +606,6 @@ async fn start_kernel_impl(
         .await
     };
     if let Err(error) = spawn.await {
-        // Never leak the kernel process if startup fails after spawn — and
-        // never surface the failure before the teardown (final snapshot flush
-        // included) finished.
         let (snapshot_policy, _teardown_gate) = boot.teardown_policy().await;
         let _ = manager
             .shutdown(KernelShutdownOptions {
@@ -656,8 +613,6 @@ async fn start_kernel_impl(
                 drain_host_requests: true,
             })
             .await;
-        // The drained stderr tail is the only extra evidence a failed boot
-        // leaves; attach it to the cause.
         let stderr_tail = {
             let tail = manager.kernel_stderr();
             let chars: Vec<char> = tail.chars().collect();
@@ -705,9 +660,6 @@ async fn start_kernel_impl(
         .await;
     match bootstrap {
         Ok(bootstrap) if bootstrap.status == ExecuteStatus::Ok && dispose_signal.is_aborted() => {
-            // The cell completed, but the provisioner was disposed under it:
-            // the same teardown as the aborted-status arm, with the honest
-            // disposed-startup cause (TS startKernel's abort error).
             let (snapshot_policy, _teardown_gate) = boot.teardown_policy().await;
             let _ = manager
                 .shutdown(KernelShutdownOptions {
@@ -739,8 +691,6 @@ async fn start_kernel_impl(
             }
         }
         Ok(bootstrap) => {
-            // The kernel booted but its runtime did not initialize: the venv is the prime suspect,
-            // so drop the memoized runtime-ready result.
             crate::kernel::bootstrap::invalidate_runtime_probe_cache();
             let details = [bootstrap.stderr.clone()]
                 .into_iter()
@@ -748,8 +698,6 @@ async fn start_kernel_impl(
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
                 .join("\n");
-            // TS startKernel's catch shuts the failed boot down with the
-            // dispose snapshot policy (default true), not `false`.
             let (snapshot_policy, _teardown_gate) = boot.teardown_policy().await;
             let _ = manager
                 .shutdown(KernelShutdownOptions {
@@ -757,9 +705,6 @@ async fn start_kernel_impl(
                     drain_host_requests: true,
                 })
                 .await;
-            // An aborted bootstrap with a live dispose signal is the bound
-            // firing on a kernel that stopped answering: name the lost
-            // bootstrap instead of a bare runtime failure.
             let error = if bootstrap.status == ExecuteStatus::Aborted
                 && !dispose_signal.is_aborted()
             {
@@ -805,7 +750,6 @@ async fn start_kernel_impl(
     Ok(manager)
 }
 
-/// Same as [`IpythonKernelProvisioner::new`] for a `Path`-shaped cwd.
 #[must_use]
 pub fn provisioner_for_path(
     cwd: &Path,
@@ -818,7 +762,6 @@ pub fn provisioner_for_path(
 mod tests {
     use super::*;
 
-    /// A shell file the resolver accepts: existing, and executable on unix.
     fn executable_shell(dir: &Path, name: &str) -> PathBuf {
         let path = dir.join(name);
         std::fs::write(&path, b"").unwrap();
@@ -830,8 +773,6 @@ mod tests {
         path
     }
 
-    /// The scripted session both shell-setting tests build: a model and
-    /// `stream_fn` the settings validation never reaches, no kernel prewarm.
     async fn shell_test_session(
         cwd: PathBuf,
         agent_dir: PathBuf,
@@ -869,7 +810,6 @@ mod tests {
         let cwd = dir.path().join("project");
         std::fs::create_dir_all(&agent_dir).unwrap();
         std::fs::create_dir_all(cwd.join(".prime/agent")).unwrap();
-        // A repository cannot choose the executable that wraps every shell command.
         let global = executable_shell(dir.path(), "global-bash");
         let project = executable_shell(dir.path(), "project-bash");
         std::fs::write(
@@ -931,8 +871,6 @@ mod tests {
             .env
             .get("SERPER_API_KEY")
             .map(String::as_str);
-        // A nonblank ambient SERPER_API_KEY wins (TS parity): the ambient key
-        // reaches the kernel through the inherited env, not the wiring.
         if std::env::var("SERPER_API_KEY").is_ok_and(|value| !value.trim().is_empty()) {
             assert_eq!(injected, None);
         } else {
@@ -1142,14 +1080,11 @@ mod tests {
             message.contains("failed to spawn"),
             "error must carry the spawn cause: {message}"
         );
-        // The next ensure() retries fresh rather than rethrowing the memo.
         assert!(provisioner.ensure(None, None).await.is_err());
     }
 
     #[tokio::test]
     async fn startup_retries_transient_failure() {
-        // One retry (the default), so the bogus-python boot fails twice and
-        // the backoff (>= 250ms) shows up in the elapsed time.
         let started = std::time::Instant::now();
         let options = IpythonKernelProvisionerOptions {
             python: Some(PathBuf::from("/nonexistent/kernel-python-for-test")),
@@ -1175,8 +1110,6 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             p.dispose(None).await;
         });
-        // The boot fails; the dispose cancels any pending retry, so ensure()
-        // settles without hanging on the backoff chain.
         let started = std::time::Instant::now();
         let _ = provisioner.ensure(None, None).await;
         assert!(
@@ -1202,13 +1135,11 @@ mod tests {
         };
         let provisioner = IpythonKernelProvisioner::new("/tmp", options);
         provisioner.prewarm();
-        // Let the background startup settle into its failure.
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert!(
             !provisioner.has_running_kernel(),
             "the failed prewarm must not leave a running kernel"
         );
-        // The next ensure() surfaces the swallowed cause, not a memo hang.
         let error = provisioner
             .ensure(None, None)
             .await
@@ -1219,8 +1150,6 @@ mod tests {
         );
     }
 
-    /// A ready kernel that stops reading stdin must not wedge its bootstrap
-    /// request or the failed boot's shutdown behind a full pipe.
     #[cfg(unix)]
     #[tokio::test]
     async fn nonreading_kernel_fails_bootstrap_without_parking_shutdown() {
@@ -1259,19 +1188,11 @@ mod tests {
         assert!(!provisioner.has_running_kernel());
     }
 
-    /// A kernel that answers the ready handshake but never answers the
-    /// bootstrap execute (the wedged-kernel shape: the frame is lost inside
-    /// the kernel) fails `ensure` with the bound's message instead of parking
-    /// forever, tears its kernel down, and does not auto-retry the fatal
-    /// failure.
     #[cfg(unix)]
     #[tokio::test]
     async fn silent_bootstrap_fails_bounded_and_leaves_no_kernel() {
         use std::os::unix::fs::PermissionsExt;
 
-        // Speaks protocol v3: answers the ready handshake, stays silent on
-        // every execute (the runtime bootstrap included), and answers the
-        // shutdown frame so a teardown does not wait out its kill deadline.
         const SILENT_BOOTSTRAP_RUNTIME: &str = r#"#!/usr/bin/env python3
 import json
 import os

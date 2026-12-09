@@ -1,6 +1,3 @@
-// large_futures: stack-resident futures on hot paths by design.
-// too_many_lines: style gate, not correctness. Casts: 64-bit targets;
-// narrowing sits at bounded OS/protocol boundaries.
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -10,11 +7,6 @@
     clippy::cast_precision_loss
 )]
 
-//! End-to-end RPC-mode verification: the real binary serves the TS
-//! `modes/rpc` JSONL command surface over stdio, driven by the scripted
-//! faux provider: protocol contract, core command set, daemon-mode
-//! errors, and the stdin-close lifecycle.
-
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
@@ -22,17 +14,13 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-/// The child plus the tempdir it runs in (it must outlive the child's cwd).
 struct RpcChild {
     child: Child,
-    /// `Some` while the pipe is open: the EOF tests take it (closing stdin).
     stdin: Option<std::process::ChildStdin>,
     lines: Receiver<String>,
     next_id: u64,
-    /// The lease tests also read the agent dir off it.
     home: tempfile::TempDir,
     spawn_stderr: Option<std::process::ChildStderr>,
-    /// Drain the child's stderr AFTER the Drop kills and reaps it (a live pipe blocks).
     drain_stderr_on_drop: bool,
 }
 
@@ -41,14 +29,10 @@ impl RpcChild {
         Self::spawn_seeded(args, script, None, None)
     }
 
-    /// Spawn with a live kernel Python: the background-bash lane needs a
-    /// real kernel behind the `ipython` tool.
     fn spawn_kernel(args: &[&str], script: &Value) -> RpcChild {
         Self::spawn_seeded(args, script, None, Some(Self::kernel_python()))
     }
 
-    /// The kernel Python with prime-agent-runtime installed; a missing
-    /// kernel FAILS the lane loudly (the wake lane's proof).
     fn kernel_python() -> std::path::PathBuf {
         if let Some(explicit) = std::env::var_os("PA_E2E_KERNEL_PYTHON") {
             let explicit = std::path::PathBuf::from(explicit);
@@ -71,8 +55,6 @@ impl RpcChild {
         candidate
     }
 
-    /// Spawn with a seeded `models.json`: the faux provider needs its
-    /// provider entry + key to pass the registry's configured-auth gate.
     fn spawn_seeded(
         args: &[&str],
         script: &Value,
@@ -149,7 +131,6 @@ impl RpcChild {
         id
     }
 
-    /// Read frames until the response `id` answers, returning the events seen before it.
     fn wait_response(&mut self, id: &str, timeout: Duration) -> (Value, Vec<Value>) {
         let deadline = Instant::now() + timeout;
         let mut events = Vec::new();
@@ -179,7 +160,6 @@ impl RpcChild {
         }
     }
 
-    /// Read frames until one event of `event_type` arrives (event-gated).
     fn wait_event(&mut self, event_type: &str, timeout: Duration) -> Value {
         let deadline = Instant::now() + timeout;
         loop {
@@ -211,18 +191,15 @@ impl RpcChild {
         response
     }
 
-    /// Arm the Drop-side stderr drain.
     fn drain_stderr(&mut self) {
         self.drain_stderr_on_drop = true;
     }
 
-    /// The agent dir the child runs with; the lease owner records live under `session-leases`.
     fn agent_dir(&self) -> std::path::PathBuf {
         self.home.path().join("agent")
     }
 }
 
-/// The session files holding a runtime lease right now.
 fn leased_session_files(agent_dir: &std::path::Path) -> Vec<String> {
     let mut leased = Vec::new();
     let Ok(entries) = std::fs::read_dir(agent_dir.join("session-leases")) else {
@@ -242,7 +219,6 @@ fn leased_session_files(agent_dir: &std::path::Path) -> Vec<String> {
     leased
 }
 
-/// Canonical-path comparison: host symlinks must not mask the match.
 fn is_leased(leased: &[String], session_file: &str) -> bool {
     let session_file = std::path::Path::new(session_file);
     leased.iter().any(|leased| {
@@ -301,7 +277,6 @@ fn rpc_get_state_answers_the_fresh_session() {
     client.drain_stderr();
 }
 
-/// The prompt response precedes the turn's stream events (TS `promptResponsePending` buffering).
 #[test]
 fn rpc_prompt_streams_events_after_the_response() {
     let mut client = RpcChild::spawn(
@@ -319,8 +294,6 @@ fn rpc_prompt_streams_events_after_the_response() {
         before.is_empty(),
         "the prompt response precedes every turn event: {before:?}"
     );
-    // The harness digest rides ahead as its own row, so the reply starts
-    // at the first ASSISTANT `message_start`.
     let deadline = Instant::now() + TIMEOUT;
     loop {
         let frame = client.wait_event("message_start", TIMEOUT);
@@ -345,7 +318,6 @@ fn rpc_parse_and_unknown_command_errors() {
         &["--mode", "rpc", "--no-session"],
         &turn_script(&json!(["unused"])),
     );
-    // No id to match on, so match the command name.
     client.send(&json!("not an object"));
     let deadline = Instant::now() + TIMEOUT;
     let parse_error = loop {
@@ -381,8 +353,6 @@ fn rpc_parse_and_unknown_command_errors() {
     client.drain_stderr();
 }
 
-/// Steer and follow-up queue behind a running turn; abort parks them; the next
-/// prompt's run folds the steer and delivers the follow-up (TS `runLoop`).
 #[test]
 fn rpc_steer_and_follow_up_queue_then_abort() {
     let script = json!({
@@ -393,14 +363,11 @@ fn rpc_steer_and_follow_up_queue_then_abort() {
         ],
     });
     let mut client = RpcChild::spawn(&["--mode", "rpc", "--no-session"], &script);
-    // Arm the stderr drain up front: a panic line would otherwise vanish with the pipe.
     client.drain_stderr();
-    // The settings default is "all"; this test needs "one-at-a-time" (TS `setSteeringMode`).
     let mode = client.request(&json!({ "type": "set_steering_mode", "mode": "one-at-a-time" }));
     assert_eq!(mode["success"], true, "the mode is set: {mode}");
     let response = client.request(&json!({ "type": "prompt", "message": "go" }));
     assert_eq!(response["success"], true);
-    // The response fires at admission (TS `preflightResult`): the turn is mid-LLM-call here.
     std::thread::sleep(Duration::from_millis(1000));
     let steer = client.request(&json!({ "type": "steer", "message": "steer this" }));
     assert_eq!(steer["success"], true, "steer queues: {steer}");
@@ -423,7 +390,6 @@ fn rpc_steer_and_follow_up_queue_then_abort() {
     let abort_id = client.command(&json!({ "type": "abort" }));
     let (aborted, before_abort) = client.wait_response(&abort_id, TIMEOUT);
     assert_eq!(aborted["success"], true);
-    // The settle's `agent_end` can land before or after the abort response (no ordering guarantee).
     if !before_abort
         .iter()
         .any(|frame| frame.get("type").and_then(Value::as_str) == Some("agent_end"))
@@ -435,8 +401,6 @@ fn rpc_steer_and_follow_up_queue_then_abort() {
         parked["data"]["sessionActions"]["queuedCount"], 2,
         "the abort parks the queued rows: {parked}"
     );
-    // The next prompt's run folds the parked rows (TS `runLoop`): one run,
-    // two turns, one `agent_end`.
     let second = client.request(&json!({ "type": "prompt", "message": "continue" }));
     assert_eq!(second["success"], true);
     let end = client.wait_event("agent_end", TIMEOUT);
@@ -476,7 +440,6 @@ fn rpc_steer_and_follow_up_queue_then_abort() {
 fn rpc_thinking_level_set_and_cycle() {
     let script = json!({ "responses": ["unused"], "reasoning": true });
     let mut client = RpcChild::spawn(&["--mode", "rpc", "--no-session"], &script);
-    // The changed event lands BEFORE the response: assert it among the pre-response frames.
     let id = client.command(&json!({ "type": "set_thinking_level", "level": "high" }));
     let (response, before) = client.wait_response(&id, TIMEOUT);
     assert_eq!(response["success"], true, "the response: {response}");
@@ -583,7 +546,6 @@ fn rpc_set_session_name_round_trip() {
         &["--mode", "rpc", "--no-session"],
         &turn_script(&json!(["unused"])),
     );
-    // The changed event lands BEFORE the response: assert it among the pre-response frames.
     let id = client.command(&json!({ "type": "set_session_name", "name": "  my session  " }));
     let (response, before) = client.wait_response(&id, TIMEOUT);
     assert_eq!(response["success"], true, "the response: {response}");
@@ -601,7 +563,6 @@ fn rpc_set_session_name_round_trip() {
     client.drain_stderr();
 }
 
-/// `fork` branches at the entry's parent leaf and moves the connection onto the fork's file.
 #[test]
 fn rpc_fork_messages_and_fork_swap() {
     let script = turn_script(&json!(["one", "two"]));
@@ -738,14 +699,12 @@ fn rpc_get_session_stats_answers_the_ts_shape() {
     client.drain_stderr();
 }
 
-/// Regression test: `--mode rpc` must never print the missing-subsystem stub.
 #[test]
 fn rpc_mode_never_prints_the_missing_subsystem_stub() {
     let mut client = RpcChild::spawn(
         &["--mode", "rpc", "--no-session"],
         &turn_script(&json!(["unused"])),
     );
-    // Any answered command proves the transport is live (the stub exited 1).
     let response = client.request(&json!({ "type": "get_state" }));
     assert_eq!(response["success"], true);
     drop(client.stdin.take());
@@ -757,7 +716,6 @@ fn rpc_mode_never_prints_the_missing_subsystem_stub() {
     client.spawn_stderr = None;
 }
 
-/// A fresh persisted session leases its file before the engine can write it.
 #[test]
 fn rpc_fresh_sessions_lease_their_files() {
     let mut client = RpcChild::spawn(&["--mode", "rpc"], &turn_script(&json!(["one"])));
@@ -783,7 +741,6 @@ fn rpc_fresh_sessions_lease_their_files() {
     client.spawn_stderr = None;
 }
 
-/// The `--fork` copy leases its materialized file before the engine writes it.
 #[test]
 fn rpc_fork_leases_the_materialized_file() {
     let mut source = RpcChild::spawn(&["--mode", "rpc"], &turn_script(&json!(["one"])));
@@ -830,7 +787,6 @@ fn rpc_fork_leases_the_materialized_file() {
     forked.spawn_stderr = None;
 }
 
-/// A FAILED whole-session replacement never strands the queued work: the post-turn fold drains it.
 #[test]
 fn rpc_failed_replacement_restarts_the_queue_pump() {
     let script = json!({ "responses": [
@@ -843,7 +799,6 @@ fn rpc_failed_replacement_restarts_the_queue_pump() {
     client.wait_event("message_start", TIMEOUT);
     let steer = client.request(&json!({ "type": "steer", "message": "steer me" }));
     assert_eq!(steer["success"], true, "the steer queues: {steer}");
-    // The crafted header stores a gone cwd, so the switch fails deterministically.
     let bad_file = client.agent_dir().join("bad-cwd-session.jsonl");
     std::fs::write(
         &bad_file,
@@ -869,7 +824,6 @@ fn rpc_failed_replacement_restarts_the_queue_pump() {
         error.contains("Stored session working directory does not exist"),
         "the failure is the crafted stale cwd, not an unrelated refusal: {failed}"
     );
-    // The parked row must still deliver: the fold drains it or the pump delivers after the failure.
     let steer_answer_landed = |frame: &Value| {
         if frame.get("type").and_then(Value::as_str) != Some("agent_end") {
             return false;
@@ -912,12 +866,6 @@ fn rpc_failed_replacement_restarts_the_queue_pump() {
     }
 }
 
-/// An idle RPC session wakes on a background `bash()` completion
-/// (audit #3; TS registers `bash.completed` in every mode): turn 1
-/// starts a detached command and settles, and the completion row runs
-/// as a second turn with no further client command driving it. The
-/// lane must survive a whole-session replacement (the listener serves
-/// the live engine's wake).
 #[test]
 fn rpc_idle_session_runs_a_turn_on_a_background_bash_completion() {
     let mut client = RpcChild::spawn_kernel(
@@ -938,22 +886,16 @@ fn rpc_idle_session_runs_a_turn_on_a_background_bash_completion() {
             "repeatLastResponse": true,
         }),
     );
-    // Replace the whole session BEFORE the background lane runs: the
-    // wake listener must serve the replacement's engine too.
     let fresh = client.request(&json!({ "type": "new_session" }));
     assert_eq!(fresh["data"], json!({ "cancelled": false }));
     let id = client
         .command(&json!({ "type": "prompt", "message": "run the long command in the background" }));
     let (response, _) = client.wait_response(&id, TIMEOUT);
     assert_eq!(response["success"], true, "the response: {response}");
-    // Turn 1 settles on the background command still running.
     client.wait_event("agent_end", TIMEOUT);
-    // The completion row arrives unprompted: its turn is the second
-    // agent_end (the queue pump delivers the steered row).
     client.wait_event("agent_end", Duration::from_secs(30));
 }
 
-/// The 143 exit must not queue behind the replacement's settle.
 #[test]
 fn rpc_sigterm_during_replacement_exits_promptly() {
     let script = json!({ "responses": [ { "text": "slow", "delayMs": 30_000 } ] });
@@ -961,7 +903,6 @@ fn rpc_sigterm_during_replacement_exits_promptly() {
     let response = client.request(&json!({ "type": "prompt", "message": "go" }));
     assert_eq!(response["success"], true);
     client.wait_event("message_start", TIMEOUT);
-    // The replacement queues behind the settle; SIGTERM must cut through both.
     client.send(&json!({ "type": "new_session", "id": "t-replace" }));
     let wait_status = std::process::Command::new("kill")
         .arg("-TERM")
@@ -969,7 +910,6 @@ fn rpc_sigterm_during_replacement_exits_promptly() {
         .status()
         .expect("send SIGTERM");
     assert!(wait_status.success(), "the SIGTERM dispatch succeeded");
-    // Event-gated wait: the pipe closes exactly when the child exits.
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         match client.lines.recv_timeout(Duration::from_millis(500)) {
@@ -988,8 +928,6 @@ fn rpc_sigterm_during_replacement_exits_promptly() {
     client.spawn_stderr = None;
 }
 
-/// A deterministic large session fixture (header, harness-digest, user/assistant/
-/// toolResult turns, final marker pair) sized to scale the pre-summarizer CPU span.
 fn write_corpus_fixture(path: &std::path::Path, size_mib: usize) {
     let home = path.parent().unwrap().parent().unwrap();
     let mut rows: Vec<Value> = Vec::new();
@@ -1029,7 +967,6 @@ fn write_corpus_fixture(path: &std::path::Path, size_mib: usize) {
         );
         rows.push(row);
     }
-    // ~40KB of assistant text per turn keeps the fixture at `size_mib` MiB.
     let paragraph = "Latency tools daemon terminal kernel parity settle memory viewport \
                      streaming cadence corpus sentinel transcript snapshot roster. "
         .repeat(10);
@@ -1158,15 +1095,12 @@ fn write_corpus_fixture(path: &std::path::Path, size_mib: usize) {
     std::fs::write(path, text).unwrap();
 }
 
-/// One timestamped RPC child: each frame records the `Instant` its chunk arrived.
 struct TimedRpcChild {
     child: std::process::Child,
     stdin: std::process::ChildStdin,
     frames: Option<std::sync::mpsc::Receiver<(std::time::Instant, Value)>>,
-    /// Held while the reader is deferred (the stalled-reader oracle).
     pending_stdout: Option<std::process::ChildStdout>,
     next_id: u64,
-    /// Held so the tempdir (the child's cwd) outlives the child: Drop reaps first.
     _home: tempfile::TempDir,
 }
 
@@ -1177,14 +1111,12 @@ impl TimedRpcChild {
         child
     }
 
-    /// Spawn against a live HTTP provider seeded in `models.json` (no faux script).
     fn spawn_with_models(fixture: &std::path::Path, models: &Value) -> TimedRpcChild {
         let mut child = Self::spawn_inner(fixture, None, Some(models));
         child.begin_reading();
         child
     }
 
-    /// Spawn with the reader deferred (stdout held unread until `begin_reading`).
     fn spawn_stalled(fixture: &std::path::Path, script: &Value) -> TimedRpcChild {
         Self::spawn_inner(fixture, Some(script), None)
     }
@@ -1220,7 +1152,6 @@ impl TimedRpcChild {
         let stdin = child.stdin.take().expect("stdin piped");
         let stdout = child.stdout.take().expect("stdout piped");
         let stderr = child.stderr.take().expect("stderr piped");
-        // The child's stderr must drain: an undrained pipe fills and blocks its next log write.
         std::thread::spawn(move || {
             use std::io::Read;
             let mut sink = [0u8; 8192];
@@ -1287,8 +1218,6 @@ impl TimedRpcChild {
         (id, sent)
     }
 
-    /// Read frames until an event of `event_type` arrives (failing if `response`
-    /// or `compaction_end` overtakes it).
     fn wait_event(&mut self, event_type: &str, timeout: Duration) -> (Value, Vec<Value>) {
         let deadline = Instant::now() + timeout;
         let mut earlier = Vec::new();
@@ -1316,7 +1245,6 @@ impl TimedRpcChild {
         }
     }
 
-    /// Read frames until `id`'s response, with the events before it and their instants.
     fn wait_response(&mut self, id: &str, timeout: Duration) -> (Value, Vec<(Instant, Value)>) {
         let deadline = Instant::now() + timeout;
         let mut events = Vec::new();
@@ -1351,9 +1279,6 @@ impl Drop for TimedRpcChild {
     }
 }
 
-/// A local OpenAI-completions SSE mock that holds every summarizer request on a
-/// `Condvar` barrier until the test releases it, letting the test prove causally
-/// that `compaction_start` flushes to stdout while the summarizer is blocked.
 struct GatedSummarizerMock {
     url: String,
     gate: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
@@ -1456,17 +1381,11 @@ impl GatedSummarizerMock {
     }
 }
 
-/// The `compaction_start` frame must reach the client BEFORE the pipeline
-/// completes: hold the mock summarizer behind a deterministic causal barrier
-/// until the client has observed `compaction_start`, then release it and verify
-/// `compaction_end` and the `compact` response arrive only after release.
 #[test]
 fn rpc_compact_flushes_the_start_frame_before_the_pipeline() {
     let home = tempfile::TempDir::new().unwrap();
     let fixture = home.path().join("sess").join("fixture.jsonl");
     write_corpus_fixture(&fixture, 10);
-    // The split-turn cut makes two concurrent summarizer calls; the mock
-    // holds both behind `release()` and answers one summary each.
     let mock = GatedSummarizerMock::start(vec![
         "corpus history summary: the scale corpus ran",
         "corpus turn-prefix summary: the final marker",
@@ -1509,9 +1428,6 @@ fn rpc_compact_flushes_the_start_frame_before_the_pipeline() {
         cs_event.get("result").is_none(),
         "compaction_start carries no result (TS shape)"
     );
-    // Prove the compaction pipeline is actually blocked inside the summarizer
-    // while `compaction_start` has already arrived, and no terminal frame has
-    // landed yet.
     mock.entered
         .recv_timeout(TIMEOUT)
         .expect("summarizer request reached the mock while gated");
@@ -1530,7 +1446,6 @@ fn rpc_compact_flushes_the_start_frame_before_the_pipeline() {
         "no compaction_end or compact response may arrive before the summarizer is released: {queued_while_gated:?}"
     );
 
-    // Release the summarizer and verify `compaction_end` + the response land.
     mock.release();
     let (response, post_release_events) = client.wait_response(&id, TIMEOUT);
     assert_eq!(response["success"], true, "the response: {response}");
@@ -1553,27 +1468,20 @@ fn rpc_compact_flushes_the_start_frame_before_the_pipeline() {
     );
 }
 
-/// The flush is bounded against a stalled reader: with the pipe full the writer
-/// blocks mid-write and the compaction must still complete.
 #[test]
 fn rpc_compact_flush_is_bounded_against_a_stalled_reader() {
     let home = tempfile::TempDir::new().unwrap();
     let fixture = home.path().join("sess").join("fixture.jsonl");
     write_corpus_fixture(&fixture, 10);
     let script = json!({
-        // The split-turn cut makes two concurrent summarizer calls; the
-        // script queues one response each.
         "responses": [
             { "text": "corpus history summary: the scale corpus ran" },
             { "text": "corpus turn-prefix summary: the final marker" },
         ],
     });
     let mut client = TimedRpcChild::spawn_stalled(&fixture, &script);
-    // No reader touches stdout: the response fills the pipe, so the flush retires at the budget.
     let (messages, _) = client.command(&json!({ "type": "get_messages" }));
     let (id, _) = client.command(&json!({ "type": "compact" }));
-    // The compaction runs BEHIND the stalled pipe: the durable row's appearance IS
-    // the readiness signal (polled, never a fixed sleep).
     let row_deadline = Instant::now() + Duration::from_secs(4);
     let mut compacted_behind_the_stall = false;
     while Instant::now() < row_deadline {
@@ -1592,23 +1500,18 @@ fn rpc_compact_flush_is_bounded_against_a_stalled_reader() {
         "the compaction never ran behind the stalled reader: the flush \
          wedged the command on the reader"
     );
-    // The stall drains now: every held frame flows, the compact's response among them.
     let _ = messages;
     client.begin_reading();
     let (response, _) = client.wait_response(&id, TIMEOUT);
     assert_eq!(response["success"], true, "the response: {response}");
 }
 
-/// The prompt-admitted `/compact`'s frames ride the prompt-response buffer (TS
-/// `promptResponsePending`) and publish AFTER the response.
 #[test]
 fn rpc_prompt_admitted_compact_frames_flush_after_the_response() {
     let home = tempfile::TempDir::new().unwrap();
     let fixture = home.path().join("sess").join("fixture.jsonl");
     write_corpus_fixture(&fixture, 10);
     let script = json!({
-        // The split-turn cut makes two concurrent summarizer calls; the
-        // script queues one response each.
         "responses": [
             { "text": "corpus history summary: the scale corpus ran" },
             { "text": "corpus turn-prefix summary: the final marker" },
@@ -1616,7 +1519,6 @@ fn rpc_prompt_admitted_compact_frames_flush_after_the_response() {
     });
     let mut client = TimedRpcChild::spawn(&fixture, &script);
     let (id, _) = client.command(&json!({ "type": "prompt", "message": "/compact" }));
-    // Collect every frame until the response and both compaction frames arrive.
     let deadline = Instant::now() + TIMEOUT;
     let mut seen: Vec<Value> = Vec::new();
     loop {

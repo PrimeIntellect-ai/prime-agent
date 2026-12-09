@@ -1,8 +1,3 @@
-//! Server-sent event decoding shared by streaming providers.
-//!
-//! Mirrors the TS SSE decoder: \n, \r\n and \r line breaks, comment lines, `event:`/`data:` fields
-//! and multi-line data, blank-line/EOF flush.
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerSentEvent {
     pub event: Option<String>,
@@ -70,7 +65,6 @@ impl SseDecoder {
         Self::default()
     }
 
-    /// Feed a chunk of decoded text; returns complete events in order.
     pub fn push_text(&mut self, text: &str) -> Vec<ServerSentEvent> {
         // The retained tail is one partial line, already scanned: resume at the
         // new chunk, one byte early when the tail ends in a held `\r` that this
@@ -90,7 +84,6 @@ impl SseDecoder {
                 // next chunk completes. Ending the line here would make that
                 // `\n` a false blank line, which dispatches the event early and
                 // splits one response into two (or drops the text entirely when
-                // the provider's chunk boundary lands between them).
                 b'\r' if bytes.get(index + 1).is_none() => break,
                 b'\r' | b'\n' => 1,
                 _ => {
@@ -108,7 +101,6 @@ impl SseDecoder {
         events
     }
 
-    /// Signal end of stream; flushes the final line and trailing event.
     pub fn finish(&mut self) -> Vec<ServerSentEvent> {
         let mut events = Vec::new();
         // Remaining buffer without a line break is the last line.
@@ -145,7 +137,7 @@ mod tests {
         let mut decoder = SseDecoder::new();
         let events = decoder.push_text(&text);
         let extra = decoder.finish();
-        assert_eq!(events.len() + extra.len(), 44); // 43 chunks + [DONE]
+        assert_eq!(events.len() + extra.len(), 44);
         let expected_lines: Vec<&str> = text
             .lines()
             .filter(|line| line.starts_with("data: "))
@@ -169,9 +161,6 @@ mod tests {
 
     #[test]
     fn a_crlf_split_across_chunks_is_one_line_ending_not_two() {
-        // Discussion #4299: the HTTP chunk boundary fell between `\r` and `\n`,
-        // so the decoder ended the line at `\r` and the `\n` became a false
-        // blank line - dispatching "a" alone and dropping the joined text.
         let mut decoder = SseDecoder::new();
         assert!(decoder.push_text("data: a\r").is_empty());
         let events = decoder.push_text("\ndata: b\r\n\r\n");

@@ -1,6 +1,3 @@
-//! The stream wrapper that binds one session's recorder to its provider
-//! turns (TS `wrapStreamFnWithSemanticEdges`).
-
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -12,12 +9,6 @@ use sha2::{Digest as _, Sha256};
 
 use super::{model_request_headers, SemanticEdgeRecorder};
 
-/// Bind a stream function to one session's recorder (TS
-/// `wrapStreamFnWithSemanticEdges`; the Rust engine wraps it OUTERMOST,
-/// over the timing-instrumented fn). `request_started` is appended before
-/// the wire call; the request commits or fails when its stream resolves
-/// (an error/aborted final message is a failure). A disabled recorder
-/// leaves the call untouched: no id, no headers, no event.
 pub(crate) fn wrap_stream_fn(recorder: Arc<SemanticEdgeRecorder>, inner: StreamFn) -> StreamFn {
     Arc::new(move |model, context, mut options| {
         let recorder = Arc::clone(&recorder);
@@ -82,10 +73,6 @@ impl Drop for PendingRequestGuard {
     }
 }
 
-/// A provider stream observed by the recorder: `result()` settles the
-/// request by its final stop reason, and an unsettled stream fails at
-/// `close()` or drop — TS observes an abort as a failed request, not a
-/// stuck in-flight one.
 struct SemanticStream {
     inner: Box<dyn ModelStream>,
     recorder: Arc<SemanticEdgeRecorder>,
@@ -94,8 +81,6 @@ struct SemanticStream {
 }
 
 impl SemanticStream {
-    /// Settle a resolved stream by its final stop reason (TS observe: an
-    /// error/aborted final message is a failed request).
     fn settle_by_stop_reason(&mut self, message: &AssistantMessage) {
         if self.settled {
             return;
@@ -108,8 +93,6 @@ impl SemanticStream {
         }
     }
 
-    /// Settle an unresolved stream as failed (a rejected result, a close,
-    /// or the drop).
     fn fail(&mut self) {
         if self.settled {
             return;
@@ -153,18 +136,10 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-/// sha256 over the canonical JSON of one fingerprint input (TS
-/// `digestJson`).
 fn digest_json(value: &impl serde::Serialize) -> [u8; 32] {
     sha256(&serde_json::to_vec(value).unwrap_or_default())
 }
 
-/// Fingerprint of one turn call body (TS `hashTurnBody`, in-memory only —
-/// never on disk): the recorder reuses a parked retry's id only for an
-/// equal fingerprint. It hashes a bounded subset (model, options,
-/// system-prompt digest, message count, last-message digest, tools
-/// digest) so the full body is never re-serialized per request; the
-/// fingerprint only gates parked-retry id reuse within one retry window.
 fn turn_fingerprint(
     model: &Model,
     context: &LlmContext,

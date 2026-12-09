@@ -1,7 +1,3 @@
-//! Custom-message row rendering: each component's row geometry and theme
-//! colors. The refinement components live in the sibling `refinement`
-//! module; compaction outcomes render through the chat status rows.
-
 use super::{
     AgentMessageDirection, AgentMessageRow, CustomPanelRow, ShellCompletionOutcome,
     ShellCompletionRow, AGENT_MESSAGE_LABEL,
@@ -16,8 +12,6 @@ pub(crate) fn spacer() -> Line {
     Vec::new()
 }
 
-/// The bold `[<name>]` label shared by the skill card and the generic
-/// custom panel.
 pub(crate) fn custom_message_label(name: &str, theme: &Theme) -> Span {
     Span::styled(
         format!("[{name}]"),
@@ -27,8 +21,6 @@ pub(crate) fn custom_message_label(name: &str, theme: &Theme) -> Span {
     )
 }
 
-/// A `Text(spans, 1, 0)` row set: content wrapped at `width - 2`, one margin
-/// column, padded to the full width with the default style.
 pub(crate) fn text_rows(spans: &Line, width: usize) -> Vec<Line> {
     let content_width = width.saturating_sub(2).max(1);
     let flat: String = spans.iter().map(|s| s.content.as_str()).collect();
@@ -45,10 +37,6 @@ pub(crate) fn text_rows(spans: &Line, width: usize) -> Vec<Line> {
         .collect()
 }
 
-/// The `✉ <label> · <participant>` summary line, with sanctioned divergences from TS:
-/// the `✉` mail envelope (Kevin directive 2026-09-24) renders green (operator directive
-/// 2026-09-24), and the participant is the viewer-relative arrow plus the counterpart's
-/// name (operator directive 2026-09-25).
 pub(crate) fn agent_message_summary_line(
     direction: AgentMessageDirection,
     counterpart: &str,
@@ -73,8 +61,6 @@ pub(crate) fn agent_message_summary_line(
     ]
 }
 
-/// The received agent-message rows: a leading blank (spacing-driven), the summary header
-/// (no body preview), and the `╰─`-guttered body when expanded.
 pub(crate) fn render_agent_message(
     row: &AgentMessageRow,
     detail: Detail,
@@ -94,8 +80,6 @@ pub(crate) fn render_agent_message(
     out
 }
 
-/// Each source line wraps at `width - 4`: the first rendered line carries
-/// the `╰─ ` gutter, the rest three spaces, all in `customMessageText`.
 pub(crate) fn agent_message_body(message: &str, theme: &Theme, width: usize) -> Vec<Line> {
     let safe_width = width.max(1);
     let text_width = super::geometry::agent_body_width(width);
@@ -116,8 +100,6 @@ pub(crate) fn agent_message_body(message: &str, theme: &Theme, width: usize) -> 
         .into_iter()
         .enumerate()
         .map(|(index, line)| {
-            // The first rendered line carries the dim `╰─ ` gutter,
-            // continuation lines three unstyled spaces.
             let mut row: Line = vec![Span::raw(" ")];
             if index == 0 {
                 row.push(Span::styled("\u{2570}\u{2500} ".to_string(), dim));
@@ -132,7 +114,6 @@ pub(crate) fn agent_message_body(message: &str, theme: &Theme, width: usize) -> 
         .collect()
 }
 
-/// Plain-text truncate with an explicit ellipsis.
 pub(crate) fn truncate_text(text: &str, width: usize, ellipsis: &str) -> String {
     let line: Line = vec![Span::raw(text.to_string())];
     let truncated = truncate_line(&line, width, ellipsis);
@@ -142,8 +123,6 @@ pub(crate) fn truncate_text(text: &str, width: usize, ellipsis: &str) -> String 
         .collect::<String>()
 }
 
-/// One shell-completion row, standalone form: the header mark, then the
-/// raw content under the branch gutter when expanded.
 pub(crate) fn render_shell_completion(
     row: &ShellCompletionRow,
     detail: Detail,
@@ -175,7 +154,6 @@ pub(crate) fn render_shell_completion(
     out
 }
 
-/// Pad a rendered line to the full width with a base style.
 pub(crate) fn pad_with(mut line: Line, width: usize, base: Style) -> Line {
     let used: usize = line.iter().map(|s| str_width(&s.content)).sum();
     if used < width {
@@ -184,8 +162,6 @@ pub(crate) fn pad_with(mut line: Line, width: usize, base: Style) -> Line {
     line
 }
 
-/// One generic custom row: a leading blank, the bold `[<customType>]` label, then the
-/// always-shown markdown body in `customMessageText` under the branch gutter.
 pub(crate) fn render_custom_panel(row: &CustomPanelRow, theme: &Theme, width: usize) -> Vec<Line> {
     let md = super::geometry::markdown_style(ThemeColor::CustomMessageText, theme);
     let mut out = vec![spacer()];
@@ -233,8 +209,6 @@ mod tests {
             " \u{2709} Agent message \u{b7} \u{2193} model-probe"
         );
         assert!(!header.contains("ready"), "no preview: {header:?}");
-        // Colors: green envelope, muted label, dim viewer-relative arrow
-        // plus name.
         let green = theme().fg_style(ThemeColor::Success);
         let muted = theme().fg_style(ThemeColor::Muted);
         let dim = theme().fg_style(ThemeColor::Dim);
@@ -250,7 +224,6 @@ mod tests {
 
     #[test]
     fn agent_message_header_never_carries_the_body() {
-        // An empty body and a long body render the SAME collapsed header.
         for message in ["  \n  ".to_string(), format!("{} end", "word ".repeat(20))] {
             let row = AgentMessageRow {
                 direction: AgentMessageDirection::Received,
@@ -266,7 +239,6 @@ mod tests {
         }
     }
 
-    /// The arrow comes from the row's actual direction, never parsed out of a string.
     #[test]
     fn agent_message_arrows_follow_the_row_direction() {
         for (direction, arrow) in [
@@ -305,8 +277,6 @@ mod tests {
         assert_eq!(flat(&rows[2]), "    line two");
         let dim = theme().fg_style(ThemeColor::Dim);
         let body = theme().fg_style(ThemeColor::CustomMessageText);
-        // The first rendered line carries the dim gutter, continuation
-        // rows three unstyled spaces.
         assert_eq!(
             rows[1][1],
             Span::styled("\u{2570}\u{2500} ".to_string(), dim)
@@ -367,8 +337,6 @@ mod tests {
             theme().fg_style(ThemeColor::Error),
             "error when failed"
         );
-        // The expanded body is the raw content under the branch gutter: the gutter on
-        // the first content row, the four-column continuation on the blank source line.
         let row = ShellCompletionRow {
             label: "Background shell command finished".to_string(),
             outcome: ShellCompletionOutcome::Finished,
@@ -400,7 +368,6 @@ mod tests {
             content: "[autonomous-status: on]".to_string(),
         };
         let rows = render_custom_panel(&row, &theme(), 40);
-        // No box background anywhere on the row.
         assert_eq!(
             rows[1][1],
             custom_message_label("autonomous_status", &theme())

@@ -1,8 +1,3 @@
-//! Harness digest delivery: compose the continual-harness state into the
-//! model-facing `[harness-digest]` context message and deliver it at cold
-//! context boundaries (session start, resume, compaction head); the
-//! deferred first-turn row rides the turn's prompt messages.
-
 use std::path::PathBuf;
 
 use pa_agent::types::{AgentMessage, Message, UserContent, UserPart};
@@ -19,22 +14,15 @@ use super::messages::{HARNESS_DIGEST_PREFIX, HARNESS_DIGEST_SUFFIX};
 #[cfg(test)]
 mod direction;
 
-/// Session-scoped digest inputs: where harness state lives and which
-/// interfaces the digest may reference.
 #[derive(Debug, Clone)]
 pub struct HarnessDigestContext {
-    /// Global harness state directory (`<agent dir>/harness`).
     pub global_dir: PathBuf,
-    /// Session-local harness state directory (session artifact dir), when the
-    /// session persists artifacts.
     pub local_dir: Option<PathBuf>,
     pub include_ipython: bool,
     pub include_shell_examples: bool,
     pub include_refine: bool,
 }
 
-/// Relevance terms for digest entry ranking: the active goal objective
-/// (strongest) plus the last few user/assistant texts, newest first.
 #[must_use]
 pub fn digest_query_terms(
     goal_objective: Option<&str>,
@@ -58,16 +46,12 @@ pub fn digest_query_terms(
     terms
 }
 
-/// One digest render: the body plus the fingerprint of the harness state
-/// that produced it; query terms drive the render but stay out of the fingerprint.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HarnessDigestRender {
     pub digest: String,
     pub state_fingerprint: String,
 }
 
-/// The rendered digest body (the `<harness_state>` content): merged global +
-/// local harness state, ranked by the query terms.
 #[must_use]
 pub fn harness_digest_text(
     context: &HarnessDigestContext,
@@ -76,8 +60,6 @@ pub fn harness_digest_text(
     render_digest_with_fingerprint(context, query_terms).digest
 }
 
-/// Render the digest body and its state fingerprint from one merged-state
-/// read.
 fn render_digest_with_fingerprint(
     context: &HarnessDigestContext,
     query_terms: HarnessQueryTerms,
@@ -110,8 +92,6 @@ fn render_digest_with_fingerprint(
     }
 }
 
-/// Digest inputs captured from the live session; the disk read happens at
-/// render time, so a render at the compaction commit reads mid-run state.
 #[derive(Debug, Clone)]
 pub struct HarnessDigestInputs {
     pub context: HarnessDigestContext,
@@ -124,8 +104,6 @@ impl HarnessDigestInputs {
         self.render_with_fingerprint().digest
     }
 
-    /// Render the body plus the fingerprint of the state behind it (one
-    /// state read feeds both).
     #[must_use]
     pub fn render_with_fingerprint(&self) -> HarnessDigestRender {
         render_digest_with_fingerprint(&self.context, self.terms.clone())
@@ -137,9 +115,6 @@ pub fn harness_digest_message_text(digest: &str) -> String {
     format!("{HARNESS_DIGEST_PREFIX}{digest}{HARNESS_DIGEST_SUFFIX}")
 }
 
-/// The digest as the loop's custom prompt row: it rides the run's prompt
-/// messages and converts to a user turn at the loop's LLM boundary.
-///
 /// # Panics
 ///
 /// Panics if serializing the digest row payload fails, which cannot happen
@@ -167,9 +142,6 @@ pub fn harness_digest_prompt_row(
     })
 }
 
-/// The digest as a session message payload for persistence (display:
-/// false, the digest plus its fingerprint in details).
-///
 /// # Errors
 ///
 /// Returns the underlying I/O error when the durable append fails.
@@ -189,8 +161,6 @@ pub fn persist_digest(
     )
 }
 
-/// The raw digest carried by one loop-context user row, when it carries the
-/// digest frame (standalone digest rows, the block leading a summary row).
 fn digest_from_frame(text: &str) -> Option<&str> {
     let after_prefix = text
         .strip_prefix(super::messages::HARNESS_DIGEST_PREFIX)
@@ -204,9 +174,6 @@ fn digest_from_frame(text: &str) -> Option<&str> {
     Some(end.trim_end_matches('\n'))
 }
 
-/// The newest in-context digest and its state fingerprint: a fingerprint-less
-/// latest (a converted user turn) falls back to rendered-text comparison, and
-/// recency is by timestamp — out-of-context entries must not suppress delivery.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LatestContextDigest {
     pub timestamp: i64,
@@ -285,8 +252,6 @@ pub fn latest_context_digest_details(messages: &[AgentMessage]) -> Option<Latest
     latest
 }
 
-/// The newest digest recorded in the session's typed context rows; this typed
-/// view is where a fingerprint-less latest recovers its fingerprint.
 fn latest_typed_digest_details(messages: &[SessionAgentMessage]) -> Option<LatestContextDigest> {
     fn consider(
         latest: &mut Option<LatestContextDigest>,
@@ -344,8 +309,6 @@ fn latest_typed_digest_details(messages: &[SessionAgentMessage]) -> Option<Lates
     latest
 }
 
-/// Session artifact directory implied by a conversation-log path
-/// (`dirname(dirname(file))/session-artifacts/<id>`).
 #[must_use]
 pub fn session_artifact_dir_for_log(log: &std::path::Path) -> Option<PathBuf> {
     let id = log.file_stem()?.to_string_lossy().to_string();
@@ -353,14 +316,11 @@ pub fn session_artifact_dir_for_log(log: &std::path::Path) -> Option<PathBuf> {
     Some(artifacts_root.join(id))
 }
 
-/// Session-local harness state directory implied by a conversation-log path
-/// (the artifact dir plus the harness subdir).
 #[must_use]
 pub fn local_harness_dir_for_log(log: &std::path::Path) -> Option<PathBuf> {
     session_artifact_dir_for_log(log).map(|dir| dir.join(crate::refinement::HARNESS_STATE_DIR_NAME))
 }
 
-/// Session message view of the digest entries (resume context rebuild).
 #[must_use]
 pub fn digest_session_message(entry: &FileEntry) -> Option<SessionAgentMessage> {
     let FileEntry::CustomMessage { payload, .. } = entry else {
@@ -381,11 +341,7 @@ pub fn digest_session_message(entry: &FileEntry) -> Option<SessionAgentMessage> 
     ))
 }
 
-// Delivery mechanics: the `AgentSession` methods that drive the
-// cold-boundary delivery invariant (private fields reachable here).
 impl super::AgentSession {
-    /// Cold-boundary digest delivery: empty contexts defer to the first committed
-    /// turn; non-empty contexts append when the newest digest is stale, without events.
     pub(crate) async fn ensure_harness_digest_context(&self) -> anyhow::Result<()> {
         let state = self.agent.state().await;
         let empty = state.messages.is_empty();
@@ -399,20 +355,12 @@ impl super::AgentSession {
         Ok(())
     }
 
-    /// Re-arm the deferred digest after an admission lost the run slot
-    /// before the prompt processed its rows: the digest delivery never ran,
-    /// so the next admission still owes it (rendered fresh from the live
-    /// state at that point).
     pub(crate) fn rearm_digest_pending(&self) {
         self.digest_pending
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// The deferred first-turn digest as the prompt row that rides the turn's
-    /// admission; disabled sessions defer the pending flag until enabled.
     pub(crate) async fn pending_digest_prompt_row(&self) -> anyhow::Result<Option<AgentMessage>> {
-        // Preserve the pending flag while disabled; a consumed delivery must
-        // never be re-armed merely by toggling the setting off and on.
         if !self.harness_refinements_enabled() {
             return Ok(None);
         }
@@ -431,9 +379,6 @@ impl super::AgentSession {
         }))
     }
 
-    /// The digest inputs captured from the live session: interface flags plus
-    /// relevance terms. `None` when the session carries no harness state; the
-    /// disk read stays deferred to render time, so a snapshot reads fresh state.
     pub(crate) async fn harness_digest_inputs(&self) -> Option<HarnessDigestInputs> {
         if !self.harness_refinements_enabled() {
             return None;
@@ -451,17 +396,12 @@ impl super::AgentSession {
         Some(HarnessDigestInputs { context, terms })
     }
 
-    /// The digest to deliver at this boundary, when the newest in-context digest
-    /// is stale against it: a fingerprint match is fresh regardless of the
-    /// rendered text. The comparison is against the live loop context only.
     async fn fresh_digest(&self) -> Option<HarnessDigestRender> {
         let fresh = self
             .harness_digest_inputs()
             .await?
             .render_with_fingerprint();
         let mut latest = latest_context_digest_details(&self.agent.state().await.messages);
-        // Fingerprint recovery for converted rows (a rebuild drops the typed payload):
-        // a fingerprint-less latest borrows the typed row's fingerprint when it is the same digest.
         if latest
             .as_ref()
             .is_some_and(|details| details.state_fingerprint.is_none())
@@ -504,8 +444,6 @@ impl super::AgentSession {
         Ok(())
     }
 
-    /// The last four user/assistant texts, newest first (digest ranking) — the NEWEST
-    /// four texts of the recent window, never the chronological head.
     async fn recent_message_texts_newest_first(&self) -> Vec<String> {
         use pa_agent::types::{AgentMessage, AssistantContent, Message};
         let state = self.agent.state().await;
@@ -529,8 +467,6 @@ impl super::AgentSession {
                 _ => None,
             })
             .collect();
-        // Keep the newest four texts (the window tail): `truncate(4)`
-        // would keep the chronological head and rank the wrong end.
         if texts.len() > 4 {
             texts.drain(..texts.len() - 4);
         }
@@ -539,7 +475,6 @@ impl super::AgentSession {
     }
 }
 
-/// The text of a loop user message (string content or joined text parts).
 fn loop_user_text(content: &pa_agent::types::UserContent) -> String {
     match content {
         pa_agent::types::UserContent::Text(text) => text.clone(),

@@ -1,0 +1,1 @@
+- Internal: removed unnecessary and narrating comments across all Rust crates, `prime-agent-runtime`, and `scripts` (keeping safety, compiler-required, and unchangeable external-constraint comments; no behavior change).

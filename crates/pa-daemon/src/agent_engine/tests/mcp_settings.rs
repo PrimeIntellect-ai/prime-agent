@@ -1,4 +1,3 @@
-//! Configuration-only coverage: never build a session, kernel, or MCP transport.
 use super::*;
 
 #[test]
@@ -63,7 +62,6 @@ fn mcp_settings_stay_global_after_refresh_and_cwd_rebind() {
                 .unwrap(),
             json!({})
         );
-        // A global edit still takes effect when the live manager refreshes.
         global["mcpServers"]["user-server"]["args"] = json!(["updated-user-argument"]);
         std::fs::write(agent_dir.join("settings.json"), global.to_string()).unwrap();
     }

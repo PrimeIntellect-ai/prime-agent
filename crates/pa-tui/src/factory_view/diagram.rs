@@ -1,30 +1,12 @@
-//! The `/factory` view's diagram model: the snapshot shapes (states,
-//! transitions, live nodes, usage — including each stage's agent
-//! occupancy counts), the status glyphs and colors, and the compact
-//! guard rendering. One graph model feeds the ASCII diagram, so the
-//! in-terminal highlighting and the per-stage occupancy labels are the
-//! same statement. Every daemon-provided string the model keeps scrubs
-//! its control bytes at the parse seam (`scrubbed`): wire text can
-//! never drive the terminal.
-
 use serde_json::Value;
 
 use super::get_either;
 use crate::theme::ThemeColor;
 
-/// One daemon-provided string scrubbed for the terminal
-/// (`crate::menu_panel::scrub_controls`, the bash activity lane's rule):
-/// the diagram's rows paint wire-provided ids, subagent names, guard
-/// labels, statuses, and errors — none of them may carry a control byte
-/// into a styled span (an OSC sequence in that text could otherwise
-/// drive the terminal, e.g. overwrite the operator's clipboard via
-/// OSC 52). The scrub lands at this parse seam, so every diagram row
-/// paints terminal-safe text.
 fn scrubbed(text: &str) -> String {
     crate::menu_panel::scrub_controls(text)
 }
 
-/// One machine state's declared shape.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FactoryState {
     pub id: String,
@@ -32,13 +14,8 @@ pub struct FactoryState {
     pub lifecycle: String,
     pub max_entries: u64,
     pub subagent: Option<String>,
-    /// A python state's `<import>.<callable>`; such a state has no subagent.
     pub python: Option<String>,
-    /// The agent's model selector, when the graph names one.
     pub model: Option<String>,
-    /// A mermaid node's shape label: the box's second line, empty when
-    /// the node carries none. Machine states never carry one, and their
-    /// box keeps its own model/python detail.
     pub label: Option<String>,
 }
 
@@ -74,7 +51,6 @@ impl FactoryState {
     }
 }
 
-/// One declared transition: a join carries every source in `from`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FactoryTransition {
     pub from: Vec<String>,
@@ -107,16 +83,11 @@ impl FactoryTransition {
         })
     }
 
-    /// The compact edge label: `a + b` for a join, the source id otherwise.
     pub fn edge_label(&self) -> String {
         self.from.join(" + ")
     }
 }
 
-/// One last-fired edge from the snapshot's trailing window. The optional
-/// `when` carries the guard that fired — two guarded transitions may
-/// share one from+to pair, so the guard is the identity that tells the
-/// diagram WHICH of them fired.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FactoryEdge {
     pub from: Vec<String>,
@@ -149,16 +120,10 @@ impl FactoryEdge {
         })
     }
 
-    /// The compact edge label, matching the transition's form.
     pub fn edge_label(&self) -> String {
         self.from.join(" + ")
     }
 
-    /// Whether this fired edge is the given transition (the same
-    /// sources, the same target, and the same guard — the snapshot's
-    /// `from` may arrive in either order for a join, so the source
-    /// comparison is order-free; a shared from+to pair with different
-    /// guards never cross-marks).
     pub fn matches(&self, transition: &FactoryTransition) -> bool {
         self.to == transition.to
             && self.from.len() == transition.from.len()
@@ -170,10 +135,6 @@ impl FactoryEdge {
     }
 }
 
-/// One instance row of a node: its status and the child it spawned
-/// (`child`, the `rlm_child_id`; a retry overwrites it in place, so the
-/// row always names its latest attempt). The child id is an identity,
-/// never painted, so it stays raw like the run id.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FactoryInstance {
     pub status: String,
@@ -184,12 +145,6 @@ pub struct FactoryInstance {
     pub index: u64,
 }
 
-/// One live node's runtime state (the `status()` node shape, compact
-/// lane). `running`/`queued` are the kernel's per-stage agent counts —
-/// how many agents run at the stage and how many queue behind them —
-/// and both are single-word keys, so the wire's two spellings carry
-/// them identically. `None` on an older kernel's reply, where the
-/// accessors derive the counts from the instance rows.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FactoryNodeState {
     pub status: String,
@@ -256,8 +211,6 @@ impl FactoryNodeState {
         })
     }
 
-    /// The hysteresis signature's node part: the status, entries, and
-    /// per-instance statuses.
     pub fn signature(&self) -> String {
         format!(
             "{}/{}:{}[{}]",
@@ -272,10 +225,6 @@ impl FactoryNodeState {
         )
     }
 
-    /// The state's latest spawned child: the last instance row (report
-    /// order — entry order, then instance order) that carries a child.
-    /// The one predicate behind a state row's selectability, its muted
-    /// paint, and its open/stop target.
     #[must_use]
     pub fn latest_child(&self) -> Option<(&str, &FactoryInstance)> {
         self.instances
@@ -284,14 +233,6 @@ impl FactoryNodeState {
             .find_map(|instance| Some((instance.child.as_deref()?, instance)))
     }
 
-    /// Whether the node is in flight: an entry pending (awaiting its
-    /// inputs) or running, an instance still running or queued, or — for
-    /// snapshots without entry rows — the derived `running` status. The
-    /// instance arm is the occupancy contract: a foreach entry that failed
-    /// permanently is terminal at the entry layer while its admitted
-    /// siblings still run, so the row stays bright exactly while its
-    /// occupancy label can be nonzero. A never-entered node (no entries)
-    /// is not active: the diagram paints it dim, not bright.
     pub fn is_active(&self) -> bool {
         if self.entries.is_empty() {
             return self.status == "running";
@@ -304,19 +245,12 @@ impl FactoryNodeState {
             || self.queued_agents() > 0
     }
 
-    /// Agents at this stage in flight (admitted children still
-    /// running): the kernel's per-stage count when the reply carries
-    /// it, else derived from the instance rows (an older kernel's
-    /// reply).
     #[must_use]
     pub fn running_agents(&self) -> u64 {
         self.running
             .unwrap_or_else(|| self.instance_count("running"))
     }
 
-    /// Agents at this stage queued (prepared, never admitted): the
-    /// kernel's per-stage count when the reply carries it, else derived
-    /// from the instance rows (an older kernel's reply).
     #[must_use]
     pub fn queued_agents(&self) -> u64 {
         self.queued
@@ -330,9 +264,6 @@ impl FactoryNodeState {
             .count() as u64
     }
 
-    /// The stage's occupancy label — `3 run · 2 queued` — when agents
-    /// sit at this stage; a stage at rest carries no fragment. The
-    /// ASCII row renders the stage's live headcount.
     #[must_use]
     pub fn occupancy_label(&self) -> String {
         let running = self.running_agents();
@@ -344,8 +275,6 @@ impl FactoryNodeState {
         }
     }
 
-    /// The row's status text: the status, the entry count, and the error
-    /// when one settled badly.
     #[must_use]
     pub fn status_line(&self, state: &FactoryState) -> String {
         let mut text = self.status.clone();
@@ -364,7 +293,6 @@ impl FactoryNodeState {
     }
 }
 
-/// The run's usage block.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FactoryUsage {
     pub running: u64,
@@ -404,8 +332,6 @@ impl FactoryUsage {
     }
 }
 
-/// The status glyph and color for one node row: active nodes bright,
-/// pending dim, done muted, errors red (the diagram's highlighting).
 #[must_use]
 pub fn node_glyph(status: &str) -> (&'static str, ThemeColor) {
     match status {
@@ -418,7 +344,6 @@ pub fn node_glyph(status: &str) -> (&'static str, ThemeColor) {
     }
 }
 
-/// The run-state color for the panel header.
 #[must_use]
 pub fn run_state_color(state: Option<&str>) -> ThemeColor {
     match state {
@@ -429,7 +354,6 @@ pub fn run_state_color(state: Option<&str>) -> ThemeColor {
         _ => ThemeColor::Muted,
     }
 }
-/// The compact guard rendering: `verdict.approved eq false`.
 #[must_use]
 pub fn format_guard(when: &Value) -> Option<String> {
     let object = when.as_object()?;
@@ -445,9 +369,6 @@ pub fn format_guard(when: &Value) -> Option<String> {
             "{output}{path} {op} {}",
             serde_json::to_string(value).ok()?
         )),
-        // The valueless form reads `output.path op` (the same shape as the
-        // valued form minus the comparison target — `verdict exists`, not
-        // `verdictexists`).
         None => Some(format!("{output}{path} {op}")),
     }
 }

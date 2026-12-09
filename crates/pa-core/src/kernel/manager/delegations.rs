@@ -1,5 +1,3 @@
-//! `ReplKernelManager` delegations onto Inner.
-
 use super::{
     AbortSignal, Admission, Arc, ExecuteOptions, Inner, InternalExecuteResult, ReplKernelManager,
     Request, RestoreResult, SnapshotResult,
@@ -14,8 +12,6 @@ impl ReplKernelManager {
     }
 
     pub(crate) fn schedule_snapshot(&self) {
-        // Spawn on the shared runtime: the debounced snapshot must outlive the
-        // cell that scheduled it.
         let inner = Arc::clone(&self.inner);
         if tokio::runtime::Handle::try_current()
             .map(|handle| {
@@ -24,9 +20,7 @@ impl ReplKernelManager {
                 })
             })
             .is_err()
-        {
-            // No runtime (e.g. sync drop path): the snapshot stays pending.
-        }
+        {}
     }
 
     pub(crate) async fn capture_snapshot(
@@ -64,16 +58,12 @@ impl ReplKernelManager {
 }
 
 impl Inner {
-    /// Bridge the Inner-only call sites onto the shared request plumbing:
-    /// the manager struct is a thin Arc wrapper, so this is just a view.
     fn as_manager(self: &Arc<Self>) -> ReplKernelManager {
         ReplKernelManager {
             inner: Arc::clone(self),
         }
     }
 
-    /// Type-erased entry onto the shared request plumbing: the state-op / repair paths recurse back
-    /// through the queue (rebootstrap -> enqueue), so the cycle is broken with `dyn` here.
     pub(crate) fn enqueue_request(
         self: &Arc<Self>,
         request: Request,

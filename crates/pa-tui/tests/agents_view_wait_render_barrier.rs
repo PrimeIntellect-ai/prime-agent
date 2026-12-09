@@ -1,7 +1,3 @@
-//! The headless plan's render barrier (`AgentsStep::WaitRender`): holds
-//! the queued batch until a frame rendered after arming carries the
-//! daemon-driven row, so the plan cannot reach `Done` before the data
-//! rendered; the deadline still pops on a needle that never lands.
 #![cfg(unix)]
 #![warn(clippy::allow_attributes_without_reason)]
 
@@ -18,17 +14,10 @@ use serde_json::{json, Value};
 
 use support::{read_line, view_options};
 
-/// Longer than the retired budget-settle ordering's whole window, so a plan gated on the old
-/// 300ms settle deterministically ends before the catalog lands (the red the barrier removes).
 const CATALOG_ANSWER_DELAY_MS: u64 = 2000;
 
-/// How the mock answers `list_saved_sessions`.
 enum CatalogAnswer {
-    /// Hold the answer for `CATALOG_ANSWER_DELAY_MS`, then land the two catalog rows as the
-    /// terminal response (the exact path that queues behind an armed barrier).
     Lagged,
-    /// Record the request and never answer: the needle that never lands (the deadline test's honest
-    /// stall).
     Never,
 }
 
@@ -45,8 +34,6 @@ impl MockSupervisor {
         }
     }
 
-    /// Serve one agents-view connection: the roster answers one live idle session; the catalog
-    /// answers per `answer`.
     fn serve(self) {
         let (stream, _) = self.listener.accept().expect("accept view connection");
         stream
@@ -119,8 +106,6 @@ impl MockSupervisor {
                     CatalogAnswer::Never => {}
                 },
                 "roster_unsubscribe" => {
-                    // The view's teardown fires the unsubscribe fire-and-forget; the answer ends
-                    // the mock's one connection so the join never rides out the quiet cap.
                     let _ = respond(&mut writer, id, "roster_unsubscribe", &Value::Null);
                     return;
                 }
@@ -134,8 +119,6 @@ impl MockSupervisor {
     }
 }
 
-/// The mock's saved catalog: two rows the roster does not carry, so the Inactive section is
-/// entirely catalog-fed.
 fn saved_catalog() -> Vec<Value> {
     vec![
         saved_catalog_row("/tmp/sessions/s2.jsonl", "s2", "carried one"),
@@ -156,8 +139,6 @@ fn saved_catalog_row(path: &str, id: &str, name: &str) -> Value {
     })
 }
 
-/// One best-effort line write: `false` reports the view connection died (the run's teardown
-/// closes it under the mock's answer lag), so the serve loop ends instead of panicking.
 fn write_line(writer: &mut UnixStream, value: &Value) -> bool {
     let Ok(mut line) = serde_json::to_string(value) else {
         return false;
@@ -192,9 +173,6 @@ fn respond_failure(writer: &mut UnixStream, id: &str, command: &str, error: &str
     )
 }
 
-/// The barrier holds the queued plan batch until a frame rendered after arming carries the
-/// daemon-driven row: the mock's 2s catalog answer lands long after the barrier armed. The retired
-/// 300ms budget-settle reds here deterministically: `Done` fires before the answer lands.
 #[tokio::test]
 async fn the_render_barrier_holds_until_the_catalog_row_renders() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -209,8 +187,6 @@ async fn the_render_barrier_holds_until_the_catalog_row_renders() {
                 needle: "carried one".to_string(),
                 timeout_ms: 10_000,
             },
-            // The Enter rides BEHIND the barrier: pre-arrival it opens nothing (the query hides the
-            // roster's live row), post-arrival it opens the catalog's ranked hit.
             AgentsStep::Key("enter".to_string()),
         ],
         width: 120,
@@ -241,14 +217,10 @@ async fn the_render_barrier_holds_until_the_catalog_row_renders() {
         "the Enter behind the barrier opened the catalog's ranked hit"
     );
 
-    // Yield to the runtime so the teardown's fire-and-forget roster_unsubscribe runs (a
-    // current-thread test runtime never polls it while the join blocks); the mock answers it.
     tokio::time::sleep(Duration::from_millis(250)).await;
     let _ = server.join();
 }
 
-/// The barrier's deadline pops the hold and the plan proceeds honestly: the needle the mock
-/// never renders ends the wait at its own bound, the status line reports the unsatisfied wait.
 #[tokio::test]
 async fn the_barrier_deadline_pops_the_hold_and_the_plan_proceeds() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -262,7 +234,6 @@ async fn the_barrier_deadline_pops_the_hold_and_the_plan_proceeds() {
                 needle: "carried one".to_string(),
                 timeout_ms: 500,
             },
-            // The settle window paints the pop's status note before the Enter opens the row.
             AgentsStep::WaitSettle { timeout_ms: 300 },
             AgentsStep::Key("enter".to_string()),
         ],
@@ -279,8 +250,6 @@ async fn the_barrier_deadline_pops_the_hold_and_the_plan_proceeds() {
     .expect("the agents view run")
     .outcome;
 
-    // The hold popped at its deadline, not at the incident poll's 30s arm: the plan proceeds
-    // in bounded time (the deadline is the only wake that fires here).
     assert!(
         started.elapsed() < Duration::from_secs(10),
         "the deadline popped the hold in bounded time: {:?}",
@@ -301,8 +270,6 @@ async fn the_barrier_deadline_pops_the_hold_and_the_plan_proceeds() {
         "the plan proceeded past the popped hold: the Enter opened the roster's default row"
     );
 
-    // The join never rides the quiet cap (the teardown's fire-and-forget unsubscribe runs on this
-    // yield and ends the mock).
     tokio::time::sleep(Duration::from_millis(250)).await;
     let _ = server.join();
 }

@@ -1,35 +1,17 @@
-//! Image-model routing for dispatched turns (`settings.imageModel`): a
-//! batch attaching image blocks runs on the configured image model while
-//! the session model keeps identifying the session; an unusable reference
-//! fails the turn with the actionable refusal — nothing silently
-//! downgrades the images.
-
 use pa_core::session_engine::provider_adapter::{
     json_round_trip, map_thinking_level, ProviderTarget,
 };
 
 use crate::agent_engine::AgentSessionEngine;
 
-/// The routed image-model serving state for one dispatched episode: the
-/// image model serves while the session model keeps identifying the session.
 #[derive(Clone)]
 pub(crate) struct ImageRoute {
-    /// The stream's provider target for the episode (the image model, its
-    /// resolved key, and the session tier clamped for it).
     pub(crate) target: ProviderTarget,
-    /// The agent's per-run override (the image model + the session thinking
-    /// level clamped for it) feeding the loop config.
     pub(crate) agent_override: pa_agent::agent::AgentModelOverride,
-    /// The session's serving target captured at the first swap: the
-    /// episode-settle restore writes it back when the fresh recompute
-    /// cannot run.
     pub(crate) session_target: Option<ProviderTarget>,
 }
 
 impl AgentSessionEngine {
-    /// The routing decision for one dispatched turn batch: `Ok(None)` when
-    /// the batch does not route (no images, a vision session model, or
-    /// `images.blockImages`); `Err` is the actionable refusal.
     pub(crate) fn resolve_image_turn_route(
         &self,
         carries_images: bool,
@@ -47,12 +29,6 @@ impl AgentSessionEngine {
             pa_core::models::ModelRegistry::create(auth, self.config.agent_dir.join("models.json"));
         let available: Vec<pa_types::ai::Model> =
             registry.get_available().into_iter().cloned().collect();
-        // Route acceptance uses the same resolved-auth result the arm
-        // installs: a provider can be signed in while its key resolution
-        // still fails, and a route accepted on the status probe alone
-        // would arm an unauthenticated target. Keyed (provider, id): one
-        // provider's authenticated row must not vouch for another
-        // provider's same-id model.
         let resolvable_auth: std::collections::HashSet<(String, String)> = available
             .iter()
             .filter(|model| {
@@ -69,8 +45,6 @@ impl AgentSessionEngine {
                 service_tier: *self.service_tier.read().expect("service tier lock"),
                 image_model_reference: image_model_reference.as_deref(),
                 available_models: &available,
-                // Keyed (provider, id): one provider's authenticated row must
-                // not vouch for another provider's same-id model.
                 has_configured_auth: &|model| {
                     self.selection_api_key_for(&model.provider).is_some()
                         || resolvable_auth.contains(&(model.provider.clone(), model.id.clone()))
@@ -82,23 +56,13 @@ impl AgentSessionEngine {
         Ok(route)
     }
 
-    /// Arm (or clear) the dispatched batch's image-model route: the
-    /// resolved image model becomes the episode's serving target, applied
-    /// at every model-turn attempt; a text-only session model with an
-    /// unusable or missing `settings.imageModel` returns the refusal.
     pub(crate) fn arm_image_turn_route(&self, carries_images: bool) -> Result<(), String> {
-        // The lock spans the route's auth resolution and its publication:
-        // a `/reload` in between would refresh a route the arm then
-        // overwrites with the older pair.
         let _reload_serialized = self.reload_lock.blocking_lock();
         let route = self
             .resolve_image_turn_route(carries_images)
             .map_err(|error| format!("{error:#}"))?;
         let route = match route {
             Some(resolved) => {
-                // The daemon's model allowlist is fail-closed on every
-                // model the session runs on: a routed image model excluded
-                // by `allowedModels` must not bypass it.
                 let selector = format!("{}/{}", resolved.model.provider, resolved.model.id);
                 let allowlist = crate::model_allowlist::load(&self.cwd(), &self.config.agent_dir);
                 if let Err(refusal) = crate::model_allowlist::assert_allowed(&allowlist, &selector)
@@ -129,8 +93,6 @@ impl AgentSessionEngine {
                         thinking_level: map_thinking_level(resolved.thinking_level),
                         model: agent_model,
                     },
-                    // Captured at the first swap in
-                    // [`Self::apply_armed_image_route`].
                     session_target: None,
                 })
             }
@@ -143,8 +105,6 @@ impl AgentSessionEngine {
         Ok(())
     }
 
-    /// Whether an injected custom row attaches image blocks: injected
-    /// rows route like user turns.
     pub(crate) fn custom_message_carries_images(
         message: &pa_types::session::CustomMessage,
     ) -> bool {
@@ -176,9 +136,6 @@ impl AgentSessionEngine {
         let Some(route) = slot.as_mut() else {
             return;
         };
-        // The first swap of the episode captures the session target it
-        // replaces (the later builds re-write the slot with the session
-        // model).
         if route.session_target.is_none() {
             route
                 .session_target
@@ -189,10 +146,6 @@ impl AgentSessionEngine {
         *self.provider_target.write().expect("provider target lock") = Some(route.target);
     }
 
-    /// Switch the serving target and per-run agent override to a failover
-    /// candidate while an image-model route is armed, keeping the route's
-    /// service-tier clamp for `next`. Returns `Ok(None)` when no route is
-    /// armed. Caller holds `self.reload_lock`.
     pub(crate) fn install_armed_route_failover_target(
         &self,
         next: &pa_types::ai::Model,
@@ -231,9 +184,6 @@ impl AgentSessionEngine {
         Ok(Some(route.clone()))
     }
 
-    /// Restore the armed route's original target and per-run agent override
-    /// after a failover episode settles. Returns `None` when no route is
-    /// armed. Caller holds `self.reload_lock`.
     pub(crate) fn restore_armed_route_target(
         &self,
         agent: &std::sync::Arc<pa_agent::agent::Agent>,
@@ -294,9 +244,6 @@ impl AgentSessionEngine {
         }
     }
 
-    /// Whether an image-model route is armed for the running episode (the
-    /// failover primary capture keys off it: a routed episode's failover
-    /// restores the routed target).
     pub(crate) fn armed_image_route(&self) -> Option<ImageRoute> {
         self.image_route
             .lock()
@@ -356,8 +303,6 @@ mod tests {
         .unwrap();
     }
 
-    /// The engine battery pair: models.json with the text-only session
-    /// model pinned by the create config and the vision image model.
     fn image_route_engine(
         dir: &std::path::Path,
         settings: &serde_json::Value,
@@ -466,9 +411,6 @@ mod tests {
         assert!(none.is_none());
     }
 
-    /// The end-to-end routed episode: the settled assistant row tags the
-    /// image model, and the settle restores the session target (TS: the
-    /// next dispatch re-evaluates the routing).
     #[test]
     fn image_turn_serves_on_the_image_model_and_restores() {
         let registration =
@@ -535,9 +477,6 @@ mod tests {
                 _ => None,
             })
             .expect("the routed turn settled");
-        // The routed run's assistant row tags the image model that served
-        // it (attribution follows the override model, never the session
-        // model).
         assert_eq!(turn_end["model"], serde_json::json!("mock-vision"));
         assert_eq!(turn_end["provider"], serde_json::json!("battery"));
         assert_eq!(engine.session_model().unwrap().id, "mock-1");
@@ -612,10 +551,6 @@ mod tests {
         registration.unregister();
     }
 
-    /// Routed image-model failover must send the backup retry to the
-    /// candidate provider (never re-pinning `route.target`), clamp the
-    /// candidate's service tier, settle with the backup's attribution, and
-    /// leave the session model untouched.
     #[test]
     fn routed_image_failover_serves_retry_on_backup_provider_and_restores() {
         let vision_def = || pa_ai::faux::FauxModelDefinition {

@@ -1,7 +1,5 @@
-//! The quota-park tests (the park entry/wake durability, resume/retire clearing).
 use super::*;
 
-/// An engine with the quota-park seams live (cron wiring, supervisor link, durable session id).
 fn park_engine(dir: &std::path::Path) -> AgentSessionEngine {
     std::fs::create_dir_all(dir.join("agent")).unwrap();
     let session_file = dir.join("session.jsonl");
@@ -78,20 +76,14 @@ fn quota_failure_message(
     }
 }
 
-/// The park entry appender's write-failure propagation: a PERSISTING
-/// manager whose file becomes a directory fails the append (EISDIR, root
-/// included) and the `io::Result` reaches the caller.
 #[tokio::test]
 async fn a_failed_park_entry_write_propagates_to_the_caller() {
     let dir = tempfile::TempDir::new().unwrap();
     let engine = park_engine(dir.path());
     let session_file = dir.path().join("session.jsonl");
-    // A persisting manager over the session file.
     let handle = std::sync::Arc::new(tokio::sync::Mutex::new(
         pa_core::session::manager::SessionManager::open(dir.path(), dir.path(), &session_file),
     ));
-    // Seed the first assistant entry: custom appends before it defer
-    // (the pre-first-assistant buffer, TS parity).
     handle
         .lock()
         .await
@@ -119,7 +111,6 @@ async fn a_failed_park_entry_write_propagates_to_the_caller() {
             },
         ))
         .expect("the assistant seed persists");
-    // Break the durable write: the session file becomes a directory.
     std::fs::remove_file(&session_file).expect("remove the session file");
     std::fs::create_dir(&session_file).expect("block the session file path");
     let result = engine
@@ -142,8 +133,6 @@ async fn quota_failure_beyond_cap_parks_with_a_durable_wake() {
     let dir = tempfile::TempDir::new().unwrap();
     let engine = park_engine(dir.path());
     let message = quota_failure_message(Some("rate_limit"), Some(3_600_000));
-    // Captured BEFORE the park call: test-process delay can only widen
-    // the slack, never shrink it under the window's lower bound.
     let before_park_ms = crate::util::now_ms();
     let outcome = engine
             .park_for_quota_reset(
@@ -186,7 +175,6 @@ async fn quota_failure_beyond_cap_parks_with_a_durable_wake() {
     assert_eq!(job.schedule.kind, pa_core::cron::ScheduleKind::Once);
     assert_eq!(job.active_session_id, "active-park");
     assert_eq!(job.session_id, "park-session");
-    // The wake sits ~30s past the reported reset (the grace).
     let resume_slack = park.resume_at_ms as i64 - (before_park_ms as i64 + 3_600_000);
     assert!(
         (25_000..=40_000).contains(&resume_slack),
@@ -235,7 +223,6 @@ async fn repeat_failure_while_parked_keeps_the_scheduled_wake() {
     assert_eq!(store.store.list().len(), 1, "no second wake job is created");
 }
 
-/// Non-quota failures never park; a quota failure without a reported reset keeps the abort.
 #[tokio::test]
 async fn non_quota_and_no_reset_failures_do_not_park() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -257,8 +244,6 @@ async fn non_quota_and_no_reset_failures_do_not_park() {
 async fn spent_park_budget_clears_the_stale_park() {
     let dir = tempfile::TempDir::new().unwrap();
     let engine = park_engine(dir.path());
-    // Arm a wake, then age the park state past its wake time: the
-    // budget check runs against a wake that already fired.
     let fired_job_id = engine
         .create_quota_resume_job(crate::util::now_ms() + 60_000)
         .await
@@ -319,7 +304,6 @@ async fn consumed_wake_without_reset_re_arms_bounded() {
         2,
         "the re-arm creates a replacement wake"
     );
-    // Spend the re-arm budget: the park drops and the give-up stands.
     *engine.quota_park.lock().expect("park state") = Some(QuotaParkState {
         park_count: park.park_count,
         resume_at_ms: crate::util::now_ms() - 60_000,
@@ -336,8 +320,6 @@ async fn consumed_wake_without_reset_re_arms_bounded() {
     assert!(!engine.is_quota_parked());
 }
 
-/// The replacement teardown ends the retired session's park with it,
-/// so an unparked replacement is never reported quota-parked.
 #[tokio::test]
 async fn retire_session_runtime_clears_the_live_park() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -355,8 +337,6 @@ async fn retire_session_runtime_clears_the_live_park() {
     );
 }
 
-/// A parked session that completes a model call resumes; an early success
-/// queues the marker.
 #[tokio::test]
 async fn early_resume_clears_the_park_and_cancels_the_wake() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -663,7 +643,6 @@ async fn reopen_with_pause_until_reset_false_keeps_park_record_when_cancel_fails
     seed_persisted_quota_park(dir.path(), resume_at_ms, Some(&active_job_id));
     write_pause_until_reset(dir.path(), false);
 
-    // Block the cron store state lock so cancel fails transiently.
     let artifact_file = store
         .session_artifacts()
         .into_iter()
@@ -702,7 +681,6 @@ async fn reopen_with_pause_until_reset_false_keeps_park_record_when_cancel_fails
         "failed wake cancel must not record the park as resolved"
     );
 
-    // Clear the transient lock and reopen: the active wake now cancels and resolves.
     std::fs::remove_dir(&lock_path).expect("release cron lock dir");
     engine.retire_session_runtime().await;
     engine
@@ -777,8 +755,6 @@ async fn corrupt_cron_store_keeps_persisted_quota_park_wake_without_clobbering()
         .expect("parked");
     let job_id = before.job_id.clone().expect("armed wake job id");
 
-    // Seed the persisted session file with an assistant entry + quota park entry
-    // referencing `job_id`, then corrupt `scheduled-jobs.json`.
     let session_file = dir.path().join("session.jsonl");
     let manager = std::sync::Arc::new(tokio::sync::Mutex::new(
         pa_core::session::manager::SessionManager::open(dir.path(), dir.path(), &session_file),
@@ -828,8 +804,6 @@ async fn corrupt_cron_store_keeps_persisted_quota_park_wake_without_clobbering()
     let corrupt = b"{corrupt scheduled jobs";
     std::fs::write(&jobs_file, corrupt).unwrap();
 
-    // Repeat failure while parked must fail closed: keep the existing wake id
-    // and never overwrite the corrupt cron store.
     let repeat = engine
         .park_for_quota_reset(&message, "abort")
         .await
@@ -846,8 +820,6 @@ async fn corrupt_cron_store_keeps_persisted_quota_park_wake_without_clobbering()
     assert_eq!(after.job_id.as_deref(), Some(job_id.as_str()));
     assert_eq!(std::fs::read(&jobs_file).unwrap(), corrupt);
 
-    // Restoring the park from disk in a fresh engine with a corrupt cron store
-    // must keep the persisted wake id instead of treating it as missing or overwriting it.
     let restored_store =
         std::sync::Arc::new(pa_core::cron::store::AgentCronJobStore::for_session_artifacts());
     restored_store.register_session_artifact("park-session", &dir.path().join("artifacts"));

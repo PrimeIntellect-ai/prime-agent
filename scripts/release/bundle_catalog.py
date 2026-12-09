@@ -52,18 +52,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 
-# The two bundled asset names (spec §3.2; TS bundledCatalogFiles).
 BUNDLED_CATALOG_FILES = ("models.bundled.json", "mcp-services.bundled.json")
 
-# Release-gate minimums (spec §3.2/§3.9): sanity floors that catch a
-# truncated, emptied or wrong catalog file. They gate the live catalog, and
-# prime-agent-catalog's own validator has no minimums, so they sit below the
-# live counts (42 transport tuples and 69 services on 2026-10-23): removing a
-# provider endpoint or a few services there must not block every build. The
-# shipped TS tool carries MIN_BUNDLED_MCP_SERVICES = 20.
 MIN_MODEL_TRANSPORT_TUPLES = 30
 MIN_MCP_SERVICES = 50
-# The offline fixture's generated service count (plus the special entries).
 FIXTURE_MCP_SERVICES = 68
 
 CATALOG_REPO = "PrimeIntellect-ai/prime-agent-catalog"
@@ -72,7 +64,6 @@ MCP_SERVICE_CATALOG_PATH = "plugins/catalog.v2.json"
 
 
 def catalog_url(ref: str, path: str) -> str:
-    """The raw URL of one catalog file at a branch or commit of the repo."""
     return f"https://raw.githubusercontent.com/{CATALOG_REPO}/{ref}/{path}"
 
 
@@ -83,16 +74,10 @@ DEFAULT_MCP_SERVICE_CATALOG_URL = catalog_url("main", MCP_SERVICE_CATALOG_PATH)
 CATALOG_COMMIT_URL = f"https://api.github.com/repos/{CATALOG_REPO}/commits/main"
 COMMIT_SHA_PATTERN = re.compile(r"[0-9a-f]{40}")
 
-# Build-time fetch limits (TS parity: 20 MiB cap, 5 s hard timeout, no
-# redirects — a moved catalog must be a client change).
 MAX_REMOTE_CATALOG_BYTES = 20 * 1024 * 1024
 FETCH_TIMEOUT_SECONDS = 5
-# Transient failures (connection errors, timeouts, HTTP 429/5xx) retry with
-# these backoffs between attempts; a 4xx, a redirect or an oversized body
-# fails at once, and so does validation, which runs after the fetch.
 FETCH_RETRY_BACKOFF_SECONDS = (2, 5)
 
-# The 14 derived count keys of the plugins v2 envelope (spec §1.2).
 COUNTS_KEYS = (
     "total", "http", "httpTemplate", "sse", "stdio",
     "ready", "requiresSetup", "metadataReviewed",
@@ -113,14 +98,6 @@ def fail(message: str) -> None:
     sys.exit(1)
 
 
-# --------------------------------------------------------------------------
-# Validation (imported by the release packer: assemble_artifacts.py,
-# package_release.py, verify_release.py)
-# --------------------------------------------------------------------------
-
-# The runtime's strict model entry schema (CatalogModelSchema:
-# deny_unknown_fields, TS strictObject): one unknown key makes the strict
-# parse drop the WHOLE asset, so the packaging gate rejects it too.
 _MODEL_ENTRY_KEYS = {
     "id", "name", "api", "provider", "baseUrl", "reasoning", "thinkingLevelMap",
     "input", "cost", "contextWindow", "maxTokens", "featured", "compat",
@@ -133,16 +110,6 @@ def _is_finite_number(value) -> bool:
 
 
 def validate_bundled_model_catalog(path: Path, allow_small_fixture: bool = False) -> dict:
-    """Gate the bundled model catalog: envelope, per-entry schema, and the
-    transport-tuple minimum.
-
-    The per-entry checks mirror the runtime's strict parse_model_catalog
-    (schemaVersion 1, Reject): a malformed entry makes the runtime drop the
-    WHOLE asset (fail-closed), so the packaging gate enforces the same shape
-    here — required bounded strings, boolean reasoning, 1-2 model inputs,
-    finite bounded costs, bounded contextWindow/maxTokens, and unique
-    (provider, id) pairs. The transport-tuple minimum stays the build gate.
-    """
     try:
         catalog = json.loads(Path(path).read_text())
     except (OSError, ValueError) as error:
@@ -203,10 +170,6 @@ def validate_bundled_model_catalog(path: Path, allow_small_fixture: bool = False
     return {"models": len(catalog["models"]), "transportTuples": len(tuples)}
 
 
-# The runtime parse_plugins_catalog mirror (catalog_schema.rs): the entry,
-# transport, and sub-struct key sets (deny_unknown_fields) and the enum
-# values the runtime accepts. A shape the runtime rejects must never pass the
-# packaging gate: fail-closed there drops the WHOLE asset.
 _PLUGIN_SERVER_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 _PLUGIN_ENTRY_KEYS = {
     "server", "service", "label", "url", "description", "category", "publisher",
@@ -243,15 +206,6 @@ _PLUGIN_PROVENANCE_SOURCES = {
 
 
 def validate_bundled_mcp_catalog(path: Path, allow_small_fixture: bool = False) -> dict:
-    """Gate the bundled MCP service catalog: envelope, per-entry schema, and
-    the entry minimum.
-
-    The per-entry checks mirror the runtime's parse_plugins_catalog +
-    McpServiceEntry::validate: unknown keys are rejected (the runtime's
-    deny_unknown_fields), transport/url consistency is enforced per
-    transport kind, template variables must be {name, description} objects,
-    requires-setup entries need a reason, and server ids must be unique.
-    """
     try:
         catalog = json.loads(Path(path).read_text())
     except (OSError, ValueError) as error:
@@ -400,7 +354,6 @@ def validate_bundled_mcp_catalog(path: Path, allow_small_fixture: bool = False) 
 
 
 def validate_bundled_catalog_dir(directory, allow_small_fixture: bool = False) -> dict:
-    """Validate both bundled assets in a directory (the release packer gate)."""
     directory = Path(directory)
     for name in BUNDLED_CATALOG_FILES:
         if not (directory / name).is_file():
@@ -413,16 +366,6 @@ def validate_bundled_catalog_dir(directory, allow_small_fixture: bool = False) -
     }
 
 
-# --------------------------------------------------------------------------
-# Fixture: a synthetic snapshot that passes the FULL gates (offline builds)
-# --------------------------------------------------------------------------
-
-# The compiled transport tuples of the shipped registry (43 distinct
-# (provider, api, baseUrl) triples across 32 providers, from the compiled
-# model catalog, now the hand-maintained fallback table
-# crates/pa-ai/src/models_generated.rs). Fixture models use real tuples so
-# they survive runtime transport pinning; nothing here can introduce a
-# transport the client does not implement.
 FIXTURE_TRANSPORT_TUPLES = [
     ("amazon-bedrock", "bedrock-converse-stream", "https://bedrock-runtime.ap-northeast-1.amazonaws.com"),
     ("amazon-bedrock", "bedrock-converse-stream", "https://bedrock-runtime.ap-southeast-2.amazonaws.com"),
@@ -488,30 +431,20 @@ def fixture_model(provider: str, api: str, base_url: str, index: int, **extra) -
 
 
 def fixture_models() -> list:
-    """One model per compiled transport tuple, plus optional-field exercises.
-
-    Every entry matches the strict model schema (spec §1.1): the optional
-    fields (thinkingLevelMap, featured, compat) follow the documented shapes
-    so the runtime's deny_unknown_fields parse succeeds.
-    """
     models = []
     for index, (provider, api, base_url) in enumerate(FIXTURE_TRANSPORT_TUPLES):
         models.append(fixture_model(provider, api, base_url, index))
-    # Reasoning model with an explicit thinking level map (off explicitly
-    # unsupported: hidden + clamped away; xhigh/max absent: provider default).
     models.append(fixture_model(
         "anthropic", "anthropic-messages", "https://api.anthropic.com", 100,
         id="fixture-anthropic-reasoning", name="Fixture Claude (reasoning)",
         reasoning=True, input=["text", "image"], featured=True,
         thinkingLevelMap={"off": None, "low": "low", "medium": "medium", "high": "high"},
     ))
-    # openai-completions compat surface (maxTokensField + thinkingFormat).
     models.append(fixture_model(
         "deepseek", "openai-completions", "https://api.deepseek.com", 101,
         id="fixture-deepseek-compat", name="Fixture DeepSeek (compat)",
         compat={"maxTokensField": "max_tokens", "thinkingFormat": "deepseek"},
     ))
-    # openai-responses compat surface (sendSessionIdHeader, long cache).
     models.append(fixture_model(
         "openai", "openai-responses", "https://api.openai.com/v1", 102,
         id="fixture-openai-responses-compat", name="Fixture OpenAI (responses compat)",
@@ -582,16 +515,6 @@ def fixture_service(index: int, transport_kind: str, auth_strategy: str,
 
 
 def fixture_special_services() -> list:
-    """Hand-shaped entries exercising the paste-flow and builtin-shadow
-    semantics (spec §1.2/§3.6) that the runtime lane's tests consume:
-
-    - a pasteable bearer-token service whose two alternative credential
-      field ids share one credentialSet (alias names, one credential);
-    - a bearer-token service with TWO distinct credential sets (fail-closed:
-      NOT pasteable — no single credential resolves);
-    - a requires-setup api-key service (kind "api-key" field);
-    - the legacy builtin ids (linear, notion) with legacyBuiltin: true.
-    """
     def entry(server, label, auth, setup, **extra):
         service = fixture_service(
             99, "http", auth, setup, "user-setup", False)
@@ -661,12 +584,7 @@ def fixture_special_services() -> list:
 
 
 def fixture_mcp_services() -> list:
-    """FIXTURE_MCP_SERVICES services covering every transport kind, auth strategy, setup
-    status, readiness value, and verification status, plus the special
-    paste-flow/builtin-shadow entries the runtime lane consumes."""
     entries = []
-    # (transport, auth, setup status, readiness, verified) round-robin so the
-    # full shape matrix is exercised deterministically.
     matrix = [
         ("http", "oauth", "ready", "oauth-ready", True),
         ("http-template", "api_key", "requires-setup", "user-setup", False),
@@ -702,8 +620,6 @@ def fixture_counts(entries: list) -> dict:
 
 
 def fixture_catalog_bodies() -> dict:
-    """The two synthetic asset bodies (2-space JSON, trailing newline — the
-    TS fixture formatting)."""
     services = fixture_mcp_services()
     models = {"schemaVersion": 1, "models": fixture_models()}
     plugins = {
@@ -716,10 +632,6 @@ def fixture_catalog_bodies() -> dict:
         "mcp-services.bundled.json": json.dumps(plugins, indent=2) + "\n",
     }
 
-
-# --------------------------------------------------------------------------
-# Source modes
-# --------------------------------------------------------------------------
 
 def catalog_source_paths(catalog_dir: Path) -> dict:
     return {
@@ -741,7 +653,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class _TransientFetchError(Exception):
-    """A fetch failure a retry can fix: connection errors, timeouts, 429/5xx."""
+    pass
 
 
 def _fetch_once(url: str, label: str, accept: str) -> str:
@@ -810,8 +722,6 @@ def _fetch_once(url: str, label: str, accept: str) -> str:
 
 
 def fetch_catalog(url: str, label: str, accept: str = "application/json") -> str:
-    """Fetch one catalog body, retrying transient failures; any other
-    failure (and the last transient one) is a hard failure."""
     for backoff in (*FETCH_RETRY_BACKOFF_SECONDS, None):
         try:
             return _fetch_once(url, label, accept)
@@ -824,9 +734,6 @@ def fetch_catalog(url: str, label: str, accept: str = "application/json") -> str
 
 
 def resolve_catalog_ref(url: str = CATALOG_COMMIT_URL) -> str:
-    """The commit id the catalog repo's main points at now. A release run
-    resolves it once and every build job fetches that commit, so all
-    targets bundle the same catalog revision."""
     sha = fetch_catalog(url, "catalog commit", accept="application/vnd.github.sha").strip()
     if not COMMIT_SHA_PATTERN.fullmatch(sha):
         fail(f"catalog commit lookup at {url} returned {sha[:80]!r}, not a commit id")
@@ -855,11 +762,6 @@ def generate_bundled_catalog_assets(options) -> dict:
                 fail(f"catalog checkout missing {source}; pass a valid --catalog-dir")
             shutil.copyfile(source, targets[name])
     else:
-        # Network mode is the default for CI/packaging (TS parity: fetch both
-        # live files and write the bodies verbatim). Both bodies are fetched
-        # BEFORE either target is replaced: a failed MCP fetch must not leave
-        # a mixed snapshot (a fresh models file beside the previous services
-        # file would pack together).
         model_body = fetch_catalog(
             options.models_url or catalog_url(options.catalog_ref, MODEL_CATALOG_PATH),
             "model")

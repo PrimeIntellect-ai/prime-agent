@@ -1,6 +1,3 @@
-// large_futures: stack-resident futures on hot paths by design.
-// too_many_lines: style gate. Casts: 64-bit targets; narrowing sits at
-// bounded OS/protocol boundaries.
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -39,42 +36,25 @@ use nix::unistd::Pid;
 
 use harness::{ChildSpec, DifferentialHarness, PtyReader, Termios};
 
-/// The kitty flags push (the arm proof the mounted surface must show).
 const KITTY_FLAGS_PUSH: &[u8] = b"\x1b[>7u";
-/// The kitty capability query (the probe writes it once per process).
 const KITTY_QUERY: &[u8] = b"\x1b[?u";
-/// The harness's kitty answer: flags supported, then the primary DA.
 const KITTY_ANSWER: &[u8] = b"\x1b[?7u\x1b[?62;c";
 /// The shared harness's OSC 7501 detection constants (unused by these routes).
 const PROGRAM_STATUS_QUERY: &[u8] = b"\x1b]7501;?\x1b\\";
 const PROGRAM_STATUS_ANSWER: &[u8] = b"\x1b]7501;?\x1b\\";
-/// The child-mode env: which surface the re-executed binary runs.
 const CHILD_MODE_ENV: &str = "PA_TERMIOS_CHILD_MODE";
-/// The mock-supervisor socket for the chat/view surfaces.
 const CHILD_SOCKET_ENV: &str = "PA_TERMIOS_CHILD_SOCKET";
-/// TERM the children run with: answers the kitty query, no shortcut.
 const CHILD_TERM: &str = "xterm-256color";
-/// The alt-screen leave: every route that ends the process writes it.
 const ALT_SCREEN_LEAVE: &[u8] = b"\x1b[?1049l";
-/// The Ctrl+S stop byte (XOFF).
 const CTRL_S: u8 = 0x13;
-/// When set, the chat child announces itself on the tty and blocks on
-/// stdin until the harness releases it.
 const CHILD_PREMOUNT_GATE_ENV: &str = "PA_TERMIOS_PREMOUNT_GATE";
-/// The gate's announce marker (cooked-tty bytes; no mode state).
 const PREMOUNT_MARKER: &[u8] = b"termios-premount-gate\r\n";
 
-// The child modes (spawn_child maps the mode names to these tests).
-
-/// The chat child: the real interactive surface against the mock
-/// supervisor (a plain run passes trivially).
 #[test]
 fn diff_chat_child_mode() {
     let Some(socket) = std::env::var(CHILD_SOCKET_ENV).ok() else {
         return;
     };
-    // The pre-mount gate: the child sits in the cooked window until the
-    // harness arms the Ctrl+S stop and releases it.
     if std::env::var(CHILD_PREMOUNT_GATE_ENV).is_ok() {
         std::io::Write::write_all(&mut std::io::stdout(), PREMOUNT_MARKER)
             .expect("the gate marker");
@@ -99,7 +79,6 @@ fn diff_chat_child_mode() {
     harness::quiet_child_epilogue();
 }
 
-/// The view child: the agents-view roster surface, closed by the caller.
 #[test]
 fn diff_view_child_mode() {
     let Some(socket) = std::env::var(CHILD_SOCKET_ENV).ok() else {
@@ -123,9 +102,6 @@ fn diff_view_child_mode() {
     harness::quiet_child_epilogue();
 }
 
-// The audit assertions.
-
-/// Resolve the pty slave's device path from the master fd.
 fn pty_slave_path(master: &std::fs::File) -> PathBuf {
     let mut buffer = [0u8; 64];
     // SAFETY: `ptsname_r` writes the NUL-terminated slave path into
@@ -140,14 +116,11 @@ fn pty_slave_path(master: &std::fs::File) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(&buffer[..end]).into_owned())
 }
 
-/// The fd-set audit: after the TUI exits, NO process may still hold the
-/// pty (a leaked grandchild keeps the pane busy).
 fn assert_no_process_holds_the_pty(master: &std::fs::File, context: &str) {
     let slave = pty_slave_path(master);
     let self_pid = std::process::id();
     let mut holders = Vec::new();
     for entry in std::fs::read_dir("/proc").expect("the sandbox mounts /proc") {
-        // Processes may die mid-scan: a vanished entry is not a holder.
         let Ok(entry) = entry else {
             continue;
         };
@@ -176,8 +149,6 @@ fn assert_no_process_holds_the_pty(master: &std::fs::File, context: &str) {
     );
 }
 
-/// The Ctrl+S flow probe: the pty is cooked again after the exit, so a line
-/// echoes back — unless a stop state survived the TUI ("frozen shell until Ctrl+Q").
 fn assert_the_shell_flows(master: &mut PtyReader, context: &str) {
     let mark = master.mark();
     master.write(b"flow-probe\r");
@@ -188,17 +159,12 @@ fn assert_the_shell_flows(master: &mut PtyReader, context: &str) {
     );
 }
 
-/// Run one route's whole terminal-handback contract.
 fn assert_the_handback_is_whole(harness: &mut DifferentialHarness, context: &str) {
     harness.assert_terminal_state_restored(context);
     assert_no_process_holds_the_pty(&harness.master.file, context);
     assert_the_shell_flows(&mut harness.master, context);
 }
 
-// The routes.
-
-/// Route: the full chat session -> `/exit`: the mid-session Ctrl+S lands
-/// in a raw window (IXON off), and the exit must flow anyway.
 #[test]
 fn a_full_session_with_a_mid_session_ctrl_s_exits_whole() {
     let _lock = harness::harness_lock();
@@ -210,12 +176,9 @@ fn a_full_session_with_a_mid_session_ctrl_s_exits_whole() {
     harness.answer_kitty_query();
     harness.wait_from_start(b"row 0", "the attach snapshot rendered");
 
-    // Ctrl+S mid-session (the raw window): consumed as a key event.
     let mark = harness.mark();
     harness.write(&[CTRL_S]);
     harness.drain_until_quiet(4);
-    // Ctrl+S again right before the exit: the byte may land in the drain
-    // (raw) or the cooked tail — either way it must flow.
     harness.write(&[CTRL_S]);
 
     harness.write(b"/exit\r");
@@ -230,9 +193,6 @@ fn a_full_session_with_a_mid_session_ctrl_s_exits_whole() {
     assert_the_handback_is_whole(&mut harness, "the full-session exit");
 }
 
-/// Route: the launch on a Ctrl+S-STOPPED tty: the gate holds the child in
-/// the cooked window while the harness arms the stop, and the mount must
-/// lift it (`cfmakeraw`'s IXON clearing).
 #[test]
 fn a_launch_on_a_ctrl_s_stopped_tty_flows_and_exits_whole() {
     let _lock = harness::harness_lock();
@@ -242,14 +202,10 @@ fn a_launch_on_a_ctrl_s_stopped_tty_flows_and_exits_whole() {
         harness.before.input_flow_control_on(),
         "the pre-launch pty must run software flow control for the stop to arm"
     );
-    // The gate: the XOFF arms the stop NOW; the release line unblocks the child.
     harness.wait_from_start(
         &PREMOUNT_MARKER[..PREMOUNT_MARKER.len().saturating_sub(2)],
         "the pre-mount gate marker",
     );
-    // Arm the stop and PROVE it armed: the cooked discipline echoes input
-    // as it arrives, and the stop holds that echo — the sentinel must NOT
-    // come back (no newline, so the gate read stays blocked).
     harness.write(&[CTRL_S]);
     harness.write(b"arm");
     let arm_mark = harness.mark();
@@ -267,7 +223,6 @@ fn a_launch_on_a_ctrl_s_stopped_tty_flows_and_exits_whole() {
         armed,
         "the Ctrl+S write did not arm the output stop (the cooked-tty          echo came back); the route cannot prove the lift"
     );
-    // The release completes the sentinel line; the mount runs under the armed stop.
     harness.write(b"\r\n");
     harness.answer_kitty_query();
     harness.wait_from_start(
@@ -288,7 +243,6 @@ fn a_launch_on_a_ctrl_s_stopped_tty_flows_and_exits_whole() {
     assert_the_handback_is_whole(&mut harness, "the stopped-tty launch exit");
 }
 
-/// Route: the agents-view exit (breadth over the second surface).
 #[test]
 fn the_agents_view_exit_exits_whole() {
     let _lock = harness::harness_lock();
@@ -319,10 +273,6 @@ fn the_agents_view_exit_exits_whole() {
     assert_the_handback_is_whole(&mut harness, "the agents-view exit");
 }
 
-// The suspend-cycle route (env-gated: this sandbox class neutralizes process stops).
-
-/// Whether this runner can drive a real SIGTSTP stop: a controlling-terminal
-/// session AND a sandbox that honors stop signals (loud skip otherwise).
 fn stop_capable_runner() -> bool {
     // SAFETY: `tcgetpgrp` only queries the fd's foreground process group.
     let foreground = unsafe { libc::tcgetpgrp(0) };
@@ -334,7 +284,6 @@ fn stop_capable_runner() -> bool {
         );
         return false;
     }
-    // The stop-capability probe: a scratch child must actually stop.
     let mut probe = Command::new("sleep")
         .arg("10")
         .stdin(Stdio::null())
@@ -356,7 +305,6 @@ fn stop_capable_runner() -> bool {
     capable
 }
 
-/// Wait briefly for the scratch child to observe a SIGTSTP stop.
 fn stop_observed(pid: Pid) -> bool {
     if kill(pid, Signal::SIGTSTP).is_err() {
         return false;
@@ -372,13 +320,10 @@ fn stop_observed(pid: Pid) -> bool {
     }
 }
 
-/// The suspend-cycle harness: the child in its OWN process group inside a
-/// fresh session (the stop holds; no controlling terminal).
 struct SuspendCycleHarness {
     child: Child,
     master: PtyReader,
     before: Termios,
-    /// The mock socket's temp dir (the child needs it for its lifetime).
     _socket_dir: tempfile::TempDir,
     _server: Option<std::thread::JoinHandle<()>>,
 }
@@ -424,10 +369,7 @@ impl Drop for SuspendCycleHarness {
     }
 }
 
-/// A child in its own process group: `kill(0, SIGTSTP)` stops its group, not this runner.
 fn spawn_group_child(socket: &Path, slave: &OwnedFd) -> Child {
-    // Runs between fork and exec in the child: move it into its own
-    // process group inside this runner's session.
     fn make_process_group() -> std::io::Result<()> {
         nix::unistd::setpgid(Pid::from_raw(0), Pid::from_raw(0))?;
         Ok(())
@@ -460,7 +402,6 @@ fn slave_as_stdio(slave: &OwnedFd) -> Stdio {
     slave.try_clone().expect("clone pty slave").into()
 }
 
-/// Poll the child until SIGTSTP's default disposition stops its group.
 fn wait_for_stopped(pid: u32, what: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -476,7 +417,6 @@ fn wait_for_stopped(pid: u32, what: &str) {
     }
 }
 
-/// Wait for the child to exit cleanly within the bound.
 fn wait_for_exit(child: &mut Child, what: &str) {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
@@ -492,16 +432,11 @@ fn wait_for_exit(child: &mut Child, what: &str) {
     }
 }
 
-/// Route: the suspend cycle with a Ctrl+S armed in the cooked stopped
-/// window — the exact state the flow-control fix targets: Ctrl+Z stops the
-/// group, a Ctrl+S stops the tty (IXON restored), the `fg` resume must
-/// restart output, and the exit hands back a FLOWING tty.
 #[test]
 fn a_suspend_cycle_with_a_ctrl_s_in_the_stopped_window_never_stops_the_shell() {
     if !stop_capable_runner() {
         return;
     }
-    // The runner leads a fresh session so the child's group is parented inside it.
     if let Err(error) = nix::unistd::setsid() {
         panic!("the harness could not start a fresh session: {error}");
     }
@@ -515,7 +450,6 @@ fn a_suspend_cycle_with_a_ctrl_s_in_the_stopped_window_never_stops_the_shell() {
     harness
         .master
         .wait_from(0, KITTY_QUERY, "the first mount's kitty query");
-    // The flags push only happens once the terminal answers the query.
     harness.master.write(KITTY_ANSWER);
     harness
         .master

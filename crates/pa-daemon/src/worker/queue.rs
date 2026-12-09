@@ -1,5 +1,3 @@
-//! Queued input: the item model, the lanes, admission, delivery batching,
-//! and queue recovery.
 use super::inbox_router::{
     delivered_notice_text_for_route, notice_text, notice_text_for_route, shown_items_for_route,
     wake_delay,
@@ -24,15 +22,11 @@ impl Lane {
     }
 }
 
-/// How long the close paths (`shutdown`, `kill`) wait for aborted side
-/// question runs to queue their terminal cancelled events: headroom, not a gate.
 pub(crate) const SIDE_QUESTION_SETTLE_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(crate) const QUEUED_INPUT_SUSPENDED: &str =
     "Cannot admit a session action while queued session input is suspended.";
 
-/// The item's turn-execution class: items co-deliver as one batched turn only
-/// within the same class; the direct-prompt hand-off never joins a batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TurnPolicy {
     Queued,
@@ -41,8 +35,6 @@ pub(crate) enum TurnPolicy {
 }
 
 impl TurnPolicy {
-    /// The journal record's string form (`worker.recovery` queue
-    /// snapshots); the restore maps it back through the same names.
     pub(crate) fn journal_value(self) -> &'static str {
         match self {
             TurnPolicy::Queued => "queued",
@@ -52,8 +44,6 @@ impl TurnPolicy {
     }
 }
 
-/// The turn-execution class restored from a wire `restore_actions` payload;
-/// an absent or unknown policy restores as the queued class.
 pub(crate) fn restored_turn_policy(payload: &Value) -> TurnPolicy {
     let timing = payload
         .get("executionPolicy")
@@ -65,35 +55,21 @@ pub(crate) fn restored_turn_policy(payload: &Value) -> TurnPolicy {
     }
 }
 
-/// The wire text of an aborted turn's settle (the `turn_end` error frame and
-/// the waiting prompt's failure): aborted before an assistant message.
 pub(crate) const ABORTED_TURN_SETTLE_ERROR: &str = "No response produced.";
 
-/// The wire text of a prompt cancelled before delivery (the
-/// queue-invisible abort path).
 pub(crate) const PROMPT_ABORTED_BEFORE_DELIVERY: &str = "Prompt aborted before delivery.";
 
-/// The wire text of a queued prompt deleted through a queue mutation (TS
-/// `QueuedMessageError` verbatim).
 pub(crate) const QUEUED_PROMPT_DELETED: &str = "Queued prompt was deleted before delivery.";
 
-/// The typed settle of one queued prompt: the variants classify the
-/// settle without reading the (provider-controllable) error text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TurnSettle {
     Completed,
     Aborted,
-    /// The prompt was withdrawn before delivery; the text is the
-    /// wire-facing reason.
     Withdrawn(String),
-    /// The turn settled with an error; the text surfaces to the waiting
-    /// caller.
     Failed(String),
 }
 
 impl TurnSettle {
-    /// The wire-facing failure text of the settle (`None` when the
-    /// settle is a success).
     pub(crate) fn wire_error(&self) -> Option<String> {
         match self {
             TurnSettle::Completed => None,
@@ -103,8 +79,6 @@ impl TurnSettle {
     }
 }
 
-/// Priority is applied only at admission. Existing lane positions (including user
-/// moves and restored snapshots) remain authoritative until another item arrives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QueuePriority {
@@ -124,8 +98,6 @@ impl QueuePriority {
     }
 }
 
-/// Priority insertion: walk back only across a lower-priority suffix. Never
-/// re-sort a lane (moves and restored order can cross; equal priorities stay FIFO).
 pub(crate) fn enqueue_priority(lane: &mut VecDeque<QueuedItem>, item: QueuedItem) {
     let mut index = lane.len();
     while index > 0 && lane[index - 1].priority.rank() < item.priority.rank() {
@@ -138,38 +110,18 @@ pub(crate) fn enqueue_priority(lane: &mut VecDeque<QueuedItem>, item: QueuedItem
 pub(crate) struct QueuedItem {
     pub(crate) message: String,
     pub(crate) priority: QueuePriority,
-    /// The labeled queue-strip row (the snapshot and the active-action
-    /// label read it); the turn's prompt text stays `message`.
     pub(crate) preview: Option<String>,
-    /// An injected custom row that replaces this turn's user message (the
-    /// RLM child terminal notices ride the follow-up lane this way).
     pub(crate) custom_message: Option<Value>,
-    /// The original agent-message text when this item came from an
-    /// `agent_message` delivery (the markers remove queued items by).
     pub(crate) agent_message: Option<String>,
-    /// The scheduler's queue key: a later fire replaces the queued
-    /// item with the same key instead of stacking.
     pub(crate) queue_key: Option<String>,
-    /// The prompt-admission id (the `cancel_prompt_admission`
-    /// bookkeeping); `None` when it carried none.
     pub(crate) admission_id: Option<String>,
-    /// Images attached to the prompt (wire `images`: base64 plus mime
-    /// type).
     pub(crate) images: Vec<pa_agent::types::ImageContent>,
     pub(crate) done: Option<oneshot::Sender<TurnSettle>>,
-    /// The item shows in the queue projection and projects the active-action
-    /// phases; injected continuations and a direct prompt admission stay invisible.
     pub(crate) queue_visible: bool,
-    /// The item's turn-execution class (see [`TurnPolicy`]): the batch
-    /// gathering's compatibility gate.
     pub(crate) policy: TurnPolicy,
-    /// Membership of the one-shot forced steering batch: armed items co-deliver as
-    /// one batched turn even under "one-at-a-time". Never journaled.
     pub(crate) forced_batch: bool,
 }
 
-/// Parse the wire `images` array: entries without payload data or a
-/// mime type are dropped, not failed — the text still admits.
 pub(crate) fn parse_prompt_images(payload: &Value) -> Vec<pa_agent::types::ImageContent> {
     let Some(images) = payload.get("images").and_then(Value::as_array) else {
         return Vec::new();
@@ -190,16 +142,11 @@ pub(crate) fn parse_prompt_images(payload: &Value) -> Vec<pa_agent::types::Image
         .collect()
 }
 
-/// The pending queue lanes of a session (journal persistence payload): the
-/// full parked rows, so recovery restores a queued heartbeat's component.
 pub(crate) struct QueueLanes {
     pub(crate) steering: Vec<crate::journal::WorkerQueueItemRecord>,
     pub(crate) follow_up: Vec<crate::journal::WorkerQueueItemRecord>,
 }
 
-/// The wire `customMessage` of a prompt/follow-up command: an injected custom
-/// row that replaces the turn's user row. `Err` rejects loudly — a malformed
-/// notice must not degrade into a plain prompt.
 pub(crate) fn parse_custom_message(value: Option<&Value>) -> Result<Option<Value>, String> {
     let Some(value) = value else {
         return Ok(None);
@@ -224,19 +171,12 @@ pub(crate) fn parse_custom_message(value: Option<&Value>) -> Result<Option<Value
     Ok(Some(value.clone()))
 }
 
-/// One queue-lane recovery checkpoint: the verdict and the persisted
-/// snapshot come from one locked read (no stale verdict).
 #[derive(Clone, Copy)]
 pub(crate) enum QueueCheckpoint {
-    /// The lanes hold admitted live work: `busy = true`.
     Admitted { operation: &'static str },
-    /// The verdict follows the lanes (`busy = lanes remain queued`); mutations
-    /// with no TS record use it too, so the journal keeps no stale verdict.
     Settle { operation: &'static str },
 }
 
-/// Clear a withdrawn run's note before publishing an idle, empty queue.
-/// Call while holding the core lock; summary readers take core then note too.
 pub(crate) fn clear_withdrawn_progress_note(
     core: &SessionCore,
     engine: &dyn crate::engine::SessionEngine,
@@ -246,8 +186,6 @@ pub(crate) fn clear_withdrawn_progress_note(
     }
 }
 
-/// Write one queue-lane recovery checkpoint: under the recovery lock (then
-/// the core lock) the lanes and the busy verdict record from the same read.
 pub(crate) fn checkpoint_queue_recovery(
     recovery: &std::sync::Mutex<Option<WorkerRecoveryJournal>>,
     core_lock: &std::sync::Mutex<SessionCore>,
@@ -257,8 +195,6 @@ pub(crate) fn checkpoint_queue_recovery(
     let Some(journal) = guard.as_mut() else {
         return;
     };
-    // The lanes are read under the recovery lock (a microsecond core hold —
-    // never across the journal's fsyncs): no persist interleaves this read.
     let (active_session_id, session_id, session_file, lanes, turn_in_flight, suspended) = {
         let core = core_lock.lock().unwrap();
         (
@@ -277,16 +213,11 @@ pub(crate) fn checkpoint_queue_recovery(
     };
     let (busy, operation) = match checkpoint {
         QueueCheckpoint::Admitted { operation } => (true, operation),
-        // A settled verdict never comes from the lanes alone: a withdrawal landing
-        // mid-turn must not flip the journal to idle while the turn still streams,
-        // or a crash in that window parks live work.
         QueueCheckpoint::Settle { operation } => (
             turn_in_flight || !lanes.steering.is_empty() || !lanes.follow_up.is_empty(),
             operation,
         ),
     };
-    // The verdict never publishes over a snapshot that did not
-    // persist: the pair rides ONE durable append.
     let _ = journal.record_queue_checkpoint(
         &active_session_id,
         &session_id,
@@ -321,11 +252,6 @@ pub(crate) fn queue_lanes(core: &SessionCore) -> QueueLanes {
     }
 }
 
-/// The lane's front item anchors the delivery; under queue mode "all" — or
-/// the forced steering batch — the same-class prefix behind it joins as
-/// co-delivered rows of ONE turn. A non-batchable front delivers solo
-/// (an inbox custom row among them: `TurnPrompt::Injected` carries no
-/// batch, so the notice takes its own turn — the sanctioned solo delivery).
 pub(crate) fn gather_delivery_batch(core: &mut SessionCore, lane: Lane) -> Vec<QueuedItem> {
     let (items, mode) = match lane {
         Lane::Steering => (&mut core.steering, core.steering_mode.as_str()),
@@ -334,13 +260,9 @@ pub(crate) fn gather_delivery_batch(core: &mut SessionCore, lane: Lane) -> Vec<Q
     let Some(first) = items.front() else {
         return Vec::new();
     };
-    // Only a real pickup starts a new delivery. Empty or parked lanes retain
-    // the prior delivery's cancellation and successful completion facts.
     core.turn_cancelled = false;
     core.turn_completed = false;
     core.last_turn_error = None;
-    // The armed set forces "all" only when the front item is armed; an un-armed
-    // front disarms the batch once no armed item remains queued.
     let forced = lane == Lane::Steering && core.forced_all_steering && first.forced_batch;
     let mut batch = Vec::new();
     if lane == Lane::Steering
@@ -374,8 +296,6 @@ pub(crate) fn gather_delivery_batch(core: &mut SessionCore, lane: Lane) -> Vec<Q
     batch
 }
 
-/// Queue snapshot restore from the worker recovery journal (crash/respawn
-/// recovery): the latest persisted lanes for this session.
 pub(crate) fn restore_queue_snapshot(
     journal: &WorkerRecoveryJournal,
     active_session_id: &str,
@@ -385,8 +305,6 @@ pub(crate) fn restore_queue_snapshot(
             .into_iter()
             .map(|record| {
                 let policy = record.policy();
-                // The journal retains the custom row, including the original
-                // body. Reconstruct the marker used by clear/pause/status.
                 let agent_message = record.custom_message.as_ref().and_then(|row| {
                     (row.get("customType").and_then(Value::as_str) == Some(AGENT_MESSAGE_SOURCE))
                         .then(|| {
@@ -429,8 +347,6 @@ pub(crate) fn restore_queue_snapshot(
     }
 }
 
-/// Admit one held autonomous continuation through the follow-up lane:
-/// the item runs as its own queue item after the current run settles.
 pub(crate) fn admit_autonomous_follow_up(
     recovery: &std::sync::Mutex<Option<WorkerRecoveryJournal>>,
     core: &Arc<Mutex<SessionCore>>,
@@ -454,8 +370,6 @@ pub(crate) fn admit_autonomous_follow_up(
             forced_batch: false,
         });
     }
-    // The admission checkpoint: a continuation admitted while idle is undelivered
-    // live work the journal must prove (a kill before the settle would park it).
     checkpoint_queue_recovery(
         recovery,
         core,
@@ -501,8 +415,6 @@ pub(crate) fn admit_goal_follow_up(
             Lane::FollowUp => enqueue_priority(&mut core.follow_up, item),
         }
     }
-    // The admission checkpoint: same idle-admission gap as the
-    // autonomous continuation above.
     checkpoint_queue_recovery(
         recovery,
         core,
@@ -513,15 +425,9 @@ pub(crate) fn admit_goal_follow_up(
             },
         },
     );
-    // The runner re-checks the queue at its loop head, so the minted
-    // turn runs as the next admitted turn.
     work_notify.notify_one();
 }
 
-/// Admit one kernel notice (a detached bash completion or a factory run
-/// milestone): the row queues on the steering lane (busy sessions keep a
-/// visible steer row, idle sessions wake into it); a crash before the
-/// delivery revives with the row replaying.
 pub(crate) fn admit_kernel_notice(
     recovery: &std::sync::Mutex<Option<WorkerRecoveryJournal>>,
     core: &Arc<Mutex<SessionCore>>,
@@ -530,14 +436,8 @@ pub(crate) fn admit_kernel_notice(
     session_is_closed: impl Fn() -> bool,
 ) {
     let crate::engine::KernelNotice { row, preview_label } = notice;
-    // Block rows (a rich cell completion) keep a readable text preview for
-    // the queue strip while the custom row carries the actual blocks.
     let content = row.content.text();
-    // The busy sample and the push share ONE critical section: a turn starting
-    // between them would queue an invisible row for a busy session.
     let mut core_guard = core.lock().unwrap();
-    // A notice that raced past the sink's first check is refused here or wiped
-    // by the close's clear — never a completion turn for a closed session.
     if session_is_closed() {
         return;
     }
@@ -549,7 +449,6 @@ pub(crate) fn admit_kernel_notice(
     {
         core_guard.steering.push_back(QueuedItem {
             priority: QueuePriority::Background,
-            // The queue strip's labeled preview (TS `previewLabel`).
             preview: Some(format!("{preview_label}: {content}")),
             message: content,
             custom_message: Some(crate::session_commands::custom_message_value(&row)),
@@ -563,11 +462,7 @@ pub(crate) fn admit_kernel_notice(
             forced_batch: false,
         });
     }
-    // The checkpoint re-locks the core (documented order: recovery lock
-    // first), so the admission's guard must release first.
     drop(core_guard);
-    // The busy-evidence checkpoint: the notice is undelivered live
-    // work until its turn settles.
     checkpoint_queue_recovery(
         recovery,
         core,
@@ -578,22 +473,10 @@ pub(crate) fn admit_kernel_notice(
     work_notify.notify_one();
 }
 
-/// The queue-strip coalescing key of the inbox arrival notice: one
-/// queued short row covers every arrival of the busy window (a later
-/// arrival replaces it instead of stacking).
 pub(crate) const INBOX_ARRIVAL_QUEUE_KEY: &str = "inbox:arrival";
-/// The marker of a queued kernel-notice row (a detached bash or cell
-/// completion wake admitted by [`admit_kernel_notice`]): the row only
-/// continues the session's own work, so a running turn must not stop
-/// for it at its post-tool-call boundary.
 pub(crate) const KERNEL_NOTICE_QUEUE_KEY: &str = "kernel:notice";
-/// The coalescing key of the periodic unread reminder.
 pub(crate) const INBOX_REMINDER_QUEUE_KEY: &str = "inbox:reminder";
 
-/// Whether a run's anchor row continues the session's own work (a goal or
-/// autonomous continuation, or a notice about the session's own children,
-/// cells, and jobs) rather than bringing a new delivery (a prompt, an agent
-/// message, a scheduled fire).
 pub(crate) fn continues_session_work(item: &QueuedItem) -> bool {
     item.admission_id.is_none()
         && item.agent_message.is_none()
@@ -672,12 +555,6 @@ fn batch_delivers_agent_message(
             }))
 }
 
-/// A queued background wake row: a kernel notice (a detached bash or
-/// cell completion), or an inbox wake with no agent message waiting —
-/// a row that only continues the session's own work. It never brings a
-/// new delivery, so it must not stop a running turn at its
-/// post-tool-call boundary; it delivers at the turn's natural end
-/// instead.
 pub(crate) fn is_background_wake(
     item: &QueuedItem,
     inbox: Option<&std::sync::Arc<pa_core::session_engine::inbox::SessionInbox>>,
@@ -1143,20 +1020,6 @@ pub(crate) fn consume_shown_inbox_items_locked(
     refresh_inbox_wake_rows_locked(core_guard, arrivals, inbox);
 }
 
-/// Admit one periodic unread reminder: while the inbox stays non-empty,
-/// a steering row repeats the waiting count (the reminderIntervalMs
-/// cycle in `agent_inbox.rs`); an empty inbox admits nothing. The count,
-/// the render, and the push share ONE `SessionCore` critical section — the
-/// drain sweep's lock order (core first, then the store), like the
-/// arrival admission — so a reminder racing a draining `rlm.inbox.read`
-/// either enqueues ahead of the read's sweep (its row drops with the
-/// rest) or counts the emptied store and admits nothing: a dead count
-/// never queues. The queue key keeps one row — a later reminder replaces
-/// the queued one on either lane (the daemon refuses a replace of any row
-/// that carries the custom twin, so a live mutation never moves one
-/// across lanes: only a journal written before the upgrade can hold a
-/// reminder on the follow-up lane). Returns whether a reminder row was
-/// queued.
 pub(crate) fn admit_inbox_reminder(
     recovery: &std::sync::Mutex<Option<WorkerRecoveryJournal>>,
     core: &Arc<Mutex<SessionCore>>,
@@ -1181,11 +1044,6 @@ pub(crate) fn admit_inbox_reminder(
     // its wake-row refresh may have emptied the store since the cycle
     // sampled it, and a reminder for nothing must not queue.
     let (count, _, _) = inbox.count();
-    // The test-only scheduler gate INSIDE the critical section, after
-    // the count: a probe pauses the reminder thread here — its count
-    // snapshotted, the core lock held — across a concurrent drain, to
-    // pin the count-and-push serialization (the gate changes no
-    // payload, count, lock, or state).
     #[cfg(test)]
     super::inbox_queue_tests::pause_inbox_reminder_after_count(core);
     if count == 0 {
@@ -1194,10 +1052,6 @@ pub(crate) fn admit_inbox_reminder(
     let now = pa_core::autonomous::now_millis();
     let message =
         inbox.with_persistence_error_clause(pa_core::session_engine::inbox::reminder_notice(count));
-    // The custom twin rides the turn: the reminder delivers as the inbox
-    // system's attributed custom row, its content the model-visible text.
-    // An admitted reminder stays wakeable input for a running cell; it
-    // repeats a count, so it is nobody's pending cell delivery.
     let custom_message = pa_core::session_engine::inbox::create_inbox_notice_row(
         &message,
         pa_types::inbox_notice::INBOX_NOTICE_CLASS_REMINDER,
@@ -1304,14 +1158,6 @@ fn batch_covers_cell_done(batch: &[pa_core::session_engine::inbox::InboxMessage]
         .any(|message| message.class == pa_types::inbox_notice::INBOX_CLASS_CELL_DONE)
 }
 
-/// Withdraw one queued bash completion notice: the kernel read the finished
-/// command's result through its handle (`bash.consumed`, fired by any read
-/// of a finished handle inside a live cell — `poll()`, `output()`, `tail()`,
-/// or an await; pids are reused, so the command disambiguates). The same
-/// collection drains the notice's inbox message (the auto-read-on-collection
-/// parity): the kernel already read the result, so the pushed bash-done must
-/// not wait for an explicit `rlm.inbox.read()`, and the queued inbox rows
-/// must not promise it.
 pub(crate) fn withdraw_bash_completion_notice(
     recovery: &std::sync::Mutex<Option<WorkerRecoveryJournal>>,
     core: &Arc<Mutex<SessionCore>>,
@@ -1372,15 +1218,11 @@ pub(crate) fn withdraw_bash_completion_notice(
         }
     }
 
-    // The idle-session progress note clears only once the lanes it
-    // reported on are final (the sweep may have emptied them).
     if let Some(engine) = engine {
         clear_withdrawn_progress_note(&core_guard, engine);
     }
     drop(core_guard);
     if removed || inbox_rows_changed {
-        // The withdrawal refreshes the verdict so a consumed notice cannot keep
-        // busy=true promising a revive the withdrawn row would replay.
         checkpoint_queue_recovery(
             recovery,
             core,
@@ -1431,8 +1273,6 @@ pub(crate) fn withdraw_drained_inbox_notice(
     changed
 }
 
-/// Whether one queued item is the completion notice for this pid+command
-/// (the details carry both — pids alone are reused).
 fn is_bash_completion_notice_for(
     item: &QueuedItem,
     notice: &crate::engine::BashConsumedNotice,
@@ -1487,9 +1327,6 @@ pub(crate) fn row_wakes_a_cell(item: &QueuedItem) -> bool {
     true
 }
 
-/// The `[bash-done]` notices still queued for delivery across the
-/// steering and follow-up lanes: completed bash work the bash lane will
-/// still wake the session for.
 pub(crate) fn queued_bash_completion_notices(core: &SessionCore) -> usize {
     core.steering
         .iter()
@@ -1502,11 +1339,6 @@ pub(crate) fn queued_bash_completion_notices(core: &SessionCore) -> usize {
         .count()
 }
 
-/// Whether one queued row is a cell completion still pending delivery:
-/// a full `[cell-done]` row, or the coalesced inbox arrival row whose
-/// covered batch contains a cell completion (the stored
-/// `details.coversCellDone` bit — a restored row without the bit counts
-/// conservatively, so pending work is never hidden).
 fn is_cell_delivery_row(row: &Value) -> bool {
     let custom_type = row
         .get("customType")
@@ -1526,11 +1358,6 @@ fn is_cell_delivery_row(row: &Value) -> bool {
             .unwrap_or(true)
 }
 
-/// The cell completions still queued for delivery across the steering and
-/// follow-up lanes: one count per pending row, never per historical
-/// unread inbox entry. The quiescence observation reads it, so a
-/// backgrounded cell's terminal notice reports as outstanding work until
-/// its row actually delivers.
 pub(crate) fn queued_cell_completion_deliveries(core: &SessionCore) -> usize {
     core.steering
         .iter()

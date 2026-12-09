@@ -1,6 +1,3 @@
-//! Agent engine tests.
-/// The faux provider registry is process-global; faux-driven tests must
-/// not register concurrently (each registration replaces the queue).
 #[cfg(test)]
 pub(crate) static FAUX_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -45,7 +42,6 @@ fn bare_engine(dir: &std::path::Path) -> AgentSessionEngine {
     .unwrap()
 }
 
-/// A settings.json with an explicit compaction reserve (the f14 battery shape).
 pub(crate) fn write_compaction_settings(dir: &std::path::Path, reserve_tokens: u64) {
     std::fs::create_dir_all(dir.join("agent")).unwrap();
     std::fs::write(
@@ -56,15 +52,6 @@ pub(crate) fn write_compaction_settings(dir: &std::path::Path, reserve_tokens: u
     .unwrap();
 }
 
-/// One faux-driven engine over its own tempdir (settings written before
-/// the first prompt so the session build resolves them).
-/// Turns the repo's `cargo test` telemetry opt-out (`DO_NOT_TRACK=1` in
-/// `.cargo/config.toml`) back off for one test that asserts telemetry
-/// wiring, restoring it on drop. Debug builds have no network sink, so the
-/// opted-in test still sends nothing (its callers are ignored in release
-/// builds, which have one); serialized through the crate-wide
-/// `test_support::TELEMETRY_ENV_MUTEX` so the opt-ins and the supervisor
-/// tests' env scrub never interleave their restores.
 pub(crate) fn telemetry_opt_in() -> TelemetryOptIn {
     let guard = crate::test_support::TELEMETRY_ENV_MUTEX
         .lock()
@@ -120,10 +107,6 @@ pub(crate) fn faux_engine_with_settings(
     (engine, dir)
 }
 
-/// The goal-admission collector: installs the turn-end seam (probe +
-/// capturing sink) on an engine without a worker. The push IS the
-/// admission: the pending-continuation guard releases at the sink
-/// like the worker's queue lane does.
 pub(crate) fn goal_admission_collector(
     engine: &std::sync::Arc<AgentSessionEngine>,
 ) -> std::sync::Arc<std::sync::Mutex<Vec<crate::engine::GoalTurnEndWork>>> {
@@ -134,8 +117,6 @@ pub(crate) fn goal_admission_collector(
     engine.set_goal_admission(
         std::sync::Arc::new(|| false),
         std::sync::Arc::new(move |work| {
-            // The item's OWN handle (cloned before the push): the
-            // release names this mint's guard, never the mirror.
             let pending_handle = match &work {
                 crate::engine::GoalTurnEndWork::Continuation(item) => item.pending_handle.clone(),
                 crate::engine::GoalTurnEndWork::BudgetLimitSteer(item) => {
@@ -150,7 +131,6 @@ pub(crate) fn goal_admission_collector(
     collected
 }
 
-/// Admit one prompt through the engine, collecting its events.
 pub(crate) fn admit(engine: &AgentSessionEngine, message: String, events: &mut Vec<EngineEvent>) {
     engine.run_prompt(
         0,
@@ -170,7 +150,6 @@ pub(crate) fn admit(engine: &AgentSessionEngine, message: String, events: &mut V
     );
 }
 
-/// The engine session's durable entry chain carries the outcome row.
 pub(crate) fn outcome_row_in_entries(engine: &AgentSessionEngine) -> bool {
     let guard = engine.session.blocking_lock();
     let Some(core) = guard.as_deref() else {
@@ -186,8 +165,6 @@ pub(crate) fn outcome_row_in_entries(engine: &AgentSessionEngine) -> bool {
     })
 }
 
-/// The live loop context carries the outcome row; the converter keeps it out of the provider
-/// request.
 pub(crate) fn outcome_row_in_live_context(engine: &AgentSessionEngine) -> bool {
     let guard = engine.session.blocking_lock();
     let Some(core) = guard.as_deref() else {
@@ -202,7 +179,6 @@ pub(crate) fn outcome_row_in_live_context(engine: &AgentSessionEngine) -> bool {
     })
 }
 
-/// The entry chain carries a compaction entry (an aborted run must never commit one).
 pub(crate) fn compaction_entry_in_entries(engine: &AgentSessionEngine) -> bool {
     let guard = engine.session.blocking_lock();
     let Some(core) = guard.as_deref() else {
@@ -218,9 +194,6 @@ pub(crate) fn compaction_entry_in_entries(engine: &AgentSessionEngine) -> bool {
         .any(|entry| matches!(entry, pa_types::session::FileEntry::Compaction { .. }))
 }
 
-/// Admit one prompt, aborting the compaction from inside the emit of its
-/// `compaction_start`: the earliest moment a client can see the start and
-/// send `abort_compaction`. Returns the run's events.
 pub(crate) fn admit_aborting_at_compaction_start(
     engine: &std::sync::Arc<AgentSessionEngine>,
     message: String,
@@ -248,8 +221,6 @@ pub(crate) fn admit_aborting_at_compaction_start(
     events
 }
 
-/// The aborted `compaction_end` event: `aborted` with no
-/// `errorMessage`, `errorSeverity`, or `result`.
 pub(crate) fn assert_cancelled_end_event(
     events: &[EngineEvent],
     expected_reason: &str,
@@ -325,7 +296,6 @@ fn run_prompts(
     })
     .unwrap();
     let engine = std::sync::Arc::new(engine);
-    // The in-run continuation hook upgrades the engine's registered arc.
     engine.register_arc();
     let mut events: Vec<EngineEvent> = Vec::new();
     for prompt in prompts {
@@ -349,7 +319,6 @@ fn run_prompts(
     (engine, events)
 }
 
-/// The user rows emitted by one run (message texts in order).
 #[cfg(test)]
 fn user_texts(events: &[EngineEvent]) -> Vec<String> {
     events

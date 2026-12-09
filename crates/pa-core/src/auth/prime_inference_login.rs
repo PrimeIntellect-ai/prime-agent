@@ -1,7 +1,3 @@
-//! Prime Inference login orchestration: the production prime-cli credential reuse, the browser
-//! challenge over `prime_traces.rs`'s `run_prime_browser_login`, and the inference access check.
-//! The interactive surface is the composition root's.
-
 use std::path::Path;
 
 use super::prime_inference::{
@@ -21,8 +17,6 @@ pub enum PrimeInferenceLoginSource {
 pub struct PrimeInferenceLoginResult {
     pub api_key: String,
     pub source: PrimeInferenceLoginSource,
-    /// The TS `primeTeam` tri-state: the cli candidate's team, `null`
-    /// for its personal account, absent for the browser arm.
     pub prime_team: PrimeTeamAssignment,
 }
 
@@ -58,10 +52,6 @@ impl<'a> PrimeInferenceLoginOptions<'a> {
     }
 }
 
-/// The whole login: the production prime-cli credential reuse first, then the
-/// browser challenge (its URL carries only the code), then the inference access
-/// check. TS's `signal` cancellation is the caller dropping this future.
-///
 /// # Errors
 ///
 /// Returns a human-readable error string when access check fails to run or the resulting key lacks
@@ -103,7 +93,6 @@ pub async fn login_prime_inference(
                     prime_team,
                 });
             }
-            // TS continues to the browser login with this line.
             Err(PrimeAccessError::Denied(failure)) => callbacks.progress(&format!(
                 "Existing Prime CLI key cannot access Prime Inference ({}). Starting browser login...",
                 failure.format()
@@ -114,7 +103,6 @@ pub async fn login_prime_inference(
         callbacks
             .progress("No eligible production Prime CLI API key found. Starting browser login...");
     }
-    // No scope on the URL: the inference challenge carries only the code.
     let api_key = run_prime_browser_login(
         http,
         &config.base_url,
@@ -130,8 +118,6 @@ pub async fn login_prime_inference(
         Ok(()) => Ok(PrimeInferenceLoginResult {
             api_key,
             source: PrimeInferenceLoginSource::Browser,
-            // The browser result carries no `primeTeam`: the stored
-            // selection survives the write.
             prime_team: PrimeTeamAssignment::PreserveWhenKeyMatches,
         }),
         Err(PrimeAccessError::Denied(failure)) => Err(format!(
@@ -157,8 +143,6 @@ mod tests {
 
     type PrimeHttpResponse = super::super::prime_inference::PrimeHttpResponse;
 
-    /// A scripted transport: exact URL -> response, in call order. With `dynamic_generate` the
-    /// generate POST answers a fixed challenge and the status poll answers pending once.
     struct ScriptedHttp {
         queue: Mutex<VecDeque<(String, u16, String)>>,
         dynamic_generate: bool,
@@ -210,16 +194,11 @@ mod tests {
             _api_key: &str,
             _timeout_ms: u64,
         ) -> Pin<Box<dyn Future<Output = Result<PrimeHttpResponse, String>> + Send>> {
-            // The boxed answer is 'static, so the read resolves before
-            // the future arms.
             let url = url.to_string();
             self.served.lock().unwrap().push(url.clone());
-            // The cipher stays until the result response consumes it.
             let dynamic = self.dynamic_status.lock().unwrap().clone();
             let answer = if url.contains("/api/v1/auth_challenge/status") && dynamic.is_some() {
                 if self.status_pending_once.swap(false, Ordering::SeqCst) {
-                    // The first poll answers pending (the flow sleeps its
-                    // interval).
                     Ok(PrimeHttpResponse {
                         status: 200,
                         body: r#"{"pending":true}"#.to_string(),
@@ -279,7 +258,6 @@ mod tests {
         }
     }
 
-    /// The production challenge config.
     fn production_config() -> PrimeInferenceAuthConfig {
         PrimeInferenceAuthConfig {
             base_url: DEFAULT_PRIME_API_BASE_URL.to_string(),
@@ -300,7 +278,6 @@ mod tests {
         )
     }
 
-    /// Fast options: the poll interval stays real but short.
     fn fast_options(
         prime_cli_config_path: Option<&std::path::Path>,
     ) -> PrimeInferenceLoginOptions<'_> {
@@ -384,7 +361,6 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let config_path = dir.path().join("config.json");
         std::fs::write(&config_path, r#"{"api_key":"cli-key"}"#).expect("config");
-        // The cli key is denied; the browser key passes.
         let http = ScriptedHttp::new(vec![
             (
                 "https://api.primeintellect.ai/api/v1/user/whoami",
@@ -464,8 +440,6 @@ mod tests {
                 .await
                 .expect("login");
         assert_eq!(result.source, PrimeInferenceLoginSource::Browser);
-        // TS sends no scope for the inference arm: the URL keeps only
-        // the code.
         assert_eq!(
             auth.lock().unwrap().join("\n"),
             "https://app.primeintellect.ai/dashboard/tokens/challenge?code=ch-1\nCode: ch-1"
@@ -483,8 +457,6 @@ mod tests {
     #[tokio::test]
     async fn a_non_production_config_never_reads_the_prime_cli() {
         let dir = tempfile::tempdir().expect("temp dir");
-        // The cli config carries a working key, but the base URL is
-        // overridden: the reuse is production-only.
         let config_path = dir.path().join("config.json");
         std::fs::write(&config_path, r#"{"api_key":"cli-key"}"#).expect("config");
         let config = PrimeInferenceAuthConfig {
@@ -547,7 +519,6 @@ mod tests {
 
     #[tokio::test]
     async fn an_expired_challenge_reports_the_ts_error() {
-        // The dynamic generate stays off so the queue owns every answer.
         let http = ScriptedHttp::without_dynamic(vec![
             (
                 "https://api.primeintellect.ai/api/v1/auth_challenge/generate",

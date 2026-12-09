@@ -1,20 +1,13 @@
-//! Sparse fullscreen windows. Unknown global row totals are resolved
-//! only for callers that require absolute coordinates.
 use super::{layout::EntryLayout, layout::EntryRows, layout::RowPack, AgentView};
 use crate::chat::Detail;
 
-/// Row count above which the freed heap is returned to the OS
-/// immediately; only a resumed session's pad-scale row sets cross this.
 const HUGE_PACKED_ROWS: usize = 8192;
 
 use crate::Line;
 
 #[cfg(test)]
 thread_local! {
-    /// Splash renders the last sparse walk spent (the lazy end-section
-    /// verifier).
     pub(super) static SPLASH_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Tail renders the last sparse walk spent (see [`SPLASH_RENDERS`]).
     pub(super) static TAIL_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -22,8 +15,6 @@ thread_local! {
 #[path = "lazy_tests.rs"]
 mod tests;
 
-// Private selection coordinates increase down the screen while tail-relative
-// distances increase upwards. Never returned as global transcript metadata.
 pub(crate) const TAIL_SELECTION_ORIGIN: usize = usize::MAX / 2;
 
 #[derive(Clone, Copy)]
@@ -77,16 +68,11 @@ impl SparseWindow {
 }
 
 impl AgentView {
-    /// Whether the sparse window anchors to the transcript end
-    /// (tail-relative selection coordinates) or to an absolute row.
     pub(super) fn sparse_window_is_tail_anchored(&self) -> bool {
         self.sparse_window
             .is_some_and(|window| matches!(window.anchor, Anchor::Tail(_)))
     }
 
-    /// Fold a chat append or entry growth of `delta` rows at entry `index` into the sparse window's
-    /// bookkeeping (TS keeps `scrollTop` while content changes): a paused window stays on its
-    /// absolute row while the scroll room grows.
     pub(super) fn sparse_tail_delta(&mut self, delta: isize, index: usize) {
         if delta == 0 {
             return;
@@ -98,16 +84,12 @@ impl AgentView {
         match window.anchor {
             Anchor::Top(_) => {}
             Anchor::Tail(distance) => {
-                // Whether the growth sits above the window's first visible entry: the cursor's
-                // section, or the tail entry without a cursor.
                 let above = match window.cursor {
                     Some((section, _)) => index + 1 < section,
                     None => index + 1 < self.chat.len(),
                 };
                 if !self.following {
                     window.anchor = Anchor::Tail((distance as isize + delta).max(0) as usize);
-                    // The cursor still points at the content it was placed on; growth above the
-                    // window shifted it down, so the window start re-walks to it.
                     if above && window.cursor.is_some() {
                         window.pending = window.pending.saturating_sub(delta);
                     }
@@ -161,9 +143,6 @@ impl AgentView {
         self.sparse_window = Some(window);
     }
 
-    /// A spacing-driven cursor can look past hidden assistant entries to the
-    /// prepended head, even when it is not on the first entry. Only its leading
-    /// blank can change; preserve the content row without measuring the history.
     pub(super) fn prepend_cursor_spacing(&self, prepended: usize) -> Option<bool> {
         let (section, _) = self.sparse_window?.cursor?;
         let index = section.checked_sub(1)? + prepended;
@@ -209,8 +188,6 @@ impl AgentView {
         self.sparse_window = Some(window);
     }
 
-    /// The chat entry and its row at the top of a paused viewport; `None` while following or
-    /// when the top is the splash or the tail section.
     pub(crate) fn reader_position(&self) -> Option<(usize, usize)> {
         if self.following {
             return None;
@@ -221,14 +198,11 @@ impl AgentView {
             .then(|| (section - 1, row))
     }
 
-    /// Whether the last frame's top sat at or above the first entry's first row: scrolling up
-    /// reveals no resident entry.
     pub(crate) fn viewport_at_top(&self) -> bool {
         self.sparse_window
             .is_some_and(|window| matches!(window.cursor, Some((0, _) | (1, 0))))
     }
 
-    /// Pause the viewport with row `row` of entry `index` at its top.
     pub(crate) fn scroll_to_entry(&mut self, index: usize, row: usize) {
         if self.layout_width == 0 {
             return;
@@ -241,7 +215,6 @@ impl AgentView {
         self.following = false;
     }
 
-    /// `count` leading entries above the window dropped: the cursor's entry moved up.
     pub(super) fn note_dropped_entries(&mut self, count: usize) {
         if let Some(window) = &mut self.sparse_window {
             window.cursor = window.cursor.and_then(|(section, row)| {
@@ -250,8 +223,6 @@ impl AgentView {
         }
     }
 
-    /// The delta of a just-appended entry, countable because the push
-    /// landed.
     pub(super) fn sparse_note_append(&mut self) {
         let Some(window) = self.sparse_window else {
             return;
@@ -273,8 +244,6 @@ impl AgentView {
         }
     }
 
-    /// Extract a logical row range from the exact sparse cursor: the coordinate origin cancels
-    /// in the displacement, so tail selections need no transcript-wide layout pass.
     pub(crate) fn sparse_selection_rows(
         &mut self,
         start: usize,
@@ -295,14 +264,11 @@ impl AgentView {
         let last = self.chat.len() + 1;
         let mut splash: Option<std::sync::Arc<Vec<Line>>> = None;
         let mut tail: Option<std::sync::Arc<Vec<Line>>> = None;
-        // The end sections render only when the walk reaches them.
         let mut section_rows = |view: &mut Self, section: usize| {
             if section == 0 {
                 let splash = splash.get_or_insert_with(|| {
                     #[cfg(test)]
                     SPLASH_RENDERS.with(|count| count.set(count.get() + 1));
-                    // An empty top section: the sparse walker skips zero-row sections like an
-                    // empty tail.
                     std::sync::Arc::new(view.top_section_rows(window.width))
                 });
                 EntryRows::Fresh(splash.clone())
@@ -355,8 +321,6 @@ impl AgentView {
             return;
         };
         self.sparse_enabled = false;
-        // A window resolved while its detail went stale carries the mode exit to the next
-        // composition's dense arm (operator directive 2026-09-26).
         self.detail_transition = self.detail_transition || window.detail != self.detail;
         let detail = self.detail;
         self.detail = window.detail;
@@ -380,11 +344,7 @@ impl AgentView {
         width: usize,
         height: usize,
     ) -> (Vec<Line>, usize) {
-        // The window build restarts the click surface's section
-        // recording: a fresh window's spans replace the last frame's.
         self.click.window_sections.clear();
-        // A paused width change preserves the reference's absolute row
-        // offset; a paused detail change keeps the walked cursor.
         if self.sparse_window.is_some_and(|window| {
             !self.following && (window.width != width
                 || matches!(window.anchor, Anchor::Tail(distance) if height > self.window_rows.saturating_add(distance)))
@@ -426,10 +386,7 @@ impl AgentView {
                 pending: 0,
             });
             self.sparse_enabled = true;
-            // Only visible entries acquired Lines; exact heights remain cached.
             self.window_shows_tail = self.scroll_top >= self.last_max_scroll;
-            // The mode exit's dense arm: the clamped scroll already sits at the bottom when
-            // the transition collapsed the layout past the paused offset.
             if self.detail_transition {
                 self.detail_transition = false;
                 if !self.following && self.window_shows_tail {
@@ -458,8 +415,6 @@ impl AgentView {
             (section, row, window.pending)
         } else {
             match window.anchor {
-                // The cursorless tail window walks down from the end, so
-                // its tail section is in view: render it now.
                 Anchor::Tail(distance) => {
                     let rows = tail.get_or_insert_with(|| {
                         #[cfg(test)]
@@ -475,14 +430,11 @@ impl AgentView {
                 Anchor::Top(offset) => (0, 0, offset as isize),
             }
         };
-        // The end sections render only when a walk reaches them.
         let mut section_rows = |view: &mut Self, section: usize| -> EntryRows {
             if section == 0 {
                 let splash = splash.get_or_insert_with(|| {
                     #[cfg(test)]
                     SPLASH_RENDERS.with(|count| count.set(count.get() + 1));
-                    // An empty top section: the sparse walker skips zero-row sections like an
-                    // empty tail.
                     std::sync::Arc::new(view.top_section_rows(width))
                 });
                 return EntryRows::Fresh(splash.clone());
@@ -530,11 +482,7 @@ impl AgentView {
         window.pending = 0;
         window.cursor = Some((section, row));
         let mut rows = Vec::with_capacity(height);
-        // Whether the fill consumed through the tail section's end
-        // (the walk's own bottom signal).
         let mut shows_tail = false;
-        // Whether the last consumed section ended exactly at the
-        // window's bottom (the height-exact boundary).
         let mut filled_to_section_end = false;
         while rows.len() < height && section <= last {
             let source = section_rows(self, section);
@@ -544,8 +492,6 @@ impl AgentView {
             rows.extend(source.range(from, to));
             filled_to_section_end = to == source.len();
             shows_tail = section == last && to == source.len();
-            // The entry's visible span feeds the click surface's window
-            // map — bounded by the rows on screen.
             if before < rows.len() && section >= 1 && section < last {
                 let edit_diff_rows = self.entry_edit_diff_rows(section - 1);
                 self.click.record_window_section(
@@ -559,8 +505,6 @@ impl AgentView {
             section += 1;
             row = 0;
         }
-        // The height-exact boundary: the window filled through a section's end, so the sections
-        // below decide the bottom signal — an empty tail leaves the window at the transcript end.
         if rows.len() == height && section <= last && filled_to_section_end {
             let mut peek = section;
             while peek <= last && section_rows(self, peek).is_empty() {
@@ -568,13 +512,8 @@ impl AgentView {
             }
             shows_tail = peek > last;
         }
-        // A top-origin window reaching the tail needs the same bottom
-        // clamp as the full renderer. Re-anchor once, not per draw.
         if rows.len() < height && matches!(window.anchor, Anchor::Top(_)) && !self.chat.is_empty() {
             if self.has_selection() {
-                // The walk ran out of content: the transcript's total is the window's start plus
-                // the rows it walked, so the selection rebases onto the tail frame without an
-                // exact geometry pass.
                 let Anchor::Top(offset) = window.anchor else {
                     unreachable!("the branch matched a top anchor");
                 };
@@ -606,8 +545,6 @@ impl AgentView {
         window.visible_rows = rows.len();
         self.sparse_window = Some(window);
         self.window_shows_tail = shows_tail;
-        // The mode-exit follow-state recompute (operator directive 2026-09-26): a paused window
-        // whose re-walked rows reach the tail is at the bottom.
         if detail_transition && !self.following && shows_tail {
             self.following = true;
         }
@@ -630,7 +567,6 @@ impl AgentView {
             Detail::All => 2,
         };
         let entry = &self.chat[index];
-        // TS `precededByToolActivity` = the compact set.
         let preceded_by_tool = self.preceded_by_tool_activity(index);
         let spacing = self.entry_spacing(index, entry, self.paints_first(index), preceded_by_tool);
         if Self::entry_cacheable(entry) {
@@ -648,16 +584,12 @@ impl AgentView {
             preceded_by_tool,
         ));
         if Self::entry_cacheable(entry) {
-            // The cache is storage, not output: rows stay resident for
-            // the process lifetime, so they store packed.
             if let Some(packed) = RowPack::pack(&rows) {
                 let packed = std::sync::Arc::new(packed);
                 self.entry_layout[index][detail] = Some(EntryLayout {
                     spacing,
                     rows: packed.clone(),
                 });
-                // A huge entry's rendered rows are the transcript's biggest single transient, so
-                // the rows drop BEFORE the trim; the gate keeps ordinary entries from paying one.
                 let huge = rows.len() >= HUGE_PACKED_ROWS;
                 drop(rows);
                 if huge {

@@ -1,8 +1,3 @@
-//! Tests for the fresh-path create write collapse: the single durable write
-//! (header + prefix + state + name) is byte-equivalent to the sequential writes
-//! it replaces, the failure window leaves no session file, and an old build's
-//! header-only crash artifact is neither consumed nor bled into.
-
 use std::path::PathBuf;
 
 use super::*;
@@ -12,8 +7,6 @@ use crate::engine::{
 };
 use crate::worker::WorkerConfig;
 
-/// The scripted harness engine: the create-path seams keep their trait
-/// defaults (no `model_change`, `"off"` thinking).
 struct OffEngine;
 impl SessionEngine for OffEngine {
     fn run_prompt(
@@ -74,9 +67,6 @@ fn worker_in(dir: &std::path::Path, session_id: &str) -> Worker {
     worker
 }
 
-/// The pre-collapse fresh-path write sequence, replayed with the same
-/// primitives the old arm used: header-only rewrite, creation prefix,
-/// `active` state, second rewrite, name append.
 fn legacy_sequence_file(
     dir: &std::path::Path,
     session_dir: &std::path::Path,
@@ -95,8 +85,6 @@ fn legacy_sequence_file(
     path
 }
 
-/// Parsed lines with the per-run identity masked (minted `id`s, the
-/// `parentId` chain, the `timestamp`s); everything else must be byte-equal.
 fn masked_lines(path: &std::path::Path) -> Vec<Value> {
     let mut rows = Vec::new();
     for line in std::fs::read_to_string(path).unwrap().lines() {
@@ -205,9 +193,6 @@ async fn fresh_create_folds_name_into_the_single_write() {
 #[tokio::test]
 async fn fresh_create_failed_write_leaves_no_session_file() {
     let dir = tempfile::tempdir().unwrap();
-    // A FILE at the session-dir path makes the single write's create_dir_all
-    // fail: the create must surface the failure with no session file left
-    // behind (no header-only intermediate to leak).
     let blocked_dir = dir.path().join("blocked");
     std::fs::write(&blocked_dir, b"not a directory").unwrap();
     let worker = worker_in(dir.path(), "collapse-fail");
@@ -233,9 +218,6 @@ async fn fresh_create_ignores_a_legacy_crash_orphan() {
     let dir = tempfile::tempdir().unwrap();
     let session_dir = dir.path().join("sessions");
     std::fs::create_dir_all(&session_dir).unwrap();
-    // The old build's crash-window artifact: a header-only file an interrupted
-    // fresh create left behind; the orphan must neither block the create nor
-    // bleed into the new file.
     let mut orphan = SessionFile::create("/tmp", None, 0);
     let orphan_path = session_dir.join(session_file_name(orphan.session_id()));
     orphan.set_path(orphan_path.clone());
@@ -272,13 +254,6 @@ async fn fresh_create_ignores_a_legacy_crash_orphan() {
 
 #[tokio::test]
 async fn a_resume_is_append_only_and_never_deletes_rows() {
-    // The reopen contract (the operator's 2026-10-08 report: reopening an
-    // old session showed none of the old messages): a resumed session is
-    // APPEND-ONLY. The TS-style loader skips a malformed row in memory,
-    // but the file keeps it — a reopen that rewrites the file (the
-    // pre-windowing behavior the full-reader arm still carried) deletes
-    // the row permanently, and a gap early in the parent chain takes the
-    // whole transcript with it: the branch walk stops at the gap.
     let dir = tempfile::tempdir().unwrap();
     let session_dir = dir.path().join("sessions");
     std::fs::create_dir_all(&session_dir).unwrap();
@@ -294,13 +269,7 @@ async fn a_resume_is_append_only_and_never_deletes_rows() {
         );
     }
     store.rewrite().unwrap();
-    // A mid-file unparsable row between two valid rows: the tail stays
-    // healthy, so the torn-tail repair leaves the file alone; only the
-    // loader's row-skip sees it.
     let mut original = std::fs::read_to_string(&path).unwrap();
-    // The torn row is newline-terminated: a MID-file unparsable row the
-    // loader skips (the tail stays healthy, so the torn-tail repair leaves
-    // the file alone — that repair owns only the trailing row).
     let torn = "{\"type\":\"message\",\"id\":\"torn-row\",\"parentId\":nu\n";
     let after_torn = format!(
         "{{\"type\":\"message\",\"id\":\"after-the-gap\",\"parentId\":\"{last_id}\",\"timestamp\":\"2026-10-08T00:00:00.000Z\",\"message\":{{\"role\":\"user\",\"content\":\"the row after the gap\"}}}}\n"

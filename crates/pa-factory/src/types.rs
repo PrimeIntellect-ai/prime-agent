@@ -1,36 +1,22 @@
-//! The type grammar shared by params, ports, and record fields.
-//!
-//! A type is written as a string in `machine.toml`: `text`, `int`, `float`,
-//! `bool`, `file`, `json`, `enum(a, b)`, `list[T]`, or the name of a record
-//! declared under `[types.<name>]`. A trailing `?` marks a slot (an output
-//! or a record field) that may be absent. There is no null: an absent slot
-//! is left out.
-
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 
 use serde_json::Value;
 
-/// One type in the grammar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Type {
     Text,
     Int,
     Float,
     Bool,
-    /// A path to a file the state produced.
     File,
-    /// Any JSON value, unchecked.
     Json,
-    /// One of a closed set of lowercase words.
     Enum(Vec<String>),
     List(Box<Type>),
-    /// A record declared under `[types.<name>]`.
     Record(String),
 }
 
 impl fmt::Display for Type {
-    /// The machine.toml spelling: `text`, `enum(a, b)`, `list[finding]`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Text => f.write_str("text"),
@@ -53,14 +39,12 @@ impl fmt::Display for Slot {
     }
 }
 
-/// A type in a position that may be optional (an output or a record field).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Slot {
     pub ty: Type,
     pub optional: bool,
 }
 
-/// The declared records: name to its fields in declaration order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Records(pub BTreeMap<String, Vec<(String, Slot)>>);
 
@@ -71,11 +55,8 @@ impl Records {
     }
 }
 
-/// The deepest value nesting [`check_value`] walks before refusing.
 const MAX_VALUE_DEPTH: usize = 64;
 
-/// Parse a slot: a type with an optional trailing `?`.
-///
 /// # Errors
 /// Returns the reason the text is not a type.
 pub fn parse_slot(text: &str) -> Result<Slot, String> {
@@ -92,8 +73,6 @@ pub fn parse_slot(text: &str) -> Result<Slot, String> {
     }
 }
 
-/// Parse a type with no `?`.
-///
 /// # Errors
 /// Returns the reason the text is not a type.
 pub fn parse_type(text: &str) -> Result<Type, String> {
@@ -144,7 +123,6 @@ pub fn parse_type(text: &str) -> Result<Type, String> {
     }
 }
 
-/// A lowercase word: an enum value, a record name.
 pub(crate) fn is_word(text: &str) -> bool {
     let mut chars = text.chars();
     chars
@@ -153,7 +131,6 @@ pub(crate) fn is_word(text: &str) -> bool {
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
 }
 
-/// Every record name a type refers to, outermost first.
 pub(crate) fn record_names(ty: &Type) -> Vec<&str> {
     match ty {
         Type::Record(name) => vec![name.as_str()],
@@ -168,10 +145,6 @@ pub(crate) fn record_names(ty: &Type) -> Vec<&str> {
     }
 }
 
-/// Check one JSON value against a type.
-///
-/// `path` names the value in the error (`verdict.findings[0].severity`).
-///
 /// # Errors
 /// Returns `<path>: <reason>` for the first mismatch.
 pub fn check_value(ty: &Type, value: &Value, records: &Records, path: &str) -> Result<(), String> {
@@ -290,7 +263,6 @@ fn json_kind(value: &Value) -> String {
     }
 }
 
-/// A type as a reader sees it: `one of approve | rework`, `list of finding`.
 #[must_use]
 pub fn describe(ty: &Type) -> String {
     match ty {
@@ -315,7 +287,6 @@ pub fn describe(ty: &Type) -> String {
     }
 }
 
-/// A record's shape, one field per line, for a prompt's Outputs section.
 #[must_use]
 pub fn describe_record(name: &str, records: &Records) -> String {
     let mut out = format!("A {name} is an object with these fields:\n");

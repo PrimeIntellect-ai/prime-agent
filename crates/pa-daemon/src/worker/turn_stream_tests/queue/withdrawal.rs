@@ -1,4 +1,3 @@
-//! Real withdrawal commands preserve active/remaining work and clear the last idle note.
 use super::*;
 
 #[tokio::test]
@@ -33,7 +32,6 @@ async fn queue_withdrawals_clear_only_the_last_idle_notes() {
             let (roster_pushes, publication_pending) =
                 crate::roster_activity::RosterPushQueue::observed_for_test();
             worker.roster_pushes = roster_pushes;
-            // Represent a run whose AgentEnd retained its note for queued work.
             *engine.note.lock().unwrap() = Some("checking deployment".to_string());
             worker.register_prompt_admission("owned-note", None);
             assert!(worker.prompt_admissions.commit("owned-note"));
@@ -79,10 +77,6 @@ async fn queue_withdrawals_clear_only_the_last_idle_notes() {
                     Some(engine.as_ref()),
                 );
             } else if command == "inbox_drain" {
-                // THE DRAIN SWEEP'S CLEAR: a background kernel task's
-                // `rlm.inbox.read` drained the store and fired the sweep
-                // while the queued wake row was the session's last work —
-                // the clear belongs to that sweep, at the drain.
                 let inbox = Arc::new(pa_core::session_engine::inbox::SessionInbox::in_memory());
                 let arrivals: pa_core::session_engine::inbox::InboxArrivals =
                     Arc::new(Mutex::new(Vec::new()));
@@ -154,11 +148,6 @@ async fn queue_withdrawals_clear_only_the_last_idle_notes() {
     }
 }
 
-/// The quiescence observation's bash lane: no background work counts zero,
-/// an admitted `[bash-done]` notice counts as the pending wake until it is
-/// withdrawn, a plain queued prompt never counts, and the
-/// `wait_for_headless_completion` answer carries the count as an additive
-/// key next to the TS status.
 #[tokio::test]
 async fn headless_completion_counts_the_bash_lane() {
     let dir = tempfile::tempdir().unwrap();
@@ -182,8 +171,6 @@ async fn headless_completion_counts_the_bash_lane() {
     worker.roster_pushes = roster_pushes;
     worker.core.lock().unwrap().created = true;
 
-    // No background work: the bash lane counts zero, and the answer still
-    // carries the TS autonomous status.
     let quiet = worker
         .dispatch("wait_for_headless_completion", &json!({}))
         .await;
@@ -202,8 +189,6 @@ async fn headless_completion_counts_the_bash_lane() {
         "the TS status must ride alongside the count: {quiet:?}"
     );
 
-    // An admitted `[bash-done]` notice is completed work whose wake is
-    // still pending delivery; a plain queued prompt never counts.
     admit_kernel_notice(
         &worker.recovery,
         &worker.core,

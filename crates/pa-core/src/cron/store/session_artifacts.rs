@@ -1,8 +1,3 @@
-//! Session-artifact partitioning: registration of per-session scheduled-jobs
-//! artifact files, recovery of a session's jobs from its artifact partition,
-//! and the partitioned merge-write that keeps each artifact file holding only
-//! its session's jobs and dispatches.
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -16,8 +11,6 @@ use super::{
 use crate::cron::AgentCronJob;
 
 impl AgentCronJobStore {
-    /// Register one session's artifact partition. Idempotent: re-registering
-    /// the same directory is a no-op, so call sites can bind on every read.
     pub fn register_session_artifact(&self, session_id: &str, artifact_dir: &Path) -> bool {
         if !self.session_artifact_mode {
             return false;
@@ -159,8 +152,6 @@ impl AgentCronJobStore {
     }
 }
 
-/// Read one scheduled-jobs artifact file's job rows. A missing or
-/// unparseable file reads as no jobs.
 #[must_use]
 pub fn read_scheduled_jobs_artifact(path: &Path) -> Vec<AgentCronJob> {
     read_jobs_state(path).jobs
@@ -180,7 +171,7 @@ mod tests {
         std::fs::create_dir_all(&artifacts_a).unwrap();
         std::fs::create_dir_all(&artifacts_b).unwrap();
         assert!(store.register_session_artifact("session-1", &artifacts_a));
-        assert!(!store.register_session_artifact("session-1", &artifacts_a)); // idempotent
+        assert!(!store.register_session_artifact("session-1", &artifacts_a));
         assert!(store.register_session_artifact("session-2", &artifacts_b));
         let now = 1_700_000_000_000;
         store.create(&input("job a", "every 10m", now)).unwrap();
@@ -213,7 +204,6 @@ mod tests {
                 now + 1,
             )
             .unwrap();
-        // Both jobs share the session file (the rebind moved both), so both cancel.
         assert_eq!(cancelled.len(), 2);
     }
 

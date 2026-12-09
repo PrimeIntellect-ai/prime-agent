@@ -55,7 +55,6 @@ impl SessionReconnect {
         }
     }
 
-    /// The next attempt with doubling backoff (capped).
     pub(super) fn next_attempt(mut self) -> Self {
         self.delay = (self.delay * 2).min(SESSION_RECONNECT_BACKOFF_MAX);
         self.next_attempt = tokio::time::Instant::now() + self.delay;
@@ -63,17 +62,10 @@ impl SessionReconnect {
     }
 }
 
-/// The interactive loop's full reconnect driver (spec §10.2): attempts with backoff inside the
-/// window; the user can leave with Ctrl+C at any point. Three closings arm it — an update
-/// restart's resume contract, an UNEXPECTED connection loss (a daemon hiccup at load, 2026-09-24:
-/// the one-shot path exited the operator's TUI with "the daemon connection closed"), and an
-/// ANNOUNCED non-update closing (TS #2458: the operator's own shutdown used to kill every
-/// attached window) — the pane keeps its transcript and retries instead of dying.
 pub(crate) struct ReconnectLoop {
     pub(super) deadline: tokio::time::Instant,
     pub(super) next_attempt: tokio::time::Instant,
     pub(super) delay: Duration,
-    /// The closing that armed this driver: the reattach banner and the expiry row follow it.
     pub(super) kind: RecoveryKind,
 }
 
@@ -89,7 +81,6 @@ impl ReconnectLoop {
         }
     }
 
-    /// The unexpected-loss variant: same window, same backoff, its own expiry row.
     pub(super) fn start_lost() -> Self {
         let delay = Duration::from_secs(1);
         ReconnectLoop {
@@ -100,9 +91,6 @@ impl ReconnectLoop {
         }
     }
 
-    /// TS #2458 `reconnectAfterShutdown`: the announced non-update closing. The window is the TS
-    /// reconnect timeout (not the §10.2 resume window — an explicit stop stays stopped), the
-    /// cadence is the TS fixed poll, and the expiry is the saved-transcript close.
     pub(super) fn start_shutdown() -> Self {
         ReconnectLoop {
             deadline: tokio::time::Instant::now() + DAEMON_SHUTDOWN_RECONNECT_WINDOW,
@@ -112,8 +100,6 @@ impl ReconnectLoop {
         }
     }
 
-    /// The next attempt: doubling backoff (capped) for the resume and
-    /// hiccup windows; the shutdown recovery keeps the TS fixed poll.
     pub(super) fn next_attempt(mut self) -> Self {
         if !matches!(self.kind, RecoveryKind::Shutdown) {
             self.delay = (self.delay * 2).min(RECONNECT_BACKOFF_MAX);

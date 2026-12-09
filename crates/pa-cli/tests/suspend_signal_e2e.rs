@@ -1,6 +1,3 @@
-// large_futures: stack-resident futures on hot paths by design.
-// too_many_lines: style gate, not correctness. Casts: 64-bit targets;
-// narrowing sits at bounded OS/protocol boundaries.
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -9,12 +6,6 @@
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-
-//! Real-signal e2e for the `app.suspend` cycle (TS `handleCtrlZ`): the
-//! renderer runs on a pty in a child process group, driven like a shell.
-//! The TS SIGINT shield window lives in the pa-types disposition-pair
-//! unit test: a SIGINT to a stopped process queues until SIGCONT.
-
 #![cfg(unix)]
 
 use std::io::{BufRead, Read, Write};
@@ -35,18 +26,13 @@ use pa_tui::interactive::{
     run_interactive, InteractiveOptions, ModelSelection, SessionSelection, UiMode,
 };
 
-/// Enable is `?1002h`, `?1003h` (the hover affordance), then `?1006h`; disable reverses.
 const MOUSE_ENABLE: &str = "\x1b[?1002h\x1b[?1003h\x1b[?1006h";
 const MOUSE_DISABLE: &str = "\x1b[?1006l\x1b[?1003l\x1b[?1002l";
 
-/// The kitty capability query. It runs once per process: a resume that
-/// writes it again re-arms the 2s support check, blinding input.
 const KITTY_QUERY: &str = "\x1b[?u\x1b[c";
 
-/// Set (with the socket path) only when this very binary is re-executed as the product-under-test.
 const CHILD_SOCKET_ENV: &str = "PA_SUSPEND_CHILD_SOCKET";
 
-/// The mock's wire traffic in arrival order, for the timeout diagnostics.
 static WIRE_LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 fn log_wire(frame: &str) {
@@ -63,15 +49,12 @@ fn wire_log_dump() -> String {
         .join("\n")
 }
 
-/// The child half: the real interactive loop against the parent's mock supervisor.
 #[test]
 fn suspend_child_mode() {
     let Ok(socket) = std::env::var(CHILD_SOCKET_ENV) else {
         return;
     };
     let options = child_options(PathBuf::from(socket));
-    // A current-thread runtime keeps the child at two threads: parked workers of a
-    // multithreaded runtime can lose their futex wakeups across a group stop.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -79,10 +62,8 @@ fn suspend_child_mode() {
     let _ = runtime.block_on(run_interactive(options, UiMode::Terminal));
 }
 
-/// The two pty harnesses serialize: concurrent runs flaked on the shared sandbox.
 static HARNESS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Whether this runner is attached to a controlling-terminal session (the test skips otherwise).
 fn sigtstp_session_runner() -> bool {
     // tcgetpgrp(0) errors for a pipe or /dev/null stdin and a tty with no fg group.
     // SAFETY: tcgetpgrp only queries the fd's foreground process group.
@@ -98,7 +79,6 @@ fn sigtstp_session_runner() -> bool {
     true
 }
 
-/// Whether the runner had a controlling-terminal session, sampled before the single `setsid`.
 fn lead_fresh_session() -> bool {
     static HAD_CTTY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *HAD_CTTY.get_or_init(|| {
@@ -115,26 +95,22 @@ fn ctrl_z_releases_tracking_stops_and_sigcont_re_applies() {
     if !lead_fresh_session() {
         return;
     }
-    // The runner leads a fresh session; `spawn_child` owns the process-group contract.
     let _lock = match HARNESS_LOCK.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-    let mut harness = SuspendHarness::start(/*editor*/ None);
+    let mut harness = SuspendHarness::start(None);
 
     harness.wait_from_start(MOUSE_ENABLE, "startup mouse enable");
 
     harness.wait_from_start(KITTY_QUERY, "the first mount's kitty query");
-    // The prompt row is derived from the caret park, never hard-coded.
     harness.wait_from_start(" >  ", "the first frame's prompt row rendered");
     let prompt_row = harness.wait_caret_row_from(0, 5, "the first frame's empty editor rendered");
 
-    // Ctrl+Z: the renderer releases tracking BEFORE the group stops.
     let mark_suspend = harness.mark();
     harness.write(&[0x1a]);
     harness.wait_from(mark_suspend, MOUSE_DISABLE, "suspend mouse release");
 
-    // SIGTSTP (from the app's own kill(0)) stops the process group.
     wait_for_stopped(
         harness.child_id(),
         "the app.suspend cycle stopped the group",
@@ -163,7 +139,6 @@ fn ctrl_z_releases_tracking_stops_and_sigcont_re_applies() {
         Duration::from_millis(1500),
     );
 
-    // The regression lock: the once-per-process query must be absent from the whole resume.
     harness.drain_until_quiet(4);
     let resume_region = harness.region_since(mark_resume);
     assert!(
@@ -175,19 +150,15 @@ fn ctrl_z_releases_tracking_stops_and_sigcont_re_applies() {
     harness.finish();
 }
 
-/// Real-tty e2e for `app.editor.external` (TS `openExternalEditor`): ctrl+g hands the
-/// terminal to `$VISUAL`; the resumed surface strips one trailing newline.
 #[test]
 fn ctrl_g_hands_the_terminal_to_the_external_editor() {
     use std::os::unix::fs::PermissionsExt;
 
-    // The child's raw-mode enable must land on the harness pty alone.
     lead_fresh_session();
     let _lock = match HARNESS_LOCK.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-    // The editor stand-in first SIGINTs its own process group, proving the TUI's SIGINT shield.
     let dir = tempfile::TempDir::new().expect("temp dir");
     let editor = dir.path().join("editor.sh");
     std::fs::write(
@@ -220,8 +191,6 @@ fn ctrl_g_hands_the_terminal_to_the_external_editor() {
         "the editor child's text replaced the draft",
     );
 
-    // The strip proof: one newline removed, so the caret parks at the end of the
-    // edited line (a leftover would park it on the wrapped second line).
     let mark_typed = harness.mark();
     harness.write(b"x");
     harness.wait_from_bounded(
@@ -234,10 +203,8 @@ fn ctrl_g_hands_the_terminal_to_the_external_editor() {
     harness.finish();
 }
 
-/// One pty-backed product child plus the mock supervisor it attaches to.
 struct SuspendHarness {
     child: Child,
-    /// The mock-supervisor server thread's join handle (it exits with the child's connection).
     _server: std::thread::JoinHandle<()>,
     master: PtyReader,
 }
@@ -261,7 +228,6 @@ impl SuspendHarness {
         .expect("open pty");
 
         let child = spawn_child(&socket, &pty.slave, editor);
-        // Leak the socket dir on purpose: the child needs it for the test's lifetime.
         std::mem::forget(dir);
         SuspendHarness {
             child,
@@ -294,7 +260,6 @@ impl SuspendHarness {
         self.master.wait_from_bounded(mark, needle, what, bound);
     }
 
-    /// Wait until a caret parks at `column` and return its row (DERIVED, not assumed).
     fn wait_caret_row_from(&mut self, mark: usize, column: u16, what: &str) -> String {
         self.master.wait_caret_row_from(mark, column, what)
     }
@@ -313,7 +278,6 @@ impl SuspendHarness {
     }
 }
 
-/// Non-blocking reader over the pty master, collecting the raw byte stream the child writes.
 struct PtyReader {
     file: std::fs::File,
     output: Vec<u8>,
@@ -333,7 +297,6 @@ impl PtyReader {
         self.output.len()
     }
 
-    /// The bytes collected since the given mark.
     fn region_since(&self, mark: usize) -> Vec<u8> {
         self.output[mark..].to_vec()
     }
@@ -342,8 +305,6 @@ impl PtyReader {
         self.file.write_all(payload).expect("write to the pty");
     }
 
-    /// Read until quiet for `quiet_polls` polls: a write into a full kernel buffer is
-    /// dropped, so drain to silence before every resume write.
     fn drain_until_quiet(&mut self, quiet_polls: usize) {
         let mut quiet = 0;
         while quiet < quiet_polls {
@@ -359,7 +320,6 @@ impl PtyReader {
         }
     }
 
-    /// Drain until the needle appears since the mark (bounded by a generous deadline).
     fn wait_from(&mut self, mark: usize, needle: &str, what: &str) {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -383,7 +343,6 @@ impl PtyReader {
         }
     }
 
-    /// `wait_from` with a caller-chosen bound (the regression's 2s starvation exceeds it).
     fn wait_from_bounded(&mut self, mark: usize, needle: &str, what: &str, bound: Duration) {
         let deadline = Instant::now() + bound;
         loop {
@@ -407,7 +366,6 @@ impl PtyReader {
         }
     }
 
-    /// Wait (the plain wait's 30s bound) until a caret paints at `column` and return its row.
     fn wait_caret_row_from(&mut self, mark: usize, column: u16, what: &str) -> String {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -438,7 +396,6 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-/// The row of the LAST caret parked at `column` (startup paints transient carets).
 fn caret_row_at_column(stream: &[u8], column: u16) -> Option<String> {
     let suffix = format!(";{column}H").into_bytes();
     let mut from = 0;
@@ -459,15 +416,11 @@ fn caret_row_at_column(stream: &[u8], column: u16) -> Option<String> {
     row
 }
 
-/// A child process group of this very binary, re-executed with the pty slave as
-/// its terminal (no tmux, no controlling terminal: no SIGTTIN/SIGTTOU). kill(0,
-/// SIGTSTP) stops the child, not this runner, and the stop holds.
 fn spawn_child(
     socket: &std::path::Path,
     slave: &OwnedFd,
     editor: Option<&std::path::Path>,
 ) -> Child {
-    // Runs between fork and exec in the child: setpgid into its own group.
     fn make_process_group() -> std::io::Result<()> {
         nix::unistd::setpgid(Pid::from_raw(0), Pid::from_raw(0))?;
         Ok(())
@@ -533,7 +486,6 @@ fn child_options(socket: PathBuf) -> InteractiveOptions {
     }
 }
 
-/// Poll the child until SIGTSTP's default disposition stops it.
 fn wait_for_stopped(pid: u32, what: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -549,7 +501,6 @@ fn wait_for_stopped(pid: u32, what: &str) {
     }
 }
 
-/// One attached session behind a mock supervisor socket (the family's frame contract).
 struct MockSupervisor {
     listener: std::os::unix::net::UnixListener,
 }

@@ -1,4 +1,3 @@
-//! Observe the production failover rebind before a successful response can restore it.
 use super::*;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -7,7 +6,6 @@ use std::time::{Duration, Instant};
 
 const DEADLINE: Duration = Duration::from_secs(20);
 
-/// Read one complete provider request, with bounded accept and IO waits.
 fn request(listener: &TcpListener) -> TcpStream {
     listener.set_nonblocking(true).unwrap();
     let deadline = Instant::now() + DEADLINE;
@@ -47,7 +45,7 @@ fn request(listener: &TcpListener) -> TcpStream {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)] // One real primary-failure / held-backup / restore episode.
+#[allow(clippy::too_many_lines)]
 fn failover_rebinds_model_facts_before_the_backup_can_restore_primary() {
     let dir = tempfile::TempDir::new().unwrap();
     let agent_dir = dir.path().join("agent");
@@ -114,7 +112,6 @@ fn failover_rebinds_model_facts_before_the_backup_can_restore_primary() {
     assert_eq!(primary_facts.model_info.provider, "facts-primary");
     assert_eq!(primary_facts.context_window, Some(128_000));
     std::thread::scope(|scope| {
-        // Own the sender inside the scope body so an assertion failure releases the server.
         let (arrived_tx, arrived_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let primary_server = scope.spawn(move || {
@@ -127,8 +124,6 @@ fn failover_rebinds_model_facts_before_the_backup_can_restore_primary() {
         let backup_server = scope.spawn(move || {
             let mut stream = request(&backup);
             arrived_tx.send(()).unwrap();
-            // No headers or SSE bytes until the actual bound facts have been inspected.
-            // A failed assertion drops the sender, releasing this owned server on unwind.
             if release_rx.recv_timeout(DEADLINE).is_err() {
                 return;
             }
@@ -319,7 +314,6 @@ fn mid_turn_set_model_during_retry_wait_excludes_failed_route_and_keeps_selectio
             },
             &|| false,
             &mut |event| {
-                // Switch to the sole candidate right before the quick retry sleep runs.
                 if !switched_mid_wait
                     && matches!(
                         event,

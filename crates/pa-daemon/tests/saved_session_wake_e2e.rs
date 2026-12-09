@@ -1,20 +1,11 @@
-//! Saved-session wake e2e: a `send_message` targeting a saved-but-inactive
-//! session wakes it (catalog-resolve, spawn a worker over the saved file,
-//! deliver); a second send reuses the resident worker, and an unknown
-//! selector keeps the TS unknown-session error.
-// Stack-resident futures by design on the daemon's hot paths.
 #![allow(clippy::large_futures)]
-// Narrowing casts sit at OS boundaries (pid/fd/time/size) where the kernel
-// bounds the values.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-// Style gate only, not correctness.
 #![allow(clippy::too_many_lines)]
-// API-shape opinions, not defects; the surfaces are deliberate.
 #![allow(
     clippy::unnecessary_wraps,
     clippy::zero_sized_map_values,
@@ -49,7 +40,7 @@ impl Drop for Daemon {
     }
 }
 
-fn spawn_mock(answer: &'static str) -> PathBuf /* url */ {
+fn spawn_mock(answer: &'static str) -> PathBuf {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
     let url = format!(
         "http://127.0.0.1:{}/v1",
@@ -121,15 +112,10 @@ fn spawn_daemon(socket: &Path, agent_dir: &Path) -> Daemon {
         .arg(socket)
         .arg("--agent-dir")
         .arg(agent_dir)
-        // The woken worker has no create-config model: it falls back to the
-        // process pair (like the TS daemon's default session config).
         .env("PRIME_AGENT_MODEL_PROVIDER", "prime-inference")
         .env("PRIME_AGENT_MODEL", "mock-1")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        // A supervisor killed at teardown must not leak its session workers
-        // into later test binaries: the worker's supervisor-lost exit runs
-        // on this short window instead of the 5-minute default.
         .env(
             pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
             "15000",
@@ -258,11 +244,6 @@ fn saved_session_wake(location: SavedLocation) {
     let agent_dir = dir.path().join("agent");
     let sessions = agent_dir.join("sessions");
     std::fs::create_dir_all(&sessions).expect("sessions dir");
-    // The woken delivery below asserts its full `[agent-message from ...]`
-    // row in the transcript: the default route sends deliveries through
-    // the session inbox, so this wake suite pins the kill switch and
-    // keeps covering the direct delivery. The inbox route is covered
-    // end-to-end by `agent_inbox_e2e`.
     std::fs::write(
         agent_dir.join("settings.json"),
         json!({ "agentInbox": { "enabled": false } }).to_string(),
@@ -353,7 +334,6 @@ fn saved_session_wake(location: SavedLocation) {
         "l2",
         &json!({ "type": "list_saved_sessions", "cwd": dir.path().to_string_lossy() }),
     );
-    // The list streams item/progress events before the final response.
     let saved_rows = loop {
         let line = client.read_line();
         let sessions = line["data"]["sessions"].as_array().cloned();
@@ -366,8 +346,6 @@ fn saved_session_wake(location: SavedLocation) {
     assert_eq!(saved_rows.len(), 1, "the killed session is saved");
     assert_eq!(saved_rows[0]["name"], "alpha");
 
-    // Simulate upgrading a store archived by an older Rust daemon. The
-    // current daemon starts with the root already in its archive directory.
     let archive_path = agent_dir
         .join("sessions-archive")
         .join(format!("{session_id}.jsonl"));
@@ -422,8 +400,6 @@ fn saved_session_wake(location: SavedLocation) {
         let text = messages(&mut client, "gm2", &woken_id);
         (text.contains("[agent-message from") && text.contains("wake reply")).then_some(text)
     });
-    // The delivery renders as the agent_message custom row: the body
-    // rides the row content (the rendered prompt) and details.message.
     assert_eq!(
         woken_messages.matches("wake up").count(),
         2,
@@ -442,8 +418,6 @@ fn saved_session_wake(location: SavedLocation) {
     );
     wait_until(Duration::from_secs(30), || {
         let text = messages(&mut client, "gm3", &woken_id);
-        // The second send's card carries the body in the row content and
-        // in details.message: two occurrences for the one delivery.
         (text.matches("again").count() == 2).then_some(())
     });
 
@@ -455,8 +429,6 @@ fn saved_session_wake(location: SavedLocation) {
     assert_eq!(missed["success"], false, "{missed}");
     assert_eq!(missed["error"], "Unknown active session: ghost");
 
-    // The stopped worker's 12-hex active id is not durable: the catalog
-    // keys by session id and name, so it stays unknown (TS parity).
     client.send_command(
         "s4",
         &json!({ "type": "send_message", "targetActiveSessionId": active_id, "message": "no" }),

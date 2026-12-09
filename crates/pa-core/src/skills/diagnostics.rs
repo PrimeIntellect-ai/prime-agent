@@ -1,5 +1,3 @@
-//! Resource diagnostics shared by skill and resource loading.
-
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize, PartialEq)]

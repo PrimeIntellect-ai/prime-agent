@@ -1,10 +1,7 @@
-//! Worker tests.
 use super::*;
 use crate::engine::SessionEngine;
 use std::path::Path;
 
-/// A recording engine whose session-model restore holds open for a fixed
-/// window: the event log proves whether two concurrent replacements interleave.
 struct RecordingEngine {
     events: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
@@ -96,9 +93,6 @@ fn recording_worker(dir: &Path, events: std::sync::Arc<std::sync::Mutex<Vec<Stri
     worker
 }
 
-/// Two concurrent `switch_session` commands must not interleave their
-/// replacement critical sections — an overlap would leave the store, the
-/// branch context, and the model from different sessions.
 #[tokio::test]
 async fn concurrent_replacements_never_interleave_their_critical_sections() {
     let dir = std::env::temp_dir().join(format!(
@@ -125,8 +119,6 @@ async fn concurrent_replacements_never_interleave_their_critical_sections() {
     assert!(first.success, "first switch failed: {first:?}");
     assert!(second.success, "second switch failed: {second:?}");
 
-    // The restore windows never overlap: no restore may enter while
-    // another is still open.
     let log = events.lock().unwrap().clone();
     let mut open = false;
     for event in &log {
@@ -148,9 +140,6 @@ async fn concurrent_replacements_never_interleave_their_critical_sections() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A failed existing-session `create` must never bind the engine to the
-/// failed path: a later create on a different session never resolves against
-/// the failed path's model.
 #[tokio::test]
 async fn a_failed_existing_session_create_never_binds_the_engine() {
     let dir =

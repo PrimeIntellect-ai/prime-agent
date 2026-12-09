@@ -1,8 +1,3 @@
-//! Headless e2e for the agents view's hover + click affordances (operator
-//! directive 2026-09-29): EVERY row opens on a plain click (inactive
-//! saved rows resume, the merged summary row expands its dropdown,
-//! expanded child rows open the subagent); hover motions ride along. The same mock also pins the
-//! shells poll's one-cycle-in-flight contract.
 #![cfg(unix)]
 #![warn(clippy::allow_attributes_without_reason)]
 
@@ -21,8 +16,6 @@ use serde_json::{json, Value};
 
 use support::{read_line, view_options};
 
-/// Mouse tracking is process-global state, so the headless runs serialize through one lock (the
-/// click dispatch gates on it; tokio's, so the guard rides the run's awaits).
 static RUN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn roster_row(id: &str, status: &str, summary: &Value) -> Value {
@@ -59,7 +52,6 @@ fn child_summary(id: &str, parent: &str, name: &str) -> Value {
     })
 }
 
-/// One saved-catalog row (TS `serializeSavedSessionInfo`'s shape).
 fn saved_row(path: &str, id: &str, name: &str) -> Value {
     json!({
         "path": path,
@@ -73,8 +65,6 @@ fn saved_row(path: &str, id: &str, name: &str) -> Value {
     })
 }
 
-/// The shells-poll probe: the first `list_kernel_bash` answers only after a hold longer than the
-/// poll interval; a request arriving while another is still unanswered means the poll stacked.
 #[derive(Default)]
 struct ShellsProbe {
     requests: AtomicUsize,
@@ -92,7 +82,6 @@ fn shells_reply(running: usize) -> Value {
 struct MockSupervisor {
     listener: UnixListener,
     roster: Vec<Value>,
-    /// `Some` advertises the kernel-bash capability and serves the probe's shells replies.
     shells: Option<Arc<ShellsProbe>>,
 }
 
@@ -169,8 +158,6 @@ impl MockSupervisor {
                     if probe.unanswered.fetch_add(1, Ordering::SeqCst) > 0 {
                         probe.overlapped.store(true, Ordering::SeqCst);
                     }
-                    // The unanswered count drops before the reply is written: the client may send
-                    // its next request the moment the reply lands.
                     if probe.requests.fetch_add(1, Ordering::SeqCst) == 0 {
                         let mut writer = writer.try_clone().expect("clone socket");
                         let id = id.to_string();
@@ -193,7 +180,6 @@ impl MockSupervisor {
 }
 
 fn write_line(writer: &mut UnixStream, value: &Value) {
-    // The probe's held reply writes from its own thread: one line at a time, never interleaved.
     static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = WRITE_LOCK.lock().expect("write lock");
     let mut line = serde_json::to_string(value).expect("serialize line");
@@ -228,8 +214,6 @@ fn respond_failure(writer: &mut UnixStream, id: &str, command: &str, error: &str
     );
 }
 
-/// Run one headless plan and return the outcome. Holds the run lock: the click dispatch gates on
-/// the process-global tracking state.
 async fn run_plan(steps: Vec<AgentsStep>) -> pa_tui::agents_view::AgentsViewOutcome {
     run_plan_with(steps, |mock| mock).await
 }
@@ -260,8 +244,6 @@ async fn run_plan_with(
     outcome
 }
 
-/// The settled roster's frames: the plan holds until the merged summary line and the saved
-/// catalog's row both render (the catalog lands on the event cadence).
 async fn settled_frames(needle: &str) -> Vec<String> {
     run_plan(vec![
         AgentsStep::WaitSettle { timeout_ms: 2500 },
@@ -274,7 +256,6 @@ async fn settled_frames(needle: &str) -> Vec<String> {
     .frames
 }
 
-/// The last frame holding a needle and its row.
 fn locate_row(frames: &[String], needle: &str) -> Option<usize> {
     frames
         .iter()
@@ -288,14 +269,10 @@ fn locate_row(frames: &[String], needle: &str) -> Option<usize> {
         .map(|(row, _)| row)
 }
 
-/// The `?1003` buttonless motion report (the hover affordance's input), one-based cells like the
-/// terminal sends.
 fn motion(col: usize, row: usize) -> String {
     format!("\x1b[<35;{};{}M", col + 1, row + 1)
 }
 
-/// A plain click on the INACTIVE saved row opens it: the resume selection — every row is clickable,
-/// the archived ones included.
 #[tokio::test]
 async fn a_click_on_an_inactive_row_opens_it() {
     let frames = settled_frames("archived run").await;
@@ -318,8 +295,6 @@ async fn a_click_on_an_inactive_row_opens_it() {
     );
 }
 
-/// A plain click on the merged `N subagents · M running` row EXPANDS the dropdown — the toggle, not
-/// an open: the frame renders the child rows and the run keeps running with no selection.
 #[tokio::test]
 async fn a_click_on_the_merged_summary_expands_the_dropdown() {
     let frames = settled_frames("1 subagent \u{b7}").await;
@@ -348,8 +323,6 @@ async fn a_click_on_the_merged_summary_expands_the_dropdown() {
     );
 }
 
-/// A plain click on the expanded CHILD row opens the subagent — the Enter action on the drilled-in
-/// row.
 #[tokio::test]
 async fn a_click_on_the_expanded_child_opens_the_subagent() {
     let frames = settled_frames("1 subagent \u{b7}").await;
@@ -395,8 +368,6 @@ async fn a_click_on_the_expanded_child_opens_the_subagent() {
     );
 }
 
-/// The `?1003` hover motions ride the rows without disturbing the click grammar: motions across the
-/// merged line, the child rows, and the headings, then a plain click — the subagent still opens.
 #[tokio::test]
 async fn hover_motions_never_disturb_the_agents_view_click() {
     let frames = settled_frames("1 subagent \u{b7}").await;
@@ -424,8 +395,6 @@ async fn hover_motions_never_disturb_the_agents_view_click() {
             needle: "1 subagent \u{b7}".to_string(),
             timeout_ms: 8000,
         },
-        // Hover motions across the parent row, the merged line, the heading, and the expanded child
-        // (the buttonless reports the real terminal sends under any-event tracking).
         AgentsStep::Mouse(motion(4, 0)),
         AgentsStep::Mouse(motion(4, summary)),
         AgentsStep::Mouse(motion(2, summary - 1)),
@@ -449,8 +418,6 @@ async fn hover_motions_never_disturb_the_agents_view_click() {
     );
 }
 
-/// The shells poll never stacks: with the first `list_kernel_bash` held past the poll interval, the
-/// next request waits for it to land, and the line reaches the second answer's count.
 #[tokio::test]
 async fn a_slow_shells_read_never_stacks_the_poll() {
     let probe = Arc::new(ShellsProbe::default());
@@ -479,7 +446,6 @@ async fn a_slow_shells_read_never_stacks_the_poll() {
     );
 }
 
-/// A cycle held across a session handoff belongs to the returning view, not the old UI channel.
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
@@ -546,7 +512,6 @@ async fn a_held_shells_read_survives_the_agents_view_handoff() {
                 "roster_unsubscribe" => replies.push((id, Value::Null)),
                 other => panic!("unexpected command: {other}"),
             }
-            // The first view can open only after the server observed its unanswered shells read.
             if let (true, Some(id)) = (shells_requests > 0, held_catalog.as_ref()) {
                 replies.push((
                     id.clone(),

@@ -30,7 +30,6 @@ fn defaults_match_ts() {
 fn user_rebind_supersedes_scope_default() {
     let kb = KeybindingsManager::with_user_bindings(cfg(&[("app.tools.expand", &["ctrl+e"])]));
     assert!(kb.matches("ctrl+e", "app.tools.expand"));
-    // ctrl+e is also editor cursorLineEnd default in the same scope: claimed => removed there.
     assert!(!kb.matches("ctrl+e", "tui.editor.cursorLineEnd"));
     assert!(kb.matches("end", "tui.editor.cursorLineEnd"));
 }
@@ -66,7 +65,6 @@ fn evicts_defaults_claimed_as_added_user_binding() {
         kb.get_keys("tui.editor.cursorUp"),
         vec!["up".to_string(), "ctrl+b".to_string()]
     );
-    // cursorLeft loses its ctrl+b default (same editor scope, added claim).
     assert_eq!(
         kb.get_keys("tui.editor.cursorLeft"),
         vec!["left".to_string()]
@@ -79,9 +77,6 @@ fn reports_direct_user_binding_conflicts() {
         ("tui.input.submit", &["ctrl+x"]),
         ("tui.select.confirm", &["ctrl+x"]),
     ]));
-    // TS preserves the config's insertion order; the Rust config store is a BTreeMap, so
-    // the claimants list is deterministic by binding id ("tui.input.submit" sorts first,
-    // the TS config order too).
     assert_eq!(
         kb.get_conflicts(),
         &[KeybindingConflict {
@@ -151,7 +146,6 @@ fn unknown_user_ids_stay_but_never_resolve() {
         &["ctrl+q".to_string()]
     );
     assert!(kb.get_keys("not.a.binding").is_empty());
-    // The unknown claim frees nothing (no definition owns it).
     assert_eq!(
         kb.get_keys("tui.editor.cursorLineStart"),
         vec![
@@ -162,9 +156,6 @@ fn unknown_user_ids_stay_but_never_resolve() {
     );
 }
 
-/// The prompt-editor-keybinds additions (documented divergence from the TS table): redo,
-/// the selection families, the doc/paragraph jumps, cut/copy, and transpose resolve with
-/// their defaults, and a user override replaces them like any other binding.
 #[test]
 fn editor_keybind_parity_defaults_resolve() {
     let kb = KeybindingsManager::new();
@@ -174,8 +165,6 @@ fn editor_keybind_parity_defaults_resolve() {
     assert!(kb.matches("shift+alt+right", "tui.editor.selectWordRight"));
     assert!(kb.matches("shift+end", "tui.editor.selectLineEnd"));
     assert!(kb.matches("shift+alt+down", "tui.editor.selectParagraphDown"));
-    // `shift+ctrl+down` is the viewport-follow key: it must not also claim the editor's
-    // paragraph-select (binding both would make the editor default dead).
     assert!(!kb.matches("shift+ctrl+down", "tui.editor.selectParagraphDown"));
     assert!(kb.matches("ctrl+t", "tui.editor.transposeChars"));
     assert!(kb.matches("ctrl+x", "tui.editor.cutSelection"));
@@ -184,14 +173,11 @@ fn editor_keybind_parity_defaults_resolve() {
     assert!(kb.matches("ctrl+end", "tui.editor.cursorDocEnd"));
     assert!(kb.matches("super+home", "tui.editor.cursorDocStart"));
     assert!(kb.matches("super+end", "tui.editor.cursorDocEnd"));
-    // A user rebind replaces the default set.
     let rebound = KeybindingsManager::with_user_bindings(cfg(&[("tui.editor.redo", &["ctrl+r"])]));
     assert!(rebound.matches("ctrl+r", "tui.editor.redo"));
     assert!(!rebound.matches("ctrl+shift+z", "tui.editor.redo"));
 }
 
-/// The list-edge jump defaults (the operator's top/bottom navigation): home/end and their
-/// ctrl/super variants select the first/last row.
 #[test]
 fn list_edge_jump_defaults_resolve() {
     let kb = KeybindingsManager::new();
@@ -211,9 +197,6 @@ fn list_edge_jump_defaults_resolve() {
     assert!(kb.matches("end", "tui.editor.cursorLineEnd"));
 }
 
-/// The heartbeats shortcut is gone (the operator's 2026-09-24 directive: "Remove the shortcut of
-/// ctrl+r for heartbeats btw"): ctrl+r binds nothing by default (the /heartbeats command and the
-/// activity dock's heartbeats group own the open paths).
 #[test]
 fn ctrl_r_is_unbound_by_default() {
     let kb = KeybindingsManager::new();
@@ -225,12 +208,9 @@ fn ctrl_r_is_unbound_by_default() {
 fn matching_is_case_and_order_insensitive() {
     let kb = KeybindingsManager::with_user_bindings(cfg(&[("app.tools.expand", &["Ctrl+O"])]));
     assert!(kb.matches("ctrl+o", "app.tools.expand"));
-    // A ctrl+shift binding matches the event id with shift first.
     assert!(kb.matches("shift+ctrl+down", "tui.viewport.follow"));
-    // "esc" and "escape" name the same key (TS matchesKey).
     assert!(kb.matches("esc", "tui.select.cancel"));
     assert!(kb.matches("escape", "tui.select.cancel"));
-    // An empty or trailing-modifier id never matches.
     assert!(!kb.matches("", "app.tools.expand"));
     assert!(!kb.matches("ctrl+", "app.tools.expand"));
 }
@@ -246,7 +226,6 @@ fn migrate_renames_legacy_ids_and_orders() {
     );
     let (config, migrated) = migrate_keybindings_config(&raw);
     assert!(migrated);
-    // Definition order first (the ordered config carries it).
     let keys: Vec<&str> = config.iter().map(|(key, _)| key.as_str()).collect();
     assert_eq!(
         keys,
@@ -322,7 +301,6 @@ fn load_drops_malformed_values() {
     )
     .unwrap();
     let kb = KeybindingsManager::create(dir.path());
-    // Well-formed single + array values load.
     assert_eq!(
         kb.get_user_bindings()["tui.input.submit"],
         vec!["enter".to_string()]
@@ -331,10 +309,8 @@ fn load_drops_malformed_values() {
         kb.get_user_bindings()["app.tools.expand"],
         vec!["ctrl+o".to_string(), "alt+o".to_string()]
     );
-    // A number and a mixed array drop.
     assert!(!kb.get_user_bindings().contains_key("app.model.select"));
     assert!(!kb.get_user_bindings().contains_key("app.exit"));
-    // An empty array is a binding disable, not malformed.
     assert!(kb.get_user_bindings().contains_key("app.interrupt"));
     assert!(kb.get_keys("app.interrupt").is_empty());
 }
@@ -397,7 +373,6 @@ fn startup_migration_rewrites_file() {
         rewritten,
         "{\n  \"tui.editor.cursorUp\": [\n    \"up\",\n    \"ctrl+p\"\n  ],\n  \"app.tools.expand\": \"ctrl+x\"\n}\n"
     );
-    // A second run is a no-op (nothing left to migrate).
     assert!(!migrate_keybindings_file(dir.path()).unwrap());
 }
 
@@ -409,8 +384,6 @@ fn startup_migration_skips_missing_file() {
 
 #[test]
 fn editor_claims_free_app_defaults_in_editor_scope() {
-    // TS keybindings-migration.test: explicit editor bindings win over same-scope
-    // application defaults.
     let kb = KeybindingsManager::with_user_bindings(cfg(&[
         ("tui.editor.cursorUp", &["up", "ctrl+o"]),
         ("tui.editor.cursorDown", &["down", "ctrl+n"]),
@@ -420,7 +393,6 @@ fn editor_claims_free_app_defaults_in_editor_scope() {
         vec!["up".to_string(), "ctrl+o".to_string()]
     );
     assert!(kb.get_keys("app.tools.expand").is_empty());
-    // No scope => a claim never frees its default.
     assert_eq!(kb.get_keys("app.agents.new"), vec!["ctrl+n".to_string()]);
 }
 
@@ -465,8 +437,6 @@ fn formats_alt_label_per_platform() {
         format_key_text_on("shift+alt+left", LabelPlatform::Macos),
         "Shift+Option+\u{2190}"
     );
-    // Multiple bindings split by `/` keep their platform label per part, and control
-    // is never relabeled as Cmd.
     assert_eq!(
         format_key_text_on("alt+o/ctrl+o", LabelPlatform::Macos),
         "Option+O/Ctrl+O"

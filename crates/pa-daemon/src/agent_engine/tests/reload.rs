@@ -4,10 +4,6 @@
 //! call (the `live_auth` battery owns those).
 use super::*;
 
-/// A reload over a malformed auth store reports the failure: the store
-/// cannot be parsed, so the MCP manager keeps its previous credentials
-/// and the reload answers with the storage error instead of a success
-/// the session did not apply.
 #[test]
 fn reload_reports_the_auth_store_failure() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -34,7 +30,6 @@ fn reload_reports_the_auth_store_failure() {
         .reload_live_inputs()
         .expect_err("the malformed store fails the reload");
     assert!(!error.is_empty(), "the reload surfaces the storage error");
-    // A repaired store reloads cleanly again.
     std::fs::write(dir.path().join("agent").join("auth.json"), "{}").unwrap();
     engine
         .reload_live_inputs()

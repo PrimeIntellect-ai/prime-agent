@@ -1,23 +1,9 @@
-//! `get_session_stats` over the worker session store, serving scripted and
-//! real engine sessions. The token-estimate helpers live in
-//! `pa_types::usage` (shared with pa-core's `compact.status` host request).
-
 use serde_json::{json, Value};
 
 use pa_types::usage::{calculate_context_tokens, estimate_tokens, valid_assistant_usage};
 
 use crate::session_store::{SessionEntry, SessionFile};
 
-/// Compute the `get_session_stats` response data for one session file.
-/// `context_window` is the engine model's context window; `None` (or zero)
-/// omits `contextUsage`.
-///
-/// The message counts walk the ACTIVE BRANCH (gap-bridged) from the latest
-/// compaction's `firstKeptEntryId` onward. `tokens`/`cost` are the branch's
-/// spend across every compaction: the fold `get_context_tree` serves as the
-/// root's `totalUsage` (assistant rows with their attributed child spend,
-/// plus the compaction, branch-summary, and `model_usage` rows), plus a
-/// windowed load's folded older path. `contextUsage` keeps the strict branch.
 pub fn session_stats(store: &SessionFile, context_window: Option<u64>) -> Value {
     let branch = store.branch();
     let messages: Vec<&Value> = branch
@@ -53,9 +39,6 @@ pub fn session_stats(store: &SessionFile, context_window: Option<u64>) -> Value 
         .and_then(|cost| cost.get("total"))
         .and_then(Value::as_f64)
         .unwrap_or_default();
-    // The window is a load optimization, not a session state: its folded
-    // older path is spend on this branch, and without a compaction boundary
-    // the kept region's counts cover that path too.
     let mut older_total_messages = 0u64;
     if let Some(window) = &store.window {
         let older = &window.older_path_stats;
@@ -96,15 +79,9 @@ pub fn session_stats(store: &SessionFile, context_window: Option<u64>) -> Value 
     stats
 }
 
-/// The messages after the latest ON-CHAIN compaction: the active branch,
-/// gap-bridged, restricted to the kept region (an off-chain compaction never
-/// bounds it). Returns the messages and the boundary position (`None` = all kept).
 fn kept_region_messages(store: &SessionFile) -> (Vec<&Value>, Option<usize>) {
     let entries = store.entries();
     let chain = store.branch_bridged_positions();
-    // The latest compaction ON THE CHAIN bounds the kept region; its
-    // `firstKeptEntryId` names the first row the post-compaction reload keeps.
-    // A torn write that lost the boundary row falls back to the compaction entry.
     let boundary = chain
         .iter()
         .rev()
@@ -129,8 +106,6 @@ fn kept_region_messages(store: &SessionFile) -> (Vec<&Value>, Option<usize>) {
     (messages, boundary.copied())
 }
 
-/// `contextUsage` for one whole store (the `get_context_tree` root node):
-/// `None` when the context window is unknown, matching `session_stats`.
 pub(crate) fn store_context_usage(
     store: &SessionFile,
     context_window: Option<u64>,
@@ -144,7 +119,6 @@ pub(crate) fn store_context_usage(
     context_usage(&branch, &messages, context_window)
 }
 
-/// `toolCall` content blocks on one assistant message.
 pub(crate) fn tool_call_count(message: &Value) -> u64 {
     message
         .get("content")
@@ -158,9 +132,6 @@ pub(crate) fn tool_call_count(message: &Value) -> u64 {
         .unwrap_or_default()
 }
 
-/// Estimated context usage: the last valid assistant usage plus trailing
-/// message estimates; `null` tokens right after a compaction without a usable
-/// post-compaction usage; `None` when the context window is unknown.
 fn context_usage(
     branch: &[&SessionEntry],
     messages: &[&Value],
@@ -168,11 +139,8 @@ fn context_usage(
 ) -> Option<Value> {
     let context_window = context_window.filter(|window| *window > 0)?;
 
-    // The latest compaction entry on the branch, if any (TS `getLatestCompactionEntry`).
     let compaction_index = branch.iter().rposition(|entry| entry.type_ == "compaction");
     if let Some(compaction_index) = compaction_index {
-        // Only usage from an assistant that responded after the compaction
-        // boundary is trustworthy (earlier usage reflects the old context size).
         let post_compaction_usage = branch
             .iter()
             .rev()
@@ -190,8 +158,6 @@ fn context_usage(
         }
     }
 
-    // TS `estimateContextTokens`: the last valid assistant usage anchors the
-    // estimate; messages after it are added with the chars/4 heuristic.
     let mut tokens = 0u64;
     match messages
         .iter()
@@ -220,6 +186,5 @@ fn context_usage(
     }))
 }
 
-/// `totalTokens` when present, else the four-field sum.
 #[cfg(test)]
 mod tests;

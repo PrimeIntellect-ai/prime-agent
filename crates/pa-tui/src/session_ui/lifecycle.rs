@@ -1,6 +1,3 @@
-//! The open/attach/reattach pipeline (the session selection's open, the
-//! §10 reattach, the attach fold, and the transcript rebuild it feeds),
-//! the stats refresh, and the detach/exit request helpers.
 use super::{
     attach_capabilities, attach_data_from_response, create_session, last_assistant_text_of, mpsc,
     reconstruct, resume_hint_from_stats, ActivityUpdates, AgentView, BTreeMap, ChatEntry,
@@ -13,7 +10,6 @@ use super::{
 };
 
 impl SessionUi {
-    /// Create/attach per the session selection and return the live state.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn open(
         client: DaemonClient,
@@ -34,9 +30,6 @@ impl SessionUi {
             SessionSelection::New => create_session(&client, options, None).await?,
             SessionSelection::NewChild { rlm_depth, .. } => {
                 let id = create_session(&client, options, None).await?;
-                // `tui agents new scoped`, fire-and-forget (the
-                // `subagents_view_opened` pattern): the open never waits on
-                // the telemetry flush.
                 if let Some(telemetry) = options.telemetry.clone() {
                     let depth = *rlm_depth;
                     tokio::spawn(async move {
@@ -50,8 +43,6 @@ impl SessionUi {
                 create_session(&client, options, Some(&options.session)).await?
             }
         };
-        // The single prompt-submit worker (see [`PromptOrder`]) lives with the orders channel: the
-        // session drops its sender, so the task never outlives the run.
         let (orders_tx, orders_rx) = mpsc::unbounded_channel::<PromptOrder>();
         tokio::spawn(Self::prompt_submit_worker(orders_rx, prompt_notes.clone()));
         let mut session = SessionUi {
@@ -227,24 +218,16 @@ impl SessionUi {
             .attach_session(&active_session_id, DockFold::FirstFrame)
             .await
             .with_context(|| format!("attaching session {active_session_id}"))?;
-        // The scope-back reopen's restore lands AFTER the attach: the attach's rebind reset clears
-        // the focus, so the reopen's own restore must survive it.
         session.subagents_focused = options.restore_dock_focus;
         Ok(session)
     }
 
-    /// Spec §10.2-§10.5: reattach after a restart — the fresh client replaces the dead one, the
-    /// attach goes by DURABLE session id. `kind` names the driver: the update restart paints its
-    /// §10.5 banner, a lost or announced-shutdown window reports the restart version-honestly.
     pub(crate) async fn reattach_after_recovery(
         &mut self,
         client: DaemonClient,
         view: &mut AgentView,
         kind: RecoveryKind,
     ) -> Result<ReattachOutcome> {
-        // One reattach attempt's budget (§10.4: expiry is a RETRY outcome, never fatal). The bound
-        // lives INSIDE this function — a caller-side timeout would cancel this future mid-attach
-        // and skip the failure-path `close()`, leaking the half-installed client's connection.
         const REATTACH_BUDGET: Duration = Duration::from_secs(30);
         let hello_resume = client
             .hello()
@@ -260,8 +243,6 @@ impl SessionUi {
         self.client = client;
         let durable = self.session_id.clone();
         if durable.is_empty() {
-            // A failed reattach must not leave the half-installed client running:
-            // close it; the reconnect driver installs a fresh one on its next attempt.
             self.client.hard_close();
             anyhow::bail!("the session's durable id is unknown; cannot reattach");
         }
@@ -274,7 +255,6 @@ impl SessionUi {
         match attach {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
-                // Same disposal: the reconnect driver installs a fresh one next attempt.
                 self.client.hard_close();
                 let what = match kind {
                     RecoveryKind::Update => "after the update",
@@ -283,14 +263,10 @@ impl SessionUi {
                 return Err(error.context(format!("reattaching session {durable} {what}")));
             }
             Err(_) => {
-                // A wedged attach outlived the budget (§10.4): the expiry is a RETRY
-                // outcome — the driver's next attempt owns the recovery.
                 self.client.hard_close();
                 return Ok(ReattachOutcome::AttachBudgetExceeded);
             }
         }
-        // Flush the attach snapshot BEFORE the banner lands: the rebuild replaces the transcript
-        // from the snapshot, so the banner must come after it to survive the rebuild.
         self.resync_view(anchor, view).await;
         match kind {
             RecoveryKind::Update => match complete {
@@ -312,8 +288,6 @@ impl SessionUi {
                 }),
             },
             RecoveryKind::Lost | RecoveryKind::Shutdown => {
-                // TS `formatDaemonReconnectBanner`: the recovered window reports the restart
-                // version-honestly.
                 let daemon_version = self
                     .client
                     .hello()
@@ -334,17 +308,12 @@ impl SessionUi {
         Ok(ReattachOutcome::Attached)
     }
 
-    /// Detach the current session and attach `id`, rebuilding the transcript from the slim attach
-    /// snapshot; a direct worker link serves the attach when the supervisor issues a ticket (a
-    /// failed direct attach retries once over the supervisor). The NEW attach lands before the old
-    /// id detaches: a failed re-attach must not strand the pane locally bound but server-detached.
     pub(crate) async fn attach_session(
         &mut self,
         active_session_id: &str,
         dock_fold: DockFold,
     ) -> Result<()> {
         let previous = self.active_session_id.clone();
-        // A direct link is bound to one session: drop it when switching.
         if self
             .client
             .direct_session_id()
@@ -352,11 +321,6 @@ impl SessionUi {
         {
             self.client.drop_direct();
         }
-        // The primary interactive connection sends its Herdr pane identity
-        // with attach so an env-less session (e.g. cron-created) can adopt
-        // it (adopt-if-absent, never rebind — the daemon owns that rule);
-        // a client outside a Herdr pane sends nothing (the wire keeps its
-        // tip shape).
         let client_env = {
             let env =
                 pa_types::daemon::herdr_env::collect_client_env(|key| std::env::var(key).ok());
@@ -366,8 +330,6 @@ impl SessionUi {
             id: None,
             active_session_id: session_id.to_string(),
             client_id: None,
-            // `elide_snapshot_images`: the transcript arrives without the base64 image payloads, so
-            // an image-heavy session's attach stops transferring megabytes.
             capabilities: Some(attach_capabilities()),
             resume_cursor: None,
             telemetry_disabled: self.telemetry_disabled.filter(|disabled| *disabled),
@@ -399,8 +361,6 @@ impl SessionUi {
         };
         let data = attached;
         let attach = attach_data_from_response(data)?;
-        // The bash slot follows the attached session's live state: the captured
-        // state drives the next rebuild's resync edge.
         let state = attach.snapshot.get("state");
         let resync_bash = ResyncBash {
             was_running: self.user_bash_running,
@@ -424,8 +384,6 @@ impl SessionUi {
         let reconstructed = reconstruct(&attach);
         let mounted_session_changes = previous != attach.active_session_id;
         self.active_session_id = attach.active_session_id;
-        // Retire the superseded id's subscription now, addressed by the captured previous id (the
-        // detach must target the OLD address, not the newly adopted one).
         if !previous.is_empty() && previous != self.active_session_id {
             let _ = self
                 .bounded_request(
@@ -498,19 +456,10 @@ impl SessionUi {
             DockFold::FirstFrame => self.fetch_bash_activities().await,
             DockFold::Fresh | DockFold::Held => self.spawn_bash_activity_refresh(),
         }
-        // The refilled factory cache is a background refresh away on
-        // every fold (the poll's serialization makes an immediate
-        // request safe — the in-flight slot frees on its own cycle).
         self.spawn_factory_refresh();
         self.pending_model = reconstructed.model_id;
         self.pending_model_provider = reconstructed.model_provider;
         self.pending_thinking_suffix = reconstructed.thinking_suffix;
-        // The tray's context usage follows the attach snapshot (TS
-        // `createAgentConnectionState` carries `contextUsage`, and TS's
-        // open path never blocks its first frame on a `getSessionStats`
-        // fetch — `refreshConnectionContextUsage` runs only after a turn
-        // or compaction settles): the rebuild below re-syncs it into the
-        // chrome exactly like the other reconstructed session fields.
         self.context = reconstructed.context_usage;
         self.last_assistant_text = last_assistant_text_of(&reconstructed.chat);
         self.pending_queue = Some(reconstructed.queued);
@@ -533,23 +482,13 @@ impl SessionUi {
         self.run_open = streaming;
         self.run_outcome = crate::program_status::Status::Done;
         self.streaming_index = None;
-        // The turn-end watermark restarts only when the mounted session CHANGES: an end owed by the
-        // detached session's stream must not pin the watermark (without the reset a later prompt's
-        // ack would re-arm `turn_active` against an end count that can never catch up); a
-        // SAME-SESSION rebind keeps the counters, or in-flight acks orphan the same way.
         if mounted_session_changes {
             self.turn_ends_seen = 0;
             self.last_prompt_turn_end = 0;
         }
-        // The stash state follows the stable id of the session now rendered: the initial attach and
-        // every in-place switch rebind through here.
         let stash_session_id = self.session_id.clone();
         self.bind_prompt_stash_session(&stash_session_id);
-        // The attach fold's wire frame and decoded tree drop here: return their freed heap to the
-        // OS instead of keeping the load's peak resident for the TUI's lifetime.
         pa_types::memory_release::trim_freed_heap();
-        // The rebuild's first frame materializes the visible window; arm the
-        // post-frame trim so its wrap/render churn returns too.
         self.trim_after_frame = true;
         self.window.reset(
             attach.snapshot["state"]["leafId"]
@@ -561,10 +500,6 @@ impl SessionUi {
         Ok(())
     }
 
-    /// The instant a rebuilt loader anchors at, from the LAST HUMAN PROMPT's wall-clock time
-    /// (operator's 2026-09-28 rule: the timer never resets on a view transition). Like TS
-    /// `restoreTurnStartFromMessages`, no plausibility cap: only a FUTURE timestamp keeps the
-    /// re-attach-instant anchor.
     pub(super) fn loader_anchor_instant(prompt_ms: u64) -> Option<std::time::Instant> {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -574,8 +509,6 @@ impl SessionUi {
         std::time::Instant::now().checked_sub(std::time::Duration::from_millis(age))
     }
 
-    /// The one transcript replacement: clear the chat, render the entries,
-    /// and re-register decoded pending tool cards.
     pub(crate) fn replace_transcript(&mut self, entries: Vec<ChatEntry>, view: &mut AgentView) {
         view.clear_chat();
         self.last_status_index = None;
@@ -634,10 +567,6 @@ impl SessionUi {
                 self.factory_view_session = None;
                 self.factory_graph = serde_json::json!({"runs": []});
             }
-            // A same-session reattach replaces the worker but keeps this
-            // mounted page, so retarget its outstanding node request to the
-            // new active-session id. The epoch drops any reply from before
-            // the reattach instead of leaving the page blank.
             let reattached_node = self
                 .factory_view_session
                 .as_deref()
@@ -717,27 +646,17 @@ impl SessionUi {
             view.chrome.model_id = Some(model);
             view.chrome.model_provider = self.pending_model_provider.take();
         }
-        // The tray badge mirrors the session-scoped tier on every rebuild: an
-        // attach that reports no tier clears the previous session's badge.
         view.chrome.service_tier.clone_from(&self.service_tier);
-        // The tray's effort suffix moves with the same snapshot; the bare name
-        // wins when the state reports neither.
         view.chrome.thinking_suffix = self.pending_thinking_suffix.take();
         view.queued = self.pending_queue.take().unwrap_or_default();
-        // Any browse selection belonged to the previous queue and drops.
         let _ = self.queue_selection.reset();
         view.queue_selected = None;
         view.chrome.chat_name = self.session_display();
         view.chrome.context = self.context;
-        // The rebuilt transcript invalidates the announcement row tracking;
-        // the goal state itself carries over (seeded at attach).
         self.goal_view.reset_row_tracking();
         self.sync_goal_tray(view);
         self.sync_activity_dock(view);
         view.pending_bash = held_bash;
-        // The rebuild decides the mounted card's fate: a rebind drops it with the old transcript; a
-        // resync runs the bashFinished edge — a run that ended behind the dead link settles its
-        // card with an unknown exit.
         match kind {
             RebuildKind::Rebind => {
                 self.user_bash_card = None;
@@ -765,8 +684,6 @@ impl SessionUi {
                                 card.set_complete(None, false, false, None);
                             }
                             self.user_bash_started_at = None;
-                            // TS flushes inside the active-component branch:
-                            // a side run (no mounted card) never flushes.
                             if !resync.snap_streaming {
                                 Self::flush_pending_bash(view);
                             }
@@ -783,8 +700,6 @@ impl SessionUi {
                 }
             }
         }
-        // An attached turn that survived the re-attach keeps its loader; the re-mounted loader
-        // anchors at the LAST HUMAN PROMPT (the operator's 2026-09-28 rule).
         if self.turn_active {
             let anchor = self
                 .loader_anchor_ms
@@ -795,19 +710,13 @@ impl SessionUi {
             view.working = None;
         }
         view.follow();
-        // An open `/heartbeats` picker follows the rebuilt session's catalog — otherwise a rebind
-        // leaves it showing the previous session's rows.
         if let Some(Overlay::Heartbeats(picker)) = view.overlay.as_mut() {
             picker.apply_catalog(self.heartbeat_catalog.clone(), None);
         }
-        // The brand splash is the EMPTY chat's header: a rebuild that folds a non-empty transcript
-        // suppresses it, every rebuild into an empty chat keeps it.
         view.splash_suppressed = !view.chat.is_empty();
         self.dirty = true;
     }
 
-    /// Refresh context usage from `get_session_stats`: tokens, context window,
-    /// and percent. The title's spend comes from the roster pushes instead.
     pub(crate) async fn refresh_stats(&mut self) {
         let Ok(data) = self
             .bounded_request(
@@ -822,16 +731,12 @@ impl SessionUi {
         else {
             return;
         };
-        // Unknown usage (tokens null right after a compaction, or a
-        // response without the field) clears the tray display.
         self.context = data
             .get("contextUsage")
             .and_then(crate::chrome::ContextUsage::from_wire);
         self.dirty = true;
     }
 
-    /// Detach on the agents-view handoff without blocking it: a background task owns the connection
-    /// until the daemon answers; the supervisor also detaches this client when the socket closes.
     pub(crate) fn detach_for_handoff(&self) {
         let client = self.client.clone();
         let active_session_id = self.active_session_id.clone();
@@ -849,9 +754,6 @@ impl SessionUi {
         });
     }
 
-    /// Detach during the exit path, bounded hard: a wedged worker socket can never hold the client
-    /// open (the exit contract is exit-within-1s even then, so this must stay well under the
-    /// bound).
     pub(crate) async fn detach_for_exit(&self) {
         let _ = tokio::time::timeout(
             Duration::from_millis(EXIT_DETACH_TIMEOUT_MS),
@@ -889,7 +791,6 @@ mod backfill_tests {
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    /// One session attached over a mock daemon that answers `attach` and `get_messages`.
     async fn mock_session(
         socket: &std::path::Path,
         backfill_tx: mpsc::UnboundedSender<TranscriptPageNote>,
@@ -911,8 +812,6 @@ mod backfill_tests {
         .await
     }
 
-    /// Mock session whose daemon server delegates each incoming command to `handle_command`
-    /// (`None` falls back to the standard `attach` snapshot or `{}`).
     pub(in crate::session_ui) async fn mock_session_with_handler<F>(
         socket: &std::path::Path,
         backfill_tx: mpsc::UnboundedSender<TranscriptPageNote>,
@@ -1248,8 +1147,6 @@ mod backfill_tests {
         .expect("the rebind sends a files fetch on the reattached session within ten seconds");
     }
 
-    /// A rebind that tears down an agents-view panel drops its return: a later dock-opened shells
-    /// panel closes back to the dock, never to the agents view.
     #[tokio::test]
     async fn a_rebind_drops_the_agents_view_panel_return() {
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -1325,8 +1222,6 @@ mod backfill_tests {
         .expect("mock session open and rebinds complete within ten seconds");
     }
 
-    /// An agents-view shell open selects its shell in the Bash panel, also when the shell lands in
-    /// a later poll than the panel's first (empty) snapshot.
     #[tokio::test]
     async fn an_agents_view_shell_open_selects_its_shell() {
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -1467,8 +1362,6 @@ mod backfill_tests {
         .expect("mock session reload theme warning test completes within ten seconds");
     }
 
-    /// The open `/heartbeats` view paints its next-run column from the clock at paint time, so
-    /// the 2s countdown tick repaints it.
     #[tokio::test]
     async fn the_countdown_tick_repaints_the_open_heartbeats_view() {
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -1490,8 +1383,6 @@ mod backfill_tests {
         .expect("mock session open completes within ten seconds");
     }
 
-    /// Every successful attach clears an expired re-attach window's failure: the flag is
-    /// per-connection, so a recovered connection must not keep refusing submits.
     #[tokio::test]
     async fn an_attach_clears_the_reconnection_failure() {
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -1513,7 +1404,6 @@ mod backfill_tests {
         .expect("mock session open and re-attach complete within ten seconds");
     }
 
-    /// The stopped session's shell as the daemon still lists it while its teardown runs.
     fn teardown_shell() -> Value {
         json!({"activities": [{"id": "a", "command": "sleep 600", "status": "running"}]})
     }
@@ -1528,8 +1418,6 @@ mod backfill_tests {
         );
     }
 
-    /// A closed session has no live shells: neither a list issued before the close nor the next
-    /// poll's list repopulates the dock, even while the daemon still lists the shell.
     #[tokio::test]
     async fn a_closed_session_renders_zero_shells() {
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -1568,7 +1456,6 @@ mod backfill_tests {
         .expect("mock session open and close complete within ten seconds");
     }
 
-    /// An attach after a close lists the attached session's shells again.
     #[tokio::test]
     async fn an_attach_after_a_close_renders_its_shells() {
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -1719,7 +1606,6 @@ mod backfill_tests {
             let mut view = AgentView::new(expected_theme.clone());
             session.open_settings_menu(&mut view).await;
 
-            // Simulate the submenu having previewed and set the row to the rejected choice.
             view.theme = crate::theme::Theme::builtin("light", crate::theme::ColorMode::TrueColor);
             if let Some(Overlay::Settings(menu)) = &mut view.overlay {
                 menu.set_row_current("theme", "light");

@@ -22,13 +22,10 @@ use crate::session::manager::SessionManager;
 
 pub const REFINEMENT_AUDIT_CUSTOM_TYPE: &str = "prime-agent.refinement";
 pub const REFINEMENT_OUTCOME_CUSTOM_TYPE: &str = "refinement_outcome";
-/// Model-facing notice custom type (display=false).
 pub const REFINEMENT_NOTICE_CUSTOM_TYPE: &str = "refinement_notice";
 
 pub const AUTO_REFINE_COMPACT_REASON: &str = "compact";
 
-/// The resolved auto-refine gates: the settings block with the product
-/// defaults and clamps applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AutoRefineGates {
     pub enabled: bool,
@@ -49,7 +46,6 @@ impl Default for AutoRefineGates {
 }
 
 impl AutoRefineGates {
-    /// The interval clamps to at least 1.
     #[must_use]
     pub fn from_settings(raw: Option<&crate::settings::AutoRefineSettings>) -> Self {
         let Some(raw) = raw else {
@@ -67,13 +63,11 @@ impl AutoRefineGates {
 
 const AUTO_REFINE_GUIDANCE: &str = "Only create/update/delete local harness entries if there is clear evidence that should help this session continue. Prefer an empty edits array over speculative or one-off memories. Do not promote anything global unless explicitly requested.";
 
-/// The instructions of an automatic round that ran no review.
 #[must_use]
 pub fn unreviewed_auto_refine_instructions(reason: &str) -> String {
     format!("Automatic refinement triggered by {reason}. {AUTO_REFINE_GUIDANCE}")
 }
 
-/// The instructions an approved review carries into the run.
 #[must_use]
 pub fn auto_refine_instructions(reason: &str, review: &AutoRefineReview) -> String {
     let detail = review
@@ -93,7 +87,6 @@ Reviewer instructions: {instructions}"
     )
 }
 
-/// Who triggered a refinement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefinementSource {
     Auto,
@@ -200,7 +193,6 @@ pub(crate) fn context_rows_by_ids(entries: &[FileEntry], ids: &[String]) -> Vec<
         .collect()
 }
 
-/// Refinement history recorded in this session's JSONL entries.
 #[must_use]
 pub fn session_refinement_history(entries: &[FileEntry]) -> Vec<RefinementResult> {
     entries
@@ -257,17 +249,11 @@ fn strip_display_prefixes(plan: RefinementPlan) -> RefinementPlan {
     plan
 }
 
-/// The transcript feeding the refinement planner: the conversation messages
-/// plus the in-session refinement history (no owned copy of every entry).
 pub struct RefinementTranscript<'a> {
     pub messages: &'a [AgentMessage],
     pub refinement_history: &'a [crate::refinement::RefinementResult],
 }
 
-/// Run the full refinement flow: plan (LLM or rollback), re-read the target
-/// store, apply, persist state + history, and append the audit, outcome, and
-/// notice entries to the session. `refine_call` performs the model request.
-///
 /// # Errors
 ///
 /// Returns an error when a local refinement is requested on an unpersisted
@@ -284,9 +270,6 @@ pub struct RefinementTranscript<'a> {
 /// (`rlm.factory.require_factory_enabled`), so a refinement cannot
 /// author factories the user has not opted into. `None` (a session
 /// without a wired agent dir) keeps the fail-closed disabled default.
-// One refine funnel: the transcript, the store dirs, the model seam, the
-// options, the source, and the resolved gates ride the same call
-// (same style as the daemon's too_many_arguments seams).
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_refinement(
     session: &tokio::sync::Mutex<SessionManager>,
@@ -1060,9 +1043,6 @@ pub fn default_refiner_call(
                     api_key,
                     headers: headers.map(|headers| headers.into_iter().collect()),
                     session_id: Some(session_id),
-                    // One-off prompts ride SSE: they keep the conversation id (cache key,
-                    // opencode routing) but never take or replace the session's Codex
-                    // WebSocket and its continuation.
                     transport: Some(pa_ai::types::Transport::Sse),
                     ..Default::default()
                 });
@@ -1815,7 +1795,6 @@ Reviewer instructions: record it"
         rows.into_iter().map(|row| row.to_string() + "\n").collect()
     }
 
-    /// One captured refiner request.
     #[derive(Debug, Clone, PartialEq)]
     struct CapturedRequest {
         max_tokens: u64,
@@ -1823,8 +1802,6 @@ Reviewer instructions: record it"
         user: String,
     }
 
-    /// Byte-identical across every extraction path; the leased-window leg
-    /// deletes the file first, so a hidden fallback fails.
     #[tokio::test]
     async fn refine_request_is_identical_across_extraction_paths() {
         use std::io::Write as _;
@@ -1846,8 +1823,6 @@ Reviewer instructions: record it"
                 session.set_append_ownership(
                     crate::session::window::AppendOwnership::SessionLeaseHeld,
                 );
-                // The served-path proof: removing the file cannot fail
-                // the shared-window parts.
                 std::fs::remove_file(&path).unwrap();
                 let probe = session.refine_transcript_parts();
                 probe.await.unwrap();
@@ -1929,8 +1904,6 @@ Reviewer instructions: record it"
             captured[0].user
         );
 
-        // The read-leg proof: the unleased window must serve an
-        // out-of-band audit row.
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("session.jsonl");
         std::fs::write(&path, &body).unwrap();

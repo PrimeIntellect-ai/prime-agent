@@ -1,10 +1,3 @@
-//! The delete-turn e2e: a live child deleted through the product
-//! `rlm.delete_subagent` surface mid-turn records its `child_cancelled`
-//! line (with the `parent_delete` reason) on the parent's ledger — a
-//! deleted running child leaves a cancel line, not a clean disappearance.
-//! The harness is the self-contained supervisor/client scaffolding this
-//! suite's e2e files each carry. Tests skip without a live kernel install.
-// Fn length is a style gate, not correctness.
 #![allow(clippy::too_many_lines)]
 #![cfg(unix)]
 
@@ -33,7 +26,6 @@ impl Drop for Daemon {
     }
 }
 
-// The timeout panic path cannot wait on the child; the test exits and reaps it.
 #[allow(clippy::zombie_processes)]
 fn spawn_supervisor(socket: &Path, agent_dir: &Path, kernel_python: &Path) -> Daemon {
     let binary = env!("CARGO_BIN_EXE_pa-daemon");
@@ -44,14 +36,10 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path, kernel_python: &Path) -> Da
         .arg("--agent-dir")
         .arg(agent_dir)
         .env("PRIME_AGENT_KERNEL_PYTHON", kernel_python)
-        // Hermetic agent dir: the ambient environment exports a real
-        // agent dir; point every fallback at the test sandbox instead.
         .env("PRIME_AGENT_CODING_AGENT_DIR", agent_dir)
         .env_remove("PRIME_API_KEY")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        // A supervisor killed at teardown must not leak its session workers into later
-        // test binaries: the supervisor-lost exit runs here.
         .env(
             pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
             "15000",
@@ -64,7 +52,6 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path, kernel_python: &Path) -> Da
     }
 }
 
-/// The kernel Python; `PA_E2E_KERNEL_PYTHON` points at an explicit interpreter instead.
 fn kernel_python() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("PA_E2E_KERNEL_PYTHON") {
         let explicit = PathBuf::from(explicit);
@@ -100,7 +87,6 @@ fn wait_socket_ready(socket: &Path) {
     }
 }
 
-/// JSONL supervisor client (command envelopes, id-matched responses).
 struct Client {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
@@ -165,7 +151,6 @@ impl Client {
     }
 }
 
-/// Run one turn (prompt + idle wait) on the session.
 fn run_turn(client: &mut Client, session_id: &str, message: &str, id: &str) {
     client.send_command(
         id,
@@ -182,8 +167,6 @@ fn run_turn(client: &mut Client, session_id: &str, message: &str, id: &str) {
     assert_eq!(idle["success"], true, "wait_for_idle failed: {idle}");
 }
 
-/// Poll for a kernel cell's receipt content (the cell writes its verdict;
-/// an empty read is the create-before-write window, not a verdict yet).
 fn await_receipt(receipt: &Path) -> String {
     let deadline = Instant::now() + Duration::from_mins(1);
     loop {
@@ -236,9 +219,6 @@ fn semantic_spawn_cell(receipt: &Path, error_receipt: &Path) -> String {
     )
 }
 
-/// Parse one semantic-edge ledger file into its events. A file that does
-/// not exist yet reads as empty: the settle poll runs ahead of the
-/// parent's return recording.
 fn semantic_ledger(path: &Path) -> Vec<LedgerEvent> {
     let Ok(contents) = std::fs::read_to_string(path) else {
         return Vec::new();
@@ -250,9 +230,6 @@ fn semantic_ledger(path: &Path) -> Vec<LedgerEvent> {
         .collect()
 }
 
-/// The durable session id the child's `session_registered` names (the
-/// parent-side `child_returned` assertions pin the same id across both
-/// ledgers).
 fn child_ledger_session_id(ledger: &[LedgerEvent]) -> String {
     ledger
         .iter()
@@ -263,8 +240,6 @@ fn child_ledger_session_id(ledger: &[LedgerEvent]) -> String {
         .expect("the child ledger registered its session")
 }
 
-/// The kernel cell of the delete turn: delete the spawned child through
-/// the product `rlm.delete_subagent` surface and record its verdict.
 fn semantic_delete_cell(
     spawn_receipt: &Path,
     delete_receipt: &Path,
@@ -278,8 +253,6 @@ fn semantic_delete_cell(
     )
 }
 
-/// The parent's faux script whose two turns run the spawn cell, then the
-/// delete cell (each toolCall turn ends with its own text response).
 fn write_two_turn_parent_script(dir: &Path, first_cell: &str, second_cell: &str) -> PathBuf {
     let script = dir.join("parent.json");
     std::fs::write(
@@ -303,12 +276,6 @@ fn write_two_turn_parent_script(dir: &Path, first_cell: &str, second_cell: &str)
     script
 }
 
-/// A delete that kills a live run records the cancel edge on the parent's
-/// ledger (nano-rlm #202's delete gap): the `rlm.delete_subagent` tool runs
-/// mid-turn, so the `child_cancelled` line anchors to that deleting request
-/// and lands before the deleting turn commits — a deleted child leaves a
-/// cancel line, not a clean disappearance, and a cut-short run never
-/// records a `child_returned` one.
 #[test]
 fn a_deleted_running_child_records_the_cancel_edge() {
     let Some(kernel_python) = kernel_python() else {
@@ -325,8 +292,6 @@ fn a_deleted_running_child_records_the_cancel_edge() {
     let delete_receipt = receipts.join("delete.json");
     let delete_error = receipts.join("delete.error");
 
-    // The child's delayed reply keeps its task turn running while the
-    // delete lands (a live run the parent cuts short).
     let child_script = dir.path().join("child.json");
     std::fs::write(
         &child_script,
@@ -361,7 +326,6 @@ fn a_deleted_running_child_records_the_cancel_edge() {
         .expect("parent session file")
         .to_string();
 
-    // Turn 1: the kernel cell spawns the child mid-turn.
     run_turn(&mut client, &parent_id, "spawn the kid", "t1");
     let spawned: Value =
         serde_json::from_str(&await_receipt(&spawn_receipt)).expect("spawn receipt json");
@@ -379,7 +343,6 @@ fn a_deleted_running_child_records_the_cancel_edge() {
         .expect("child session dir")
         .to_string();
 
-    // Turn 2: the kernel cell deletes the running child mid-turn.
     run_turn(&mut client, &parent_id, "delete the kid", "t2");
     let deleted: Value =
         serde_json::from_str(&await_receipt(&delete_receipt)).expect("delete receipt json");
@@ -394,9 +357,6 @@ fn a_deleted_running_child_records_the_cancel_edge() {
         "a deleted running child reports the cancelled row: {deleted}"
     );
 
-    // The ledger paths are spelled independently of the product's
-    // derivation on purpose: byte-compatible LOCATIONS are part of the TS
-    // parity contract this e2e pins.
     let parent_ledger_path = std::path::Path::new(&parent_session_file)
         .parent()
         .and_then(Path::parent)
@@ -404,15 +364,10 @@ fn a_deleted_running_child_records_the_cancel_edge() {
         .map(|artifacts| artifacts.join("semantic-edges.jsonl"))
         .expect("parent ledger path");
     let child_ledger_path = Path::new(&child_session_dir).join("semantic-edges.jsonl");
-    // The cancel line lands while the deleting turn is still open; poll
-    // until it exists (the same deadline; the terminal shape, not a fixed
-    // delay).
     let settle_deadline = Instant::now() + Duration::from_mins(2);
     let (parent_ledger, child_ledger) = loop {
         let parent_ledger = semantic_ledger(&parent_ledger_path);
         let child_ledger = semantic_ledger(&child_ledger_path);
-        // The cancel line names its parent-side actor: the delete, not a
-        // user cancel or a close walk.
         let cancelled = parent_ledger.iter().any(|event| {
             matches!(
                 event,
@@ -429,10 +384,6 @@ fn a_deleted_running_child_records_the_cancel_edge() {
         );
         std::thread::sleep(Duration::from_millis(200));
     };
-    // The cancel line names the parent, the child, and the IN-FLIGHT
-    // deleting request: the last request the parent started before the
-    // cancel line, still open at the line (its commit follows), and never
-    // the spawn turn's request (that one committed long before).
     let cancelled_at = parent_ledger
         .iter()
         .position(|event| {
@@ -465,10 +416,6 @@ fn a_deleted_running_child_records_the_cancel_edge() {
         anchored_request, spawning_request,
         "the cancel anchors to the deleting turn, not the spawn turn: {parent_ledger:?}"
     );
-    // The anchored request is the LAST request the parent started before
-    // the cancel line: the deleting turn's request (the one whose tool
-    // call ran `rlm.delete_subagent`). A later request — the cancelled
-    // child's follow-up notice turn — only starts after the line lands.
     assert!(
         parent_ledger[..cancelled_at]
             .iter()
@@ -480,8 +427,6 @@ fn a_deleted_running_child_records_the_cancel_edge() {
             .is_some_and(|last_started| last_started == anchored_request),
         "the cancel line anchors to the deleting turn's last-started request: {parent_ledger:?}"
     );
-    // A cut-short run never returns: no `child_returned` line may name the
-    // deleted child.
     assert!(
         parent_ledger.iter().all(|event| {
             !matches!(

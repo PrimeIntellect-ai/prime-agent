@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Guards on process identity and cleanup failure, with no actual processes."""
 import io
 from pathlib import Path
 import tempfile

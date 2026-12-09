@@ -1,7 +1,3 @@
-//! Worker orphan-exit e2e (TS `exitIfSupervisorOrphanedForTooLong` parity):
-//! a session worker whose supervisor socket never answers must exit on the
-//! supervisor-lost window, and a worker whose supervisor is reachable must
-//! survive the same window.
 #![cfg(unix)]
 
 #[path = "support/daemon_socket.rs"]
@@ -24,9 +20,6 @@ impl Drop for WorkerGuard {
     }
 }
 
-/// The real `pa-daemon worker` under a supervisor socket it must monitor,
-/// with the lost-exit window at zero (exit at the first availability check
-/// that cannot connect).
 fn spawn_worker(dir: &Path, supervisor_socket: &Path) -> WorkerGuard {
     spawn_worker_with_window(dir, supervisor_socket, "0", None)
 }
@@ -100,7 +93,6 @@ fn wait_exit(child: &mut Child, budget: Duration) -> bool {
 #[test]
 fn orphaned_worker_exits_when_the_supervisor_socket_never_answers() {
     let dir = tempfile::TempDir::new().expect("temp dir");
-    // A supervisor socket nobody ever bound.
     let supervisor_socket = dir.path().join("never-bound-supervisor.sock");
     let mut worker = spawn_worker(dir.path(), &supervisor_socket);
     wait_worker_socket(&dir.path().join("worker.sock"));
@@ -125,9 +117,6 @@ fn worker_with_a_reachable_supervisor_survives_the_lost_window() {
     let listener = UnixListener::bind(&supervisor_socket).expect("bind supervisor socket");
     let mut worker = spawn_worker(dir.path(), &supervisor_socket);
     wait_worker_socket(&dir.path().join("worker.sock"));
-    // Past the first availability check (1.5s) with margin: the reachable
-    // supervisor resets the absence timer every check, so the same zero
-    // window that exits the orphan case must leave this worker alive.
     std::thread::sleep(Duration::from_secs(4));
     let exited = worker.child.try_wait().expect("poll worker").is_some();
     assert!(
@@ -282,12 +271,6 @@ fn the_orphan_exit_preserves_the_session_and_allows_dead_owner_lease_reclaim() {
     );
 }
 
-/// TS `isSessionActive` counts `isBashRunning`: an orphaned worker waits for a
-/// running user bash instead of exiting under it, so the command finishes and
-/// its row lands in the session file. The command is the work being waited on,
-/// not a readiness signal: an idle orphan exits at the second availability
-/// check after the client's close (checks every 5s, a 4s window), so a worker
-/// that ignored the run would exit while the 20s command still runs.
 #[test]
 fn an_orphaned_worker_waits_for_a_running_user_bash() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -338,10 +321,6 @@ fn an_orphaned_worker_waits_for_a_running_user_bash() {
     );
 }
 
-/// The orphan exit retains its lease through process death, but it still
-/// writes the sidecars while it holds them: a session whose turn settled
-/// leaves a current info sidecar (`generation.len == offset == file len`),
-/// so the next daemon boot folds zero bytes instead of the transcript.
 #[test]
 fn the_orphan_exit_writes_a_current_info_sidecar() {
     let dir = tempfile::TempDir::new().expect("temp dir");

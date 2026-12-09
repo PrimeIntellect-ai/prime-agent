@@ -1,5 +1,3 @@
-//! Anthropic Messages request params assembly.
-
 use serde_json::{json, Map, Value};
 
 use crate::providers::anthropic::convert::{convert_messages, convert_tools};
@@ -103,7 +101,6 @@ pub(crate) fn build_params(
         }
     }
 
-    // Configure thinking mode: adaptive, budget-based, or explicitly disabled.
     if model.reasoning {
         if options.map(|options| options.thinking_enabled) == Some(Some(true)) {
             let display = options
@@ -202,11 +199,7 @@ mod tests {
         (params["thinking"].clone(), params["output_config"].clone())
     }
 
-    /// The same model fixture with thinking explicitly OFF: what each family
-    /// needs to send (or not send) to keep it off.
     fn thinking_off_params(model_id: &str) -> serde_json::Value {
-        // Reuse the enabled-path fixture but request OFF: the family gates
-        // decide what the request carries.
         let options = AnthropicOptions {
             thinking_enabled: Some(false),
             ..Default::default()
@@ -216,13 +209,8 @@ mod tests {
         params["thinking"].clone()
     }
 
-    /// Sonnet 5.5 rejects `disabled` and names `between_tools` instead; the
-    /// always-on families take no field at all; the rest keep `disabled`
-    /// (discussion #4324).
     #[test]
     fn thinking_off_names_the_value_each_family_wants() {
-        // Sonnet 5.5 rejects `disabled` and names `between_tools` instead;
-        // the always-on families take no field at all; the rest keep `disabled`.
         let sonnet = thinking_off_params("claude-sonnet-5-5");
         assert_eq!(sonnet, json!({ "type": "between_tools" }), "{sonnet}");
         let opus = thinking_off_params("claude-opus-5-5");
@@ -233,9 +221,6 @@ mod tests {
         assert_eq!(older, json!({ "type": "disabled" }), "{older}");
     }
 
-    /// Discussion #3710: Haiku 5.x rejects `thinking.type: "enabled"` with a 400 and needs
-    /// adaptive thinking with an effort, in both the dashed and dotted id spellings. Haiku 4.5
-    /// still takes budget-based thinking.
     #[test]
     fn haiku_thinking_follows_the_model_generation() {
         let adaptive = (

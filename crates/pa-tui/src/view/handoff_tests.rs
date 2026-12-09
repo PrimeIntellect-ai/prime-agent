@@ -1,7 +1,3 @@
-//! The cross-view layout handoff oracles: the reuse serves the re-entry's
-//! window byte-identically without a re-render, and every changed
-//! transcript, changed render shape, or post-adopt mutation re-renders.
-//! The served-path assertions ride the test-only `ENTRY_RENDERS` counter.
 use super::super::expansion::tests::finished_tool_card;
 use super::super::layout::{EntryLayout, ENTRY_RENDERS};
 use super::super::AgentView;
@@ -9,16 +5,12 @@ use super::*;
 use crate::chat::{ChatEntry, StatusKind};
 use crate::theme::{ColorMode, Theme};
 
-/// The handoff store is process-wide: the tests serialize through this
-/// lock so one test's store is never adopted (or reset) by another.
 static HANDOFF_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn view() -> AgentView {
     AgentView::new(Theme::builtin("prime", ColorMode::TrueColor))
 }
 
-/// A handful of settled one-row entries plus a wide tail entry (the
-/// visible window fills inside one big entry), all cacheable.
 fn fill(view: &mut AgentView) {
     for text in [
         "one",
@@ -33,8 +25,6 @@ fn fill(view: &mut AgentView) {
     }
 }
 
-/// Draw `left`'s window and hold its handoff under the round-trip key
-/// (the session id, the generation, the sequence), returning the key.
 fn stash(left: &mut AgentView, sequence: u64) -> (String, String, u64) {
     left.visible_transcript_window(80, 6);
     let session_id = "sess".to_string();
@@ -101,7 +91,6 @@ fn the_reentry_window_serves_the_held_packs_byte_identically() {
     );
     let (session_id, generation, sequence) = stash(&mut left, 7);
 
-    // The re-entry: a FRESH view over the same transcript, adopting the held handoff.
     let mut reentry = view();
     fill(&mut reentry);
     reentry.adopt_layout_handoff(&session_id, &generation, sequence);
@@ -135,7 +124,6 @@ fn a_changed_transcript_misses_and_re_renders() {
     let _ = left.visible_transcript_window(80, 6);
     let (session_id, generation, sequence) = stash(&mut left, 7);
 
-    // A different entry count (a message landed while away) adopts nothing.
     let mut reentry = view();
     fill(&mut reentry);
     reentry.push_entry(ChatEntry::Status {
@@ -145,21 +133,15 @@ fn a_changed_transcript_misses_and_re_renders() {
     reentry.adopt_layout_handoff(&session_id, &generation, sequence);
     assert!(reentry.pending_handoff.is_none());
 
-    // Each mismatch probe needs its OWN held handoff: a mismatching adopt consumes the one-shot
-    // store, so the held key is re-stashed before every probe.
     let mut reentry_same_count = view();
     fill(&mut reentry_same_count);
-    // A moved event sequence (any event since the stored attach): the
-    // same-count case misses too — the in-place stream growth class.
     reentry_same_count.adopt_layout_handoff(&session_id, &generation, sequence + 1);
     assert!(reentry_same_count.pending_handoff.is_none());
-    // A restarted worker (a different generation) misses a fresh stash.
     let mut regen = view();
     fill(&mut regen);
     stash(&mut regen, sequence);
     regen.adopt_layout_handoff(&session_id, "gen-2", sequence);
     assert!(regen.pending_handoff.is_none());
-    // A different session misses a fresh stash.
     let mut others = view();
     fill(&mut others);
     stash(&mut others, sequence);
@@ -189,8 +171,6 @@ fn a_shape_mismatch_drops_the_held_packs() {
     reentry.adopt_layout_handoff(&session_id, &generation, sequence);
     assert!(reentry.pending_handoff.is_some());
     ENTRY_RENDERS.with(|count| count.set(0));
-    // A different width (the terminal resized while away): the held
-    // packs were laid out at 80 and must never serve at 100.
     let _ = reentry.visible_transcript_window(100, 6);
     assert!(
         ENTRY_RENDERS.with(std::cell::Cell::get) > 0,
@@ -216,8 +196,6 @@ fn a_post_adopt_mutation_retires_the_held_packs() {
     fill(&mut reentry);
     reentry.adopt_layout_handoff(&session_id, &generation, sequence);
     assert!(reentry.pending_handoff.is_some());
-    // A mutation lands between the adopt and the first draw: the held
-    // packs retire and the window re-renders.
     reentry.push_entry(ChatEntry::Status {
         text: "a late notice after the adopt".to_string(),
         kind: StatusKind::Info,
@@ -240,8 +218,6 @@ fn a_stale_spacing_self_guards_to_a_re_render() {
     let mut left = view();
     fill(&mut left);
     let (session_id, generation, sequence) = stash(&mut left, 7);
-    // Corrupt the held spacing decision: the read path re-derives the
-    // spacing and must discard the pack instead of serving it.
     {
         let mut guard = slot().lock().expect("the handoff slot");
         let handoff = guard.as_mut().expect("the stashed handoff");
@@ -281,7 +257,6 @@ fn the_slot_is_one_shot_and_a_second_store_wins() {
     let mut left = view();
     fill(&mut left);
     let (session_id, generation, sequence) = stash(&mut left, 7);
-    // The one-shot take: a second adopt attempt finds the slot empty.
     let mut reentry = view();
     fill(&mut reentry);
     reentry.adopt_layout_handoff(&session_id, &generation, sequence);
@@ -290,8 +265,6 @@ fn the_slot_is_one_shot_and_a_second_store_wins() {
     second.adopt_layout_handoff(&session_id, &generation, sequence);
     assert!(second.pending_handoff.is_none());
 
-    // A different session's handoff overwrites the slot, and a mismatching
-    // adopt consumes it — the stale key never serves.
     let mut other = view();
     fill(&mut other);
     let _ = other.visible_transcript_window(80, 6);
@@ -303,8 +276,6 @@ fn the_slot_is_one_shot_and_a_second_store_wins() {
         third.pending_handoff.is_none(),
         "the overwritten session's key never serves"
     );
-    // A fresh store over the new key serves it (the miss consumed the
-    // slot; only a new handoff refills it).
     let _ = other.visible_transcript_window(80, 6);
     other.stash_layout_handoff("other", "gen-1", 9);
     third.adopt_layout_handoff("other", "gen-1", 9);
@@ -314,8 +285,6 @@ fn the_slot_is_one_shot_and_a_second_store_wins() {
     );
 }
 
-/// The post-turn sojourn class: a turn during the run advanced the worker's sequence past the
-/// run's own attach value — the stash keys the LATEST sequence, so the re-entry adopts.
 #[test]
 fn a_post_turn_sojourn_reentry_matches_the_live_sequence_key() {
     let _guard = HANDOFF_TEST_LOCK
@@ -327,8 +296,6 @@ fn a_post_turn_sojourn_reentry_matches_the_live_sequence_key() {
     let left_rows = left.visible_transcript_window(80, 6).0;
     let session_id = "sess".to_string();
     let generation = "gen-1".to_string();
-    // The run attached at sequence 7; the turn during the run advanced the
-    // live tracker to 8 — the stash keys the live value.
     left.stash_layout_handoff(&session_id, &generation, 8);
 
     let mut reentry = view();
@@ -350,8 +317,6 @@ fn a_post_turn_sojourn_reentry_matches_the_live_sequence_key() {
         "the served rows are byte-identical"
     );
 
-    // A stash keyed at the run's own stale attach value misses the
-    // post-turn re-attach and re-renders.
     let mut stale_left = view();
     fill(&mut stale_left);
     let _ = stale_left.visible_transcript_window(80, 6);
@@ -371,8 +336,6 @@ fn a_post_turn_sojourn_reentry_matches_the_live_sequence_key() {
     );
 }
 
-/// The retry-episode pop (`pop_chat_entry`) is a transcript mutation: the held handoff
-/// retires exactly like every other post-adopt mutation.
 #[test]
 fn a_retry_episode_pop_retires_the_held_handoff() {
     let _guard = HANDOFF_TEST_LOCK
@@ -400,8 +363,6 @@ fn a_retry_episode_pop_retires_the_held_handoff() {
     );
 }
 
-/// A clicked card is not held across the round trip: its slot holds the flipped rows, but the
-/// re-entry mounts every card at the level.
 #[test]
 fn a_clicked_card_re_renders_at_the_level_after_the_round_trip() {
     let _guard = HANDOFF_TEST_LOCK

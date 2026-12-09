@@ -45,7 +45,6 @@ from ci_test_shard import shard_assignment
 
 
 def load_manifests(manifest_dir: Path, total: int):
-    """Choose the newest numeric attempt independently for each shard."""
     candidates = {}
     problems = []
     pattern = re.compile(r"shard-manifest-(\d+)(?:-attempt-(\d+))?\.json")
@@ -92,7 +91,6 @@ def load_manifests(manifest_dir: Path, total: int):
 
 
 def run_scope(manifests: dict) -> tuple[str, list[str] | None]:
-    """The wave's selection scope, from the manifests (one source of truth)."""
     scopes = {json.dumps(m.get("scope", {"kind": "all"}), sort_keys=True)
               for m in manifests.values()}
     if len(scopes) != 1:
@@ -102,8 +100,6 @@ def run_scope(manifests: dict) -> tuple[str, list[str] | None]:
 
 
 def selected_ids(manifest: dict, crates: list[str] | None) -> list[str]:
-    """The selected universe: the manifest's recorded selection, or (older
-    manifests without one) the full enumeration."""
     if "selected_unit_ids" in manifest:
         return manifest["selected_unit_ids"]
     all_ids = manifest["all_unit_ids"]
@@ -118,7 +114,6 @@ def _unit_package(unit_id: str) -> str:
 
 
 def audit(manifests: dict, total: int) -> tuple[list[str], set[str]]:
-    """Structural audit failures and the set of failing unit ids."""
     problems = []
     failed_units: set[str] = set()
     for shard in range(1, total + 1):
@@ -195,7 +190,7 @@ def audit(manifests: dict, total: int) -> tuple[list[str], set[str]]:
     if problems:
         return problems + incomplete, failed_units
 
-    executed: dict[str, str] = {}  # unit id -> shard that ran it
+    executed: dict[str, str] = {}
     for shard, manifest in sorted(manifests.items()):
         for unit in manifest["units"]:
             uid = unit["id"]

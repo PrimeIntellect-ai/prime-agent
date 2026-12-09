@@ -1,11 +1,7 @@
 #![cfg(unix)]
-//! The session-end sidecar pins: a worker that ends a session leaves a
-//! current info sidecar — the next process that reads the file folds zero bytes.
 use super::*;
 use std::path::{Path, PathBuf};
 
-/// The sidecar must certify the file's final generation and have consumed
-/// it whole: `generation.len == file len && offset == file len`.
 fn assert_sidecar_current(label: &str, session_file: &Path) {
     let file_len = std::fs::metadata(session_file).expect("session file").len();
     let sidecar = session_file.with_extension("info-cache.json");
@@ -100,7 +96,6 @@ async fn a_reopened_session_ends_with_a_current_info_sidecar() {
     let session_file = create_and_prompt(&first, &create, "first question").await;
     let _ = crate::session_store::read_session_info(&session_file);
     kill(&first).await;
-    // The dead-version sidecar a newer build must not serve.
     let sidecar = session_file.with_extension("info-cache.json");
     let mut value: Value =
         serde_json::from_slice(&std::fs::read(&sidecar).expect("the first kill wrote a sidecar"))

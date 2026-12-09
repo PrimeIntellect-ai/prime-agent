@@ -1,13 +1,7 @@
-//! The thinking-channel render pins: the healthy row (a `thinking` block
-//! plus a `text` block) and the content-only row (the reasoning merged
-//! into the text block) decode and render faithfully; the thinking block
-//! is the only detail-gated surface.
-
 use super::*;
 
 #[test]
 fn the_two_stored_row_shapes_render_their_channels_faithfully() {
-    // The healthy row: the reasoning rides a `thinking` block.
     let healthy_row = json!({
         "role": "assistant",
         "model": "internal/glm-5.3-fast",
@@ -17,7 +11,6 @@ fn the_two_stored_row_shapes_render_their_channels_faithfully() {
             { "type": "text", "text": "**The nightly cron exists for three reasons.**" }
         ]
     });
-    // The content-only row: the reasoning merged into the text block.
     let leak_row = json!({
         "role": "assistant",
         "model": "internal/glm-5.3-fast",
@@ -99,8 +92,6 @@ fn the_two_stored_row_shapes_render_their_channels_faithfully() {
     );
     leak_view.detail = crate::chat::Detail::All;
     let leak_expanded = frame_text(&mut leak_view);
-    // The prompt-context strip carries the detail label (the only frame
-    // element that changes with the level), so the strip filters it.
     let strip_label = |rows: &[String]| -> Vec<String> {
         rows.iter()
             .filter(|row| !row.contains(" mode ("))

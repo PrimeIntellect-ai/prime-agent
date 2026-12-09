@@ -1,7 +1,3 @@
-//! Headless completion and print-mode terminal selection: pick the
-//! terminal result from a headless run and turn it into
-//! stdout/stderr/exit-code.
-
 use pa_types::session::{AgentMessage, FileEntry};
 
 use super::messages::SESSION_SLASH_COMMAND_RESULT_CUSTOM_TYPE;
@@ -11,13 +7,10 @@ pub const HARNESS_DIGEST_CUSTOM_TYPE: &str = "harness_digest";
 pub const REFINEMENT_OUTCOME_CUSTOM_TYPE: &str = "refinement_outcome";
 pub const REFINEMENT_NOTICE_CUSTOM_TYPE: &str = "refinement_notice";
 
-/// The primary terminal result of a headless run.
 #[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 pub enum HeadlessPrimary {
-    /// The final assistant message.
     Assistant(pa_types::ai::AssistantMessage),
-    /// A session slash-command result custom message.
     SlashCommandResult {
         content: String,
         success: bool,
@@ -26,7 +19,6 @@ pub enum HeadlessPrimary {
 }
 
 impl HeadlessPrimary {
-    /// Stdout content (None for failed assistant runs).
     #[must_use]
     pub fn stdout_text(&self) -> Option<String> {
         match self {
@@ -45,7 +37,6 @@ impl HeadlessPrimary {
         }
     }
 
-    /// Stderr content when the run should exit non-zero.
     pub fn stderr_text(&self, exit_code: &mut i32) -> Option<String> {
         match self {
             HeadlessPrimary::Assistant(message) => match message.stop_reason {
@@ -85,24 +76,18 @@ fn stop_reason_name(reason: pa_types::ai::StopReason) -> &'static str {
     }
 }
 
-/// One compaction outcome trailing the terminal result.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompactionOutcome {
     pub content: String,
     pub outcome: String,
 }
 
-/// The selected terminal result: primary message plus trailing outcomes.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HeadlessTerminalResult {
     pub primary: Option<HeadlessPrimary>,
     pub compaction_outcomes: Vec<CompactionOutcome>,
 }
 
-/// Pick the terminal result from the message suffix: compaction outcomes
-/// are collected, notices skipped, the batch's tool results stepped over
-/// (an ended turn settles on them; its assistant message is the answer),
-/// the first substantive message primary.
 pub fn select_headless_terminal_result(messages: &[AgentMessage]) -> HeadlessTerminalResult {
     let mut index: i64 = messages.len() as i64 - 1;
     let mut compaction_outcomes: Vec<CompactionOutcome> = Vec::new();
@@ -135,15 +120,9 @@ pub fn select_headless_terminal_result(messages: &[AgentMessage]) -> HeadlessTer
                 }
                 _ => break,
             },
-            // An ended turn settles on its batch's tool results: step over
-            // them to the assistant message that issued the calls.
             AgentMessage::ToolResult(_) => {
                 index -= 1;
             }
-            // An ended turn's last assistant row can be only its
-            // `rlm.end_turn()` tool call: keep walking to the batch's
-            // answer text. A textless row without a tool call stays
-            // primary (a failed turn's error row must answer the print).
             AgentMessage::Assistant(assistant)
                 if !has_visible_text(assistant) && has_tool_call(assistant) =>
             {
@@ -181,7 +160,6 @@ pub fn select_headless_terminal_result(messages: &[AgentMessage]) -> HeadlessTer
     }
 }
 
-/// Whether an assistant message carries any tool call.
 fn has_tool_call(assistant: &pa_types::ai::AssistantMessage) -> bool {
     assistant
         .content
@@ -189,7 +167,6 @@ fn has_tool_call(assistant: &pa_types::ai::AssistantMessage) -> bool {
         .any(|block| matches!(block, pa_types::ai::AssistantContentBlock::ToolCall(_)))
 }
 
-/// Whether an assistant message carries any non-blank text block.
 fn has_visible_text(assistant: &pa_types::ai::AssistantMessage) -> bool {
     assistant.content.iter().any(|block| match block {
         pa_types::ai::AssistantContentBlock::Text(text) => !text.text.trim().is_empty(),
@@ -197,7 +174,6 @@ fn has_visible_text(assistant: &pa_types::ai::AssistantMessage) -> bool {
     })
 }
 
-/// Terminal-selection over session entries (rebuilds the message list).
 #[must_use]
 pub fn select_from_entries(entries: &[FileEntry]) -> HeadlessTerminalResult {
     let messages: Vec<AgentMessage> = entries
@@ -267,8 +243,6 @@ mod tests {
 
     #[test]
     fn a_textless_error_row_stays_the_headless_answer() {
-        // A failed turn's terminal row (error, no text, no tool call) must
-        // answer the print with its failure, never be walked over.
         let messages = vec![
             AgentMessage::User(UserMessage {
                 content: UserContent::Text("go".to_string()),
@@ -286,9 +260,6 @@ mod tests {
 
     #[test]
     fn an_ended_turn_whose_last_row_is_only_the_end_call_walks_to_its_answer() {
-        // The end_turn call rode a bare cell: its assistant row holds only
-        // the tool call, and the answer text sits on an earlier row of the
-        // same turn. The headless answer is that text.
         let mut end_call = text_assistant("", StopReason::ToolUse);
         if let AgentMessage::Assistant(message) = &mut end_call {
             message
@@ -358,10 +329,6 @@ mod tests {
 
     #[test]
     fn an_ended_turns_tool_results_step_back_to_their_assistant_answer() {
-        // A turn ended on `rlm.end_turn()`: the assistant message carried
-        // the answer text alongside the python_repl call, and the settled
-        // suffix is its tool result. Headless print answers with that
-        // assistant message, not with nothing.
         let mut assistant = text_assistant("the answer", StopReason::ToolUse);
         if let AgentMessage::Assistant(message) = &mut assistant {
             message
@@ -417,7 +384,6 @@ mod tests {
             Some("provider exploded")
         );
         assert_eq!(exit_code, 1);
-        // Aborted runs fall back to a generic message.
         let aborted = text_assistant("partial", StopReason::Aborted);
         let result = select_headless_terminal_result(&[aborted]);
         let mut exit_code = 0;
@@ -487,7 +453,6 @@ mod tests {
 
     #[test]
     fn non_suffix_messages_stop_the_walk() {
-        // A compaction summary (not a custom message) ends the suffix walk.
         let messages = vec![
             text_assistant("answer", StopReason::Stop),
             AgentMessage::CompactionSummary(CompactionSummaryMessage {
@@ -502,8 +467,6 @@ mod tests {
             custom(COMPACTION_OUTCOME_CUSTOM_TYPE, "later", Some("success")),
         ];
         let result = select_headless_terminal_result(&messages);
-        // The walk collects the trailing outcome, then stops at the
-        // compaction summary: nothing before it is a terminal candidate.
         assert_eq!(result.compaction_outcomes.len(), 1);
         assert_eq!(result.compaction_outcomes[0].content, "later");
         assert!(result.primary.is_none());

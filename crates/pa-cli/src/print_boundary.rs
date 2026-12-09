@@ -1,9 +1,3 @@
-//! The print runtime's turn-boundary compaction checks: the overflow
-//! compact-and-retry plus the requested/threshold arms, at the settled-turn
-//! boundary and before every admitted prompt (a pre-turn compaction never
-//! re-issues). A success schedules the auto-refine review; json mode streams
-//! the wire events, text mode stays quiet.
-
 use pa_core::session_engine::compact_session::{CompactOutcome, CompactRun};
 use pa_core::session_engine::engine::SessionEngine;
 use pa_core::session_engine::messages::{CompactionOutcomeKind, CompactionOutcomeReason};
@@ -31,37 +25,19 @@ use autorefine::RefineSurface;
 
 use crate::print_auto_retry::{PrintAutoRetry, PrintRetryCancel};
 
-/// Where the boundary's json events go: stdout in the product, a captured
-/// buffer in tests.
 type EventSink = std::sync::Arc<dyn Fn(&serde_json::Value) + Send + Sync>;
 
-/// The print loop's turn-boundary state: the one-attempt overflow machine, the
-/// compact-trigger auto-refine bookkeeping, and the json/text output mode.
 pub(crate) struct TurnBoundary {
     recovery: OverflowRecovery,
     refinement_reports: Vec<tokio::task::JoinHandle<()>>,
     /// Set by a failed `/refine` command's report: the print run exits 1.
     refine_command_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// A successful compaction schedules the compact-trigger auto-refine
-    /// review for the next serialized checkpoint (or the disposal drain).
     compact_auto_refine_pending: bool,
-    /// (millis) Every review attempt — decline, success, or failure —
-    /// stamps the cooldown window.
     last_auto_refine_review_at: Option<u64>,
-    /// The settled non-error, non-aborted assistant turns since the run's
-    /// start or the last review.
     assistant_turns_since_review: u32,
-    /// The entry-count baseline the turn counter diffs against; set at
-    /// the first pre-turn check, so resumed history never counts.
     entry_baseline: Option<usize>,
-    /// json mode streams the session events on stdout; text mode reads
-    /// the durable rows through the headless terminal result.
     json_mode: bool,
     sink: EventSink,
-    /// The provider auto-retry the admitted turns run under. `new` keeps
-    /// the no-retry default for boundaries without a settings context
-    /// (verification beds, the inline-children driver); the print root
-    /// installs the settings-resolved wiring.
     auto_retry: PrintAutoRetry,
     retry_cancel: std::sync::Arc<PrintRetryCancel>,
 }
@@ -83,9 +59,6 @@ impl TurnBoundary {
         }
     }
 
-    /// Install the settings-resolved provider auto-retry (the print root):
-    /// every turn this boundary admits — a CLI prompt or a goal or
-    /// autonomous continuation — runs under the shared retry loop.
     pub(crate) fn with_auto_retry(
         mut self,
         auto_retry: PrintAutoRetry,
@@ -102,14 +75,10 @@ impl TurnBoundary {
         &self.auto_retry
     }
 
-    /// The installed retry-cancel state (a Ctrl-C during a retry backoff):
-    /// the prompt loop and the quiescence drive stop on it.
     pub(crate) fn retry_cancel(&self) -> &std::sync::Arc<PrintRetryCancel> {
         &self.retry_cancel
     }
 
-    /// A boundary with an explicit event sink (json-mode event-capture
-    /// verifiers; the product path always uses [`TurnBoundary::new`]).
     #[cfg(test)]
     pub(crate) fn with_sink(json_mode: bool, sink: EventSink) -> Self {
         Self {
@@ -127,19 +96,12 @@ impl TurnBoundary {
         }
     }
 
-    /// The pre-turn check before an admitted prompt: an aborted trailing
-    /// turn drops any pending model request, then the same arm order as
-    /// the settled boundary (the requested/threshold arms only when the
-    /// overflow arm stayed silent). A pre-turn compaction never re-issues:
-    /// the admitted prompt continues on the compacted context.
     pub(crate) async fn run_pre_turn(
         &mut self,
         engine: &SessionEngine,
         model: &Model,
         api_key: Option<String>,
     ) -> Result<(), String> {
-        // An aborted trailing assistant drops any pending model request
-        // (the pre-prompt path never returns early).
         if matches!(
             engine.session.last_assistant_message().await,
             Some(SessionAgentMessage::Assistant(wire))
@@ -147,8 +109,6 @@ impl TurnBoundary {
         ) {
             engine.turn_boundary.clear_pending().await;
         }
-        // When the overflow arm fires, the requested/threshold arms never run in
-        // the same pass (the overflow run consumes the pending request).
         let outcome = self
             .overflow_recovery_attempt(engine, model, api_key.clone(), OverflowBoundary::PreTurn)
             .await?;
@@ -163,8 +123,6 @@ impl TurnBoundary {
         Ok(())
     }
 
-    /// The settled-turn boundary: the checkpoint's auto-refine consumption, then the
-    /// overflow arm with its retry loop, then the requested and threshold arms.
     pub(crate) async fn run_at_settled_turn(
         &mut self,
         engine: &SessionEngine,
@@ -197,8 +155,6 @@ impl TurnBoundary {
             self.requested_and_threshold_arms(engine, model, api_key.clone())
                 .await?;
         }
-        // The requested refinement runs whenever the turn did not
-        // re-issue (a retried turn consumes it at its own boundary).
         if let Some(pending) = engine.start_pending_refinement(model, api_key).await {
             self.report_background_refinement(pending, /*fails_run*/ false);
         }
@@ -221,9 +177,6 @@ impl TurnBoundary {
             return Ok(false);
         }
         self.run_pre_turn(engine, model, api_key.clone()).await?;
-        // The continuation turn runs under the same retry wrapper the CLI
-        // prompts use: a transient provider failure backs off and
-        // re-issues here too.
         let settled = self
             .auto_retry
             .run_turn(

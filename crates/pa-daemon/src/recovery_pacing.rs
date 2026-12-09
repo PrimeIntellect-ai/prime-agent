@@ -1,18 +1,7 @@
-//! Pacing for the supervisor's background recovery work: the boot
-//! recovery runs on background tasks so serving never waits, but a
-//! huge sessions dir must not fan out one relaunch per descriptor at
-//! once — this module bounds that fan-out.
-
 use futures::StreamExt;
 
-/// The maximum number of descriptors the boot adoption pass works on at
-/// once. An adoption is mostly a socket connect, at most one relaunch
-/// spawn; a small cap keeps the pass steady without serializing it.
 pub(crate) const ADOPTION_CONCURRENCY: usize = 4;
 
-/// Run background jobs with bounded concurrency: at most `limit` tasks
-/// alive at once, the next spawned only when one finishes. Returns when
-/// every job has finished (a panicked job settles with its `JoinError`).
 pub(crate) async fn run_bounded<F, Fut>(jobs: Vec<F>, limit: usize)
 where
     F: FnOnce() -> Fut + Send + 'static,
@@ -64,8 +53,6 @@ mod tests {
         run_bounded(jobs, ADOPTION_CONCURRENCY).await;
         assert_eq!(ran.load(Ordering::SeqCst), 16);
         assert!(max_seen.load(Ordering::SeqCst) <= ADOPTION_CONCURRENCY);
-        // The cap is a real bound, not a serialization: more than one job
-        // ran at once (the scheduler interleaves the parked sleeps).
         assert!(max_seen.load(Ordering::SeqCst) > 1);
     }
 

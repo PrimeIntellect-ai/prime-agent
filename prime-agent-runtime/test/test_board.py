@@ -83,8 +83,6 @@ class RlmBoardForwardingTest(unittest.TestCase):
         )
         with patch.object(rlm_module, "host_request", host_request):
             asyncio.run(board_module.post("ops", "hello"))
-        # An omitted metadata must preserve the stored row's metadata on a
-        # keyed upsert, so the key never rides the payload as null.
         host_request.assert_awaited_once_with(
             "rlm.board.post",
             {"topic": "ops", "message": "hello", "key": None},

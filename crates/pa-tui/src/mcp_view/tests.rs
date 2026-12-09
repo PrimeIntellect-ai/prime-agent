@@ -11,7 +11,6 @@ fn kb() -> KeybindingsManager {
     KeybindingsManager::new()
 }
 
-/// Rendered rows as trimmed plain text (tmux-capture shape).
 fn frame_text(view: &mut McpView) -> Vec<String> {
     view.render(&theme(), 110, &kb())
         .iter()
@@ -24,8 +23,6 @@ fn frame_text(view: &mut McpView) -> Vec<String> {
         .collect()
 }
 
-/// A resolved-catalog response (the daemon's `services` array, in the daemon's TS-rank order:
-/// connected-first, then label): the connected row's tool count comes from the connection record.
 fn catalog_response() -> serde_json::Value {
     json!({
         "connections": [],
@@ -65,8 +62,6 @@ fn catalog_response() -> serde_json::Value {
     })
 }
 
-/// The inline panel shape (TS `updateList` + `render`): ONE blank row plus ONE fixed detail line,
-/// the hint — never a growing block.
 #[test]
 fn renders_the_ts_inline_panel_shape() {
     let mut view = McpView::from_response(&catalog_response(), 19);
@@ -75,8 +70,6 @@ fn renders_the_ts_inline_panel_shape() {
     assert_eq!(rows[0], border, "top rule");
     assert_eq!(rows[1], " >  Search MCP connections", "search field");
     assert_eq!(rows[2], border, "bottom rule");
-    // The connected row leads (the daemon's TS rank); its status reads the honest state, and
-    // the record-carried tool count reads `Connected · N tools` (TS) on the notion row.
     let selected = rows
         .iter()
         .find(|row| row.starts_with("\u{203a}"))
@@ -90,8 +83,6 @@ fn renders_the_ts_inline_panel_shape() {
         "status flush right: {selected}"
     );
     assert_eq!(rows.len(), 10, "the fixed frame: {rows:?}");
-    // The user stdio row's detail falls back to its status (no description); the hint
-    // names the accounts step.
     let detail = rows
         .iter()
         .position(|row| row == " Connected")
@@ -106,7 +97,6 @@ fn renders_the_ts_inline_panel_shape() {
         " \u{2191}/\u{2193} navigate \u{b7} Enter manage accounts \u{b7} Esc close",
         "the hint row"
     );
-    // The notion row carries the record's tool count.
     view.handle_key("down", &kb());
     let rows = frame_text(&mut view);
     let selected = rows
@@ -123,8 +113,6 @@ fn renders_the_ts_inline_panel_shape() {
     );
 }
 
-/// The frame never grows with the detail: at 69 catalog rows the window clamps to the viewport's
-/// budget, so the dock cannot overflow the terminal.
 #[test]
 fn the_frame_height_stays_within_the_viewport_budget() {
     let services: Vec<serde_json::Value> = (0..69)
@@ -142,7 +130,6 @@ fn the_frame_height_stays_within_the_viewport_budget() {
     let data = json!({ "connections": [], "services": services });
     let mut view = McpView::from_response(&data, 19);
     let lines = view.render(&theme(), 110, &kb());
-    // search field (3) + window (8) + counter (1) + blank (1) + detail (1) + hint (1).
     assert_eq!(lines.len(), 15, "the dock stays inside its budget");
     assert!(
         lines.iter().any(|line| {
@@ -153,7 +140,6 @@ fn the_frame_height_stays_within_the_viewport_budget() {
         }),
         "the scroll counter renders"
     );
-    // A short viewport drops the detail line instead of the search field: the frame only shrinks.
     let mut view = McpView::from_response(&data, 7);
     let rows = frame_text(&mut view);
     assert_eq!(rows[0], "\u{2500}".repeat(110), "the search field stays");
@@ -162,8 +148,6 @@ fn the_frame_height_stays_within_the_viewport_budget() {
         "the detail line dropped in the short viewport: {rows:?}"
     );
     assert!(rows.len() <= 7, "the short frame stays within budget");
-    // A viewport the search field and hint alone fill renders the skeleton only: no service row, no
-    // scroll indicator, no detail — the empty row window is never raised back to one row.
     let mut view = McpView::from_response(&data, 4);
     let rows = frame_text(&mut view);
     assert!(rows.len() <= 4, "the skeleton owns the frame: {rows:?}");
@@ -175,8 +159,6 @@ fn the_frame_height_stays_within_the_viewport_budget() {
         !rows.iter().any(|row| row.contains("(1/69)")),
         "no scroll indicator in the too-short frame: {rows:?}"
     );
-    // The selected not-connected catalog row's action names the hint (TS `actionText`):
-    // no `Enter select` filler.
     assert_eq!(
         rows.last().map(String::as_str),
         Some(" \u{2191}/\u{2193} navigate \u{b7} Enter connect \u{b7} Esc close"),
@@ -184,8 +166,6 @@ fn the_frame_height_stays_within_the_viewport_budget() {
     );
 }
 
-/// The TS row vocabulary: the pasteable row keeps its honest `Requires setup` status while
-/// the hint names the paste step, and the setup hint is its detail copy.
 #[test]
 fn pasteable_rows_keep_the_honest_status() {
     let mut view = McpView::from_response(&catalog_response(), 19);
@@ -211,8 +191,6 @@ fn pasteable_rows_keep_the_honest_status() {
     );
 }
 
-/// Enter routes by row kind: a pasteable token service opens the paste
-/// flow; every other row runs its login (the re-verify path).
 #[test]
 fn enter_routes_paste_and_connect() {
     let mut view = McpView::from_response(&catalog_response(), 19);
@@ -249,9 +227,6 @@ fn enter_routes_paste_and_connect() {
     );
 }
 
-/// A response with the api-key credential section (the daemon's
-/// `credentials` array: the stored keys the view manages alongside the
-/// connections).
 fn credentials_response() -> serde_json::Value {
     let mut response = catalog_response();
     response["credentials"] = json!([
@@ -260,13 +235,9 @@ fn credentials_response() -> serde_json::Value {
     response
 }
 
-/// The api-key credential rows render alongside the connections: the row
-/// rides after the service cards, carries its honest status, and Enter
-/// routes to the paste-the-key flow.
 #[test]
 fn credential_rows_render_and_route() {
     let mut view = McpView::from_response(&credentials_response(), 19);
-    // The credential row rides after the service cards.
     assert_eq!(view.selected_server(), Some("fixture-echo"));
     for _ in 0..4 {
         view.handle_key("down", &kb());
@@ -285,8 +256,6 @@ fn credential_rows_render_and_route() {
         selected.ends_with("Not configured"),
         "the unconfigured credential row keeps the honest status: {selected}"
     );
-    // A credential row carries no description: the detail line falls back
-    // to its status (TS `secondaryText ?? statusText`).
     assert!(
         rows.iter().any(|row| row == " Not configured"),
         "the detail line: {rows:?}"
@@ -305,8 +274,6 @@ fn credential_rows_render_and_route() {
     );
 }
 
-/// A configured credential row reads `Configured` and its hint names the
-/// replace step (the same prompt replaces the stored key).
 #[test]
 fn a_configured_credential_names_the_replace_step() {
     let mut response = credentials_response();
@@ -333,8 +300,6 @@ fn a_configured_credential_names_the_replace_step() {
     );
 }
 
-/// The credential rows join the search: the identity fields (label, id)
-/// match, and a non-matching query filters them out.
 #[test]
 fn the_credential_rows_join_the_search() {
     let mut view = McpView::from_response(&credentials_response(), 19);
@@ -349,9 +314,6 @@ fn the_credential_rows_join_the_search() {
     assert_eq!(view.selected_server(), None);
 }
 
-/// The TS navigation: arrows clamp at the list's bounds — up at the
-/// first row stays there, down at the last row stays there (never the
-/// wrap-around the port had).
 #[test]
 fn navigation_clamps_at_the_list_bounds() {
     let mut view = McpView::from_response(&catalog_response(), 19);
@@ -373,8 +335,6 @@ fn navigation_clamps_at_the_list_bounds() {
     assert_eq!(view.selected_server(), Some("github"));
 }
 
-/// Escape and Ctrl+C close without selecting; the modal back key (the #2730 auth-panel navigation)
-/// closes from an EMPTY search, and edits the field once the caret sits inside it.
 #[test]
 fn escape_cancels() {
     let mut view = McpView::from_response(&catalog_response(), 19);
@@ -398,12 +358,9 @@ fn escape_cancels() {
     assert_eq!(view.search.value(), "lin");
 }
 
-/// The banded search: identity fields (label, id, aliases) rank before description text; the
-/// subsequence fallback finds tight abbreviations; every query token must match.
 #[test]
 fn search_ranks_identity_fields_before_descriptions() {
     let mut view = McpView::from_response(&catalog_response(), 19);
-    // "github" matches the identity field first.
     for character in "github".chars() {
         view.handle_key(&character.to_string(), &kb());
     }
@@ -416,7 +373,6 @@ fn search_ranks_identity_fields_before_descriptions() {
         selected.starts_with("\u{203a} GitHub"),
         "identity ranks first: {selected} (all: {rows:?})"
     );
-    // The alias band: "linear-app" finds Linear.
     let mut view = McpView::from_response(&catalog_response(), 19);
     for character in "linear-app".chars() {
         view.handle_key(&character.to_string(), &kb());
@@ -426,7 +382,6 @@ fn search_ranks_identity_fields_before_descriptions() {
         rows.iter().any(|row| row.contains("Linear")),
         "alias band: {rows:?}"
     );
-    // Every token must match: "linear github" matches nothing.
     let mut view = McpView::from_response(&catalog_response(), 19);
     for character in "linear github".chars() {
         view.handle_key(&character.to_string(), &kb());
@@ -435,8 +390,6 @@ fn search_ranks_identity_fields_before_descriptions() {
     assert!(rows.iter().any(|row| row == "  No matching services"));
 }
 
-/// The TS scoring bands exactly: prefix ties break on the remaining length, substring ties on the
-/// position, the subsequence fallback carries its run floor and span penalty.
 #[test]
 fn search_scores_match_the_ts_bands() {
     let data = json!({
@@ -463,16 +416,11 @@ fn search_scores_match_the_ts_bands() {
             .find(|row| row.target() == id)
             .expect("row")
     };
-    // The exact band.
     assert_eq!(row_search_score(row("linear"), "linear"), Some(SCORE_EXACT));
-    // The prefix band: "linear" prefixes both; the remaining-length
-    // tiebreak scores the longer label.
     assert_eq!(
         row_search_score(row("linear-support"), "linear"),
         Some(SCORE_PREFIX + 8.0 * 0.01)
     );
-    // The description band only when no identity field matched: a word-start match
-    // there outranks a substring match.
     let github = json!({
         "serviceId": "github", "label": "GitHub", "aliases": [],
         "description": "timelinearity charts"
@@ -482,8 +430,6 @@ fn search_scores_match_the_ts_bands() {
         row_search_score(&McpRow::Service(github), "linear"),
         Some(SCORE_DESCRIPTION_SUBSTRING + 4.0 * 0.01)
     );
-    // The subsequence fallback with its run floor: "crdb"-style abbreviations match,
-    // scattered matches do not.
     let cockroach = json!({
         "serviceId": "cockroachdb", "label": "CockroachDB", "aliases": [],
         "description": "the SQL database"
@@ -497,7 +443,6 @@ fn search_scores_match_the_ts_bands() {
         None,
         "the scattered match is rejected"
     );
-    // The sum: a two-token query sums each token's best field score.
     let notion = json!({
         "serviceId": "notion", "label": "Notion", "aliases": [],
         "description": "Notion workflows."
@@ -509,8 +454,6 @@ fn search_scores_match_the_ts_bands() {
     );
 }
 
-/// The empty roster and the no-match row keep the TS messages, each
-/// with its blank row above the hint.
 #[test]
 fn the_empty_roster_renders_the_empty_message() {
     let mut view = McpView::from_response(&json!({}), 19);
@@ -525,7 +468,6 @@ fn the_empty_roster_renders_the_empty_message() {
         " \u{2191}/\u{2193} navigate \u{b7} Esc close",
         "no action filler in the hint (TS)"
     );
-    // A query with no matches.
     let mut view = McpView::from_response(&catalog_response(), 19);
     for character in "zzz".chars() {
         view.handle_key(&character.to_string(), &kb());
@@ -538,8 +480,6 @@ fn the_empty_roster_renders_the_empty_message() {
     );
 }
 
-/// A query change resets the selection to the first row (TS `filterServices`), typing
-/// filters to the surviving rows, and the bracketed paste edits the search field too.
 #[test]
 fn typing_filters_by_label_and_alias() {
     let mut view = McpView::from_response(&catalog_response(), 19);
@@ -571,28 +511,18 @@ fn typing_filters_by_label_and_alias() {
     );
 }
 
-/// TS string operations run on UTF-16 code units: a surrogate pair is TWO units to the
-/// subsequence walk, and the substring tiebreak measures unit positions. The emoji query
-/// ranks exactly like the TS picker (the review finding).
 #[test]
 fn scoring_measures_utf16_units_like_ts() {
-    // The prefix tiebreak: the rest after the emoji prefix is one more emoji — TWO
-    // UTF-16 units, not one char (TS `.length`).
     assert_eq!(
         identity_match_score("\u{1f600}\u{1f600}", "\u{1f600}"),
         Some(SCORE_PREFIX + 2.0 * 0.01),
         "the prefix remainder counts UTF-16 units"
     );
-    // The substring tiebreak: inside "xy" (a word the emoji split keeps whole) the token
-    // "y" is NOT a word start, so the substring position after the two-unit emoji is 3 —
-    // a UTF-16 unit index, not the byte offset 6.
     assert_eq!(
         identity_match_score("\u{1f600}xy", "y"),
         Some(SCORE_SUBSTRING + 3.0 * 0.01),
         "the substring position is a UTF-16 unit index"
     );
-    // The subsequence walk matches surrogate halves like TS: the query "\u{1f600}a" (3 units) is a
-    // subsequence of "\u{1f600}x a" (5 units) with the emoji's two consecutive units as a run.
     let haystack: Vec<u16> = "\u{1f600}x a".encode_utf16().collect();
     let token: Vec<u16> = "\u{1f600}a".encode_utf16().collect();
     assert_eq!(
@@ -602,8 +532,6 @@ fn scoring_measures_utf16_units_like_ts() {
     );
 }
 
-/// A viewport too short for the empty state's message and its blank row keeps the
-/// skeleton alone (the frame never draws past its viewport; the review finding).
 #[test]
 fn the_empty_state_needs_its_window_budget() {
     let data = json!({ "connections": [], "services": [] });
@@ -614,7 +542,6 @@ fn the_empty_state_needs_its_window_budget() {
         !rows.iter().any(|row| row.contains("No external services")),
         "the message stays behind its budget: {rows:?}"
     );
-    // Once the viewport budgets the two rows, the message rides.
     let mut view = McpView::from_response(&data, 6);
     let rows = frame_text(&mut view);
     assert!(
@@ -624,13 +551,9 @@ fn the_empty_state_needs_its_window_budget() {
     assert!(rows.len() <= 6, "the empty frame fits: {rows:?}");
 }
 
-/// A narrow row keeps a SHORTENED trailing status (TS `getInlineTrailing`: the cluster reduces from
-/// the front, then truncates with the ellipsis) instead of dropping it (the review finding).
 #[test]
 fn narrow_rows_shorten_the_trailing_status() {
     let theme = theme();
-    // Width 24: the trailing budget is 17, so the 19-wide status SHORTENS with the
-    // ellipsis instead of dropping off the row.
     let row = trailing_menu_row(
         &theme,
         24,
@@ -657,8 +580,6 @@ fn narrow_rows_shorten_the_trailing_status() {
     );
 }
 
-/// A prefill from a typed partial (`/mcp lin` + Tab or `/plugins lin`) filters the view,
-/// the caret at the partial's end so typing extends it.
 #[test]
 fn set_search_filters_to_the_typed_partial() {
     let mut view = McpView::from_response(&catalog_response(), 19);

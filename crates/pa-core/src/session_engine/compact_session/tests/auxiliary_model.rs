@@ -1,9 +1,5 @@
-//! Compact-session tests, the auxiliary-model routing family: the
-//! equal-selector and unusable-selector arms, over an aux context that
-//! pins one `auxiliaryModel` selector.
 use super::*;
 
-/// An aux context whose settings pin one `auxiliaryModel` selector.
 fn aux_context(
     dir: &std::path::Path,
     selector: Option<&str>,
@@ -22,8 +18,6 @@ fn aux_context(
     }
 }
 
-/// A selector equal to the session model keeps the session model (the
-/// faux factory records the model).
 #[tokio::test]
 async fn compaction_auxiliary_selector_equal_to_the_session_model_runs_on_the_session_model() {
     let registration = faux_registration();
@@ -71,8 +65,6 @@ async fn compaction_auxiliary_selector_equal_to_the_session_model_runs_on_the_se
     registration.unregister();
 }
 
-/// A selector that resolves to no model (unusable) falls back to the
-/// session model with a warning: the compaction still runs.
 #[tokio::test]
 async fn compaction_auxiliary_selector_unusable_falls_back_to_the_session_model() {
     let registration = faux_registration();

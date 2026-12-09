@@ -1,6 +1,3 @@
-//! Startup and child wiring: kernel process spawn, python resolution, stderr
-//! capture, and readiness handshake.
-
 use super::{
     anyhow, live_kernels, lock, oneshot, orphan_journal, parse_event, Arc, AsyncReadExt, BufReader,
     ChildHandle, Duration, ExitInfo, HashMap, Inner, KernelShutdownOptions, KernelStartOptions,
@@ -10,13 +7,10 @@ use super::{
 };
 
 impl Inner {
-    /// True when a teardown (or newer start) superseded the start that
-    /// captured `generation`.
     pub(crate) fn start_stale(&self, generation: u64) -> bool {
         lock(&self.guarded).lifecycle.generation() != generation
     }
 
-    /// Child stderr tail for error messages: at most the last 1024 chars.
     fn stderr_tail(&self, limit: usize) -> String {
         let stderr = lock(&self.guarded).kernel_stderr.clone();
         let chars: Vec<char> = stderr.chars().collect();
@@ -24,7 +18,6 @@ impl Inner {
         chars[start..].iter().collect()
     }
 
-    /// Append raw kernel stderr text to the diagnostics tail (last 8 KiB).
     fn append_kernel_stderr_text(&self, text: &str) {
         let mut g = lock(&self.guarded);
         g.kernel_stderr.push_str(text);
@@ -35,7 +28,6 @@ impl Inner {
         }
     }
 
-    /// Append one `[kernel]`-prefixed diagnostic line.
     pub(crate) fn append_diagnostic(&self, message: &str) {
         let line = if message.ends_with('\n') {
             format!("[kernel] {message}")
@@ -45,8 +37,6 @@ impl Inner {
         self.append_kernel_stderr_text(&line);
     }
 
-    /// Open (and rotate when oversized) the kernel stderr log. The write budget is the file's
-    /// remaining capacity.
     fn open_stderr_log(&self) -> Option<Arc<Mutex<StderrLog>>> {
         let path = self.options.stderr_log_path.as_ref()?;
         match self.open_stderr_log_at(path) {
@@ -60,15 +50,11 @@ impl Inner {
 
     fn open_stderr_log_at(&self, path: &std::path::Path) -> anyhow::Result<Arc<Mutex<StderrLog>>> {
         if let Some(parent) = path.parent() {
-            // Owner-only directory, matching the other private session
-            // artifacts the kernel manager creates.
             crate::platform::perms::create_dir_all_private(parent)?;
         }
         let mut size = path.metadata().map_or(0, |m| m.len());
         if size > MAX_KERNEL_STDERR_LOG_BYTES {
             let old = path.with_extension("log.old");
-            // Tighten before the move: a renamed log keeps its mode, and the
-            // rotated file holds the exception payloads worth protecting.
             if let Err(error) = crate::platform::perms::restrict_file(path) {
                 self.append_diagnostic(&format!("cannot rotate kernel stderr log: {error}"));
             } else {
@@ -76,7 +62,6 @@ impl Inner {
                 match std::fs::rename(path, &old) {
                     Ok(()) => size = 0,
                     Err(error) => {
-                        // A failed rotation must not cost the log: keep appending.
                         self.append_diagnostic(&format!(
                             "cannot rotate kernel stderr log: {error}"
                         ));
@@ -86,10 +71,8 @@ impl Inner {
         }
         let mut options = std::fs::OpenOptions::new();
         options.create(true).append(true);
-        // Owner-only file bits on create; kernel stderr can carry exception payloads.
         crate::platform::perms::set_private_mode(&mut options);
         let file = options.open(path)?;
-        // Exact bits despite the umask; tightens a pre-existing loose log.
         crate::platform::perms::restrict_open_file(&file)?;
         Ok(Arc::new(Mutex::new(StderrLog {
             file,
@@ -97,8 +80,6 @@ impl Inner {
         })))
     }
 
-    /// The Python interpreter this kernel runs on: the explicit option when
-    /// present, else the auto-bootstrapped kernel venv.
     async fn resolve_python(
         self: &Arc<Self>,
         options: &KernelStartOptions,
@@ -175,15 +156,12 @@ impl Inner {
         self: &Arc<Self>,
         options: &KernelStartOptions,
     ) -> anyhow::Result<()> {
-        // Tracked from the moment startup begins so cleanup can dispose a
-        // kernel that is still booting.
         live_kernels::add(self);
 
         let python = match self.resolve_python(options).await {
             Ok(python) => python,
             Err(error) => {
                 if self.start_stale(self.current_generation()) {
-                    // Never touch a newer start's state.
                     return Err(error);
                 }
                 live_kernels::remove(self);
@@ -206,14 +184,10 @@ impl Inner {
         let env = kernel_spawn_env(&self.options.env);
         let mut command = tokio::process::Command::new(&python);
         command
-            // `-m` otherwise prepends the project cwd to sys.path, allowing
-            // a repository's `rlm` to run before a prompt.
             .args(["-P", "-s", "-m", "rlm.repl"])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        // Hidden window on Windows (TS `spawnHidden`); the kernel stays in
-        // this process's group - its lifecycle is supervised directly.
         crate::platform::process::set_no_window(command.as_std_mut());
         if let Some(cwd) = &cwd {
             command.current_dir(cwd);
@@ -222,9 +196,6 @@ impl Inner {
         let child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
-                // Fail a pending start promptly instead of riding out the ready timeout. The
-                // interpreter itself failed to launch, so the memoized runtime-ready result
-                // is stale.
                 crate::kernel::bootstrap::invalidate_runtime_probe_cache();
                 self.append_diagnostic(&format!("spawn error: {error}"));
                 lock(&self.guarded).lifecycle.transition(Lifecycle::Defunct);
@@ -248,15 +219,10 @@ impl Inner {
             Ok(protocol) => protocol,
             Err(error) => {
                 if self.start_stale(generation) {
-                    // Never tear down a newer start's kernel.
                     return Err(error);
                 }
-                // The child died or never reached ready, so the memoized runtime-ready
-                // result is stale: drop it and let a startup retry re-probe.
                 crate::kernel::bootstrap::invalidate_runtime_probe_cache();
                 let can_retry_startup = !lock(&self.guarded).lifecycle.is_shut_down();
-                // Only the call that performed the cleanup may resurrect to
-                // idle; a concurrent kill()/teardown owns the state otherwise.
                 let performed = self
                     .perform_shutdown(KernelShutdownOptions::default())
                     .await;
@@ -281,8 +247,6 @@ impl Inner {
             return Err(anyhow!("{startup_error}"));
         }
         if protocol != REPL_PROTOCOL_VERSION as i64 {
-            // A stale runtime passed a memoized probe's key but speaks the
-            // wrong protocol: the memo is stale, so a retry re-probes.
             crate::kernel::bootstrap::invalidate_runtime_probe_cache();
             return Err(anyhow!(
                 "Kernel runtime speaks protocol {protocol}, expected {REPL_PROTOCOL_VERSION}. \
@@ -305,8 +269,6 @@ impl Inner {
                 return Err(anyhow!("Kernel was disposed during startup"));
             }
             g.lifecycle.transition(Lifecycle::Running);
-            // The freshness memo describes the namespace of the kernel that committed it: a freshly
-            // started kernel has no committed description yet.
             g.capture_freshness = None;
             g.freshness_epoch += 1;
         }
@@ -317,8 +279,6 @@ impl Inner {
         lock(&self.guarded).lifecycle.generation()
     }
 
-    /// Wire the spawned child: protocol reader, stderr tail + log, and the
-    /// exit watcher that settles the manager when the process dies.
     fn wire_child(self: &Arc<Self>, mut child: tokio::process::Child, generation: u64) {
         let pid = child.id().map_or(-1, |p| p as i32);
         let stdin = child.stdin.take();
@@ -333,14 +293,10 @@ impl Inner {
         });
 
         if let Some(stdout) = stdout {
-            // Weak,: the readers stay blocked on the child's pipes, so a strong handle would
-            // outlive every manager clone (#232: a dropped session leaked its live kernel).
             let inner = Arc::downgrade(self);
             let stdin_for_error = stdin;
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stdout);
-                // A poisoned child's residue must not grow the buffer again before the protocol
-                // repair kills it: keep draining the pipe and discard.
                 let mut poisoned = false;
                 let mut buffered: Vec<u8> = Vec::new();
                 let mut chunk = vec![0u8; 64 * 1024];
@@ -351,8 +307,6 @@ impl Inner {
                             if poisoned {
                                 continue;
                             }
-                            // `buffered` keeps only the newline-free tail of earlier reads, so only
-                            // the new bytes can hold a newline.
                             let mut scan_from = buffered.len();
                             buffered.extend_from_slice(&chunk[..n]);
                             if buffered.len() > MAX_PROTOCOL_LINE_BYTES {
@@ -369,24 +323,17 @@ impl Inner {
                                 );
                                 continue;
                             }
-                            // Consume by offset and drain the prefix once per read: per-frame
-                            // drains would shift the tail each iteration (quadratic copying).
                             let mut consumed = 0;
                             while let Some(rel) =
                                 buffered[scan_from..].iter().position(|&b| b == b'\n')
                             {
                                 let end = scan_from + rel;
-                                // An invalid-UTF-8 stream ends the reader, like
-                                // read_line's decode error did before.
                                 let Ok(trimmed) = std::str::from_utf8(&buffered[consumed..end])
                                 else {
                                     return;
                                 };
                                 consumed = end + 1;
                                 scan_from = consumed;
-                                // Large blank protocol lines are normally ASCII. Strip their
-                                // bytes before Unicode trimming, retaining the Unicode fallback
-                                // without decoding every byte of a multi-MiB ASCII padding line.
                                 if trimmed.trim_ascii().trim().is_empty() {
                                     continue;
                                 }
@@ -409,19 +356,13 @@ impl Inner {
         }
 
         if let Some(stderr) = stderr {
-            // Weak like the stdout reader (same drop semantics), upgraded
-            // per chunk; the log file drains to EOF regardless.
             let inner = Arc::downgrade(self);
             let log = self.open_stderr_log();
-            // Keep the host-side handle so teardown drops its reference; the
-            // reader task's handle closes the file when the stream ends.
             (*lock(&self.stderr_log)).clone_from(&log);
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stderr);
                 let mut pending: Vec<u8> = Vec::new();
                 let mut buffer = [0u8; 4096];
-                // Incremental UTF-8 decoding: a chunk boundary can split a
-                // multi-byte character, so only complete sequences surface.
                 let decode = |pending: &mut Vec<u8>| {
                     let text = String::from_utf8_lossy(pending);
                     let decoded = text.into_owned();
@@ -459,16 +400,12 @@ impl Inner {
                     if !pending.is_empty() {
                         inner.append_kernel_stderr_text(&decode(&mut pending));
                     }
-                    // Both the natural EOF and the kill path end here; the ready
-                    // handshake waits on this notification for the final tail.
                     inner.stderr_closed_flag.store(true, Ordering::SeqCst);
                     inner.stderr_closed.notify_waiters();
                 }
             });
         }
 
-        // Weak like the readers: the watcher stays blocked on the child's exit for the kernel's
-        // whole life.
         let inner = Arc::downgrade(self);
         tokio::spawn(async move {
             let exit = match child.wait().await {
@@ -491,8 +428,6 @@ impl Inner {
             if inner.start_stale(generation) {
                 return;
             }
-            // append_diagnostic re-locks `guarded`, so it must run OUTSIDE
-            // this lock scope (a std Mutex is not reentrant).
             let (was_live, owned_elsewhere) = {
                 let mut g = lock(&inner.guarded);
                 // An in-flight graceful shutdown() owns this exit: it runs cleanup itself.
@@ -529,8 +464,6 @@ impl Inner {
         });
     }
 
-    /// The protocol handshake: the runtime's `ready` frame, the child dying
-    /// first, or the 30-second ceiling — whichever comes first.
     async fn wait_for_ready(
         &self,
         ready_rx: oneshot::Receiver<anyhow::Result<i64>>,
@@ -550,14 +483,11 @@ impl Inner {
                     match ready {
                         Ok(Ok(value)) => protocol = Some(value),
                         Ok(Err(error)) => return Err(error),
-                        // Dropped only by teardown, which resolves the wait itself.
                         Err(_) => return Err(anyhow!("Kernel ready state is missing")),
                     }
                 }
                 _ = exit_rx.changed() => {
                     if exit_rx.borrow().is_some() {
-                        // Final stderr chunks can still be in flight; wait for
-                        // the drained pipe (the ready deadline still bounds it).
                         let stderr_drain = async {
                             loop {
                                 if self.stderr_closed_flag.load(Ordering::SeqCst) {
@@ -585,11 +515,7 @@ impl Inner {
     }
 }
 
-/// The kernel child's env (TS repl-manager.ts:374-385): the worker env plus
-/// the provisioner's env, with UTF-8 mode forced on Windows (`CPython` must
-/// read UTF-8 regardless of the active legacy code page, overriding any
-/// provisioner-provided `PYTHONUTF8`) and the owner pid the runtime journals
-/// its process groups under.
+// CPython must read UTF-8 regardless of the active Windows legacy code page.
 fn kernel_spawn_env(
     options_env: &HashMap<String, String>,
 ) -> HashMap<std::ffi::OsString, std::ffi::OsString> {

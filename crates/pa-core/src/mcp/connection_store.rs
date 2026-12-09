@@ -1,8 +1,3 @@
-//! Durable MCP connection records. Tokens never live here. The record endpoint is
-//! the ENDPOINT PIN: an installed connection keeps its approved endpoint even if the
-//! catalog URL later changes. Writes are locked read-modify-write (lockfile + atomic
-//! temp-file rename at mode 0600).
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -11,32 +6,23 @@ use serde::{Deserialize, Serialize};
 
 use crate::settings::storage::{atomic_write_with, AtomicWriteOptions};
 
-/// The connections file version.
 const FILE_VERSION: u8 = 1;
-/// One connection's verified state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpConnectionRecord {
-    /// Auth key suffix (`mcp:<connectionId>`) and the kernel dispatch id.
     pub connection_id: String,
-    /// Catalog service id; deliberately distinct from the connectionId
-    /// (`acme-2` aliases keep their parent's service id).
     pub service_id: String,
-    /// Endpoint the record's verification ran against (the pin).
     pub endpoint: String,
     pub label: String,
     pub status: McpConnectionStatus,
     pub created_at: u64,
     pub updated_at: u64,
-    /// Epoch ms of the last successful handshake + tools/list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_count: Option<usize>,
-    /// Fixed, safe failure category (never URLs or server-controlled text).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
-    /// Opaque one-time ownership nonce for a pending login attempt.
     #[serde(rename = "attemptId", default, skip_serializing_if = "Option::is_none")]
     pub attempt_id: Option<String>,
 }
@@ -59,7 +45,6 @@ impl McpConnectionStatus {
     }
 }
 
-/// The connections file: `{ "version": 1, "connections": { id: record } }`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ConnectionsFile {
@@ -68,8 +53,6 @@ struct ConnectionsFile {
     connections: HashMap<String, McpConnectionRecord>,
 }
 
-/// Durable connection-record store. One instance per process is fine: every mutating op re-reads
-/// the latest on-disk state under the lockfile.
 #[derive(Debug)]
 pub struct McpConnectionStore {
     path: PathBuf,
@@ -83,8 +66,6 @@ fn now_ms() -> u64 {
         .unwrap_or_default()
 }
 
-/// Keep only structurally valid records on load: a corrupt or partial entry
-/// is dropped, never served (matching the TS `sanitizeRecord`).
 fn record_valid(record: &McpConnectionRecord) -> bool {
     !record.connection_id.is_empty()
         && !record.service_id.is_empty()
@@ -95,8 +76,6 @@ fn record_valid(record: &McpConnectionRecord) -> bool {
 }
 
 impl McpConnectionStore {
-    /// Open the store at `<agent-dir>/mcp-connections.json` and load the
-    /// latest records from disk. A missing file is an empty store.
     pub fn open(path: impl Into<PathBuf>) -> Self {
         let mut store = Self {
             path: path.into(),
@@ -106,7 +85,6 @@ impl McpConnectionStore {
         store
     }
 
-    /// In-memory store (tests, embedded hosts).
     pub fn in_memory() -> Self {
         Self {
             path: PathBuf::new(),
@@ -114,7 +92,6 @@ impl McpConnectionStore {
         }
     }
 
-    /// Re-read the latest on-disk state (another process may have written).
     pub fn load(&mut self) {
         if self.path.as_os_str().is_empty() {
             return;
@@ -122,20 +99,16 @@ impl McpConnectionStore {
         self.records = read_records(&self.path);
     }
 
-    /// All records, sorted by connectionId (deterministic order).
     pub fn records(&self) -> Vec<McpConnectionRecord> {
         let mut records: Vec<McpConnectionRecord> = self.records.values().cloned().collect();
         records.sort_by(|a, b| a.connection_id.cmp(&b.connection_id));
         records
     }
 
-    /// One record by connectionId.
     pub fn get(&self, connection_id: &str) -> Option<&McpConnectionRecord> {
         self.records.get(connection_id)
     }
 
-    /// Insert or update one record (locked read-modify-write: the on-disk state wins
-    /// for every OTHER id first).
     #[cfg(test)]
     pub(crate) fn upsert(&mut self, record: &McpConnectionRecord) -> Result<(), anyhow::Error> {
         self.with_disk_state(|records| {
@@ -143,9 +116,6 @@ impl McpConnectionStore {
         })
     }
 
-    /// Insert or update one record only when `should_commit` holds under the
-    /// connection-store lock, so a superseded or disconnected login never
-    /// resurrects a removed connection record.
     pub(crate) fn upsert_if(
         &mut self,
         record: &McpConnectionRecord,
@@ -176,15 +146,12 @@ impl McpConnectionStore {
         Ok(true)
     }
 
-    /// Remove one record entirely (disconnect keeps nothing behind).
     pub fn remove(&mut self, connection_id: &str) -> Result<(), anyhow::Error> {
         self.with_disk_state(|records| {
             records.remove(connection_id);
         })
     }
 
-    /// Apply one verification outcome under the shared guard: a stale probe never marks a newer
-    /// grant or a logged-out connection verified — the result is discarded.
     pub fn apply_verify_result(
         &mut self,
         record: &McpConnectionRecord,
@@ -192,25 +159,20 @@ impl McpConnectionStore {
     ) -> Result<bool, anyhow::Error> {
         let connection_id = record.connection_id.clone();
         let mut committed = false;
-        self.with_disk_state(|records| {
-            match records.get(&connection_id) {
-                None if still_current => {
-                    // A fresh install creates the record.
-                    records.insert(connection_id.clone(), record.clone());
-                    committed = true;
-                }
-                Some(existing) if existing.attempt_id.is_none() && still_current => {
-                    records.insert(connection_id.clone(), record.clone());
-                    committed = true;
-                }
-                _ => {}
+        self.with_disk_state(|records| match records.get(&connection_id) {
+            None if still_current => {
+                records.insert(connection_id.clone(), record.clone());
+                committed = true;
             }
+            Some(existing) if existing.attempt_id.is_none() && still_current => {
+                records.insert(connection_id.clone(), record.clone());
+                committed = true;
+            }
+            _ => {}
         })?;
         Ok(committed)
     }
 
-    /// Locked read-modify-write: reload the disk state, apply the change,
-    /// write back atomically. In-memory stores just mutate.
     fn with_disk_state(
         &mut self,
         change: impl FnOnce(&mut HashMap<String, McpConnectionRecord>),
@@ -233,7 +195,6 @@ impl McpConnectionStore {
     }
 }
 
-/// Read and sanitize the file's records (missing file = empty).
 fn read_records(path: &Path) -> HashMap<String, McpConnectionRecord> {
     let Ok(content) = std::fs::read_to_string(path) else {
         return HashMap::new();
@@ -253,7 +214,6 @@ fn read_records(path: &Path) -> HashMap<String, McpConnectionRecord> {
     records
 }
 
-/// Write the file atomically (temp + rename, mode 0600).
 fn write_records(
     path: &Path,
     records: &HashMap<String, McpConnectionRecord>,
@@ -272,7 +232,6 @@ fn write_records(
     Ok(())
 }
 
-/// A fresh pending record for one connection (verification fills the rest).
 pub fn new_pending_record(
     connection_id: &str,
     service_id: &str,
@@ -299,8 +258,6 @@ pub fn new_pending_record(
 mod tests {
     use super::*;
 
-    /// Per-call-site served-path oracle: the registry write goes through the real
-    /// `write_records` writer and takes exactly one fsync branch.
     #[test]
     fn registry_write_takes_exactly_one_fsync() {
         let dir = tempfile::tempdir().unwrap();

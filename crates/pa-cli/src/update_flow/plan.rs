@@ -1,7 +1,3 @@
-//! The update plan: decide update vs rollback vs skip before any FSM
-//! state runs, with the TS refusal messages kept verbatim so the CLI
-//! surfaces the same text.
-
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -16,37 +12,29 @@ use pa_core::update::version::{
     resolve_update_channel, UpdateChannel,
 };
 
-/// The manifest fetch timeout.
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// One update decision.
 pub enum UpdatePlan {
-    /// Download and stage the candidate; the coordinator (the new binary) runs the rest of the FSM.
     Update {
         version: String,
         archive_url: String,
         archive_sha256: String,
-        /// The base URL the manifest came from (staged as `.install-source`).
         base_url: String,
     },
-    /// The manual/direct install (`--archive`): the payload is already staged
-    /// with the version probed from the binary; nothing is downloaded.
     Direct {
         version: String,
         candidate_dir: PathBuf,
     },
-    /// Boot the previous release back (the coordinator IS the previous binary; the normal FSM swaps
-    /// the launcher back).
     Rollback {
         version: String,
         coordinator_exe: PathBuf,
         candidate_dir: PathBuf,
     },
-    /// Nothing to do; the status terminal is `Skipped` with the reason.
-    Skipped { reason: String },
+    Skipped {
+        reason: String,
+    },
 }
 
-/// The download base URL: the env override, then the installation's source.
 fn download_base_url(override_url: Option<&str>, install_source: &str) -> String {
     override_url
         .map(str::trim)
@@ -56,20 +44,11 @@ fn download_base_url(override_url: Option<&str>, install_source: &str) -> String
         .to_string()
 }
 
-/// The update baseline: the release the RUNNING binary occupies — never a
-/// launcher that can point elsewhere — and the directory's version must equal
-/// the version this binary itself reports: the updater never plans "from" a
-/// version its binary does not report.
 fn running_release_anchor() -> Result<RunningRelease> {
     let executable = std::env::current_exe().context("resolve the running executable")?;
     running_release(&executable)
 }
 
-/// Plan one update run (same refusals and messages as TS, plus the Rust
-/// flow's staging facts; the baseline anchors on the running binary's
-/// release directory, stricter than TS's launcher read — an inconsistent
-/// installation is refused before any candidate is selected).
-///
 /// # Errors
 /// Returns an error when the installation is damaged, a rollback has no valid
 /// previous release, the manifest cannot be fetched, or no verified archive is
@@ -83,8 +62,6 @@ pub async fn plan(
 ) -> Result<UpdatePlan> {
     let active = read_installation(install_root, CURRENT_LAUNCHER);
     let previous_installation = read_installation(install_root, "previous").ok();
-    // The active launcher's metadata wins; a damaged active link falls back
-    // to `previous` (TS `readNativeInstallation(root) ?? ...(root, "previous")`).
     let installation = match (&active, &previous_installation) {
         (Ok(installation), _) => installation,
         (Err(_), Some(previous)) => previous,
@@ -101,7 +78,6 @@ pub async fn plan(
         if previous.executable() == installation.executable() {
             anyhow::bail!("No valid previous compiled release is available.");
         }
-        // The TS rollback probes the previous executable before planning.
         super::swap::validate_candidate(previous.executable(), previous.version())
             .await
             .map_err(|_| {
@@ -113,14 +89,9 @@ pub async fn plan(
             candidate_dir: previous.target.release_dir.clone(),
         });
     }
-    // The baseline anchor: the running binary's release. The active launcher must
-    // name the same release (a launcher pointing elsewhere selected an obsolete
-    // train over newer code).
     let running = running_release_anchor().map_err(|error| {
         anyhow!("This binary does not run from a managed release directory: {error:#}. Update from a binary installed by the Prime Agent installer.")
     })?;
-    // The directory's version and the binary's own report must agree:
-    // a release directory named around a binary it lacks is inconsistent.
     let reported = crate::config::version();
     if running.version != reported {
         anyhow::bail!(
@@ -159,8 +130,6 @@ pub async fn plan(
                 .to_string(),
         });
     }
-    // A tagged build is a train that was never promoted: a tagged install over
-    // newer code is the obsolete-train incident (`--force` overrides).
     let effective_channel =
         channel.unwrap_or_else(|| resolve_update_channel(running.version.as_str(), None));
     if !force && effective_channel == UpdateChannel::Stable && has_prerelease_tag(&release.version)
@@ -194,8 +163,6 @@ pub async fn plan(
             current_platform_alias()
         )
     })?;
-    // Channel manifests carry a basename; immutable assets and checksums
-    // live under releases/v<version>, just as the shipped TS installer reads.
     let archive_url = format!("{base_url}/releases/v{}/{}", release.version, artifact.file);
     let archive_sha256 = artifact.sha256.clone();
     Ok(UpdatePlan::Update {

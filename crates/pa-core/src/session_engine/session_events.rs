@@ -1,15 +1,8 @@
-//! The TS `session_event` wire shape of one agent-loop event: one
-//! serializer, one source of truth (shared by the json print stream's
-//! per-line events and the RPC mode's forwarded session events).
-
 use pa_agent::stream::AssistantMessageEvent;
 use pa_agent::types::AgentEvent;
 
 use super::provider_adapter::json_round_trip;
 
-/// The wire shape of one streaming delta (the TS `AssistantMessageEvent` as the daemon
-/// wire carries it: `partial` dropped — the event's `message` field already carries it).
-/// Terminal `start`/`done`/`error` events never ride a `message_update`, so they map to `None`.
 #[must_use]
 pub fn assistant_message_event_json(event: &AssistantMessageEvent) -> Option<serde_json::Value> {
     use pa_agent::stream::AssistantMessageEvent as StreamEvent;
@@ -76,8 +69,6 @@ pub fn assistant_message_event_json(event: &AssistantMessageEvent) -> Option<ser
             tool_call,
             ..
         } => {
-            // The TS tool-call block carries its `type: "toolCall"` tag in
-            // the event payload.
             let mut value = serde_json::json!({
                 "type": "toolCall",
                 "id": tool_call.id,
@@ -99,8 +90,6 @@ pub fn assistant_message_event_json(event: &AssistantMessageEvent) -> Option<ser
     })
 }
 
-/// The thinking text of one partial message block (the loop's thinking-end event drops
-/// the content; the partial still carries the accumulated text).
 fn thinking_block_text(
     partial: &pa_agent::types::AssistantMessage,
     content_index: usize,
@@ -115,7 +104,6 @@ fn thinking_block_text(
         .unwrap_or_default()
 }
 
-/// Serialize one loop event to the TS `session_event` wire shape.
 pub fn agent_event_json(event: &AgentEvent) -> Option<serde_json::Value> {
     fn message_value(value: &pa_agent::types::AgentMessage) -> serde_json::Value {
         serde_json::to_value(value).unwrap_or(serde_json::Value::Null)
@@ -150,8 +138,6 @@ pub fn agent_event_json(event: &AgentEvent) -> Option<serde_json::Value> {
             message,
             assistant_message_event,
         } => {
-            // The TS wire carries the slimmed delta event (the daemon drops
-            // the nested `partial` copy; `message` already carries it).
             let delta = assistant_message_event_json(assistant_message_event)?;
             serde_json::json!({
                 "type": "message_update",
@@ -219,7 +205,6 @@ mod tests {
         AgentEvent, AgentMessage, AssistantContent, AssistantMessage, TextContent, ToolCall, Usage,
     };
 
-    /// A minimal partial assistant message (the faux wire fields).
     fn partial(content: Vec<AssistantContent>) -> AssistantMessage {
         AssistantMessage {
             content,
@@ -278,8 +263,6 @@ mod tests {
         }
     }
 
-    /// `tool_execution_end` carries the tool's error flag, as the TS agent loop emits it
-    /// (`{ type, toolCallId, toolName, result, isError }`).
     #[test]
     fn tool_execution_end_json_carries_the_error_flag() {
         use pa_agent::types::AgentToolResult;
@@ -428,7 +411,6 @@ mod tests {
                 "wire shape of {event:?}"
             );
         }
-        // Terminal events never ride a message_update.
         assert!(assistant_message_event_json(&AssistantMessageEvent::Start {
             partial: message.clone(),
         })

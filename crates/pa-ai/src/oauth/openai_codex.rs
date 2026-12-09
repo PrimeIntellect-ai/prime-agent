@@ -1,8 +1,3 @@
-//! The `ChatGPT` (Codex Subscription) OAuth flow: the PKCE request, the
-//! localhost callback server raced against the manual paste, the token
-//! exchange, and the refresh. Cancellation is cooperative: the surface
-//! marks a shared flag on exit; the flow checks it between poll steps.
-
 use std::fmt::Write as _;
 use std::future::Future;
 use std::pin::Pin;
@@ -19,17 +14,13 @@ use super::CodexHttp;
 pub const OPENAI_CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const AUTHORIZE_URL: &str = "https://auth.openai.com/oauth/authorize";
 const TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
-/// The registered redirect: the callback server's own address.
 const REDIRECT_URI: &str = "http://localhost:1455/auth/callback";
 const SCOPE: &str = "openid profile email offline_access";
 pub const DEFAULT_ORIGINATOR: &str = "pi";
 pub const DEFAULT_TOKEN_TIMEOUT_MS: u64 = 30_000;
-/// The refresh runs under the auth storage's file lock, which a peer declares stale after 10
-/// seconds; the request must fit inside that window.
 pub const REFRESH_TIMEOUT_MS: u64 = 8_000;
 const AUTH_INSTRUCTIONS: &str = "A browser window should open. Complete login to finish.";
 const PROMPT_MESSAGE: &str = "Paste the authorization code (or full redirect URL):";
-/// The cancel error the driving surface maps to the silent cancelled outcome.
 pub const LOGIN_CANCELLED: &str = "Login cancelled";
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -37,23 +28,14 @@ const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(250);
 pub struct OAuthCredentials {
     pub access: String,
     pub refresh: String,
-    /// Wall-clock epoch milliseconds.
     pub expires: i64,
     pub account_id: String,
 }
 
-/// The login's UI surface: present the authorization URL, take the
-/// manual paste racing the browser callback, and the fallback prompt.
 pub trait CodexLoginUi: Send + Sync {
     fn on_auth(&self, url: &str, instructions: &str);
-    /// The paste racing the browser callback; resolving `None` cancels
-    /// the login.
     fn on_manual_code_input(&self) -> Option<Pin<Box<dyn Future<Output = Option<String>> + Send>>>;
-    /// The fallback prompt when neither the callback nor the paste
-    /// produced a code; resolving `None` cancels the login.
     fn on_prompt(&self, message: &str) -> Pin<Box<dyn Future<Output = Option<String>> + Send>>;
-    /// `true` once the pane that mounted the login exited: a task abort
-    /// cannot reach a started blocking body, so the pane marks this.
     fn is_cancelled(&self) -> bool {
         false
     }
@@ -95,7 +77,6 @@ pub async fn login_openai_codex(
         })
     }
     .await;
-    // The TS flow's `finally { server.close() }`: every return leaves the registered port free.
     callback.shutdown().await;
     result
 }
@@ -154,7 +135,6 @@ async fn wait_for_code(
     };
     let code: Option<String> = match raced {
         CallbackOutcome::Code(Some(code)) => Some(code),
-        // A settled-empty wait (a bind failure leaves the dead server).
         CallbackOutcome::Code(None) => {
             if manual_available {
                 match answer_or_cancelled(ui, manual_answer).await {
@@ -176,8 +156,6 @@ async fn wait_for_code(
     parse_paste(&input, state)?.ok_or_else(|| "Missing authorization code".to_string())
 }
 
-/// Await one answer while re-checking the cancel flag: the surface may
-/// exit without ever answering.
 async fn answer_or_cancelled<T>(
     ui: &dyn CodexLoginUi,
     answer: impl Future<Output = T>,
@@ -206,21 +184,16 @@ fn parse_paste(input: &str, expected_state: &str) -> Result<Option<String>, Stri
 }
 
 enum CallbackOutcome {
-    /// The code, or `None` on a settled-empty wait (a dead server).
     Code(Option<String>),
-    /// The paste input, or `None` when cancelled.
     Manual(Option<String>),
 }
 
-/// The verifier is the token-exchange secret; the challenge travels in
-/// the authorization URL.
 fn generate_pkce() -> (String, String) {
     let verifier = base64url(&random_bytes(32));
     let challenge = base64url(Sha256::digest(verifier.as_bytes()).as_slice());
     (verifier, challenge)
 }
 
-/// A random, hex CSRF `state`.
 fn create_state() -> String {
     let mut state = String::with_capacity(32);
     for byte in random_bytes(16) {
@@ -296,7 +269,6 @@ fn parse_authorization_input(input: &str) -> (Option<String>, Option<String>) {
     (non_empty(Some(value.to_string())), None)
 }
 
-/// The provider's own extraction is the one owner of the claim path.
 fn account_id_of(access_token: &str) -> Result<String, String> {
     crate::providers::openai_codex_responses::request::extract_account_id(access_token)
         .map_err(|_| "Failed to extract accountId from token".to_string())
@@ -316,7 +288,6 @@ async fn token_post_bounded(
         .await
         .map_err(|message| format!("OpenAI Codex token {label} error: {message}"))?;
     if !response.ok() {
-        // TS falls back to `response.statusText` when the body is empty.
         let text = if response.body.is_empty() {
             format!("HTTP {}", response.status)
         } else {
@@ -361,12 +332,10 @@ async fn token_post_bounded(
             "OpenAI Codex token {label} response missing field: expires_in"
         ));
     }
-    // Epoch millis fit i64 for ~292 million years.
     #[allow(clippy::cast_possible_truncation)]
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(i64::MAX, |elapsed| elapsed.as_millis() as i64);
-    // Saturating: an oversized `expires_in` cannot overflow the sum.
     // The wire's expires_in is a second count read through JSON f64; i64 ms is the credentials' convention.
     #[allow(clippy::cast_possible_truncation)]
     let expires = now.saturating_add((expires_in * 1000.0) as i64);
@@ -423,8 +392,6 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tokio::io::AsyncWriteExt as _;
 
-    /// Every flow binds the one fixed redirect port while the tests run on parallel threads: each
-    /// flow stages it under this lock. The guard is held across the flow's awaits by design.
     static REDIRECT_PORT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     struct ScriptedHttp {
@@ -533,8 +500,6 @@ mod tests {
             }
         }
 
-        /// Waits for the flow's `onAuth`, bounded by a deadline that
-        /// fails the test.
         async fn captured_url(&self) -> String {
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             loop {
@@ -578,8 +543,6 @@ mod tests {
         }
     }
 
-    /// A fake three-segment JWT with the account id claim; no signature
-    /// — the flow never verifies one.
     fn account_jwt(account_id: Option<&str>) -> String {
         let payload = match account_id {
             Some(account_id) => json!({
@@ -616,10 +579,6 @@ mod tests {
             .unwrap_or_default()
     }
 
-    /// Stage the registered redirect port busy on the flow's own host (`PI_OAUTH_CALLBACK_HOST`):
-    /// an active listener blocks the same-address bind (both sockets set `SO_REUSEADDR`, neither
-    /// sets `SO_REUSEPORT`), so the flow's callback server is dead. `None`: the port cannot be
-    /// staged this run.
     fn stage_busy_registered_port() -> Option<std::net::TcpListener> {
         let host = std::env::var(crate::oauth::callback::CALLBACK_HOST_ENV)
             .unwrap_or_else(|_| "127.0.0.1".to_string());
@@ -688,8 +647,6 @@ mod tests {
     #[tokio::test]
     async fn a_cancelled_surface_ends_the_login_at_every_step() {
         let _registered_port = REDIRECT_PORT.lock().await;
-        // Cancel at the paste, at the prompt after a code-less paste, and
-        // between polls once the url lands: no step exchanges a code.
         let cases = [
             (
                 Some(ScriptedAnswer::ready()),
@@ -715,12 +672,9 @@ mod tests {
         }
     }
 
-    /// Regression: a cancelled login returns with its callback listener closed, so a retry right
-    /// after the cancel binds the registered port instead of falling back to the dead server.
     #[tokio::test]
     async fn a_retry_right_after_a_cancel_binds_the_registered_port() {
         let _registered_port = REDIRECT_PORT.lock().await;
-        // Skip when another process holds the registered port.
         if stage_busy_registered_port().is_none() {
             return;
         }
@@ -794,8 +748,6 @@ mod tests {
         drop(held);
     }
 
-    /// Pins the staging premise: a staged listener blocks the flow's bind and the released port
-    /// hosts it again, so any staging that stops blocking reds here.
     #[tokio::test]
     async fn the_staged_registered_port_blocks_the_flow_bind() {
         let _registered_port = REDIRECT_PORT.lock().await;
@@ -815,8 +767,6 @@ mod tests {
         );
     }
 
-    /// Regression: a dead callback server plus a never-resolving paste
-    /// must end on the cancel flag, never hang the wait.
     #[tokio::test]
     async fn a_pending_paste_never_holds_a_cancelled_flow() {
         let _registered_port = REDIRECT_PORT.lock().await;
@@ -840,8 +790,6 @@ mod tests {
         drop(held);
     }
 
-    /// Without a paste surface the cancel flag is the only bound on the callback wait: the login
-    /// must end cancelled with no exchange, whichever way its callback server's bind went.
     #[tokio::test]
     async fn a_cancelled_surface_ends_a_login_without_a_paste_surface() {
         let _registered_port = REDIRECT_PORT.lock().await;
@@ -866,8 +814,6 @@ mod tests {
     #[tokio::test]
     async fn the_browser_callback_wins_the_race() {
         let _registered_port = REDIRECT_PORT.lock().await;
-        // Skip when another process holds the registered port; the
-        // bind-failure path is covered above.
         let Ok(probe) = std::net::TcpListener::bind(("127.0.0.1", 1455)) else {
             return;
         };
@@ -891,8 +837,6 @@ mod tests {
             .find(|(key, _)| key == "state")
             .map(|(_, value)| value.to_string())
             .expect("the authorization url carries the state");
-        // A refused connect here is a port stolen after the probe: wait for the listener itself,
-        // bounded by a deadline that fails the test.
         let deadline = std::time::Instant::now() + Duration::from_secs(1);
         let mut stream = loop {
             match tokio::net::TcpStream::connect(("127.0.0.1", 1455)).await {

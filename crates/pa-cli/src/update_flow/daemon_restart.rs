@@ -1,10 +1,3 @@
-//! The installer's daemon restart (`update --internal-update-restart-daemon`):
-//! install-rust.sh runs it from the payload it just published, so a running
-//! daemon takes the update restart instead of a plain shutdown. The old
-//! supervisor prepares and stops its workers, announces the restart to its
-//! clients, and exits; this binary boots the successor with the roster, and
-//! the successor restores the sessions.
-
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -16,13 +9,8 @@ use pa_types::daemon::update_flow::{
 use super::phases::{check_marker_fresh, commit_update, prepare_to_prepared, restore_report};
 use super::successor::{identity_from_hello, spawn_supervisor, wait_for_exit, wait_for_hello};
 
-/// The exit code for a restart whose successor came up but did not restore every session.
 pub const RESTORE_FAILURES_EXIT_CODE: i32 = 3;
 
-/// Restart the daemon on `socket_path` from this binary and print the restore counts. Returns
-/// the exit code: 0, or [`RESTORE_FAILURES_EXIT_CODE`] when the successor did not report every
-/// roster session restored.
-///
 /// # Errors
 /// Returns an error when the daemon cannot be reached, refuses the prepare or the commit,
 /// does not exit, or the successor does not greet within its budget.
@@ -33,7 +21,6 @@ pub async fn run(socket_path: &Path) -> Result<i32> {
         .await
         .context("connect the running daemon")?;
     let predecessor = identity_from_hello(client.hello());
-    // The daemon's own socket spelling keys its prepared dir and is where the successor binds.
     let socket_path = client
         .hello()
         .get("socketPath")
@@ -83,8 +70,6 @@ pub async fn run(socket_path: &Path) -> Result<i32> {
     Ok(restore_exit_code(roster_sessions, counts))
 }
 
-/// 0 only when every roster session restored: `restore_report` answers zeroed counts when its
-/// budget expires before the restore pass settles.
 fn restore_exit_code(roster_sessions: u64, counts: UpdateStatusCounts) -> i32 {
     if counts.restored < roster_sessions {
         RESTORE_FAILURES_EXIT_CODE
@@ -110,7 +95,6 @@ mod tests {
             restore_exit_code(2, settled(1, 1)),
             RESTORE_FAILURES_EXIT_CODE
         );
-        // `restore_report`'s answer when its budget expires mid-restore.
         assert_eq!(
             restore_exit_code(2, UpdateStatusCounts::default()),
             RESTORE_FAILURES_EXIT_CODE

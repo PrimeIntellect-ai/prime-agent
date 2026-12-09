@@ -1,9 +1,6 @@
 use super::*;
 use serde_json::json;
 
-/// Every spec the runtime's Python validator was exercised with (its unit
-/// tests, recorded with their answers before the port): the Rust check
-/// gives the same sentences in the same order.
 #[test]
 fn the_structural_check_matches_the_recorded_corpus() {
     let corpus: Vec<Value> =

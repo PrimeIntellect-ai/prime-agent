@@ -1,69 +1,41 @@
-//! Routing for image-attaching turns on session models without image input.
-//! The decision is pure: the embedding supplies the session model, its
-//! per-request fields, `settings.imageModel`, the catalog, and the auth
-//! probe; the resolver returns the image-capable model or an actionable error.
-
 use pa_types::ai::{clamp_thinking_level, supports_fast_mode, ServiceTier};
 
 use super::resolver::find_exact_model_reference_match;
 use pa_types::ai::{Model, ModelInput, ModelThinkingLevel};
 
-/// The model serving a routed image turn, with the session's per-request
-/// fields clamped to what it supports (TS `AgentModelOverride`'s fields).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedImageModel {
     pub model: Model,
     pub thinking_level: ModelThinkingLevel,
-    /// Session service tier clamped for the routed model (a `priority`
-    /// request on a model without fast mode serves `default`).
     pub service_tier: Option<ServiceTier>,
 }
 
-/// Whether the model takes image input (TS `model.input.includes("image")`).
 fn takes_image_input(model: &Model) -> bool {
     model.input.contains(&ModelInput::Image)
 }
 
-/// TS `formatImageModelRequiredMessage`: the session model cannot serve the
-/// attached images and no image model is configured.
 fn format_image_model_required_message(session_model_id: &str) -> String {
     format!(
         "This turn attaches images, but the selected model ({session_model_id}) does not accept image input.\n\nPick one:\n- Switch the session model to an image-capable one with /model, or\n- Set imageModel in settings.json to an image-capable model (\"provider/model-id\" or a bare id), e.g. \"anthropic/claude-sonnet-4-5\"\n\nThen resend the message. Without it the request would silently drop the images."
     )
 }
 
-/// TS `formatImageModelUnusableMessage`: the configured `imageModel` could
-/// not be resolved to an available, image-capable, authenticated model.
 fn format_image_model_unusable_message(reference: &str) -> String {
     format!(
         "imageModel \"{reference}\" could not be resolved to an available, image-capable, authenticated model.\n\nFix the imageModel setting (settings.json) or authenticate the provider, then resend the message."
     )
 }
 
-/// Session state the routing decision needs when a turn batch commits (TS
-/// `ImageModelRoutingInputs`).
 pub struct ImageModelRoutingInputs<'a> {
-    /// Model selected for the session; the routed turns carry images it
-    /// cannot see.
     pub session_model: &'a Model,
     pub thinking_level: ModelThinkingLevel,
     pub service_tier: Option<ServiceTier>,
-    /// `settings.imageModel` reference ("provider/model-id" or a bare id).
     pub image_model_reference: Option<&'a str>,
-    /// Registry models the reference may resolve to (available: the
-    /// reference must resolve AND be authenticated).
     pub available_models: &'a [Model],
-    /// Whether the registry has working credentials for a model.
     pub has_configured_auth: &'a dyn Fn(&Model) -> bool,
-    /// `settings.images.blockImages`: no image reaches any provider, so no
-    /// turn routes.
     pub block_images: bool,
 }
 
-/// Resolve the model that serves turns attaching images: the configured
-/// image model when the session model has no image input, `None` when the
-/// session model serves them natively (or images are blocked globally).
-///
 /// # Errors
 ///
 /// The actionable refusal when the turn cannot be served honestly.
@@ -149,9 +121,6 @@ mod tests {
         }
     }
 
-    // The TS table (test/image-model-override.test.ts): routes image turns
-    // to imageModel; a vision session model serves image turns natively;
-    // blocked images stay on the session model; refusals name the setting.
     #[test]
     fn routes_image_turns_to_image_model() {
         let session = model("claude-opus-4-7-text-only", false);
@@ -160,7 +129,6 @@ mod tests {
         let inputs = inputs(&session, Some("claude-haiku-4-5"), &available, false);
         let resolved = resolve_image_model_override(&inputs).unwrap().unwrap();
         assert_eq!(resolved.model.id, "claude-haiku-4-5");
-        // Thinking level and tier clamp to what the routed model supports.
         assert_eq!(resolved.thinking_level, ModelThinkingLevel::High);
         assert_eq!(resolved.service_tier, Some(ServiceTier::Default));
     }

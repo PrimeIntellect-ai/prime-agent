@@ -1,6 +1,3 @@
-//! `OpenAI` Completions streaming core: chunk-driven block state
-//! (`text/thinking/toolcalls/reasoning_details`), SSE decoding, and the provider stream function.
-
 use std::collections::HashMap;
 
 use serde_json::{json, Map, Value};
@@ -47,9 +44,7 @@ struct StreamingState {
     next_reasoning_details_index: u64,
     reasoning_details_block: Option<usize>,
     response_service_tier: Option<String>,
-    /// The stop signal arrived in a chunk (`choices[0].finish_reason`).
     saw_finish_reason: bool,
-    /// The SSE terminal marker (`data: [DONE]`) arrived.
     saw_done_marker: bool,
 }
 
@@ -162,7 +157,6 @@ impl StreamingState {
     }
 }
 
-/// Finish all open blocks, emitting `*_end` events (port of `finishBlock`).
 fn finish_blocks(state: &mut StreamingState, writer: &AssistantMessageEventWriter) {
     for index in 0..state.output.content.len() {
         match &state.output.content[index] {
@@ -202,7 +196,6 @@ fn finish_blocks(state: &mut StreamingState, writer: &AssistantMessageEventWrite
     }
 }
 
-/// Handle one parsed SSE chunk. Returns the chunk value for testability.
 // Long by design: mirrors the provider's stream shape.
 #[allow(clippy::too_many_lines)]
 fn handle_chunk(
@@ -307,7 +300,6 @@ fn handle_chunk(
     if let Some(tool_calls) = delta.get("tool_calls").and_then(|value| value.as_array()) {
         for tool_call in tool_calls {
             let stream_index = tool_call.get("index").and_then(serde_json::Value::as_u64);
-            // An empty id counts as absent, as TS's truthiness check treats it.
             let id = tool_call
                 .get("id")
                 .and_then(|value| value.as_str())
@@ -358,7 +350,6 @@ fn handle_chunk(
         }
     }
 
-    // Structured reasoning details (e.g., encrypted reasoning + tool binding).
     if let Some(reasoning_details) = delta
         .get("reasoning_details")
         .and_then(|value| value.as_array())
@@ -419,8 +410,6 @@ fn handle_chunk(
                 }
             }
         }
-        // The signature is encoded once at stream end (and on the error path) by
-        // `encode_reasoning_details_signature`, not per delta.
         if !state.reasoning_details.is_empty() && state.reasoning_details_block.is_none() {
             state
                 .output
@@ -441,8 +430,6 @@ fn handle_chunk(
     }
 }
 
-/// Encode the merged reasoning-details signature once at stream end and on the error path, not on
-/// every `reasoning_details` delta (TS `encodeReasoningDetailsSignature`).
 fn encode_reasoning_details_signature(state: &mut StreamingState) {
     let Some(block_index) = state.reasoning_details_block else {
         return;
@@ -458,8 +445,6 @@ fn encode_reasoning_details_signature(state: &mut StreamingState) {
     }
 }
 
-/// Port of the TS catch settle: finalize tool-call blocks whose parsed preview may lag the
-/// accumulated text under the growth throttle.
 fn settle_partial_tool_calls(state: &mut StreamingState) {
     for (index, accumulator) in &mut state.tool_call_partial_args {
         let Some(AssistantContent::ToolCall(block)) = state.output.content.get_mut(*index) else {
@@ -670,8 +655,6 @@ async fn run_stream(
 
     encode_reasoning_details_signature(&mut state);
     finish_blocks(&mut state, writer);
-    // After the `*_end` events, so the content indices already streamed to
-    // the client stay valid; the final message is what the session stores.
     repair_unnamed_tool_calls(&mut state.output);
     *output = state.output;
 
@@ -721,8 +704,6 @@ async fn read_stream(
     while let Some(text) = response.next_text().await? {
         for event in decoder.push_text(&text) {
             if mark_done_marker(&event, state) {
-                // A held-open body past [DONE] never EOFs; the marker
-                // ends the stream.
                 return Ok(());
             }
             handle_event(&event, response, model, cache_write_cost, state, writer)?;
@@ -757,8 +738,6 @@ fn handle_event(
     Ok(())
 }
 
-/// Record the SSE terminal marker (`data: [DONE]`); `true` when the event
-/// carried it.
 fn mark_done_marker(event: &ServerSentEvent, state: &mut StreamingState) -> bool {
     if event.data.trim() == "[DONE]" {
         state.saw_done_marker = true;
@@ -768,7 +747,6 @@ fn mark_done_marker(event: &ServerSentEvent, state: &mut StreamingState) -> bool
     }
 }
 
-/// The block a dropped stream was inside when the connection ended.
 fn open_stream_block(output: &AssistantMessage) -> OpenStreamBlock {
     match output.content.last() {
         Some(AssistantContent::Thinking(_)) => OpenStreamBlock::Thinking,
@@ -778,12 +756,10 @@ fn open_stream_block(output: &AssistantMessage) -> OpenStreamBlock {
     }
 }
 
-/// Parse the JSON payload of an SSE event; `None` for `[DONE]` and comments.
 #[cfg(test)]
 #[path = "stream_bench.rs"]
 mod stream_bench;
 
-/// The stream-drop pins (the SSE fixtures that end without a stop signal).
 #[cfg(test)]
 #[path = "stream_drop.rs"]
 mod stream_drop;
@@ -807,7 +783,6 @@ mod tests {
     #[path = "stream_pins.rs"]
     mod stream_pins;
 
-    // The #755 output-budget wire pins (the captured request bodies).
     #[path = "stream_max_tokens.rs"]
     mod stream_max_tokens;
 
@@ -816,13 +791,9 @@ mod tests {
     #[path = "stream_wire.rs"]
     mod stream_wire;
 
-    // The nameless-tool-call pins (#3742): calls the provider streamed
-    // without a function name.
     #[path = "stream_tool_call_name.rs"]
     mod stream_tool_call_name;
 
-    /// Serve one SSE response body for the provider's POST and return the
-    /// bound address.
     async fn serve_sse(body: String) -> SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -839,7 +810,6 @@ mod tests {
         addr
     }
 
-    /// Run the provider stream against the SSE body and return the final assistant message.
     async fn stream_final_message(mut model: Value, body: String) -> AssistantMessage {
         let addr = serve_sse(body).await;
         model["baseUrl"] = json!(format!("http://{addr}"));

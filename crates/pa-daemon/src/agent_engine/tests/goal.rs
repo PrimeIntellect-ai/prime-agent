@@ -1,4 +1,3 @@
-//! The goal tests (recovery, continuation minting, the goal loop's turn-end accounting).
 use super::*;
 
 #[test]
@@ -6,8 +5,6 @@ fn recovery_rebuild_rehydrates_the_goal_from_the_session_file() {
     let dir = tempfile::TempDir::new().unwrap();
     let agent_dir = dir.path().join("agent");
     std::fs::create_dir_all(&agent_dir).unwrap();
-    // The durable store a killed worker leaves behind: an active goal
-    // mid-pursuit with usage and continuation counts on the books.
     let mut store = crate::session_store::SessionFile::create("/tmp", None, 0);
     let session_path = dir.path().join("session.jsonl");
     store.set_path(session_path.clone());
@@ -48,8 +45,6 @@ fn recovery_rebuild_rehydrates_the_goal_from_the_session_file() {
     // The worker registers the engine's own arc: the live-auth resolver
     // upgrades it per provider call.
     engine.register_arc();
-    // The turn-end seam: the engine has no worker, so a collector
-    // stands in for the queue-lane admission sink.
     let goal_work = goal_admission_collector(&engine);
     let mut events: Vec<EngineEvent> = Vec::new();
     admit(&engine, "keep working".to_string(), &mut events);
@@ -59,9 +54,6 @@ fn recovery_rebuild_rehydrates_the_goal_from_the_session_file() {
     assert_eq!(goal["goalId"], "goal-1");
     assert_eq!(goal["continuationsUsed"], 3);
     assert!(goal["tokensUsed"].as_u64().unwrap() >= 340);
-    // Usage accounting announced from the rehydrated base: one
-    // `goal_update` through the run's emit (the turn-end mint's update
-    // surfaces through the admission sink, not the run's emit).
     let goal_updates: Vec<&EngineEvent> = events
         .iter()
         .filter(|event| matches!(event, EngineEvent::GoalUpdate { .. }))
@@ -94,10 +86,6 @@ fn recovery_rebuild_rehydrates_the_goal_from_the_session_file() {
     );
 }
 
-/// The `/goal` objective start keeps the prompt's attached images on the
-/// injected context row (TS `createGoalContextMessage`: text first, images
-/// after) — the row is the turn's only image carrier, session commands
-/// never admit a user row.
 #[test]
 fn goal_start_keeps_the_prompt_images_on_the_context_row() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -166,7 +154,6 @@ fn goal_start_keeps_the_prompt_images_on_the_context_row() {
     );
 }
 
-/// A durable message row in the worker's persisted wire shape.
 fn wire_user_message(text: String) -> Value {
     serde_json::to_value(pa_types::session::AgentMessage::User(
         pa_types::ai::UserMessage {
@@ -178,7 +165,6 @@ fn wire_user_message(text: String) -> Value {
     .expect("user message serializes")
 }
 
-/// A durable assistant row in the worker's persisted wire shape.
 fn wire_assistant_message(text: String) -> Value {
     serde_json::to_value(pa_types::session::AgentMessage::Assistant(
         pa_types::ai::AssistantMessage {
@@ -206,15 +192,10 @@ fn wire_assistant_message(text: String) -> Value {
     .expect("assistant message serializes")
 }
 
-/// One-store recovery: the worker respawns with `--resume <sessionFile>`,
-/// so the rebuilt session's branch carries the pre-crash history and a
-/// post-recovery compact runs over it — never a skip on the empty branch.
 #[test]
 fn recovered_engine_compaction_walk_sees_the_durable_history() {
     let dir = tempfile::TempDir::new().unwrap();
     write_compaction_settings(dir.path(), 1);
-    // The durable store a killed worker leaves behind: a long
-    // conversation the fresh engine never saw in memory.
     let long = "x".repeat(48_000);
     let mut store = crate::session_store::SessionFile::create("/tmp", None, 0);
     let session_path = dir.path().join("session.jsonl");
@@ -299,8 +280,6 @@ fn post_compaction_goal_continuation_mint() {
         "/goal ship the post-compact continue".to_string(),
         &mut events,
     );
-    // The goal-start turn ran (TS `/goal` start consumes no
-    // continuation slot), and its natural end minted the next one.
     assert_eq!(engine.goal_state_value()["status"], "active");
     assert_eq!(engine.goal_state_value()["continuationsUsed"], 1);
     let work = goal_work.lock().unwrap();
@@ -365,7 +344,6 @@ fn post_compaction_goal_continuation_mint() {
         engine.mint_post_compaction_goal_continuation().is_some(),
         "the settled handle releases the post-compaction mint"
     );
-    // A mint over a paused goal produces nothing.
     let mut pause_events: Vec<EngineEvent> = Vec::new();
     admit(&engine, "/goal pause".to_string(), &mut pause_events);
     assert_eq!(engine.goal_state_value()["status"], "paused");
@@ -375,10 +353,6 @@ fn post_compaction_goal_continuation_mint() {
     );
 }
 
-/// The operator's continuation-spam regression (2026-09-28): a
-/// post-compaction mint over an ALREADY-armed deferral delivers the
-/// OWED continuation exactly once; a fresh mint would leave the
-/// armed flag behind and the settle sites deliver a second one.
 #[test]
 fn post_compaction_mint_delivers_the_armed_deferral_once() {
     let (engine, _engine_dir) = faux_engine_with_settings(
@@ -436,7 +410,6 @@ fn post_compaction_mint_delivers_the_armed_deferral_once() {
     );
 }
 
-/// Admit one full turn request, collecting its events.
 pub(crate) fn admit_request(
     engine: &AgentSessionEngine,
     request: crate::engine::PromptRequest,
@@ -594,8 +567,6 @@ fn budget_exhausted_stops_with_the_ts_budget_steer() {
     let engine = std::sync::Arc::new(engine);
     let goal_work = goal_admission_collector(&engine);
     let mut events: Vec<EngineEvent> = Vec::new();
-    // A tiny budget: the goal-start turn's usage crosses it (faux
-    // usage is estimated from the context).
     admit(
         &engine,
         "/goal --budget 10 budget the runaway turn".to_string(),
@@ -649,8 +620,6 @@ fn queued_input_defers_the_turn_end_mint() {
         1,
     );
     let engine = std::sync::Arc::new(engine);
-    // A probe that reports queued input while the flag is set: the
-    // test flips it to simulate the queue draining.
     let queued = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let probe_queued = std::sync::Arc::clone(&queued);
     let goal_work: std::sync::Arc<std::sync::Mutex<Vec<crate::engine::GoalTurnEndWork>>> =
@@ -716,7 +685,6 @@ fn running_children_owe_the_continuation_and_settle_delivers_it() {
     engine.register_arc();
     let goal_work = goal_admission_collector(&engine);
     let children = engine.children.clone().expect("children registry");
-    // A running child (the test seam): the quiescence gate holds.
     engine.runtime.block_on(async {
         children
             .push_test_child(crate::rlm_children::RlmChildIdentity {
@@ -741,11 +709,6 @@ fn running_children_owe_the_continuation_and_settle_delivers_it() {
     assert!(engine
         .runtime
         .block_on(async { handles.driver.lock().await.owes_continuation() }));
-    // Settle the child through the settle funnel: a user cancel only settles
-    // a child whose abort is confirmed, and this synthetic child has no live
-    // supervisor, so the cancel could never confirm (PR #3680 review; the
-    // seam change that fires the funnel lives in #3715). The continuation is
-    // owed until the child SETTLES, which is what this drives.
     engine
         .runtime
         .block_on(async { children.settle_test_child("child-session").await });
@@ -901,8 +864,6 @@ fn background_shell_owes_the_continuation_and_arms_the_fallback_wake() {
         "the wake fires one skip window out: {fire_at_ms} vs {armed_before_ms}+{window}"
     );
     let first_wake_id = wake.id.clone();
-    // The settle consult (the [bash-done] sibling) while the handle is
-    // STILL live: the deferral stays owed and the armed wake stays put.
     engine
         .runtime
         .block_on(async { engine.goal_children_settled().await });
@@ -1043,8 +1004,6 @@ fn background_shell_owes_the_continuation_and_arms_the_fallback_wake() {
     );
 }
 
-/// The engine session's entries as their persisted wire shapes (the
-/// hydrating snapshot: a windowed manager holds only the suffix).
 fn engine_session_entries(engine: &AgentSessionEngine) -> Vec<pa_types::session::FileEntry> {
     let guard = engine.session.blocking_lock();
     let core = guard.as_deref().expect("session built");
@@ -1239,8 +1198,6 @@ fn active_goal_aborted_turn_row_broadcasts_and_goal_accounting_skips_it() {
     // The worker registers the engine's own arc: the live-auth resolver
     // upgrades it per provider call.
     engine.register_arc();
-    // No worker owns the queue here: minted continuation work collects
-    // instead of running, so the held turn below is the only live one.
     let _goal_work = goal_admission_collector(&engine);
     let mut events: Vec<EngineEvent> = Vec::new();
     admit(
@@ -1248,15 +1205,12 @@ fn active_goal_aborted_turn_row_broadcasts_and_goal_accounting_skips_it() {
         "/goal land the aborted row accounting".to_string(),
         &mut events,
     );
-    // The goal-start turn ran inside the command's prompt; its usage was accounted.
     let before = engine.goal_state_value();
     assert_eq!(before["status"], json!("active"), "state: {before:?}");
     assert!(
         before["tokensUsed"].as_u64().unwrap_or(0) > 0,
         "the goal-start turn's usage accounted: {before:?}"
     );
-    // The second turn holds mid-provider-wait; the abort cancels the fetch
-    // (the eager funnel) and the turn settles on the aborted row.
     let turn_engine = std::sync::Arc::clone(&engine);
     let turn_events: std::sync::Arc<std::sync::Mutex<Vec<EngineEvent>>> = Arc::default();
     let row_events = std::sync::Arc::clone(&turn_events);
@@ -1340,9 +1294,6 @@ fn active_goal_aborted_turn_row_broadcasts_and_goal_accounting_skips_it() {
     assert_eq!(aborted_end["usage"]["totalTokens"], json!(0));
     assert_eq!(aborted_end["usage"]["input"], json!(0));
     assert_eq!(aborted_end["usage"]["output"], json!(0));
-    // The goal accounting skipped the aborted row: the goal state the
-    // goal-start turn left is unchanged (the wall-clock fields are
-    // time-based, so the accounting fields compare).
     let after = engine.goal_state_value();
     assert_eq!(after["status"], json!("active"), "state: {after:?}");
     assert_eq!(after["objective"], before["objective"]);
@@ -1352,9 +1303,7 @@ fn active_goal_aborted_turn_row_broadcasts_and_goal_accounting_skips_it() {
 
 #[test]
 fn a_goal_change_made_under_a_held_driver_lock_reaches_the_turn_end_update() {
-    // `DoneAborted`: a turn cancelled at admission.
     assert_turn_end_publishes_a_held_goal_change("cancelled at admission", true);
-    // `Done`: a session command turn, the terminal path of `/goal pause`.
     assert_turn_end_publishes_a_held_goal_change("/autonomous status", false);
 }
 
@@ -1388,8 +1337,6 @@ fn assert_turn_end_publishes_a_held_goal_change(message: &str, aborted: bool) {
         &mut events,
     );
     assert_eq!(engine.goal_state_value()["status"], json!("active"));
-    // Another task pauses the goal and still holds the driver lock while
-    // the next turn ends (a short holder like the owed-continuation retry).
     let handles = engine.live_handles().expect("live session").goal.clone();
     let mut driver = engine.runtime.block_on(handles.driver.lock());
     {
@@ -1471,8 +1418,6 @@ fn active_goal_survives_an_abort_that_lands_before_the_provider_stream() {
         &mut events,
     );
     assert_eq!(engine.goal_state_value()["status"], json!("active"));
-    // The Stop lands while the run persists its user row: after the run
-    // started, before the loop reaches the provider.
     let agent = engine
         .built_handles()
         .map(|handles| handles.turn_agent.clone())
@@ -1515,9 +1460,6 @@ fn shared_window_goal_seed_matches_persisted_goal_state() {
             "timestamp": "2026-01-01T00:00:00.000Z", "cwd": "/w",
         })
     };
-    // A message row: `parent: Some(_)` links it into the branch chain;
-    // `None` terminates the ancestry at this row (the window walk
-    // requires a `None` before the header or the open falls back).
     let message = |id: &str, parent: Option<&str>, role: &str| {
         let mut row = json!({
             "type": "message", "id": id, "parentId": parent,
@@ -1527,8 +1469,6 @@ fn shared_window_goal_seed_matches_persisted_goal_state() {
         if parent.is_none() {
             row.as_object_mut().unwrap().remove("parentId");
         }
-        // The window walk requires the assistant message's
-        // provider/model pair: an assistant row without them falls back.
         if role == "assistant" {
             let message = row["message"].as_object_mut().unwrap();
             message.insert("provider".into(), json!("faux"));
@@ -1548,9 +1488,6 @@ fn shared_window_goal_seed_matches_persisted_goal_state() {
             },
         })
     };
-    // (name, rows, terminated tail, the window MUST serve): the `window_serves`
-    // flag is the anti-vacuity gate — a fixture regression that silently falls
-    // back fails the open-outcome assertion, not just the goal comparison.
     let classes: Vec<(&str, Vec<serde_json::Value>, bool, bool)> = [
         (
             "windowed_with_goal",
@@ -1568,9 +1505,6 @@ fn shared_window_goal_seed_matches_persisted_goal_state() {
             "windowed_off_branch_goal",
             vec![
                 header(),
-                // The goal links to a row no chain reaches: the
-                // active branch never visits it, so the window's
-                // on-path capture skips it exactly like the reference.
                 goal_row("g1", "ghost-id"),
                 message("m1", None, "user"),
                 message("m2", Some("m1"), "assistant"),
@@ -1610,8 +1544,6 @@ fn shared_window_goal_seed_matches_persisted_goal_state() {
             window_served, window_serves,
             "goal class {name}: the window-served outcome must match the class (the windowed classes must exercise the WINDOW path, the fallback classes the full reader)"
         );
-        // The shared open's extraction: the window's snapshot goal when
-        // the window serves, else the loaded store's active-branch scan.
         let shared = match opened {
             Ok(Some(window)) => window.goal_state().cloned(),
             _ => crate::session_store::SessionFile::open(&path)

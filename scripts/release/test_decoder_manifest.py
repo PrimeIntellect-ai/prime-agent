@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Check same-out-dir multi-target decoder metadata and promotion identity."""
 from __future__ import annotations
 
 import json
@@ -79,8 +78,6 @@ class DecoderManifest(unittest.TestCase):
             incoming.mkdir(parents=True)
             for path in (dist / "manifest.json", dist / "SHA256SUMS", *dist.glob("*.tar.gz"), *dist.glob("*.debug.gz")):
                 shutil.copy2(path, incoming / path.name)
-            # Actual promotion uses one target per artifact. Test that each
-            # merged row is independently valid after a shared-out-dir build.
             for target, _ in TARGETS:
                 single = root / f"single-{target}" / f"artifacts-{target}"
                 single.mkdir(parents=True)

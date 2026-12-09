@@ -1,10 +1,5 @@
-//! The wire broadcast family: the custom-row replacement, the
-//! agent-message row, the per-run `agent_end` broadcast (and its bare
-//! fallback).
 use super::*;
 
-/// A turn that settles without a model turn: only the trailing `Done`
-/// reaches the worker, so the run closes on the bare fallback frames.
 struct DoneOnlyEngine;
 
 impl SessionEngine for DoneOnlyEngine {
@@ -59,8 +54,6 @@ impl SessionEngine for DoneOnlyEngine {
     }
 }
 
-/// Run one scripted turn and return its session-event frames, with
-/// the queued item carrying an injected custom row.
 async fn turn_session_events_with_custom_message(
     engine: Arc<dyn SessionEngine>,
     custom_message: Value,
@@ -121,9 +114,6 @@ async fn an_injected_custom_turn_replaces_the_user_row() {
 
     let starts = positions_of(&events, "message_start");
     let ends = positions_of(&events, "message_end");
-    // The scripted assistant reply opens as a `message_update` (the harness
-    // carries no provider `start` stream event), so exactly one start is
-    // on the wire.
     assert_eq!(starts.len(), 1, "only the custom row opens a start");
     assert_eq!(
         ends.len(),
@@ -167,8 +157,6 @@ async fn a_delivered_agent_message_turn_emits_the_custom_row() {
         )
         .await;
     assert!(created.success, "create failed: {created:?}");
-    // A busy session parks the delivery on the steering lane, so the queued
-    // item is exactly what the served runner would pop.
     worker.core.lock().unwrap().busy = true;
     let delivered = worker
         .dispatch(
@@ -180,8 +168,6 @@ async fn a_delivered_agent_message_turn_emits_the_custom_row() {
                     "activeSessionId": "source-session",
                     "sessionName": "research-lane",
                     "runtimeKind": "subagent",
-                    // The child label derives from this parent edge,
-                    // never the runtime kind alone.
                     "parentActiveSessionId": "target-session",
                 },
             }),
@@ -230,7 +216,6 @@ async fn a_delivered_agent_message_turn_emits_the_custom_row() {
     assert_eq!(events[ends[1]]["message"]["role"], "assistant");
 }
 
-/// TS emits one `agent_end` per agent run; the worker's trailing fallback stays silent.
 #[tokio::test]
 async fn a_settled_turn_broadcasts_the_engine_agent_end_with_its_messages() {
     let engine = Arc::new(
@@ -275,7 +260,6 @@ async fn a_settled_turn_broadcasts_the_engine_agent_end_with_its_messages() {
     );
 }
 
-/// The bare `agent_end` fallback (a Rust-only shape kept for the TUI's silent-failure backstop).
 #[tokio::test]
 async fn a_turn_without_a_model_turn_keeps_the_bare_fallback_frames() {
     let events = turn_session_events(Arc::new(DoneOnlyEngine)).await;
@@ -365,9 +349,6 @@ async fn a_retried_turn_broadcasts_one_agent_end_per_run() {
         )
         .await;
     assert!(prompt.success, "prompt failed: {prompt:?}");
-    // The busy flag is not a reliable admission marker (the faux retry
-    // settles in milliseconds): drain the stream until both runs' `agent_end`
-    // frames arrived.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut events = Vec::new();
     loop {
@@ -395,8 +376,6 @@ async fn a_retried_turn_broadcasts_one_agent_end_per_run() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
-    // The turn settled: drain the trailing frames (the settle-side queue
-    // snapshot rides after the final `agent_end`).
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     while let Ok(frame) = subscription.try_recv() {
         if frame.outbound_type != "session_event" {

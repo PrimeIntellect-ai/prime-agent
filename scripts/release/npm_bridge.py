@@ -17,7 +17,6 @@ import tarfile
 from pathlib import Path, PurePosixPath
 
 FALLBACK_VERSION = "0.9.8"
-# Independently checked against the published GitHub release SHA256SUMS.
 FALLBACK_SHA256 = "d7b72785119efc28bfbca8ec4a7f47a1fcdcf47fcd8cebdb60bffaa79e3e1274"
 
 

@@ -1,5 +1,3 @@
-//! The harness-digest unit battery: the digest delivery placements, the
-//! deferred first-turn row, and the compaction-boundary captures.
 use super::*;
 use crate::session::manager::SessionManager;
 use pa_agent::types::UserMessage;
@@ -103,8 +101,6 @@ fn persisted_digest_round_trips() {
     let session_view: SessionAgentMessage =
         serde_json::from_value(serde_json::to_value(&loop_row).unwrap()).unwrap();
     assert!(matches!(session_view, SessionAgentMessage::Custom(_)));
-    // The staleness view reads the digest and its fingerprint out of
-    // the row: the newest delivered row suppresses re-delivery.
     let mut context = vec![loop_row.clone()];
     assert_eq!(
         latest_context_digest_details(&context)
@@ -151,13 +147,6 @@ fn out_of_context_file_entries_never_count_as_context_digests() {
     assert_eq!(latest_context_digest_details(&[no_digest]), None);
 }
 
-// The compact digest-capture placement oracles: TS computes the digest at the
-// compaction commit, inside a window its input pump freezes (`isCompacting`);
-// this port captures the digest INPUTS at compact ENTER, which is strictly
-// earlier — matching TS's frozen content, where a commit-time capture here
-// would observe mid-window admissions. The oracles pin both halves.
-
-/// One keyword-distinct harness memory for the placement fixtures.
 fn placement_memory(
     id: &str,
     title: &str,
@@ -181,10 +170,6 @@ fn placement_memory(
     }
 }
 
-/// The placement-oracle rig: a live context and durable entries that agree,
-/// with an active goal and two keyword-distinct memories on disk (zero query
-/// terms render in entry-key order, wombat before zebra, so a ranking flip is
-/// observable). The faux summarizer holds `delay_ms`, keeping ENTER→commit open.
 async fn placement_rig(
     tmp: &tempfile::TempDir,
     delay_ms: u64,
@@ -306,8 +291,6 @@ async fn placement_rig(
         )
         .unwrap();
 
-    // Built through the product's own wire->loop converter so the
-    // fixture's shapes are the writer's.
     let live: Vec<AgentMessage> = [user0, reply0, user1]
         .iter()
         .map(|row| {
@@ -350,8 +333,6 @@ async fn placement_rig(
     (engine, registration, objective)
 }
 
-/// Spawn the rig's compaction and wait for the served-path signal: the
-/// request is in flight and the compact task unfinished — the window is open.
 async fn spawn_compact(
     engine: std::sync::Arc<crate::session_engine::AgentSession>,
     model: &pa_types::ai::Model,
@@ -375,9 +356,6 @@ async fn spawn_compact(
     handle
 }
 
-/// The commit-time placement's capture, sampled mid-window without the
-/// session lock (the compaction holds it for the whole window, so the
-/// pre-window read equals the commit-moment value).
 async fn commit_moment_inputs(
     engine: &crate::session_engine::AgentSession,
     goal_objective: Option<&str>,
@@ -388,16 +366,12 @@ async fn commit_moment_inputs(
     Some(HarnessDigestInputs { context, terms })
 }
 
-/// Oracle A — the frozen classes: nothing mutates the live context inside
-/// the window, so the ENTER and commit-time captures render byte-identical.
 #[tokio::test]
 async fn compact_digest_capture_placements_match_byte_for_byte_in_frozen_windows() {
     let tmp = tempfile::tempdir().unwrap();
     let (engine, registration, goal) = placement_rig(&tmp, 300).await;
     let model = registration.get_model();
 
-    // The ENTER-side capture: the same call `AgentSession::compact`
-    // makes at ENTER, taken here for the cross-check.
     let enter_inputs = engine
         .harness_digest_inputs()
         .await
@@ -407,12 +381,9 @@ async fn compact_digest_capture_placements_match_byte_for_byte_in_frozen_windows
     let engine = std::sync::Arc::new(engine);
     let handle = spawn_compact(engine.clone(), &model, &registration).await;
 
-    // The commit-time capture, sampled while the summarizer holds.
     let commit_inputs = commit_moment_inputs(&engine, goal.as_deref())
         .await
         .expect("the rig wires a harness digest context");
-    // Anti-vacuity: the sample observed the open window's term source,
-    // not post-hoc state.
     assert_eq!(commit_inputs.terms, enter_inputs.terms);
     let commit_digest = commit_inputs.render();
 
@@ -444,7 +415,6 @@ async fn compact_digest_capture_placements_match_byte_for_byte_in_frozen_windows
         ),
         "the state fingerprint is placement-independent (one state read per render)"
     );
-    // The goal term is frozen across the window.
     let post_goal = {
         let session = engine.session.lock().await;
         crate::session_engine::goal_driver::GoalDriver::load_persisted(&session)
@@ -456,9 +426,6 @@ async fn compact_digest_capture_placements_match_byte_for_byte_in_frozen_windows
     registration.unregister();
 }
 
-/// Oracle B — the racing class: a resume-site admission mid-compaction
-/// shows the placements apart — the commit-time capture ranks the racing
-/// row's terms, the ENTER capture and durable row keep pre-race content.
 #[tokio::test]
 async fn compact_digest_capture_commit_time_placement_sees_racing_rows_enter_never_does() {
     let tmp = tempfile::tempdir().unwrap();
@@ -478,8 +445,6 @@ async fn compact_digest_capture_commit_time_placement_sees_racing_rows_enter_nev
     let engine = std::sync::Arc::new(engine);
     let handle = spawn_compact(engine.clone(), &model, &registration).await;
 
-    // The racing admission's effect: a user row lands on the live
-    // context mid-compaction.
     let racing_row = AgentMessage::user("urgent zebra gadget steer");
     let mut raced = engine.agent.state().await.messages;
     raced.push(racing_row);
@@ -517,9 +482,6 @@ async fn compact_digest_capture_commit_time_placement_sees_racing_rows_enter_nev
         .expect("the wombat memory renders at the commit");
     assert!(commit_zebra < commit_wombat);
 
-    // THE SHIELD: the durable row keeps the ENTER (TS-frozen)
-    // content; the divergence is ranking only — the state fingerprint
-    // matches across placements.
     let outcome = handle.await.unwrap().unwrap();
     let crate::session_engine::compact_session::CompactOutcome::Ran(run) = outcome else {
         panic!("expected the compaction to run");

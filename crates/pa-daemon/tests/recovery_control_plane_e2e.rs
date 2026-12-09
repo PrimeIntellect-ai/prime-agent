@@ -1,18 +1,11 @@
-//! Control-plane priority e2e (design R3): a supervisor booting over a sessions
-//! dir full of dead workers must keep hello/list responsive while the
-//! background recovery (capped relaunch fan-out) runs, and every queued
-//! recovery must complete. Linux-only e2e (`AF_UNIX` sockets, `kill -9` semantics).
 #![allow(clippy::large_futures)]
-// 64-bit-only targets; the narrowing casts sit at bounded OS boundaries.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-// Fn length is a style gate, not correctness.
 #![allow(clippy::too_many_lines)]
-// API-shape opinions, not defects; the surfaces are deliberate.
 #![allow(
     clippy::unnecessary_wraps,
     clippy::zero_sized_map_values,
@@ -51,8 +44,6 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path) -> Daemon {
         .arg(agent_dir)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        // A supervisor killed at teardown must not leak its session workers: the
-        // supervisor-lost exit runs on this short window, not the 5-minute default.
         .env(
             pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
             "15000",
@@ -62,8 +53,6 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path) -> Daemon {
     Daemon { child }
 }
 
-/// Wait until the socket accepts connections (file existence is not readiness:
-/// a restarted supervisor replaces a stale socket file).
 fn wait_socket_ready(socket: &Path) {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
@@ -100,8 +89,6 @@ fn child_pids_of(ppid: u32) -> Vec<u32> {
     pids
 }
 
-/// Worker ids with a registration log line at or after `since` (the log line lands
-/// after the registry records the worker — the "routable" signal).
 fn workers_registered_since(log_path: &Path, since: &str) -> Vec<String> {
     let Ok(content) = std::fs::read_to_string(log_path) else {
         return Vec::new();
@@ -140,8 +127,6 @@ fn distinct(values: Vec<String>) -> Vec<String> {
     values
 }
 
-/// `kill -9` an arbitrary pid: the harness holds Child handles only for the
-/// supervisors; the workers are adopted pids on the wire.
 fn kill9(pid: u32) {
     let status = Command::new("kill")
         .arg("-9")
@@ -218,9 +203,6 @@ impl Client {
     }
 }
 
-/// One adoption wave relaunches at most `ADOPTION_CONCURRENCY` workers, so twelve
-/// dead descriptors is three capped waves — a recovery observably long enough to
-/// race the control plane.
 const SESSIONS: usize = 12;
 
 #[test]
@@ -287,8 +269,6 @@ fn control_plane_stays_responsive_while_a_large_adoption_pass_recovers() {
     wait_socket_ready(&socket);
     let restart_supervisor_pid = daemon2.child.id();
 
-    // The control plane answers mid-recovery: hello within the latency bound while
-    // the pass is visibly unfinished (fewer than twelve relaunched children).
     let hello_start = Instant::now();
     let (mut client, hello) = Client::connect(&socket);
     let hello_latency = hello_start.elapsed();
@@ -303,8 +283,6 @@ fn control_plane_stays_responsive_while_a_large_adoption_pass_recovers() {
         child_pids_of(restart_supervisor_pid)
     );
 
-    // list answers mid-recovery too: it serves the registered rows instead of
-    // queueing behind the pass.
     let list_start = Instant::now();
     client.send_command("list-mid-recovery", &json!({ "type": "list" }));
     let list_response = client.read_response("list-mid-recovery");
@@ -318,9 +296,6 @@ fn control_plane_stays_responsive_while_a_large_adoption_pass_recovers() {
         "list starved behind the recovery: {list_latency:?}"
     );
 
-    // Queued recoveries complete: every descriptor relaunches and registers within a
-    // bounded window. The wait is on registrations (the log line lands after the registry
-    // records the worker), not on child processes.
     let log_path = pa_daemon::paths::daemon_log_path(&socket, &agent_dir);
     let deadline = Instant::now() + Duration::from_mins(2);
     loop {
@@ -335,8 +310,6 @@ fn control_plane_stays_responsive_while_a_large_adoption_pass_recovers() {
         std::thread::sleep(Duration::from_millis(100));
     }
 
-    // A routed command lands through the rebuilt roster: attach to one of the
-    // recovered sessions.
     client.send_command(
         "attach-recovered",
         &json!({ "type": "attach", "activeSessionId": session_ids[0] }),

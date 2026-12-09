@@ -1,17 +1,9 @@
-//! The compact-trigger auto-refine scheduling (TS `_scheduleAutoRefineAfterCompaction`, armed
-//! after every successful compaction): the daemon worker services the trigger off each turn's
-//! settle in a background task — the round is the refinement child's spawn (fire-and-wake;
-//! the child's proposal applies when it settles). ACP consumes it at the serialized
-//! checkpoint between turns.
-
 use pa_core::session_engine::auto_refine_trigger::CompactAutoRefineSurface;
 use pa_core::session_engine::refine::RefinementSource;
 
 use crate::agent_engine::AgentSessionEngine;
 
 impl AgentSessionEngine {
-    /// Whether a compaction armed the compact-trigger round on the built
-    /// session (TS `_compactAutoRefinePending`).
     pub(crate) fn compact_auto_refine_pending(&self) -> bool {
         let guard = self.session.blocking_lock();
         match guard.as_deref() {
@@ -22,8 +14,6 @@ impl AgentSessionEngine {
         }
     }
 
-    /// Arm the trigger after one successful compaction (TS
-    /// `_scheduleAutoRefineAfterCompaction`): no-op without the refine surface.
     pub(crate) fn mark_compact_auto_refine_pending(&self) {
         let guard = self.session.blocking_lock();
         if let Some(engine) = guard.as_deref() {
@@ -88,9 +78,6 @@ impl AgentSessionEngine {
                 .map(|_| ())
         });
         if let Err(error) = outcome {
-            // A failed spawn releases the round here — its error surfaced,
-            // so the next armed trigger is not wedged behind the
-            // in-flight guard.
             core.session.finish_compact_auto_refine_round();
             return Err(error);
         }
@@ -106,12 +93,8 @@ mod tests {
     use crate::engine::{CompactionOutcome, CompactionRequest, EngineEvent};
     use serde_json::json;
 
-    /// The faux model's per-request output budget (maxTokens `16_384` under the `32_000` cap):
-    /// threshold fixtures subtract it from the window alongside the headroom.
     const FAUX_REQUEST_BUDGET: u64 = 16_384;
 
-    /// One engine whose sessions carry the conversation log the harness dir derives from
-    /// (the refine surface), or without one (sessions that never auto-refine).
     fn trigger_engine(
         script: &serde_json::Value,
         reserve_tokens: u64,
@@ -155,8 +138,6 @@ mod tests {
             .collect()
     }
 
-    /// The reserve headroom between one small turn's usage and a big crossing turn's (the
-    /// f14 battery shape): small turns stay below, big turns cross, environment-independently.
     fn crossing_headroom() -> u64 {
         let (probe, _probe_dir) =
             faux_engine_with_settings(&json!({ "responses": [{"text": "seed reply"}] }), 1);
@@ -174,11 +155,6 @@ mod tests {
         baseline + big_tokens / 2
     }
 
-    /// A settled compaction arms its compact-trigger round but never
-    /// consumes it on the turn path (TS schedules it in the background
-    /// after the settle); the worker's servicing body takes the round and
-    /// spawns — the standalone engine refuses the spawn visibly (the
-    /// refinement child needs the daemon).
     #[test]
     fn threshold_compaction_arms_the_round_off_the_turn_path() {
         let _faux = FAUX_TEST_LOCK
@@ -219,9 +195,6 @@ mod tests {
             engine.compact_auto_refine_pending(),
             "the trigger stayed armed off the turn path"
         );
-        // The round was taken (the trigger consumed, the cooldown
-        // stamped); the spawn refuses without the daemon and its error
-        // surfaces — never a silent decline.
         let error = engine
             .consume_compact_auto_refine()
             .expect_err("the spawn refused");
@@ -241,17 +214,11 @@ mod tests {
         );
     }
 
-    /// A taken round stamps the cooldown (a failed spawn already
-    /// surfaced); a re-armed trigger under the cooldown stays pending and
-    /// silent at the checkpoint, and the failed spawn's in-flight release
-    /// keeps the cadence un-wedged.
     #[test]
     fn a_taken_round_stamps_the_cooldown_and_the_failed_spawn_releases_the_round() {
         let _faux = FAUX_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // reserve 1: the headroom never crosses, so only the manual
-        // compaction runs.
         let (engine, _dir) = trigger_engine(
             &json!({
                 "responses": [
@@ -287,8 +254,6 @@ mod tests {
             "the manual compaction ran"
         );
         assert!(engine.compact_auto_refine_pending(), "the trigger armed");
-        // Round one: the take consumed the trigger and the spawn refused —
-        // the standalone engine has no child runtime.
         engine
             .consume_compact_auto_refine()
             .expect_err("the spawn refused");
@@ -296,8 +261,6 @@ mod tests {
             !engine.compact_auto_refine_pending(),
             "the trigger consumed"
         );
-        // The cooldown holds a re-armed trigger at the boundary (the take
-        // is silent and the trigger stays pending).
         engine.mark_compact_auto_refine_pending();
         engine
             .consume_compact_auto_refine()
@@ -399,7 +362,6 @@ mod tests {
             engine.compact_auto_refine_pending(),
             "the manual compaction armed the trigger"
         );
-        // The round was taken; the spawn refused without the daemon.
         engine
             .consume_compact_auto_refine()
             .expect_err("the spawn refused");
@@ -419,10 +381,6 @@ mod tests {
         );
     }
 
-    /// `/refine` without a rollback refuses on the standalone engine (the
-    /// planning refinement is the refinement child's — the daemon-backed
-    /// command host spawns it): the refusal is the command's failure row,
-    /// never a silent no-op.
     #[test]
     fn refine_session_command_refuses_without_the_daemon() {
         let _faux = FAUX_TEST_LOCK

@@ -1,4 +1,3 @@
-"""Shared CLI helpers for Prime Agent Python skills."""
 
 from __future__ import annotations
 

@@ -14,8 +14,6 @@ use crate::worker::Worker;
 
 const QUEUE_MODES: &[&str] = &["all", "one-at-a-time"];
 
-/// Whether the engine's resolved model supports `tier`; a session without
-/// a resolved model supports only the `default` tier.
 pub(crate) fn engine_supports_service_tier(
     engine: &dyn crate::engine::SessionEngine,
     tier: ServiceTier,
@@ -34,7 +32,6 @@ pub(crate) fn engine_supports_service_tier(
         .unwrap_or(tier == ServiceTier::Default)
 }
 
-/// The wire name of a service tier (the serde lowercase form).
 pub(crate) fn service_tier_wire_name(tier: ServiceTier) -> &'static str {
     match tier {
         ServiceTier::Auto => "auto",
@@ -45,8 +42,6 @@ pub(crate) fn service_tier_wire_name(tier: ServiceTier) -> &'static str {
     }
 }
 
-/// A tier the current model does not support degrades to `default`; an
-/// unset preference passes through, and `None` on the wire reads as `auto`.
 pub(crate) fn effective_service_tier(
     tier: Option<ServiceTier>,
     engine: &dyn crate::engine::SessionEngine,
@@ -98,8 +93,6 @@ impl Worker {
         let next_model = candidates[next_index].clone();
         let provider = next_model.provider.clone();
         let model_id = next_model.id.clone();
-        // The allowlist gate before the switch: an off-list candidate answers with the loud
-        // refusal (the engine would also refuse it, but the response should say why).
         {
             let selector = format!("{provider}/{model_id}");
             let cwd = {
@@ -109,8 +102,6 @@ impl Worker {
             let allowlist =
                 crate::model_allowlist::load(std::path::Path::new(&cwd), &self.config.agent_dir);
             if let Err(refusal) = crate::model_allowlist::assert_allowed(&allowlist, &selector) {
-                // The event rides the typed refusal only: a fail-closed unreadable-allowlist
-                // error is a settings problem, not an allowlist refusal.
                 if refusal
                     .downcast_ref::<pa_core::models::ModelAllowlistRefusal>()
                     .is_some()
@@ -144,7 +135,6 @@ impl Worker {
                 }
                 core.cwd.clone()
             };
-            // Persist the default so the next session starts here.
             let mut settings = pa_core::settings::SettingsManager::create(&cwd, &agent_dir);
             let _ = settings.set_default_model_and_provider(&provider, &model_id);
             Some(())
@@ -159,10 +149,7 @@ impl Worker {
                 None,
             );
         }
-        // The new model may not keep the tier: the clamp runs BEFORE the roster
-        // flush so the published snapshot never carries the previous model's tier.
         self.clamp_service_tier_for_model();
-        // The cycled model must reach the roster surfaces immediately.
         self.push_roster_delta();
         let (thinking_level, service_tier) = {
             let core = self.core.lock().unwrap();
@@ -185,12 +172,7 @@ impl Worker {
         )
     }
 
-    /// Re-clamp the effective tier for the current model: an unsupported
-    /// preference degrades to `default`, and the engine's request slot follows
-    /// the model switch; the event fires only when the ACTIVE tier moves.
     pub(crate) fn clamp_service_tier_for_model(&self) {
-        // The preference/active pair and the engine's request slot move under one lock: concurrent
-        // commands must never see the active tier and the provider target disagree.
         let (changed, clamped) = {
             let mut core = self.core.lock().unwrap();
             let clamped = effective_service_tier(core.service_tier, self.engine.as_ref());
@@ -267,14 +249,10 @@ impl Worker {
         response_success(None, "cycle_thinking_level", Some(json!({ "level": next })))
     }
 
-    /// `set_service_tier { serviceTier }`: the preference and the durable row keep the
-    /// REQUESTED tier (only the active state clamps), so a capable model re-applies it.
     pub(crate) async fn handle_set_service_tier(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("set_service_tier") {
             return response;
         }
-        // The tier mutation runs under the replacement gate so a session swap's re-seed can never
-        // interleave with an in-flight tier change.
         let _replacement_gate = self.replacement_gate.lock().await;
         let Some(tier) = payload
             .get("serviceTier")
@@ -292,8 +270,6 @@ impl Worker {
         let effective = effective_service_tier(Some(tier), self.engine.as_ref()).unwrap_or(tier);
         let (preference_changed, effective_changed, cwd) = {
             let mut core = self.core.lock().unwrap();
-            // The engine's request slot moves under the SAME lock as the core publish:
-            // a concurrent turn must never read the new state with the old-tier target.
             self.engine.configure_service_tier(Some(effective));
             let preference = core.service_tier;
             let previous_active = core.active_service_tier;
@@ -304,7 +280,6 @@ impl Worker {
             let mut cwd = core.cwd.clone();
             if preference_changed {
                 if let Some(store) = core.store.as_mut() {
-                    // The durable row keeps the REQUESTED tier, not the clamped one.
                     let _ =
                         store.persist_entry("service_tier_change", json!({ "serviceTier": tier }));
                 }
@@ -313,7 +288,6 @@ impl Worker {
             (preference_changed, effective_changed, cwd)
         };
         if preference_changed && engine_supports_service_tier(self.engine.as_ref(), tier) {
-            // Persist the default only when the model supports the tier.
             let mut settings =
                 pa_core::settings::SettingsManager::create(&cwd, &self.config.agent_dir);
             let _ = settings.set_default_service_tier(tier);
@@ -327,8 +301,6 @@ impl Worker {
         response_success(None, "set_service_tier", None)
     }
 
-    /// `set_transport { transport }`: persist the transport setting and hand it to the engine,
-    /// whose live stream applies it from the next request.
     pub(crate) fn handle_set_transport(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("set_transport") {
             return response;
@@ -362,8 +334,6 @@ impl Worker {
         response_success(None, "set_transport", None)
     }
 
-    /// `set_steering_mode` / `set_follow_up_mode { mode }`: the queue delivery mode, persisted
-    /// to settings and surfaced on the connection state.
     pub(crate) fn handle_set_queue_mode(&self, command: &str, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created(command) {
             return response;
@@ -408,8 +378,6 @@ impl Worker {
         if let Err(error) = persisted {
             return response_failure(None, command, &error.to_string(), None);
         }
-        // The live agent's queue mode is written here too: the engine's
-        // queues drain per the new mode from the next boundary.
         if command == "set_steering_mode" {
             self.engine.set_queue_modes(Some(mode), None);
         } else {
@@ -418,7 +386,6 @@ impl Worker {
         response_success(None, command, None)
     }
 
-    /// `set_auto_retry { enabled }`: the provider retry policy reads the setting on every turn.
     pub(crate) fn handle_set_auto_retry(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("set_auto_retry") {
             return response;
@@ -441,9 +408,6 @@ impl Worker {
         response_success(None, "set_auto_retry", None)
     }
 
-    /// `set_auto_compaction { enabled }`: the connection-state flag, the built session's
-    /// live toggle, and the settings value change together; a failed save fails the
-    /// command without flipping the flag.
     pub(crate) async fn handle_set_auto_compaction(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("set_auto_compaction") {
             return response;
@@ -461,8 +425,6 @@ impl Worker {
         response_success(None, "set_auto_compaction", None)
     }
 
-    /// `abort_retry`: stop an in-flight retry; the turn's abort probe polls the flag and the
-    /// next turn start clears it.
     pub(crate) fn handle_abort_retry(&self) -> DaemonResponse {
         if let Err(response) = self.require_created("abort_retry") {
             return response;
@@ -503,9 +465,6 @@ mod tests {
         worker
     }
 
-    /// The connection state carries the settings-seeded defaults: service tier "default"
-    /// (not "auto"), steering "all" (queued steers co-deliver as ONE turn),
-    /// follow-up "one-at-a-time".
     #[tokio::test]
     async fn connection_state_seeds_the_settings_switches() {
         let worker = created_worker().await;
@@ -630,8 +589,6 @@ mod tests {
         assert_eq!(response.data, Some(Value::Null));
     }
 
-    /// The durable row keeps the REQUESTED tier while an unsupported request clamps to
-    /// `default` in the active state.
     #[tokio::test]
     async fn set_service_tier_records_the_durable_row() {
         let worker = created_worker().await;
@@ -973,7 +930,6 @@ mod tests {
     async fn set_auto_compaction_fails_without_flipping_on_a_failed_save() {
         let dir = std::env::temp_dir().join(format!("pa-worker-acf-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        // A file where the agent dir would be: the settings save cannot create agent/settings.json.
         std::fs::write(dir.join("agent"), b"not a directory").unwrap();
         let worker = Arc::new(Worker::new(worker_config(&dir), None));
         let created = worker

@@ -1,11 +1,6 @@
-//! The queries concern: derived state + accessors - the active context and
-//! history snapshot, the branch scans, the window-backed reads, and the getters.
-
 use super::{FileEntry, Path, RefineTranscriptParts, SessionHeader, SessionManager, SessionTree};
 
 impl SessionManager {
-    /// The active compacted context without hydrating old message bodies: an
-    /// attached window contributes only its settings overlay.
     #[must_use]
     pub fn active_context(&self) -> super::SessionContext {
         let mut context = super::build_session_context(&self.file_entries, self.get_leaf_id());
@@ -19,10 +14,6 @@ impl SessionManager {
         }
         context
     }
-    /// Capture a historical read request while locked; await it after
-    /// releasing the session mutex. A full-history window under the sole
-    /// lease serves the retained rows directly.
-    ///
     /// # Errors
     ///
     /// The future errors when the file read or blocking join fails; the
@@ -35,8 +26,6 @@ impl SessionManager {
             .as_ref()
             .map(|window| window.source_path().to_owned());
         let retained = self.file_entries.clone();
-        // Full-history fast path: the retained copy is exactly the file's rows
-        // plus the unpersisted tail; without the lease the gate stays closed.
         let fast_path = self
             .window
             .as_ref()
@@ -66,15 +55,11 @@ impl SessionManager {
         }
     }
 
-    /// Extract the refine transcript's consumed artifacts without an owned
-    /// copy of every entry (see [`RefineTranscriptParts`]); a boundary window
-    /// keeps the historical read (its pre-window rows live only on disk).
-    /// Capture while locked; await after releasing it, like [`Self::history_snapshot`].
-    ///
     /// # Errors
     ///
     /// Errors when the historical read fails ([`Self::history_snapshot`]);
     /// the retained arms cannot fail.
+    ///
     ///
     /// # Panics
     ///
@@ -102,8 +87,6 @@ impl SessionManager {
                 &self.file_entries,
             ),
         });
-        // Only the read arm pays `history_snapshot`'s capture (its eager
-        // retained clone feeds the unpersisted-rows merge).
         let snapshot = (!retained_serves).then(|| self.history_snapshot());
         async move {
             if let Some(parts) = parts {
@@ -128,7 +111,6 @@ impl SessionManager {
         }
     }
 
-    /// Loaded current-context records; not a whole-history view.
     #[must_use]
     pub fn retained_entries(&self) -> &[FileEntry] {
         &self.file_entries
@@ -159,7 +141,6 @@ impl SessionManager {
         let mut visited = std::collections::HashSet::new();
         let mut id = self.leaf_id.as_deref();
         while let Some(index) = id.and_then(|id| self.by_id.get(id)).copied() {
-            // A corrupt file can hold a parent cycle; opening must not hang.
             if !visited.insert(index) {
                 break;
             }
@@ -171,13 +152,6 @@ impl SessionManager {
         branch
     }
 
-    /// Whether the active branch still grows through `prefix_leaf` — the
-    /// leaf a compaction prepared against — with no compaction row between
-    /// the two. The compaction commit's structural-prefix check: a plain
-    /// append chains onto the leaf behind `prefix_leaf` and stays on the
-    /// path (it joins the retained tail behind the committed summary);
-    /// a branch switch or another compaction rebuilds the path and
-    /// invalidates the prepared cut.
     pub(crate) fn compaction_prefix_intact(&self, prefix_leaf: Option<&str>) -> bool {
         let Some(prefix_leaf) = prefix_leaf else {
             return self.leaf_id.is_none();
@@ -185,12 +159,9 @@ impl SessionManager {
         let mut visited = std::collections::HashSet::new();
         let mut id = self.leaf_id.as_deref();
         while let Some(current) = id {
-            // A corrupt file can hold a parent cycle; the check must not hang.
             if !visited.insert(current) {
                 return false;
             }
-            // The prefix counts only as an entry of the active branch: a
-            // dangling parent id that left the tree is a different branch.
             let Some(&index) = self.by_id.get(current) else {
                 return false;
             };
@@ -226,20 +197,14 @@ impl SessionManager {
         })
     }
 
-    /// The branch's newest un-resumed quota park, reachable without
-    /// hydration (newest first): the loaded active branch entries first,
-    /// then — for a windowed store — the window's pre-boundary metadata.
     #[must_use]
     pub fn latest_quota_park(
         &self,
     ) -> Option<crate::session_engine::provider_park::PersistedQuotaPark> {
         use crate::session_engine::provider_park::{scan_quota_park_entries, BranchParkScan};
-        // The loaded branch is a borrow scan; the windowed fallback below
-        // reads the older metadata records line by line.
         let branch: Vec<FileEntry> = self.active_branch_entries().into_iter().cloned().collect();
         match scan_quota_park_entries(&branch) {
             BranchParkScan::Park(park) => return Some(park),
-            // A newer resume entry ends the episode; older records restore nothing.
             BranchParkScan::Resumed => return None,
             BranchParkScan::None => {}
         }
@@ -257,8 +222,6 @@ impl SessionManager {
         None
     }
 
-    /// Newest `git_state` reachable without hydration: the loaded active
-    /// branch first, then the window's pre-boundary metadata (newest first).
     pub(crate) fn latest_git_context(&self) -> Option<pa_types::session::GitContext> {
         let on_branch = self.active_branch_entries().iter().rev().find_map(|entry| {
             if let FileEntry::GitState { payload, .. } = entry {
@@ -270,7 +233,6 @@ impl SessionManager {
         if on_branch.is_some() {
             return on_branch;
         }
-        // metadata_entries is file order; the newest wins.
         self.window
             .as_ref()?
             .metadata_entries()
@@ -282,10 +244,6 @@ impl SessionManager {
             })
     }
 
-    /// The restore-resurrection guard: `Some(failure_text)` when the newest
-    /// goal-state row is `active` but a terminal provider failure (stop
-    /// reason `error`, not quota park) settled after it; the rehydrating
-    /// driver adopts the failure as the goal's terminal state.
     #[must_use]
     pub fn stale_active_goal_failure(&self) -> Option<String> {
         let branch: Vec<FileEntry> = self.active_branch_entries().into_iter().cloned().collect();
@@ -328,9 +286,6 @@ impl SessionManager {
         self.window.is_none()
     }
 
-    /// Hydrate before historical reads or mutation. Loading uses a blocking
-    /// worker; the selected leaf is retained and disk appends are preserved.
-    ///
     /// # Errors
     ///
     /// Error when the window's full-history hydration fails; a windowless
@@ -359,8 +314,6 @@ impl SessionManager {
         self.window = None;
         Ok(())
     }
-    /// Session artifact directory (`dirname(sessionDir)/session-artifacts/<id>`);
-    /// only persisted sessions have one.
     #[must_use]
     pub fn get_session_artifact_dir(&self) -> Option<std::path::PathBuf> {
         self.persist
@@ -393,8 +346,6 @@ impl SessionManager {
         self.session_file.as_deref()
     }
 
-    /// Entries excluding the session header.
-    ///
     /// # Panics
     ///
     /// Asserts that the manager holds no windowed store: hydrate the full session history first.
@@ -411,8 +362,6 @@ impl SessionManager {
             .collect()
     }
 
-    /// All entries including the header (whole-file views).
-    ///
     /// # Panics
     ///
     /// Asserts that the manager holds no windowed store: hydrate the full session history first.
@@ -425,9 +374,6 @@ impl SessionManager {
         &self.file_entries
     }
 
-    /// The persisted late `agent_message.send` receipts on the active
-    /// branch, oldest first: an engine build patches them onto the rebuilt
-    /// `python_repl` tool results (TS `_restoreLateIpythonSentAgentMessages`).
     #[must_use]
     pub fn late_sent_agent_messages(
         &self,
@@ -482,8 +428,6 @@ impl SessionManager {
             })
             .flatten()
     }
-    /// The session tree (branch children + label state) over current entries.
-    ///
     /// # Panics
     ///
     /// Asserts that the manager holds no windowed store: hydrate the full session history first.
@@ -495,8 +439,6 @@ impl SessionManager {
         );
         SessionTree::build(&self.file_entries)
     }
-    /// Look up an entry by id (file position index).
-    ///
     /// # Panics
     ///
     /// Asserts that the manager holds no windowed store: hydrate the full session history first.
@@ -509,8 +451,6 @@ impl SessionManager {
         self.by_id.get(id).map(|&index| &self.file_entries[index])
     }
 
-    /// The active label for a target entry id.
-    ///
     /// # Panics
     ///
     /// Asserts that the manager holds no windowed store: hydrate the full session history first.
@@ -523,8 +463,6 @@ impl SessionManager {
         self.labels_by_id.get(target_id).cloned()
     }
 
-    /// The timestamp of the label entry that set the target's active label.
-    ///
     /// # Panics
     ///
     /// Asserts that the manager holds no windowed store: hydrate the full session history first.

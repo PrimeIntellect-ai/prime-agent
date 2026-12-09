@@ -1,9 +1,3 @@
-//! Daemon-side session slash-command execution: `run_prompt` parses the four
-//! session commands before admission — they never reach the model loop, and
-//! a command admitted through `run_turn` would wait for an `AgentStart` that
-//! never arrives (the spin fix). `/compact` emits the echo row and
-//! `compaction_start` before the summarizer, the settled `compaction_end` after.
-
 use std::sync::Arc;
 
 use pa_agent::abort::AbortController;
@@ -18,8 +12,6 @@ use pa_types::session::AgentMessage;
 use crate::agent_engine::AgentSessionEngine;
 use crate::engine::EngineEvent;
 
-/// Run one session command and emit its durable rows. `None` means the
-/// emitter asked to stop (abort): the host must not emit a `Done`.
 pub(crate) fn run_session_command(
     engine: &AgentSessionEngine,
     command: &SessionSlashCommand,
@@ -27,15 +19,11 @@ pub(crate) fn run_session_command(
     emit: &mut dyn FnMut(EngineEvent) -> bool,
 ) -> Option<SessionCommandExecution> {
     let is_compact = command.name == "compact";
-    // The durable echo row goes out before execution (TS records the attempted command
-    // before the queue runs it).
     if !emit(EngineEvent::CustomMessage(custom_message_value(
         &session_command_echo_row(command),
     ))) {
         return None;
     }
-    // `/compact` registers its controller before `compaction_start`, like the wire
-    // `compact` run, so `abort_compaction` cancels it up to the commit.
     let controller = is_compact.then(|| {
         let controller = Arc::new(AbortController::new());
         *engine
@@ -62,8 +50,6 @@ pub(crate) fn run_session_command(
     }
     let mut execution = match result {
         Ok(execution) => execution,
-        // Pre-execution failures (model resolution, session build) still record the
-        // attempted command as a failure result row (the echo row above already went out).
         Err(error) => {
             let error = format!("{error:#}");
             let execution = SessionCommandExecution {
@@ -118,9 +104,6 @@ pub(crate) fn run_session_command(
             }
         }
     }
-    // The post-compaction kernel notice goes out between the compaction start
-    // and its settled end (the `message_start`/`message_end` pair precedes
-    // `compaction_end` on the wire); the worker persists the row with the event.
     if let Some(message) = execution
         .compaction
         .as_ref()
@@ -130,18 +113,12 @@ pub(crate) fn run_session_command(
             return None;
         }
     }
-    // The settled `compaction_end` precedes any failure result row (TS `compact()` emits
-    // the event before the queued-command catch arm appends `Command failed: ...`).
     if is_compact && !emit_compact_end(command, &execution, emit) {
         return None;
     }
-    // `/autonomous` (either flip): the previous run's owed continuations
-    // clear; the durable status row follows with the new state.
     if command.name == "autonomous" {
         engine.clear_autonomous_continuations();
     }
-    // The executor's first row is the echo (already emitted); the rest of
-    // the durable rows follow in order.
     for message in execution.messages.iter().skip(1) {
         if !emit(EngineEvent::CustomMessage(custom_message_value(message))) {
             return None;
@@ -150,15 +127,11 @@ pub(crate) fn run_session_command(
     Some(execution)
 }
 
-/// `/compact <args>`: the args are the summary-focus instructions.
 fn compact_custom_instructions(command: &SessionSlashCommand) -> Option<String> {
     let args = command.args.trim();
     (!args.is_empty()).then(|| args.to_string())
 }
 
-/// The settled `compaction_end` event for one `/compact` execution: success
-/// carries the client-facing `CompactionResult`; an abort carries `aborted`; a skip
-/// carries its message with warning severity; a failure carries `Compaction failed: <message>` with error severity.
 fn emit_compact_end(
     command: &SessionSlashCommand,
     execution: &SessionCommandExecution,
@@ -167,8 +140,6 @@ fn emit_compact_end(
     let custom_instructions = compact_custom_instructions(command);
     let (entry, event) = if let Some(compaction) = &execution.compaction {
         let entry = serde_json::to_value(&compaction.entry).unwrap_or(serde_json::Value::Null);
-        // The client-facing result is the TS `CompactionResult` wire shape (details
-        // included).
         let result =
             crate::compaction::compaction_result_value(&compaction.result, &compaction.entry);
         (
@@ -203,8 +174,6 @@ fn emit_compact_end(
             ),
         )
     } else {
-        // A failure (or a pre-execution error): `execution.error` carries the raw
-        // message; the TS event prefixes `Compaction failed: `.
         let error = execution
             .error
             .as_deref()
@@ -223,14 +192,11 @@ fn emit_compact_end(
     emit(EngineEvent::Compaction { entry, event })
 }
 
-/// Parse a session command out of a prompt, if it is one.
 pub(crate) fn parse_prompt_session_command(text: &str) -> Option<SessionSlashCommand> {
     let registry = SlashCommandRegistry::builtin();
     parse_session_command(&registry, text)
 }
 
-/// One durable row in its wire message form (`role: "custom"`): the shape
-/// `message_start`/`message_end` pairs carry and TS sessions keep in `agent.state.messages`.
 pub(crate) fn custom_message_value(
     message: &pa_types::session::CustomMessage,
 ) -> serde_json::Value {
@@ -247,7 +213,6 @@ mod tests {
         assert_eq!(command.name, "goal");
         assert_eq!(command.args, "status");
         assert!(parse_prompt_session_command("plain prompt").is_none());
-        // Client commands are not session commands.
         assert!(parse_prompt_session_command("/model").is_none());
     }
 

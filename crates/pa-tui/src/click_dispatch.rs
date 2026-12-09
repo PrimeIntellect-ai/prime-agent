@@ -1,14 +1,7 @@
-//! The session surface's plain-click dispatch: a plain left press records the click target under
-//! it — a hyperlink or a modifier press records nothing — and a plain release on the same row
-//! fires the target's action: a card toggles its own expansion, an editor content row places
-//! the caret, a picker row moves the selection.
-
 use crate::session_ui::SessionUi;
 use crate::view::click::ClickAction;
 use crate::view::AgentView;
 
-/// The click target recorded at a plain left press: the row the press landed on and the
-/// target's action (the release must land on the same row for it to fire).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PressedClick {
     pub(crate) row: usize,
@@ -16,9 +9,6 @@ pub(crate) struct PressedClick {
 }
 
 impl SessionUi {
-    /// Record the click target under a left press: a hyperlink wins over component regions at
-    /// the press position, and shift/alt/ctrl presses stay selection-only — both clear any
-    /// stale target, so a later gated release can never fire an earlier press's action.
     pub(crate) fn record_pressed_click(
         &mut self,
         view: &AgentView,
@@ -37,8 +27,6 @@ impl SessionUi {
             .map(|action| PressedClick { row, action });
     }
 
-    /// Fire the click recorded at the press: a release after a drag never
-    /// fires, and the release must land on the pressed target's own row.
     /// Returns `true` when an interactive click target ran.
     pub(crate) fn dispatch_plain_click(&mut self, view: &mut AgentView, row: usize) -> bool {
         let Some(pressed) = self.pressed_click.take() else {
@@ -90,9 +78,6 @@ impl SessionUi {
                 }
             }
             ClickAction::OpenAgentsView => {
-                // The click keeps the LEFT ARROW's contract — the pane
-                // hands off only while the editor is empty — so a draft
-                // never rides a stray click out of the session.
                 if view.editor.get_text().trim().is_empty() {
                     self.track_click("hint");
                     self.open_agents_view_from_hint(view);
@@ -102,13 +87,9 @@ impl SessionUi {
         true
     }
 
-    /// Cycle the conversation detail and save it as the `chatDetail`
-    /// setting (#2709).
     pub(crate) fn cycle_detail(&mut self, view: &mut AgentView) {
         view.cycle_detail();
         self.save_chat_detail(view);
-        // Also re-flag the side-question pane (the flag is the only
-        // carried state there).
         if let Some(pane) = view.side_pane.as_mut() {
             pane.expanded = view.detail == crate::chat::Detail::All;
         }

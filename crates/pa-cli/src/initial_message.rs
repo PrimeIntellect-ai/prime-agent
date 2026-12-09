@@ -1,12 +1,8 @@
-//! Initial message composition for non-interactive runs.
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InitialMessageResult {
     pub initial_message: Option<String>,
 }
 
-/// Combine stdin content, @file text, and the first CLI message into a single
-/// initial prompt (the first message is consumed from `messages` in place).
 pub fn build_initial_message(
     messages: &mut Vec<String>,
     file_text: Option<&str>,

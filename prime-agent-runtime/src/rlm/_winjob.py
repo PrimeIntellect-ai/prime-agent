@@ -1,11 +1,3 @@
-"""Windows Job Object containment for bash() children: one kill-on-close job
-per BashHandle, so the child and every descendant (breakaway is never set)
-dies when the job is terminated or its last handle closes -- including on
-kernel crash, since the OS closes handles. spawn_in_job() creates the child
-CREATE_SUSPENDED and atomically inside its job (PROC_THREAD_ATTRIBUTE_JOB_LIST
-at CreateProcessW time), so no assignment window exists. Stdlib ctypes only;
-degrades to None/False where kernel32 is missing. Honest note: CI is
-Ubuntu-only, so all tests mock the kernel32 boundary (`_kernel32`)."""
 
 from __future__ import annotations
 
@@ -130,7 +122,6 @@ def _last_error() -> int:
 
 
 def _open_reader(handle: int) -> BinaryIO:
-    """Wrap the pipe HANDLE in a binary reader, consuming the HANDLE on every path."""
     # Windows-only module, so the import cannot live at the top on POSIX.
     import msvcrt
 
@@ -147,7 +138,6 @@ def _open_reader(handle: int) -> BinaryIO:
 
 
 def create_job() -> int | None:
-    """A new kill-on-close job handle, or None when jobs are unavailable."""
     try:
         k32 = _kernel32()
         if not (job := k32.CreateJobObjectW(None, None)):
@@ -164,21 +154,18 @@ def create_job() -> int | None:
 
 
 class JobProcess:
-    """Minimal Popen-like surface for a child spawn_in_job() created suspended."""
 
     def __init__(self, hprocess: int, hthread: int, pid: int, stdout: BinaryIO) -> None:
         self.pid = pid
         self.stdout: BinaryIO | None = stdout
-        # Guards every (_exit_code, _hprocess, _hthread, _waiters) transition; never held blocking.
         self._lock = threading.Lock()
         self._hprocess: int | None = hprocess
         self._hthread: int | None = hthread
         self._exit_code: int | None = None
-        self._waiters = 0  # wait() calls with a blocking WFSO in flight
+        self._waiters = 0
         self._close_requested = False
 
     def resume(self) -> bool:
-        """Release the suspended primary thread; the handle stays open on failure."""
         with self._lock:
             if self._hthread is None or _kernel32().ResumeThread(self._hthread) == _RESUME_FAILED:
                 return False
@@ -187,7 +174,6 @@ class JobProcess:
             return True
 
     def close(self) -> None:
-        """Release the process handle (idempotent); owned by BashHandle after reap."""
         with self._lock:
             self._close_requested = True
             self._close_hprocess_locked()
@@ -197,7 +183,6 @@ class JobProcess:
         k32 = _kernel32()
         code = _DWORD()
         if not k32.GetExitCodeProcess(self._hprocess, ctypes.byref(code)):
-            # Handles stay open (nothing cached) so a retry is possible.
             raise OSError(f"GetExitCodeProcess failed: {_last_error()}")
         self._exit_code = int(code.value)
         if self._hthread is not None:
@@ -226,7 +211,6 @@ class JobProcess:
             return self._cache_exit_code_locked()
 
     def wait(self, timeout: float | None = None) -> int:
-        # Convert before registering: int(nan/inf) raises and would leak _waiters forever.
         millis = _INFINITE if timeout is None else max(0, int(timeout * 1000))
         with self._lock:
             if self._exit_code is not None:
@@ -234,22 +218,19 @@ class JobProcess:
             if self._hprocess is None:
                 raise OSError("process handle closed")
             hprocess = self._hprocess
-            self._waiters += 1  # keeps the handle open while the wait runs
+            self._waiters += 1
         result = None
         try:
             result = _kernel32().WaitForSingleObject(hprocess, millis)
         finally:
             with self._lock:
                 try:
-                    # Cache while the handle is still valid: the deferred close
-                    # fires the moment _waiters drops to zero.
                     if result == _WAIT_OBJECT_0 and self._exit_code is None:
                         self._cache_exit_code_locked()
                 finally:
                     self._waiters -= 1
-                    self._close_hprocess_locked()  # last waiter after a close() request closes
+                    self._close_hprocess_locked()
         with self._lock:
-            # A code cached concurrently during the wait wins, even over WAIT_FAILED.
             if self._exit_code is not None:
                 return self._exit_code
             if result == _WAIT_TIMEOUT:
@@ -269,8 +250,6 @@ class JobProcess:
 
 
 def spawn_in_job(job: int, argv: list[str], cwd: str, env: dict[str, str]) -> JobProcess:
-    """Create argv suspended and atomically inside the caller-owned job (JOB_LIST
-    attribute, no assignment window); raises OSError on any failure (nothing spawned)."""
     try:
         k32 = _kernel32()
     except (OSError, AttributeError) as exc:
@@ -332,7 +311,6 @@ def spawn_in_job(job: int, argv: list[str], cwd: str, env: dict[str, str]) -> Jo
             ctypes.byref(startup), ctypes.byref(info)):
             raise OSError(f"CreateProcessW failed: {_last_error()}")
         try:
-            # _open_reader consumes the read handle on every path: drop it at the call.
             reader_handle, read_handle = read_handle, None
             proc = JobProcess(
                 int(info.hProcess or 0), int(info.hThread or 0), int(info.dwProcessId),
@@ -349,13 +327,12 @@ def spawn_in_job(job: int, argv: list[str], cwd: str, env: dict[str, str]) -> Jo
         for handle in (write_handle, nul_handle):
             if handle is not None:
                 k32.CloseHandle(handle)
-        if read_handle is not None:  # only when _open_reader was never invoked
+        if read_handle is not None:
             k32.CloseHandle(read_handle)
     return proc
 
 
 def is_empty(job: int) -> bool | None:
-    """True/False = job has no/some live processes; None = query failed."""
     try:
         info = _JOBOBJECT_BASIC_ACCOUNTING_INFORMATION()
         ok = _kernel32().QueryInformationJobObject(
@@ -374,7 +351,6 @@ def terminate(job: int, exit_code: int = 1) -> bool:
 
 
 def close(job: int) -> None:
-    """Close the handle; closing the LAST handle fires kill-on-close."""
     try:
         _kernel32().CloseHandle(job)
     except (OSError, AttributeError):

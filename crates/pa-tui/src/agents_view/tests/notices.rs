@@ -1,9 +1,5 @@
-//! The notice panel: multi-line notices render as the dismissible panel,
-//! single-line ones stay on the status line.
-
 use super::*;
 
-/// One mode over the given notice (the previous run's failure).
 fn mode_with_notice(notice: &str) -> AgentsViewMode {
     let mut mode = AgentsViewMode::new(AgentsViewOptions {
         socket_path: PathBuf::from("/tmp/agents-view-test.sock"),
@@ -29,8 +25,6 @@ fn mode_with_notice(notice: &str) -> AgentsViewMode {
     mode
 }
 
-/// A multi-line notice — the cross-product lease refusal with its two ways out — renders as
-/// the panel: the full text stays visible, and any key dismisses it.
 #[test]
 fn a_multiline_refusal_notice_renders_as_a_dismissible_panel() {
     let refusal = "This session is currently open in another Rust build of Prime Agent \
@@ -73,8 +67,6 @@ the holder exits.";
     );
 }
 
-/// A single-line notice keeps the hint-line status: the panel arms only for notices with
-/// lines to show.
 #[test]
 fn a_single_line_notice_keeps_the_status_line() {
     let mode = mode_with_notice("Saved sessions unavailable: no such directory");
@@ -85,9 +77,6 @@ fn a_single_line_notice_keeps_the_status_line() {
     );
 }
 
-/// The tone rule: the explicit tone wins, the `Failed` prefix reads error,
-/// everything else reads muted; the rendered row carries the tone's color
-/// (deliberate divergence).
 #[test]
 fn the_status_line_carries_its_tone() {
     let mut mode = mode_with_parent_and_child();
@@ -107,7 +96,6 @@ fn the_status_line_carries_its_tone() {
         mode.status.as_ref().map(Status::tone),
         Some(StatusTone::Error)
     );
-    // The rendered row paints in the tone's color, not a fixed error color.
     mode.set_status("Renaming agent...");
     let span = mode
         .render_hints(120, None)
@@ -125,9 +113,6 @@ fn the_status_line_carries_its_tone() {
     assert_eq!(span.style, mode.theme.fg_style(StatusTone::Error.color()));
 }
 
-/// The 4.5s status timer through the loop's accessors: arms its expiry, holds
-/// before the deadline, clears after it; a line that REPLACED an expired one
-/// keeps a fresh window.
 #[test]
 fn the_status_expires_through_the_loop_deadline() {
     let mut mode = mode_with_parent_and_child();
@@ -146,8 +131,6 @@ fn the_status_expires_through_the_loop_deadline() {
     assert!(mode.status_expiry(after).is_none(), "the deadline passed");
     assert!(mode.expire_status(after), "the expired line clears");
     assert_eq!(mode.status_text(), None, "the cleared line renders nothing");
-    // The unchanged-line guard: a replacement line's own deadline is
-    // fresh again at the expired line's wake.
     mode.set_status("Reply sent again");
     assert!(
         !mode.expire_status(after),

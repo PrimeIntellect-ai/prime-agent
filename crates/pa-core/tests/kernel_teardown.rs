@@ -1,4 +1,3 @@
-// Pedantic-gate dispositions as src/lib.rs (large_futures/too_many_lines/casts).
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -28,8 +27,6 @@ fn test_lock() -> MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The kernel Python with prime-agent-runtime installed; set
-/// `PA_CORE_KERNEL_PYTHON` to point at an explicit interpreter instead.
 fn kernel_python() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("PA_CORE_KERNEL_PYTHON") {
         let explicit = PathBuf::from(explicit);
@@ -52,7 +49,6 @@ fn kernel_python() -> Option<PathBuf> {
     None
 }
 
-/// True while a live (non-zombie) process with this pid exists.
 fn process_alive(pid: i32) -> bool {
     if pid <= 0 {
         return false;
@@ -60,7 +56,6 @@ fn process_alive(pid: i32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat"))
         .ok()
         .and_then(|raw| {
-            // pid (comm) state ...
             let close = raw.rfind(')')?;
             raw[close + 1..]
                 .trim_start()
@@ -71,8 +66,6 @@ fn process_alive(pid: i32) -> bool {
         .unwrap_or(false)
 }
 
-/// Poll until the pid leaves the live-process table (teardown kills are synchronous, but the kernel
-/// may be mid-boot when its owner drops, so the settle budget covers the boot finishing first).
 async fn await_process_gone(pid: i32) {
     let deadline = Instant::now() + Duration::from_mins(1);
     while process_alive(pid) {
@@ -84,8 +77,6 @@ async fn await_process_gone(pid: i32) {
     }
 }
 
-/// Every live `python -m rlm.repl` child of this process (the session-path
-/// test finds its kernel this way, without reaching into engine internals).
 fn own_kernel_processes() -> Vec<i32> {
     let me = std::process::id();
     let mut found = Vec::new();
@@ -119,8 +110,6 @@ fn own_kernel_processes() -> Vec<i32> {
     found
 }
 
-/// Start a manager and run the RLM bootstrap, mirroring the TS provisioner
-/// contract (start, then the bootstrap cell must be `ok`).
 async fn started_manager(
     options: pa_core::kernel::shared::KernelManagerOptions,
 ) -> pa_core::kernel::manager::ReplKernelManager {
@@ -204,9 +193,6 @@ async fn provisioner_drop_kills_the_kernel_process() {
     await_process_gone(pid).await;
 }
 
-/// The session-engine path a fixture actually uses: `create_session` with
-/// the prewarm flag boots a kernel in the background; found via the
-/// process table, so the test exercises the public session surface.
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn session_engine_drop_kills_the_prewarmed_kernel_process() {
@@ -259,13 +245,10 @@ async fn session_engine_drop_kills_the_prewarmed_kernel_process() {
     .await
     .expect("create the prewarmed session");
 
-    // The prewarm boot is background: wait for the kernel child to appear.
     let deadline = Instant::now() + Duration::from_mins(2);
     loop {
         let kernels = own_kernel_processes();
         if let Some(pid) = kernels.first() {
-            // Drop the engine (and with it the provisioner chain) while the
-            // boot is settling: teardown must cover this drop too.
             drop(engine);
             let pid = *pid;
             await_process_gone(pid).await;
@@ -283,8 +266,6 @@ async fn session_engine_drop_kills_the_prewarmed_kernel_process() {
     }
 }
 
-/// The explicit dispose seam: a host that keeps the engine object but ends the session (the daemon
-/// worker's shape) must be able to take the kernel down without dropping the engine.
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn engine_dispose_kernel_kills_the_prewarmed_kernel_process() {

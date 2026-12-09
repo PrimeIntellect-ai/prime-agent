@@ -1,19 +1,13 @@
-//! Python subprocess environment: inherited path overrides must not turn a
-//! repository into interpreter startup code before the user has acted.
-
 use std::collections::HashMap;
 #[cfg(any(not(windows), test))]
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-/// Reject executable search paths inside the opened repository, even when the
-/// session cwd is a subdirectory. An ancestor can also expose project files.
 fn path_starts_with(path: &Path, project: &Path) -> bool {
     #[cfg(windows)]
     {
-        // Windows paths are case-insensitive, including when the input uses
-        // different casing from the spelling returned by canonicalize.
+        // Windows paths are case-insensitive, even with different casing than canonicalize returns.
         let project = project.to_string_lossy().to_lowercase();
         let path = path.to_string_lossy().to_lowercase();
         let project = Path::new(&project);
@@ -34,8 +28,6 @@ pub(crate) fn safe_path(path: &Path, project: Option<&Path>) -> bool {
     safe_path_with_mode(path, project, false)
 }
 
-/// An ancestor PATH entry is safe for direct executable lookup only when the
-/// selected executable itself resolves outside the project.
 pub(crate) fn safe_executable_path(path: &Path, project: Option<&Path>) -> bool {
     safe_path_with_mode(path, project, true)
 }
@@ -61,8 +53,6 @@ fn safe_path_with_mode(path: &Path, project: Option<&Path>, allow_ancestor: bool
     let Ok(canonical_path) = path.canonicalize() else {
         return false;
     };
-    // An unmarked filesystem root is not a repository. Requiring a candidate
-    // outside it would reject every installed executable on that volume.
     if repository_roots.is_empty() && project.parent().is_none() {
         return true;
     }
@@ -80,9 +70,6 @@ fn safe_path_with_mode(path: &Path, project: Option<&Path>, allow_ancestor: bool
     })
 }
 
-/// The single global uv install is a trusted executable even when the launch
-/// boundary is the home directory itself, as long as `HOME` is the account's
-/// own home. No other HOME path receives this exception.
 pub(crate) fn safe_home_uv(path: &Path, project: Option<&Path>) -> bool {
     safe_home_uv_with_home(
         path,
@@ -92,7 +79,6 @@ pub(crate) fn safe_home_uv(path: &Path, project: Option<&Path>) -> bool {
     )
 }
 
-/// The account's home from the user database, independent of `HOME`.
 #[cfg(unix)]
 pub(crate) fn account_home() -> Option<PathBuf> {
     nix::unistd::User::from_uid(nix::unistd::getuid())
@@ -101,8 +87,6 @@ pub(crate) fn account_home() -> Option<PathBuf> {
         .map(|user| user.dir)
 }
 
-/// No dependency exposes the profile known folder, so Windows takes
-/// `USERPROFILE`.
 #[cfg(not(unix))]
 pub(crate) fn account_home() -> Option<PathBuf> {
     std::env::var_os("USERPROFILE")
@@ -147,13 +131,6 @@ fn safe_home_uv_with_home(
         return true;
     }
     let active_boundary = nearest_checkout.unwrap_or(&project);
-    // The boundary being the account's real home — a launch from home, or a
-    // home-dotfiles checkout — is the user's own territory, so the global
-    // install stays trusted there: launching from the home directory must
-    // not hide it. HOME pointed anywhere else, such as a wrapper or CI
-    // setting HOME to a repository root or a directory inside one, keeps the
-    // pre-fix rejection: a checked-in uv at $HOME/.local/bin never reaches
-    // the kernel bootstrap.
     let home_is_account_home = account_home
         .and_then(|account_home| account_home.canonicalize().ok())
         .is_some_and(|account_home| paths_equal(&account_home, &canonical_home));
@@ -161,8 +138,6 @@ fn safe_home_uv_with_home(
         || !path_starts_with(&canonical_uv, active_boundary)
 }
 
-/// Drop ambient Python import roots after caller overrides are applied.
-/// Python imports sitecustomize before the kernel can check it.
 pub(crate) fn sanitize_python_env(env: &mut HashMap<OsString, OsString>) {
     for name in [
         "PYTHONPATH",
@@ -170,8 +145,7 @@ pub(crate) fn sanitize_python_env(env: &mut HashMap<OsString, OsString>) {
         "PYTHONUSERBASE",
         "PYTHONNOUSERSITE",
     ] {
-        // Windows environment names are case-insensitive. On Unix, a
-        // lowercase name is a separate variable that Python ignores.
+        // Windows env names are case-insensitive; on Unix a lowercase name is separate and Python ignores it.
         let keys: Vec<_> = env
             .keys()
             .filter(|key| {
@@ -199,11 +173,7 @@ pub(crate) fn inherited_python_env() -> HashMap<OsString, OsString> {
     env
 }
 
-/// `uv` probes Python executables on PATH while creating a venv. Exclude
-/// relative and repository entries before it can execute a checked-in binary.
 pub(crate) fn sanitize_uv_path(env: &mut HashMap<OsString, OsString>, project: Option<&Path>) {
-    // These overrides can redirect managed-Python discovery into a checkout
-    // even after PATH has been filtered.
     for name in [
         "UV_PYTHON_SEARCH_PATH",
         "UV_PYTHON_INSTALL_DIR",
@@ -514,8 +484,6 @@ mod tests {
         std::fs::create_dir_all(&untrusted).unwrap();
         std::fs::write(&uv, "uv").unwrap();
         std::fs::write(&untrusted_uv, "uv").unwrap();
-        // Launching from the account's home directory itself must not hide
-        // the global install (regression: the boundary check used to reject it).
         assert!(safe_home_uv_with_home(
             &uv,
             Some(&home),
@@ -528,7 +496,6 @@ mod tests {
             Some(&home),
             Some(&home)
         ));
-        // Without a resolvable account home there is no exception.
         assert!(!safe_home_uv_with_home(&uv, Some(&home), Some(&home), None));
         #[cfg(unix)]
         {
@@ -545,8 +512,6 @@ mod tests {
             std::fs::create_dir(&tool_dir).unwrap();
             std::fs::write(&uv, "uv").unwrap();
         }
-        // Home being a Git checkout changes nothing: the boundary is still
-        // the user's own territory.
         std::fs::create_dir(home.join(".git")).unwrap();
         assert!(safe_home_uv_with_home(
             &uv,
@@ -581,10 +546,6 @@ mod tests {
 
     #[test]
     fn home_uv_redirected_into_a_repository_is_rejected() {
-        // A wrapper or CI can point HOME into a repository, or at its root
-        // (`HOME=$PWD`). HOME is then not the account's home, so the
-        // checked-in uv at $HOME/.local/bin must not reach the kernel
-        // bootstrap from any launch inside the repository.
         let root = tempfile::tempdir().unwrap();
         let account = root.path().join("account");
         let repo = root.path().join("repo");

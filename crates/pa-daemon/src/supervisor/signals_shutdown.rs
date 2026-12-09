@@ -31,11 +31,6 @@ impl Supervisor {
         self.shutting_down.store(true, Ordering::SeqCst);
         for resident in self.registry.list().await {
             resident.transition(WorkerTransition::RetireStopped);
-            // The stop tombstone persists before the worker is even told (TS
-            // `stopWorkerUntracked`): a supervisor that dies between here and the worker's
-            // exit leaves durable stop intent, and the next boot finishes the stop. The
-            // tombstone is the resumable stop variant: a lost step after it keeps the
-            // session instead of archiving it.
             if self.persist_stop_tombstone_stop(&resident).await.is_err() {
                 self.log_line(&format!(
                     "session worker {} stop tombstone could not persist; leaving the worker untouched (the next boot retries the stop)",
@@ -55,17 +50,10 @@ impl Supervisor {
             self.retire_worker_after_stop(&resident, true).await;
         }
         self.registry.clear().await;
-        // The workers are all stopped now, so the accept loop may exit; the gate alone
-        // is not enough — an inbound connection could fall the loop out mid-stop.
         self.accept_exit.store(true, Ordering::SeqCst);
         self.shutdown_notify.notify_one();
     }
 
-    /// The OS-signal drain step (the loop in `crate::signal_drain` runs this once per
-    /// signal): the first signal enters the graceful drain; any later signal, or one
-    /// that finds a shutdown or update exit already committed, force-exits. Returns
-    /// `true` when this call started the drain; `false` when one was already in flight.
-    /// A signal that finds `Stopping` or `accept_exit` published never flips the gate.
     #[cfg(unix)]
     pub(crate) fn begin_signal_drain(self: &Arc<Self>) -> bool {
         if self.update_prepare.active_state() == Some(PrepareState::Stopping)

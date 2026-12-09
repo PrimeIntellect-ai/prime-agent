@@ -1,7 +1,3 @@
-//! The core scripted end-to-end scenario: the supervisor hello handshake,
-//! session create, a turn streamed to an attached client, and session stop
-//! through the real `pa-daemon` supervisor.
-
 use std::path::Path;
 
 use super::*;
@@ -15,8 +11,6 @@ fn supervisor_end_to_end_scripted_session_lifecycle() {
     let _daemon = spawn_daemon(&socket, &agent_dir);
     let (mut client, hello) = Client::connect(&socket);
     assert_eq!(hello["type"], "daemon_hello");
-    // Differential goldens captured from the TS supervisor
-    // (`prime-agent --mode daemon`, protocol 7, schema 29).
     assert_eq!(
         hello["protocol"],
         serde_json::json!({
@@ -69,7 +63,6 @@ fn supervisor_end_to_end_scripted_session_lifecycle() {
         ])
     );
 
-    // Bare commands are rejected exactly like the TS supervisor.
     client.send(&serde_json::json!({ "type": "list", "id": "bare" }));
     let rejected = client.read_response("bare");
     assert_eq!(rejected["command"], "parse");
@@ -119,9 +112,6 @@ fn supervisor_end_to_end_scripted_session_lifecycle() {
     );
     let attached = client.read_response("a1");
     assert_eq!(attached["success"], true, "attach failed: {attached}");
-    // Attach wire shape (differential goldens from the TS supervisor): slim
-    // attach carries summary/messages only inside the snapshot, no
-    // `session_attached` convenience event precedes the response.
     let data = &attached["data"];
     let keys: Vec<&str> = data
         .as_object()
@@ -129,8 +119,6 @@ fn supervisor_end_to_end_scripted_session_lifecycle() {
         .keys()
         .map(String::as_str)
         .collect();
-    // TS `createAttachResult` key order: the JSON map preserves insertion
-    // order, so this is the wire byte order.
     assert_eq!(
         keys,
         vec![
@@ -150,7 +138,6 @@ fn supervisor_end_to_end_scripted_session_lifecycle() {
         .keys()
         .map(String::as_str)
         .collect();
-    // TS `createSessionSnapshot` key order.
     assert_eq!(
         snapshot_keys,
         vec![
@@ -164,9 +151,6 @@ fn supervisor_end_to_end_scripted_session_lifecycle() {
         ]
     );
     assert_eq!(snapshot["children"], serde_json::json!([]));
-    // The attach result echoes the client's own capability set (live TS
-    // golden: a client that sent none gets the default pair, not the
-    // supervisor's worker-facing set).
     assert_eq!(
         data["client"]["capabilities"],
         serde_json::json!(["attach_snapshot", "event_sequence"])
@@ -180,8 +164,6 @@ fn supervisor_end_to_end_scripted_session_lifecycle() {
     let (prompt_ack, mut turn_lines) = client.read_response_and_lines("p1");
     assert_eq!(prompt_ack["success"], true, "prompt failed: {prompt_ack}");
 
-    // Any streamed session event may precede the prompt reply (TS order),
-    // so the lines buffered during the ack are drained first.
     let mut saw_start = false;
     let mut updates = 0usize;
     let mut final_text = String::new();
@@ -192,7 +174,6 @@ fn supervisor_end_to_end_scripted_session_lifecycle() {
             Some("message_start") => saw_start = true,
             Some("message_update") => updates += 1,
             Some("message_end") => {
-                // The scripted engine emits plain-string content.
                 final_text = event["message"]["content"]
                     .as_str()
                     .expect("final text")
@@ -225,7 +206,6 @@ fn supervisor_end_to_end_scripted_session_lifecycle() {
     let sessions = list["data"]["sessions"].as_array().expect("sessions");
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0]["id"], session_id.as_str());
-    // Session-summary fields match the TS `SessionSummary` wire shape.
     assert_eq!(sessions[0]["runtimeKind"], "top-level");
     assert_eq!(sessions[0]["rlmDepth"], 0);
     assert_eq!(sessions[0]["unfinishedActionCount"], 0);
@@ -235,14 +215,11 @@ fn supervisor_end_to_end_scripted_session_lifecycle() {
     assert!(sessions[0]["lastActivityAt"]
         .as_str()
         .is_some_and(|v| v.ends_with('Z')));
-    // Usage from the scripted turn: input tokens and cost, zero total absent.
     let usage = &sessions[0]["usage"];
     assert!(usage["inputTokens"].as_u64().unwrap_or_default() > 0);
     assert!(usage["outputTokens"].as_u64().unwrap_or_default() > 0);
     assert!(usage["cost"].as_f64().unwrap_or_default() >= 0.0);
 
-    // Saved-session listing: item + progress events, then the final response
-    // (differential shape from the TS supervisor's `handleSavedSessionList`).
     client.send_command("e1", &serde_json::json!({ "type": "list_saved_sessions" }));
     let rejected = client.read_response("e1");
     assert_eq!(rejected["success"], false);
@@ -298,9 +275,6 @@ fn supervisor_end_to_end_scripted_session_lifecycle() {
     assert_eq!(sessions.len(), items);
     assert_eq!(rows[0], sessions[0]);
 
-    // The full client-to-client shape is verified in
-    // tests/peer_messaging_e2e.rs; the worker-side delivery in
-    // `worker::agent_message_tests`.
     client.send_command(
         "m1",
         &serde_json::json!({

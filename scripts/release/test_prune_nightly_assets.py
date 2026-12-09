@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Unit tests for scripts/release/prune_nightly_assets.py."""
 
 from __future__ import annotations
 
@@ -53,8 +52,6 @@ class PruneNightlyAssetsTest(unittest.TestCase):
         self.assertGreater(v_0107_2, v_099_17)
         self.assertGreater(v_100_1, v_0107_10)
 
-        # Lexicographically "0.9.9-beta.17" > "0.10.7-beta.10" and "beta.2" > "beta.10",
-        # so numeric semver sorting must beat string sorting.
         assets = []
         next_id = 1
         for bare in ("0.9.9-beta.17", "0.10.6-beta.55", "0.10.7-beta.2", "0.10.7-beta.3", "0.10.7-beta.10"):
@@ -106,7 +103,6 @@ class PruneNightlyAssetsTest(unittest.TestCase):
             self.assertIn(name, kept_names)
             self.assertNotIn(name, deleted_names)
 
-        # Even with keep_versions=1, current (0.10.7-beta.1) is pinned; 0.10.6-beta.1 is deleted.
         self.assertEqual(len(plan.delete_assets), len(ASSET_TEMPLATES))
         self.assertTrue(all("0.10.6-beta.1" in n for n in deleted_names))
 
@@ -140,7 +136,6 @@ class PruneNightlyAssetsTest(unittest.TestCase):
         self.assertEqual(deleted_versions, {"0.10.7-beta.3"})
         self.assertEqual(len(plan.delete_assets), len(ASSET_TEMPLATES))
 
-        # Empty string current_version is treated as absent.
         plan_no_current = prune.plan_prune(
             assets,
             current_version="",
@@ -151,7 +146,6 @@ class PruneNightlyAssetsTest(unittest.TestCase):
         self.assertEqual(len(plan_no_current.delete_assets), 5 * len(ASSET_TEMPLATES))
 
     def test_self_heals_from_over_1000_assets_with_pagination(self):
-        # 80 versions * 13 assets = 1,040 versioned + 4 unversioned = 1,044 assets (> 1,000 cap).
         unversioned = [
             {"id": 1, "name": "beta.json"},
             {"id": 2, "name": "manifest.json"},
@@ -194,22 +188,17 @@ class PruneNightlyAssetsTest(unittest.TestCase):
             runner=fake_runner,
         )
 
-        # 1,044 assets at 100/page -> 11 pages.
         self.assertEqual(fetched_pages, list(range(1, 12)))
         self.assertEqual(plan.total_assets, 1044)
-        # Keep top 3 newest including target: 0.10.7-beta.1, 0.10.6-beta.80, 0.10.6-beta.79.
         self.assertEqual(
             [v.bare for v in plan.kept_versions],
             ["0.10.7-beta.1", "0.10.6-beta.80", "0.10.6-beta.79"],
         )
-        # 78 older versions deleted -> 78 * 13 = 1,014 deletions.
         self.assertEqual(len(plan.delete_assets), 78 * len(ASSET_TEMPLATES))
         self.assertEqual(len(deleted_ids), 78 * len(ASSET_TEMPLATES))
-        # Remaining assets before uploading target: 4 unversioned + 2 * 13 = 30 (well below 1,000).
         self.assertEqual(len(plan.kept_assets), 4 + 2 * len(ASSET_TEMPLATES))
         for item in unversioned:
             self.assertNotIn(item["id"], deleted_ids)
-        # Oldest version deleted first.
         first_deleted_version = prune.extract_asset_beta_version(plan.delete_assets[0]["name"])
         self.assertEqual(first_deleted_version.bare, "0.10.6-beta.1")
 

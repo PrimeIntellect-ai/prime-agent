@@ -28,7 +28,6 @@ CASES = ('tab', 'enter', 'typed_slash', 'backspace', 'delete')
 
 
 def completion_rows(text):
-    """Match actual menu rows, excluding the editor's quoted token and chrome."""
     return [line.strip() for line in text.splitlines()
             if (CHILD in line or DIRECTORY + '/' in line)
             and '@' not in line]
@@ -64,7 +63,6 @@ def stable_frame(terminal, server, label, predicate):
 
 
 def discover_direct(scope, command):
-    """Recover an owned spawn even if its PTY constructor failed before assignment."""
     expected = [str(arg).encode() for arg in command]
     for entry in Path('/proc').iterdir():
         if not entry.name.isdigit():
@@ -89,7 +87,6 @@ def discover_direct(scope, command):
 
 
 def discover_hello(binary, root, observed):
-    """Learn the real schema; graceful ACK + close + exit, with fallback RED."""
     root.mkdir(parents=True)
     env = env_for(root)
     env[TAG] = str(root)
@@ -115,13 +112,12 @@ def discover_hello(binary, root, observed):
 
 
 def close_terminal(terminal, scope, server, observed):
-    """Exit using normal editor keys; forced PIDFD cleanup never passes."""
     observed['cleanup_verified'] = False
     errors = []
     try:
         discover_direct(scope, [str(scope.binary), '--daemon-socket', str(server.path)])
         if terminal is not None:
-            terminal.send('\x15\x0b\x04')  # Delete both sides of cursor, Ctrl+D on empty input.
+            terminal.send('\x15\x0b\x04')
             deadline = time.monotonic() + 12
             while terminal.process.poll() is None and time.monotonic() < deadline:
                 terminal.pump()
@@ -213,7 +209,6 @@ def run_case(binary, root, hello, case, observed):
 
 
 def verify(cases):
-    """Fail closed on missing execution, cleanup or children menu."""
     for case in CASES:
         observed = cases[case]
         assert observed.get('behavior_verified') and observed.get('cleanup_verified'), case

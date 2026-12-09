@@ -1,7 +1,3 @@
-//! Headless e2e for the `/speed` footer readout (TS `FooterComponent`):
-//! `/speed` toggles the dim footer row over the session's completed
-//! responses — the readout appears after the first completed response
-//! with positive usage and span; off clears both the stats and the row.
 #![cfg(unix)]
 #![warn(clippy::allow_attributes_without_reason)]
 
@@ -18,7 +14,6 @@ use support::{
 };
 
 impl MockSupervisor {
-    /// Serve one connection: stream one scripted assistant turn per prompt.
     fn serve(self) {
         let (stream, _) = self.listener.accept().expect("accept");
         serve_connection(stream, &[], |writer, Request { id, kind, .. }| {
@@ -54,8 +49,6 @@ impl MockSupervisor {
     }
 }
 
-/// One scripted assistant turn: a streamed start, one delta, and a completed message carrying
-/// usage and a stream-start timestamp (`message_end` is set at provider stream start).
 fn stream_turn(writer: &mut UnixStream) {
     let event = |payload: Value| json!({ "type": "session_event", "activeSessionId": "s1", "event": payload });
     #[expect(
@@ -129,8 +122,6 @@ fn run_plan(steps: Vec<HeadlessStep>) -> Vec<String> {
     outcome.frames
 }
 
-/// `/speed` toggles the footer readout over completed responses: the status note carries the TS
-/// wording, and the first completed response renders the dim `tok/s` row (the dock's last row).
 #[test]
 fn speed_command_toggles_the_footer_readout() {
     let steps = vec![
@@ -158,8 +149,6 @@ fn speed_command_toggles_the_footer_readout() {
         all.contains("Speed display off"),
         "the disable note rendered:\n{all}"
     );
-    // The readout row: a dock line that starts with the rate (the dim footer renders exactly the
-    // speed text) — distinct from the status notes, which carry "tok/s" mid-sentence.
     let readout_row = |frame: &str| {
         frame.lines().any(|line| {
             line.trim_start().starts_with(|c: char| c.is_ascii_digit()) && line.contains("tok/s")

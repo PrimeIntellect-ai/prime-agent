@@ -1,8 +1,3 @@
-//! JSONL daemon client for the interactive UI: connect, `daemon_hello`
-//! handshake, `type: "command"` envelopes matched by envelope id.
-//! Non-response frames (session events, list progress, closing notices)
-//! are forwarded through an event channel so the UI can render live state.
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,31 +29,20 @@ pub use errors::{
 };
 
 pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 30_000;
-/// Requests whose completion is bounded by the turn itself
-/// (`prompt_and_wait`, `wait_for_idle`) — a long turn cannot expire them.
 pub const LONG_RUNNING_REQUEST_TIMEOUT_MS: u64 = 600_000;
 const CONNECT_TIMEOUT_MS: u64 = 3_000;
-/// Hello handshake budget. A daemon loading a very large session can take
-/// well over the 3s TS default to greet.
 const HELLO_TIMEOUT_MS: u64 = 15_000;
-/// Connect attempts before a connect/handshake failure surfaces: the
-/// caller's error path only runs after the last attempt.
 pub(crate) const CONNECT_ATTEMPTS: u32 = 3;
-/// The first retry's backoff; each further attempt doubles it.
 const CONNECT_RETRY_BACKOFF_MS: u64 = 1_000;
 
-/// The update resume contract of a `daemon_closing` frame (spec §10.1).
 #[derive(Debug, Clone)]
 pub struct DaemonClosingUpdate {
     pub update_id: String,
-    /// The stopped sessions `[{sessionId, name}]`: reattach targets after the restart.
     pub sessions: Vec<Value>,
 }
 
 #[derive(Debug, Clone)]
 pub enum DaemonClientEvent {
-    /// `session_event`: one streamed event, with the frame's
-    /// `meta.sequence` (the worker's monotonic counter).
     SessionEvent {
         active_session_id: String,
         event: Value,
@@ -68,47 +52,38 @@ pub enum DaemonClientEvent {
         active_session_id: String,
         reason: String,
     },
-    /// The direct worker link died: never itself a session loss — the UI
-    /// re-attaches through the supervisor, which respawns the worker.
-    DirectLinkLost { active_session_id: String },
-    /// `session_list_item` progress frame: one saved row as the scan streams it, tagged with its
-    /// request id.
-    SessionListItem { session: Value, request_id: String },
-    /// `session_list_progress` progress frame of `list_saved_sessions`.
-    SessionListProgress { loaded: u64, total: u64 },
-    /// `daemon_closing`: the supervisor is going down — keep the UI mounted
-    /// and reconnect (the update resume contract, spec §10.1).
+    DirectLinkLost {
+        active_session_id: String,
+    },
+    SessionListItem {
+        session: Value,
+        request_id: String,
+    },
+    SessionListProgress {
+        loaded: u64,
+        total: u64,
+    },
     DaemonClosing {
         reason: String,
         update: Option<DaemonClosingUpdate>,
     },
-    /// `side_question_event`: one streamed side-question run (the `/btw` pane tracks it by id).
     SideQuestionEvent {
         active_session_id: String,
         event: Value,
     },
-    /// `roster_update`: live roster deltas — changed entries upsert by agent
-    /// id, `removed` deletes, `resync` replaces the whole roster.
     RosterUpdate {
         changed: Vec<Value>,
         removed: Vec<String>,
         resync: bool,
     },
-    /// `heartbeats_changed`: the daemon-global broadcast when the heartbeat catalog changes.
     HeartbeatsChanged,
-    /// `model_catalog_changed`: a background daemon-side catalog refresh
-    /// changed the served snapshot. Rust-only extension (no TS counterpart).
     ModelCatalogChanged,
-    /// `session_binding`: the supervisor rebound a session to a new active id; the view
-    /// re-attaches.
     SessionBinding {
         previous_active_session_id: String,
         active_session_id: String,
     },
 }
 
-/// One non-response frame, parsed from a supervisor JSONL line or a direct
-/// worker frame payload (both carry the same `DaemonOutbound` shapes).
 pub(crate) fn client_event_from_value(value: &Value) -> Option<DaemonClientEvent> {
     let frame_type = value
         .get("type")
@@ -227,12 +202,8 @@ struct PendingRequest {
     direct_owner: Option<Arc<()>>,
 }
 
-/// Connection state shared between the request side and the reader task.
 #[derive(Default)]
 pub(crate) struct Shared {
-    /// Pending requests keyed by envelope id. `Ok` is a daemon answer
-    /// (including a refusal); `Err` is a transport failure — a refusal is
-    /// recoverable UI data, a dead connection is fatal.
     pending: Mutex<HashMap<String, PendingRequest>>,
 }
 
@@ -259,9 +230,6 @@ impl Shared {
             .is_some_and(|request| request.reply.send(Ok(response)).is_ok())
     }
 
-    /// Fail every pending request whose id starts with `prefix` with a
-    /// transport error: the connection that carried them died. The failure
-    /// resolves on the `Err` half — never a synthetic response.
     pub(crate) fn fail_pending(&self, prefix: &str, error: &str) {
         let mut pending = self.pending.lock().unwrap();
         let dead: Vec<String> = pending
@@ -276,7 +244,6 @@ impl Shared {
         }
     }
 
-    /// A replaced link's EOF must not cancel requests sent over its successor.
     pub(crate) fn fail_direct_pending(&self, owner: &Arc<()>, error: &str) {
         let mut pending = self.pending.lock().unwrap();
         let dead: Vec<String> = pending
@@ -349,9 +316,6 @@ impl DaemonClient {
         let (line_tx, mut line_rx) = mpsc::unbounded_channel::<String>();
         let (event_tx, event_rx) = mpsc::unbounded_channel::<DaemonClientEvent>();
         let retained_event_tx = event_tx.clone();
-        // The supervisor reader's death signal: the retained event sender keeps
-        // the event channel open after the reader exits, so a channel close can
-        // never observe a supervisor socket loss.
         let (reader_dead_tx, reader_dead_rx) = tokio::sync::watch::channel(false);
         let (hello_tx, hello_rx) = oneshot::channel::<Value>();
         let shared = Arc::new(Shared {
@@ -359,7 +323,6 @@ impl DaemonClient {
         });
         let reader_shared = Arc::clone(&shared);
 
-        // Writer task: serializes one line per write.
         tokio::spawn(async move {
             let mut writer = writer_half;
             while let Some(line) = line_rx.recv().await {
@@ -372,8 +335,6 @@ impl DaemonClient {
             let _ = writer.shutdown().await;
         });
 
-        // Reader task: dispatch every inbound line; the handle is kept so
-        // handshake-failure paths can abort it.
         let reader_task = tokio::spawn(async move {
             let mut reader = BufReader::new(reader_half);
             let mut line = String::new();
@@ -409,14 +370,10 @@ impl DaemonClient {
                     }
                 }
             }
-            // The supervisor socket closed: pending requests fail now and the death watch wakes the
-            // reconnect driver.
             let _ = reader_dead_tx.send(true);
             reader_shared.fail_pending("daemon_", "the daemon connection closed");
         });
 
-        // Hello handshake: the supervisor sends daemon_hello immediately on
-        // connect (TS `waitForHello`).
         let hello = tokio::time::timeout(Duration::from_millis(HELLO_TIMEOUT_MS), hello_rx)
             .await
             .map_err(|_| {
@@ -446,7 +403,6 @@ impl DaemonClient {
                 protocol.name
             ));
         }
-        // Envelope protocol version: the shared minimum.
         let version = protocol.version.min(DAEMON_PROTOCOL_VERSION);
 
         Ok((
@@ -470,8 +426,6 @@ impl DaemonClient {
         ))
     }
 
-    /// A fresh receiver for the supervisor reader's death watch: fires when
-    /// the reader task ends. Poll it with `watch::Receiver::changed`.
     #[must_use]
     pub fn reader_dead(&self) -> tokio::sync::watch::Receiver<bool> {
         self.reader_dead_rx.clone()
@@ -482,9 +436,6 @@ impl DaemonClient {
         &self.socket_path
     }
 
-    /// [`Self::connect`] with bounded retries and doubling backoff: a missed
-    /// hello is a hiccup, not a fatal condition.
-    ///
     /// # Errors
     ///
     /// Returns the last attempt's [`Self::connect`] error.
@@ -507,17 +458,11 @@ impl DaemonClient {
         unreachable!("the attempt range is non-empty")
     }
 
-    /// Protocol identity negotiated in the hello handshake.
     #[must_use]
     pub fn protocol(&self) -> &DaemonProtocolInfo {
         &self.protocol
     }
 
-    /// Whether the peer serving SESSION commands advertises `capability`:
-    /// the direct worker link's own hello when one is live (the worker is
-    /// the peer a session-plane command reaches), else the supervisor's
-    /// hello. A mixed-version daemon can adopt an older live worker, so a
-    /// session-scoped gate must consult the worker's own advertisement.
     #[must_use]
     pub fn supports_session_server_capability(&self, capability: &str) -> bool {
         if let Some(link) = self.direct.live_link() {
@@ -529,9 +474,6 @@ impl DaemonClient {
         self.supports_server_capability(capability)
     }
 
-    /// Whether the daemon advertised `capability` (TS
-    /// `supportsServerCapability`): capability-gated commands fall back to
-    /// their older shape without it.
     pub fn supports_server_capability(&self, capability: &str) -> bool {
         self.hello
             .get("serverCapabilities")
@@ -548,9 +490,6 @@ impl DaemonClient {
         &self.hello
     }
 
-    /// Send one command envelope and wait for the matching response, using
-    /// the TS default timeout for the command class.
-    ///
     /// # Errors
     ///
     /// Returns `Err` like [`Self::request_with_timeout`].
@@ -564,12 +503,6 @@ impl DaemonClient {
         self.request_with_timeout(command, timeout_ms).await
     }
 
-    /// Session-plane commands for the direct link's session go straight to the
-    /// session worker socket; everything else goes to the supervisor. A dead
-    /// link before the write falls back to the supervisor; a sent request that
-    /// times out surfaces the error instead of retrying, so a prompt can never
-    /// execute twice.
-    ///
     /// # Errors
     ///
     /// Returns `Err` when the frame cannot be written, the reader dies, or
@@ -587,8 +520,6 @@ impl DaemonClient {
             match self.request_direct(&link, &command, &id, timeout_ms).await {
                 Ok(response) => return Ok(response),
                 Err(DirectRequestError::NotSent) => {
-                    // The link was dead before the frame was queued, so
-                    // supervisor routing is safe.
                     self.direct.drop_link();
                 }
                 Err(DirectRequestError::Wait(error)) => return Err(error),
@@ -597,11 +528,6 @@ impl DaemonClient {
         self.request_supervisor(command, timeout_ms).await
     }
 
-    /// Send one command envelope to the supervisor, bypassing any direct
-    /// worker link, and require `success: true`. The supervisor-owned arms
-    /// (`abort_compaction`) must reach the supervisor even when a direct link
-    /// serves the session: the direct link IS the wedged worker in that case.
-    ///
     /// # Errors
     ///
     /// Returns `Err` when the request fails or times out, or carries `success: false`.
@@ -613,8 +539,6 @@ impl DaemonClient {
         response_data_or_error(&name, response)
     }
 
-    /// The supervisor leg of [`Self::request_with_timeout`]: one JSONL
-    /// envelope on the supervisor connection.
     async fn request_supervisor(
         &self,
         command: DaemonCommand,
@@ -628,8 +552,6 @@ impl DaemonClient {
             .await
     }
 
-    /// The refusal for a supervisor reader that already ended: nothing can
-    /// ever answer a request registered now.
     fn dead_reader_error(&self) -> anyhow::Error {
         anyhow!(
             "the daemon connection is closed. Socket: {}.",
@@ -637,16 +559,10 @@ impl DaemonClient {
         )
     }
 
-    /// One JSONL envelope on the supervisor connection, under the caller's
-    /// own envelope id (the streamed `session_list_item` frames carry
-    /// it). The id must start with `daemon_` — the socket-close failure
-    /// sweep filters by that prefix.
-    ///
     /// # Errors
     ///
     /// Returns `Err` when the envelope cannot be serialized or sent, the
     /// reader has died, or the timeout elapses.
-    ///
     /// # Panics
     ///
     /// Panics when the shared pending-request mutex is poisoned.
@@ -670,9 +586,6 @@ impl DaemonClient {
         let line = serde_json::to_string(&envelope)?;
         let (tx, rx) = oneshot::channel::<Result<DaemonResponse>>();
         self.shared.register_pending(id.clone(), tx, None);
-        // The reader runs on another worker: it can die (and run its failure
-        // sweep) between the entry check and this registration. Re-check after
-        // inserting — a death it missed is caught here.
         if *self.reader_dead_rx.borrow() {
             self.shared.pending.lock().unwrap().remove(&id);
             return Err(self.dead_reader_error());
@@ -682,8 +595,6 @@ impl DaemonClient {
             .map_err(|_| anyhow!("the daemon connection is closed"))?;
         match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
             Ok(Ok(result)) => result,
-            // The reader task died before resolving this request: the
-            // connection was already gone.
             Ok(Err(_)) => Err(anyhow!(
                 "Connection to the Prime Agent daemon closed. Socket: {}.",
                 self.socket_path.display()
@@ -698,9 +609,6 @@ impl DaemonClient {
         }
     }
 
-    /// Send a command and require `success: true`, surfacing the daemon error
-    /// string otherwise.
-    ///
     /// # Errors
     ///
     /// Returns `Err` when [`Self::request`] fails or the response carries `success: false`.
@@ -727,8 +635,6 @@ impl DaemonClient {
         response_data_or_error(&name, response)
     }
 
-    /// The live direct link that may serve `command` (TS `servesDirect`):
-    /// the command must be session-plane and address the link's session.
     fn direct_link_for(&self, command: &DaemonCommand) -> Option<DirectLink> {
         let link = self.direct.live_link()?;
         let command_type = command_type_debug(command);
@@ -744,7 +650,6 @@ impl DaemonClient {
         (session.as_deref() == Some(link.active_session_id.as_str())).then_some(link)
     }
 
-    /// One request over the direct worker link.
     async fn request_direct(
         &self,
         link: &DirectLink,
@@ -774,7 +679,6 @@ impl DaemonClient {
         }
         match tokio::time::timeout(Duration::from_millis(timeout_ms), reply_rx).await {
             Ok(Ok(Ok(response))) => Ok(response),
-            // The worker link died: a transport failure, never a refusal.
             Ok(Ok(Err(error))) => Err(DirectRequestError::Wait(error)),
             Ok(Err(_)) => Err(DirectRequestError::Wait(anyhow!(
                 "the direct session connection closed. Socket: {}.",
@@ -790,10 +694,6 @@ impl DaemonClient {
         }
     }
 
-    /// The wire payload for a direct session command: the command itself
-    /// stamped with this client's id (the supervisor stamps it on the routed
-    /// path) and, for attach, the same slim-snapshot capability set, so both
-    /// paths return identical attach results.
     fn direct_command_payload(&self, command: &DaemonCommand) -> Result<Value> {
         let mut payload = serde_json::to_value(command)?;
         if let Some(object) = payload.as_object_mut() {
@@ -808,20 +708,15 @@ impl DaemonClient {
         Ok(payload)
     }
 
-    /// The active direct link's session, when this client upgraded.
     #[must_use]
     pub fn direct_session_id(&self) -> Option<String> {
         self.direct.session_id()
     }
 
-    /// Drop the direct link and keep plain supervisor routing.
     pub fn drop_direct(&self) {
         self.direct.drop_link();
     }
 
-    /// Upgrade this connection with a direct worker link for
-    /// `active_session_id`.
-    ///
     /// # Errors
     ///
     /// Never returns `Err`: every failure path returns `Ok(false)`.
@@ -867,16 +762,12 @@ impl DaemonClient {
         }
     }
 
-    /// Close the connection; pending requests fail with the closed error.
     pub fn close(&self) {
         self.direct.take_event_sender();
         self.drop_direct();
         let _ = self.writer.send(String::new());
     }
 
-    /// Dispose the connection outright: like [`Self::close`], but the writer
-    /// sender is DROPPED too — a half-attached client never survives the
-    /// reconnect window.
     pub fn hard_close(&mut self) {
         self.direct.take_event_sender();
         self.drop_direct();

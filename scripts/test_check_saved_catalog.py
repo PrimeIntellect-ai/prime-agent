@@ -130,7 +130,6 @@ class SavedCatalogGuards(unittest.TestCase):
                 self.refresh_raw(call)
             with self.subTest(mode=mode), self.assertRaises(AssertionError):
                 self.check(call)
-        # Dropped streamed items are legal under real Rust backpressure.
         call = self.call()
         del call['frames'][1:PAGE]
         self.refresh_raw(call)

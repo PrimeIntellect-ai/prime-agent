@@ -1,8 +1,3 @@
-//! The inline panel frame of the `/model` picker: bordered search field,
-//! effort rows, scroll indicator, selection detail, key hint, one blank
-//! line below the hint (the operator's 2026-09-24 spacing directive).
-//! Geometry is the TS `ModelSelectorComponent` inline path.
-
 use pa_types::ai::{Model, ModelThinkingLevel};
 use std::fmt::Write;
 
@@ -19,7 +14,6 @@ const PRICE_UNIT_TEXT: &str = "$ / 1M tokens";
 
 const PRICE_COLUMN_MIN_WIDTH: usize = 13;
 
-/// Render the picker's frame: the inline menu panel plus the model/effort hint row.
 pub(super) fn render(
     picker: &mut ModelPicker,
     theme: &Theme,
@@ -81,8 +75,6 @@ pub(super) fn render(
     lines
 }
 
-/// The primary cell of one row: the model name, or the name with the inline
-/// effort cluster when the window fits it.
 fn row_primary(
     picker: &ModelPicker,
     theme: &Theme,
@@ -136,8 +128,6 @@ fn row_primary(
     primary
 }
 
-/// The effort squares: one slot per on-level, filled up to the current effort,
-/// padded to the row's slot count.
 fn effort_square_spans(
     theme: &Theme,
     levels: &[ModelThinkingLevel],
@@ -164,7 +154,6 @@ fn effort_square_spans(
     let mut spans: Line = Vec::with_capacity(on_levels.len() + 1);
     for (index, _) in on_levels.iter().enumerate() {
         if index < filled {
-            // Filled squares: the effort pastel on the selected row, muted elsewhere.
             if selected {
                 let style = theme.effort_square_style();
                 spans.push(Span::styled("\u{25a0}".to_string(), style));
@@ -182,7 +171,6 @@ fn effort_square_spans(
     spans
 }
 
-/// The selected model's price detail block (TS `renderInlineModelDetails`).
 fn detail_lines(theme: &Theme, width: usize, model: &Model) -> Vec<Line> {
     let price = |value: Option<f64>| -> String {
         let Some(value) = value else {
@@ -257,8 +245,6 @@ fn detail_lines(theme: &Theme, width: usize, model: &Model) -> Vec<Line> {
         .collect()
 }
 
-/// The trailing key hint: the model/effort navigation hint on wide panes, the
-/// select/close core below 70 columns.
 fn hint_line(theme: &Theme, width: usize, kb: &KeybindingsManager) -> Line {
     let select_key = kb
         .first_key("tui.select.confirm")
@@ -288,7 +274,6 @@ fn hint_line(theme: &Theme, width: usize, kb: &KeybindingsManager) -> Line {
     hint_row(theme, width, &hint)
 }
 
-/// Truncate to a width and pad to it.
 fn truncate_pad(text: &str, width: usize, ellipsis: &str) -> String {
     if width == 0 {
         return String::new();

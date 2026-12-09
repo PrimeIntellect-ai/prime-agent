@@ -1,23 +1,12 @@
-//! Ephemeral action toasts: the top-right auto-dismiss overlay for short-lived
-//! action confirmations (clipboard copies and their kin).
-//!
-//! SANCTIONED DIVERGENCE from TS (#289 precedent): TS has no in-TUI toast surface;
-//! Rust keeps the chat row for what the transcript should remember, and momentary
-//! acks render as an overlay instead.
-
 use std::time::{Duration, Instant};
 
 use crate::{Line, Span};
 use ratatui::style::Style;
 
-/// How long a toast stays on screen before it auto-dismisses.
 pub const TOAST_TTL: Duration = Duration::from_secs(3);
 
-/// How many distinct toasts stack at once (the oldest drop first).
 pub const TOAST_STACK_LIMIT: usize = 3;
 
-/// One ephemeral confirmation: its text, how many times its action
-/// repeated inside the live window, and its expiry.
 #[derive(Debug, Clone)]
 struct Toast {
     text: String,
@@ -35,7 +24,6 @@ impl Toast {
         }
     }
 
-    /// The overlay label: repeats read as the count bump ("Copied … (x3)").
     fn label(&self) -> String {
         if self.repeats > 1 {
             format!(
@@ -49,26 +37,18 @@ impl Toast {
     }
 }
 
-/// The expiry `TOAST_TTL` out from `now` (overflow lands at `now`, which
-/// reads as expired).
 fn expiry(now: Instant) -> Instant {
     now.checked_add(TOAST_TTL).unwrap_or(now)
 }
 
-/// The active toast stack (oldest first, newest last).
 #[derive(Debug, Default)]
 pub struct Toasts {
     entries: Vec<Toast>,
 }
 
 impl Toasts {
-    /// Show a toast. A repeat whose toast is still on screen COALESCES into
-    /// it (TTL reset, count climb); the coalesced toast moves to the bottom,
-    /// and the stack caps with the oldest dropping first.
     pub fn push(&mut self, text: impl Into<String>) {
         let text = text.into();
-        // Only a still-visible toast coalesces; an expired one starts
-        // fresh.
         let now = Instant::now();
         if let Some(index) = self
             .entries
@@ -87,21 +67,17 @@ impl Toasts {
         }
     }
 
-    /// Drop the toasts whose TTL passed at `now`; `true` when any went.
     pub fn prune_expired(&mut self, now: Instant) -> bool {
         let before = self.entries.len();
         self.entries.retain(|toast| toast.expires_at > now);
         before != self.entries.len()
     }
 
-    /// The earliest entry's expiry, active or not: the run loop arms its
-    /// TTL wakeup on this so an idle surface still repaints away.
     #[must_use]
     pub fn next_expiry(&self) -> Option<Instant> {
         self.entries.iter().map(|toast| toast.expires_at).min()
     }
 
-    /// The still-active toasts' labels, oldest first.
     pub fn active(&self, now: Instant) -> Vec<String> {
         self.entries
             .iter()
@@ -110,9 +86,6 @@ impl Toasts {
             .collect()
     }
 
-    /// Fast-forward every toast's expiry by `age` (test hook; an expiry
-    /// too close to the monotonic clock's start lands at `now`, which
-    /// reads as expired).
     #[cfg(test)]
     pub(crate) fn age_by(&mut self, age: Duration) {
         let now = Instant::now();
@@ -122,10 +95,6 @@ impl Toasts {
     }
 }
 
-/// Composite the toasts over the frame's top transcript rows: each toast
-/// is a right-aligned pill — not a wholesale row replacement — so the
-/// covered row keeps its content (and its leading OSC 133 zone markers)
-/// outside the pill's columns. Rows at or past `end` stay untouched.
 pub fn overlay_toasts(
     frame: &mut [Line],
     start: usize,
@@ -134,8 +103,6 @@ pub fn overlay_toasts(
     width: usize,
     style: Style,
 ) {
-    // A window shorter than the stack keeps the NEWEST toasts: the latest
-    // acknowledgment is the one the user just triggered, so it never hides.
     let capacity = end.saturating_sub(start);
     let skip = toasts.len().saturating_sub(capacity);
     for (offset, text) in toasts.iter().skip(skip).enumerate() {
@@ -145,7 +112,6 @@ pub fn overlay_toasts(
         let Some(row) = frame.get_mut(start + offset) else {
             break;
         };
-        // A pill wider than the frame truncates to the frame edge.
         let pill = format!(" {text} ");
         let pill_width = crate::width::str_width(&pill).min(width);
         let col = width.saturating_sub(pill_width);
@@ -153,13 +119,7 @@ pub fn overlay_toasts(
         let mut out: Line = markers;
         let prefix = slice_columns_keeping_escapes(&rest, 0, col);
         out.extend(prefix);
-        // The pill never rides an open link region, whether the covered
-        // content opened one or a wrapped link carried one in from the
-        // row above: the close lands before the pill's cells, and an
-        // unmatched close is a terminal no-op.
         out.push(Span::raw(crate::hyperlinks::OSC8_CLOSE.to_string()));
-        // The pill sits at its right-edge column even when the covered
-        // content runs short: the prefix pads up to the column first.
         let prefix_width = crate::width::line_width(&out);
         if prefix_width < col {
             out.push(Span::raw(" ".repeat(col - prefix_width)));
@@ -174,9 +134,6 @@ pub fn overlay_toasts(
     }
 }
 
-/// Slice `line`'s visible columns `[start, start + length)`, keeping the
-/// zero-width escapes inside the range — TS `sliceByColumn` drops them,
-/// which would strip a covered OSC 8 hyperlink.
 fn slice_columns_keeping_escapes(line: &Line, start: usize, length: usize) -> Line {
     use unicode_segmentation::UnicodeSegmentation;
     let mut out: Line = Vec::new();
@@ -210,8 +167,6 @@ fn slice_columns_keeping_escapes(line: &Line, start: usize, length: usize) -> Li
     out
 }
 
-/// Append `text` to the slice, merging into the trailing span when the
-/// style already matches (the width module's span-merge shape).
 fn push_slice_text(out: &mut Line, style: ratatui::style::Style, text: &str) {
     if let Some(last) = out.last_mut() {
         if last.style == style {

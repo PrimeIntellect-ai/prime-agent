@@ -1,7 +1,3 @@
-//! The host adapter concern: the `RlmSubagentHost` wire surface
-//! (`spawn`, `create_session`, `list_subagents`, `delete_subagent`,
-//! `collect`, `rename`) over the supervisor's child-sessions registry,
-//! with the spawn-admission helpers only this surface uses.
 use pa_core::session_engine::rlm_host::RlmSpawnKind;
 
 use super::retirement::{Retirement, RetirementEvent, RetirementIntent};
@@ -70,8 +66,6 @@ pub(super) async fn wait_for_prompt_state(
     }
 }
 
-/// Resolve the child model with the daemon `allowedModels` allowlist enforced, refusing loudly with
-/// the typed error and the `model refused` event; the settings read runs on the blocking pool.
 async fn resolve_child_model_allowlisted(
     this: &SupervisorChildSessionsInner,
     reference: Option<&str>,
@@ -498,8 +492,6 @@ impl RlmSubagentHost for SupervisorChildSessions {
             )
             .await?;
             assert_thinking_supported(&this.agent_dir, request.thinking.as_deref(), &model)?;
-            // A depth-0 resident session is created exactly like a client
-            // `create`: the shared sessions dir and the requested cwd.
             let cwd = resolve_child_cwd(
                 Path::new(identity.cwd.as_deref().unwrap_or("/")),
                 request.cwd.as_deref(),
@@ -521,15 +513,11 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     &sessions_dir,
                     None,
                     &identity,
-                    // The TS minimal map for a depth-0 root (the
-                    // env-key heuristic is stated in the PR).
                     Some(create_session_launch_env(&model, |key| {
                         std::env::var(key).ok()
                     })),
                 )
                 .await?;
-            // The TS create-path summary validation: a resident depth-0
-            // session must never report another depth.
             if created.summary_rlm_depth.is_some_and(|depth| depth != 0) {
                 bail!("Daemon supervisor returned an invalid depth-0 session summary");
             }
@@ -558,10 +546,6 @@ impl RlmSubagentHost for SupervisorChildSessions {
         let this = Arc::clone(&self.inner);
         Box::pin(async move {
             let records = this.children.lock().await.clone();
-            // The children's live note and tool count join from the
-            // supervisor's pushed roster: one in-memory read, never a busy
-            // child worker round trip. A failed read keeps the last values
-            // each record observed; the settle watcher owns worker refreshes.
             let request_order = this
                 .observation_requests
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -599,8 +583,6 @@ impl RlmSubagentHost for SupervisorChildSessions {
             }
             let mut entries = Vec::with_capacity(records.len());
             for record in &records {
-                // A roster read is a snapshot: the rows serve the records'
-                // last observed state without another round trip.
                 let record = record.lock().await;
                 entries.push(SupervisorChildSessions::entry(&record));
             }
@@ -674,9 +656,6 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 bail!("No direct RLM subagent matches \"{target}\" in the current parent session");
             }
             let active_session_id = record.lock().await.active_session_id.clone();
-            // Kill first: a failed kill keeps the child tracked; the
-            // `rlmLedgerDelete` marker tells the supervisor this kill is a
-            // delete, never a plain stop.
             let record_guard = record.lock().await;
             let command = DaemonCommand::Kill {
                 id: None,
@@ -688,14 +667,6 @@ impl RlmSubagentHost for SupervisorChildSessions {
             };
             drop(record_guard);
             let was_running = {
-                // A delete of a LIVE run must not let a settle watcher that
-                // wakes inside the kill window append a clean
-                // `child_returned` beside the cancel line. The gate is this
-                // mark, not a fake settle: a fake settle would make the
-                // watcher treat the live run as finished and exit, which a
-                // failed kill would then strand (a live, unwatched child).
-                // A settled child's delete records no cancel line, so it
-                // leaves its return alone.
                 let mut row = record.lock().await;
                 let was_running = row.run.is_running();
                 if was_running && row.retirement.apply(RetirementEvent::BeginDelete) {
@@ -746,16 +717,11 @@ impl RlmSubagentHost for SupervisorChildSessions {
     ) -> RlmHostFuture<Vec<RlmChildResult>> {
         let this = Arc::clone(&self.inner);
         Box::pin(async move {
-            // Resolve targets outside the registry lock: `resolve_record`
-            // takes it too, and the tokio mutex is not re-entrant.
             let mut records: Vec<Arc<Mutex<ChildRecord>>> = if targets.is_empty() {
                 this.children.lock().await.clone()
             } else {
                 Vec::with_capacity(targets.len())
             };
-            // A target whose delete receipt already returned resolves
-            // immediately to its settled cancelled envelope; unknown
-            // selectors keep erroring (a respawned freed name wins first).
             let mut deleted_results: Vec<RlmChildResult> = Vec::new();
             for target in &targets {
                 let record = match this.resolve_record(target, "child").await {
@@ -888,11 +854,6 @@ impl RlmSubagentHost for SupervisorChildSessions {
     fn rename(&self, name: String, session_id: Option<String>) -> RlmHostFuture<String> {
         let this = Arc::clone(&self.inner);
         Box::pin(async move {
-            // Resolve the target: the caller's own session (an absent
-            // session id, its live active id, or its durable session id),
-            // or one direct child by rlm child id, active id, or durable
-            // session id ONLY — a child NAME never selects a rename
-            // target (TS `renameAgentFamilySession`).
             let identity = this.identity.lock().expect("identity lock").clone();
             let self_target = match &session_id {
                 None => true,
@@ -933,8 +894,6 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     ),
                 }
             };
-            // Serialize the daemon command and parent-side record update
-            // against another rename or delete of this child.
             let rename_lock = if let Some(record) = &record {
                 Some(record.lock().await.rename_lock.clone())
             } else {
@@ -952,17 +911,6 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     );
                 }
             }
-            // The rename itself is daemon-owned: the supervisor's live
-            // rename route reserves the name, asserts sibling uniqueness
-            // across the family, and appends the child's RLM ledger
-            // rename. `renamedBy: parent` marks the parent-directed
-            // rename so the renamed session's transcript notice names it.
-            // The child may be passivated — or a prior wake may have
-            // re-keyed its roster row past the record's spawn-time id —
-            // so the rename rides the same durable-selector wake retry
-            // the child prompts use (the record keeps the spawn-time
-            // routing id; only its durable session id still names a
-            // passivated child).
             let renamed_by = record.as_ref().map(|_| {
                 pa_core::session_engine::agent_messaging::AgentFamilyRelationship::Parent
                     .as_str()
@@ -982,9 +930,6 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 &format!("rename session \"{active_session_id}\""),
             )
             .await?;
-            // A parent-directed rename updates the parent-side record so
-            // the roster row, collect/delete selectors, and the parent's
-            // name-availability check all stop matching the old name.
             if let Some(record) = record {
                 record.lock().await.session_name = name.clone();
             }
@@ -992,7 +937,6 @@ impl RlmSubagentHost for SupervisorChildSessions {
         })
     }
 
-    /// The session's own worker answers, image payloads left out.
     fn session_messages(&self, start: i64, limit: u64, roles: Vec<String>) -> RlmHostFuture<Value> {
         let this = Arc::clone(&self.inner);
         Box::pin(async move {
@@ -1010,13 +954,6 @@ impl RlmSubagentHost for SupervisorChildSessions {
     }
 }
 
-/// Whether the child's durable session file already carries the spawn
-/// kickoff row (`agent_message` custom row with `details.id` =
-/// `spawn:<child id>`). The session file is the record a worker
-/// replacement replays from, so it arbitrates an ambiguous prompt-route
-/// failure: a row in the file was durably processed by the dead worker (a
-/// re-send would duplicate the first turn), a missing row provably never
-/// landed.
 fn session_file_carries_spawn_kickoff(session_file: Option<&str>, spawn_row_id: &str) -> bool {
     let Some(path) = session_file.filter(|path| !path.is_empty()) else {
         return false;

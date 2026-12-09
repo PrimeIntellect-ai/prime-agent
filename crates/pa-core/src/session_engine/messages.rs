@@ -1,6 +1,3 @@
-//! LLM-facing message conversion (TS `convertToLlm` plus the message
-//! presentation constants).
-
 use super::agent_messaging::sanitize_message_header_value;
 use crate::cron::AgentCronJob;
 use pa_types::ai::{
@@ -38,32 +35,20 @@ pub const MCP_CONNECTION_OUTCOME_CUSTOM_TYPE: &str = "mcp_connection_outcome";
 /// rename that changed an existing name leaves in the renamed session's
 /// transcript.
 pub const SESSION_RENAMED_CUSTOM_TYPE: &str = "session_renamed";
-/// TS `ASYNC_BASH_COMPLETION_PREVIEW_LABEL`: the queue-strip label the
-/// notice's queued row carries (the TUI renders it with its own label,
-/// no lane prefix).
 pub const ASYNC_BASH_COMPLETION_PREVIEW_LABEL: &str = "Background command finished";
-/// The queue-strip label the factory progress notice's queued row carries.
 pub const FACTORY_PROGRESS_PREVIEW_LABEL: &str = "Factory progress";
-/// The queue-strip preview label for a parked heartbeat fire; the queued row reads
-/// `Heartbeat prompt: <content>` instead of the lane-labeled preview.
 pub const HEARTBEAT_PROMPT_PREVIEW_LABEL: &str = "Heartbeat prompt";
-/// The queue-strip label the completion notice's queued row carries.
 pub const BACKGROUND_CELL_PREVIEW_LABEL: &str = "Background cell finished";
 
-/// Why an unsuccessful compaction ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompactionOutcomeReason {
     Threshold,
     Overflow,
-    /// The empty-reply recovery arm: a heavily loaded context that produced
-    /// an empty final reply compacts once before the turn retries.
     EmptyReply,
     Requested,
 }
 
 impl CompactionOutcomeReason {
-    /// The wire `reason` string: the outcome row's `details.reason` and the
-    /// `compaction_end` event's `reason`.
     #[must_use]
     pub fn wire(self) -> &'static str {
         match self {
@@ -75,19 +60,14 @@ impl CompactionOutcomeReason {
     }
 }
 
-/// How an unsuccessful compaction ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompactionOutcomeKind {
-    /// Nothing to summarize (TS `CompactionSkippedError`).
     Skipped,
-    /// Aborted mid-run.
     Cancelled,
-    /// The summarization failed.
     Failed,
 }
 
 impl CompactionOutcomeKind {
-    /// The wire `outcome` string: the outcome row's `details.outcome`.
     #[must_use]
     pub fn wire(self) -> &'static str {
         match self {
@@ -104,16 +84,11 @@ fn now_millis() -> u64 {
         .map_or(0, |duration| duration.as_millis() as u64)
 }
 
-/// The ONE line a recovered episode leaves in the chat, replacing the
-/// per-attempt error rows TS keeps.
 #[must_use]
 pub fn provider_retry_recovered_text(attempts: u32, last_error: &str) -> String {
     format!("Recovered after {attempts} retries: {last_error}")
 }
 
-/// The terminal-line text of a retry episode that gave up: the same text the TS
-/// `auto_retry_end` live row carries. A zero-attempt failure never retried — TS
-/// never emits this shape.
 #[must_use]
 pub fn provider_retry_exhausted_text(attempts: u32, final_error: &str) -> String {
     if attempts == 0 {
@@ -123,7 +98,6 @@ pub fn provider_retry_exhausted_text(attempts: u32, final_error: &str) -> String
     }
 }
 
-/// The durable disclosure row of one provider-retry episode.
 #[must_use]
 pub fn create_provider_retry_outcome_message(
     success: bool,
@@ -149,9 +123,6 @@ pub fn create_provider_retry_outcome_message(
     }
 }
 
-/// The durable disclosure row for an unsuccessful compaction: never
-/// model context — `convert_to_llm` drops it, so the KV-cacheable
-/// prefix is unaffected.
 #[must_use]
 pub fn create_compaction_outcome_message(
     content: &str,
@@ -171,8 +142,6 @@ pub fn create_compaction_outcome_message(
     }
 }
 
-/// The durable heartbeat delivery row: the job's prompt under the `[heartbeat:
-/// <schedule> run#<n>]` header, with the run bookkeeping in details.
 #[must_use]
 pub fn create_heartbeat_prompt_message(
     job: &AgentCronJob,
@@ -183,9 +152,6 @@ pub fn create_heartbeat_prompt_message(
         "[heartbeat: {schedule} run#{}]\n\n{}",
         job.run_count, job.prompt
     );
-    // The details block mirrors the TS JSON exactly: the fixed keys in the TS
-    // order, and the optional `nextRunAt`/`lastRunAt` omitted while undefined (TS
-    // `JSON.stringify` drops undefined fields, so a first fire carries no `lastRunAt`).
     let mut details = serde_json::Map::new();
     details.insert("jobId".to_string(), serde_json::json!(job.id));
     details.insert(
@@ -213,11 +179,6 @@ pub fn create_heartbeat_prompt_message(
     }
 }
 
-/// The detached kernel bash completion notice wrapped in closed
-/// `<harness_notice kind="bash_completed" ...>...</harness_notice>` tags
-/// (avoiding bare bracket headers that invite model self-continuation).
-/// A later kernel read that reaches the model first withdraws it through
-/// its details (`bash.consumed`).
 #[must_use]
 pub fn create_async_bash_completion_message(
     pid: u32,
@@ -390,9 +351,6 @@ pub fn create_background_cell_completion_message(
     }
 }
 
-/// The factory run milestone notice: `[factory-progress run:<id>] <kind>: <detail>`,
-/// the kernel's `snake_case` kind rendered with hyphens (`budget_exceeded` reads
-/// `budget-exceeded`). The details keep the kernel's raw values.
 #[must_use]
 pub fn create_factory_progress_message(
     run_id: &str,
@@ -419,8 +377,6 @@ pub fn create_factory_progress_message(
     }
 }
 
-/// Bash output rendered as a fenced block with a fence longer than any
-/// backtick run inside the output.
 fn bash_output_to_text(
     output: &str,
     exit_code: Option<i64>,
@@ -467,7 +423,6 @@ fn bash_output_to_text(
     text
 }
 
-/// Bash execution as user-facing text for LLM context.
 #[must_use]
 pub fn bash_execution_to_text(message: &pa_types::session::BashExecutionMessage) -> String {
     format!(
@@ -491,8 +446,6 @@ fn text_block(text: String) -> UserContentBlock {
     })
 }
 
-/// The LLM message view of session messages: session-only roles become user
-/// text turns; bookkeeping custom types drop out entirely.
 #[must_use]
 pub fn convert_to_llm(messages: &[AgentMessage]) -> Vec<AgentMessage> {
     let mut out = Vec::new();
@@ -523,9 +476,6 @@ pub fn convert_to_llm(messages: &[AgentMessage]) -> Vec<AgentMessage> {
                 ) {
                     continue;
                 }
-                // TS wraps a string content into a text-part array and
-                // passes block content through (the request's cacheable
-                // shape is the array either way).
                 let content = match custom.content.clone() {
                     UserContent::Text(text) => UserContent::Blocks(vec![text_block(text)]),
                     blocks @ UserContent::Blocks(_) => blocks,
@@ -570,13 +520,9 @@ pub fn convert_to_llm(messages: &[AgentMessage]) -> Vec<AgentMessage> {
     out
 }
 
-/// Convenience alias types used by the summarizer call.
 pub type LlmAssistantMessage = AssistantMessage;
 pub type LlmToolResultMessage = ToolResultMessage;
 
-/// The loop-boundary LLM conversion wired into the agent's seam: standard rows pass
-/// through; custom rows cross through the session wire shape so the session conversion
-/// rules apply (what lets the harness-digest row ride the loop to the provider).
 #[must_use]
 pub fn loop_convert_to_llm(
     messages: Vec<pa_agent::types::AgentMessage>,
@@ -600,21 +546,15 @@ pub fn loop_convert_to_llm(
     out
 }
 
-/// One loop custom row as its session wire shape, when it matches a known session
-/// role; unknown shapes read as unconvertible (TS drops them via the default arm).
 fn custom_message_to_session(custom: &pa_agent::types::CustomAgentMessage) -> Option<AgentMessage> {
     let wire = serde_json::to_value(custom).ok()?;
     serde_json::from_value(wire).ok()
 }
 
-/// One converted session row back into its loop wire shape (the shared camelCase wire
-/// form crosses the pa-core/pa-agent boundary by JSON round-trip).
 fn session_llm_row_to_loop(message: &AgentMessage) -> Option<pa_agent::types::Message> {
     serde_json::from_value(serde_json::to_value(message).ok()?).ok()
 }
 
-/// The `ConvertToLlmFn` handed to the pa-agent loop: infallible by contract
-/// (a failed wire round-trip drops the row, mirroring the TS default arm).
 #[must_use]
 pub fn engine_convert_to_llm() -> pa_agent::agent_loop::ConvertToLlmFn {
     std::sync::Arc::new(|messages: Vec<pa_agent::types::AgentMessage>| {
@@ -626,8 +566,6 @@ pub fn engine_convert_to_llm() -> pa_agent::agent_loop::ConvertToLlmFn {
 mod tests {
     use super::*;
 
-    /// SANCTIONED DIVERGENCE, operator ruling 2026-09-23: one durable
-    /// line per episode, never model context.
     #[test]
     fn provider_retry_outcome_row_is_the_one_line_and_never_context() {
         let recovered =
@@ -670,11 +608,8 @@ mod tests {
         assert!(convert_to_llm(&[AgentMessage::Custom(message)]).is_empty());
     }
 
-    /// TS `MCP_CONNECTION_OUTCOME_CUSTOM_TYPE`: the durable MCP
-    /// login/disconnect line is bookkeeping, never model context.
     #[test]
     fn mcp_connection_outcome_row_is_never_context() {
-        // The literal is the on-disk value a TS-era session file carries.
         let message = pa_types::session::CustomMessage {
             custom_type: "mcp_connection_outcome".to_string(),
             content: UserContent::Text("Connected acme (12 tools verified).".to_string()),
@@ -698,13 +633,12 @@ mod tests {
             true,
             Some("/tmp/full.txt"),
         );
-        assert!(rendered.contains("```\nhas `ticks` inside\n```")); // default fence
+        assert!(rendered.contains("```\nhas `ticks` inside\n```"));
         assert!(rendered.contains("Command exited with code 1"));
         assert!(rendered.contains("[Output truncated. Full output: /tmp/full.txt]"));
         assert!(bash_output_to_text("", None, false, false, None).contains("(no output)"));
         let cancelled = bash_output_to_text("x", None, true, false, None);
         assert!(cancelled.contains("(command cancelled)"));
-        // A 3-backtick run in the output forces a 4-backtick fence.
         let fenced = bash_output_to_text("a ``` b", None, false, false, None);
         assert!(fenced.contains("````\na ``` b\n````"));
     }
@@ -805,8 +739,6 @@ state
         assert_eq!(converted.len(), 2);
         match &converted[0] {
             pa_agent::types::Message::User(user) => {
-                // The digest row converts to a text-part array, not a
-                // bare string.
                 assert!(
                     matches!(&user.content, pa_agent::types::UserContent::Parts(parts)
                         if parts.iter().any(|part| matches!(part,
@@ -934,7 +866,6 @@ state
         assert_eq!(message.custom_type, "heartbeat_prompt");
         assert!(message.display);
         assert_eq!(message.timestamp, 1_000);
-        // The header sanitizes its schedule value.
         assert_eq!(
             message.content,
             UserContent::Text("[heartbeat: every 10m run#0]\n\ncheck the mission".to_string())
@@ -945,8 +876,6 @@ state
         assert_eq!(details["status"], "active");
         assert_eq!(details["runCount"], 0);
         assert_eq!(details["nextRunAt"], "2026-09-22T00:10:00.000Z");
-        // An undefined lastRunAt is omitted, not null (TS JSON.stringify
-        // drops undefined fields; a first fire carries no lastRunAt).
         assert!(details.get("lastRunAt").is_none());
         let delimited = crate::cron::AgentCronJob {
             schedule: crate::cron::AgentCronSchedule {
@@ -998,7 +927,6 @@ state
         assert_eq!(details["exitCode"], 2);
         assert!(details.get("stopped").is_none());
 
-        // Explicit-stop provenance preserves raw exitCode while annotating stopped.
         let stopped_win =
             create_async_bash_completion_message_with_provenance(42, "sleep 30", 1, true, 3_000);
         assert_eq!(
@@ -1012,7 +940,6 @@ state
         assert_eq!(details["exitCode"], 1);
         assert_eq!(details["stopped"], true);
 
-        // Exit 0 remains unchanged even when stopped is passed as true.
         let zero = create_async_bash_completion_message_with_provenance(43, "true", 0, true, 4_000);
         assert_eq!(
             zero.content,

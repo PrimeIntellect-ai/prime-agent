@@ -1,8 +1,3 @@
-//! Amazon Bedrock Converse Stream provider. Raw-HTTP implementation of the TS `amazon-bedrock.ts`:
-//! SigV4-signed `POST /model/{modelId}/converse-stream`, binary eventstream decoding, message
-//! conversion and cache points, credential/region resolution; bearer-token auth, `SigV4` skip for
-//! local gateways, GovCloud-safe request fields.
-
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
@@ -46,8 +41,7 @@ use crate::utils_inner::stream_failure::{
 
 pub const API_BEDROCK_CONVERSE_STREAM: &str = "bedrock-converse-stream";
 
-/// How Claude's thinking content is returned (`thinkingDisplay` in the TS).
-#[allow(dead_code)] // full TS option surface; variants set by callers
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BedrockThinkingDisplay {
     Summarized,
@@ -63,7 +57,6 @@ impl BedrockThinkingDisplay {
     }
 }
 
-/// Provider-specific request options.
 #[derive(Clone, Default)]
 pub struct BedrockOptions {
     pub base: StreamOptions,
@@ -74,8 +67,6 @@ pub struct BedrockOptions {
     pub thinking_budgets: Option<ThinkingBudgets>,
     pub interleaved_thinking: Option<bool>,
     pub thinking_display: Option<BedrockThinkingDisplay>,
-    /// Ordered (`BTreeMap`): the metadata serializes into the request body (`requestMetadata`), and
-    /// unordered iteration would leak random key order into the cacheable prefix.
     pub request_metadata: Option<std::collections::BTreeMap<String, String>>,
     pub bearer_token: Option<String>,
 }
@@ -89,8 +80,6 @@ impl BedrockOptions {
     }
 }
 
-/// Human-readable prefixes for Bedrock SDK exception names: the downstream retry logic matches
-/// patterns like `server.?error`, so the legacy prefix format is preserved.
 const BEDROCK_ERROR_PREFIXES: [(&str, &str); 5] = [
     ("InternalServerException", "Internal server error"),
     ("ModelStreamErrorException", "Model stream error"),
@@ -108,14 +97,10 @@ pub(crate) fn bedrock_error_prefix(exception_name: &str) -> String {
     exception_name.to_string()
 }
 
-/// `formatBedrockError`'s composed form for an AWS SDK exception: `{prefix}: {message}` with the
-/// human-readable prefix for known exception names (`prefix` falls back to the raw SDK exception
-/// name).
 pub(crate) fn bedrock_exception_message(exception_name: &str, message: &str) -> String {
     format!("{}: {}", bedrock_error_prefix(exception_name), message)
 }
 
-/// The endpoint's connection port (explicit, else the scheme default).
 fn bedrock_endpoint_port(endpoint: &str) -> u16 {
     url::Url::parse(endpoint)
         .ok()
@@ -123,9 +108,6 @@ fn bedrock_endpoint_port(endpoint: &str) -> u16 {
         .unwrap_or(443)
 }
 
-/// The AWS SDK error deserialization for a non-2xx response: the error name comes from the body
-/// `__type`/`code`, the message from the body `message` (defaulting to "`UnknownError`"); unknown
-/// names fall through `parsedBody.code || errorCode || statusCode`.
 fn bedrock_http_error(
     status: u16,
     body: &str,
@@ -149,7 +131,6 @@ fn bedrock_http_error(
     let header_code = headers
         .get("x-amzn-errortype")
         .map(|value| value.split(':').next().unwrap_or(value).to_string());
-    // The generic fallback names the error by the raw status code text.
     let exception_name = body_code
         .or(header_code)
         .unwrap_or_else(|| status.to_string());
@@ -162,7 +143,6 @@ fn bedrock_http_error(
     ProviderError::Http(ProviderHttpError {
         message: bedrock_exception_message(&exception_name, &message),
         // AWS SDK exceptions carry no `.status` field for the TS classifier
-        // (`$metadata.httpStatusCode` is not read).
         status: None,
         body: None,
         headers: HashMap::default(),
@@ -173,8 +153,6 @@ fn bedrock_http_error(
     })
 }
 
-/// The opened bedrock response, whichever transport produced it: the reqwest path (http1 handler,
-/// https ALPN) or the direct h2c path.
 enum BedrockResponse {
     Http(HttpResponse),
     H2(crate::providers::bedrock::h2::H2Response),
@@ -217,13 +195,10 @@ impl BedrockResponse {
     }
 }
 
-/// The TS `AWS_BEDROCK_FORCE_HTTP1` request-handler switch.
 fn bedrock_force_http1() -> bool {
     std::env::var("AWS_BEDROCK_FORCE_HTTP1").as_deref() == Ok("1")
 }
 
-/// The TS proxy-env request-handler switch: any configured proxy environment variable selects the
-/// http1 handler (reqwest honors the proxy environment natively).
 fn bedrock_proxy_configured() -> bool {
     [
         "HTTP_PROXY",
@@ -287,8 +262,6 @@ pub fn stream_bedrock(
                 } else {
                     StopReason::Error
                 };
-                // TS surfaces `formatBedrockError(error)`: the SDK exception name prefix form, not
-                // the classified stream-failure rewrite.
                 output.error_message = Some(error.to_string());
                 record_stream_failure(
                     (&model.provider, &model.id, &model.api),
@@ -423,8 +396,6 @@ fn build_additional_model_request_fields(model: &Model, options: &BedrockOptions
 
 use serde_json::Map;
 
-/// Percent-encode the model id for the `/model/{modelId}/converse-stream` path, matching the SDK's
-/// URI-component encoding of path labels.
 fn encode_model_id(model_id: &str) -> String {
     let mut encoded = String::new();
     for byte in model_id.bytes() {
@@ -438,8 +409,6 @@ fn encode_model_id(model_id: &str) -> String {
     encoded
 }
 
-/// Headers the Bedrock transport owns: caller/stream-option headers never override them — the
-/// `SigV4`/bearer credentials, the `SigV4` bookkeeping headers, and the fixed JSON body types.
 const BEDROCK_TRANSPORT_OWNED_HEADERS: [&str; 6] = [
     "authorization",
     "host",
@@ -449,16 +418,6 @@ const BEDROCK_TRANSPORT_OWNED_HEADERS: [&str; 6] = [
     "accept",
 ];
 
-/// The caller/stream-option headers (the injected session identity among them) that travel on
-/// the Bedrock request. They join the signed header set on the `SigV4` path: AWS expects every
-/// sent header to be signed.
-///
-/// Case-variant duplicates (an `X-PI-Session-Id` beside an `x-pi-session-id`) collapse to one
-/// canonical entry — a duplicated name in the signed set changes AWS's canonical request and the
-/// signature stops matching. The source is a `HashMap` whose iteration order is random, so
-/// "first wins" would be nondeterministic: the entry with the lexicographically smallest value
-/// wins instead, giving duplicate callers one stable canonical entry. Output sorts by name, so
-/// the merged set feeds the wire and the signed headers in a stable order.
 fn bedrock_caller_headers(options: &BedrockOptions) -> Vec<(String, String)> {
     let mut headers: Vec<(String, String)> = options
         .base
@@ -477,10 +436,6 @@ fn bedrock_caller_headers(options: &BedrockOptions) -> Vec<(String, String)> {
     headers
 }
 
-/// The extra header set the Bedrock request carries beside its fixed content types: the
-/// request-metadata mirror plus the caller headers, deduped case-insensitively to a single entry
-/// per name. The metadata mirror wins over a caller-supplied copy — it must match the
-/// `requestMetadata` the body carries.
 fn bedrock_extra_signed_headers(options: &BedrockOptions) -> Vec<(String, String)> {
     let mut headers: Vec<(String, String)> = Vec::new();
     if let Some(metadata) = &options.request_metadata {
@@ -497,10 +452,6 @@ fn bedrock_extra_signed_headers(options: &BedrockOptions) -> Vec<(String, String
 
 // Long by design: mirrors the provider's stream shape.
 #[allow(clippy::too_many_lines)]
-/// `transport_override` pins the wire transport for the converse-stream wire tests, whose mock
-/// speaks h2c only: the environment-derived selection (`AWS_BEDROCK_FORCE_HTTP1`, proxy
-/// variables) must not flip them onto the http1 handler. `None` derives the transport from the
-/// endpoint scheme and the environment, mirroring the TS request-handler switch.
 async fn run_stream(
     model: &Model,
     context: &Context,
@@ -510,7 +461,7 @@ async fn run_stream(
     transport_override: Option<crate::providers::bedrock::h2::BedrockTransport>,
 ) -> Result<(), ProviderError> {
     let options = options.cloned().unwrap_or_default();
-    let _ = get_env_api_key(&model.provider); // Bedrock auth never uses provider env keys
+    let _ = get_env_api_key(&model.provider);
 
     if options
         .base
@@ -606,8 +557,6 @@ async fn run_stream(
             headers.push((name.clone(), value.clone()));
         }
     } else {
-        // Resolution may run the profile's credential_process, so it honours the request's signal;
-        // leaving the select drops the resolution, which kills a stalled process.
         let cancelled = async {
             match &options.base.signal {
                 Some(signal) => signal.cancelled().await,
@@ -643,7 +592,7 @@ async fn run_stream(
         }
     }
 
-    // The TS request-handler selection: http2 by default, http1 for AWS_BEDROCK_FORCE_HTTP1 or a
+    // http2 by default, http1 for AWS_BEDROCK_FORCE_HTTP1 or a
     // proxy environment. Cleartext endpoints speak h2c prior-knowledge HTTP/2 directly; https
     // endpoints negotiate h2 via TLS ALPN through reqwest.
     let scheme = url::Url::parse(&url)
@@ -732,8 +681,6 @@ async fn run_stream(
         .or_else(|| response.header("x-amzn-request-id"));
 
     let mut state = BedrockStreamState::new();
-    // The TS try/catch encloses this whole streaming section, including the abort and stop-reason
-    // checks; the catch settles partial tool calls before the error event carries the message.
     let stream_result: Result<(), ProviderError> = async {
         let mut decoder = EventStreamDecoder::new();
         let mut stream_error: Option<ProviderError> = None;
@@ -909,7 +856,6 @@ pub fn stream_simple_bedrock(
     )
 }
 
-/// Registry provider for the `bedrock-converse-stream` API.
 pub struct BedrockConverseStreamProvider;
 
 impl Provider for BedrockConverseStreamProvider {
@@ -945,8 +891,6 @@ mod tests {
         SigV4Params,
     };
 
-    /// Throttling exceptions keep their name as the classification key ("throttl" -> `rate_limit`),
-    /// like the TS rethrown stream exception.
     #[test]
     fn bedrock_throttling_error_classifies() {
         let error = bedrock_http_error(
@@ -1000,9 +944,6 @@ mod tests {
         assert_eq!(normalize_tool_call_id(&"a".repeat(80)).len(), 64);
     }
 
-    /// Caller headers (the injected session identity among them) travel on the Bedrock request;
-    /// transport-owned headers (credentials, `SigV4` bookkeeping, the fixed JSON body types) never
-    /// come from options.
     #[test]
     fn caller_headers_travel_but_transport_owned_headers_do_not() {
         let options = BedrockOptions::from_base(StreamOptions {
@@ -1029,10 +970,6 @@ mod tests {
         );
     }
 
-    /// Case-variant duplicates in the caller headers collapse to one canonical entry: a
-    /// duplicated name in the signed set changes AWS's canonical request, and the signature
-    /// stops matching. The `HashMap` iteration order is random, so the lexicographically
-    /// smallest value wins — a stable, documented pick rather than a random first entry.
     #[test]
     fn case_variant_caller_headers_collapse_to_one_canonical_entry() {
         let options = BedrockOptions::from_base(StreamOptions {
@@ -1052,9 +989,6 @@ mod tests {
         );
     }
 
-    /// The merged extra signed set carries one entry per name: the request-metadata mirror beats
-    /// a caller-supplied copy of the same header (the mirror must match the body's
-    /// `requestMetadata`), and duplicated caller entries do not reach the signed set.
     #[test]
     fn merged_signed_headers_dedupe_the_metadata_overlap_and_caller_duplicates() {
         let options = BedrockOptions {
@@ -1086,8 +1020,6 @@ mod tests {
         );
     }
 
-    /// Signing the merged set puts every name in `SignedHeaders` exactly once — the duplicate
-    /// rejection AWS would otherwise answer with starts upstream of the signer.
     #[test]
     fn signing_the_merged_set_keeps_signed_headers_canonical() {
         let options = BedrockOptions::from_base(StreamOptions {
@@ -1147,8 +1079,6 @@ mod tests {
         ));
     }
 
-    /// Haiku 5.x thinks by default, so thinking off must send `thinking: {type: "disabled"}` on
-    /// Bedrock, as the Anthropic route does. Haiku 4.5 does not think unasked and gets no field.
     #[tokio::test]
     async fn thinking_off_disables_haiku_5_default_thinking() {
         for (id, name, expected) in [
@@ -1165,7 +1095,6 @@ mod tests {
         ] {
             let model = Model {
                 name: name.into(),
-                // A closed local port: the payload hook below cancels the request before it sends.
                 base_url: "http://127.0.0.1:9".into(),
                 ..test_model(id)
             };
@@ -1208,7 +1137,6 @@ mod tests {
             max_tokens: 65_536,
             ..test_model("anthropic.claude-sonnet-4-5-20250929-v1:0")
         };
-        // ~10_000 estimated input tokens -> 10_000 room left in a 20_000 context window.
         let context = Context {
             system_prompt: None,
             messages: vec![crate::types::Message::User(crate::types::UserMessage {
@@ -1255,9 +1183,6 @@ mod tests {
         );
     }
 
-    /// A scripted h2c converse-stream endpoint: 200 + the given event-stream body + a clean
-    /// `END_STREAM` (the HTTP-layer EOF). Drives the real transport and receive loop; no AWS
-    /// endpoint is needed (mirrors the h2 wire-test mocks).
     async fn converse_stream_endpoint(body: Vec<u8>) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1275,7 +1200,6 @@ mod tests {
             out
         }
 
-        /// HPACK: indexed `:status` 200 (0x88) + literal content-type (name index 31).
         fn response_headers() -> Vec<u8> {
             let content_type = b"application/vnd.amazon.eventstream";
             // HPACK literal lengths are u8; the fixed test content-type is 33 bytes.
@@ -1289,7 +1213,6 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
-            // Drain the client preface and settings until the request HEADERS arrive.
             let mut preface = vec![0u8; PREFACE.len()];
             socket.read_exact(&mut preface).await.unwrap();
             loop {
@@ -1311,9 +1234,7 @@ mod tests {
                 .write_all(&frame(0x1, 0x4, 1, &response_headers()))
                 .await
                 .unwrap();
-            // The whole body in one DATA frame with END_STREAM: the clean HTTP EOF.
             socket.write_all(&frame(0x0, 0x1, 1, &body)).await.unwrap();
-            // Hold the socket open until the client is done; the stream already ended cleanly.
             let mut rest = Vec::new();
             let _ = tokio::time::timeout(
                 std::time::Duration::from_millis(500),
@@ -1324,9 +1245,6 @@ mod tests {
         format!("http://127.0.0.1:{}", addr.port())
     }
 
-    /// One minimal otherwise-valid `ConverseStream` reply: messageStart, messageStop, then a
-    /// `metadata` event whose trailing message CRC is corrupted (discussion #4456's regression
-    /// case), all framed exactly as the wire sends them.
     fn converse_stream_body_with_corrupt_metadata_crc() -> Vec<u8> {
         use crate::providers::bedrock::eventstream::test_support::frame;
         let mut body = frame("messageStart", br#"{"role":"assistant"}"#);
@@ -1345,8 +1263,6 @@ mod tests {
         body
     }
 
-    /// Discussion #4456 regression: a corrupt-checksum `metadata` event followed by a clean HTTP
-    /// EOF must surface as a stream error — never a `Done` whose usage stays at the zero default.
     #[tokio::test]
     async fn corrupt_metadata_crc_then_clean_eof_errors_the_stream() {
         let url = converse_stream_endpoint(converse_stream_body_with_corrupt_metadata_crc()).await;
@@ -1354,7 +1270,6 @@ mod tests {
             base_url: url,
             ..test_model("test-model")
         };
-        // The bearer token skips SigV4/credential resolution: the request reaches the mock as-is.
         let options = BedrockOptions {
             bearer_token: Some("token".into()),
             ..Default::default()
@@ -1379,8 +1294,6 @@ mod tests {
             error.to_string().to_lowercase().contains("checksum"),
             "unexpected error: {error}"
         );
-        // The valid frames sharing the final chunk with the corrupt frame still settled into
-        // the partial reply before the error failed the request.
         let text = output
             .content
             .iter()
@@ -1393,8 +1306,6 @@ mod tests {
         assert_eq!(text, "settled text");
     }
 
-    /// The valid counterpart: the same reply with intact checksums completes on the clean EOF and
-    /// records the reported usage.
     #[tokio::test]
     async fn valid_converse_stream_completes_with_usage() {
         use crate::providers::bedrock::eventstream::test_support::frame;

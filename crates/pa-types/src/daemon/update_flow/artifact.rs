@@ -1,6 +1,3 @@
-//! The update flow's on-disk artifact vocabulary (spec §7): the coordinator identity, the intent
-//! lock, the status file, and the artifact path layout under `<agent-dir>/update-restarts/`.
-
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -10,8 +7,6 @@ use crate::JsonMap;
 
 use super::state::UpdateState;
 
-/// Opaque update identifier (a `UUIDv7` in practice), typed so status records, artifact paths, and
-/// prepare transactions cannot mix it up with session ids.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct UpdateId(pub String);
@@ -34,9 +29,6 @@ impl AsRef<str> for UpdateId {
     }
 }
 
-/// A process identity as recorded in update artifacts: `{pid, process_start_id}` (a recycled pid
-/// can never impersonate a live process), plus the supervisor-scoped fields the TS status file
-/// carries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateProcessIdentity {
@@ -51,8 +43,6 @@ pub struct UpdateProcessIdentity {
     pub rest: JsonMap,
 }
 
-/// `intent.json`: the per-socket coordinator lock (spec §4 `Acquire`): a live holder is `Join`ed, a
-/// recorded identity no longer alive is the only legal steal; heartbeats every 5 s.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateIntent {
     pub update_id: UpdateId,
@@ -64,13 +54,10 @@ pub struct UpdateIntent {
     pub rest: JsonMap,
 }
 
-/// `PRIME_AGENT_UPDATE_ROSTER`: the roster snapshot path the coordinator passes to the successor
-/// supervisor's spawn environment (spec §6: the one update-related input any boot reads).
 pub const UPDATE_ROSTER_ENV: &str = "PRIME_AGENT_UPDATE_ROSTER";
 
 pub const UPDATE_STATUS_FORMAT_VERSION: u64 = 1;
 
-/// Restore counts for the terminal report (TS `DaemonUpdateRestartCounts`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateStatusCounts {
@@ -80,8 +67,6 @@ pub struct UpdateStatusCounts {
     pub failed: u64,
 }
 
-/// One per-session restore failure (TS `DaemonUpdateRestartFailure`). Restore failures never fail
-/// the boot (spec §9): recorded, the session stays on disk for manual resume.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateStatusFailure {
@@ -89,9 +74,6 @@ pub struct UpdateStatusFailure {
     pub message: String,
 }
 
-/// The successor supervisor's hello resume contract (spec §10.3): whether
-/// the restore pass has finished. `update_id` is `None` on a normal boot.
-/// Rust-only extension (the TS close frame carries no resume contract).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DaemonUpdateResume {
@@ -100,9 +82,6 @@ pub struct DaemonUpdateResume {
     pub complete: bool,
 }
 
-/// `status.json`: the TS coordinator status-file schema (camelCase), with the spec's additions -
-/// `updateId` (the TS file's `requestId`) and the monotonic `epoch` so late writes from a dying
-/// predecessor cannot regress state (spec §4); `state` carries the new FSM vocabulary.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateStatus {
@@ -131,63 +110,46 @@ pub struct UpdateStatus {
     pub rest: JsonMap,
 }
 
-/// The update-flow scratch root: `<agent-dir>/update-restarts/`, swept unconditionally at
-/// supervisor
-/// boot, before the first client command (spec §6, invariant I2).
 #[must_use]
 pub fn update_restarts_dir(agent_dir: &Path) -> PathBuf {
     agent_dir.join("update-restarts")
 }
 
-/// The per-socket scratch dir `<agent-dir>/update-restarts/<socket_hash>/`; `socket_hash` is the
-/// sha256 hex of the normalized socket path (TS `socketKey`), derived by the caller's platform
-/// layer
-/// (this crate stays crypto-free) - both sides must derive it the same way.
 #[must_use]
 pub fn socket_update_dir(agent_dir: &Path, socket_hash: &str) -> PathBuf {
     update_restarts_dir(agent_dir).join(socket_hash)
 }
 
-/// `intent.json` — the coordinator lock inside a socket scratch dir.
 #[must_use]
 pub fn update_intent_path(socket_dir: &Path) -> PathBuf {
     socket_dir.join("intent.json")
 }
 
-/// `status.json` — the coordinator status file inside a socket scratch dir.
 #[must_use]
 pub fn update_status_path(socket_dir: &Path) -> PathBuf {
     socket_dir.join("status.json")
 }
 
-/// `prepared/<update-id>/` — the old supervisor's durable prepare artifact:
-/// written at `Snapshotted`, deleted by self-expiry or after `Restoring`.
 #[must_use]
 pub fn update_prepared_dir(socket_dir: &Path, update_id: &UpdateId) -> PathBuf {
     socket_dir.join("prepared").join(update_id.as_ref())
 }
 
-/// `roster.json` inside a prepared dir.
 #[must_use]
 pub fn update_roster_path(prepared_dir: &Path) -> PathBuf {
     prepared_dir.join("roster.json")
 }
 
-/// `marker.json` inside a prepared dir.
 #[must_use]
 pub fn update_marker_path(prepared_dir: &Path) -> PathBuf {
     prepared_dir.join("marker.json")
 }
 
-/// The TS-era supervisor manifest directory, `<agent-dir>/daemon-update-restarts/`.
-/// Nothing writes it anymore; the boot sweep deletes it if present (spec §6).
 #[must_use]
 pub fn legacy_update_restarts_dir(agent_dir: &Path) -> PathBuf {
     agent_dir.join("daemon-update-restarts")
 }
 
-/// The TS-era single-file update manifest, `<agent-dir>/daemon-update-restart.json`.
-/// Nothing writes it anymore; the boot sweep deletes it if present (spec §6).
 #[must_use]
 pub fn legacy_update_restart_status(agent_dir: &Path) -> PathBuf {
     agent_dir.join("daemon-update-restart.json")

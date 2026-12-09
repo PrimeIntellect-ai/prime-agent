@@ -1,7 +1,3 @@
-//! Headless e2e for the tray model label's effort suffix (TS
-//! `getModelContextLabel`): the tray renders `model:effort` while the
-//! session's model supports reasoning, keeps the bare model id when not,
-//! and the label follows a `/effort` switch live.
 #![cfg(unix)]
 #![warn(clippy::allow_attributes_without_reason)]
 
@@ -16,8 +12,6 @@ use support::{
     create_response, detach_response, options, run_headless, serve_connection, write_json, Request,
 };
 
-/// The session the mock serves: the `model` state block, the levels, and the live level (the value
-/// `set_thinking_level` moves). `fail_state_after_switch` fails every state read AFTER a switch.
 struct MockSession {
     model: Value,
     levels: Vec<String>,
@@ -25,7 +19,6 @@ struct MockSession {
     fail_state_after_switch: bool,
 }
 
-/// A reasoning model at the default level (the engine's `medium`, TS `DEFAULT_THINKING_LEVEL`).
 fn reasoning_session() -> MockSession {
     MockSession {
         model: json!({ "id": "glm-5.3", "name": "GLM 5.3", "provider": "zai", "reasoning": true }),
@@ -41,7 +34,6 @@ fn reasoning_session() -> MockSession {
     }
 }
 
-/// A model without reasoning: the daemon clamps its level to "off".
 fn plain_session() -> MockSession {
     MockSession {
         model: json!({
@@ -65,8 +57,6 @@ impl MockSession {
     }
 }
 
-/// One mock supervisor serving a single attached session: `set_thinking_level` moves the live level
-/// so the client's state re-reads observe the switch.
 struct MockSupervisor {
     listener: UnixListener,
     session: MockSession,
@@ -75,8 +65,6 @@ struct MockSupervisor {
 impl MockSupervisor {
     fn serve(mut self) {
         let (stream, _) = self.listener.accept().expect("accept");
-        // Armed by `set_thinking_level` when the session pins the failed-read fallback: every later
-        // state read refuses.
         let mut state_reads_fail = false;
         serve_connection(stream, &[], |writer, Request { id, kind, command }| {
             match kind {
@@ -127,8 +115,6 @@ impl MockSupervisor {
         });
     }
 
-    /// The slim attach result: one empty session whose state reports the model and its thinking
-    /// level (the tray label's inputs).
     fn attach_data(&self, id: &str) -> Value {
         json!({
             "type": "response",
@@ -165,8 +151,6 @@ impl MockSupervisor {
         })
     }
 
-    /// The live session state (the `get_state`/`get_connection_state` data block): the model with
-    /// its reasoning flag and the level `/effort` writes.
     fn state_data(&self, id: &str, command: &str) -> Value {
         json!({
             "type": "response",
@@ -201,8 +185,6 @@ fn run_plan(session: MockSession, steps: Vec<HeadlessStep>) -> Vec<String> {
     outcome.frames
 }
 
-/// `/effort` moves the tray's `model:effort` label live: the attach state seeds
-/// `glm-5.3:medium`, and the switch's level lands as `glm-5.3:high`.
 #[test]
 fn effort_command_moves_the_tray_model_label() {
     let steps = vec![
@@ -234,8 +216,6 @@ fn effort_command_moves_the_tray_model_label() {
     );
 }
 
-/// A successful `/effort` switch whose state re-read fails still moves the label: the requested
-/// level renders (TS `applyThinkingLevel` patches the connection state), never the stale suffix.
 #[test]
 fn effort_switch_with_failed_state_read_never_keeps_the_stale_suffix() {
     let mut session = reasoning_session();
@@ -264,7 +244,6 @@ fn effort_switch_with_failed_state_read_never_keeps_the_stale_suffix() {
     );
 }
 
-/// The state's level is "off", but the tray never carries a suffix.
 #[test]
 fn tray_label_stays_bare_without_reasoning() {
     let steps = vec![HeadlessStep::WaitRender {

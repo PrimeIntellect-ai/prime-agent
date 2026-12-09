@@ -1,13 +1,9 @@
-//! The interactive client-settings seam implementation: every call opens the
-//! file-backed settings manager over the run's directories.
-
 use anyhow::Result;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use pa_tui::client_settings::ClientSettings;
 
-/// The seam handle the interactive run carries.
 #[derive(Clone)]
 pub struct CliClientSettings {
     cwd: PathBuf,
@@ -21,7 +17,7 @@ pub struct CliClientSettings {
 impl CliClientSettings {
     #[cfg(test)]
     pub fn new(cwd: PathBuf, agent_dir: PathBuf) -> Arc<Self> {
-        Self::new_with_themes(cwd, agent_dir, Vec::new(), /*no_themes*/ false)
+        Self::new_with_themes(cwd, agent_dir, Vec::new(), false)
     }
 
     pub fn new_with_themes(
@@ -100,7 +96,6 @@ impl ClientSettings for CliClientSettings {
     fn set_harness_refinements(&self, enabled: bool) -> Result<()> {
         let mut manager = self.manager();
         manager.set_harness_refinements(enabled)?;
-        // Adoption bookkeeping stays off the UI input/paint path.
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let agent_dir = self.agent_dir.clone();
             runtime.spawn_blocking(move || {
@@ -188,8 +183,6 @@ impl ClientSettings for CliClientSettings {
             .theme_context_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Only populate on a cold cache if no `/reload` advanced the generation
-        // while this startup warm was resolving.
         if cache.is_none()
             && self
                 .theme_context_generation
@@ -227,8 +220,6 @@ impl ClientSettings for CliClientSettings {
     }
 
     fn default_service_tier(&self) -> String {
-        // The wire name of the persisted default tier; "default" when
-        // unset or unreadable.
         serde_json::to_value(self.manager().get_default_service_tier())
             .ok()
             .and_then(|value| value.as_str().map(str::to_string))
@@ -421,10 +412,6 @@ impl ClientSettings for CliClientSettings {
     }
 
     fn telemetry_notice_due(&self) -> bool {
-        // TS agent-session-services: telemetry enabled, onboarding
-        // already shown (a first interactive launch belongs to the
-        // onboarding screen; the notice surfaces on the next launch),
-        // and the notice not yet shown.
         let manager = self.manager();
         pa_core::session_engine::telemetry::telemetry_switch(&manager).enabled()
             && manager.get_onboarding_shown()
@@ -440,7 +427,6 @@ impl ClientSettings for CliClientSettings {
 mod tests {
     use super::*;
 
-    /// The seam over the real pa-core settings store.
     #[test]
     fn seam_round_trips_through_the_settings_store() {
         let dir = tempfile::TempDir::new().expect("temp dir");
@@ -490,15 +476,9 @@ mod tests {
             std::fs::read_to_string(agent_dir.join("settings.json")).expect("settings file");
         let value: serde_json::Value = serde_json::from_str(&content).expect("parse");
         assert_eq!(value["updateChannel"], "stable");
-        // ...and the /nightly on path's.
         settings.set_update_channel("nightly").expect("channel");
         assert_eq!(settings.update_channel().as_deref(), Some("nightly"));
 
-        // The factory's opt-in gate (`/factory on|off|status`): unset reads
-        // as disabled (the default off), and the write persists the exact
-        // nested-camelCase key the kernel's gate and the daemon's lane
-        // advertisement read -- over the same document, leaving the other
-        // keys alone.
         assert!(!settings.factory_enabled());
         settings.set_factory_enabled(true).expect("factory enabled");
         assert!(settings.factory_enabled());
@@ -576,18 +556,13 @@ mod tests {
             cwd.clone(),
             agent_dir.clone(),
             vec![cli_theme.clone()],
-            /*no_themes*/ false,
+            false,
         );
         let names = pa_tui::theme::available_theme_names(&settings.theme_context());
         assert!(names.contains(&"pkg-theme".to_string()));
         assert!(names.contains(&"cli-only".to_string()));
 
-        let no_themes = CliClientSettings::new_with_themes(
-            cwd,
-            agent_dir,
-            vec![cli_theme],
-            /*no_themes*/ true,
-        );
+        let no_themes = CliClientSettings::new_with_themes(cwd, agent_dir, vec![cli_theme], true);
         let restricted = pa_tui::theme::available_theme_names(&no_themes.theme_context());
         assert!(!restricted.contains(&"pkg-theme".to_string()));
         assert!(restricted.contains(&"cli-only".to_string()));
@@ -609,7 +584,6 @@ mod tests {
         let first_names = pa_tui::theme::available_theme_names(&settings.theme_context());
         assert!(first_names.contains(&"first".to_string()));
 
-        // Adding a theme on disk does not re-walk packages on cached reads.
         std::fs::write(
             themes_dir.join("second.json"),
             r##"{"name":"second","colors":{"accent":"#445566"}}"##,
@@ -618,7 +592,6 @@ mod tests {
         let cached_names = pa_tui::theme::available_theme_names(&settings.theme_context());
         assert!(!cached_names.contains(&"second".to_string()));
 
-        // Explicit refresh re-resolves and updates the cache.
         let refreshed_names =
             pa_tui::theme::available_theme_names(&settings.refresh_theme_context());
         assert!(refreshed_names.contains(&"second".to_string()));

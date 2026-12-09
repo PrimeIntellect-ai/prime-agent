@@ -1,7 +1,4 @@
-//! The transcript window against a paging mock: anchored scrolling through older
-//! pages, and a bounded resident run.
 #![cfg(unix)]
-// Casts: bounded fixture arithmetic.
 #![allow(
     clippy::too_many_lines,
     clippy::cast_possible_truncation,
@@ -22,12 +19,9 @@ use serde_json::{json, Value};
 use support::{options, serve_connection, write_json, Request};
 
 const TAIL: usize = 300;
-/// The window's page size and resident chunk count (the bound under test).
 const CHUNK: usize = 256;
 const RESIDENT_CHUNKS: usize = 8;
-/// Enough history above the tail that a climb to the top evicts resident chunks.
 const MESSAGES: usize = TAIL + (RESIDENT_CHUNKS + 3) * CHUNK;
-/// Paced batches that cover the whole session (about 13 messages per page at `HEIGHT`).
 const CLIMB: usize = MESSAGES / 12;
 const LEAF: &str = "leaf";
 const GAP_ROW: &str = "Loading newer history";
@@ -51,22 +45,15 @@ fn message(index: usize) -> Value {
     }
 }
 
-/// How the mock serves pages.
 #[derive(Clone, Copy, Default)]
 struct Paging {
-    /// Never answer newer pages (`from: start` with an `after` cursor).
     hold_newer: bool,
-    /// Never answer older pages (`from: end` with a `before` cursor).
     hold_older: bool,
-    /// After a `reload`, every page answers this late.
     slow_after_reload_ms: u64,
-    /// After a `reload`, the old branch anchor is gone (a navigation or fork).
     branch_changed_after_reload: bool,
-    /// Optional non-fatal `catalogWarning` returned by the mock `reload` handler.
     reload_catalog_warning: Option<&'static str>,
 }
 
-/// The paging daemon: `MESSAGES` rows, a `TAIL`-row attach, and pages served by id.
 struct MockSupervisor {
     listener: UnixListener,
     paging: Paging,
@@ -216,7 +203,6 @@ fn key(code: crossterm::event::KeyCode) -> HeadlessStep {
     ))
 }
 
-/// `(row, message index)` for every marker line of a frame, top to bottom.
 fn marker_rows(frame: &str) -> Vec<(usize, usize)> {
     frame
         .lines()
@@ -230,8 +216,6 @@ fn marker_rows(frame: &str) -> Vec<(usize, usize)> {
 
 const ROWS_PER_MESSAGE: isize = 3;
 
-/// The transcript row at the frame's top, from its marker lines above any gap row
-/// (which must agree). The first message has no leading spacer, so it is skipped.
 fn transcript_row(frame: &str) -> isize {
     let gap = frame
         .lines()
@@ -249,9 +233,6 @@ fn transcript_row(frame: &str) -> isize {
     rows[0]
 }
 
-/// The content's move between consecutive frames, in rows (positive: it moved down).
-/// A chunk landing above or evicted below must never move it, so every move is one
-/// scroll step.
 fn moves(frames: &[String]) -> Vec<(usize, isize)> {
     frames
         .windows(2)
@@ -264,8 +245,6 @@ fn top_marker(frame: &str) -> Option<usize> {
     marker_rows(frame).first().map(|(_, index)| *index)
 }
 
-/// Paced steps: the plan pauses after each batch so arrived pages apply between
-/// batches, as they do between a user's keystrokes.
 fn paced(batch: &[HeadlessStep], batches: usize) -> Vec<HeadlessStep> {
     let mut steps = vec![HeadlessStep::WaitRender {
         needle: format!("msg-{:05}", MESSAGES - 1),
@@ -317,8 +296,6 @@ fn scrolling_up_through_older_pages_keeps_the_viewport_anchored() {
 
 #[test]
 fn the_resident_run_stays_bounded_and_refills_on_return() {
-    // Climb to the session top, then descend with newer pages held: the rows still
-    // resident below the top end at the gap row after at most the resident chunks.
     let mut up = paced(&[key(crossterm::event::KeyCode::PageUp)], CLIMB);
     up.extend(
         paced(&[key(crossterm::event::KeyCode::PageDown)], CLIMB)
@@ -363,9 +340,6 @@ fn the_resident_run_stays_bounded_and_refills_on_return() {
          but reached msg-{resident_end:05}:\n{gap}"
     );
 
-    // Unheld, the descent refetches the evicted rows: every message renders on the way
-    // back down, in order, without a skip.
-    // The climb ends with the top key, so the descent starts from a top-anchored window.
     let mut steps = paced(&[key(crossterm::event::KeyCode::PageUp)], CLIMB);
     steps.push(HeadlessStep::ScrollTop);
     steps.extend(
@@ -421,8 +395,6 @@ fn the_resident_run_stays_bounded_and_refills_on_return() {
     );
 }
 
-/// Climb into the older chunks, then `/reload`: the transcript is replaced from the daemon
-/// while every page answers slowly.
 fn reload_from_mid_history(paging: Paging) -> (usize, Vec<String>) {
     let mut steps = paced(&[key(crossterm::event::KeyCode::PageUp)], 40);
     steps.push(HeadlessStep::WaitMs(300));

@@ -76,7 +76,6 @@ impl ContextLedger {
         facts
     }
 
-    /// The tombstoned child ids of one parent session file.
     pub fn tombstoned_ids(&self, parent_file: &Path) -> HashSet<String> {
         self.tombstoned
             .get(&crate::lease::canonical_session_path(parent_file))
@@ -84,14 +83,11 @@ impl ContextLedger {
             .unwrap_or_default()
     }
 
-    /// Whether this exact session file was tombstoned; called on the blocking walk.
     pub(crate) fn is_tombstoned_file(&self, path: &Path) -> bool {
         self.tombstoned_files
             .contains(&crate::lease::canonical_session_path(path))
     }
 
-    /// Set a child node's `factory` run tag from the ledger edge of its
-    /// session file.
     fn tag(&self, node: &mut Value, session_file: &Path) {
         if let Some(tag) = self
             .factory
@@ -159,27 +155,19 @@ pub fn load_context_tree_child(
         .map(|(_, node)| node)
 }
 
-/// The node and the exact file it read, so a stale live roster snapshot
-/// can be fenced against durable tombstones without hiding a reused id.
 pub(crate) fn load_context_tree_child_with_path(
     artifacts_root: &Path,
     child_dir: &Path,
     registry: &ModelRegistry,
     ledger: &ContextLedger,
 ) -> Option<(PathBuf, Value)> {
-    // The newest VALID session file: artifact dirs carry sibling `.jsonl`
-    // files that are not sessions, so candidates are tried newest-first.
     let store = newest_session_files(child_dir)
         .iter()
         .find_map(|file| SessionFile::open(file).ok())?;
-    // Label, status, and model follow the same gap-bridged branch as the
-    // usage totals: a ghost-parent gap must not strip a child of its identity.
     let branch = store.branch_bridged();
     let all_entries = store.entries();
     let (own_usage, total_usage) =
         crate::state_getters::compute_own_and_total_usage(&branch, all_entries);
-    // The per-model own-usage breakdown rides the child node too (a child
-    // that itself switched models shows which model billed its spend).
     let own_usage_by_model = crate::state_getters::compute_own_usage_by_model(
         &branch,
         all_entries,
@@ -213,9 +201,6 @@ pub(crate) fn load_context_tree_child_with_path(
         node["ownUsageByModel"] = json!(by_model);
     }
     ledger.tag(&mut node, &store.path);
-    // The child's own deleted subagents stay hidden one level down and
-    // bill through their deleted rows: the ledger keys by the deleted
-    // child's parent session file.
     let mut children = load_context_tree_children(
         artifacts_root,
         store.session_id(),
@@ -228,9 +213,6 @@ pub(crate) fn load_context_tree_child_with_path(
     Some((store.path, node))
 }
 
-/// Build the nodes for every persisted child dir of one session (TS
-/// `loadContextTreeChildrenFromDisk`): the `sub-*` dirs under
-/// `<artifacts_root>/<session_id>/`, skipping already-represented ids.
 pub fn load_context_tree_children(
     artifacts_root: &Path,
     session_id: &str,
@@ -252,8 +234,6 @@ pub fn load_context_tree_children(
         .collect()
 }
 
-/// `sub-*` child session dirs sorted by modification time (TS
-/// `listChildSessionDirs`).
 fn child_session_dirs(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -271,8 +251,6 @@ fn child_session_dirs(dir: &Path) -> Vec<PathBuf> {
     dirs.into_iter().map(|(_, path)| path).collect()
 }
 
-/// The `.jsonl` files in a dir, newest first: opens keep the first
-/// readable session, skipping non-session siblings.
 fn newest_session_files(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -289,8 +267,6 @@ fn newest_session_files(dir: &Path) -> Vec<PathBuf> {
     files.into_iter().map(|(_, path)| path).collect()
 }
 
-/// The first user message's compacted text on the branch (TS
-/// `readUserMessageText` + `compactLabel`).
 fn branch_user_label(entry: &crate::session_store::SessionEntry) -> Option<String> {
     let message = entry.fields.get("message")?;
     if message.get("role").and_then(Value::as_str) != Some("user") {
@@ -316,8 +292,6 @@ fn branch_user_label(entry: &crate::session_store::SessionEntry) -> Option<Strin
     Some(compact_label(&compact))
 }
 
-/// Collapse to one line and cap at 80 chars with an ellipsis (TS
-/// `compactLabel`).
 fn compact_label(text: &str) -> String {
     if text.chars().count() <= LABEL_MAX_CHARS {
         return text.to_string();
@@ -329,8 +303,6 @@ fn compact_label(text: &str) -> String {
     format!("{}{}", kept.trim_end(), ELLIPSIS)
 }
 
-/// The terminal status a persisted branch implies (TS `statusFromBranch`):
-/// errored and aborted runs must not render as successful.
 fn status_from_branch(branch: &[&crate::session_store::SessionEntry]) -> &'static str {
     for entry in branch.iter().rev() {
         let Some(message) = entry.fields.get("message") else {
@@ -348,8 +320,6 @@ fn status_from_branch(branch: &[&crate::session_store::SessionEntry]) -> &'stati
     "done"
 }
 
-/// The branch's effective model (TS walks `model_change` entries, last
-/// wins).
 fn branch_model(branch: &[&crate::session_store::SessionEntry]) -> Option<(String, String)> {
     branch.iter().rev().find_map(|entry| {
         (entry.type_ == "model_change").then(|| {
@@ -370,8 +340,6 @@ fn branch_model(branch: &[&crate::session_store::SessionEntry]) -> Option<(Strin
     })
 }
 
-/// The registry's context window for one model (the TS
-/// `ContextWindowResolver`).
 fn context_window_of(registry: &ModelRegistry, provider: &str, model_id: &str) -> Option<u64> {
     registry
         .get_all()
@@ -399,8 +367,6 @@ mod tests {
         )
     }
 
-    /// Write one child session file with a user row and an assistant row
-    /// carrying usage; returns the child dir.
     fn write_child(parent_dir: &Path, name: &str, session_id: &str, stop: &str) -> PathBuf {
         let child_dir = parent_dir.join(name);
         std::fs::create_dir_all(&child_dir).unwrap();
@@ -467,7 +433,6 @@ mod tests {
             json!({ "provider": "prime-inference", "id": "internal/glm-5.3-fast" })
         );
 
-        // An errored child renders as errored; an aborted one as cancelled.
         let errored = write_child(&parent, "sub-errored", "01a0child-0001", "error");
         let node =
             load_context_tree_child(&artifacts, &errored, &registry(), &ContextLedger::default())
@@ -481,9 +446,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A subagent's node attributes its spend to ITS model: the by-model bucket
-    /// subtracts the grandchild's attribution exactly like `ownUsage`
-    /// ($0.065 = $0.088 aggregate - $0.023 grandchild).
     #[test]
     fn disk_child_attributes_its_own_spend_to_its_model() {
         let root = dir();
@@ -579,8 +541,6 @@ mod tests {
             buckets[0]["ownUsage"]["cost"]["total"].as_f64(),
             Some(0.088 - 0.023)
         );
-        // A file whose usage rows resolve to no model degrades to the
-        // plain totals: no partial breakdown (an absent wire field).
         let modelless = parent.join("sub-modelless");
         std::fs::create_dir_all(&modelless).unwrap();
         let bare = [
@@ -660,8 +620,6 @@ mod tests {
             "01a0child-0000",
             "stop",
         );
-        // A grandchild session under the child's own artifact tree, plus a
-        // nested decoy dir inside the child dir that must NOT be walked.
         write_child(
             &artifacts.join("01a0child-0000"),
             "sub-grand",

@@ -1,5 +1,3 @@
-//! Anthropic Messages conversion: content blocks, messages, and tools.
-
 use serde_json::{json, Map, Value};
 
 use crate::providers::anthropic::{get_anthropic_compat, to_claude_code_name, CacheControl};
@@ -184,7 +182,7 @@ pub fn convert_messages(
                             // never get here: the transform step drops them, and turns thinking
                             // from another model into text.) It is never replayed as `text`: the
                             // model reads that as its own earlier reply and starts echoing its
-                            // reasoning (discussion #3391). Non-signing endpoints expect their
+                            // reasoning. Non-signing endpoints expect their
                             // reasoning passed back, so it replays as an unsigned `thinking`
                             // block; Claude rejects a thinking block without a valid signature, so
                             // there it is dropped.
@@ -227,7 +225,6 @@ pub fn convert_messages(
                 }));
             }
             Message::ToolResult(_tool_result) => {
-                // Collect all consecutive toolResult messages into one user turn.
                 let mut tool_results: Vec<Value> = Vec::new();
                 let mut j = index;
                 while j < transformed.len() {
@@ -253,7 +250,6 @@ pub fn convert_messages(
         index += 1;
     }
 
-    // Add cache_control to the last user message to cache conversation history.
     if let Some(cache_control) = cache_control {
         if let Some(last) = params.last_mut() {
             if last.get("role").and_then(|value| value.as_str()) == Some("user") {
@@ -349,7 +345,6 @@ mod tests {
     use crate::types::{Context, Message, Model};
     use serde_json::{json, Value};
 
-    /// A model on a non-signing Anthropic-compatible endpoint (discussion #3391).
     fn mimo() -> Model {
         model(&json!({"id": "mimo-v2.6-pro", "provider": "xiaomi"}))
     }
@@ -372,8 +367,6 @@ mod tests {
         serde_json::from_value(model).expect("model json")
     }
 
-    /// The request messages for a user prompt, one same-model assistant turn of `blocks`, and a
-    /// follow-up prompt.
     fn convert(model: &Model, blocks: &Value) -> Vec<Value> {
         let messages: Vec<Message> = serde_json::from_value(json!([
             {"role": "user", "content": "rebuild", "timestamp": 1},
@@ -412,8 +405,6 @@ mod tests {
         ])
     }
 
-    /// Discussion #3391: a non-signing endpoint gets its unsigned thinking back as `thinking`
-    /// blocks, never as visible text the model then imitates.
     #[test]
     fn unsigned_thinking_replays_as_thinking_on_a_non_signing_endpoint() {
         assert_eq!(
@@ -426,8 +417,6 @@ mod tests {
         );
     }
 
-    /// Claude rejects a thinking block without a valid signature, so unsigned thinking is dropped
-    /// there, and on any model whose compat says it requires one.
     #[test]
     fn unsigned_thinking_is_dropped_where_a_signature_is_required() {
         let mut flagged = mimo();
@@ -443,7 +432,6 @@ mod tests {
         }
     }
 
-    /// Signed thinking still replays as a `thinking` block with its signature.
     #[test]
     fn signed_thinking_replays_as_thinking() {
         // Omitted thinking carries the same signature with an empty summary.

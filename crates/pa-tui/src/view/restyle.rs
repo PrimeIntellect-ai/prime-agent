@@ -1,20 +1,12 @@
-//! The selection restyle: visible window rows restyle only where the
-//! selection changed — a drag extension styles the newly covered row,
-//! not the window. Frames with no selection armed skip the pass.
-
 use super::AgentView;
 use crate::Line;
 
 #[cfg(test)]
 thread_local! {
-    /// Rows the last restyle re-styled (the selection-diff verifier).
     pub(super) static RESTYLE_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Frames the restyle rebuilt from scratch (content or window changed).
     pub(super) static RESTYLE_REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// One cached window of styled rows: the walked (unstyled) base rows, the highlighted rows,
-/// and the span each row carries. Valid while the base rows and start hold.
 #[derive(Default)]
 pub(crate) struct SelectionRestyle {
     start: usize,
@@ -30,17 +22,12 @@ impl SelectionRestyle {
 }
 
 impl AgentView {
-    /// Style the window rows for the active selection, reusing cached
-    /// rows wherever the highlight did not change (a drag frame's cost
-    /// is the selection diff).
     pub(crate) fn selection_styled_window(&mut self, base: Vec<Line>, start: usize) -> Vec<Line> {
         #[cfg(test)]
         {
             RESTYLE_ROWS.with(|count| count.set(0));
             RESTYLE_REBUILDS.with(|count| count.set(0));
         }
-        // No selection anchor is armed: the styled window is the base rows themselves, and a
-        // scroll frame skips the whole-window clone; an armed selection keeps the pass.
         if !self.has_selection() && !self.selection.is_dragging() {
             return base;
         }
@@ -104,7 +91,6 @@ mod tests {
     use crate::Span;
     use ratatui::style::Modifier;
 
-    /// A view whose first user row renders on a known window row.
     fn view() -> AgentView {
         let mut view = AgentView::new(crate::theme::Theme::builtin(
             "prime",
@@ -123,8 +109,6 @@ mod tests {
         view.visible_transcript_window(100, 30)
     }
 
-    /// The screen row holding a needle (screen geometry): one header
-    /// row above the window, so the window index plus one.
     fn row_of(view: &mut AgentView, needle: &str) -> usize {
         let (base, _) = base_rows(view);
         (0..base.len())
@@ -147,12 +131,9 @@ mod tests {
         }
         view.render_frame(100, 30);
         view.scroll_by(-5);
-        // Without a selection the restyle neither rebuilds nor
-        // re-styles a row.
         view.render_frame(100, 30);
         RESTYLE_ROWS.with(|rows| assert_eq!(rows.get(), 0));
         RESTYLE_REBUILDS.with(|rebuilds| assert_eq!(rebuilds.get(), 0));
-        // A live drag still restyles: the fast path never covers one.
         let (base, start) = base_rows(&mut view);
         let row = row_of(&mut view, "scroll body");
         view.begin_selection(row, 2);
@@ -164,18 +145,12 @@ mod tests {
     #[test]
     fn a_drag_extension_restyles_only_the_changed_rows() {
         let mut view = view();
-        // One composed frame mounts the transcript window (the selection
-        // surface needs `window_rows`).
         view.render_frame(100, 30);
         let (base, start) = base_rows(&mut view);
         let row = row_of(&mut view, "row zero");
-        // Drag across three window rows, then extend by one more: the first styled frame is a
-        // cold rebuild, the extension styles only the newly covered row.
         view.begin_selection(row, 2);
         view.extend_active_selection(row + 3, 6);
         let styled = view.selection_styled_window(base.clone(), start);
-        // The drag's first styled frame rebuilds the whole window; the
-        // extension below proves the steady-state diff takes over.
         RESTYLE_ROWS.with(|rows| assert_eq!(rows.get(), base.len()));
         RESTYLE_REBUILDS.with(|rebuilds| assert_eq!(rebuilds.get(), 1));
         view.extend_active_selection(row + 4, 6);
@@ -206,7 +181,6 @@ mod tests {
         let row = row_of(&mut view, "row zero");
         view.begin_selection(row, 2);
         view.selection_styled_window(base, start);
-        // A new entry changes the walked rows: the cache rebuilds.
         view.push_entry(ChatEntry::User {
             text: "row two".into(),
         });
