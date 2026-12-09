@@ -358,6 +358,18 @@ impl AgentSessionEngine {
         self.resolve_model()
     }
 
+    /// The session's resolved delegation effort (the create flag, a
+    /// spawn's stepped-down inheritance, or the settings default): the
+    /// prompt layer's input and the spawn step-down seed.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the subagent-effort lock is poisoned.
+    #[must_use]
+    pub fn subagent_effort(&self) -> Option<pa_types::ai::SubagentEffort> {
+        *self.subagent_effort.read().expect("subagent effort lock")
+    }
+
     /// The effective session thinking level: the create-config flag, then the
     /// settings default, then "medium" — clamped to what the model supports; an
     /// unresolvable model degrades to "off". Resolved once and cached.

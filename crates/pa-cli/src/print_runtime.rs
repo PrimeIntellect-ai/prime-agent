@@ -1391,7 +1391,6 @@ async fn select_model(
         })
 }
 
-/// Resolve the session thinking level: the CLI flag, then the settings
 /// The session's delegation effort: the `--subagent-effort` flag, else the
 /// settings default. Unset stays unset — no prompt layer, no inheritance.
 pub(crate) fn resolve_subagent_effort(

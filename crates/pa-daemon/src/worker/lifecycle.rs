@@ -350,10 +350,17 @@ impl Worker {
         // already resolved on the engine), and the TS replacement runtime
         // carries no inherited max-depth: the moved-to session's persisted
         // chat override, the global setting, the env, or the default
-        // resolve it (`_resolveRlmMaxDepth` precedence). The harness's
-        // child engine file rides along: TS children inherit the
-        // replacement runtime's `sessionConfig`, which the runtime keeps
-        // across its swaps.
+        // resolve it (`_resolveRlmMaxDepth` precedence). The delegation
+        // effort rides the rebind like the thinking level: the create flag
+        // or spawn inheritance already resolved on the engine, and `None`
+        // would reset an explicit `--subagent-effort` to the settings
+        // default. The harness's child engine file rides along: TS children
+        // inherit the replacement runtime's `sessionConfig`, which the
+        // runtime keeps across its swaps.
+        let subagent_effort = self
+            .agent_engine
+            .as_ref()
+            .and_then(|engine| engine.subagent_effort());
         match self
             .engine
             .configure_rlm_identity(crate::engine::RlmSessionIdentity {
@@ -363,7 +370,7 @@ impl Worker {
                 session_id: Some(summary.session_id.clone()),
                 session_file: summary.session_file.clone(),
                 thinking: None,
-                subagent_effort: None,
+                subagent_effort,
                 child_script,
                 // A TS replacement runtime has no semantic spawn.
                 semantic_spawn: None,
@@ -1493,5 +1500,53 @@ mod tests {
             .expect("barrier must answer once compaction pause and queued work clear")
             .expect("waiter join");
         assert!(response.success, "barrier failed: {response:?}");
+    }
+    /// T-0338: a whole-session replacement rebinds the RLM identity with
+    /// the delegation effort the create flag configured — `None` on the
+    /// rebind would reset an explicit `--subagent-effort` to the settings
+    /// default (or drop the prompt layer entirely).
+    #[tokio::test]
+    async fn a_replaced_session_keeps_the_configured_subagent_effort() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("agent")).unwrap();
+        let config = WorkerConfig {
+            socket_path: dir.path().join("worker.sock"),
+            supervisor_socket_path: std::path::PathBuf::new(),
+            token: "token".to_string(),
+            worker_instance_id: String::new(),
+            active_session_id: "effort-replace-session".to_string(),
+            agent_dir: dir.path().join("agent"),
+            recovery_journal_path: dir.path().join("recovery.jsonl"),
+            telemetry_disabled: None,
+            script: None,
+        };
+        let worker = std::sync::Arc::new(Worker::new(config, None));
+        let created = worker
+            .dispatch(
+                "create",
+                &json!({
+                    "noSession": true,
+                    "cwd": "/tmp",
+                    "name": "effort-replace",
+                    "subagentEffort": "off",
+                }),
+            )
+            .await;
+        assert!(created.success, "create failed: {created:?}");
+        let engine = worker.agent_engine.as_ref().expect("the engine");
+        assert_eq!(
+            engine.subagent_effort(),
+            Some(pa_types::ai::SubagentEffort::Off),
+            "the create flag must configure the effort"
+        );
+
+        // The replacement rebind (the `/new`-class swap): the create flag
+        // must survive it.
+        worker.refresh_replaced_session_state().await;
+        assert_eq!(
+            engine.subagent_effort(),
+            Some(pa_types::ai::SubagentEffort::Off),
+            "the replacement rebind dropped the configured subagent effort"
+        );
     }
 }

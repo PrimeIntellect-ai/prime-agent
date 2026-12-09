@@ -332,17 +332,6 @@ impl SettingsManager {
         self.save_global(&["defaultThinkingLevel"])
     }
 
-    /// # Errors
-    ///
-    /// Returns an error when the global settings file cannot be written.
-    pub fn set_default_subagent_effort(
-        &mut self,
-        effort: pa_types::ai::SubagentEffort,
-    ) -> Result<()> {
-        self.global.default_subagent_effort = Some(effort);
-        self.save_global(&["defaultSubagentEffort"])
-    }
-
     /// The auto-retry toggle (`retry.enabled`).
     ///
     /// # Errors
