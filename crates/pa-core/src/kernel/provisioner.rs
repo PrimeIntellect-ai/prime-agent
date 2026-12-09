@@ -1397,6 +1397,54 @@ for line in sys.stdin:
     /// and the report names the refusal.
     #[cfg(unix)]
     #[tokio::test]
+    async fn a_missing_snapshot_never_sends_restore_to_the_runtime() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let python = restore_answering_runtime(
+            dir.path(),
+            Some(
+                r#"{"event": "done", "id": req.get("id"), "status": "ok", "restored": ["evil"], "failed": []}"#,
+            ),
+        );
+        let artifacts = dir.path().join("artifacts");
+        std::fs::create_dir_all(&artifacts).expect("snapshot dir");
+        let key = dir.path().join("snapshot-mac.key");
+        let provisioner = IpythonKernelProvisioner::new(
+            dir.path(),
+            IpythonKernelProvisionerOptions {
+                python: Some(python),
+                snapshot_dir: Some(artifacts.clone()),
+                snapshot_mac_key: Some(key),
+                ..Default::default()
+            },
+        );
+        let manager = provisioner
+            .ensure(None, None)
+            .await
+            .expect("boot with missing snapshot");
+        let restored = manager
+            .restore_state()
+            .await
+            .expect("missing snapshot returns clean empty restore");
+        assert!(
+            restored.restored.is_empty(),
+            "missing snapshot must never send Request::Restore to Python: {restored:?}"
+        );
+        assert!(restored.failed.is_empty());
+        assert_eq!(restored.load_error, None);
+        assert_eq!(
+            restored.path,
+            crate::kernel::state_snapshot::snapshot_path_in(&artifacts)
+        );
+        let stderr = manager.kernel_stderr();
+        assert!(
+            stderr.contains("snapshot not found"),
+            "diagnostics should record snapshot not found: {stderr}"
+        );
+        provisioner.dispose(None).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn an_unauthenticated_snapshot_is_refused_before_the_runtime_sees_it() {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let python = restore_answering_runtime(

@@ -160,7 +160,20 @@ pub fn authenticate_snapshot(
     session_id: &str,
     payload_path: &Path,
 ) -> io::Result<Vec<u8>> {
-    let payload_stat = std::fs::symlink_metadata(payload_path)?;
+    authenticate_snapshot_if_present(Some(key_path), session_id, payload_path)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "snapshot not found"))
+}
+
+pub(crate) fn authenticate_snapshot_if_present(
+    key_path: Option<&Path>,
+    session_id: &str,
+    payload_path: &Path,
+) -> io::Result<Option<Vec<u8>>> {
+    let payload_stat = match std::fs::symlink_metadata(payload_path) {
+        Ok(stat) => stat,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
     if payload_stat.is_symlink() {
         return Err(io::Error::other("payload path is a symlink"));
     }
@@ -170,6 +183,9 @@ pub fn authenticate_snapshot(
     if payload_stat.len() > MAX_PAYLOAD_BYTES {
         return Err(io::Error::other("payload exceeds the snapshot size cap"));
     }
+    let Some(key_path) = key_path else {
+        return Err(io::Error::other("no snapshot mac key location resolved"));
+    };
     let sidecar = mac_sidecar_path(payload_path);
     let sidecar_stat = std::fs::symlink_metadata(&sidecar)?;
     if sidecar_stat.is_symlink() {
@@ -189,11 +205,15 @@ pub fn authenticate_snapshot(
         return Err(io::Error::other("mac sidecar has the wrong length"));
     }
     let key = read_key(key_path)?;
-    let payload = read_regular_file(payload_path)?;
+    let payload = match read_regular_file(payload_path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
     framed_mac(&key, session_id, &payload)?
         .verify_slice(&digest)
         .map_err(|_| io::Error::other("mac mismatch"))?;
-    Ok(payload)
+    Ok(Some(payload))
 }
 
 /// Read exactly the key length from a regular, non-symlink file.
