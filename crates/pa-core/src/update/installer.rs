@@ -629,6 +629,7 @@ fn installer_child(
     channel: Option<&'static str>,
 ) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(shell);
+    command.current_dir(std::env::temp_dir());
     command.env(ENV_PREFIX, prefix);
     // The check knobs are the PRE-FLIGHT's alone: a user shell carrying
     // either would make the real run validate and exit without
@@ -787,6 +788,95 @@ async fn launcher_version(prefix: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn repo_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .map(Path::to_path_buf)
+            .expect("worktree root")
+    }
+
+    #[test]
+    fn the_installer_child_pins_a_safe_working_directory() {
+        let command = installer_child(Path::new("/bin/sh"), Path::new("/opt/prime-agent"), None);
+        let cwd = command
+            .as_std()
+            .get_current_dir()
+            .expect("the installer child pins a working directory");
+        assert_eq!(
+            cwd,
+            std::env::temp_dir(),
+            "the pinned cwd is the neutral temp directory, never inherited from the caller"
+        );
+    }
+
+    #[test]
+    fn install_rust_sh_runs_every_python_invocation_isolated() {
+        let text = std::fs::read_to_string(repo_root().join("install-rust.sh"))
+            .expect("read install-rust.sh");
+        let mut invocations = 0;
+        for (index, line) in text.lines().enumerate() {
+            if !line.contains("\"$UVPY\"") {
+                continue;
+            }
+            let interpreter_test =
+                line.contains("[ -z \"$UVPY\" ]") || line.contains("[ -n \"$UVPY\" ]");
+            assert!(
+                interpreter_test || line.contains("\"$UVPY\" -I"),
+                "install-rust.sh line {} invokes \"$UVPY\" without -I: {line}",
+                index + 1
+            );
+            if !interpreter_test {
+                invocations += 1;
+            }
+        }
+        assert!(
+            invocations >= 8,
+            "expected every $UVPY invocation to be counted (found {invocations})"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn isolated_python_ignores_a_planted_cwd_module() {
+        let planted = std::env::temp_dir().join(format!(
+            "prime-agent-update-hijack-{}.json-check",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir(&planted).expect("create the hijack cwd");
+        std::fs::write(planted.join("json.py"), b"import sys; sys.exit(9)\n")
+            .expect("plant the shadowing module");
+        let probe = "import json; sys.exit(0 if json.__name__ == 'json' else 1)";
+        let run = |isolated: bool| {
+            let mut command = std::process::Command::new("python3");
+            if isolated {
+                command.arg("-I");
+            }
+            let output = command
+                .arg("-c")
+                .arg(format!("import sys; {probe}"))
+                .current_dir(&planted)
+                .output();
+            match output {
+                Ok(output) => Some(output.status.code()),
+                Err(_) => None,
+            }
+        };
+        if let Some(isolated_status) = run(true) {
+            assert_eq!(
+                isolated_status,
+                Some(0),
+                "isolated python ignores the planted module"
+            );
+            assert_eq!(
+                run(false),
+                Some(Some(9)),
+                "the control run without -I executes the planted module"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&planted);
+    }
 
     #[tokio::test]
     async fn an_insecure_installer_url_is_refused_before_any_request() {

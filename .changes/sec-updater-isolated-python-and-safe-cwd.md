@@ -1,0 +1,1 @@
+- Hardened the updater: the bundled installer's Python invocations now run isolated (`-I`) so a planted `./json.py` in the working directory can no longer shadow the stdlib, and the spawned installer no longer inherits the caller's working directory.
