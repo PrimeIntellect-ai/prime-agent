@@ -1386,7 +1386,7 @@ for line in sys.stdin:
     /// runtime (the host-side gate otherwise refuses unauthenticated bytes).
     #[cfg(unix)]
     fn authenticate_payload(key_path: &Path, session_id: &str, payload: &Path) {
-        crate::kernel::snapshot_mac::write_snapshot_mac(key_path, session_id, payload)
+        crate::kernel::snapshot_mac::write_snapshot_mac(key_path, session_id, payload, u64::MAX)
             .expect("write snapshot mac");
     }
 

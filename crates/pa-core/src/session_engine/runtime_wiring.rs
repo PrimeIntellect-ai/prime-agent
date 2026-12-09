@@ -360,9 +360,13 @@ pub fn kernel_provisioner(
             // Only persistent sessions (which have an artifact dir) get
             // a revivable snapshot (TS `snapshotDir`).
             snapshot_dir: session_artifact_dir,
-            // The installation's owner-only snapshot MAC key (agent dir
-            // default) authenticates every payload before a revive.
-            snapshot_mac_key: None,
+            // The installation's owner-only snapshot MAC key, resolved from
+            // THIS session's agent dir (not the host process's ambient
+            // default): a session opened under a custom agent directory
+            // keeps signing and verifying with its own installation key.
+            snapshot_mac_key: Some(
+                agent_dir.join(crate::kernel::snapshot_mac::SNAPSHOT_MAC_KEY_NAME),
+            ),
             // The engine-resolved default cell wait budget (`None`: daemonless;
             // the runtime bootstrap and state ops never arm it).
             cell_timeout_ms,

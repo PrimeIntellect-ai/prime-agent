@@ -62,7 +62,7 @@ fn mac_key_for(dir: &Path) -> PathBuf {
 /// the runtime's reader (the host-side gate refuses unauthenticated bytes).
 fn authenticate_payload(session_id: &str, payload: &Path) {
     let key = mac_key_for(payload.parent().expect("payload parent"));
-    pa_core::kernel::snapshot_mac::write_snapshot_mac(&key, session_id, payload)
+    pa_core::kernel::snapshot_mac::write_snapshot_mac(&key, session_id, payload, u64::MAX)
         .expect("write snapshot mac");
 }
 

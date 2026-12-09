@@ -396,6 +396,10 @@ struct Guarded {
     /// A restore attempt failed or revived only part of the saved namespace;
     /// only a fully-successful restore clears it.
     restore_incomplete: bool,
+    /// The host-side failure of the last restore attempt (an authentication
+    /// refusal, a staging deferral, or a runtime load failure): `None` while
+    /// the saved namespace is intact or was never attempted.
+    restore_failure: Option<String>,
     /// The restore settle's execution count: the debounced auto-snapshot stays suppressed
     /// until a third execution settles, so a near-zero debounce cannot fire before the skip arm.
     restore_boot_hold: Option<u64>,
@@ -619,6 +623,7 @@ impl ReplKernelManager {
                 completed_executions: 0,
                 user_executions: 0,
                 restore_incomplete: false,
+                restore_failure: None,
                 restore_boot_hold: None,
                 restored_manifest_stat: None,
                 restored_namespace_skip: None,
@@ -1074,6 +1079,14 @@ impl ReplKernelManager {
     /// call after the bootstrap succeeds. No-op when no non-repair restore was attempted.
     pub fn mark_restored_namespace_fresh(&self) {
         self.inner.mark_restored_namespace_fresh();
+    }
+
+    /// The host-side failure of the last restore attempt (an authentication
+    /// refusal, a staging deferral, or a runtime load failure), if one
+    /// happened: `None` while the saved namespace is intact.
+    #[must_use]
+    pub fn restore_failure(&self) -> Option<String> {
+        self.inner.restore_failure()
     }
 
     /// Live user-defined top-level names, or `None` if the kernel isn\'t running.

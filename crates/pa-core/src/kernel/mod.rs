@@ -37,10 +37,6 @@ pub use shared::{
     KernelManagerOptions, KernelSentAgentMessage, KernelShutdownOptions, KernelSnapshotConfig,
     StreamName, EXECUTE_STATUS_ABORTED, EXECUTE_STATUS_ERROR, EXECUTE_STATUS_OK,
 };
-pub use snapshot_mac::{
-    default_key_path as snapshot_mac_key_default_path, mac_sidecar_path,
-    REFUSAL_REASON as SNAPSHOT_MAC_REFUSAL_REASON,
-};
 pub use state_snapshot::{manifest_path_in, snapshot_path_in, RestoreResult, SnapshotResult};
 
 /// Environment for a Python process: ambient Python import roots and the
