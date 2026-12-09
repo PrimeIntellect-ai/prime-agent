@@ -151,6 +151,12 @@ pub struct StreamOptions {
     pub reconnect_base_delay: Option<Duration>,
     /// In-memory event backlog bound; default 1024.
     pub max_pending_events: Option<usize>,
+    /// Optional per-stream cap on a single event frame; clamped to the
+    /// client's `max_event_frame_bytes`.
+    pub max_event_frame_bytes: Option<usize>,
+    /// Optional cumulative stdout byte budget enforced before decoded
+    /// stdout events enter the channel.
+    pub max_stdout_bytes: Option<usize>,
 }
 
 /// Start options ([`CommandSessionClient::start`]).
@@ -461,6 +467,15 @@ where
                 "maxPendingEvents must be a positive integer",
             ));
         }
+        let max_event_frame_bytes = match options.max_event_frame_bytes {
+            Some(0) => {
+                return Err(CommandSessionError::invalid_request(
+                    "maxEventFrameBytes must be a positive integer",
+                ));
+            }
+            Some(limit) => limit.min(self.inner.max_event_frame_bytes),
+            None => self.inner.max_event_frame_bytes,
+        };
         let stream = spawn_stream(
             Arc::clone(&self.inner),
             PumpConfig {
@@ -470,6 +485,8 @@ where
                 max_reconnects,
                 reconnect_base_delay,
                 connect_timeout_ms,
+                max_event_frame_bytes,
+                max_stdout_bytes: options.max_stdout_bytes,
             },
             max_pending_events,
         );

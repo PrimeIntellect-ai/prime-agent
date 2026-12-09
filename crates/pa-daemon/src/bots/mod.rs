@@ -18,6 +18,7 @@ pub mod link;
 pub mod logins;
 pub mod manager;
 pub mod nested;
+pub mod nested_broker;
 pub mod platform;
 pub mod registry;
 pub mod relay;
@@ -87,6 +88,40 @@ pub fn resolve_bot_image(override_image: Option<&str>) -> String {
         .filter(|image| !image.is_empty())
         .unwrap_or(DEFAULT_BOT_IMAGE)
         .to_string()
+}
+
+/// Whether `bot_id` is safe to interpolate into a path or a URL segment:
+/// 1-64 characters of `[A-Za-z0-9_-]`, starting alphanumeric. Guest
+/// reports (mirrored child rows, labels) are re-checked against it, so a
+/// forged id like `../../auth` never reaches a filesystem path.
+#[must_use]
+pub fn is_valid_bot_id(bot_id: &str) -> bool {
+    let bytes = bot_id.as_bytes();
+    match bytes.first() {
+        Some(first) if first.is_ascii_alphanumeric() => {}
+        _ => return false,
+    }
+    bytes.len() <= 64
+        && bytes[1..]
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+/// Whether `text` carries any control character: a guest-derived string
+/// that reaches a terminal, a log line, or an error message could
+/// otherwise inject CSI/OSC sequences.
+#[must_use]
+pub fn has_control_chars(text: &str) -> bool {
+    text.chars().any(char::is_control)
+}
+
+/// Strip C0/DEL/C1 control characters from guest-derived strings before
+/// logging or formatting into daemon errors, neutralizing CSI/OSC sequences.
+#[must_use]
+pub fn scrub_controls(text: &str) -> String {
+    text.chars()
+        .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
+        .collect()
 }
 
 /// The label that names one bot.

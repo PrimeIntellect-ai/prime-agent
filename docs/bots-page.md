@@ -60,13 +60,31 @@ A local build (no published release) installs a linux-x64 tarball of its own bui
 
 A bot can spawn its own bots: `rlm.spawn(..., target="sandbox", bots=True)`. The flag is off by default and is stored on the bot's record. The /bots page indents a bot's children under it and marks the bots that spawn bots.
 
-Every bot's sandbox carries one header rule for the platform's sandbox API: the platform sets `Authorization: Bearer <key>` on the bot's HTTPS requests to `api.primeintellect.ai`, so `prime train`, `prime factory`, `prime eval`, and `prime whoami` work inside any properly spawned bot, at any depth. The key value never enters the sandbox: the guest's `~/.prime/config.json` holds only `api_key: "injected-by-platform"` (plus the owner's non-secret fields), which the platform swaps for the real key outside the VM. A bot that spawns bots additionally gets the Prime Inference placeholder record in its guest auth, so its own daemon creates, pauses, and deletes its children directly through the sandbox API, keeping them working while this Mac sleeps. A bot's children inherit the same header rule; only the per-bot pause relay rule is stripped, since each child gets its own pause token.
+A bot's sandbox carries the platform's sandbox API header rule only when a dedicated scoped `prime-bots` key is configured. Configure it as `PRIME_AGENT_BOTS_API_KEY`, or as an `auth.json` entry named `prime-bots`. The platform then sets `Authorization: Bearer <key>` on the bot's HTTPS requests to `api.primeintellect.ai`, so `prime train`, `prime factory`, `prime eval`, and `prime whoami` work inside the bot, at any depth. The key value never enters the sandbox: the guest's `~/.prime/config.json` holds only `api_key: "injected-by-platform"` (plus the owner's non-secret fields), which the platform swaps for the real key outside the VM.
+
+The owner's own `prime-inference` key (`PRIME_API_KEY`) is never injected into a guest. It keeps its full-admin authority for this machine, and the host daemon keeps using it for its own sandbox management. Without a `prime-bots` key — the fail-closed default — a bot gets no sandbox API rule, no platform secret, and no `~/.prime/config.json`, whether or not it spawns bots. It still spawns and runs inference, GitHub, and MCP; it just holds no Prime API authority. A configured `prime-bots` key byte-identical to the owner's `prime-inference` key refuses the spawn with a clear error. Set `bots.inject.prime-bots` to `false` in `settings.json` to keep the key out of bots; the next `/secrets` refresh strips the rule from running bots.
+
+A bot that spawns bots additionally gets the Prime Inference placeholder record in its guest auth, so its own daemon creates, pauses, and deletes its children directly through the sandbox API, keeping them working while this Mac sleeps. A bot's children inherit the same header rule; only the per-bot pause relay rule is stripped, since each child gets its own pause token.
 
 Bots nest two levels deep: owner, bot, bot. A bot at the second level cannot spawn another one, and `rlm.spawn(target="sandbox")` inside a bot that was not spawned with `bots=True` fails fast with "this bot may not spawn bots" instead of calling the platform. Children count toward the owner's bot list and its `bots.maxBots` cap (default 10, in `settings.json`), checked before each create. A child's sandbox carries the owner's label and a `prime-agent-bot-parent:<id>` label, so the owner's daemon lists them, shows them in the tree, prices them, and deletes them: deleting a bot deletes its descendants first.
 
 `prime-agent bots allow-spawns <bot>` gives one running bot the same rule, guest settings, and flag without a respawn (it replaces the sandbox's whole network policy, keeping its current rules). A running daemon takes the change itself, so its registry keeps the flag. `rlm.spawn(..., bots=True)` on a new bot is the cleaner path.
 
-**Security note.** Any code inside any bot can call the Prime sandbox API as the owner: create sandboxes, delete them, and exec into any sandbox of the account. Give bots a dedicated, sandbox-scoped API key (its own key in `auth.json`, injected through a header rule) so it can be disabled alone, and review what runs in them. The spawn permission itself stays narrower: only a bot spawned with `bots=True` (or granted `bots allow-spawns`) can spawn children, and bots nest two levels deep.
+**Security note.** A bot never holds the owner's full-admin Prime API key: the sandbox API rule injects only the dedicated scoped `prime-bots` key. Scope that key to inference, evals, training, and sandboxes, without sandbox-lifecycle, `/api/v1/secrets/*`, or `egress-policy` permissions, so it can be disabled alone — nested spawns need none of those, since the host broker runs them. Review what runs in bots. The spawn permission itself stays narrower: only a bot spawned with `bots=True` (or granted `bots allow-spawns`) can spawn children, and bots nest two levels deep.
+
+## Harness sync
+
+The owner's global harness state travels into a bot at spawn and wake, and the bot's own refinements merge back after each settled turn. What merges back is quarantined: a bot is untrusted prompt input.
+
+A bot's factual `memory` entries are the only ones that merge into the owner's global state. Each is forced into a `bots/<bot name>` path, tagged with `source_bot_id` provenance, capped at 64 entries and 256 KiB per bot, and never overwrites an entry the owner authored. A bot's `prompt`, `skill`, `subagent`, and `factory` entries never enter the owner's state, so they can never render into an owner session's system prompt. They wait in an inactive per-bot review queue (`<agent-dir>/bots/pending-harness/`), and the bot's own refinement history never enters the owner's either.
+
+The owner reviews the queue with the CLI:
+
+- `prime-agent bots harness-queue list [bot]` shows every queued entry: its kind, id, title, and a content preview, with the queue file's path.
+- `prime-agent bots harness-queue approve <bot> <id>` promotes one reviewed entry into the global harness and removes it from the queue. Prefix the id with the kind (`prompt/<id>`) when one id is pending in more than one kind.
+- `prime-agent bots harness-queue reject <bot> <id>` drops one entry and records the dismissal, so the same unchanged revision is not queued again. A changed revision queues again.
+
+The bot keeps its own copy of a pending entry in its sandbox, so a review never wipes the bot's own work. Deleting a bot removes its queue.
 
 ## Pause policy
 

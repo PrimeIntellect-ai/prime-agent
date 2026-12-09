@@ -492,6 +492,15 @@ pub struct McpConnectionHandles {
     store: Arc<std::sync::Mutex<McpConnectionStore>>,
 }
 
+impl McpConnectionHandles {
+    /// The stored credential of `provider`, read before a removal drops
+    /// it: its shape names the platform secret a login wrote.
+    pub async fn credential(&self, provider: &str) -> Option<crate::auth::AuthCredential> {
+        let auth = self.auth_storage.lock().await;
+        auth.get_all().credential(provider)
+    }
+}
+
 /// The paste-install inputs: service identity plus the async handles.
 pub struct PasteInstallInputs {
     pub server: String,

@@ -29,7 +29,7 @@ use pa_sandbox::transport::ReqwestSandboxTransport;
 use pa_sandbox::{
     ClientOptions, CommandSessionClient, CommandSessionError, CommandSessionErrorCode,
     CommandSessionEvent, CommandSessionOptions, ControlOptions, EndEvent, GatewayAuthSource,
-    InputChannel, PlatformGatewayAuthSource, PrimeSandboxClient, SendInputOptions,
+    InputChannel, OutputChannel, PlatformGatewayAuthSource, PrimeSandboxClient, SendInputOptions,
     SendSignalOptions, StartOptions, StartRequest, StreamOptions, VmSignal,
 };
 
@@ -294,6 +294,7 @@ async fn start_speaks_the_exact_connect_wire_and_streams_events() {
                     max_reconnects: Some(0),
                     reconnect_base_delay: None,
                     max_pending_events: None,
+                    ..StreamOptions::default()
                 },
                 connect_timeout_ms: Some(120_000),
             },
@@ -368,6 +369,7 @@ async fn release_detaches_without_signaling_or_reattaching() {
                     max_reconnects: Some(5),
                     reconnect_base_delay: None,
                     max_pending_events: None,
+                    ..StreamOptions::default()
                 },
                 connect_timeout_ms: None,
             },
@@ -409,6 +411,7 @@ async fn start_reissues_identical_bytes_after_a_fault_before_the_start_event() {
                     max_reconnects: Some(2),
                     reconnect_base_delay: Some(Duration::from_millis(1)),
                     max_pending_events: None,
+                    ..StreamOptions::default()
                 },
                 connect_timeout_ms: None,
             },
@@ -460,6 +463,7 @@ async fn a_fault_after_the_start_event_reattaches_with_connect() {
                     max_reconnects: Some(2),
                     reconnect_base_delay: Some(Duration::from_millis(1)),
                     max_pending_events: None,
+                    ..StreamOptions::default()
                 },
                 connect_timeout_ms: None,
             },
@@ -500,6 +504,7 @@ async fn connect_attaches_by_uuid_and_replays_retained_events() {
                 max_reconnects: Some(0),
                 reconnect_base_delay: None,
                 max_pending_events: None,
+                ..StreamOptions::default()
             },
         )
         .await
@@ -755,6 +760,7 @@ async fn stream_errors_do_not_reconnect_when_the_budget_is_spent() {
                     max_reconnects: Some(5),
                     reconnect_base_delay: Some(Duration::from_millis(1)),
                     max_pending_events: None,
+                    ..StreamOptions::default()
                 },
                 connect_timeout_ms: None,
             },
@@ -793,6 +799,7 @@ async fn end_of_stream_error_messages_never_carry_the_token() {
                     max_reconnects: Some(0),
                     reconnect_base_delay: None,
                     max_pending_events: None,
+                    ..StreamOptions::default()
                 },
                 connect_timeout_ms: None,
             },
@@ -802,4 +809,72 @@ async fn end_of_stream_error_messages_never_carry_the_token() {
     assert_eq!(error.code(), CommandSessionErrorCode::NotFound);
     let rendered = format!("{error:?}");
     assert!(!rendered.contains(TOKEN), "{rendered}");
+}
+
+#[tokio::test]
+async fn stdout_byte_cap_aborts_before_queuing_excess_events() {
+    let server = MockServer::start(Vec::new()).await;
+    server.push(connect_stream(vec![
+        start_frame(7),
+        stdout_frame(&[b'a'; 10]),
+        stdout_frame(&[b'b'; 10]),
+        end_frame(),
+        eos_frame(),
+    ]));
+    let client = client_for(auth(server.url(""), TOKEN));
+    let mut stream = client
+        .start(
+            &start_request(),
+            StartOptions {
+                stream: StreamOptions {
+                    max_reconnects: Some(0),
+                    max_pending_events: Some(1),
+                    max_stdout_bytes: Some(16),
+                    ..StreamOptions::default()
+                },
+                connect_timeout_ms: None,
+            },
+        )
+        .await
+        .unwrap();
+    let first = stream.next_event().await.unwrap().unwrap();
+    assert_eq!(
+        first,
+        CommandSessionEvent::Data {
+            channel: OutputChannel::Stdout,
+            data: vec![b'a'; 10],
+        }
+    );
+    let err = stream.next_event().await.unwrap().unwrap_err();
+    assert_eq!(err.code(), CommandSessionErrorCode::TooLarge);
+    assert!(stream.next_event().await.is_none());
+}
+
+#[tokio::test]
+async fn per_stream_event_frame_cap_rejects_oversized_frames_before_decoding() {
+    let server = MockServer::start(Vec::new()).await;
+    server.push(connect_stream(vec![
+        start_frame(7),
+        stdout_frame(&[b'x'; 200]),
+        end_frame(),
+        eos_frame(),
+    ]));
+    let client = client_for(auth(server.url(""), TOKEN));
+    let mut stream = client
+        .start(
+            &start_request(),
+            StartOptions {
+                stream: StreamOptions {
+                    max_reconnects: Some(0),
+                    max_pending_events: Some(1),
+                    max_event_frame_bytes: Some(64),
+                    ..StreamOptions::default()
+                },
+                connect_timeout_ms: None,
+            },
+        )
+        .await
+        .unwrap();
+    let err = stream.next_event().await.unwrap().unwrap_err();
+    assert_eq!(err.code(), CommandSessionErrorCode::TooLarge);
 }

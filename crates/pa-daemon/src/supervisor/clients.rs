@@ -831,9 +831,9 @@ impl Supervisor {
                 )],
                 false,
             ),
-            DaemonCommand::AllowBotSpawns { .. } => (
+            DaemonCommand::AllowBotSpawns { bot, .. } => (
                 vec![response_line(
-                    &self.handle_allow_bot_spawns(&command_id, command).await,
+                    &self.handle_allow_bot_spawns(&command_id, bot).await,
                 )],
                 false,
             ),
@@ -875,6 +875,12 @@ impl Supervisor {
             | DaemonCommand::RemoveBotSecret { .. } => (
                 vec![response_line(
                     &self.handle_bot_secrets(&command_id, command).await,
+                )],
+                false,
+            ),
+            DaemonCommand::RefreshBotRules { .. } => (
+                vec![response_line(
+                    &self.handle_refresh_bot_rules(&command_id).await,
                 )],
                 false,
             ),
@@ -964,6 +970,47 @@ impl Supervisor {
                         &type_name,
                         Some(json!({ "entries": entries })),
                     ),
+                    Err(error) => {
+                        response_failure(Some(&command_id), &type_name, &format!("{error:#}"), None)
+                    }
+                };
+                (vec![response_line(&response)], false)
+            }
+            DaemonCommand::ReadNestedRequests { .. } => {
+                let agent_dir = self.options.agent_dir.clone();
+                let read = tokio::task::spawn_blocking(move || {
+                    crate::bots::nested_broker::read_requests(&agent_dir)
+                })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|read| read);
+                let response = match read {
+                    Ok(requests) => response_success(
+                        Some(&command_id),
+                        &type_name,
+                        Some(json!({ "requests": requests })),
+                    ),
+                    Err(error) => {
+                        response_failure(Some(&command_id), &type_name, &format!("{error:#}"), None)
+                    }
+                };
+                (vec![response_line(&response)], false)
+            }
+            DaemonCommand::WriteNestedResponses { responses, .. } => {
+                let agent_dir = self.options.agent_dir.clone();
+                let responses = responses.clone();
+                let written = tokio::task::spawn_blocking(move || {
+                    let outcomes: Vec<crate::bots::nested_broker::NestedOutcome> = responses
+                        .into_iter()
+                        .filter_map(|response| serde_json::from_value(response).ok())
+                        .collect();
+                    crate::bots::nested_broker::append_responses(&agent_dir, &outcomes)
+                })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|written| written);
+                let response = match written {
+                    Ok(()) => response_success(Some(&command_id), &type_name, None),
                     Err(error) => {
                         response_failure(Some(&command_id), &type_name, &format!("{error:#}"), None)
                     }

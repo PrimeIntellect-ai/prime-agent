@@ -24,7 +24,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::command_session::{
-    decode_command_session_event_response, CommandSessionEvent, EndEvent,
+    decode_command_session_event_response, CommandSessionEvent, EndEvent, OutputChannel,
 };
 use crate::proto::{
     encode_connect_frame, ConnectFrameDecoder, CONNECT_FRAME_COMPRESSED,
@@ -128,6 +128,8 @@ pub(crate) struct PumpConfig {
     /// `Connect-Timeout-Ms` on Start; also the sandboxd process deadline
     /// (`Some(0)` disables it; `None` inherits the server default).
     pub(crate) connect_timeout_ms: Option<u64>,
+    pub(crate) max_event_frame_bytes: usize,
+    pub(crate) max_stdout_bytes: Option<usize>,
 }
 
 /// Spawn one stream's pump and return the unstarted handle.
@@ -222,6 +224,7 @@ async fn pump<T, A>(
 {
     let mut route_connect = config.initial_route_connect;
     let mut start_emitted = false;
+    let mut stdout_bytes = 0usize;
     let mut reconnects = 0u32;
     // A stream that reports `unauthenticated` (after its open succeeded)
     // reopens once with refreshed credentials.
@@ -237,6 +240,7 @@ async fn pump<T, A>(
             refresh_auth,
             &mut route_connect,
             &mut start_emitted,
+            &mut stdout_bytes,
             &events,
             &mut release,
         )
@@ -280,12 +284,14 @@ async fn pump<T, A>(
 /// One attach attempt: open the stream (Start before the first start
 /// event, Connect after), then read frames to its end event, clean
 /// end-of-stream, or fault. `release` aborts at every await.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn attempt_stream<T, A>(
     inner: &ClientInner<T, A>,
     config: &PumpConfig,
     refresh_auth: bool,
     route_connect: &mut bool,
     start_emitted: &mut bool,
+    stdout_bytes: &mut usize,
     events: &mpsc::Sender<StreamItem>,
     release: &mut watch::Receiver<bool>,
 ) -> Attempt
@@ -313,7 +319,7 @@ where
         url,
         token,
     } = opened;
-    let mut decoder = match ConnectFrameDecoder::new(inner.max_event_frame_bytes) {
+    let mut decoder = match ConnectFrameDecoder::new(config.max_event_frame_bytes) {
         Ok(decoder) => decoder,
         // Unreachable: the client validates the bound at construction.
         Err(error) => {
@@ -382,6 +388,15 @@ where
                     }
                 }
                 Some(event @ CommandSessionEvent::Data { .. }) => {
+                    if let Err(fault) = account_stdout_bytes(
+                        config.max_stdout_bytes,
+                        stdout_bytes,
+                        &event,
+                        method,
+                        &url,
+                    ) {
+                        return Attempt::Fault(fault);
+                    }
                     let item = StreamItem::Event(event);
                     if !send_item(events, release, item).await {
                         return Attempt::Released;
@@ -391,6 +406,33 @@ where
             }
         }
     }
+}
+
+fn account_stdout_bytes(
+    max_stdout_bytes: Option<usize>,
+    stdout_bytes: &mut usize,
+    event: &CommandSessionEvent,
+    method: &'static str,
+    url: &str,
+) -> Result<(), CommandSessionError> {
+    if let (
+        Some(limit),
+        CommandSessionEvent::Data {
+            channel: OutputChannel::Stdout,
+            data,
+        },
+    ) = (max_stdout_bytes, event)
+    {
+        let next_total = stdout_bytes.saturating_add(data.len());
+        if next_total > limit {
+            return Err(CommandSessionError::too_large(format!(
+                "Command session stdout exceeded the {limit}-byte limit"
+            ))
+            .with_context(method, url.to_string(), None, None));
+        }
+        *stdout_bytes = next_total;
+    }
+    Ok(())
 }
 
 /// Push one item through the bounded channel, aborting when `release`

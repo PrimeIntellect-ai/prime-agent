@@ -436,3 +436,83 @@ async fn mcp_logout_reports_error_when_connection_record_removal_fails() {
         "credentials were still removed before connection record cleanup failed"
     );
 }
+
+/// An MCP row's logout removes the stored credential and the connection
+/// record together (the durable endpoint pin), and a second logout of the
+/// same row answers the not-configured status.
+#[test]
+fn an_mcp_logout_removes_the_credential_and_the_connection_record() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let agent = dir.path().join("agent");
+    std::fs::create_dir_all(&agent).expect("agent dir");
+    let mut auth = pa_core::auth::AuthStorage::create(&agent);
+    auth.set(
+        "mcp:linear",
+        AuthCredential::Oauth {
+            access: "linear-access".to_string(),
+            refresh: None,
+            expires: i64::MAX,
+            account_id: None,
+            endpoint: Some("https://mcp.linear.app/mcp".to_string()),
+            token_endpoint: None,
+            client_id: None,
+            resource: None,
+            issuer: None,
+            audience_mode: None,
+            enterprise_url: None,
+        },
+    );
+    std::fs::write(
+        agent.join("mcp-connections.json"),
+        serde_json::json!({
+            "version": 1,
+            "connections": {
+                "linear": {
+                    "connectionId": "linear",
+                    "serviceId": "linear",
+                    "endpoint": "https://mcp.linear.app/mcp",
+                    "label": "Linear",
+                    "status": "connected",
+                    "createdAt": 1u64,
+                    "updatedAt": 1u64,
+                    "verifiedAt": 1u64
+                }
+            }
+        })
+        .to_string(),
+    )
+    .expect("connection record");
+
+    let row = ProviderRow {
+        id: "mcp:linear".to_string(),
+        name: "Linear".to_string(),
+        auth_type: AuthType::Oauth,
+        status: None,
+        flow: AuthFlow::ApiKeyPrompt,
+        configured: true,
+        available: true,
+    };
+    assert_eq!(
+        logout_blocking(&row, &agent),
+        ProviderAuthOutcome::Status("Logged out of Linear".to_string())
+    );
+    let stored: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(agent.join("auth.json")).expect("auth.json"))
+            .expect("auth.json parses");
+    assert!(
+        stored.get("mcp:linear").is_none(),
+        "the credential was removed"
+    );
+    let connections: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(agent.join("mcp-connections.json")).expect("mcp-connections.json"),
+    )
+    .expect("mcp-connections.json parses");
+    assert!(
+        connections["connections"].get("linear").is_none(),
+        "the connection record was removed alongside the credential"
+    );
+    assert_eq!(
+        logout_blocking(&row, &agent),
+        ProviderAuthOutcome::Status("Linear is not configured.".to_string())
+    );
+}

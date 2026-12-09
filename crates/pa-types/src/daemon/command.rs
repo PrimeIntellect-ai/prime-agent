@@ -636,6 +636,19 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
+    ReadNestedRequests {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    WriteNestedResponses {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        responses: Vec<serde_json::Value>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
     /// The saved sessions whose user or assistant message text contains `query`
     /// (case-insensitive). Rust-native extension, advertised by the `session_content_search`
     /// capability.
@@ -797,6 +810,15 @@ pub enum DaemonCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
         name: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Send every running and paused bot its current header rules: the
+    /// same pass a `/secrets` change runs, for a caller that changed a
+    /// credential outside the view (a provider logout, an MCP disconnect).
+    RefreshBotRules {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
         #[serde(flatten)]
         rest: JsonMap,
     },
