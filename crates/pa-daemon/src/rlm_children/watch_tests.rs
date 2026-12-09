@@ -13,6 +13,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
 mod collect_release;
+#[cfg(unix)]
+mod rebind;
 
 /// How the fake supervisor answers a child `kill`.
 enum FakeKill {
@@ -1471,11 +1473,10 @@ async fn a_refine_child_settle_reaches_the_refine_hook_and_retires_the_record() 
     let (sessions, _kill_rx) =
         sessions_with_fake_supervisor(follow_up_tx, 0, FakeKill::Success, FakeChild::Healthy).await;
     let mut outcomes = refine_outcomes(&sessions);
-    spawn_refine_child(&sessions).await;
+    let handle = spawn_refine_child(&sessions).await;
     sessions.mark_replied("child-live").await;
-    let (active_session_id, outcome) =
-        next_refine_outcome(&mut outcomes, Duration::from_secs(10)).await;
-    assert_eq!(active_session_id, "child-live");
+    let (rlm_child_id, outcome) = next_refine_outcome(&mut outcomes, Duration::from_secs(10)).await;
+    assert_eq!(rlm_child_id, handle.rlm_child_id);
     assert_eq!(
         outcome,
         RefineChildOutcome::Answered("the child final answer".to_string()),
@@ -1519,10 +1520,10 @@ async fn an_unreachable_refine_child_hands_its_failure_to_the_refine_hook() {
         sessions_with_fake_supervisor(follow_up_tx, 0, FakeKill::Success, FakeChild::Unreachable)
             .await;
     let mut outcomes = refine_outcomes(&sessions);
-    spawn_refine_child(&sessions).await;
-    let (active_session_id, outcome) =
+    let handle = spawn_refine_child(&sessions).await;
+    let (rlm_child_id, outcome) =
         next_refine_outcome(&mut outcomes, Duration::from_secs(3_600)).await;
-    assert_eq!(active_session_id, "child-live");
+    assert_eq!(rlm_child_id, handle.rlm_child_id);
     assert_eq!(
         outcome,
         RefineChildOutcome::Failed(Some("Child worker unreachable".to_string()))

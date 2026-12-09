@@ -147,18 +147,11 @@ impl AgentSessionEngine {
             .await
             .context("the refinement child spawn failed")?;
         let rlm_child_id = handle.rlm_child_id;
-        let active_session_id = children
-            .child_identities()
-            .await
-            .into_iter()
-            .find(|identity| identity.rlm_child_id == rlm_child_id)
-            .map(|identity| identity.active_session_id)
-            .ok_or_else(|| anyhow!("the refinement child admitted without a registry identity"))?;
         self.refine_flights
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(
-                active_session_id,
+                rlm_child_id.clone(),
                 RefineChildFlight {
                     rlm_child_id: rlm_child_id.clone(),
                     prepared,
@@ -185,10 +178,10 @@ impl AgentSessionEngine {
             return;
         };
         let weak = Arc::downgrade(self);
-        children.set_refine_terminal_hook(Arc::new(move |active_session_id, outcome| {
+        children.set_refine_terminal_hook(Arc::new(move |rlm_child_id, outcome| {
             if weak
                 .upgrade()
-                .is_some_and(|engine| engine.park_refine_child_outcome(active_session_id, outcome))
+                .is_some_and(|engine| engine.park_refine_child_outcome(rlm_child_id, outcome))
             {
                 work_notify.notify_one();
             }
@@ -202,14 +195,14 @@ impl AgentSessionEngine {
     /// it): nothing is owed.
     pub(crate) fn park_refine_child_outcome(
         &self,
-        active_session_id: &str,
+        rlm_child_id: &str,
         outcome: RefineChildOutcome,
     ) -> bool {
         let mut flights = self
             .refine_flights
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let Some(flight) = flights.remove(active_session_id) else {
+        let Some(flight) = flights.remove(rlm_child_id) else {
             return false;
         };
         {
@@ -367,7 +360,7 @@ mod tests {
 
     /// Record one flight the way the admission records it: the real
     /// prepare over the engine's built session.
-    fn park_flight(engine: &AgentSessionEngine, active_session_id: &str) {
+    fn park_flight(engine: &AgentSessionEngine, rlm_child_id: &str) {
         let model = engine.session_model().unwrap();
         let core = engine.session.blocking_lock().clone().unwrap();
         let (prepared, _prompt) = engine
@@ -382,9 +375,9 @@ mod tests {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(
-                active_session_id.to_string(),
+                rlm_child_id.to_string(),
                 RefineChildFlight {
-                    rlm_child_id: format!("rlm-{active_session_id}"),
+                    rlm_child_id: rlm_child_id.to_string(),
                     prepared,
                     source: RefinementSource::User,
                 },
