@@ -40,11 +40,20 @@ fn error(operation: &str, message: &str) -> anyhow::Error {
     anyhow::anyhow!("{operation} {message}")
 }
 
+/// Whether `name` carries a terminal control character (C0, DEL, or C1):
+/// a name that reaches a terminal could inject escape sequences.
+#[must_use]
+pub fn has_terminal_control_characters(name: &str) -> bool {
+    name.chars().any(|character| {
+        character.is_ascii_control() || matches!(u32::from(character), 0x80..=0x9F)
+    })
+}
+
 /// Validate the requested subagent session name. `None` when absent.
 ///
 /// # Errors
 ///
-/// Returns an error, prefixed with `operation`, when the name is empty or too long.
+/// Returns an error, prefixed with `operation`, when the name is empty, too long, or carries a terminal control character.
 pub fn normalize_requested_rlm_subagent_session_name(
     value: Option<&str>,
     operation: &str,
@@ -59,6 +68,9 @@ pub fn normalize_requested_rlm_subagent_session_name(
             operation,
             &format!("name must be at most {RLM_SUBAGENT_SESSION_NAME_MAX_LENGTH} characters"),
         ));
+    }
+    if has_terminal_control_characters(name) {
+        return Err(error(operation, "name must not contain control characters"));
     }
     Ok(Some(name.to_string()))
 }
@@ -458,6 +470,13 @@ mod tests {
         assert!(normalize_requested_rlm_subagent_session_name(Some("   "), "rlm.spawn").is_err());
         let long = "x".repeat(65);
         assert!(normalize_requested_rlm_subagent_session_name(Some(&long), "rlm.spawn").is_err());
+        // A terminal control character (C0, DEL, or C1) never admits.
+        for bad in ["na\u{1b}me", "na\u{7}me", "na\u{0}me", "na\u{9b}me"] {
+            assert!(
+                normalize_requested_rlm_subagent_session_name(Some(bad), "rlm.spawn").is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

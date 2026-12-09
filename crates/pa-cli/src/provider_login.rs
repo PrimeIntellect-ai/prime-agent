@@ -652,9 +652,34 @@ fn logout_blocking(provider_row: &ProviderRow, agent_dir: &Path) -> ProviderAuth
     if auth.get_all().get(&provider_row.id).is_none() {
         return ProviderAuthOutcome::Status(format!("{} is not configured.", provider_row.name));
     }
+    // The credential's shape names the platform secret its login wrote; it
+    // is read before the logout removes it.
+    let credential = auth.get_all().credential(&provider_row.id);
     auth.logout(&provider_row.id);
     if let Some(error) = auth.drain_errors().pop() {
         return ProviderAuthOutcome::Error(format!("Logout failed: {error}"));
+    }
+    if let Some(server) = provider_row.id.strip_prefix("mcp:") {
+        if let Err(error) =
+            crate::mcp_login::cli_mcp_manager(agent_dir, agent_dir).remove_connection_record(server)
+        {
+            return ProviderAuthOutcome::Error(format!(
+                "Credentials were removed, but removing the MCP connection record failed: {error}"
+            ));
+        }
+    }
+    // The platform secret goes with the credential, so a logged-out login
+    // stops reaching bots. This runs on the blocking thread, so its own
+    // small runtime is safe here.
+    if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        runtime.block_on(crate::mcp_login::revoke_bots_login(
+            agent_dir,
+            &provider_row.id,
+            credential.as_ref(),
+        ));
     }
     match provider_row.auth_type {
         AuthType::Oauth => ProviderAuthOutcome::Status(format!(

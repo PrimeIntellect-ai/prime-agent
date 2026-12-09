@@ -613,8 +613,10 @@ impl RlmSubagentHost for SupervisorChildSessions {
             let record = match this.resolve_record(&target, "subagent").await {
                 Ok(record) => record,
                 Err(miss) => {
-                    if let Some(bot) = owned_bot(&this, &target).await {
-                        return delete_bot(&this, &bot).await;
+                    match owned_bot(&this, &target).await {
+                        Ok(Some(bot)) => return delete_bot(&this, &bot).await,
+                        Err(error) => return Err(error),
+                        Ok(None) => {}
                     }
                     // Retirement is idempotent (the M5 class): a selector
                     // whose delete receipt already returned answers from
@@ -762,9 +764,13 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 let record = match this.resolve_record(target, "child").await {
                     Ok(record) => record,
                     Err(miss) => {
-                        if let Some(bot) = owned_bot(&this, target).await {
-                            bots.push(bot);
-                            continue;
+                        match owned_bot(&this, target).await {
+                            Ok(Some(bot)) => {
+                                bots.push(bot);
+                                continue;
+                            }
+                            Err(error) => return Err(error),
+                            Ok(None) => {}
                         }
                         let matches = this
                             .deleted_children
@@ -1154,13 +1160,33 @@ async fn owned_bots(
     crate::agent_messaging::owned_bot_rows(&this.link, identity.session_id.as_deref()).await
 }
 
-/// The owned bot `selector` names (its id or its name).
-async fn owned_bot(this: &SupervisorChildSessionsInner, selector: &str) -> Option<Value> {
+/// The owned bot `selector` names: its id first, else its name when
+/// exactly one bot carries it. A name two bots share is an error, not a
+/// silent pick of whichever row listed first.
+async fn owned_bot(
+    this: &SupervisorChildSessionsInner,
+    selector: &str,
+) -> anyhow::Result<Option<Value>> {
     let identity = this.identity.lock().expect("identity lock").clone();
-    owned_bots(this, &identity).await.into_iter().find(|bot| {
-        bot.get("botId").and_then(Value::as_str) == Some(selector)
-            || bot.get("name").and_then(Value::as_str) == Some(selector)
-    })
+    let bots = owned_bots(this, &identity).await;
+    if let Some(bot) = bots
+        .iter()
+        .find(|bot| bot.get("botId").and_then(Value::as_str) == Some(selector))
+    {
+        return Ok(Some(bot.clone()));
+    }
+    let named: Vec<&Value> = bots
+        .iter()
+        .filter(|bot| bot.get("name").and_then(Value::as_str) == Some(selector))
+        .collect();
+    match named.as_slice() {
+        [only] => Ok(Some((*only).clone())),
+        [] => Ok(None),
+        _ => anyhow::bail!(
+            "{ } bots are named \"{selector}\"; use the bot id",
+            named.len()
+        ),
+    }
 }
 
 /// Refresh the selected bot rows against the live bot list; a failed read
@@ -1270,7 +1296,7 @@ async fn pull_bot_files(
     dest: &str,
 ) -> Result<Vec<String>> {
     let identity = this.identity.lock().expect("identity lock").clone();
-    let Some(bot) = owned_bot(this, selector).await else {
+    let Some(bot) = owned_bot(this, selector).await? else {
         bail!("No bot matches \"{selector}\" in the current parent session");
     };
     let cwd = identity

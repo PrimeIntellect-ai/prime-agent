@@ -26,22 +26,6 @@ pub const BOT_MAY_NOT_SPAWN_MESSAGE: &str = "this bot may not spawn bots: its ow
      respawn it with rlm.spawn(..., target=\"sandbox\", bots=True), or to run \
      `prime-agent bots allow-spawns <bot>` on it";
 
-/// The spawn gate. Inside a bot, the nested-spawn context decides (see
-/// [`admit_nested_spawn`]); everywhere else, a fresh, strict read of the
-/// global `bots.enabled` setting per attempt (unset, malformed, and
-/// unreadable settings all refuse).
-///
-/// # Errors
-///
-/// Returns [`BOT_MAY_NOT_SPAWN_MESSAGE`] inside a bot that may not spawn
-/// bots, and [`BOTS_DISABLED_MESSAGE`] while the opt-in is off.
-pub async fn admit_bot_spawn(agent_dir: &Path, bots: bool) -> Result<()> {
-    if super::remote_parent::remote_parent_name().is_some() {
-        return admit_nested_spawn(agent_dir, bots).await;
-    }
-    admit_owner_bot_spawn(agent_dir).await
-}
-
 /// The gate inside a bot: the nested-spawn context decides.
 ///
 /// # Errors
@@ -67,7 +51,12 @@ pub async fn admit_nested_spawn(agent_dir: &Path, bots: bool) -> Result<()> {
 }
 
 /// The `bots.enabled` opt-in gate outside a bot.
-async fn admit_owner_bot_spawn(agent_dir: &Path) -> Result<()> {
+///
+/// # Errors
+///
+/// Returns [`BOTS_DISABLED_MESSAGE`] while the opt-in is off, and an
+/// error when the setting cannot be read.
+pub async fn admit_owner_bot_spawn(agent_dir: &Path) -> Result<()> {
     let agent_dir = agent_dir.to_path_buf();
     let enabled = tokio::task::spawn_blocking(move || {
         pa_core::settings::SettingsManager::create(&agent_dir, &agent_dir).get_bots_enabled()
@@ -140,7 +129,7 @@ static SPAWNING_OWNERS: std::sync::Mutex<
 ///
 /// Returns an error when the owner is at the cap. The failed reservation
 /// is freed again, so it never counts.
-fn reserve_owner_slot(
+pub(super) fn reserve_owner_slot(
     owner_session_id: &str,
     bot_id: &str,
     owned: &BTreeSet<String>,
@@ -176,7 +165,7 @@ fn reserve_owner_slot(
 
 /// One reserved in-flight create; dropping it frees the slot.
 #[derive(Debug)]
-struct OwnerSlot((String, String));
+pub(super) struct OwnerSlot((String, String));
 
 impl Drop for OwnerSlot {
     fn drop(&mut self) {
@@ -263,6 +252,34 @@ fn own_bot(manager: &BotManager, bot_id: &str) -> Result<BotRecord> {
         );
     }
     Ok(record)
+}
+
+/// # Errors
+pub async fn allow_bot_spawns(manager: &BotManager, bot: &str) -> Result<BotRecord> {
+    let record = own_bot(manager, &resolve_bot(manager, bot)?)?;
+    manager.allow_spawns(&record.bot_id).await
+}
+
+/// Resolve `selector` to a bot id: the id itself first, else a name
+/// exactly one bot carries (a name two bots share is an error, not a
+/// silent pick of whichever row listed first).
+fn resolve_bot(manager: &BotManager, selector: &str) -> Result<String> {
+    let bots = manager.list();
+    if let Some(record) = bots.iter().find(|record| record.bot_id == selector) {
+        return Ok(record.bot_id.clone());
+    }
+    let named: Vec<&BotRecord> = bots
+        .iter()
+        .filter(|record| record.name == selector)
+        .collect();
+    match named.as_slice() {
+        [only] => Ok(only.bot_id.clone()),
+        [] => bail!("No bot named {selector:?}."),
+        _ => bail!(
+            "{} bots are named {selector:?}; use the bot id",
+            named.len()
+        ),
+    }
 }
 
 /// Pause a running bot now. Refuses a bot a TUI is attached to.
@@ -487,34 +504,17 @@ impl Supervisor {
         rlm_max_depth: u64,
     ) -> Result<BotRecord> {
         let agent_dir = &self.options.agent_dir;
-        admit_bot_spawn(agent_dir, spec.bots).await?;
+        if super::remote_parent::remote_parent_name().is_some() {
+            return self
+                .brokered_spawn(agent_dir, &spec, github, rlm_max_depth)
+                .await;
+        }
+        admit_owner_bot_spawn(agent_dir).await?;
         let dir = agent_dir.clone();
-        let nested = tokio::task::spawn_blocking({
-            let dir = dir.clone();
-            move || super::nested::NestedContext::read(&dir)
-        })
-        .await
-        .context("the nested-spawn context read failed")?;
-        let nested_for_github = nested.clone();
-        (spec.github, spec.git_identity) = tokio::task::spawn_blocking(move || {
-            // Inside a bot, GitHub access is what the bot's own sandbox
-            // rule can pass on, not this daemon's settings.
-            if let Some(context) = nested_for_github.as_ref() {
-                let inherited = context.network_rules.contains_key(super::github::GIT_HOST);
-                return match github {
-                    Some(true) if !inherited => Err(anyhow::anyhow!(
-                        "this bot has no GitHub access to pass on: its sandbox has no \
-                         GitHub header rule. Spawn the child without github."
-                    )),
-                    Some(true) => Ok((true, super::github::git_identity(&dir))),
-                    Some(false) => Ok((false, super::github::git_identity(&dir))),
-                    None => Ok((inherited, super::github::git_identity(&dir))),
-                };
-            }
-            super::github::for_spawn(&dir, github)
-        })
-        .await
-        .context("the GitHub settings read failed")??;
+        (spec.github, spec.git_identity) =
+            tokio::task::spawn_blocking(move || super::github::for_spawn(&dir, github))
+                .await
+                .context("the GitHub settings read failed")??;
         let spec = &spec;
         let manager = super::manager_for(agent_dir)?;
         let _reservation = NameReservation::take(&spec.owner_session_id, &spec.name)?;
@@ -528,20 +528,14 @@ impl Supervisor {
                 spec.name
             );
         }
-        // The owner's bot list cap, children included. Inside a bot, the
-        // context's owner label names every bot of the same owner, so the
-        // count covers the owner's own bots too.
-        let (count_owner, max_bots) = if let Some(context) = nested.as_ref() {
-            (context.owner_session_id.clone(), context.max_bots)
-        } else {
+        let count_owner = spec.owner_session_id.clone();
+        let max_bots = {
             let dir = agent_dir.clone();
-            let owner = spec.owner_session_id.clone();
-            let max = tokio::task::spawn_blocking(move || {
+            tokio::task::spawn_blocking(move || {
                 pa_core::settings::SettingsManager::create(&dir, &dir).get_bots_max_bots() as usize
             })
             .await
-            .context("the bots.maxBots read failed")?;
-            (owner, max)
+            .context("the bots.maxBots read failed")?
         };
         // The cap counts this owner's live bots plus its in-flight
         // creates, this one included, so concurrent spawns under
@@ -599,59 +593,96 @@ impl Supervisor {
         }
     }
 
-    /// `allow_bot_spawns`: give one running bot the ability to spawn bots.
-    /// The daemon owns the registry, so the grant lands in the same writer
-    /// the lifecycle uses (`prime-agent bots allow-spawns` routes here).
-    pub(crate) async fn handle_allow_bot_spawns(
+    /// A bot inside a bot never spawns or deletes directly: the request
+    /// rides the declarative queue and the owner's daemon decides. See
+    /// `nested_broker.rs`.
+    async fn brokered_spawn(
         self: &Arc<Self>,
-        command_id: &str,
-        command: &DaemonCommand,
-    ) -> DaemonResponse {
-        let DaemonCommand::AllowBotSpawns { bot, .. } = command else {
-            return response_failure(
-                Some(command_id),
-                "allow_bot_spawns",
-                "invalid command",
-                None,
-            );
+        agent_dir: &Path,
+        spec: &BotSpec,
+        github: Option<bool>,
+        rlm_max_depth: u64,
+    ) -> Result<BotRecord> {
+        admit_nested_spawn(agent_dir, spec.bots).await?;
+        let kind = super::nested_broker::NestedRequestKind::Spawn {
+            name: spec.name.clone(),
+            prompt: spec.prompt.clone(),
+            model: spec.model.clone(),
+            thinking: spec.thinking.clone(),
+            github,
+            cpu: spec.cpu,
+            memory_gb: spec.memory_gb,
+            rlm_max_depth,
         };
-        let granted = async {
-            let manager = super::manager_for(&self.options.agent_dir)?;
-            let bot_id = manager
-                .list()
-                .into_iter()
-                .find(|record| &record.bot_id == bot)
-                .or_else(|| {
-                    let named: Vec<_> = manager
-                        .list()
-                        .into_iter()
-                        .filter(|record| &record.name == bot)
-                        .collect();
-                    (named.len() == 1).then(|| named[0].clone())
-                })
-                .map(|record| record.bot_id)
-                .ok_or_else(|| anyhow::anyhow!("No bot named {bot:?}."))?;
-            let record = tokio::time::timeout(BOT_DEADLINE, manager.allow_spawns(&bot_id))
-                .await
-                .map_err(|_| {
-                    anyhow::anyhow!("the bot was not granted spawns within {BOT_DEADLINE:?}")
-                })??;
-            anyhow::Ok(record)
+        let request = tokio::task::spawn_blocking({
+            let agent_dir = agent_dir.to_path_buf();
+            move || super::nested_broker::enqueue(&agent_dir, kind)
+        })
+        .await
+        .context("the nested spawn request could not be queued")??;
+        let outcome =
+            super::nested_broker::await_outcome(agent_dir, &request.request_id, BOT_DEADLINE)
+                .await?;
+        if !outcome.ok {
+            bail!(
+                "{}",
+                outcome
+                    .error
+                    .as_deref()
+                    .unwrap_or("the owner daemon refused the spawn")
+            );
         }
-        .await;
-        match granted {
-            Ok(record) => response_success(
-                Some(command_id),
-                "allow_bot_spawns",
-                Some(bot_row(&record, false, &[], record.bots)),
-            ),
-            Err(error) => response_failure(
-                Some(command_id),
-                "allow_bot_spawns",
-                &format!("{error:#}"),
-                None,
-            ),
+        let row = outcome
+            .bot
+            .ok_or_else(|| anyhow::anyhow!("the owner daemon returned no bot row"))?;
+        let parent = row
+            .get("parentBotId")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let manager = super::manager_for(agent_dir)?;
+        let record = match parent.as_deref() {
+            Some(parent) => manager
+                .adopt_child_row(&row, parent, &spec.owner_session_id)?
+                .ok_or_else(|| anyhow::anyhow!("the spawned child row was not mergeable"))?,
+            None => bail!("the owner daemon returned no parent for the child"),
+        };
+        self.follow_bot(&record.bot_id);
+        Ok(record)
+    }
+
+    /// A bot inside a bot deletes its children through the host broker.
+    async fn brokered_delete(self: &Arc<Self>, agent_dir: &Path, bot_id: &str) -> Result<Value> {
+        let request = tokio::task::spawn_blocking({
+            let agent_dir = agent_dir.to_path_buf();
+            let bot_id = bot_id.to_string();
+            move || {
+                super::nested_broker::enqueue(
+                    &agent_dir,
+                    super::nested_broker::NestedRequestKind::Delete { bot_id },
+                )
+            }
+        })
+        .await
+        .context("the nested delete request could not be queued")??;
+        let outcome =
+            super::nested_broker::await_outcome(agent_dir, &request.request_id, BOT_DEADLINE)
+                .await?;
+        if !outcome.ok {
+            bail!(
+                "{}",
+                outcome
+                    .error
+                    .as_deref()
+                    .unwrap_or("the owner daemon refused the delete")
+            );
         }
+        let manager = super::manager_for(agent_dir)?;
+        let row = manager.get(bot_id).map_or_else(
+            || json!({ "botId": bot_id }),
+            |record| bot_row(&record, false, &[], record.bots),
+        );
+        manager.forget_child(bot_id)?;
+        Ok(row)
     }
 
     /// `delete_bot`: delete one bot its owner names.
@@ -669,6 +700,9 @@ impl Supervisor {
             return response_failure(Some(command_id), "delete_bot", "invalid command", None);
         };
         let deleted = async {
+            if super::remote_parent::remote_parent_name().is_some() {
+                return self.brokered_delete(&self.options.agent_dir, bot_id).await;
+            }
             let manager = super::manager_for(&self.options.agent_dir)?;
             let record = manager
                 .list()
@@ -680,15 +714,11 @@ impl Supervisor {
                 .map_err(|_| {
                     anyhow::anyhow!("the bot was not deleted within {BOT_DEADLINE:?}")
                 })??;
-            anyhow::Ok(record)
+            anyhow::Ok(bot_row(&record, false, &[], record.bots))
         }
         .await;
         match deleted {
-            Ok(record) => response_success(
-                Some(command_id),
-                "delete_bot",
-                Some(bot_row(&record, false, &[], record.bots)),
-            ),
+            Ok(row) => response_success(Some(command_id), "delete_bot", Some(row)),
             Err(error) => {
                 response_failure(Some(command_id), "delete_bot", &format!("{error:#}"), None)
             }
@@ -763,6 +793,47 @@ impl Supervisor {
             Err(error) => {
                 response_failure(Some(command_id), "resume_bot", &format!("{error:#}"), None)
             }
+        }
+    }
+
+    /// `allow_bot_spawns`: give one running bot the ability to spawn
+    /// bots. The daemon owns the registry, so the grant lands in the
+    /// same writer the lifecycle uses (`prime-agent bots allow-spawns`
+    /// routes here), and a brokered bot gets its nested queue wired.
+    pub(crate) async fn handle_allow_bot_spawns(
+        self: &Arc<Self>,
+        command_id: &str,
+        bot: &str,
+    ) -> DaemonResponse {
+        let allowed = match super::manager_for(&self.options.agent_dir) {
+            Ok(manager) => allow_bot_spawns(&manager, bot)
+                .await
+                .map(|record| (manager, record)),
+            Err(error) => Err(error),
+        };
+        if let Ok((_, record)) = &allowed {
+            super::nested_broker::ensure_broker(&self.options.agent_dir, &record.bot_id);
+        }
+        match allowed {
+            Ok((manager, record)) => {
+                let stale = manager.login_stale(&record);
+                response_success(
+                    Some(command_id),
+                    "allow_bot_spawns",
+                    Some(bot_row(
+                        &record,
+                        manager.attached(&record.bot_id),
+                        &stale,
+                        record.bots,
+                    )),
+                )
+            }
+            Err(error) => response_failure(
+                Some(command_id),
+                "allow_bot_spawns",
+                &format!("{error:#}"),
+                None,
+            ),
         }
     }
 
@@ -909,7 +980,7 @@ impl Supervisor {
             Ok(super::secrets::view_rows(&super::secrets::view_plan(
                 &dir,
                 &owner_of(&dir),
-            )))
+            )?))
         })
         .await
         {
@@ -921,6 +992,25 @@ impl Supervisor {
                 response_failure(Some(command_id), type_name, &format!("{error:#}"), None)
             }
         }
+    }
+
+    /// `refresh_bot_rules`: send every running and paused bot its current
+    /// header rules, the same pass a `/secrets` change runs. A caller that
+    /// changed a credential outside the view — a provider logout, an MCP
+    /// disconnect — uses it so the bots' rules drop the revoked credential.
+    pub(crate) async fn handle_refresh_bot_rules(
+        self: &Arc<Self>,
+        command_id: &str,
+    ) -> DaemonResponse {
+        let agent_dir = self.options.agent_dir.clone();
+        if super::registry::BotRegistry::path_in(&agent_dir).exists() {
+            refresh_bot_rules(&agent_dir).await;
+        }
+        response_success(
+            Some(command_id),
+            "refresh_bot_rules",
+            Some(json!({ "staleBots": *lock_failures() })),
+        )
     }
 }
 
@@ -1013,7 +1103,7 @@ async fn blocking<T: Send + 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{guest_auth, setup, spec};
+    use super::super::tests::{guest_auth, serve_guest, setup, spec, task_row};
     use super::super::version;
     use super::*;
 
@@ -1069,6 +1159,63 @@ mod tests {
             .collect::<std::collections::BTreeSet<_>>();
         super::reserve_owner_slot(owner, "bot-next", &live, 2)
             .expect("the landed bot counts once, so the second spawn fits");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_allow_spawns_via_the_daemon_survives_its_next_save() {
+        let (dir, platform, manager) = setup();
+        super::super::tests::guest_auth(dir.path());
+        platform.state().key_hosts = 1;
+        let bot_a = format!("bot-{}", uuid::Uuid::new_v4().simple());
+        let bot_b = format!("bot-{}", uuid::Uuid::new_v4().simple());
+        let mut spawn = spec(&bot_a);
+        spawn.name = "worker-a".to_string();
+        manager.spawn(&spawn).await.unwrap();
+
+        let record = allow_bot_spawns(&manager, "worker-a").await.unwrap();
+        assert!(record.bots);
+        assert!(manager.get(&bot_a).unwrap().bots);
+        assert!(
+            crate::bots::registry::BotRegistry::load(dir.path())
+                .unwrap()
+                .get(&bot_a)
+                .unwrap()
+                .bots,
+            "the file on disk carries the flag"
+        );
+
+        manager.record_turn(&bot_a).unwrap();
+        assert!(
+            crate::bots::registry::BotRegistry::load(dir.path())
+                .unwrap()
+                .get(&bot_a)
+                .unwrap()
+                .bots,
+            "the daemon's save lost the allow-spawns flag"
+        );
+
+        let by_id = allow_bot_spawns(&manager, &bot_a).await.unwrap();
+        assert!(by_id.bots);
+        let mut other = spec(&bot_b);
+        other.name = "worker-a".to_string();
+        manager.spawn(&other).await.unwrap();
+        let refused = allow_bot_spawns(&manager, "worker-a")
+            .await
+            .expect_err("an ambiguous name is refused");
+        assert!(refused.to_string().contains("bots are named"), "{refused}");
+        let unknown = allow_bot_spawns(&manager, "no-such-bot")
+            .await
+            .expect_err("an unknown bot is refused");
+        assert!(unknown.to_string().contains("No bot named"), "{unknown}");
+
+        manager.pause(&bot_a).await.unwrap();
+        let paused = allow_bot_spawns(&manager, &bot_a)
+            .await
+            .expect_err("a paused bot is refused");
+        assert!(
+            paused.to_string().contains("only a running bot"),
+            "{paused}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1459,77 +1606,6 @@ mod tests {
             BotStatus::Paused
         );
         assert!(!platform.state().sandboxes.contains_key(&b));
-    }
-
-    /// Serve the guest daemon on every link the platform opens: answer
-    /// the depth limit and the task prompt with receipts, and answer
-    /// `get_session_messages` with the rows recorded for that session.
-    /// A session with no entry answers an empty transcript: the receipt
-    /// came back while the row never landed, the exact silent drop the
-    /// spawn confirmation exists to catch.
-    fn serve_guest(
-        platform: Arc<super::super::tests::FakePlatform>,
-        transcripts: std::collections::HashMap<String, Value>,
-    ) {
-        tokio::spawn(async move {
-            loop {
-                let pair = platform.state().links.pop();
-                let Some((mut stdout, mut stdin)) = pair else {
-                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-                    continue;
-                };
-                let transcripts = transcripts.clone();
-                tokio::spawn(async move {
-                    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-                    let mut lines = BufReader::new(&mut stdin).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        let envelope: Value = serde_json::from_str(&line).unwrap();
-                        let kind = envelope["command"]["type"].as_str().unwrap_or_default();
-                        let data = match kind {
-                            "set_rlm_max_depth" | "prompt" => json!({}),
-                            "get_session_messages" => {
-                                let session = envelope["command"]["activeSessionId"]
-                                    .as_str()
-                                    .unwrap_or_default();
-                                let rows = transcripts
-                                    .get(session)
-                                    .cloned()
-                                    .unwrap_or_else(|| json!([]));
-                                json!({ "messages": rows })
-                            }
-                            other => {
-                                panic!("unexpected guest command: {other}");
-                            }
-                        };
-                        let response = json!({
-                            "type": "response",
-                            "id": envelope["id"],
-                            "command": kind,
-                            "success": true,
-                            "data": data,
-                        });
-                        if stdout
-                            .write_all(format!("{response}\n").as_bytes())
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                });
-            }
-        });
-    }
-
-    fn task_row() -> Value {
-        json!({
-            "id": "r1",
-            "message": {
-                "role": "user",
-                "content": "[task from parent]\n\nship the lane",
-                "timestamp": 1_u64,
-            },
-        })
     }
 
     /// A spawn whose task row never reaches the guest session's

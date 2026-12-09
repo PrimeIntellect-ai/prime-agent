@@ -318,6 +318,21 @@ impl McpManager {
     pub fn set_usage_report(&mut self, reporter: Option<McpUsageReporter>) {
         self.usage_report = reporter;
     }
+
+    /// Remove one connection's durable record (the endpoint pin in
+    /// `mcp-connections.json`); the logout that calls this removes the
+    /// credential itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when writing `mcp-connections.json` fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the connection store mutex is poisoned.
+    pub fn remove_connection_record(&self, server: &str) -> anyhow::Result<()> {
+        self.connection_store.lock().unwrap().remove(server)
+    }
 }
 
 fn provider_id(server: &str) -> String {

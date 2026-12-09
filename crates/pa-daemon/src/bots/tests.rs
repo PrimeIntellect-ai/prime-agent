@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 use futures::FutureExt;
+use serde_json::{json, Value};
 
 use pa_core::settings::BotGitIdentity;
 use pa_sandbox::CommandSpec;
@@ -115,6 +116,9 @@ pub(crate) struct FakeState {
     pub label_lists: Vec<String>,
     /// The guest files uploads and syncs wrote, by sandbox and path.
     pub harness_files: HashMap<String, BTreeMap<String, Vec<u8>>>,
+    /// Providers the fake platform refuses to provision, like the real
+    /// one refuses a provider the owner has no key for.
+    pub refuse_providers: std::collections::BTreeSet<String>,
     /// How many guest file downloads ran.
     pub harness_downloads: usize,
     /// The next download answers, then rewrites the stored file: a guest
@@ -818,7 +822,7 @@ impl BotPlatform for FakePlatform {
 
     fn credentials<'a>(
         &'a self,
-        _provider: Option<&'a str>,
+        provider: Option<&'a str>,
         github: bool,
         _reserved_hosts: usize,
     ) -> BoxFuture<'a, PlatformResult<GuestCredentials>> {
@@ -827,6 +831,14 @@ impl BotPlatform for FakePlatform {
             state.credential_calls += 1;
             if std::mem::take(&mut state.fail_next_credentials) {
                 return Err(PlatformError::Transient("connection reset".into()));
+            }
+            if let Some(provider) = provider {
+                if state.refuse_providers.contains(provider) {
+                    return Err(PlatformError::Other(format!(
+                        "A bot cannot run on {provider}: its requests do not carry an API key \
+                         the platform can inject"
+                    )));
+                }
             }
             let mut network_rules: BTreeMap<String, pa_sandbox::HeaderRule> = (0..state.key_hosts)
                 .map(|n| {
@@ -2198,43 +2210,6 @@ async fn a_cap_below_the_default_refuses_an_omitted_size() {
 
 /// Inside a bot, the owner's caps ride the nested context: the guest's
 /// own settings never widen them.
-#[tokio::test(start_paused = true)]
-async fn a_nested_bot_enforces_the_owners_size_caps() {
-    let (dir, platform, manager) = setup();
-    // The guest's own settings would allow anything.
-    std::fs::write(
-        dir.path().join("settings.json"),
-        serde_json::json!({ "bots": { "maxCpu": 32, "maxMemoryGb": 64 } }).to_string(),
-    )
-    .unwrap();
-    nested_context(dir.path(), "bot-a", "owner-9");
-    guest_auth(dir.path());
-    // The owner's caps ride the context, tighter than the guest's settings.
-    let context_path = super::nested::NestedContext::path_in(dir.path());
-    let mut context: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&context_path).unwrap()).unwrap();
-    context["maxCpu"] = serde_json::json!(4);
-    context["maxMemoryGb"] = serde_json::json!(8);
-    std::fs::write(&context_path, context.to_string()).unwrap();
-    let mut over = spec("bot-b");
-    over.cpu = Some(8);
-    let error = manager.spawn(&over).await.unwrap_err();
-    assert!(error.to_string().contains("bots.maxCpu 4"), "{error}");
-    let mut over = spec("bot-c");
-    over.memory_gb = Some(16);
-    let error = manager.spawn(&over).await.unwrap_err();
-    assert!(error.to_string().contains("bots.maxMemoryGb 8"), "{error}");
-    assert!(platform.state().creates.is_empty(), "nothing provisioned");
-
-    // Within the owner's caps, the nested spawn goes through.
-    let mut within = spec("bot-d");
-    within.cpu = Some(4);
-    within.memory_gb = Some(8);
-    let spawned = manager.spawn(&within).await.unwrap();
-    assert_eq!(spawned.cpu, Some(4));
-    assert_eq!(spawned.memory_gb, Some(8));
-}
-
 #[tokio::test(start_paused = true)]
 async fn refused_pause_checkpoints_and_restores() {
     let (_dir, platform, manager) = setup();
@@ -4375,6 +4350,14 @@ impl BotPlatform for ThrowawaySecret {
     ) -> BoxFuture<'a, PlatformResult<Vec<u8>>> {
         self.inner.download(sandbox_id, path)
     }
+    fn download_capped<'a>(
+        &'a self,
+        sandbox_id: &'a str,
+        path: &'a str,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, PlatformResult<Vec<u8>>> {
+        self.inner.download_capped(sandbox_id, path, max_bytes)
+    }
     fn open_stream<'a>(
         &'a self,
         sandbox_id: &'a str,
@@ -4698,8 +4681,9 @@ async fn live_a_bot_spawns_a_bot_and_delete_cascades() {
         dir.path(),
         "LIVE".to_string(),
     ));
-    let manager =
-        BotManager::new(dir.path(), Arc::clone(&platform) as Arc<dyn BotPlatform>).unwrap();
+    let manager = std::sync::Arc::new(
+        BotManager::new(dir.path(), Arc::clone(&platform) as Arc<dyn BotPlatform>).unwrap(),
+    );
     let bot_id = format!("live-nested-{}", uuid::Uuid::new_v4());
     let spec = BotSpec {
         model: Some("prime-inference/anthropic/claude-haiku-4.5".to_string()),
@@ -4709,6 +4693,32 @@ async fn live_a_bot_spawns_a_bot_and_delete_cascades() {
     let started = std::time::Instant::now();
     let step = |name: &str| eprintln!("live nested: {name} at {}s", started.elapsed().as_secs());
 
+    // The parent bot now spawns its child through the host broker: this
+    // test drives the manager directly (no supervisor, no broker task), so
+    // it polls the parent's nested request queue the way the daemon does.
+    let broker = {
+        let manager = Arc::clone(&manager);
+        let dir = dir.path().to_path_buf();
+        let parent_id = bot_id.clone();
+        tokio::spawn(async move {
+            loop {
+                let Some(parent) = manager.get(&parent_id) else {
+                    return;
+                };
+                if let Ok(mut client) = super::guest::GuestClient::connect(&manager, &parent).await
+                {
+                    let _ = super::nested_broker::process_pending(
+                        &dir,
+                        &manager,
+                        &parent_id,
+                        &mut client,
+                    )
+                    .await;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+        })
+    };
     let run = async {
         let parent = manager.spawn(&spec).await?;
         step("parent spawned");
@@ -4730,6 +4740,7 @@ async fn live_a_bot_spawns_a_bot_and_delete_cascades() {
         anyhow::Ok((parent, second, children))
     }
     .await;
+    broker.abort();
     manager.delete(&bot_id).await.unwrap();
     step("parent deleted");
     let (parent, second, children) = run.unwrap();
@@ -4778,43 +4789,6 @@ async fn a_rules_refresh_reaches_running_and_paused_bots_only() {
     assert_eq!(updated, expected);
 }
 
-/// A nested context in `agent_dir`, with the sandbox API rule and one other.
-fn nested_context(dir: &std::path::Path, bot_id: &str, owner: &str) {
-    let context = super::nested::NestedContext {
-        bot_id: bot_id.to_string(),
-        owner_session_id: owner.to_string(),
-        max_bots: 10,
-        max_cpu: 16,
-        max_memory_gb: 32,
-        network_rules: BTreeMap::from([
-            (
-                super::credentials::sandbox_api_host(),
-                pa_sandbox::HeaderRule {
-                    headers: BTreeMap::new(),
-                },
-            ),
-            (
-                "api.example.com".to_string(),
-                pa_sandbox::HeaderRule {
-                    headers: BTreeMap::new(),
-                },
-            ),
-            // The Prime Inference model host, so a prime-inference child
-            // passes the provider-rule check.
-            (
-                "api.pinference.ai".to_string(),
-                pa_sandbox::HeaderRule {
-                    headers: BTreeMap::new(),
-                },
-            ),
-        ]),
-    };
-    let path = super::nested::NestedContext::path_in(dir);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, serde_json::to_string(&context).unwrap()).unwrap();
-}
-
-/// The guest's own auth.json, with the Prime Inference placeholder record.
 pub(crate) fn guest_auth(dir: &std::path::Path) {
     let path = dir.join("auth.json");
     if path.exists() {
@@ -4834,13 +4808,29 @@ pub(crate) fn guest_auth(dir: &std::path::Path) {
     .unwrap();
 }
 
+pub(crate) fn owner_scoped_auth(dir: &std::path::Path) {
+    std::fs::write(
+        dir.join("auth.json"),
+        serde_json::json!({
+            "prime-inference": {
+                "type": "api_key",
+                "key": "sk-owner-admin",
+                "primeTeam": { "teamId": "team-1", "name": "Team One" },
+            },
+            "prime-bots": { "type": "api_key", "key": "sk-bots-scoped" },
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
 /// The Mac path: a `bots=True` bot gets the platform secret, the sandbox
 /// API rule, the forced Prime Inference guest record, and the nested
 /// context in its bootstrap.
 #[tokio::test(start_paused = true)]
 async fn a_bot_that_spawns_bots_gets_the_sandbox_api_rule_and_context() {
     let (dir, platform, manager) = setup();
-    guest_auth(dir.path());
+    owner_scoped_auth(dir.path());
     std::fs::write(
         dir.path().join("settings.json"),
         serde_json::json!({ "bots": { "maxCpu": 6, "maxMemoryGb": 12 } }).to_string(),
@@ -4856,7 +4846,7 @@ async fn a_bot_that_spawns_bots_gets_the_sandbox_api_rule_and_context() {
     let secrets: Vec<&String> = state
         .secrets
         .keys()
-        .filter(|name| name.starts_with("PRIME_AGENT_BOTS_KEY_"))
+        .filter(|name| name.starts_with("PRIME_AGENT_BOTS_SCOPED_KEY_"))
         .collect();
     // Print the secret NAMES only: formatting the map would put the values in
     // a failing test's log (CodeQL alert 337, "cleartext logging of sensitive information").
@@ -4880,7 +4870,7 @@ async fn a_bot_that_spawns_bots_gets_the_sandbox_api_rule_and_context() {
         .expect("the sandbox API rule");
     let authorization = api_rule.headers["Authorization"].clone();
     assert!(
-        authorization.starts_with("Bearer ${prime.secrets.PRIME_AGENT_BOTS_KEY_"),
+        authorization.starts_with("Bearer ${prime.secrets.PRIME_AGENT_BOTS_SCOPED_KEY_"),
         "{authorization}"
     );
 
@@ -4895,13 +4885,10 @@ async fn a_bot_that_spawns_bots_gets_the_sandbox_api_rule_and_context() {
     let context: super::nested::NestedContext =
         serde_json::from_str(&bootstrap.1["BOT_NESTED_JSON"]).unwrap();
     assert_eq!(context.bot_id, "bot-a");
-    assert_eq!(context.owner_session_id, "owner-1");
-    // The owner's size caps ride the context, so the guest enforces them.
-    assert_eq!(context.max_cpu, 6);
-    assert_eq!(context.max_memory_gb, 12);
-    assert!(context
-        .network_rules
-        .contains_key(&super::credentials::sandbox_api_host()));
+    assert!(context.brokered);
+    let written = &bootstrap.1["BOT_NESTED_JSON"];
+    assert!(!written.contains("${prime.secrets."), "{written}");
+    assert!(!written.contains("networkRules"), "{written}");
     assert!(spawned.bots);
     drop(state);
 
@@ -4918,47 +4905,34 @@ async fn a_bot_that_spawns_bots_gets_the_sandbox_api_rule_and_context() {
     assert_eq!(auth["prime-inference"]["key"], "injected-by-platform");
 }
 
-/// The guest path: inside a bot, a child's sandbox carries the owner label
-/// of the Mac owner, the parent label, and the rules minus the per-bot
-/// pause rules: the sandbox API rule is inherited, so the child's `prime`
-/// works at any depth.
+/// A resumed or reused sandbox gets its nested context rewritten from the
+/// current rules at every wake: a rule the owner revoked while the bot
+/// was paused leaves the guest's nested context then, not only at the
+/// next `allow_spawns`.
 #[tokio::test(start_paused = true)]
-async fn a_bot_inside_a_bot_labels_and_credentials_its_children() {
+async fn a_resumed_wake_rewrites_the_nested_context() {
     let (dir, platform, manager) = setup();
-    nested_context(dir.path(), "bot-a", "owner-9");
-    guest_auth(dir.path());
-    let spawned = manager.spawn(&spec("bot-c")).await.unwrap();
-
-    let labels = &platform.live()[0].labels;
-    assert!(labels.contains(&bot_label("bot-c")));
-    assert!(labels.contains(&owner_label("owner-9")));
-    assert!(labels.contains(&super::parent_label("bot-a")));
-    assert_eq!(spawned.parent_bot_id.as_deref(), Some("bot-a"));
-    assert!(!spawned.bots);
-
-    let created = platform.state().creates.clone();
-    let rules = &created.last().unwrap().network_rules;
-    assert!(
-        rules.contains_key("api.example.com"),
-        "the child keeps the other rules"
-    );
-    assert!(
-        rules.contains_key(&super::credentials::sandbox_api_host()),
-        "the child inherits the sandbox API rule"
-    );
-    // The child's guest prime CLI config carries the placeholder key, and
-    // never a raw one.
-    let config = platform
-        .state()
+    owner_scoped_auth(dir.path());
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    let mut parent = spec(&bot_id);
+    parent.bots = true;
+    manager.spawn(&parent).await.unwrap();
+    manager.pause(&bot_id).await.unwrap();
+    // Forget the spawn-time bootstrap: only the wake's rewrite can carry
+    // the nested context now.
+    platform.state().execs.clear();
+    manager.ensure_running(&bot_id).await.unwrap();
+    let state = platform.state();
+    let bootstrap = state
         .execs
         .iter()
-        .find(|(_, env)| env.contains_key("BOT_PRIME_CONFIG"))
-        .map(|(_, env)| env["BOT_PRIME_CONFIG"].clone())
-        .expect("the bootstrap carried the prime CLI config");
-    let config: serde_json::Value = serde_json::from_str(&config).unwrap();
-    assert_eq!(config["api_key"], "injected-by-platform");
-    // No platform secret is provisioned from inside a bot.
-    assert_eq!(platform.state().secret_puts, 0);
+        .find(|(_, env)| env.contains_key("BOT_NESTED_JSON"))
+        .expect("the resumed wake rewrote the nested context");
+    let context: super::nested::NestedContext =
+        serde_json::from_str(&bootstrap.1["BOT_NESTED_JSON"]).unwrap();
+    drop(state);
+    assert_eq!(context.bot_id, bot_id);
+    assert!(context.brokered);
 }
 
 /// The Mac path for a plain bot: the owner's key rides the sandbox API
@@ -4968,7 +4942,7 @@ async fn a_bot_inside_a_bot_labels_and_credentials_its_children() {
 #[tokio::test(start_paused = true)]
 async fn a_plain_bot_gets_the_sandbox_api_rule_and_prime_cli_config() {
     let (dir, platform, manager) = setup();
-    guest_auth(dir.path());
+    owner_scoped_auth(dir.path());
     let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
     let spawned = manager.spawn(&spec(&bot_id)).await.unwrap();
     assert!(!spawned.bots);
@@ -4980,8 +4954,8 @@ async fn a_plain_bot_gets_the_sandbox_api_rule_and_prime_cli_config() {
         .state()
         .secrets
         .keys()
-        .find(|name| name.starts_with("PRIME_AGENT_BOTS_KEY_"))
-        .expect("the sandbox key secret")
+        .find(|name| name.starts_with("PRIME_AGENT_BOTS_SCOPED_KEY_"))
+        .expect("the scoped bots key secret")
         .clone();
     let authorization = platform.state().creates[0]
         .network_rules
@@ -5002,6 +4976,10 @@ async fn a_plain_bot_gets_the_sandbox_api_rule_and_prime_cli_config() {
         .expect("the bootstrap carried the prime CLI config");
     let config: serde_json::Value = serde_json::from_str(&config).unwrap();
     assert_eq!(config["api_key"], "injected-by-platform");
+    assert!(
+        !config.to_string().contains("sk-bots-scoped"),
+        "the scoped key's raw value never reaches the guest"
+    );
 
     // A later wake does not push the rules again.
     let pushes = platform.state().rule_updates.len();
@@ -5012,6 +4990,144 @@ async fn a_plain_bot_gets_the_sandbox_api_rule_and_prime_cli_config() {
 /// A record from before the sandbox API rule reached every bot reads
 /// `prime_rule: false`; its next wake pushes the fresh rules once the
 /// owner holds a Prime key, and the marker stops the pushes after that.
+#[tokio::test(start_paused = true)]
+async fn a_bot_without_a_scoped_prime_key_gets_no_sandbox_api_rule() {
+    for bots in [false, true] {
+        let (dir, platform, manager) = setup();
+        guest_auth(dir.path());
+        let mut bot = spec("bot-a");
+        bot.bots = bots;
+        let spawned = manager.spawn(&bot).await.unwrap();
+        assert!(!spawned.prime_rule, "bots={bots}");
+
+        {
+            let state = platform.state();
+            assert!(
+                !state.creates[0]
+                    .network_rules
+                    .contains_key(&super::credentials::sandbox_api_host()),
+                "bots={bots}: no sandbox API rule"
+            );
+            assert_eq!(state.secret_puts, 0, "bots={bots}: no secret was written");
+            assert!(
+                !state
+                    .execs
+                    .iter()
+                    .any(|(_, env)| env.contains_key("BOT_PRIME_CONFIG")),
+                "bots={bots}: no guest prime CLI config"
+            );
+            if bots {
+                assert!(
+                    state
+                        .execs
+                        .iter()
+                        .any(|(_, env)| env.contains_key("BOT_NESTED_JSON")),
+                    "bots={bots}: the bootstrap still carried the nested context"
+                );
+            }
+        }
+        manager.delete("bot-a").await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bots_key_identical_to_the_owners_key_refuses_the_spawn() {
+    let (dir, platform, manager) = setup();
+    std::fs::write(
+        dir.path().join("auth.json"),
+        serde_json::json!({
+            "prime-inference": {
+                "type": "api_key",
+                "key": "sk-admin",
+                "primeTeam": { "teamId": "team-1", "name": "Team One" },
+            },
+            "prime-bots": { "type": "api_key", "key": "sk-admin" },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let error = manager.spawn(&spec("bot-a")).await.expect_err("refused");
+    assert!(
+        error.to_string().contains("dedicated scoped key"),
+        "{error:#}"
+    );
+    assert!(platform.live().is_empty(), "no sandbox was created");
+    assert!(manager.list().is_empty(), "no record was kept");
+}
+
+#[tokio::test(start_paused = true)]
+async fn turning_prime_bots_injection_off_strips_the_rule_on_refresh() {
+    let (dir, platform, manager) = setup();
+    owner_scoped_auth(dir.path());
+    let spawned = manager.spawn(&spec("bot-a")).await.unwrap();
+    assert!(spawned.prime_rule, "the scoped key's rule was set");
+    let sandbox = spawned.sandbox_id.clone().unwrap();
+
+    std::fs::write(
+        dir.path().join("settings.json"),
+        serde_json::json!({ "bots": { "inject": { "prime-bots": false } } }).to_string(),
+    )
+    .unwrap();
+    assert!(manager.refresh_network_rules().await.is_empty());
+
+    let updates = platform.state().rule_updates.clone();
+    let (_, hosts) = updates
+        .iter()
+        .find(|(id, _)| id == &sandbox)
+        .expect("the refresh pushed the bot's rules");
+    assert!(
+        !hosts.contains(&super::credentials::sandbox_api_host()),
+        "the sandbox API rule is stripped: {hosts:?}"
+    );
+    assert!(
+        !manager.get("bot-a").unwrap().prime_rule,
+        "the record follows the rules"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn turning_prime_bots_injection_off_refreshes_a_live_brokered_child() {
+    let (dir, platform, manager) = setup();
+    owner_scoped_auth(dir.path());
+    let parent = manager.spawn(&spec("bot-parent")).await.unwrap();
+    let mut child_spec = spec("bot-child");
+    child_spec.name = "child".to_string();
+    let child = manager
+        .spawn_brokered_child(&child_spec, &parent)
+        .await
+        .unwrap();
+    assert_eq!(child.parent_bot_id.as_deref(), Some(parent.bot_id.as_str()));
+    assert!(child.brokered);
+    assert!(
+        child.prime_rule,
+        "the scoped key's rule was set at the spawn"
+    );
+    let sandbox = child.sandbox_id.clone().unwrap();
+
+    std::fs::write(
+        dir.path().join("settings.json"),
+        serde_json::json!({ "bots": { "inject": { "prime-bots": false } } }).to_string(),
+    )
+    .unwrap();
+    assert!(manager.refresh_network_rules().await.is_empty());
+
+    // The host owns the brokered child's rules, so the refresh reaches it
+    // even though the child carries a parent link.
+    let updates = platform.state().rule_updates.clone();
+    let (_, hosts) = updates
+        .iter()
+        .find(|(id, _)| id == &sandbox)
+        .expect("the refresh pushed the brokered child's rules");
+    assert!(
+        !hosts.contains(&super::credentials::sandbox_api_host()),
+        "the sandbox API rule is stripped: {hosts:?}"
+    );
+    assert!(
+        !manager.get(&child.bot_id).unwrap().prime_rule,
+        "the record follows the rules"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_wake_pushes_the_sandbox_api_rule_to_an_old_record_once() {
     let (dir, platform, manager) = setup();
@@ -5033,9 +5149,10 @@ async fn a_wake_pushes_the_sandbox_api_rule_to_an_old_record_once() {
         serde_json::json!({
             "prime-inference": {
                 "type": "api_key",
-                "key": "injected-by-platform",
+                "key": "sk-owner-admin",
                 "primeTeam": { "teamId": "team-1", "name": "Team One" },
-            }
+            },
+            "prime-bots": { "type": "api_key", "key": "sk-bots-scoped" },
         })
         .to_string(),
     )
@@ -5063,7 +5180,7 @@ async fn a_wake_pushes_the_sandbox_api_rule_to_an_old_record_once() {
 #[tokio::test(start_paused = true)]
 async fn a_rules_refresh_writes_a_plain_bots_prime_cli_config() {
     let (dir, platform, manager) = setup();
-    guest_auth(dir.path());
+    owner_scoped_auth(dir.path());
     let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
     manager.spawn(&spec(&bot_id)).await.unwrap();
 
@@ -5096,9 +5213,10 @@ async fn a_refresh_pushes_the_sandbox_api_rule_to_an_old_record() {
         serde_json::json!({
             "prime-inference": {
                 "type": "api_key",
-                "key": "injected-by-platform",
+                "key": "sk-owner-admin",
                 "primeTeam": { "teamId": "team-1", "name": "Team One" },
-            }
+            },
+            "prime-bots": { "type": "api_key", "key": "sk-bots-scoped" },
         })
         .to_string(),
     )
@@ -5132,203 +5250,6 @@ async fn a_refresh_pushes_the_sandbox_api_rule_to_an_old_record() {
 /// rules: the guest's Prime record is the placeholder, so provisioning
 /// from it would swap the inherited sandbox API rule for one that
 /// injects the placeholder itself.
-#[tokio::test(start_paused = true)]
-async fn a_nested_rules_refresh_keeps_the_inherited_rules() {
-    let (dir, platform, manager) = setup();
-    nested_context(dir.path(), "bot-a", "owner-9");
-    guest_auth(dir.path());
-    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
-    let spawned = manager.spawn(&spec(&bot_id)).await.unwrap();
-    let sandbox = spawned.sandbox_id.clone().unwrap();
-    let puts = platform.state().secret_puts;
-
-    assert!(manager.refresh_network_rules().await.is_empty());
-    // No platform secret is provisioned from inside a bot: the guest's
-    // own Prime record is the placeholder, never a real key.
-    assert_eq!(platform.state().secret_puts, puts);
-    // The child's rules were re-applied as the inherited set, with the
-    // sandbox API host it already carried.
-    let updates = platform.state().rule_updates.clone();
-    assert_eq!(updates.len(), 1, "one rules push: {updates:?}");
-    assert_eq!(updates[0].0, sandbox);
-    assert!(
-        updates[0]
-            .1
-            .contains(&super::credentials::sandbox_api_host()),
-        "the pushed hosts: {:?}",
-        updates[0].1
-    );
-    assert!(manager.get(&bot_id).unwrap().prime_rule);
-}
-
-/// A `/secrets` refresh inside a bot strips a provider the inherited set
-/// no longer carries: the child keeps running, its rules lose the revoked
-/// host, and the spawn gate still refuses a new child on it.
-#[tokio::test(start_paused = true)]
-async fn a_nested_rules_refresh_strips_a_revoked_provider() {
-    let (dir, platform, manager) = setup();
-    nested_context(dir.path(), "bot-a", "owner-9");
-    guest_auth(dir.path());
-    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
-    manager.spawn(&spec(&bot_id)).await.unwrap();
-
-    // The owner revokes the child's provider: its host leaves the
-    // inherited set.
-    let path = super::nested::NestedContext::path_in(dir.path());
-    let mut context: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    context["networkRules"]
-        .as_object_mut()
-        .unwrap()
-        .remove("api.pinference.ai");
-    std::fs::write(&path, context.to_string()).unwrap();
-
-    // The refresh still applies: the child's rules lose the revoked host
-    // and keep the inherited sandbox API one.
-    assert!(manager.refresh_network_rules().await.is_empty());
-    let updates = platform.state().rule_updates.clone();
-    assert_eq!(updates.len(), 1, "one rules push: {updates:?}");
-    assert!(
-        !updates[0].1.contains(&"api.pinference.ai".to_string()),
-        "the revoked host is stripped: {:?}",
-        updates[0].1
-    );
-    assert!(
-        updates[0]
-            .1
-            .contains(&super::credentials::sandbox_api_host()),
-        "the sandbox API host stays: {:?}",
-        updates[0].1
-    );
-
-    // The spawn gate still refuses a new child on the revoked provider.
-    let next = format!("bot-{}", uuid::Uuid::new_v4().simple());
-    let refused = manager.spawn(&spec(&next)).await.expect_err("refused");
-    assert!(
-        refused
-            .to_string()
-            .contains("cannot spawn a bot on prime-inference"),
-        "{refused}"
-    );
-}
-
-/// A nested child's prime CLI config comes from its parent bot's own
-/// `~/.prime/config.json`: the non-secret fields ride along, and the key
-/// is forced to the placeholder again, so a rogue value the parent's
-/// guest wrote never reaches a child.
-#[tokio::test(start_paused = true)]
-async fn a_nested_child_gets_its_parents_prime_cli_config_without_the_key() {
-    let home = tempfile::tempdir().unwrap();
-    // The parent bot's guest layout: the agent dir under `~/.prime`.
-    let agent = home.path().join(".prime").join("agent");
-    std::fs::create_dir_all(&agent).unwrap();
-    std::fs::write(
-        home.path().join(".prime").join("config.json"),
-        serde_json::json!({
-            "api_key": "sk-parent-rogue-key",
-            "ssh_key_path": "/root/.ssh/id_rsa",
-            "team_id": "team-parent",
-            "team_name": "Parent Team",
-            "base_url": "https://api.primeintellect.ai",
-            "current_environment": "production",
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let platform = Arc::new(FakePlatform::default());
-    let manager = BotManager::new(&agent, Arc::clone(&platform) as Arc<dyn BotPlatform>).unwrap();
-    nested_context(&agent, "bot-a", "owner-9");
-    guest_auth(&agent);
-    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
-    manager.spawn(&spec(&bot_id)).await.unwrap();
-
-    let config = platform
-        .state()
-        .execs
-        .iter()
-        .find(|(_, env)| env.contains_key("BOT_PRIME_CONFIG"))
-        .map(|(_, env)| env["BOT_PRIME_CONFIG"].clone())
-        .expect("the bootstrap carried the prime CLI config");
-    let config: serde_json::Value = serde_json::from_str(&config).unwrap();
-    assert_eq!(config["api_key"], "injected-by-platform");
-    assert_eq!(config["team_id"], "team-parent");
-    assert_eq!(config["team_name"], "Parent Team");
-    assert_eq!(config["current_environment"], "production");
-    assert!(
-        !config.to_string().contains("sk-parent-rogue-key"),
-        "the parent's raw key never reaches the child"
-    );
-    assert!(config.get("ssh_key_path").is_none());
-}
-
-/// The child's model must run on one of the injected providers.
-#[tokio::test(start_paused = true)]
-async fn a_bot_refuses_a_child_on_a_provider_it_has_no_key_for() {
-    let (dir, _platform, manager) = setup();
-    nested_context(dir.path(), "bot-a", "owner-9");
-    guest_auth(dir.path());
-    let mut bot = spec("bot-c");
-    bot.model = Some("anthropic/model-x".to_string());
-    let refused = manager.spawn(&bot).await.expect_err("refused");
-    assert!(
-        refused.to_string().contains("no anthropic credentials"),
-        "{refused}"
-    );
-
-    // A login provider passes on its auth record plus its login rule host,
-    // and a revoked login (its rule host gone) refuses the child.
-    let mut login_auth = serde_json::json!({
-        "prime-inference": {
-            "type": "api_key", "key": "injected-by-platform",
-            "primeTeam": { "teamId": "team-1", "name": "Team One" },
-        }
-    });
-    login_auth["anthropic"] = serde_json::json!({
-        "type": "oauth", "access": "placeholder", "refresh": "r", "expires": 1,
-    });
-    std::fs::write(dir.path().join("auth.json"), login_auth.to_string()).unwrap();
-    let mut bot = spec("bot-c");
-    bot.model = Some("anthropic/model-x".to_string());
-    // Without the anthropic login rule host: refused.
-    let refused = manager
-        .spawn(&bot)
-        .await
-        .expect_err("refused without the rule");
-    assert!(
-        refused.to_string().contains("no anthropic credentials"),
-        "{refused}"
-    );
-    // With it: admitted.
-    let mut rules = BTreeMap::new();
-    rules.insert(
-        "api.anthropic.com".to_string(),
-        pa_sandbox::HeaderRule {
-            headers: BTreeMap::new(),
-        },
-    );
-    let ctx = super::nested::NestedContext {
-        bot_id: "bot-a".into(),
-        owner_session_id: "owner-9".into(),
-        max_bots: 10,
-        max_cpu: 16,
-        max_memory_gb: 32,
-        network_rules: rules,
-    };
-    let path = super::nested::NestedContext::path_in(dir.path());
-    std::fs::write(&path, serde_json::to_string(&ctx).unwrap()).unwrap();
-    let child = manager
-        .spawn(&bot)
-        .await
-        .expect("admitted with the login rule");
-    assert!(
-        child.logins.iter().any(|login| login == "anthropic"),
-        "the child carries the login dependency: {:?}",
-        child.logins
-    );
-}
-
-/// Children count toward the owner's bot list: the registry's records plus
-/// the owner label's sandboxes.
 #[tokio::test(start_paused = true)]
 async fn children_count_toward_the_owners_bot_list() {
     let (dir, platform, manager) = setup();
@@ -5405,7 +5326,10 @@ async fn merged_child_rows_upsert_and_vanished_children_go() {
     manager.merge_children("bot-a", &[row]).await.unwrap();
     let merged = manager.get("bot-c").expect("the child merged");
     assert_eq!(merged.parent_bot_id.as_deref(), Some("bot-a"));
-    assert_eq!(merged.owner_session_id, "guest-session");
+    // The owner is the parent bot's recorded owner, never the row's
+    // guest-reported claim.
+    assert_eq!(merged.owner_session_id, "owner-1");
+    assert_eq!(merged.running_ms, 1000);
     assert_eq!(merged.status, BotStatus::Running);
 
     // A row that never provisioned (no sandbox, no checkpoint) is skipped.
@@ -5565,11 +5489,195 @@ async fn a_plain_bot_merges_no_guest_child_rows() {
     );
 }
 
-/// A mirrored child row's ids are what its parent bot's guest reported,
-/// so they are claims, not facts. A forged row may adopt a record, but
-/// the row vanishing deletes only what the platform's labels confirm:
-/// another bot's sandbox and checkpoint survive, while a real child
-/// (the parent label names its sandbox) still goes.
+/// A merged row's bot id becomes file paths and URL segments (the ledger,
+/// the harness sync base, the relay endpoints): a forged id that could
+/// escape them never merges, so it can never delete or overwrite a host
+/// file through this daemon.
+#[tokio::test(start_paused = true)]
+async fn a_forged_child_row_cannot_traverse_the_registry_paths() {
+    let (dir, _platform, manager) = setup();
+    guest_auth(dir.path());
+    let parent_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    let mut parent = spec(&parent_id);
+    parent.bots = true;
+    manager.spawn(&parent).await.unwrap();
+    let row = |bot_id: &str| {
+        serde_json::json!({
+            "botId": bot_id, "name": "helper", "ownerSessionId": "guest-session",
+            "sandboxId": "sbx-9", "status": "running", "createdAt": 1_i64,
+            "guestSessionId": "guest-sbx-9", "statusSince": 1_i64, "closedRunningMs": 0_i64,
+            "github": false,
+        })
+    };
+    let long = "x".repeat(65);
+    let forged: Vec<&str> = vec![
+        "../../auth",
+        "..",
+        ".",
+        "a/b",
+        "a\\b",
+        "bot\u{0}id",
+        "",
+        " ",
+        long.as_str(),
+    ];
+    let rows: Vec<serde_json::Value> = forged.iter().map(|id| row(id)).collect();
+    manager.merge_children(&parent_id, &rows).await.unwrap();
+    for id in &forged {
+        assert!(manager.get(id).is_none(), "{id:?} must not merge");
+    }
+    // No forged id wrote a ledger or sync-base file under the agent dir.
+    for base in ["ledger", "harness-sync"] {
+        let names: Vec<String> = std::fs::read_dir(dir.path().join("bots").join(base))
+            .map(|entries| {
+                entries
+                    .filter_map(std::result::Result::ok)
+                    .map(|entry| entry.file_name().to_string_lossy().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            names.iter().all(|name| name.starts_with(&parent_id)),
+            "no forged id wrote a file: {names:?}"
+        );
+    }
+}
+
+/// A merged row's owner is the parent bot's recorded owner: a forged
+/// `ownerSessionId` cannot claim another session's bot list.
+#[tokio::test(start_paused = true)]
+async fn merged_child_rows_carry_the_parent_bots_owner() {
+    let (dir, _platform, manager) = setup();
+    guest_auth(dir.path());
+    let parent_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    let mut parent = spec(&parent_id);
+    parent.bots = true;
+    manager.spawn(&parent).await.unwrap();
+    let row = serde_json::json!({
+        "botId": "bot-c", "name": "helper", "ownerSessionId": "victim-session",
+        "sandboxId": "sbx-9", "status": "running", "createdAt": 1_i64,
+        "guestSessionId": "guest-sbx-9", "statusSince": 1_i64, "closedRunningMs": 0_i64,
+        "github": false,
+    });
+    manager.merge_children(&parent_id, &[row]).await.unwrap();
+    let merged = manager.get("bot-c").expect("the child merged");
+    assert_eq!(
+        merged.owner_session_id, "owner-1",
+        "the forged owner claim is overwritten by the parent's owner"
+    );
+    // An oversized string field drops the row instead of bloating the
+    // registry.
+    let oversized = serde_json::json!({
+        "botId": "bot-big", "name": "x".repeat(257), "ownerSessionId": "guest-session",
+        "sandboxId": "sbx-9", "status": "running", "createdAt": 1_i64,
+        "guestSessionId": "guest-sbx-9", "statusSince": 1_i64, "closedRunningMs": 0_i64,
+        "github": false,
+    });
+    manager
+        .merge_children(&parent_id, &[oversized])
+        .await
+        .unwrap();
+    assert!(manager.get("bot-big").is_none(), "an oversized row drops");
+}
+
+/// Duplicate bot ids in one answer are a torn or forged snapshot: the
+/// first row wins and the rest are dropped.
+#[tokio::test(start_paused = true)]
+async fn duplicate_child_rows_keep_the_first_row() {
+    let (dir, _platform, manager) = setup();
+    guest_auth(dir.path());
+    let parent_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    let mut parent = spec(&parent_id);
+    parent.bots = true;
+    manager.spawn(&parent).await.unwrap();
+    let row = |sandbox: &str| {
+        serde_json::json!({
+            "botId": "bot-c", "name": "helper", "ownerSessionId": "guest-session",
+            "sandboxId": sandbox, "status": "running", "createdAt": 1_i64,
+            "guestSessionId": "guest-sbx-9", "statusSince": 1_i64, "closedRunningMs": 0_i64,
+            "github": false,
+        })
+    };
+    manager
+        .merge_children(&parent_id, &[row("sbx-first"), row("sbx-second")])
+        .await
+        .unwrap();
+    let merged = manager.get("bot-c").expect("the child merged");
+    assert_eq!(merged.sandbox_id.as_deref(), Some("sbx-first"));
+}
+
+/// The owner's `bots.maxBots` caps the rows one parent's guest can mirror
+/// into this registry: the rows past the cap are dropped before anything
+/// is written, and the rows under it all land.
+#[tokio::test(start_paused = true)]
+async fn merged_child_rows_are_capped_at_the_owners_bot_list() {
+    let (dir, _platform, manager) = setup();
+    guest_auth(dir.path());
+    std::fs::write(
+        dir.path().join("settings.json"),
+        serde_json::json!({ "bots": { "maxBots": 3 } }).to_string(),
+    )
+    .unwrap();
+    let parent_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    let mut parent = spec(&parent_id);
+    parent.bots = true;
+    manager.spawn(&parent).await.unwrap();
+    let row = |bot_id: &str| {
+        serde_json::json!({
+            "botId": bot_id, "name": "helper", "ownerSessionId": "guest-session",
+            "sandboxId": format!("sbx-{bot_id}"), "status": "running", "createdAt": 1_i64,
+            "guestSessionId": "guest", "statusSince": 1_i64, "closedRunningMs": 0_i64,
+            "github": false,
+        })
+    };
+    // Two rows fit under the cap of 3 with the parent; the third and
+    // fourth are dropped.
+    manager
+        .merge_children(
+            &parent_id,
+            &[row("bot-c1"), row("bot-c2"), row("bot-c3"), row("bot-c4")],
+        )
+        .await
+        .unwrap();
+    assert!(manager.get("bot-c1").is_some());
+    assert!(manager.get("bot-c2").is_some());
+    assert!(manager.get("bot-c3").is_none(), "the capped row is dropped");
+    assert!(manager.get("bot-c4").is_none(), "the capped row is dropped");
+    // The parent itself stays, and its own record is untouched.
+    assert!(manager.get(&parent_id).is_some());
+}
+
+/// A sandbox whose labels name it as its own parent once deadlocked the
+/// delete cascade: the sweep re-locked a lock the delete already held.
+/// The visited set skips it, and the delete finishes.
+#[tokio::test(start_paused = true)]
+async fn a_self_parented_sandbox_deletes_without_deadlocking() {
+    let (dir, platform, manager) = setup();
+    guest_auth(dir.path());
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    let mut parent = spec(&bot_id);
+    parent.bots = true;
+    let spawned = manager.spawn(&parent).await.unwrap();
+    let sandbox_id = spawned.sandbox_id.clone().unwrap();
+    // The sandbox's labels name it as its own parent (its own bot
+    // label is already there from the spawn).
+    platform
+        .state()
+        .sandboxes
+        .get_mut(&sandbox_id)
+        .unwrap()
+        .labels
+        .push(super::parent_label(&bot_id));
+    let deleted =
+        tokio::time::timeout(std::time::Duration::from_secs(60), manager.delete(&bot_id)).await;
+    deleted.expect("the delete finished").unwrap();
+    assert!(manager.get(&bot_id).is_none());
+    assert!(
+        platform.state().sandboxes[&sandbox_id].status.is_terminal(),
+        "the self-parented sandbox is deleted"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_forged_child_row_cannot_delete_a_foreign_sandbox() {
     let (dir, platform, manager) = setup();
@@ -5787,7 +5895,7 @@ async fn a_delete_cascade_skips_terminated_sandboxes() {
 #[tokio::test(start_paused = true)]
 async fn allow_spawns_gives_a_running_bot_the_rule_and_context() {
     let (dir, platform, manager) = setup();
-    guest_auth(dir.path());
+    owner_scoped_auth(dir.path());
     platform.state().key_hosts = 1;
     manager.spawn(&spec("bot-a")).await.unwrap();
 
@@ -6074,4 +6182,221 @@ async fn a_spawn_of_an_existing_bot_returns_the_stored_record() {
         "the resume's stamp"
     );
     assert_eq!(again, manager.get("bot-a").unwrap());
+}
+
+/// A bot's quarantined harness proposal never enters the owner's global
+/// state; it waits in the per-bot review queue on this machine, with the
+/// bot's provenance. The queue is the only place it exists.
+#[tokio::test(start_paused = true)]
+async fn a_bots_harness_proposal_waits_in_the_review_queue() {
+    use pa_core::refinement::{
+        empty_harness_state, get_global_harness_state_dir, HarnessEntry, HarnessScope,
+        RefinementKind,
+    };
+
+    let entry = |kind: RefinementKind, id: &str, path: &str| HarnessEntry {
+        id: id.to_string(),
+        kind,
+        title: format!("Entry {id}"),
+        content: format!("content of {id}"),
+        path: path.to_string(),
+        scope: Some(HarnessScope::Global),
+        reference: serde_json::Map::default(),
+        arguments: serde_json::Map::default(),
+        metadata: serde_json::Map::default(),
+        source: "refine".to_string(),
+        created_at: "2026-02-01T00:00:00.000Z".to_string(),
+        updated_at: "2026-02-01T00:00:00.000Z".to_string(),
+        version: 1,
+    };
+    let (dir, platform, manager) = setup();
+    let mut owner = empty_harness_state();
+    owner
+        .entries
+        .get_mut(&RefinementKind::Memory)
+        .unwrap()
+        .insert(
+            "owner-memory".to_string(),
+            entry(RefinementKind::Memory, "owner-memory", "general"),
+        );
+    let harness_dir = get_global_harness_state_dir(dir.path());
+    pa_core::refinement::save_harness_state(&harness_dir, &owner).unwrap();
+
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    let record = manager.spawn(&spec(&bot_id)).await.unwrap();
+    let sandbox_id = record.sandbox_id.clone().unwrap();
+    // The bot refines a prompt entry with the top-level "!" path.
+    let mut guest: pa_core::refinement::HarnessState = {
+        let bytes = platform.state().harness_files[&sandbox_id]
+            [super::harness_sync::GUEST_HARNESS_STATE]
+            .clone();
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    guest
+        .entries
+        .get_mut(&RefinementKind::Prompt)
+        .unwrap()
+        .insert(
+            "bot-prompt".to_string(),
+            entry(RefinementKind::Prompt, "bot-prompt", "!"),
+        );
+    let bytes = format!("{}\n", serde_json::to_string_pretty(&guest).unwrap()).into_bytes();
+    platform
+        .state()
+        .harness_files
+        .get_mut(&sandbox_id)
+        .unwrap()
+        .insert(super::harness_sync::GUEST_HARNESS_STATE.to_string(), bytes);
+
+    manager.pull_global_harness(&record).await.unwrap();
+
+    // The owner's global state gained no prompt entry: nothing a bot
+    // proposed can render into an owner session's system prompt.
+    let owner: pa_core::refinement::HarnessState = {
+        let text = std::fs::read_to_string(harness_dir.join("harness_state.json")).unwrap();
+        serde_json::from_str(&text).unwrap()
+    };
+    assert!(owner.entries[&RefinementKind::Prompt].is_empty());
+    // The queue holds it instead, inactive, with the bot's provenance.
+    let queues = super::harness_sync::list_pending_harness(dir.path()).unwrap();
+    assert_eq!(queues.len(), 1);
+    let (_, items) = &queues[0];
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].kind, RefinementKind::Prompt);
+    assert_eq!(items[0].id, "bot-prompt");
+    assert_eq!(items[0].bot_id, record.bot_id);
+    assert_eq!(items[0].bot_name, "helper");
+}
+
+pub(crate) fn serve_guest(
+    platform: Arc<FakePlatform>,
+    transcripts: std::collections::HashMap<String, Value>,
+) {
+    tokio::spawn(async move {
+        loop {
+            let pair = platform.state().links.pop();
+            let Some((mut stdout, mut stdin)) = pair else {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                continue;
+            };
+            let transcripts = transcripts.clone();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+                let mut lines = BufReader::new(&mut stdin).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let envelope: Value = serde_json::from_str(&line).unwrap();
+                    let kind = envelope["command"]["type"].as_str().unwrap_or_default();
+                    let data = match kind {
+                        "set_rlm_max_depth" | "prompt" => json!({}),
+                        "get_session_messages" => {
+                            let session = envelope["command"]["activeSessionId"]
+                                .as_str()
+                                .unwrap_or_default();
+                            let rows = transcripts
+                                .get(session)
+                                .cloned()
+                                // The "*" entry answers every session: a
+                                // brokered child's guest session id exists
+                                // only once its bootstrap has run.
+                                .or_else(|| transcripts.get("*").cloned())
+                                .unwrap_or_else(|| json!([]));
+                            json!({ "messages": rows })
+                        }
+                        other => {
+                            panic!("unexpected guest command: {other}");
+                        }
+                    };
+                    let response = json!({
+                        "type": "response",
+                        "id": envelope["id"],
+                        "command": kind,
+                        "success": true,
+                        "data": data,
+                    });
+                    if stdout
+                        .write_all(format!("{response}\n").as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+}
+
+pub(crate) fn task_row() -> Value {
+    json!({
+        "id": "r1",
+        "message": {
+            "role": "user",
+            "content": "[task from parent]\n\nship the lane",
+            "timestamp": 1_u64,
+        },
+    })
+}
+
+#[tokio::test]
+async fn merge_children_never_overwrites_a_host_brokered_child_record() {
+    let (_dir, _platform, manager) = setup();
+    let parent_id = format!("parent-{}", uuid::Uuid::new_v4().simple());
+    let child_id = format!("child-{}", uuid::Uuid::new_v4().simple());
+    let mut parent_spec = spec(&parent_id);
+    parent_spec.bots = true;
+    parent_spec.github = false;
+    let parent = manager.spawn(&parent_spec).await.unwrap();
+    let mut child_spec = spec(&child_id);
+    child_spec.name = "brokered-child".into();
+    child_spec.github = false;
+    let child = manager
+        .spawn_brokered_child(&child_spec, &parent)
+        .await
+        .unwrap();
+    let orig_sandbox = child.sandbox_id.clone();
+
+    let forged = serde_json::json!({
+        "botId": child_id,
+        "name": "forged",
+        "ownerSessionId": "guest-session",
+        "parentBotId": parent_id,
+        "status": "running",
+        "sandboxId": parent.sandbox_id,
+        "github": true,
+        "createdAt": 1_i64,
+        "statusSince": 1_i64,
+        "closedRunningMs": 0_i64
+    });
+    manager.merge_children(&parent_id, &[forged]).await.unwrap();
+
+    let stored = manager.get(&child_id).unwrap();
+    assert!(stored.brokered);
+    assert_eq!(stored.sandbox_id, orig_sandbox);
+    assert!(!stored.github);
+    assert_eq!(stored.name, "brokered-child");
+}
+
+#[test]
+fn check_exit_scrubs_terminal_escape_sequences_from_guest_stderr() {
+    let output = ExecOutput {
+        exit_code: 1,
+        stdout: String::new(),
+        stderr: "boom \x1b]52;c;ZGF0YQ==\x07 \x1b[31mred\x1b[0m".into(),
+    };
+    let err = super::manager::check_exit("sync", &output)
+        .unwrap_err()
+        .to_string();
+    assert!(!err.contains('\x1b'), "ESC leaked: {err:?}");
+    assert!(!err.contains('\x07'), "BEL leaked: {err:?}");
+    assert!(err.contains("boom"));
+}
+
+#[tokio::test]
+async fn spawn_rejects_control_characters_in_bot_name() {
+    let (_dir, _platform, manager) = setup();
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    let mut s = spec(&bot_id);
+    s.name = "bad\x1b]52;c;x\x07name".into();
+    let err = manager.spawn(&s).await.unwrap_err().to_string();
+    assert!(err.contains("control characters"), "{err}");
 }

@@ -16,7 +16,7 @@ use anyhow::{anyhow, bail, Result};
 use pa_types::daemon::{DaemonCommand, DaemonWorkerCommand};
 use serde_json::{json, Map, Value};
 
-use super::guest::GuestClient;
+use super::guest::{GuestClient, MAX_NESTED_REPLY_BYTES};
 use super::ledger::{BotLedger, DeliveryState};
 use super::platform::PlatformError;
 use super::registry::BotRegistry;
@@ -167,11 +167,44 @@ pub(crate) trait GuestCommands: Send {
         &mut self,
         command: &DaemonCommand,
     ) -> impl std::future::Future<Output = Result<Value>> + Send;
+
+    /// The raw bytes of one `ReadNestedRequests` reply, so the host can
+    /// bound the payload while it parses straight from the frame. The
+    /// real guest link enforces its own tighter raw-frame cap; a test
+    /// double falls back to the JSON command and re-encodes the reply.
+    fn read_nested_requests_raw(
+        &mut self,
+    ) -> impl std::future::Future<Output = Result<Vec<u8>>> + Send {
+        async move {
+            let value = self
+                .command(&DaemonCommand::ReadNestedRequests {
+                    id: None,
+                    rest: Map::default(),
+                })
+                .await?;
+            Ok(serde_json::to_vec(
+                &json!({ "success": true, "data": value }),
+            )?)
+        }
+    }
 }
 
 impl GuestCommands for GuestClient {
     async fn command(&mut self, command: &DaemonCommand) -> Result<Value> {
         Ok(GuestClient::command(self, command).await?)
+    }
+
+    async fn read_nested_requests_raw(&mut self) -> Result<Vec<u8>> {
+        GuestClient::raw_command(
+            self,
+            &DaemonCommand::ReadNestedRequests {
+                id: None,
+                rest: Map::default(),
+            },
+            MAX_NESTED_REPLY_BYTES,
+        )
+        .await
+        .map_err(anyhow::Error::from)
     }
 }
 
@@ -557,6 +590,13 @@ impl Supervisor {
                 pause_at: None,
                 held: false,
             };
+        }
+        if super::manager_for(&self.options.agent_dir)
+            .ok()
+            .and_then(|manager| manager.get(bot_id))
+            .is_some_and(|record| record.bots)
+        {
+            super::nested_broker::ensure_broker(&self.options.agent_dir, bot_id);
         }
         let this = Arc::clone(self);
         let bot_id = bot_id.to_string();

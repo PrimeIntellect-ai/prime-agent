@@ -467,6 +467,7 @@ const WIRE_FIXTURES: &[(&str, &str)] = &[
         "remove_bot_secret",
         r#"{"type": "remove_bot_secret", "name": "n"}"#,
     ),
+    ("refresh_bot_rules", r#"{"type": "refresh_bot_rules"}"#),
 ];
 
 #[test]
