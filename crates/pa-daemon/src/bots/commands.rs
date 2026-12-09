@@ -86,10 +86,16 @@ const TASK_CONFIRM_ROWS: u64 = 100;
 static SPAWNING: std::sync::Mutex<std::collections::BTreeSet<(String, String)>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
+#[derive(Debug)]
 struct NameReservation((String, String));
 
 impl NameReservation {
     fn take(owner_session_id: &str, name: &str) -> Result<Self> {
+        // Control characters in a bot name never reach the reservation,
+        // the duplicate-name error, or any later format of the name.
+        if super::has_control_chars(name) {
+            bail!("bot name may not contain control characters");
+        }
         let key = (owner_session_id.to_string(), name.to_string());
         let mut spawning = SPAWNING
             .lock()
@@ -1148,6 +1154,17 @@ mod tests {
     /// the hand-off) counts once, not twice: the cap counts the union of
     /// live and in-flight ids, so a sibling spawn is not refused under
     /// the cap.
+    #[test]
+    fn name_reservation_rejects_control_characters_before_reserving() {
+        let owner = format!("owner-{}", uuid::Uuid::new_v4().simple());
+        let err = NameReservation::take(&owner, "bad\x1b]52;c;x\x07name")
+            .expect_err("a control-bearing name never reaches reservation");
+        assert!(err.to_string().contains("control characters"), "{err}");
+        // The refused name never took a slot, so a clean name reserves.
+        let held = NameReservation::take(&owner, "clean").unwrap();
+        drop(held);
+    }
+
     #[test]
     fn a_landed_bot_still_holding_its_slot_counts_once() {
         let owner = "owner-concurrent-landed";
