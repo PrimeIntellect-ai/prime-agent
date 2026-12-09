@@ -18,8 +18,8 @@ use crate::providers::openai_completions::errors::{
 use crate::providers::openai_completions::get_compat_cache_control;
 use crate::providers::openai_completions::params::{build_headers, build_params};
 use crate::providers::openai_completions::{
-    encode_reasoning_details, get_compat, resolve_cache_retention, OpenAICompletionsOptions,
-    REASONING_FIELDS,
+    encode_reasoning_details, encode_tool_call_extra_content, get_compat, resolve_cache_retention,
+    OpenAICompletionsOptions, REASONING_FIELDS,
 };
 use crate::providers::openai_responses_hooks::apply_service_tier_pricing;
 use crate::providers::transform_messages::repair_unnamed_tool_calls;
@@ -160,6 +160,32 @@ impl StreamingState {
         });
         index
     }
+}
+
+/// Extract a Gemini OpenAI-compatible `thought_signature` from a streamed
+/// `delta.tool_calls[i]` object (`extra_content.google.thought_signature`,
+/// `extra_content.vertex.thought_signature`, or flat `thought_signature`).
+fn extract_tool_call_extra_content(tool_call: &Value) -> Option<Value> {
+    if let Some(extra) = tool_call.get("extra_content").and_then(Value::as_object) {
+        for namespace in ["google", "vertex"] {
+            if let Some(sig) = extra
+                .get(namespace)
+                .and_then(|entry| entry.get("thought_signature"))
+                .and_then(Value::as_str)
+                .filter(|sig| !sig.is_empty())
+            {
+                return Some(json!({ namespace: { "thought_signature": sig } }));
+            }
+        }
+    }
+    if let Some(sig) = tool_call
+        .get("thought_signature")
+        .and_then(Value::as_str)
+        .filter(|sig| !sig.is_empty())
+    {
+        return Some(json!({ "google": { "thought_signature": sig } }));
+    }
+    None
 }
 
 /// Finish all open blocks, emitting `*_end` events (port of `finishBlock`).
@@ -329,6 +355,9 @@ fn handle_chunk(
                         block.name = name.to_string();
                     }
                 }
+                if let Some(extra_content) = extract_tool_call_extra_content(tool_call) {
+                    block.thought_signature = Some(encode_tool_call_extra_content(&extra_content));
+                }
             }
             let mut delta_text = String::new();
             if let Some(arguments) = tool_call
@@ -411,7 +440,7 @@ fn handle_chunk(
                     let _ = data;
                     for block in &mut state.output.content {
                         if let AssistantContent::ToolCall(tool_call) = block {
-                            if tool_call.id == id {
+                            if tool_call.id == id && tool_call.thought_signature.is_none() {
                                 tool_call.thought_signature = Some(detail.to_string());
                             }
                         }

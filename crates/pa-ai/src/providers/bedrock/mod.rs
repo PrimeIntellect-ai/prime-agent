@@ -264,7 +264,15 @@ pub fn stream_bedrock(
             rest: Map::default(),
         };
 
-        let result = run_stream(&model, &context, options.as_ref(), &mut output, &writer).await;
+        let result = run_stream(
+            &model,
+            &context,
+            options.as_ref(),
+            &mut output,
+            &writer,
+            None,
+        )
+        .await;
         match result {
             Ok(()) => {
                 writer.push(AssistantMessageEvent::Done {
@@ -489,12 +497,17 @@ fn bedrock_extra_signed_headers(options: &BedrockOptions) -> Vec<(String, String
 
 // Long by design: mirrors the provider's stream shape.
 #[allow(clippy::too_many_lines)]
+/// `transport_override` pins the wire transport for the converse-stream wire tests, whose mock
+/// speaks h2c only: the environment-derived selection (`AWS_BEDROCK_FORCE_HTTP1`, proxy
+/// variables) must not flip them onto the http1 handler. `None` derives the transport from the
+/// endpoint scheme and the environment, mirroring the TS request-handler switch.
 async fn run_stream(
     model: &Model,
     context: &Context,
     options: Option<&BedrockOptions>,
     output: &mut AssistantMessage,
     writer: &AssistantMessageEventWriter,
+    transport_override: Option<crate::providers::bedrock::h2::BedrockTransport>,
 ) -> Result<(), ProviderError> {
     let options = options.cloned().unwrap_or_default();
     let _ = get_env_api_key(&model.provider); // Bedrock auth never uses provider env keys
@@ -637,11 +650,13 @@ async fn run_stream(
         .map(|parsed| parsed.scheme().to_string())
         .unwrap_or_default();
     let endpoint_port = bedrock_endpoint_port(&url);
-    let transport = crate::providers::bedrock::h2::select_transport(
-        &scheme,
-        bedrock_force_http1(),
-        bedrock_proxy_configured(),
-    );
+    let transport = transport_override.unwrap_or_else(|| {
+        crate::providers::bedrock::h2::select_transport(
+            &scheme,
+            bedrock_force_http1(),
+            bedrock_proxy_configured(),
+        )
+    });
     let mut response: BedrockResponse = match transport {
         crate::providers::bedrock::h2::BedrockTransport::Http1Handler => BedrockResponse::Http(
             send(RequestOptions {
@@ -726,7 +741,12 @@ async fn run_stream(
             let Some(chunk) = response.next_bytes().await? else {
                 break;
             };
-            for message in decoder.push(&chunk) {
+            // A checksum failure is a hard stream error: silently skipping the frame would let a
+            // later clean HTTP EOF report success with the dropped event's usage missing
+            // (#4456). Frames decoded before the corrupt one are valid, so they are handled
+            // first and the partial reply is settled before the error fails the request.
+            let (messages, decode_error) = decoder.push(&chunk);
+            for message in messages {
                 match handle_event(
                     &message,
                     model,
@@ -744,6 +764,9 @@ async fn run_stream(
             }
             if stream_error.is_some() {
                 break;
+            }
+            if let Some(error) = decode_error {
+                return Err(ProviderError::Message(error.message().to_string()));
             }
         }
         if let Some(error) = stream_error {
@@ -1230,6 +1253,186 @@ mod tests {
             Some(10_000 - 1_024),
             "thinking budget shrinks to keep valid response room: {payload}"
         );
+    }
+
+    /// A scripted h2c converse-stream endpoint: 200 + the given event-stream body + a clean
+    /// `END_STREAM` (the HTTP-layer EOF). Drives the real transport and receive loop; no AWS
+    /// endpoint is needed (mirrors the h2 wire-test mocks).
+    async fn converse_stream_endpoint(body: Vec<u8>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+        fn frame(ftype: u8, flags: u8, stream_id: u32, payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(9 + payload.len());
+            // Test frames are tiny; the HTTP/2 length prefix is 24 bits (u32 wire with the top byte dropped).
+            #[allow(clippy::cast_possible_truncation)]
+            out.extend_from_slice(&(payload.len() as u32).to_be_bytes()[1..]);
+            out.push(ftype);
+            out.push(flags);
+            out.extend_from_slice(&stream_id.to_be_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+
+        /// HPACK: indexed `:status` 200 (0x88) + literal content-type (name index 31).
+        fn response_headers() -> Vec<u8> {
+            let content_type = b"application/vnd.amazon.eventstream";
+            // HPACK literal lengths are u8; the fixed test content-type is 33 bytes.
+            #[allow(clippy::cast_possible_truncation)]
+            let mut block = vec![0x88, 0x0f, 0x10, content_type.len() as u8];
+            block.extend_from_slice(content_type);
+            block
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            // Drain the client preface and settings until the request HEADERS arrive.
+            let mut preface = vec![0u8; PREFACE.len()];
+            socket.read_exact(&mut preface).await.unwrap();
+            loop {
+                let mut header = [0u8; 9];
+                socket.read_exact(&mut header).await.unwrap();
+                let length = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+                let mut payload = vec![0u8; length];
+                if length > 0 {
+                    socket.read_exact(&mut payload).await.unwrap();
+                }
+                if header[3] == 0x4 && header[4] & 0x1 == 0 {
+                    socket.write_all(&frame(0x4, 0x1, 0, &[])).await.unwrap();
+                }
+                if header[3] == 0x1 && header[4] & 0x4 != 0 {
+                    break;
+                }
+            }
+            socket
+                .write_all(&frame(0x1, 0x4, 1, &response_headers()))
+                .await
+                .unwrap();
+            // The whole body in one DATA frame with END_STREAM: the clean HTTP EOF.
+            socket.write_all(&frame(0x0, 0x1, 1, &body)).await.unwrap();
+            // Hold the socket open until the client is done; the stream already ended cleanly.
+            let mut rest = Vec::new();
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                socket.read_to_end(&mut rest),
+            )
+            .await;
+        });
+        format!("http://127.0.0.1:{}", addr.port())
+    }
+
+    /// One minimal otherwise-valid `ConverseStream` reply: messageStart, messageStop, then a
+    /// `metadata` event whose trailing message CRC is corrupted (discussion #4456's regression
+    /// case), all framed exactly as the wire sends them.
+    fn converse_stream_body_with_corrupt_metadata_crc() -> Vec<u8> {
+        use crate::providers::bedrock::eventstream::test_support::frame;
+        let mut body = frame("messageStart", br#"{"role":"assistant"}"#);
+        body.extend(frame(
+            "contentBlockDelta",
+            br#"{"contentBlockIndex":0,"delta":{"text":"settled text"}}"#,
+        ));
+        body.extend(frame("messageStop", br#"{"stopReason":"end_turn"}"#));
+        let mut metadata = frame(
+            "metadata",
+            br#"{"usage":{"inputTokens":10,"outputTokens":5}}"#,
+        );
+        let last = metadata.len() - 1;
+        metadata[last] ^= 0xFF;
+        body.extend(metadata);
+        body
+    }
+
+    /// Discussion #4456 regression: a corrupt-checksum `metadata` event followed by a clean HTTP
+    /// EOF must surface as a stream error — never a `Done` whose usage stays at the zero default.
+    #[tokio::test]
+    async fn corrupt_metadata_crc_then_clean_eof_errors_the_stream() {
+        let url = converse_stream_endpoint(converse_stream_body_with_corrupt_metadata_crc()).await;
+        let model = Model {
+            base_url: url,
+            ..test_model("test-model")
+        };
+        // The bearer token skips SigV4/credential resolution: the request reaches the mock as-is.
+        let options = BedrockOptions {
+            bearer_token: Some("token".into()),
+            ..Default::default()
+        };
+        let (writer, _reader) = create_assistant_message_event_stream();
+        let mut output = crate::event_stream::initial_assistant_message(
+            API_BEDROCK_CONVERSE_STREAM,
+            "bedrock",
+            &model.id,
+        );
+        let error = run_stream(
+            &model,
+            &Context::default(),
+            Some(&options),
+            &mut output,
+            &writer,
+            Some(crate::providers::bedrock::h2::BedrockTransport::H2Cleartext),
+        )
+        .await
+        .expect_err("a corrupt checksum must fail the stream, not end it cleanly");
+        assert!(
+            error.to_string().to_lowercase().contains("checksum"),
+            "unexpected error: {error}"
+        );
+        // The valid frames sharing the final chunk with the corrupt frame still settled into
+        // the partial reply before the error failed the request.
+        let text = output
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                crate::types::AssistantContent::Text(text) => Some(text.text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("");
+        assert_eq!(text, "settled text");
+    }
+
+    /// The valid counterpart: the same reply with intact checksums completes on the clean EOF and
+    /// records the reported usage.
+    #[tokio::test]
+    async fn valid_converse_stream_completes_with_usage() {
+        use crate::providers::bedrock::eventstream::test_support::frame;
+        let mut body = frame("messageStart", br#"{"role":"assistant"}"#);
+        body.extend(frame("messageStop", br#"{"stopReason":"end_turn"}"#));
+        body.extend(frame(
+            "metadata",
+            br#"{"usage":{"inputTokens":10,"outputTokens":5}}"#,
+        ));
+
+        let url = converse_stream_endpoint(body).await;
+        let model = Model {
+            base_url: url,
+            ..test_model("test-model")
+        };
+        let options = BedrockOptions {
+            bearer_token: Some("token".into()),
+            ..Default::default()
+        };
+        let (writer, _reader) = create_assistant_message_event_stream();
+        let mut output = crate::event_stream::initial_assistant_message(
+            API_BEDROCK_CONVERSE_STREAM,
+            "bedrock",
+            &model.id,
+        );
+        run_stream(
+            &model,
+            &Context::default(),
+            Some(&options),
+            &mut output,
+            &writer,
+            Some(crate::providers::bedrock::h2::BedrockTransport::H2Cleartext),
+        )
+        .await
+        .expect("a valid stream must complete on the clean EOF");
+        assert_eq!(output.stop_reason, StopReason::Stop);
+        assert_eq!(output.usage.input, 10);
+        assert_eq!(output.usage.output, 5);
     }
 
     fn test_model(id: &str) -> Model {

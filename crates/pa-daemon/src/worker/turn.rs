@@ -425,27 +425,20 @@ impl TurnRunner {
     /// delivery, so it is no continuation.
     fn agent_start_frame(&self, first: &QueuedItem) -> Value {
         let mut frame = json!({ "type": "agent_start" });
-        let agent_message_wake = matches!(
-            first.queue_key.as_deref(),
-            Some(INBOX_ARRIVAL_QUEUE_KEY | super::INBOX_REMINDER_QUEUE_KEY)
-        ) && self
+        let inbox = self
             .inbox_engine
             .as_ref()
             .and_then(std::sync::Weak::upgrade)
-            .and_then(|engine| engine.inbox())
-            .is_some_and(|inbox| {
-                inbox
-                    .count()
-                    .2
-                    .contains_key(pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE)
-            });
+            .and_then(|engine| engine.inbox());
         if let Some(client_id) = first
             .admission_id
             .as_deref()
             .and_then(|id| self.prompt_admissions.client_id(id))
         {
             frame["clientAdmissionId"] = json!(client_id);
-        } else if super::continues_session_work(first) && !agent_message_wake {
+        } else if super::continues_session_work(first)
+            && !super::inbox_wake_delivers_agent_message(first, inbox.as_ref())
+        {
             frame["continuation"] = json!(true);
         }
         frame
@@ -665,7 +658,7 @@ impl TurnRunner {
                 // row that cut it stays queued until the runner takes it.
                 if agent_end {
                     core.run_cut_at_tool_boundary =
-                        last_turn_ran_tools && !core.steering.is_empty();
+                        last_turn_ran_tools && super::steering_cuts_run(&core, inbox.as_ref());
                 }
                 let more_queued =
                     agent_end && (!core.steering.is_empty() || !core.follow_up.is_empty());
@@ -1321,7 +1314,15 @@ impl TurnRunner {
                 }
             }
             // An arrival row the turn never accepted leaves its shown items waiting.
-            core.inbox_shown_unaccepted.clear();
+            let inbox_for_clear = self
+                .inbox_engine
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+                .and_then(|engine| engine.inbox());
+            crate::worker::queue::clear_unaccepted_shown_inbox_items_locked(
+                &mut core,
+                inbox_for_clear.as_ref(),
+            );
             let more_queued = !core.steering.is_empty() || !core.follow_up.is_empty();
             // Publish the note clear and idle transition atomically to
             // roster readers, which capture core then the engine note.

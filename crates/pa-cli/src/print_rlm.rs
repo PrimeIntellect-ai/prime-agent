@@ -306,9 +306,12 @@ async fn record_late_sent_receipt(
 
 /// Whether one child has live work (TS `child.isSessionActive`): not
 /// settled, or a delivered row waiting in its lane, or a turn
-/// streaming. (Live background bash is a child's own-drive hold, via
-/// [`has_unsettled_rlm_work`]'s engine arm — a child never settles with
-/// a live background command, so it needs no arm here.)
+/// streaming. (Live backgrounded cells are a child's own-drive hold,
+/// via [`has_unsettled_rlm_work`]'s engine arm — a child never settles
+/// while one of its cells is still running in the background, so it
+/// needs no arm here. A lingering background `bash()` handle is not
+/// live work: neither the root nor a child stays open for a detached
+/// process the model left behind.)
 /// The quiescence predicate, the collect wait, and the roster rows all
 /// read this one fact — never a second bookkeeping writer — so a
 /// follow-up delivered to a settled child reads unsettled until its
@@ -334,7 +337,13 @@ async fn child_is_unsettled(child: &Arc<InlineChild>) -> bool {
 /// Whether inline subagent work is unsettled (TS
 /// `_hasUnsettledRlmQuiescenceWork`): a running child, a delivered row
 /// waiting in a child's lane, or a row queued on the root's own agent,
-/// plus live background bash on either (TS `isSessionActive`).
+/// plus live backgrounded cells on either (a detached cell's terminal
+/// notice must still drain). Live background `bash()` handles do NOT
+/// hold the run: the daemon lane's headless barrier never waits for
+/// them (TS `--print` exits before the background command), so a
+/// lingering daemon the model left behind must not keep `-p` open —
+/// its completion still steers a row while other unsettled work holds
+/// the run, and the exit teardown reaps the process group.
 /// The goal/autonomous continuation gates and the drive's return read
 /// this one predicate: the live session state — not a bookkeeping flag
 /// alone — is the fact (TS `child.isSessionActive`).
@@ -355,7 +364,7 @@ pub(crate) async fn has_unsettled_rlm_work(node: &Arc<InlineSessionNode>) -> boo
         .get()
         .and_then(Weak::upgrade)
         .is_some_and(|engine| {
-            engine.session.agent().has_queued_messages() || engine.has_background_bash()
+            engine.session.agent().has_queued_messages() || engine.has_background_cells()
         })
 }
 
@@ -940,7 +949,12 @@ impl RlmSubagentHost for InlineHost {
         })
     }
 
-    fn collect(&self, targets: Vec<String>, timeout_ms: u64) -> RlmHostFuture<Vec<RlmChildResult>> {
+    fn collect(
+        &self,
+        targets: Vec<String>,
+        timeout_ms: u64,
+        wait_any: bool,
+    ) -> RlmHostFuture<Vec<RlmChildResult>> {
         let node = Arc::clone(&self.0);
         Box::pin(async move {
             let children: Vec<Arc<InlineChild>> = if targets.is_empty() {
@@ -960,11 +974,13 @@ impl RlmSubagentHost for InlineHost {
                 tokio::pin!(notified);
                 notified.as_mut().enable();
                 let mut all_settled = true;
+                let mut any_settled = false;
                 let mut results = Vec::with_capacity(children.len());
                 for child in &children {
                     let unsettled = child_is_unsettled(child).await;
                     let state = child.state.lock().await;
                     all_settled &= !unsettled;
+                    any_settled |= !unsettled;
                     results.push(RlmChildResult {
                         rlm_child_id: child.rlm_child_id.clone(),
                         session_name: Some(
@@ -991,11 +1007,18 @@ impl RlmSubagentHost for InlineHost {
                                 .unwrap_or_else(crate::util_time::now_ms)
                                 .saturating_sub(state.started_at_ms),
                         ),
-                        tool_use_count: None,
+                        tool_uses: None,
+                        input_tokens: None,
+                        output_tokens: None,
+                        cost_usd: None,
+                        board_posts: None,
                         replied_since_task: Some(state.replied_since_task),
                     });
                 }
-                if all_settled || deadline <= tokio::time::Instant::now() {
+                if all_settled
+                    || (wait_any && any_settled)
+                    || deadline <= tokio::time::Instant::now()
+                {
                     return Ok(results);
                 }
                 let _ = tokio::time::timeout_at(deadline, notified.as_mut()).await;

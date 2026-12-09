@@ -141,7 +141,11 @@ fn queue_arrival_row(core: &mut SessionCore, due_in: std::time::Duration) {
         priority: QueuePriority::Human,
         preview: None,
         message: "[inbox] 1 new message".to_string(),
-        custom_message: None,
+        // The arrival row's custom twin carries the delivery bit the
+        // turn-stop rule reads (a bash-done-only batch: no delivery).
+        custom_message: Some(serde_json::json!({
+            "details": { "deliversAgentMessage": false }
+        })),
         agent_message: None,
         queue_key: Some(INBOX_ARRIVAL_QUEUE_KEY.to_string()),
         admission_id: None,
@@ -188,11 +192,15 @@ async fn a_held_inbox_wake_keeps_a_childs_kernel() {
 }
 
 /// A run that ends at a tool boundary on its own (`rlm.end_turn()`) leaves a
-/// later success held; a run a queued steer cut continues with that row.
+/// later success held; a run a queued steer cut continues with that row. A
+/// background wake row (a bash-done-only arrival) never cuts the run, so it
+/// leaves the success held too — it delivers at its own due time.
 #[tokio::test]
 async fn only_a_run_cut_by_a_queued_steer_skips_the_hold() {
     let tool_message = json!({ "role": "assistant", "stopReason": "toolUse" });
-    for cut_by_the_row in [false, true] {
+    // What sits on the steering lane while the turn runs: nothing, the
+    // held arrival row (a background wake), or a plain queued steer.
+    for lane_during_the_turn in ["empty", "arrival row", "queued steer"] {
         let engine = Arc::new(GateProbeEngine {
             frames: vec![
                 EngineEvent::TurnEnd {
@@ -209,8 +217,23 @@ async fn only_a_run_cut_by_a_queued_steer_skips_the_hold() {
         });
         let runner = burst_runner(engine.clone());
         let due_in = std::time::Duration::from_secs(30);
-        if cut_by_the_row {
-            queue_arrival_row(&mut runner.core.lock().unwrap(), due_in);
+        match lane_during_the_turn {
+            "arrival row" => queue_arrival_row(&mut runner.core.lock().unwrap(), due_in),
+            "queued steer" => runner.core.lock().unwrap().steering.push_back(QueuedItem {
+                priority: QueuePriority::Human,
+                preview: None,
+                message: "queued steer".to_string(),
+                custom_message: None,
+                agent_message: None,
+                queue_key: None,
+                admission_id: None,
+                images: Vec::new(),
+                done: None,
+                queue_visible: true,
+                policy: TurnPolicy::Queued,
+                forced_batch: false,
+            }),
+            _ => {}
         }
         runner
             .run_turn(
@@ -233,11 +256,17 @@ async fn only_a_run_cut_by_a_queued_steer_skips_the_hold() {
             )
             .await;
         let mut core = runner.core.lock().unwrap();
-        if !cut_by_the_row {
+        if lane_during_the_turn == "empty" {
             queue_arrival_row(&mut core, due_in);
         }
         let held = core.inbox_wake_hold(tokio::time::Instant::now()).is_some();
-        assert_eq!(held, !cut_by_the_row, "cut by the row: {cut_by_the_row}");
+        // Only the queued steer cut the run, so only it continues at
+        // once; the background-wake arrival row still holds its due.
+        assert_eq!(
+            held,
+            lane_during_the_turn != "queued steer",
+            "lane during the turn: {lane_during_the_turn}"
+        );
     }
 }
 

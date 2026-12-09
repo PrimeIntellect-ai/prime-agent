@@ -65,12 +65,17 @@ mod status;
 use status::Status;
 pub(crate) use status::StatusTone;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct AgentsViewOptions {
     pub socket_path: PathBuf,
     pub cwd: PathBuf,
     pub session_dir: Option<PathBuf>,
     pub theme: String,
+    pub theme_context: crate::theme::ThemeLoadContext,
+    /// A custom theme's background resolution: the first frame paints
+    /// `prime` and the loaded theme lands here when the resolve finishes
+    /// (AGENTS.md: first paint never awaits the package resolve).
+    pub theme_resolution: Option<tokio::sync::mpsc::UnboundedReceiver<crate::theme::LoadedTheme>>,
     pub version: String,
     /// The session the view was opened from: anchors the entry selection on its row.
     pub anchor_session_id: Option<String>,
@@ -524,16 +529,29 @@ enum Composer {
 
 impl AgentsViewMode {
     fn new(mut options: AgentsViewOptions) -> Self {
-        let theme = crate::app::load_theme(&options.theme);
+        let loaded_theme = if options.theme_resolution.is_some() {
+            // A custom theme's background resolve is still running: paint the
+            // `prime` placeholder; the receiver swaps the resolved theme in
+            // when it lands (AGENTS.md first-paint rule).
+            crate::theme::LoadedTheme::prime_fallback(crate::theme::detect_color_mode())
+        } else {
+            crate::app::load_theme_with_warning(&options.theme, &options.theme_context)
+        };
+        let theme = loaded_theme.theme;
         let query = options.query.clone().unwrap_or_default();
         // A multi-line notice renders as the dismissible panel; a single line keeps the hint-line
         // status.
-        let (status, notice) = match options.status_message.clone() {
+        let (mut status, notice) = match options.status_message.clone() {
             Some(message) if message.contains('\n') => (None, Some(message)),
             // The carried line seeds the run's status with the default tone rule
             // and the timer, exactly like any later line.
             status => (status.as_deref().map(Status::transient), None),
         };
+        if status.is_none() {
+            if let Some(warning) = loaded_theme.warning {
+                status = Some(Status::with_tone(&warning, StatusTone::Warning));
+            }
+        }
         let pending_ancestors =
             (!options.expanded_ancestors.is_empty()).then(|| options.expanded_ancestors.clone());
         let selected_identity = options.selected_row_identity.clone();
@@ -803,7 +821,10 @@ async fn run_agents_view_surface(
 
     // The double-Ctrl+C force-quit guard: same contract as the session loop.
     let exit_guard = crate::exit_guard::ExitGuard::new();
-    let mut mode = AgentsViewMode::new(options.clone());
+    let mut mode = AgentsViewMode::new(options);
+    // The custom theme's background resolution folds into the open view
+    // below; `new` only needed to know it was pending.
+    let mut theme_resolution = mode.options.theme_resolution.take();
     mode.exit_guard = exit_guard.clone();
 
     mode.roster = roster;
@@ -833,7 +854,7 @@ async fn run_agents_view_surface(
         ui_tx.clone(),
         exit_guard.clone(),
         &surface_mounted,
-        options.show_hardware_cursor,
+        mode.options.show_hardware_cursor,
     )?;
     // The first frame renders from the live roster the moment the surface mounts: the
     // saved-catalog fetch applies as an input when it lands instead of holding the frame.
@@ -1224,6 +1245,29 @@ async fn run_agents_view_surface(
                         if let Some(input) = maybe_input {
                             pending.push(input);
                             continue;
+                        }
+                    }
+                    maybe_theme = async {
+                        match theme_resolution.as_mut() {
+                            Some(receiver) => receiver.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        match maybe_theme {
+                            Some(loaded) => {
+                                // The background resolve landed: swap the
+                                // painted `prime` placeholder for the resolved
+                                // theme (or keep the fallback and surface its
+                                // warning).
+                                mode.theme = loaded.theme;
+                                if mode.status.is_none() {
+                                    if let Some(warning) = loaded.warning {
+                                        mode.set_status_tone(&warning, StatusTone::Warning);
+                                    }
+                                }
+                                redraw = true;
+                            }
+                            None => theme_resolution = None,
                         }
                     }
                     result = async {

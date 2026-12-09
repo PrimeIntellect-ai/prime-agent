@@ -41,6 +41,7 @@ impl Worker {
                     self.engine.as_ref(),
                     &self.user_bash,
                     details.model.clone(),
+                    details.model_context_window,
                 );
                 let connection =
                     ConnectionStateInputs::capture(self.engine.as_ref(), &self.user_bash, details);
@@ -403,7 +404,7 @@ impl ModelDetails {
             let identity = engine.model_identity();
             let model = engine.model_metadata();
             let (available_thinking_levels, model_context_window) = match scope {
-                ModelDetailScope::Summary => (None, None),
+                ModelDetailScope::Summary => (None, engine.model_context_window()),
                 ModelDetailScope::Connection => (
                     engine.supported_thinking_levels(),
                     engine.model_context_window(),
@@ -434,6 +435,12 @@ pub(crate) struct SummaryInputs {
     pub(crate) quota_parked: bool,
     pub(crate) subagents_running: bool,
     pub(crate) progress_note: Option<String>,
+    /// The last turn error and its epoch-ms recording time (operator
+    /// directive 2026-12-06), when a turn settled with an error no later
+    /// clean turn cleared.
+    pub(crate) last_turn_error: Option<(String, i64)>,
+    /// The active model's context window, when known.
+    pub(crate) context_window: Option<u64>,
 }
 
 impl SummaryInputs {
@@ -447,7 +454,12 @@ impl SummaryInputs {
             let core = core.lock().unwrap();
             if engine.model_identity() == details.identity {
                 let identity = details.identity;
-                let inputs = Self::capture(engine, user_bash, details.model);
+                let inputs = Self::capture(
+                    engine,
+                    user_bash,
+                    details.model,
+                    details.model_context_window,
+                );
                 if engine.model_identity() == identity {
                     return (core, inputs);
                 }
@@ -459,6 +471,7 @@ impl SummaryInputs {
         engine: &dyn SessionEngine,
         user_bash: &crate::user_bash::UserBash,
         model: Option<Value>,
+        context_window: Option<u64>,
     ) -> Self {
         Self {
             thinking_level: engine
@@ -470,6 +483,8 @@ impl SummaryInputs {
             quota_parked: engine.is_quota_parked(),
             subagents_running: engine.has_running_subagents(),
             progress_note: engine.progress_note(),
+            last_turn_error: engine.last_turn_error(),
+            context_window,
         }
     }
 }
@@ -621,6 +636,24 @@ pub(crate) fn session_summary(core: &SessionCore, inputs: SummaryInputs) -> Sess
         unfinished_action_count: Some(0),
         anthropic_warning_shown: store
             .map(crate::session_store::SessionFile::anthropic_warning_shown),
+        // The recording site caps the string (LAST_ERROR_MAX_CHARS).
+        last_error: inputs
+            .last_turn_error
+            .as_ref()
+            .map(|(error, _)| error.clone()),
+        last_error_at: inputs.last_turn_error.as_ref().map(|(_, at)| *at),
+        // `contextTokens` derives from the same store fold the connection
+        // state's `contextUsage` serves (`store_context_usage`): the last
+        // valid assistant usage plus trailing estimates, so the field
+        // tracks the context after a compaction and into a replaced
+        // session instead of a turn-local counter (`None` when the window
+        // is unknown, or right after a compaction before a usable
+        // post-compaction usage).
+        context_tokens: store.and_then(|store| {
+            crate::session_stats::store_context_usage(store, inputs.context_window)
+                .and_then(|usage| usage.get("tokens").and_then(Value::as_u64))
+        }),
+        context_window: inputs.context_window.filter(|window| *window > 0),
     }
 }
 

@@ -2531,6 +2531,153 @@ class FactoryExecutorTest(_ExecutorTestCase):
         self.assertEqual(self.host.spawn_calls("fan"), [])
 
     @async_test
+    async def test_foreach_json_output_binds_list_in_instance_order(self) -> None:
+        self.host.outcomes["src"] = {
+            "status": "done",
+            "answer": '```json\n{"items": [1, 2, 3]}\n```',
+        }
+        # src is child-1; the three fan instances are child-2, child-3, child-4.
+        self.host.child_outcomes["child-2"] = {"status": "done", "answer": '```json\n{"result": 10}\n```'}
+        self.host.child_outcomes["child-3"] = {"status": "done", "answer": '```json\n{"result": 20}\n```'}
+        self.host.child_outcomes["child-4"] = {"status": "done", "answer": '```json\n{"result": 30}\n```'}
+        self.host.outcomes["report"] = {"status": "done", "answer": "ok"}
+        self.store_factory(
+            {
+                "run": {"failure_policy": "continue", "max_parallel": 8},
+                "nodes": [
+                    {"id": "src", "subagent": "worker", "outputs": [{"name": "items", "type": "json"}]},
+                    {
+                        "id": "fan",
+                        "subagent": {"prompt": "Item {item}."},
+                        "depends_on": ["src"],
+                        "inputs": [{"name": "item", "type": "json", "from": "src.items"}],
+                        "foreach": {"over": "item", "max": 3},
+                        "outputs": [{"name": "result", "type": "json"}],
+                    },
+                    {
+                        "id": "report",
+                        "subagent": {"prompt": "Report {result}."},
+                        "depends_on": ["fan"],
+                        "inputs": [{"name": "result", "type": "json", "from": "fan.result"}],
+                    },
+                ],
+            }
+        )
+        result = await self.start()
+        status = await self.settle(result)
+        self.assertEqual(status["state"], "done")
+        self.assertEqual(self.host.spawn_calls("report")[0]["prompt"], "Report [10, 20, 30].")
+
+    @async_test
+    async def test_foreach_single_item_json_output_binds_one_element_list(self) -> None:
+        self.host.outcomes["src"] = {
+            "status": "done",
+            "answer": '```json\n{"items": [1]}\n```',
+        }
+        self.host.child_outcomes["child-2"] = {"status": "done", "answer": '```json\n{"result": 10}\n```'}
+        self.host.outcomes["report"] = {"status": "done", "answer": "ok"}
+        self.store_factory(
+            {
+                "run": {"failure_policy": "continue"},
+                "nodes": [
+                    {"id": "src", "subagent": "worker", "outputs": [{"name": "items", "type": "json"}]},
+                    {
+                        "id": "fan",
+                        "subagent": {"prompt": "Item {item}."},
+                        "depends_on": ["src"],
+                        "inputs": [{"name": "item", "type": "json", "from": "src.items"}],
+                        "foreach": {"over": "item", "max": 3},
+                        "outputs": [{"name": "result", "type": "json"}],
+                    },
+                    {
+                        "id": "report",
+                        "subagent": {"prompt": "Report {result}."},
+                        "depends_on": ["fan"],
+                        "inputs": [{"name": "result", "type": "json", "from": "fan.result"}],
+                    },
+                ],
+            }
+        )
+        result = await self.start()
+        status = await self.settle(result)
+        self.assertEqual(status["state"], "done")
+        self.assertEqual(self.host.spawn_calls("report")[0]["prompt"], "Report [10].")
+
+    @async_test
+    async def test_foreach_zero_items_binds_empty_list_for_json_outputs(self) -> None:
+        self.host.outcomes["src"] = {"status": "done", "answer": '{"items": []}'}
+        self.host.outcomes["report"] = {"status": "done", "answer": "ok"}
+        self.store_factory(
+            {
+                "run": {"failure_policy": "continue"},
+                "nodes": [
+                    {"id": "src", "subagent": "worker", "outputs": [{"name": "items", "type": "json"}]},
+                    {
+                        "id": "fan",
+                        "subagent": {"prompt": "Item {item}."},
+                        "depends_on": ["src"],
+                        "inputs": [{"name": "item", "type": "json", "from": "src.items"}],
+                        "foreach": {"over": "item", "max": 3},
+                        "outputs": [{"name": "result", "type": "json"}],
+                    },
+                    {
+                        "id": "report",
+                        "subagent": {"prompt": "Report {result}."},
+                        "depends_on": ["fan"],
+                        "inputs": [{"name": "result", "type": "json", "from": "fan.result"}],
+                    },
+                ],
+            }
+        )
+        result = await self.start()
+        status = await self.settle(result)
+        self.assertEqual(status["state"], "done")
+        self.assertEqual(self.host.spawn_calls("report")[0]["prompt"], "Report [].")
+
+    @async_test
+    async def test_foreach_json_capture_failure_retries_only_missing_instance(self) -> None:
+        self.host.outcomes["src"] = {
+            "status": "done",
+            "answer": '```json\n{"items": [1, 2, 3]}\n```',
+        }
+        # First pass: instance 0 (child-2) omits the json output while 1 (child-3)
+        # and 2 (child-4) succeed; retry must re-spawn ONLY instance 0 (child-5)!
+        self.host.child_outcomes["child-2"] = {"status": "done", "answer": "forgot the json block"}
+        self.host.child_outcomes["child-3"] = {"status": "done", "answer": '```json\n{"result": 20}\n```'}
+        self.host.child_outcomes["child-4"] = {"status": "done", "answer": '```json\n{"result": 30}\n```'}
+        self.host.child_outcomes["child-5"] = {"status": "done", "answer": '```json\n{"result": 10}\n```'}
+        self.host.outcomes["report"] = {"status": "done", "answer": "ok"}
+        self.store_factory(
+            {
+                "run": {"failure_policy": "continue", "max_parallel": 8},
+                "nodes": [
+                    {"id": "src", "subagent": "worker", "outputs": [{"name": "items", "type": "json"}]},
+                    {
+                        "id": "fan",
+                        "subagent": {"prompt": "Item {item}."},
+                        "depends_on": ["src"],
+                        "inputs": [{"name": "item", "type": "json", "from": "src.items"}],
+                        "foreach": {"over": "item", "max": 3},
+                        "retries": 1,
+                        "outputs": [{"name": "result", "type": "json"}],
+                    },
+                    {
+                        "id": "report",
+                        "subagent": {"prompt": "Report {result}."},
+                        "depends_on": ["fan"],
+                        "inputs": [{"name": "result", "type": "json", "from": "fan.result"}],
+                    },
+                ],
+            }
+        )
+        result = await self.start()
+        status = await self.settle(result)
+        self.assertEqual(status["state"], "done")
+        fan_prompts = [call["prompt"] for call in self.host.spawn_calls("fan")]
+        self.assertEqual(fan_prompts, ["Item 1.", "Item 2.", "Item 3.", "Item 1."])
+        self.assertEqual(self.host.spawn_calls("report")[0]["prompt"], "Report [10, 20, 30].")
+
+    @async_test
     async def test_foreach_mixed_instances_escalate_pauses(self) -> None:
         self.store_fan_factory(policy="escalate")
         result = await self.start()

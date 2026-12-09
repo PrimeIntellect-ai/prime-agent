@@ -1,1 +1,0 @@
-- Updated yanked `pin-project-lite` (`0.2.17`) in `Cargo.lock` to restore `cargo-deny` CI checks.

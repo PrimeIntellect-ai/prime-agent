@@ -771,51 +771,7 @@ impl<'a> ResponsesStreamProcessor<'a> {
                 if let Some(id) = response.get("id").and_then(|value| value.as_str()) {
                     self.output.response_id = Some(id.to_string());
                 }
-                if let Some(usage) = response.get("usage") {
-                    let cached_tokens = usage
-                        .get("input_tokens_details")
-                        .and_then(|details| details.get("cached_tokens"))
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(0);
-                    let input_tokens = usage
-                        .get("input_tokens")
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(0);
-                    // OpenAI includes cached tokens in input_tokens; subtract them.
-                    self.output.usage = Usage {
-                        input: input_tokens.saturating_sub(cached_tokens),
-                        output: usage
-                            .get("output_tokens")
-                            .and_then(serde_json::Value::as_u64)
-                            .unwrap_or(0),
-                        cache_read: cached_tokens,
-                        cache_write: 0,
-                        total_tokens: usage
-                            .get("total_tokens")
-                            .and_then(serde_json::Value::as_u64)
-                            .unwrap_or(0),
-                        cost: UsageCost::default(),
-                    };
-                }
-                calculate_cost(self.model, &mut self.output.usage, None);
-                if let Some(apply) = &self.hooks.apply_service_tier_pricing {
-                    let response_tier = response
-                        .get("service_tier")
-                        .and_then(|value| value.as_str())
-                        .map(std::string::ToString::to_string);
-                    let request_tier = self.hooks.request_service_tier.map(|tier| {
-                        serde_json::to_value(tier)
-                            .unwrap_or_default()
-                            .as_str()
-                            .unwrap_or_default()
-                            .to_string()
-                    });
-                    let service_tier = match &self.hooks.resolve_service_tier {
-                        Some(resolve) => resolve(response_tier, request_tier),
-                        None => response_tier.or(request_tier),
-                    };
-                    apply(&mut self.output.usage, service_tier);
-                }
+                self.record_response_usage(&response);
                 let status = response.get("status").and_then(|value| value.as_str());
                 self.output.stop_reason = map_responses_stop_reason(status);
                 let has_tool_call = self
@@ -849,6 +805,9 @@ impl<'a> ResponsesStreamProcessor<'a> {
             }
             "response.failed" => {
                 let response = event.get("response").cloned().unwrap_or(Value::Null);
+                // A failed response can still bill tokens; keep its reported usage on the
+                // error message before the stream error discards the turn (#4501).
+                self.record_failed_response_usage(event);
                 let error = response.get("error");
                 let details = response.get("incomplete_details");
                 let provider_error_type = error
@@ -893,6 +852,85 @@ impl<'a> ResponsesStreamProcessor<'a> {
         }
 
         Ok(())
+    }
+
+    /// Record a terminal response's reported usage on the output message: split the token
+    /// buckets (#4451), price them at the model's configured rates, then apply the
+    /// service-tier hook.
+    fn record_response_usage(&mut self, response: &Value) {
+        if let Some(usage) = response.get("usage") {
+            let input_details = usage.get("input_tokens_details");
+            let cached_tokens = input_details
+                .and_then(|details| details.get("cached_tokens"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let cache_write_tokens = input_details
+                .and_then(|details| details.get("cache_write_tokens"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let input_tokens = usage
+                .get("input_tokens")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            // OpenAI includes cached and cache-written tokens in input_tokens; subtract
+            // both so each bucket is priced at its own rate (#4451).
+            self.output.usage = Usage {
+                input: input_tokens
+                    .saturating_sub(cached_tokens)
+                    .saturating_sub(cache_write_tokens),
+                output: usage
+                    .get("output_tokens")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+                cache_read: cached_tokens,
+                cache_write: cache_write_tokens,
+                total_tokens: usage
+                    .get("total_tokens")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+                cost: UsageCost::default(),
+            };
+        }
+        calculate_cost(self.model, &mut self.output.usage, None);
+        if let Some(apply) = &self.hooks.apply_service_tier_pricing {
+            let response_tier = response
+                .get("service_tier")
+                .and_then(|value| value.as_str())
+                .map(std::string::ToString::to_string);
+            let request_tier = self.hooks.request_service_tier.map(|tier| {
+                serde_json::to_value(tier)
+                    .unwrap_or_default()
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            });
+            let service_tier = match &self.hooks.resolve_service_tier {
+                Some(resolve) => resolve(response_tier, request_tier),
+                None => response_tier.or(request_tier),
+            };
+            apply(&mut self.output.usage, service_tier);
+        }
+    }
+
+    /// Retain a `response.failed` event's reported usage on the output message (#4501): the
+    /// stream error still surfaces, but the billed tokens and cost are not dropped with it.
+    /// A failed event without a usage object invents none. Codex's mapper converts the event
+    /// to its own error before the shared processor sees it, so its transport loops call this
+    /// directly.
+    pub(crate) fn record_failed_response_usage(&mut self, event: &Value) {
+        if event.get("type").and_then(serde_json::Value::as_str) != Some("response.failed") {
+            return;
+        }
+        let Some(response) = event.get("response") else {
+            return;
+        };
+        if !response
+            .get("usage")
+            .is_some_and(serde_json::Value::is_object)
+        {
+            return;
+        }
+        self.record_response_usage(response);
     }
 
     /// Terminal stop reason of the message under construction (read through the processor so
@@ -1127,6 +1165,151 @@ mod tests {
         match &output.content[0] {
             AssistantContent::Thinking(block) => assert_eq!(block.thinking, "Second thought."),
             other => panic!("expected thinking block, got {other:?}"),
+        }
+    }
+
+    /// Discussion #4451: a terminal response reports cache reads and cache writes in
+    /// `input_tokens_details`, both included in `input_tokens`; each bucket is priced at its own
+    /// configured rate instead of billing writes as ordinary input.
+    #[test]
+    fn completed_usage_prices_reported_cache_reads_and_writes() {
+        let model: Model = serde_json::from_value(json!({
+            "id": "gpt-5", "name": "GPT-5", "provider": "openai", "api": "openai-responses",
+            "baseUrl": "https://unused.invalid", "reasoning": false, "input": ["text"],
+            "contextWindow": 10000, "maxTokens": 100,
+            "cost": {"input": 2, "output": 0, "cacheRead": 0.1, "cacheWrite": 2.5}
+        }))
+        .unwrap();
+        let mut output = initial_assistant_message(&model.api, &model.provider, &model.id);
+        let (writer, _stream) = create_assistant_message_event_stream();
+        {
+            let mut processor = ResponsesStreamProcessor::new(
+                &model,
+                &mut output,
+                &writer,
+                ResponsesStreamHooks::default(),
+            );
+            processor
+                .handle_event(&json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_usage",
+                        "usage": {
+                            "input_tokens": 12000,
+                            "output_tokens": 100,
+                            "total_tokens": 12100,
+                            "input_tokens_details": {"cached_tokens": 4000, "cache_write_tokens": 7000}
+                        }
+                    }
+                }))
+                .unwrap();
+        }
+        assert_eq!(
+            (
+                output.usage.input,
+                output.usage.cache_read,
+                output.usage.cache_write,
+                output.usage.output
+            ),
+            (1000, 4000, 7000, 100)
+        );
+        assert_eq!(output.usage.total_tokens, 12100);
+        // $2/M ordinary + $0.10/M reads + $2.50/M writes on the input side = $0.01990.
+        assert!((output.usage.cost.input.as_f64() - 0.002).abs() < 1e-12);
+        assert!((output.usage.cost.cache_read.as_f64() - 0.000_4).abs() < 1e-12);
+        assert!((output.usage.cost.cache_write.as_f64() - 0.017_5).abs() < 1e-12);
+        assert!((output.usage.cost.total.as_f64() - 0.019_9).abs() < 1e-12);
+    }
+
+    /// Discussion #4501: a `response.failed` event can still carry billed usage; the stream
+    /// error surfaces unchanged while the message keeps the reported buckets and their
+    /// configured-rate cost.
+    #[test]
+    fn failed_response_retains_reported_usage_on_stream_error() {
+        let model: Model = serde_json::from_value(json!({
+            "id": "gpt-5", "name": "GPT-5", "provider": "openai", "api": "openai-responses",
+            "baseUrl": "https://unused.invalid", "reasoning": false, "input": ["text"],
+            "contextWindow": 10000, "maxTokens": 100,
+            "cost": {"input": 2, "output": 10, "cacheRead": 0.1, "cacheWrite": 2.5}
+        }))
+        .unwrap();
+        let mut output = initial_assistant_message(&model.api, &model.provider, &model.id);
+        let (writer, _stream) = create_assistant_message_event_stream();
+        {
+            let mut processor = ResponsesStreamProcessor::new(
+                &model,
+                &mut output,
+                &writer,
+                ResponsesStreamHooks::default(),
+            );
+            let result = processor.handle_event(&json!({
+                "type": "response.failed",
+                "sequence_number": 1,
+                "response": {
+                    "id": "resp_fixture",
+                    "status": "failed",
+                    "error": {"code": "server_error", "message": "fixture failure"},
+                    "usage": {
+                        "input_tokens": 1000,
+                        "input_tokens_details": {"cached_tokens": 200, "cache_write_tokens": 100},
+                        "output_tokens": 50,
+                        "output_tokens_details": {"reasoning_tokens": 0},
+                        "total_tokens": 1050
+                    }
+                }
+            }));
+            let Err(ProviderError::StreamFailure(failure)) = result else {
+                panic!("expected a stream failure");
+            };
+            assert_eq!(failure.message, "server_error: fixture failure");
+        }
+        // 700 ordinary input, 200 cache reads, 100 cache writes, 50 output (#4451 split).
+        assert_eq!(
+            (
+                output.usage.input,
+                output.usage.cache_read,
+                output.usage.cache_write,
+                output.usage.output
+            ),
+            (700, 200, 100, 50)
+        );
+        assert_eq!(output.usage.total_tokens, 1050);
+        // $2/M input + $10/M output + $0.10/M reads + $2.50/M writes = $0.00217.
+        assert!((output.usage.cost.total.as_f64() - 0.00217).abs() < 1e-12);
+    }
+
+    /// Discussion #4501: a failed event without a usage object invents none.
+    #[test]
+    fn failed_response_without_usage_invents_nothing() {
+        let model: Model = serde_json::from_value(json!({
+            "id": "gpt-5", "name": "GPT-5", "provider": "openai", "api": "openai-responses",
+            "baseUrl": "https://unused.invalid", "reasoning": false, "input": ["text"],
+            "contextWindow": 10000, "maxTokens": 100,
+            "cost": {"input": 2, "output": 10, "cacheRead": 0.1, "cacheWrite": 2.5}
+        }))
+        .unwrap();
+        for response in [
+            json!({"id": "resp_a", "status": "failed",
+                   "error": {"code": "server_error", "message": "fixture failure"}}),
+            json!({"id": "resp_b", "status": "failed", "usage": null,
+                   "error": {"code": "server_error", "message": "fixture failure"}}),
+        ] {
+            let mut output = initial_assistant_message(&model.api, &model.provider, &model.id);
+            let (writer, _stream) = create_assistant_message_event_stream();
+            let mut processor = ResponsesStreamProcessor::new(
+                &model,
+                &mut output,
+                &writer,
+                ResponsesStreamHooks::default(),
+            );
+            let result = processor.handle_event(&json!({
+                "type": "response.failed", "response": response
+            }));
+            assert!(
+                matches!(result, Err(ProviderError::StreamFailure(_))),
+                "the stream error still surfaces"
+            );
+            assert_eq!(output.usage, Usage::default(), "no usage must be invented");
         }
     }
 }
